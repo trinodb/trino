@@ -30,10 +30,13 @@ import io.trino.operator.UpdateMemory;
 import io.trino.operator.Work;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessor.ProcessState;
+import io.trino.operator.aggregation.AccumulatorFactory.RawInputFunction;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.GroupedAggregator;
 import io.trino.operator.aggregation.GroupedAggregator.PageInput;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler.Member;
 import io.trino.operator.aggregation.state.FlatAggregationStateLayout;
+import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateFactory;
 import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.spi.Page;
@@ -55,6 +58,7 @@ import java.util.OptionalLong;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterators.limit;
 import static io.trino.SystemSessionProperties.isFlatAggregationStateEnabled;
+import static io.trino.SystemSessionProperties.isFusedAggregationUpdateEnabled;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.Math.min;
@@ -78,6 +82,10 @@ public class InMemoryHashAggregationBuilder
     // shared by the aggregators whose states it holds, so it is accounted here once
     private final Optional<FlatStateRows> stateRows;
     private final List<GroupedAggregator> flatStateAggregators;
+    // the index of each flat state aggregator in the aggregators
+    private final List<Integer> flatStateAggregatorIndexes;
+    // adds the input of several flat state aggregations together, for pages added while the flat state rows fit in cache
+    private final Optional<FusedAggregationUpdate> fusedUpdate;
     private final List<GroupedAggregator> perFieldStateAggregators;
     private final boolean partial;
     private final OptionalLong maxPartialMemory;
@@ -86,6 +94,7 @@ public class InMemoryHashAggregationBuilder
     private final AggregationMetrics aggregationMetrics;
 
     private boolean full;
+    private long fusedPageCount;
 
     public InMemoryHashAggregationBuilder(
             List<AggregatorFactory> aggregatorFactories,
@@ -97,6 +106,7 @@ public class InMemoryHashAggregationBuilder
             OperatorContext operatorContext,
             Optional<DataSize> maxPartialMemory,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             UpdateMemory updateMemory,
             AggregationMetrics aggregationMetrics)
     {
@@ -110,6 +120,7 @@ public class InMemoryHashAggregationBuilder
                 maxPartialMemory,
                 Optional.empty(),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 updateMemory,
                 aggregationMetrics);
     }
@@ -125,6 +136,7 @@ public class InMemoryHashAggregationBuilder
             Optional<DataSize> maxPartialMemory,
             Optional<Integer> unspillIntermediateChannelOffset,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             UpdateMemory updateMemory,
             AggregationMetrics aggregationMetrics)
     {
@@ -148,6 +160,7 @@ public class InMemoryHashAggregationBuilder
         this.stateRows = flatStates.rows();
         ImmutableList.Builder<GroupedAggregator> builder = ImmutableList.builderWithExpectedSize(aggregatorFactories.size());
         ImmutableList.Builder<GroupedAggregator> flatStateAggregators = ImmutableList.builder();
+        ImmutableList.Builder<Integer> flatStateAggregatorIndexes = ImmutableList.builder();
         ImmutableList.Builder<GroupedAggregator> perFieldStateAggregators = ImmutableList.builder();
         for (int i = 0; i < aggregatorFactories.size(); i++) {
             AggregatorFactory accumulatorFactory = aggregatorFactories.get(i);
@@ -162,6 +175,7 @@ public class InMemoryHashAggregationBuilder
             builder.add(aggregator);
             if (states.isPresent()) {
                 flatStateAggregators.add(aggregator);
+                flatStateAggregatorIndexes.add(i);
             }
             else {
                 perFieldStateAggregators.add(aggregator);
@@ -169,7 +183,16 @@ public class InMemoryHashAggregationBuilder
         }
         groupedAggregators = builder.build();
         this.flatStateAggregators = flatStateAggregators.build();
+        this.flatStateAggregatorIndexes = flatStateAggregatorIndexes.build();
         this.perFieldStateAggregators = perFieldStateAggregators.build();
+
+        // raw input only: unspilled and intermediate input is combined, which the update does not fuse
+        if (step.isInputRaw() && unspillIntermediateChannelOffset.isEmpty() && isFusedAggregationUpdateEnabled(operatorContext.getSession())) {
+            this.fusedUpdate = createFusedUpdate(fusedAggregationCompiler, aggregatorFactories, flatStates, this.flatStateAggregatorIndexes);
+        }
+        else {
+            this.fusedUpdate = Optional.empty();
+        }
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
         compactionMemory = operatorContext.newLocalUserMemoryContext(InMemoryHashAggregationBuilder.class.getSimpleName());
     }
@@ -181,7 +204,7 @@ public class InMemoryHashAggregationBuilder
      */
     private static FlatStates createFlatStates(List<AggregatorFactory> aggregatorFactories, boolean flatAggregationStateEnabled)
     {
-        FlatStates perField = new FlatStates(Optional.empty(), nCopies(aggregatorFactories.size(), Optional.empty()));
+        FlatStates perField = new FlatStates(Optional.empty(), nCopies(aggregatorFactories.size(), Optional.empty()), nCopies(aggregatorFactories.size(), Optional.empty()));
         if (!flatAggregationStateEnabled) {
             return perField;
         }
@@ -203,16 +226,57 @@ public class InMemoryHashAggregationBuilder
 
         FlatStateRows rows = layout.createRows();
         Iterator<GroupedAccumulatorState> flatStates = layout.createStates(rows).iterator();
+        Iterator<StatePlacement> flatPlacements = layout.placements().iterator();
         ImmutableList.Builder<Optional<List<GroupedAccumulatorState>>> states = ImmutableList.builderWithExpectedSize(aggregatorFactories.size());
+        ImmutableList.Builder<Optional<List<StatePlacement>>> placements = ImmutableList.builderWithExpectedSize(aggregatorFactories.size());
         for (Optional<List<FlatStateFactory<?>>> factories : flatStateFactories) {
             if (factories.isEmpty()) {
                 states.add(Optional.empty());
+                placements.add(Optional.empty());
             }
             else {
                 states.add(Optional.of(ImmutableList.copyOf(limit(flatStates, factories.get().size()))));
+                placements.add(Optional.of(ImmutableList.copyOf(limit(flatPlacements, factories.get().size()))));
             }
         }
-        return new FlatStates(Optional.of(rows), states.build());
+        return new FlatStates(Optional.of(rows), states.build(), placements.build());
+    }
+
+    /**
+     * Returns the update that adds the raw input of the aggregations over flat states whose input
+     * function adds input without the accumulator and whose states have views, or empty if fewer
+     * than two qualify or its loops cannot be generated. Fusing pays off by updating several
+     * aggregations of a row together. {@code InOut} states, such as those of min and max, have no
+     * views, so their aggregations add their input on their own.
+     */
+    private static Optional<FusedAggregationUpdate> createFusedUpdate(
+            FusedAggregationCompiler compiler,
+            List<AggregatorFactory> aggregatorFactories,
+            FlatStates flatStates,
+            List<Integer> flatStateAggregatorIndexes)
+    {
+        // the members, as indexes of the page inputs the update fuses
+        ImmutableList.Builder<Integer> memberIndexes = ImmutableList.builder();
+        ImmutableList.Builder<List<GroupedAccumulatorState>> owners = ImmutableList.builder();
+        ImmutableList.Builder<Member> members = ImmutableList.builder();
+        for (int input = 0; input < flatStateAggregatorIndexes.size(); input++) {
+            int index = flatStateAggregatorIndexes.get(input);
+            List<StatePlacement> placements = flatStates.placements().get(index).orElseThrow();
+            Optional<RawInputFunction> rawInputFunction = aggregatorFactories.get(index).getRawInputFunction();
+            if (rawInputFunction.isPresent() && placements.stream().allMatch(placement -> placement.factory().hasViews())) {
+                RawInputFunction inputFunction = rawInputFunction.get();
+                memberIndexes.add(input);
+                owners.add(flatStates.states().get(index).orElseThrow());
+                members.add(new Member(inputFunction.aggregation(), inputFunction.function(), placements));
+            }
+        }
+        List<Integer> fusable = memberIndexes.build();
+        if (fusable.size() < 2) {
+            return Optional.empty();
+        }
+        FlatStateRows rows = flatStates.rows().orElseThrow();
+        return compiler.compile(rows.rowSize(), members.build())
+                .map(update -> new FusedAggregationUpdate(update, rows, flatStateAggregatorIndexes.size(), fusable, owners.build()));
     }
 
     @Override
@@ -249,6 +313,10 @@ public class InMemoryHashAggregationBuilder
     /**
      * Updates the flat state rows strip by strip: every aggregation adds a strip of positions before
      * any moves on to the next, so the rows of the strip's groups are still in cache for each of them.
+     * While the rows fit in cache, the page is one strip, and the fused update adds it for its
+     * aggregations together. For ten mixed aggregations over 4,000 groups, fused updates took about
+     * 0.75 of the time of separate updates while the rows fit in cache, and were slower than strips
+     * once the rows outgrew it.
      */
     private void processFlatStatePage(int groupCount, int[] groupIds, Page page)
     {
@@ -260,7 +328,16 @@ public class InMemoryHashAggregationBuilder
             inputs[i] = flatStateAggregators.get(i).prepareInput(groupCount, page);
         }
         int positionCount = page.getPositionCount();
-        int stripPositions = stripPositions(positionCount);
+        // Strips pay off only once the rows no longer fit in cache, and fused updates only while
+        // they do. The rows already include this page's new groups, since preparing the inputs grew them.
+        int stripPositions = positionCount;
+        if (stateRows.orElseThrow().getRetainedSizeInBytes() > MAX_CACHED_STATE_ROWS_BYTES) {
+            stripPositions = STATE_ROWS_STRIP_POSITIONS;
+        }
+        else if (fusedUpdate.isPresent()) {
+            inputs = fusedUpdate.get().fuse(inputs, positionCount);
+            fusedPageCount++;
+        }
         long start = System.nanoTime();
         for (int fromPosition = 0; fromPosition < positionCount; fromPosition += stripPositions) {
             int toPosition = min(fromPosition + stripPositions, positionCount);
@@ -269,16 +346,6 @@ public class InMemoryHashAggregationBuilder
             }
         }
         aggregationMetrics.recordAccumulatorUpdateTimeSince(start);
-    }
-
-    // Strips pay off only once the rows no longer fit in cache. The rows already include this
-    // page's new groups, since preparing the inputs grew them.
-    private int stripPositions(int positionCount)
-    {
-        if (stateRows.orElseThrow().getRetainedSizeInBytes() <= MAX_CACHED_STATE_ROWS_BYTES) {
-            return positionCount;
-        }
-        return STATE_ROWS_STRIP_POSITIONS;
     }
 
     @Override
@@ -313,6 +380,9 @@ public class InMemoryHashAggregationBuilder
         }
         if (stateRows.isPresent()) {
             sizeInMemory += stateRows.get().getRetainedSizeInBytes();
+        }
+        if (fusedUpdate.isPresent()) {
+            sizeInMemory += fusedUpdate.get().getRetainedSizeInBytes();
         }
 
         // a flush does not free the dictionary look-back, since the next page with that dictionary rebuilds it
@@ -392,6 +462,29 @@ public class InMemoryHashAggregationBuilder
     public Optional<FlatStateRows> getStateRows()
     {
         return stateRows;
+    }
+
+    /**
+     * Returns the aggregations whose raw input the fused update adds, as indexes of the
+     * aggregators, one list per batch.
+     */
+    @VisibleForTesting
+    public List<List<Integer>> getFusedBatches()
+    {
+        return fusedUpdate.map(FusedAggregationUpdate::batches).orElse(ImmutableList.of()).stream()
+                .map(batch -> batch.stream()
+                        .map(flatStateAggregatorIndexes::get)
+                        .collect(toImmutableList()))
+                .collect(toImmutableList());
+    }
+
+    /**
+     * Returns the number of pages the fused update added.
+     */
+    @VisibleForTesting
+    public long getFusedPageCount()
+    {
+        return fusedPageCount;
     }
 
     @VisibleForTesting
@@ -496,12 +589,14 @@ public class InMemoryHashAggregationBuilder
         return types.build();
     }
 
-    private record FlatStates(Optional<FlatStateRows> rows, List<Optional<List<GroupedAccumulatorState>>> states)
+    // the flat states of each aggregation, and where they are in the row
+    private record FlatStates(Optional<FlatStateRows> rows, List<Optional<List<GroupedAccumulatorState>>> states, List<Optional<List<StatePlacement>>> placements)
     {
         private FlatStates
         {
             requireNonNull(rows, "rows is null");
             states = ImmutableList.copyOf(requireNonNull(states, "states is null"));
+            placements = ImmutableList.copyOf(requireNonNull(placements, "placements is null"));
         }
     }
 }

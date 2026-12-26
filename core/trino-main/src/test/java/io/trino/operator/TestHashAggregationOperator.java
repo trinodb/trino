@@ -37,6 +37,7 @@ import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.GroupedAggregator;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.builder.HashAggregationBuilder;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
@@ -44,6 +45,7 @@ import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
+import io.trino.spi.PageBuilder;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -88,6 +90,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.SizeOf.SIZE_OF_DOUBLE;
 import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
@@ -95,6 +98,7 @@ import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
+import static io.trino.SystemSessionProperties.FUSED_AGGREGATION_UPDATE_ENABLED;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
@@ -108,13 +112,17 @@ import static io.trino.operator.OperatorAssertion.assertPagesEqualIgnoreOrder;
 import static io.trino.operator.OperatorAssertion.finishOperator;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.OperatorAssertion.toPages;
+import static io.trino.operator.OperatorAssertion.toPagesPartial;
 import static io.trino.operator.SpillMetrics.SPILL_COUNT_METRIC_NAME;
 import static io.trino.operator.SpillMetrics.SPILL_DATA_SIZE;
+import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.MAX_CACHED_STATE_ROWS_BYTES;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.connector.SortOrder.DESC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
@@ -150,6 +158,7 @@ public class TestHashAggregationOperator
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
     private final NullSafeHashCompiler hashCompiler = new NullSafeHashCompiler(new TypeOperators());
     private final FlatHashStrategyCompiler hashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), hashCompiler);
+    private final FusedAggregationCompiler fusedAggregationCompiler = new FusedAggregationCompiler();
 
     @AfterAll
     public void tearDown()
@@ -211,6 +220,7 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -279,6 +289,7 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -340,6 +351,7 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -410,6 +422,7 @@ public class TestHashAggregationOperator
                 succinctBytes(0),
                 new DummySpillerFactory(),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -485,6 +498,7 @@ public class TestHashAggregationOperator
                 succinctBytes(0),
                 spillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -528,6 +542,7 @@ public class TestHashAggregationOperator
                     100_000,
                     Optional.of(DataSize.of(16, MEGABYTE)),
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     Optional.empty());
 
             toPages(operatorFactory, driverContext, input);
@@ -583,6 +598,7 @@ public class TestHashAggregationOperator
                 succinctBytes(memoryLimitForMergeWithMemory),
                 spillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -620,6 +636,7 @@ public class TestHashAggregationOperator
                     throw new UnsupportedOperationException();
                 },
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 1);
 
@@ -657,6 +674,7 @@ public class TestHashAggregationOperator
                 1,
                 Optional.of(DataSize.of(16, MEGABYTE)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
         DriverContext driverContext = createDriverContext(DataSize.of(1, GIGABYTE).toBytes());
         MemoryPool memoryPool = driverContext.getPipelineContext().getTaskContext().getQueryContext().getMemoryPool();
@@ -697,6 +715,7 @@ public class TestHashAggregationOperator
                 1,
                 Optional.of(DataSize.of(16, MEGABYTE)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
         DriverContext driverContext = createDriverContext(DataSize.of(1, GIGABYTE).toBytes());
         MemoryPool memoryPool = driverContext.getPipelineContext().getTaskContext().getQueryContext().getMemoryPool();
@@ -748,6 +767,7 @@ public class TestHashAggregationOperator
                     100_000,
                     Optional.of(DataSize.of(16, MEGABYTE)),
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     Optional.empty());
 
             toPages(operatorFactory, driverContext, input);
@@ -784,6 +804,7 @@ public class TestHashAggregationOperator
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
 
         assertThat(toPages(operatorFactory, createDriverContext(), input)).hasSize(2);
@@ -814,6 +835,7 @@ public class TestHashAggregationOperator
                 100_000,
                 Optional.of(DataSize.of(1, KILOBYTE)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
 
         DriverContext driverContext = createDriverContext(1024);
@@ -880,6 +902,7 @@ public class TestHashAggregationOperator
                 100,
                 Optional.of(DataSize.of(1, MEGABYTE)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
 
         // the look-back over this dictionary exceeds the partial limit, but a flush would not free it
@@ -927,6 +950,7 @@ public class TestHashAggregationOperator
                 succinctBytes(Integer.MAX_VALUE),
                 spillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -974,6 +998,7 @@ public class TestHashAggregationOperator
                 /* memoryLimitForMergeWithMemory */ succinctBytes(Integer.MAX_VALUE),
                 spillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -1043,6 +1068,7 @@ public class TestHashAggregationOperator
                 succinctBytes(Integer.MAX_VALUE),
                 new FailingSpillerFactory(),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -1240,6 +1266,7 @@ public class TestHashAggregationOperator
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
 
         DriverContext driverContext = createDriverContext(1024);
@@ -1288,6 +1315,7 @@ public class TestHashAggregationOperator
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
 
         DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, flatAggregationState);
@@ -1339,6 +1367,107 @@ public class TestHashAggregationOperator
     }
 
     @Test
+    public void testFusedAggregationUpdate()
+            throws Exception
+    {
+        List<AggregatorFactory> aggregatorFactories = ImmutableList.of(
+                COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()),
+                fusedAggregation("count", BIGINT, 1),
+                fusedAggregation("count", DOUBLE, 2),
+                fusedAggregation("count_if", BOOLEAN, 3),
+                LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.of(5)),
+                fusedAggregation("sum", DOUBLE, 2),
+                fusedAggregation("bool_or", BOOLEAN, 3),
+                fusedAggregation("bitwise_and_agg", BIGINT, 1),
+                fusedAggregation("checksum", BIGINT, 1),
+                // avg keeps a count and a sum and follows a one-state member, so its second state's owner sits past its member index
+                fusedAggregation("avg", REAL, 6),
+                LONG_MIN.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty()),
+                fusedAggregation("max", DOUBLE, 2),
+                // a varchar state is not flat, so it is updated on its own
+                fusedAggregation("max", VARCHAR, 4));
+        HashAggregationOperatorFactory operatorFactory = new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ImmutableList.of(),
+                SINGLE,
+                aggregatorFactories,
+                OptionalInt.empty(),
+                100,
+                Optional.of(DataSize.of(16, MEGABYTE)),
+                hashStrategyCompiler,
+                fusedAggregationCompiler,
+                Optional.empty());
+
+        // pages over groups whose rows fit in cache, one selecting nothing, then pages after the rows
+        // outgrow it; every seventh bigint value is null
+        int cachedGroupCount = 1_000;
+        int groupCount = 40_000;
+        List<Page> input = ImmutableList.of(
+                fusedAggregationPage(cachedGroupCount, cachedGroupCount, 0, true),
+                fusedAggregationPage(700, cachedGroupCount, 1, false),
+                fusedAggregationPage(2_000, cachedGroupCount, 2, true),
+                fusedAggregationPage(groupCount, groupCount, 3, true),
+                fusedAggregationPage(1_000, groupCount, 4, true));
+        List<Type> outputTypes = ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, DOUBLE, BOOLEAN, BIGINT, VARBINARY, REAL, BIGINT, DOUBLE, VARCHAR);
+        MaterializedResult expected = toMaterializedResult(outputTypes, toPages(operatorFactory, createDriverContext(Integer.MAX_VALUE, false), input, true, false));
+
+        DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, true, true);
+        ImmutableList.Builder<Page> output = ImmutableList.builder();
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            operator.addInput(input.getFirst());
+            InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder();
+            // eight members fill a batch, and min and max, whose states are InOut, are not fused
+            assertThat(aggregationBuilder.getFusedBatches()).isEqualTo(ImmutableList.of(
+                    ImmutableList.of(0, 1, 2, 3, 4, 5, 6, 7),
+                    ImmutableList.of(8, 9)));
+            output.addAll(toPagesPartial(operator, input.subList(1, input.size()).iterator()));
+            // only the pages added while the rows fit in cache are fused
+            assertThat(aggregationBuilder.getStateRows().orElseThrow().getRetainedSizeInBytes()).isGreaterThan(MAX_CACHED_STATE_ROWS_BYTES);
+            assertThat(aggregationBuilder.getFusedPageCount()).isEqualTo(3);
+            output.addAll(finishOperator(operator));
+        }
+        assertPagesEqualIgnoreOrder(driverContext, output.build(), expected);
+
+        // the session property turns fusing off
+        try (Operator operator = operatorFactory.createOperator(createDriverContext(Integer.MAX_VALUE, true, false))) {
+            operator.addInput(input.getFirst());
+            assertThat(((InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder()).getFusedBatches()).isEmpty();
+        }
+    }
+
+    private static AggregatorFactory fusedAggregation(String name, Type argumentType, int channel)
+    {
+        return FUNCTION_RESOLUTION.getAggregateFunction(name, fromTypes(argumentType))
+                .createAggregatorFactory(SINGLE, ImmutableList.of(channel), OptionalInt.empty());
+    }
+
+    // key, bigint, double, boolean, varchar, filter, and real columns
+    private static Page fusedAggregationPage(int positionCount, int groupCount, int seed, boolean filter)
+    {
+        PageBuilder pageBuilder = new PageBuilder(ImmutableList.of(BIGINT, BIGINT, DOUBLE, BOOLEAN, VARCHAR, BOOLEAN, REAL));
+        for (int position = 0; position < positionCount; position++) {
+            int row = position * 7_919 + seed;
+            pageBuilder.declarePosition();
+            BIGINT.writeLong(pageBuilder.getBlockBuilder(0), (position + seed * 997L) % groupCount);
+            if (row % 7 == 0) {
+                pageBuilder.getBlockBuilder(1).appendNull();
+            }
+            else {
+                BIGINT.writeLong(pageBuilder.getBlockBuilder(1), row % 1_000 - 500);
+            }
+            DOUBLE.writeDouble(pageBuilder.getBlockBuilder(2), (row % 997) * 0.5);
+            BOOLEAN.writeBoolean(pageBuilder.getBlockBuilder(3), row % 3 == 0);
+            VARCHAR.writeSlice(pageBuilder.getBlockBuilder(4), utf8Slice("value-" + row % 100));
+            BOOLEAN.writeBoolean(pageBuilder.getBlockBuilder(5), filter && row % 2 == 0);
+            REAL.writeFloat(pageBuilder.getBlockBuilder(6), (row % 991) * 0.25f);
+        }
+        return pageBuilder.build();
+    }
+
+    @Test
     public void testAdaptivePartialAggregation()
     {
         List<Integer> hashChannels = Ints.asList(0);
@@ -1357,6 +1486,7 @@ public class TestHashAggregationOperator
                 100,
                 Optional.of(maxPartialMemory), // this setting makes operator to flush after each page
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 // 1 byte maxPartialMemory causes adaptive partial aggregation to be triggered after each page flush
                 Optional.of(partialAggregationController));
 
@@ -1437,6 +1567,7 @@ public class TestHashAggregationOperator
                 10,
                 Optional.of(DataSize.of(16, MEGABYTE)), // this setting makes operator to flush only after all pages
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 // 1 byte maxPartialMemory causes adaptive partial aggregation to be triggered after each page flush
                 Optional.of(partialAggregationController));
 
@@ -1510,6 +1641,7 @@ public class TestHashAggregationOperator
                         succinctBytes(memoryLimitForMergeWithMemory),
                         spillerFactory,
                         hashStrategyCompiler,
+                        fusedAggregationCompiler,
                         Optional.empty(),
                         DEFAULT_GRANULARITY);
 
@@ -1576,6 +1708,7 @@ public class TestHashAggregationOperator
                 DataSize.ofBytes(memoryLimitForMergeWithMemory),
                 slowSpillerFactory,
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty(),
                 DEFAULT_GRANULARITY);
 
@@ -1698,8 +1831,14 @@ public class TestHashAggregationOperator
 
     private DriverContext createDriverContext(long memoryLimit, boolean flatAggregationState)
     {
+        return createDriverContext(memoryLimit, flatAggregationState, true);
+    }
+
+    private DriverContext createDriverContext(long memoryLimit, boolean flatAggregationState, boolean fusedAggregationUpdate)
+    {
         Session session = Session.builder(TEST_SESSION)
                 .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, Boolean.toString(flatAggregationState))
+                .setSystemProperty(FUSED_AGGREGATION_UPDATE_ENABLED, Boolean.toString(fusedAggregationUpdate))
                 .build();
         return createDriverContext(memoryLimit, session);
     }
@@ -1735,6 +1874,7 @@ public class TestHashAggregationOperator
                 expectedGroups,
                 Optional.empty(),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 Optional.empty());
     }
 

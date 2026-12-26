@@ -73,6 +73,7 @@ public class SpillableHashAggregationBuilder
     private Optional<MergeHashSort> mergeHashSort = Optional.empty();
     private ListenableFuture<DataSize> spillInProgress = immediateFuture(DataSize.ofBytes(0L));
     private final FlatHashStrategyCompiler hashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final AggregationMetrics aggregationMetrics;
 
     // todo get rid of that and only use revocable memory
@@ -92,6 +93,7 @@ public class SpillableHashAggregationBuilder
             DataSize memoryLimitForMergeWithMemory,
             SpillerFactory spillerFactory,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             AggregationMetrics aggregationMetrics,
             long memorySyncThreshold)
     {
@@ -107,6 +109,7 @@ public class SpillableHashAggregationBuilder
         this.memoryLimitForMergeWithMemory = memoryLimitForMergeWithMemory.toBytes();
         this.spillerFactory = spillerFactory;
         this.hashStrategyCompiler = hashStrategyCompiler;
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
 
         rebuildHashAggregationBuilder();
@@ -328,6 +331,7 @@ public class SpillableHashAggregationBuilder
                 memoryLimitForMerge,
                 hashAggregationBuilder.getKeyChannels(),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 aggregationMetrics));
 
         return merger.get().buildResult();
@@ -349,6 +353,7 @@ public class SpillableHashAggregationBuilder
                 operatorContext,
                 Optional.of(DataSize.succinctBytes(0)),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 () -> {
                     updateMemory();
                     // TODO: Support GroupByHash yielding in spillable hash aggregation (https://github.com/trinodb/trino/issues/460)

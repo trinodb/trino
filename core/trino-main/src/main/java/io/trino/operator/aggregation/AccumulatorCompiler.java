@@ -30,6 +30,7 @@ import io.airlift.slice.Slice;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.UpdateMemory;
+import io.trino.operator.aggregation.AccumulatorFactory.RawInputFunction;
 import io.trino.operator.aggregation.state.CentralMomentsState;
 import io.trino.operator.aggregation.state.CompactableGroupedState;
 import io.trino.operator.aggregation.state.CorrelationState;
@@ -189,11 +190,18 @@ public final class AccumulatorCompiler
         Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor = generateAggregationMaskBuilder(
                 nonNullArguments.stream().mapToInt(Integer::intValue).toArray());
 
+        // the lambdas are supplied to each accumulator, so the input function alone cannot add input
+        Optional<RawInputFunction> rawInputFunction = Optional.empty();
+        if (implementation.getLambdaInterfaces().isEmpty()) {
+            rawInputFunction = Optional.of(new RawInputFunction(boundSignature.toString(), implementation.getInputFunction()));
+        }
+
         return new CompiledAccumulatorFactory(
                 accumulatorConstructor,
                 groupedAccumulatorConstructor,
                 groupedAccumulatorWithStatesConstructor,
                 implementation.getAccumulatorStateDescriptors(),
+                rawInputFunction,
                 implementation.getLambdaInterfaces(),
                 maskBuilderConstructor);
     }

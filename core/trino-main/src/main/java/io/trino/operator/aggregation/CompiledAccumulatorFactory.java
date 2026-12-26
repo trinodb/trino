@@ -34,6 +34,7 @@ public class CompiledAccumulatorFactory
     // generated on first use, as only hash aggregations that store their states flat need it
     private final Supplier<Constructor<? extends GroupedAccumulator>> groupedAccumulatorWithStatesConstructor;
     private final List<AccumulatorStateDescriptor<?>> stateDescriptors;
+    private final Optional<RawInputFunction> rawInputFunction;
     private final List<Class<?>> lambdaInterfaces;
     private final Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor;
 
@@ -42,6 +43,7 @@ public class CompiledAccumulatorFactory
             Constructor<? extends GroupedAccumulator> groupedAccumulatorConstructor,
             Supplier<Constructor<? extends GroupedAccumulator>> groupedAccumulatorWithStatesConstructor,
             List<AccumulatorStateDescriptor<?>> stateDescriptors,
+            Optional<RawInputFunction> rawInputFunction,
             List<Class<?>> lambdaInterfaces,
             Constructor<? extends AggregationMaskBuilder> maskBuilderConstructor)
     {
@@ -50,6 +52,7 @@ public class CompiledAccumulatorFactory
         requireNonNull(groupedAccumulatorWithStatesConstructor, "groupedAccumulatorWithStatesConstructor is null");
         this.groupedAccumulatorWithStatesConstructor = Suppliers.memoize(groupedAccumulatorWithStatesConstructor::get);
         this.stateDescriptors = ImmutableList.copyOf(requireNonNull(stateDescriptors, "stateDescriptors is null"));
+        this.rawInputFunction = requireNonNull(rawInputFunction, "rawInputFunction is null");
         this.lambdaInterfaces = ImmutableList.copyOf(requireNonNull(lambdaInterfaces, "lambdaInterfaces is null"));
         this.maskBuilderConstructor = requireNonNull(maskBuilderConstructor, "maskBuilderConstructor is null");
     }
@@ -120,6 +123,12 @@ public class CompiledAccumulatorFactory
         catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
+    }
+
+    @Override
+    public Optional<RawInputFunction> getRawInputFunction()
+    {
+        return rawInputFunction;
     }
 
     @Override

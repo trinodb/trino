@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Ints;
 import io.airlift.units.DataSize;
 import io.trino.Session;
@@ -23,11 +24,16 @@ import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
+import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.operator.aggregation.state.FlatAggregationStateLayout;
 import io.trino.operator.aggregation.state.FlatStateFactory;
 import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
@@ -48,6 +54,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
@@ -58,9 +65,11 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
+import static io.trino.SystemSessionProperties.FUSED_AGGREGATION_UPDATE_ENABLED;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.OperatorAssertion.toPages;
 import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.MAX_CACHED_STATE_ROWS_BYTES;
@@ -100,6 +109,8 @@ public class TestHashAggregationOperatorFlatState
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
 
     private static final int ORACLE_ITERATIONS = 40;
+    // their states are InOut, so hash aggregation never fuses their updates
+    private static final Set<String> IN_OUT_AGGREGATIONS = ImmutableSet.of("min", "max", "min_by", "max_by", "arbitrary");
     // the value columns of the flat state oracle, after the group keys and before the two mask columns
     private static final int ORACLE_BIGINT = 0;
     private static final int ORACLE_DOUBLE = 1;
@@ -120,6 +131,7 @@ public class TestHashAggregationOperatorFlatState
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
     private final ScheduledExecutorService scheduledExecutor = newScheduledThreadPool(2, daemonThreadsNamed(getClass().getSimpleName() + "-scheduledExecutor-%s"));
     private final FlatHashStrategyCompiler hashStrategyCompiler = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators()));
+    private final FusedAggregationCompiler fusedAggregationCompiler = new FusedAggregationCompiler();
 
     @AfterAll
     public void tearDown()
@@ -128,25 +140,81 @@ public class TestHashAggregationOperatorFlatState
         scheduledExecutor.shutdownNow();
     }
 
-    // flat aggregation state produces the same rows as per-field state for any mix of
-    // flat and per-field aggregations, group counts, masks, steps, spills, and update strips
+    // every flat aggregation of the oracle's pool fuses exactly when its states are not InOut, including
+    // those of two arguments (corr) and of a long decimal (avg), so no kind silently falls back to
+    // updates of its own
+    @Test
+    public void testFusedAggregationUpdateCoversOraclePool()
+            throws Exception
+    {
+        List<OracleAggregation> flatAggregations = createOracleAggregationPool().stream()
+                .filter(OracleAggregation::flat)
+                .collect(toImmutableList());
+        // the value columns follow one key column
+        List<AggregatorFactory> aggregatorFactories = flatAggregations.stream()
+                .map(aggregation -> aggregation.createAggregatorFactory(
+                        SINGLE,
+                        aggregation.arguments().stream().map(argument -> 1 + argument).collect(toImmutableList()),
+                        OptionalInt.empty()))
+                .collect(toImmutableList());
+        HashAggregationOperatorFactory operatorFactory = new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ImmutableList.of(),
+                SINGLE,
+                aggregatorFactories,
+                OptionalInt.empty(),
+                100,
+                Optional.of(DataSize.of(16, MEGABYTE)),
+                hashStrategyCompiler,
+                fusedAggregationCompiler,
+                Optional.empty());
+
+        Block[] blocks = new Block[1 + ORACLE_VALUE_TYPES.size()];
+        blocks[0] = RunLengthEncodedBlock.create(BIGINT, 1L, 1);
+        for (int channel = 1; channel < blocks.length; channel++) {
+            blocks[channel] = RunLengthEncodedBlock.create(ORACLE_VALUE_TYPES.get(channel - 1), null, 1);
+        }
+        try (Operator operator = operatorFactory.createOperator(createDriverContext(Integer.MAX_VALUE, true, true))) {
+            operator.addInput(new Page(1, blocks));
+            InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder();
+            assertThat(aggregationBuilder.getFusedBatches().stream().flatMap(List::stream).sorted())
+                    .as("fused aggregations of %s", flatAggregations)
+                    .containsExactlyElementsOf(IntStream.range(0, flatAggregations.size())
+                            .filter(index -> flatAggregations.get(index).fuses())
+                            .boxed()
+                            .toList());
+        }
+    }
+
+    // flat aggregation state, updated per aggregation or fused, produces the same rows as per-field
+    // state for any mix of flat and per-field aggregations, group counts, masks, value encodings,
+    // steps, spills, and update strips
     @Test
     public void testFlatAggregationStateMatchesPerField()
     {
         List<OracleAggregation> pool = createOracleAggregationPool();
         int flatSpills = 0;
         int flatStrips = 0;
+        int fusedUpdates = 0;
         for (int seed = 0; seed < ORACLE_ITERATIONS; seed++) {
             OracleCase oracleCase = OracleCase.draw(new Random(seed), pool);
             String description = "seed %s: %s".formatted(seed, oracleCase);
             try {
                 List<Page> input = oracleCase.createInput();
-                List<List<Object>> perField = runOracleCase(oracleCase, input, false, new DummySpillerFactory());
+                List<List<Object>> perField = runOracleCase(oracleCase, input, false, false, new DummySpillerFactory());
                 DummySpillerFactory flatSpillerFactory = new DummySpillerFactory();
-                List<List<Object>> flat = runOracleCase(oracleCase, input, true, flatSpillerFactory);
+                List<List<Object>> flat = runOracleCase(oracleCase, input, true, false, flatSpillerFactory);
                 assertEqualsIgnoreOrder(flat, perField);
-                // count only spills of flat state: flat rows are built only for two or more flat aggregations
-                if (flatSpillerFactory.getSpillsCount() > 0 && oracleCase.aggregations().stream().filter(OracleAggregation::flat).count() >= 2) {
+                List<List<Object>> fused = runOracleCase(oracleCase, input, true, true, new DummySpillerFactory());
+                assertEqualsIgnoreOrder(fused, perField);
+                if (oracleCase.fusesFlatStateUpdates()) {
+                    fusedUpdates++;
+                }
+                // count only spills of flat state
+                if (flatSpillerFactory.getSpillsCount() > 0 && oracleCase.sharesFlatRows()) {
                     flatSpills++;
                 }
                 if (oracleCase.updatesFlatStateInStrips()) {
@@ -159,9 +227,15 @@ public class TestHashAggregationOperatorFlatState
         }
         assertThat(flatSpills).as("iterations that spill flat state").isGreaterThanOrEqualTo(ORACLE_ITERATIONS / 10);
         assertThat(flatStrips).as("iterations that update flat state in strips").isGreaterThanOrEqualTo(ORACLE_ITERATIONS / 10);
+        assertThat(fusedUpdates).as("iterations that fuse flat state updates").isGreaterThanOrEqualTo(ORACLE_ITERATIONS / 4);
     }
 
-    private List<List<Object>> runOracleCase(OracleCase oracleCase, List<Page> input, boolean flatAggregationState, DummySpillerFactory spillerFactory)
+    private List<List<Object>> runOracleCase(
+            OracleCase oracleCase,
+            List<Page> input,
+            boolean flatAggregationState,
+            boolean fusedAggregationUpdate,
+            DummySpillerFactory spillerFactory)
     {
         int keyCount = oracleCase.keyTypes().size();
         List<Integer> keyChannels = IntStream.range(0, keyCount).boxed().collect(toImmutableList());
@@ -204,9 +278,10 @@ public class TestHashAggregationOperatorFlatState
                     succinctBytes(oracleCase.spill().memoryLimitForMergeWithMemory()),
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     Optional.empty(),
                     DEFAULT_GRANULARITY);
-            DriverContext driverContext = createDriverContext(spills ? oracleCase.spill().memoryLimitForMerge() : Integer.MAX_VALUE, flatAggregationState);
+            DriverContext driverContext = createDriverContext(spills ? oracleCase.spill().memoryLimitForMerge() : Integer.MAX_VALUE, flatAggregationState, fusedAggregationUpdate);
             pages = toPages(operatorFactory, driverContext, pages, !spills || oracleCase.spill().revokeMemoryWhenAddingPages());
         }
 
@@ -307,10 +382,11 @@ public class TestHashAggregationOperatorFlatState
         return new OracleAggregation(name, function, argumentList, kind, flat);
     }
 
-    private DriverContext createDriverContext(long memoryLimit, boolean flatAggregationState)
+    private DriverContext createDriverContext(long memoryLimit, boolean flatAggregationState, boolean fusedAggregationUpdate)
     {
         Session session = Session.builder(TEST_SESSION)
                 .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, Boolean.toString(flatAggregationState))
+                .setSystemProperty(FUSED_AGGREGATION_UPDATE_ENABLED, Boolean.toString(fusedAggregationUpdate))
                 .build();
         return TestingTaskContext.builder(executor, scheduledExecutor, session)
                 .setMemoryPoolSize(succinctBytes(memoryLimit))
@@ -357,6 +433,12 @@ public class TestHashAggregationOperatorFlatState
         boolean spillable()
         {
             return kind == OracleAggregationKind.PLAIN;
+        }
+
+        // hash aggregation fuses the updates of flat states, unless they are InOut
+        boolean fuses()
+        {
+            return flat && !IN_OUT_AGGREGATIONS.contains(name);
         }
 
         @Override
@@ -457,12 +539,26 @@ public class TestHashAggregationOperatorFlatState
                     random.nextLong());
         }
 
+        // flat rows are built only for two or more flat aggregations
+        boolean sharesFlatRows()
+        {
+            return aggregations.stream().filter(OracleAggregation::flat).count() >= 2;
+        }
+
+        // two or more aggregations fuse their updates, and the flat rows of every group fit in cache
+        boolean fusesFlatStateUpdates()
+        {
+            return aggregations.stream().filter(OracleAggregation::fuses).count() >= 2 && flatStateRowsBytes() <= MAX_CACHED_STATE_ROWS_BYTES;
+        }
+
         // the flat rows of every group outgrow the cache, and each input page spans several strips
         boolean updatesFlatStateInStrips()
         {
-            if (aggregations.stream().filter(OracleAggregation::flat).count() < 2) {
-                return false;
-            }
+            return sharesFlatRows() && flatStateRowsBytes() > MAX_CACHED_STATE_ROWS_BYTES && rowCount / pageCount > STATE_ROWS_STRIP_POSITIONS;
+        }
+
+        private long flatStateRowsBytes()
+        {
             List<FlatStateFactory<?>> flatStateFactories = aggregations.stream()
                     .map(aggregation -> aggregation.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()).getFlatStateFactories())
                     .flatMap(Optional::stream)
@@ -470,12 +566,13 @@ public class TestHashAggregationOperatorFlatState
                     .collect(toImmutableList());
             FlatStateRows rows = FlatAggregationStateLayout.create(flatStateFactories).orElseThrow().createRows();
             rows.ensureCapacity(groupCount);
-            return rows.getRetainedSizeInBytes() > MAX_CACHED_STATE_ROWS_BYTES && rowCount / pageCount > STATE_ROWS_STRIP_POSITIONS;
+            return rows.getRetainedSizeInBytes();
         }
 
         List<Page> createInput()
         {
             Random random = new Random(inputSeed);
+            Random encodings = new Random(~inputSeed);
             List<Type> types = ImmutableList.<Type>builder()
                     .addAll(keyTypes)
                     .addAll(ORACLE_VALUE_TYPES)
@@ -536,14 +633,33 @@ public class TestHashAggregationOperatorFlatState
                     writeNativeValue(BOOLEAN, pageBuilder.getBlockBuilder(channel++), isNull ? null : maskValue);
                 }
                 if (pageBuilder.getPositionCount() == rowsPerPage) {
-                    pages.add(pageBuilder.build());
+                    pages.add(encodeValues(pageBuilder.build(), encodings));
                     pageBuilder.reset();
                 }
             }
             if (!pageBuilder.isEmpty()) {
-                pages.add(pageBuilder.build());
+                pages.add(encodeValues(pageBuilder.build(), encodings));
             }
             return pages.build();
+        }
+
+        // a value column may arrive as a dictionary or run-length encoded block
+        private Page encodeValues(Page page, Random random)
+        {
+            int positionCount = page.getPositionCount();
+            Block[] blocks = new Block[page.getChannelCount()];
+            for (int channel = 0; channel < blocks.length; channel++) {
+                Block block = page.getBlock(channel);
+                if (channel >= keyTypes.size() && channel < keyTypes.size() + ORACLE_VALUE_TYPES.size()) {
+                    block = switch (random.nextInt(4)) {
+                        case 0 -> DictionaryBlock.create(positionCount, block, random.ints(positionCount, 0, positionCount).toArray());
+                        case 1 -> RunLengthEncodedBlock.create(block.getSingleValueBlock(random.nextInt(positionCount)), positionCount);
+                        default -> block;
+                    };
+                }
+                blocks[channel] = block;
+            }
+            return new Page(positionCount, blocks);
         }
 
         @Override
