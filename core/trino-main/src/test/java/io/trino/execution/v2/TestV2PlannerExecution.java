@@ -73,6 +73,7 @@ import java.util.Optional;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.ENABLE_INTERMEDIATE_AGGREGATIONS;
+import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.PREFER_PARTIAL_AGGREGATION;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.connector.MockConnector.MockConnectorSplit.MOCK_CONNECTOR_SPLIT;
@@ -80,6 +81,8 @@ import static io.trino.execution.TestingV2Tasks.assertCompleted;
 import static io.trino.execution.TestingV2Tasks.spans;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.SqlDecimal.decimal;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
@@ -319,6 +322,67 @@ final class TestV2PlannerExecution
         assertEventually(() -> assertThat(spans(runner, query, "task"))
                 .filteredOn(span -> task.taskStatus().taskId().toString().equals(span.getAttributes().get(TASK_ID)))
                 .singleElement().satisfies(span -> assertThat(span.getAttributes().get(EXECUTION_ENGINE)).isEqualTo("v2")));
+    }
+
+    @Test
+    void testSingleAggregationOnJoinProbe()
+    {
+        Session stock = Session.builder(TEST_SESSION)
+                .setSystemProperty(V2_EXECUTION_ENABLED, "false")
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "PARTITIONED")
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .build();
+        Session v2 = Session.builder(stock).setSystemProperty(V2_EXECUTION_ENABLED, "true").build();
+        String catalog = LineitemLayout.NO_SPLIT_GUARANTEE.catalog();
+        // TPC-H Q03
+        String sql =
+                """
+                SELECT l.orderkey, sum(l.extendedprice * (1 - l.discount)) AS revenue, o.orderdate, o.shippriority
+                FROM %s.tiny.customer c, %s.tiny.orders o, %s.tiny.lineitem l
+                WHERE c.mktsegment = 'BUILDING'
+                  AND c.custkey = o.custkey
+                  AND l.orderkey = o.orderkey
+                  AND o.orderdate < DATE '1995-03-15'
+                  AND l.shipdate > DATE '1995-03-15'
+                GROUP BY l.orderkey, o.orderdate, o.shippriority
+                ORDER BY revenue DESC, o.orderdate
+                LIMIT 10
+                """.formatted(catalog, catalog, catalog);
+        var control = runner.executeWithPlan(stock, sql);
+        var stockTasks = assertCompleted(runner, control.queryId());
+        var query = runner.executeWithPlan(v2, sql);
+        var tasks = assertCompleted(runner, query.queryId());
+        assertThat(query.result().getMaterializedRows()).isEqualTo(control.result().getMaterializedRows())
+                .extracting(row -> row.getField(0))
+                .containsExactly(47714L, 22276L, 32965L, 21956L, 1637L, 10916L, 30497L, 450L, 47204L, 9696L);
+        assertThat(query.result().getMaterializedRows().getFirst().getField(1)).isEqualTo(decimal("267010.5894", createDecimalType(38, 4)));
+        var drivers = tasks.stream().map(task -> task.stats().totalDrivers()).toList();
+        assertEqualsIgnoreOrder(drivers, stockTasks.stream().map(task -> task.stats().totalDrivers()).toList());
+
+        var info = runner.getCoordinator().getQueryManager().getFullQueryInfo(query.queryId());
+        var plan = getOnlyElement(StagesInfo.getAllStages(info.getStages()).stream()
+                .map(stage -> stage.plan())
+                .filter(fragment -> PlanNodeSearcher.searchFrom(fragment.getRoot()).where(AggregationNode.class::isInstance).matches())
+                .toList());
+        var nodes = PlanNodeSearcher.searchFrom(plan.getRoot()).where(AggregationNode.class::isInstance).findAll().stream().map(AggregationNode.class::cast).toList();
+        var scan = (TableScanNode) PlanNodeSearcher.searchFrom(plan.getRoot()).where(TableScanNode.class::isInstance).findOnlyElement();
+        assertThat(plan.getPartitionedSources()).containsExactly(scan.getId());
+        assertThat(scan.isUseConnectorNodePartitioning()).isTrue();
+        assertThat(plan.getPartitioning().getCatalogHandle()).isPresent();
+        var join = (JoinNode) PlanNodeSearcher.searchFrom(plan.getRoot()).where(JoinNode.class::isInstance).findOnlyElement();
+        assertThat(join.getCriteria()).hasSize(1);
+        // Same connector distribution, but the coordinator kept the local hash exchange.
+        assertThat(nodes).extracting(AggregationNode::getStep).containsExactly(FINAL, PARTIAL);
+        var exchange = (ExchangeNode) nodes.getFirst().getSource();
+        assertThat(exchange.getScope()).isEqualTo(ExchangeNode.Scope.LOCAL);
+        assertThat(exchange.getPartitioningScheme().getPartitioning()).isEqualTo(Partitioning.create(FIXED_HASH_DISTRIBUTION, nodes.getFirst().getGroupingKeys()));
+        assertThat(getOnlyElement(exchange.getSources())).isSameAs(join);
+        assertThat(join.getLeft()).isSameAs(nodes.getLast());
+        // The join stages its build from the local hash exchange, and its grouped probe scan waits for it
+        assertThat(join.getRight()).isInstanceOfSatisfying(ExchangeNode.class, build -> assertThat(build.getScope()).isEqualTo(ExchangeNode.Scope.LOCAL));
+        assertEventually(() -> assertThat(spans(runner, query, "task"))
+                .isNotEmpty()
+                .allSatisfy(task -> assertThat(task.getAttributes().get(EXECUTION_ENGINE)).isEqualTo("v2")));
     }
 
     @Test

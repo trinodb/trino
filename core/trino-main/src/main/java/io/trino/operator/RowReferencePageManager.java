@@ -28,6 +28,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static java.util.Objects.requireNonNull;
 
 /**
  * Page buffering manager that enables access to individual rows via stable row IDs. This allows computation to be
@@ -55,6 +56,20 @@ public final class RowReferencePageManager
 
     public LoadCursor add(Page page, int startingPosition)
     {
+        return add(page, startingPosition, null);
+    }
+
+    /**
+     * Register a page that the caller reuses once the cursor closes. Closing the cursor replaces the page with a
+     * detached copy of the referenced rows, and drops a page without any before it is copied.
+     */
+    public LoadCursor addBorrowed(Page page, int startingPosition, PageDetacher detacher)
+    {
+        return add(page, startingPosition, requireNonNull(detacher, "detacher is null"));
+    }
+
+    private LoadCursor add(Page page, int startingPosition, @Nullable PageDetacher detacher)
+    {
         checkState(currentCursor == null, "Cursor still active");
         checkArgument(startingPosition >= 0 && startingPosition <= page.getPositionCount(), "invalid startingPosition: %s", startingPosition);
 
@@ -65,6 +80,9 @@ public final class RowReferencePageManager
             // Initiate additional actions on close
             checkState(currentCursor != null);
             pageAccounting.unlockPage();
+            if (detacher != null) {
+                pageAccounting.detach(detacher);
+            }
             // Account for page size after lazy loading (which can change the page size)
             pageBytes += pageAccounting.sizeOf();
             currentCursor = null;
@@ -153,6 +171,15 @@ public final class RowReferencePageManager
                 + pages.sizeOf()
                 + rowIdBuffer.sizeOf()
                 + compactionCandidates.sizeOf();
+    }
+
+    /**
+     * Copies positions of a borrowed page into storage the manager can keep after the caller reuses the page.
+     */
+    @FunctionalInterface
+    public interface PageDetacher
+    {
+        Page copyPositions(int[] positions);
     }
 
     /**
@@ -342,7 +369,23 @@ public final class RowReferencePageManager
                 }
                 return;
             }
+            keepActivePositions(positions -> page.copyPositions(positions, 0, positions.length));
+        }
 
+        /**
+         * Replaces a borrowed page with a detached copy of its referenced positions, even if it is dense. A page
+         * without any is left for pruning, so it is never copied.
+         */
+        public void detach(PageDetacher detacher)
+        {
+            checkState(!lockedPage, "Should not detach a page while it is locked");
+            if (activePositions > 0) {
+                keepActivePositions(detacher);
+            }
+        }
+
+        private void keepActivePositions(PageDetacher copier)
+        {
             int newIndex = 0;
             int[] positionsToKeep = new int[activePositions];
             long[] newRowIds = new long[activePositions];
@@ -353,12 +396,13 @@ public final class RowReferencePageManager
                 newIndex += rowId == RowIdBuffer.UNKNOWN_ID ? 0 : 1;
             }
             verify(newIndex == activePositions);
+            // Copy before remapping, so row IDs stay valid if the copy fails
+            Page kept = copier.copyPositions(positionsToKeep);
             for (int i = 0; i < newRowIds.length; i++) {
                 rowIdBuffer.setPosition(newRowIds[i], i);
             }
 
-            // Compact page
-            page = page.copyPositions(positionsToKeep, 0, positionsToKeep.length);
+            page = kept;
             rowIds = newRowIds;
             compacted = true;
         }
