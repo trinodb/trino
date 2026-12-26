@@ -41,6 +41,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.stream.IntStream;
 
+import static com.google.common.base.Strings.padStart;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
@@ -483,12 +484,14 @@ final class TestJoinRowFormat
     void testOverflowTiledWritesAcrossChunksAndJumboEntries(boolean widePointer)
     {
         // > 2 tiles (TILE_ROWS = 128) with inline VARCHAR filter, mixed overflow types, dictionary
-        // blocks, NULLs, chunk boundaries mid-tile, and a jumbo entry (> MAX_CHUNK_SIZE)
+        // blocks, NULLs, chunk boundaries mid-tile, and a jumbo entry (> MAX_CHUNK_SIZE). Every tile of the first
+        // overflow VARCHAR, which is output twice, is too large to stage. The second one, read after it, has a
+        // mixed tile, one with exactly as many bytes as can be staged, and one of only NULLs.
         int rowCount = 300;
-        List<Type> buildTypes = List.of(BIGINT, VARCHAR, BIGINT, INTEGER, DOUBLE, VARCHAR);
+        List<Type> buildTypes = List.of(BIGINT, VARCHAR, BIGINT, INTEGER, DOUBLE, VARCHAR, VARCHAR);
         List<Integer> keyChannels = List.of(0);
         List<Integer> filterChannels = List.of(1);
-        List<Integer> outputChannels = List.of(0, 1, 2, 3, 4, 5);
+        List<Integer> outputChannels = List.of(0, 1, 2, 3, 4, 5, 6, 5);
 
         JoinRowFormat format = new JoinRowFormat(STRATEGY_COMPILER, buildTypes, keyChannels, filterChannels, outputChannels, true, widePointer);
         assertThat(format.overflow()).isTrue();
@@ -508,6 +511,7 @@ final class TestJoinRowFormat
         VARCHAR.writeSlice(outDictValues, Slices.utf8Slice(jumboPayload));
         outDictValues.appendNull();
         int[] dictIds = new int[rowCount];
+        List<String> outStrings = new ArrayList<>();
 
         for (int r = 0; r < rowCount; r++) {
             BIGINT.writeLong(keyBuilder, r * 3L);
@@ -545,9 +549,18 @@ final class TestJoinRowFormat
             else {
                 dictIds[r] = 2; // medium payload forcing chunk splits mid-tile
             }
+            if (r >= 2 * JoinRowFormat.TILE_ROWS || (r < JoinRowFormat.TILE_ROWS && r % 5 == 0)) {
+                outStrings.add(null);
+            }
+            else if (r >= JoinRowFormat.TILE_ROWS) {
+                outStrings.add(padStart("" + r, JoinRowFormat.MAX_STAGED_BYTES / JoinRowFormat.TILE_ROWS, '0'));
+            }
+            else {
+                outStrings.add(r % 7 == 0 ? "" : "payload-" + r);
+            }
         }
         Block outVarcharBlock = DictionaryBlock.create(rowCount, outDictValues.build(), dictIds);
-        Page page = new Page(keyBuilder.build(), filterBuilder.build(), outBigintBuilder.build(), outIntBuilder.build(), outDoubleBuilder.build(), outVarcharBlock);
+        Page page = new Page(keyBuilder.build(), filterBuilder.build(), outBigintBuilder.build(), outIntBuilder.build(), outDoubleBuilder.build(), outVarcharBlock, createStringsBlock(outStrings));
 
         StagingScratch scratch = new StagingScratch();
         FixedSizeRecords records = new FixedSizeRecords(format.recordSize(), rowCount);

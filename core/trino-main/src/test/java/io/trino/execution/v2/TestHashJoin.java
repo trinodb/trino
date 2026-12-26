@@ -7250,6 +7250,35 @@ final class TestHashJoin
             varcharVarOutTable.release();
         }
 
+        // VARCHAR key in the output, where a probe row without a match has no record to read the key from
+        var varcharKeyOutBuilder = new UnchainedJoinTable.Builder(
+                STRATEGY_COMPILER,
+                ImmutableList.of(VARCHAR, VARCHAR),
+                ImmutableList.of(0),
+                ImmutableList.of(),
+                ImmutableList.of(0, 1),
+                0,
+                0,
+                0);
+        varcharKeyOutBuilder.addPage(new Page(createStringsBlock("k1", "key-2", "key-3"), createStringsBlock(wide, "", null)));
+        UnchainedJoinTable varcharKeyOutTable = varcharKeyOutBuilder.build(false);
+        try {
+            HashJoinTables t = createTables(new UnchainedJoinTable[] {varcharKeyOutTable}, null, 0, 2);
+            assertThat(t.usesSharedGather()).isTrue();
+            long[] r = new long[4];
+            t.lookup(new Block[] {createStringsBlock("key-3", "missing", "k1", "key-2")}, 4, r, new LookupScratch(1));
+            PageBuilder out = new PageBuilder(ImmutableList.of(VARCHAR, VARCHAR));
+            t.appendOutput(r, 0, 4, blockBuilders(out, 2), new GatherScratch());
+            out.declarePositions(4);
+            assertPageEquals(
+                    ImmutableList.of(VARCHAR, VARCHAR),
+                    out.build(),
+                    new Page(createStringsBlock("key-3", null, "k1", "key-2"), createStringsBlock(null, null, wide, "")));
+        }
+        finally {
+            varcharKeyOutTable.release();
+        }
+
         // High-chunk packed pointers (chunkIndex >= 4,096 have bit 31 set, so valid packed pointers are negative)
         int highChunkUnits = 4_097;
         List<UnchainedJoinTable.StagedRows> stagedUnits = new ArrayList<>(highChunkUnits);

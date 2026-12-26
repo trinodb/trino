@@ -1631,7 +1631,7 @@ final class TestUnchainedJoinTable
                 source.indexCapacity(),
                 source.routeBits(),
                 trackMatches);
-        // fromRecords only allocates, so what the table retains is its peak
+        // fromRecords frees nothing but the scratch for its filter pages, so what the table retains is otherwise its peak
         assertThat(reloaded.retainedSizeInBytes()).isLessThanOrEqualTo(before + additionalBound);
         return reloaded;
     }
@@ -2637,7 +2637,8 @@ final class TestUnchainedJoinTable
                         .hasMessage("Join segment is sorted on channel 1, not -1");
                 long bound = header.allocatedBytes() + UnchainedJoinTable.fromRecordsAdditionalBytes(header, true, true);
                 reloaded = JoinSlabRunCodec.readFinalized(reader, header, inMemory.format(), 0, true, 1, TYPE_OPERATORS);
-                // the reload goes through fromRecords, which only allocates, so what the table retains is its peak
+                // the reload goes through fromRecords, which frees nothing but the scratch for its filter pages, so what the
+                // table retains is otherwise its peak
                 assertThat(reloaded.retainedSizeInBytes()).isLessThanOrEqualTo(bound);
             }
             assertSortedTable(reloaded, sortCase, keys, ranks, rowIds);

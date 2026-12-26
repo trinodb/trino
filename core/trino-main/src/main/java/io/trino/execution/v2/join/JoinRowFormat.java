@@ -13,9 +13,11 @@
  */
 package io.trino.execution.v2.join;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.operator.FixedSizeRecords;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.FlatJoinKeyStrategy;
@@ -52,6 +54,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
 import java.util.Set;
 import java.util.stream.IntStream;
 
@@ -63,6 +66,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfBooleanArray;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.SizeOf.sizeOfLongArray;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.execution.v2.join.JoinVariableWidthData.PACKED_OFFSET_BITS;
 import static io.trino.execution.v2.join.JoinVariableWidthData.PACKED_POINTER_SIZE;
@@ -75,6 +79,8 @@ import static io.trino.execution.v2.join.JoinVariableWidthData.writePointer;
 import static io.trino.execution.v2.join.UnchainedJoinTable.MAX_CHUNK_SIZE;
 import static io.trino.execution.v2.join.UnchainedJoinTable.NO_POINTER;
 import static io.trino.execution.v2.join.UnchainedJoinTable.NO_ROW;
+import static io.trino.spi.block.Bitmap.clear;
+import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -138,6 +144,9 @@ public final class JoinRowFormat
     private static final int MAX_SHORT_FLAT_LENGTH = 3;
     static final int TILE_ROWS = 128;
     private static final int MIN_TILED_OVERFLOW_ROWS = 4;
+    // a tile of a VARCHAR column with more bytes is appended value by value
+    @VisibleForTesting
+    static final int MAX_STAGED_BYTES = 64 * 1024;
 
     // fixed-width key types whose SQL = is byte equality of the flat form; VARCHAR and VARBINARY are too
     private static final Set<Type> RAW_EQUALITY_KEY_TYPES = ImmutableSet.of(BIGINT, INTEGER, SMALLINT, TINYINT, DATE);
@@ -820,9 +829,10 @@ public final class JoinRowFormat
     }
 
     /**
-     * Creates exact-sized {@link BlockBuilder}s for {@code filterChannels} over contiguous build
-     * rows {@code [firstRow, firstRow + rowCount)}, avoiding growth slack for both packed and
-     * non-packed variable-width scalar columns.
+     * Creates {@link BlockBuilder}s for {@code filterChannels} over contiguous build rows
+     * {@code [firstRow, firstRow + rowCount)}, with the byte size of each packed or non-packed variable-width
+     * scalar column as its initial size. A builder still takes 1.5 times its first append when that is larger,
+     * so a first tile with over two thirds of the bytes leaves slack for the caller to trim.
      */
     BlockBuilder[] createFilterBlockBuilders(FixedSizeRecords records, int firstRow, int rowCount)
     {
@@ -2047,7 +2057,8 @@ public final class JoinRowFormat
     }
 
     /**
-     * Per-driver reusable tile buffers for resolved record and overflow pointers across partitions.
+     * Per-driver reusable tile buffers for resolved record and overflow pointers across partitions, and for staged
+     * VARCHAR values.
      */
     public static final class GatherScratch
     {
@@ -2059,6 +2070,13 @@ public final class JoinRowFormat
         final int[] entryOffsets;
         final int[] variableOffsets;
 
+        // one VARCHAR column of a tile, its values back to back
+        final int[] stagedOffsets;
+        final long[] stagedValidity;
+        // allocated for the first staged tile
+        @Nullable
+        private byte[] stagedBytes;
+
         public GatherScratch()
         {
             recordSlabs = new byte[TILE_ROWS][];
@@ -2066,11 +2084,29 @@ public final class JoinRowFormat
             entryChunks = new byte[TILE_ROWS][];
             entryOffsets = new int[TILE_ROWS];
             variableOffsets = new int[TILE_ROWS];
+            stagedOffsets = new int[TILE_ROWS + 1];
+            stagedValidity = new long[wordsForBits(TILE_ROWS)];
         }
 
+        /**
+         * The most a scratch holds, which includes the staged bytes even before they are allocated.
+         */
         public static long retainedSizeInBytes()
         {
-            return INSTANCE_SIZE + 2L * sizeOfObjectArray(TILE_ROWS) + 3L * sizeOfIntArray(TILE_ROWS);
+            return INSTANCE_SIZE
+                    + 2L * sizeOfObjectArray(TILE_ROWS)
+                    + 3L * sizeOfIntArray(TILE_ROWS)
+                    + sizeOfIntArray(TILE_ROWS + 1)
+                    + sizeOfLongArray(wordsForBits(TILE_ROWS))
+                    + sizeOfByteArray(MAX_STAGED_BYTES);
+        }
+
+        byte[] stagedBytes()
+        {
+            if (stagedBytes == null) {
+                stagedBytes = new byte[MAX_STAGED_BYTES];
+            }
+            return stagedBytes;
         }
 
         void clearReferences(int count, boolean clearEntries)
@@ -2607,6 +2643,10 @@ public final class JoinRowFormat
                 continue;
             }
             if (kind == ColumnKind.VARCHAR) {
+                if (stageVarcharTile(nullOffset, nullBit, valueOffset, scratch, tileCount)) {
+                    appendStagedTile(scratch, tileCount, targets, targetIndices);
+                    continue;
+                }
                 VariableWidthBlockBuilder builder = (VariableWidthBlockBuilder) targets[targetIndices[0]];
                 int startPosition = builder.getPositionCount();
                 for (int i = 0; i < tileCount; i++) {
@@ -2630,19 +2670,16 @@ public final class JoinRowFormat
                 }
             }
             else {
-                appendResolvedPackedColumn(kind, column, targetIndices, recordSlabs, recordOffsets, entryChunks, variableOffsets, tileCount, targets);
+                appendResolvedPackedColumn(kind, column, targetIndices, recordSlabs, recordOffsets, scratch, tileCount, targets);
             }
         }
     }
 
     private void appendResolvedOverflowColumns(GatherScratch scratch, int tileCount, BlockBuilder[] targets)
     {
-        byte[][] entryChunks = scratch.entryChunks;
-        int[] entryOffsets = scratch.entryOffsets;
-        int[] variableOffsets = scratch.variableOffsets;
         // Region 2 (output-only overflow columns) from overflow entries
         for (int column = inlineColumnCount; column < storedColumnCount; column++) {
-            appendResolvedPackedColumn(columnKinds[column], column, outputTargetsByColumn[column], entryChunks, entryOffsets, entryChunks, variableOffsets, tileCount, targets);
+            appendResolvedPackedColumn(columnKinds[column], column, outputTargetsByColumn[column], scratch.entryChunks, scratch.entryOffsets, scratch, tileCount, targets);
         }
     }
 
@@ -2652,8 +2689,7 @@ public final class JoinRowFormat
             int[] targetIndices,
             byte[][] sources,
             int[] sourceOffsets,
-            byte[][] entryChunks,
-            int[] variableOffsets,
+            GatherScratch scratch,
             int tileCount,
             BlockBuilder[] targets)
     {
@@ -2707,6 +2743,12 @@ public final class JoinRowFormat
                 }
             }
             case PACKED_VARCHAR -> {
+                if (stagePackedVarcharTile(sources, sourceOffsets, nullOffset, nullBit, valueOffset, scratch, tileCount)) {
+                    appendStagedTile(scratch, tileCount, targets, targetIndices);
+                    return;
+                }
+                byte[][] entryChunks = scratch.entryChunks;
+                int[] variableOffsets = scratch.variableOffsets;
                 VariableWidthBlockBuilder builder = (VariableWidthBlockBuilder) targets[targetIndices[0]];
                 int startPosition = builder.getPositionCount();
                 for (int i = 0; i < tileCount; i++) {
@@ -2725,6 +2767,117 @@ public final class JoinRowFormat
                 }
             }
             case VARCHAR, OTHER -> throw new IllegalStateException("columnar gather of " + columnTypes[column]);
+        }
+    }
+
+    /**
+     * Copies one tile of a payload VARCHAR column into the staging arrays of {@code scratch}, and advances its
+     * {@code variableOffsets} past the values. If the values are more than {@link #MAX_STAGED_BYTES}, returns false with
+     * {@code variableOffsets} unchanged.
+     * <p>
+     * All lengths are read before any value is copied, so a cache miss on one row does not hold up the rows after it,
+     * and the builder then checks its space once for the whole tile.
+     */
+    private static boolean stagePackedVarcharTile(
+            byte[][] sources,
+            int[] sourceOffsets,
+            int nullOffset,
+            byte nullBit,
+            int valueOffset,
+            GatherScratch scratch,
+            int tileCount)
+    {
+        int[] stagedOffsets = scratch.stagedOffsets;
+        long[] stagedValidity = scratch.stagedValidity;
+        Arrays.fill(stagedValidity, -1L);
+        long size = 0;
+        for (int i = 0; i < tileCount; i++) {
+            byte[] src = sources[i];
+            int off = sourceOffsets[i];
+            if (src == null || (src[off + nullOffset] & nullBit) != 0) {
+                clear(stagedValidity, 0, i);
+            }
+            else {
+                size += (int) INT_HANDLE.get(src, off + valueOffset);
+            }
+            stagedOffsets[i + 1] = (int) size;
+        }
+        if (size > MAX_STAGED_BYTES) {
+            return false;
+        }
+
+        byte[][] entryChunks = scratch.entryChunks;
+        int[] variableOffsets = scratch.variableOffsets;
+        byte[] stagedBytes = scratch.stagedBytes();
+        for (int i = 0; i < tileCount; i++) {
+            int length = stagedOffsets[i + 1] - stagedOffsets[i];
+            // an unmatched row has no chunk to copy from
+            if (length > 0) {
+                System.arraycopy(entryChunks[i], variableOffsets[i], stagedBytes, stagedOffsets[i], length);
+                variableOffsets[i] += length;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * {@link #stagePackedVarcharTile} for a flat VARCHAR column, whose short values are in the record.
+     */
+    private static boolean stageVarcharTile(int nullOffset, byte nullBit, int valueOffset, GatherScratch scratch, int tileCount)
+    {
+        byte[][] recordSlabs = scratch.recordSlabs;
+        int[] recordOffsets = scratch.recordOffsets;
+        int[] stagedOffsets = scratch.stagedOffsets;
+        long[] stagedValidity = scratch.stagedValidity;
+        Arrays.fill(stagedValidity, -1L);
+        long size = 0;
+        for (int i = 0; i < tileCount; i++) {
+            byte[] slab = recordSlabs[i];
+            int recordOffset = recordOffsets[i];
+            if (slab == null || (slab[recordOffset + nullOffset] & nullBit) != 0) {
+                clear(stagedValidity, 0, i);
+            }
+            else {
+                int length = (int) INT_BE_HANDLE.get(slab, recordOffset + valueOffset);
+                size += length < 0 ? slab[recordOffset + valueOffset] & 0x7F : length;
+            }
+            stagedOffsets[i + 1] = (int) size;
+        }
+        if (size > MAX_STAGED_BYTES) {
+            return false;
+        }
+
+        byte[][] entryChunks = scratch.entryChunks;
+        int[] variableOffsets = scratch.variableOffsets;
+        byte[] stagedBytes = scratch.stagedBytes();
+        for (int i = 0; i < tileCount; i++) {
+            int length = stagedOffsets[i + 1] - stagedOffsets[i];
+            if (length == 0) {
+                continue;
+            }
+            byte[] slab = recordSlabs[i];
+            int valOff = recordOffsets[i] + valueOffset;
+            if (slab[valOff] < 0) {
+                System.arraycopy(slab, valOff + 1, stagedBytes, stagedOffsets[i], length);
+                continue;
+            }
+            System.arraycopy(entryChunks[i], variableOffsets[i], stagedBytes, stagedOffsets[i], length);
+            variableOffsets[i] += length;
+        }
+        return true;
+    }
+
+    // The builders copy the block, so the next column can reuse the staging arrays
+    private static void appendStagedTile(GatherScratch scratch, int tileCount, BlockBuilder[] targets, int[] targetIndices)
+    {
+        int[] stagedOffsets = scratch.stagedOffsets;
+        VariableWidthBlock block = new VariableWidthBlock(
+                tileCount,
+                Slices.wrappedBuffer(scratch.stagedBytes(), 0, stagedOffsets[tileCount]),
+                stagedOffsets,
+                Optional.of(scratch.stagedValidity));
+        for (int targetIndex : targetIndices) {
+            targets[targetIndex].appendRange(block, 0, tileCount);
         }
     }
 
