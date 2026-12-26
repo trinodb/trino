@@ -335,6 +335,7 @@ public class MockRemoteTaskFactory
                     0,
                     0,
                     abandonedRemoteSources,
+                    Optional.empty(),
                     Optional.empty());
         }
 

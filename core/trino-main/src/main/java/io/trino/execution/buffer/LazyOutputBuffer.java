@@ -42,10 +42,12 @@ import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.Comparators.min;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
 import static io.trino.execution.buffer.BufferState.FINISHED;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.UNDECIDED;
 import static java.util.Objects.requireNonNull;
 
 public class LazyOutputBuffer
@@ -65,6 +67,10 @@ public class LazyOutputBuffer
     // Note: this is a write once field, so an unsynchronized volatile read that returns a non-null value is safe, but if a null value is observed instead
     // a subsequent synchronized read is required to ensure only one thread does the initialization
     private volatile OutputBuffer delegate;
+
+    // Set once, before the delegate exists, and kept after the coordinator chooses the type
+    @Nullable
+    private volatile UndecidedOutput undecidedOutput;
 
     @GuardedBy("this")
     private final Set<OutputBufferId> destroyedBuffers = new HashSet<>();
@@ -101,8 +107,18 @@ public class LazyOutputBuffer
     @Override
     public boolean usesExternalStorage()
     {
+        // An undecided output becomes a broadcast or partitioned buffer, which are in memory
+        if (undecidedOutput != null) {
+            return false;
+        }
         OutputBuffer outputBuffer = getDelegateOutputBufferOrFail();
         return outputBuffer.usesExternalStorage();
+    }
+
+    @Override
+    public Optional<UndecidedOutput> getUndecidedOutput()
+    {
+        return Optional.ofNullable(undecidedOutput);
     }
 
     @Override
@@ -116,9 +132,10 @@ public class LazyOutputBuffer
     {
         OutputBuffer outputBuffer = getDelegateOutputBuffer();
 
-        // until output buffer is initialized, it is "full"
         if (outputBuffer == null) {
-            return 1.0;
+            // until output buffer is initialized, it is "full"
+            // an undecided task buffers its own output, so the empty buffer must not slow it down
+            return undecidedOutput == null ? 1.0 : 0.0;
         }
         return outputBuffer.getUtilization();
     }
@@ -163,7 +180,7 @@ public class LazyOutputBuffer
         BufferState state = stateMachine.getState();
 
         return new OutputBufferInfo(
-                "UNINITIALIZED",
+                undecidedOutput == null ? "UNINITIALIZED" : UNDECIDED.name(),
                 state,
                 state.canAddBuffers(),
                 state.canAddPages(),
@@ -197,6 +214,15 @@ public class LazyOutputBuffer
                     if (stateMachine.getState().isTerminal()) {
                         return;
                     }
+                    if (newOutputBuffers instanceof PipelinedOutputBuffers undecidedBuffers && undecidedBuffers.getType() == UNDECIDED) {
+                        if (undecidedOutput == null) {
+                            undecidedOutput = new UndecidedOutput(undecidedBuffers.getBroadcastLimit().orElseThrow(), notifyStatusChanged);
+                        }
+                        return;
+                    }
+                    checkState(
+                            undecidedOutput == null || (newOutputBuffers instanceof PipelinedOutputBuffers chosen && chosen.getType() != ARBITRARY),
+                            "An undecided output can only become a broadcast or partitioned buffer");
                     if (newOutputBuffers instanceof PipelinedOutputBuffers outputBuffers) {
                         outputBuffer = createPipelinedOutputBuffer(outputBuffers);
                     }
@@ -236,6 +262,11 @@ public class LazyOutputBuffer
         for (PendingRead pendingRead : pendingReads) {
             pendingRead.process(outputBuffer);
         }
+
+        // The waiting drivers write as soon as they see the type, so the buffer must be ready
+        if (undecidedOutput != null && newOutputBuffers instanceof PipelinedOutputBuffers outputBuffers && outputBuffers.getType() != UNDECIDED) {
+            undecidedOutput.decide(Optional.of(outputBuffers.getType()));
+        }
     }
 
     private OutputBuffer createPipelinedOutputBuffer(PipelinedOutputBuffers outputBuffers)
@@ -244,10 +275,13 @@ public class LazyOutputBuffer
         if (outputBuffers.isNoBlockOnFull() && outputBuffers.getType() != ARBITRARY && spill.isPresent()) {
             return new SpillableMultiConsumerOutputBuffer(taskId, taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, executor, notifyStatusChanged, spill.get());
         }
+        // The rows of an undecided output are already there, so they can fill the buffer before a join reads them
+        DataSize broadcastBufferSize = undecidedOutput == null ? maxBroadcastBufferSize : min(maxBroadcastBufferSize, undecidedOutput.getMaxBroadcastBufferSize());
         return switch (outputBuffers.getType()) {
             case PARTITIONED -> new PartitionedOutputBuffer(taskInstanceId, stateMachine, outputBuffers, maxBufferSize, memoryContextSupplier, executor);
-            case BROADCAST -> new BroadcastOutputBuffer(taskInstanceId, stateMachine, maxBroadcastBufferSize, memoryContextSupplier, executor, notifyStatusChanged);
+            case BROADCAST -> new BroadcastOutputBuffer(taskInstanceId, stateMachine, broadcastBufferSize, memoryContextSupplier, executor, notifyStatusChanged);
             case ARBITRARY -> new ArbitraryOutputBuffer(taskInstanceId, stateMachine, maxBufferSize, memoryContextSupplier, executor);
+            case UNDECIDED -> throw new IllegalStateException("Undecided output has no buffer");
         };
     }
 
@@ -338,12 +372,26 @@ public class LazyOutputBuffer
     @Override
     public void setNoMorePages()
     {
+        // An undecided task that is canceled ends its drivers without ever having a buffer
+        if (undecidedOutput != null && getDelegateOutputBuffer() == null && stateMachine.getState().isTerminal()) {
+            return;
+        }
         OutputBuffer outputBuffer = getDelegateOutputBufferOrFail();
         outputBuffer.setNoMorePages();
     }
 
     @Override
     public void destroy()
+    {
+        try {
+            destroyDelegate();
+        }
+        finally {
+            releaseUndecidedOutput();
+        }
+    }
+
+    private void destroyDelegate()
     {
         List<PendingRead> pendingReads = ImmutableList.of();
         OutputBuffer outputBuffer = delegate;
@@ -375,6 +423,24 @@ public class LazyOutputBuffer
 
     @Override
     public void abort()
+    {
+        try {
+            abortDelegate();
+        }
+        finally {
+            releaseUndecidedOutput();
+        }
+    }
+
+    private void releaseUndecidedOutput()
+    {
+        // No effect after the type was chosen
+        if (undecidedOutput != null) {
+            undecidedOutput.decide(Optional.empty());
+        }
+    }
+
+    private void abortDelegate()
     {
         List<PendingRead> pendingReads = ImmutableList.of();
         OutputBuffer outputBuffer = delegate;

@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.buffer.OutputBufferStatus;
+import io.trino.execution.buffer.UndecidedOutputStatus;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.net.URI;
@@ -64,7 +65,9 @@ public record TaskStatus(
         // remote sources the task stopped reading before it received all their locations
         Set<PlanNodeId> abandonedRemoteSources,
         // present once a task that samples its output keys has partitioned rows
-        Optional<OutputSkewReport> outputSkew)
+        Optional<OutputSkewReport> outputSkew,
+        // present only for a task that started before its output type was chosen
+        Optional<UndecidedOutputStatus> undecidedOutput)
 {
     /**
      * Version of task status that can be used to create an initial local task
@@ -110,6 +113,7 @@ public record TaskStatus(
         checkArgument(runtimeConstraintUpdateAcknowledgement >= 0, "runtimeConstraintUpdateAcknowledgement is negative");
         abandonedRemoteSources = ImmutableSet.copyOf(requireNonNull(abandonedRemoteSources, "abandonedRemoteSources is null"));
         requireNonNull(outputSkew, "outputSkew is null");
+        requireNonNull(undecidedOutput, "undecidedOutput is null");
     }
 
     /**
@@ -147,7 +151,8 @@ public record TaskStatus(
                 runtimeConstraintContributionsSequence,
                 runtimeConstraintUpdateAcknowledgement,
                 abandonedRemoteSources,
-                Optional.empty());
+                Optional.empty(),
+                undecidedOutput);
     }
 
     @Override
@@ -188,6 +193,7 @@ public record TaskStatus(
                 0,
                 0,
                 ImmutableSet.of(),
+                Optional.empty(),
                 Optional.empty());
     }
 
@@ -220,6 +226,7 @@ public record TaskStatus(
                 taskStatus.runtimeConstraintContributionsSequence(),
                 taskStatus.runtimeConstraintUpdateAcknowledgement(),
                 taskStatus.abandonedRemoteSources(),
-                taskStatus.outputSkew());
+                taskStatus.outputSkew(),
+                taskStatus.undecidedOutput());
     }
 }

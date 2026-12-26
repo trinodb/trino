@@ -40,6 +40,7 @@ import io.trino.execution.buffer.OutputBufferInfo;
 import io.trino.execution.buffer.OutputBufferSpill;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.buffer.UndecidedOutput;
 import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.memory.QueryContext;
 import io.trino.operator.PipelineContext;
@@ -528,7 +529,8 @@ public class SqlTask
                 runtimeConstraintContributionsSequence,
                 runtimeConstraintUpdateAcknowledgement,
                 taskHolder.getAbandonedRemoteSources(),
-                taskHolder.getOutputSkew());
+                taskHolder.getOutputSkew(),
+                outputBuffer.getUndecidedOutput().map(UndecidedOutput::getStatus));
     }
 
     private TaskStats getTaskStats(TaskHolder taskHolder, boolean summarizeRunning)

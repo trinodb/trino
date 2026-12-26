@@ -148,4 +148,12 @@ public interface OutputBuffer
      * {@code false} if clients get all data from this worker.
      */
     boolean usesExternalStorage();
+
+    /**
+     * Present when the task started before the coordinator chose the type of this buffer, also after the choice.
+     */
+    default Optional<UndecidedOutput> getUndecidedOutput()
+    {
+        return Optional.empty();
+    }
 }

@@ -13,6 +13,7 @@
  */
 package io.trino.execution.v2;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
@@ -22,6 +23,7 @@ import io.trino.exchange.ExchangeEncryptionKey;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.PagesSerdeFactory;
+import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.PartitionFunction;
@@ -42,6 +44,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.MergePartitioningHandle;
 import io.trino.sql.planner.PartitionFunctionProvider;
+import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
@@ -52,15 +55,18 @@ import io.trino.util.Ciphers;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.Future;
 import java.util.function.Function;
 import java.util.function.Supplier;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.SystemSessionProperties.getPagePartitioningBufferPoolSize;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 import static io.trino.server.protocol.spooling.SpooledMetadataBlockSerde.SPOOLING_METADATA_TYPE;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
@@ -90,6 +96,7 @@ public final class TaskOutputEndpoints
     private final BlockEncodingSerde blockEncodingSerde;
     private final PositionsAppenderFactory positionsAppenderFactory;
     private final DataSize maxPartitioningBufferSize;
+    private final DataSize maxOutputBufferSize;
 
     public TaskOutputEndpoints(PartitionFunctionProvider partitionFunctionProvider, BlockTypeOperators blockTypeOperators, BlockEncodingSerde blockEncodingSerde, TaskManagerConfig taskManagerConfig)
     {
@@ -98,6 +105,7 @@ public final class TaskOutputEndpoints
         this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
         this.positionsAppenderFactory = new PositionsAppenderFactory();
         this.maxPartitioningBufferSize = taskManagerConfig.getMaxPagePartitioningBufferSize();
+        this.maxOutputBufferSize = taskManagerConfig.getSinkMaxBufferSize();
     }
 
     /**
@@ -150,6 +158,43 @@ public final class TaskOutputEndpoints
     }
 
     /**
+     * Bind the output of a task that starts before the coordinator chooses between broadcasting
+     * and partitioning it. The fragment carries the partitioned output. A broadcast sends every
+     * row of the same layout to every consumer, so it needs nothing else from the partitioning.
+     */
+    AdaptiveOutput adaptiveOutput(
+            TaskContext taskContext,
+            PlanFragment fragment,
+            PagesSerdeFactory serdeFactory,
+            Optional<SpillStorage> spillStorage,
+            OutputBuffer outputBuffer)
+    {
+        PartitioningScheme partitioned = fragment.getOutputPartitioningScheme();
+        PartitioningHandle handle = partitioned.getPartitioning().getHandle();
+        checkArgument(!BUFFER_ROUTED.contains(handle) && fragment.getOutputSkewedBucketCount().isEmpty() && !fragment.isSampleOutputKeys(), "Undecided output cannot be partitioned: %s", handle);
+        PartitioningScheme broadcast = new PartitioningScheme(Partitioning.create(FIXED_BROADCAST_DISTRIBUTION, ImmutableList.of()), partitioned.getOutputLayout());
+        List<Integer> channels = IntStream.range(0, partitioned.getOutputLayout().size()).boxed().collect(toImmutableList());
+        return new AdaptiveOutput(
+                taskContext,
+                outputBuffer.getUndecidedOutput().orElseThrow(),
+                partitioned.getOutputTypes(),
+                type -> sink(
+                        // The sinks of the pipelines create these, and report the statistics under their own ids
+                        0,
+                        taskContext,
+                        fragment.getRoot().getId(),
+                        type == BROADCAST ? broadcast : partitioned,
+                        OptionalInt.empty(),
+                        false,
+                        Function.identity(),
+                        channels,
+                        serdeFactory,
+                        outputBuffer),
+                spillStorage,
+                maxPartitioningBufferSize.toBytes() + maxOutputBufferSize.toBytes());
+    }
+
+    /**
      * Bind the output of a supported fragment once per task. The preprocessor selects the
      * output layout from the pipeline channels, and may repeat a channel. The output channels
      * name its selection, so a batch pipeline loads only the columns it publishes. Use the
@@ -167,9 +212,32 @@ public final class TaskOutputEndpoints
         unsupportedReason(fragment).ifPresent(reason -> {
             throw new IllegalArgumentException(reason);
         });
+        return sink(
+                operatorId,
+                taskContext,
+                fragment.getRoot().getId(),
+                fragment.getOutputPartitioningScheme(),
+                fragment.getOutputSkewedBucketCount(),
+                fragment.isSampleOutputKeys(),
+                pagePreprocessor,
+                outputChannels,
+                serdeFactory,
+                outputBuffer);
+    }
+
+    private EndpointFactory<Sink> sink(
+            int operatorId,
+            TaskContext taskContext,
+            PlanNodeId planNodeId,
+            PartitioningScheme scheme,
+            OptionalInt skewedBucketCount,
+            boolean sampleOutputKeys,
+            Function<Page, Page> pagePreprocessor,
+            List<Integer> outputChannels,
+            PagesSerdeFactory serdeFactory,
+            OutputBuffer outputBuffer)
+    {
         Session session = taskContext.getSession();
-        PlanNodeId planNodeId = fragment.getRoot().getId();
-        PartitioningScheme scheme = fragment.getOutputPartitioningScheme();
         Optional<Slice> encryptionKey = ExchangeEncryptionKey.keyFor(session, outputBuffer);
         List<Type> outputTypes = scheme.getOutputLayout().stream()
                 .map(Symbol::type)
@@ -193,14 +261,14 @@ public final class TaskOutputEndpoints
 
         // Partitioning arguments refer to the output layout, after the preprocessor
         PartitionArguments arguments = PartitionArguments.create(scheme);
-        OutputPartitionFunction output = OutputPartitionFunction.create(session, partitionFunctionProvider, scheme, fragment.getOutputSkewedBucketCount(), arguments.types());
+        OutputPartitionFunction output = OutputPartitionFunction.create(session, partitionFunctionProvider, scheme, skewedBucketCount, arguments.types());
         PartitionFunction partitionFunction = output.partitionFunction();
         Optional<SkewedPartitionRebalancer> rebalancer = output.rebalancer();
         Supplier<PartitionFunction> partitionerFunctions;
         if (rebalancer.isPresent()) {
             partitionerFunctions = () -> new SkewedPartitionFunction(partitionFunction, rebalancer.get());
         }
-        else if (fragment.isSampleOutputKeys()) {
+        else if (sampleOutputKeys) {
             var salting = new SaltingPartitionFunction.Factory(arguments.types(), blockTypeOperators, blockEncodingSerde, taskContext.getHotKeyTracker());
             partitionerFunctions = () -> salting.create(partitionFunction);
         }

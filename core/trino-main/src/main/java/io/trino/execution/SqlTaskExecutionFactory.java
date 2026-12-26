@@ -29,6 +29,7 @@ import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
 import io.trino.memory.NodeMemoryConfig.V2BudgetMode;
 import io.trino.memory.QueryContext;
 import io.trino.operator.TaskContext;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
@@ -44,6 +45,7 @@ import java.util.concurrent.Executor;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
 import static io.trino.execution.v2.V2SessionProperties.isV2ExecutionEnabled;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.tracing.ScopedSpan.scopedSpan;
 import static java.util.Objects.requireNonNull;
 
@@ -106,9 +108,13 @@ public class SqlTaskExecutionFactory
         try (SetThreadName _ = new SetThreadName("Task-" + taskStateMachine.getTaskId())) {
             try (var ignoredSpan = scopedSpan(tracer, "local-planner")) {
                 // Only preflight can fall back. Planning can evaluate expressions and acquire resources.
-                Optional<Prepared> prepared = v2 ? prepareV2(session, fragment, taskSpan) : Optional.empty();
-                if (prepared.isPresent()) {
-                    BoundV2Task bound = bindV2(session, taskSpan, queryContext, taskStateMachine, outputBuffer, prepared.get(), tableCredentials, notifyStatusChanged);
+                Preparation preparation = v2 ? prepareV2(session, fragment, taskSpan) : new Declined("V2 execution is disabled");
+                if (preparation instanceof Declined(String reason) && outputBuffer.getUndecidedOutput().isPresent()) {
+                    // The stock engine cannot hold its output until the coordinator chooses the output type
+                    throw new TrinoException(GENERIC_INTERNAL_ERROR, "Task with an undecided output requires V2 execution: " + reason);
+                }
+                if (preparation instanceof Prepared prepared) {
+                    BoundV2Task bound = bindV2(session, taskSpan, queryContext, taskStateMachine, outputBuffer, prepared, tableCredentials, notifyStatusChanged);
                     taskContext = bound.taskContext();
                     pipelines = bound.plan().pipelines();
                     partitionedSourceOrder = bound.plan().partitionedSourceOrder();
@@ -253,14 +259,12 @@ public class SqlTaskExecutionFactory
 
     private record BoundV2Task(TaskContext taskContext, V2LocalExecutionPlan plan) {}
 
-    private Optional<Prepared> prepareV2(Session session, PlanFragment fragment, Span taskSpan)
+    private Preparation prepareV2(Session session, PlanFragment fragment, Span taskSpan)
     {
-        return switch (preparation(session, fragment)) {
-            case Prepared prepared -> Optional.of(prepared);
-            case Declined(String reason) -> {
-                taskSpan.setAttribute(TrinoAttributes.EXECUTION_FALLBACK, reason);
-                yield Optional.empty();
-            }
-        };
+        Preparation preparation = preparation(session, fragment);
+        if (preparation instanceof Declined(String reason)) {
+            taskSpan.setAttribute(TrinoAttributes.EXECUTION_FALLBACK, reason);
+        }
+        return preparation;
     }
 }

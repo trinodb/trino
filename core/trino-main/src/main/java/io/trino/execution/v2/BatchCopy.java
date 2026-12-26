@@ -13,6 +13,7 @@
  */
 package io.trino.execution.v2;
 
+import io.trino.json.JsonBlock;
 import io.trino.operator.project.SelectedPositions;
 import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.BitArrayBlock;
@@ -165,6 +166,85 @@ final class BatchCopy
             }
         }
         return values instanceof VariableWidthBlock ? Math.max(bytes, largest) : flatBytes(values, 0, distinct);
+    }
+
+    // The size of the block's values once a builder holds them. A dictionary reports the average
+    // size of its entries for every position, so this adds up the sizes of the entries it uses.
+    static long expandedSizeInBytes(Block block)
+    {
+        return expandedSizeInBytes(block, false);
+    }
+
+    // No less than the expanded size. It looks at every entry of a dictionary instead of every
+    // position, so it is cheaper when many positions share few entries.
+    static long maxExpandedSizeInBytes(Block block)
+    {
+        return expandedSizeInBytes(block, true);
+    }
+
+    private static long expandedSizeInBytes(Block block, boolean upperBound)
+    {
+        return switch (block) {
+            case RunLengthEncodedBlock run -> run.getPositionCount() * expandedSizeInBytes(run.getValue(), upperBound);
+            case DictionaryBlock dictionary -> expandedDictionarySizeInBytes(dictionary, upperBound);
+            case RowBlock row -> {
+                long bytes = row.getSizeInBytes();
+                for (Block field : row.getFieldBlocks()) {
+                    bytes += expandedSizeInBytes(field, upperBound) - field.getSizeInBytes();
+                }
+                yield bytes;
+            }
+            case ArrayBlock array -> {
+                Block elements = array.getElementsBlock();
+                yield array.getSizeInBytes() + expandedSizeInBytes(elements, upperBound) - elements.getSizeInBytes();
+            }
+            case MapBlock map -> {
+                Block keys = map.getKeyBlock();
+                Block values = map.getValueBlock();
+                yield map.getSizeInBytes() + expandedSizeInBytes(keys, upperBound) - keys.getSizeInBytes() + expandedSizeInBytes(values, upperBound) - values.getSizeInBytes();
+            }
+            case VariantBlock variant -> {
+                // One position reports the entry it uses of a dictionary column. Only the elements of a
+                // shredded array still report the average entry, so their size is an estimate.
+                long bytes = 0;
+                for (int position = 0; position < variant.getPositionCount(); position++) {
+                    bytes += variant.getRegionSizeInBytes(position, 1);
+                }
+                yield bytes;
+            }
+            default -> block.getSizeInBytes();
+        };
+    }
+
+    private static long expandedDictionarySizeInBytes(DictionaryBlock dictionary, boolean upperBound)
+    {
+        ValueBlock values = dictionary.getDictionary();
+        boolean useLargest = upperBound && values.getPositionCount() < dictionary.getPositionCount();
+        return switch (values) {
+            case VariableWidthBlock _, JsonBlock _, RowBlock _, ArrayBlock _, MapBlock _, VariantBlock _ when useLargest -> {
+                long largest = 0;
+                for (int entry = 0; entry < values.getPositionCount(); entry++) {
+                    largest = Math.max(largest, expandedSizeInBytes(values.getRegion(entry, 1), true));
+                }
+                yield largest * dictionary.getPositionCount();
+            }
+            case VariableWidthBlock _, JsonBlock _ -> {
+                long bytes = 0;
+                for (int position = 0; position < dictionary.getPositionCount(); position++) {
+                    bytes += values.getRegionSizeInBytes(dictionary.getId(position), 1);
+                }
+                yield bytes;
+            }
+            case RowBlock _, ArrayBlock _, MapBlock _, VariantBlock _ -> {
+                long bytes = 0;
+                for (int position = 0; position < dictionary.getPositionCount(); position++) {
+                    bytes += expandedSizeInBytes(values.getRegion(dictionary.getId(position), 1));
+                }
+                yield bytes;
+            }
+            // Every entry has the same size
+            default -> dictionary.getSizeInBytes();
+        };
     }
 
     private static long flatBytes(ValueBlock values, int offset, int count)

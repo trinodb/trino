@@ -586,6 +586,8 @@ public final class V2WorkerTask
                 0,
                 abandonedRemoteSources,
                 // the control plane salts no output keys, so its fragments ask for no report
+                Optional.empty(),
+                // The control plane rejects adaptive joins, so every output type is known
                 Optional.empty());
     }
 

@@ -32,6 +32,7 @@ import io.trino.execution.TaskState;
 import io.trino.execution.TaskStateMachine;
 import io.trino.execution.TestingPageSourceProvider;
 import io.trino.execution.buffer.BufferState;
+import io.trino.execution.buffer.UndecidedOutput;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode;
@@ -52,6 +53,7 @@ import io.trino.operator.PageOrdering;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.output.TestPagePartitioner.TestOutputBuffer;
 import io.trino.spi.QueryId;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.spiller.SpillSpaceTracker;
@@ -115,6 +117,7 @@ import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.assertj.core.api.Assertions.catchThrowableOfType;
 
 final class TestV2TaskPlanning
@@ -125,6 +128,7 @@ final class TestV2TaskPlanning
     {
         DISABLED,
         LATE_DECLINE,
+        UNDECIDED_DECLINE,
         BIND_FAILURE,
         BROADCAST_PROBE_FAILURE,
         PROBE_LAYOUT_MISMATCH;
@@ -208,6 +212,22 @@ final class TestV2TaskPlanning
                         sibling.close();
                     }
                 }
+                else if (outcome == Outcome.UNDECIDED_DECLINE) {
+                    // The stock engine cannot wait for the output type, so the task must not run on it
+                    var buffer = new TestOutputBuffer()
+                    {
+                        @Override
+                        public Optional<UndecidedOutput> getUndecidedOutput()
+                        {
+                            return Optional.of(new UndecidedOutput(limit, () -> {}));
+                        }
+                    };
+                    assertThatThrownBy(() -> factory.create(session, span, query, state, buffer, fragment, ImmutableMap.of(), () -> {}))
+                            .isInstanceOf(TrinoException.class)
+                            .hasMessage("Task with an undecided output requires V2 execution: Unsupported TopNRankingNode at last");
+                    assertThat(state.getState()).isEqualTo(TaskState.FAILING);
+                    assertThat(providers).hasValue(0);
+                }
                 else {
                     factory.create(session, span, query, state, new TestOutputBuffer(), fragment, ImmutableMap.of(), () -> {});
                     assertThat(providers).hasValue(0);
@@ -221,10 +241,10 @@ final class TestV2TaskPlanning
             }
 
             var attributes = getOnlyElement(exporter.getFinishedSpanItems()).getAttributes();
-            String engine = bindingFailure ? "v2" : "stock";
+            String engine = outcome == Outcome.UNDECIDED_DECLINE ? null : bindingFailure ? "v2" : "stock";
             assertThat(attributes.get(EXECUTION_ENGINE)).isEqualTo(engine);
             assertThat(v2TaskBound).hasValue(bindingFailure ? 1 : 0);
-            if (outcome == Outcome.LATE_DECLINE) {
+            if (outcome == Outcome.LATE_DECLINE || outcome == Outcome.UNDECIDED_DECLINE) {
                 assertThat(attributes.get(EXECUTION_FALLBACK)).isEqualTo("Unsupported TopNRankingNode at last");
             }
             else {
@@ -488,7 +508,7 @@ final class TestV2TaskPlanning
         var ordering = new OrderingScheme(ImmutableList.of(SYMBOL), ImmutableMap.of(SYMBOL, ASC_NULLS_LAST));
         var first = new TopNNode(new PlanNodeId("first"), PLAN_FRAGMENT.getRoot(), 3, ordering, TopNNode.Step.PARTIAL);
         var values = new ValuesNode(new PlanNodeId("values"), ImmutableList.of(SYMBOL));
-        var last = outcome == Outcome.LATE_DECLINE
+        var last = outcome == Outcome.LATE_DECLINE || outcome == Outcome.UNDECIDED_DECLINE
                 ? new TopNRankingNode(new PlanNodeId("last"), values, new DataOrganizationSpecification(ImmutableList.of(), Optional.of(ordering)), DENSE_RANK, new Symbol(BIGINT, "rank"), 3, true)
                 : values;
         return PLAN_FRAGMENT.withRoot(partitionedExchange(
