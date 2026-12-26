@@ -109,6 +109,7 @@ import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.analyzer.Analysis.CorrespondingAnalysis;
 import io.trino.sql.analyzer.Analysis.GroupingSetAnalysis;
+import io.trino.sql.analyzer.Analysis.JsonSimplifiedAccessor;
 import io.trino.sql.analyzer.Analysis.JsonTableAnalysis;
 import io.trino.sql.analyzer.Analysis.MergeAnalysis;
 import io.trino.sql.analyzer.Analysis.NearestAnalysis;
@@ -6222,6 +6223,11 @@ class StatementAnalyzer
 
         private ResolvedFunction getResolvedFunction(FunctionCall functionCall)
         {
+            // A JSON simplified accessor item method, such as j.a.bigint(), is parsed as a FunctionCall,
+            // but is analyzed as, and evaluates to, a JSON_VALUE call
+            if (analysis.getJsonSimplifiedAccessor(functionCall).orElse(null) instanceof JsonSimplifiedAccessor.Value accessor) {
+                return accessor.valueFunction();
+            }
             Optional<ResolvedFunction> resolvedFunction = analysis.getResolvedFunction(functionCall);
             verify(resolvedFunction.isPresent(), "function has not been analyzed yet: %s", functionCall);
             return resolvedFunction.get();
