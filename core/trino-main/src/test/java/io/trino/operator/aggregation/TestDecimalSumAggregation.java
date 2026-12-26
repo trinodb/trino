@@ -13,12 +13,14 @@
  */
 package io.trino.operator.aggregation;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowState;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowStateFactory;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import org.junit.jupiter.api.Test;
@@ -123,6 +125,33 @@ public class TestDecimalSumAggregation
     }
 
     @Test
+    public void testCombineIntoEmptyState()
+    {
+        assertCombineIntoEmptyState(TWO.pow(126), 1, Int128.valueOf(0xC000000000000000L, 0));
+        assertCombineIntoEmptyState(TWO.pow(126).negate(), -1, Int128.valueOf(0x4000000000000000L, 0));
+    }
+
+    private static void assertCombineIntoEmptyState(BigInteger value, long expectedOverflow, Int128 expectedDecimal)
+    {
+        LongDecimalWithOverflowState otherState = new LongDecimalWithOverflowStateFactory().createSingleState();
+        addToState(otherState, value);
+        addToState(otherState, value);
+        addToState(otherState, value);
+        assertThat(otherState.getOverflow()).isEqualTo(expectedOverflow);
+
+        LongDecimalWithOverflowState groupedState = new LongDecimalWithOverflowStateFactory().createGroupedState();
+        ((GroupedAccumulatorState) groupedState).ensureCapacity(2);
+        ((GroupedAccumulatorState) groupedState).setGroupId(1);
+
+        for (LongDecimalWithOverflowState state : ImmutableList.of(new LongDecimalWithOverflowStateFactory().createSingleState(), groupedState)) {
+            DecimalSumAggregation.combine(state, otherState);
+            assertThat(state.isNotNull()).isTrue();
+            assertThat(state.getOverflow()).isEqualTo(expectedOverflow);
+            assertThat(getDecimal(state)).isEqualTo(expectedDecimal);
+        }
+    }
+
+    @Test
     public void testOverflowOnOutput()
     {
         LongDecimalWithOverflowState state = new LongDecimalWithOverflowStateFactory().createSingleState();
@@ -148,7 +177,7 @@ public class TestDecimalSumAggregation
         }
     }
 
-    private Int128 getDecimal(LongDecimalWithOverflowState state)
+    private static Int128 getDecimal(LongDecimalWithOverflowState state)
     {
         long[] decimal = state.getDecimalArray();
         int offset = state.getDecimalArrayOffset();
