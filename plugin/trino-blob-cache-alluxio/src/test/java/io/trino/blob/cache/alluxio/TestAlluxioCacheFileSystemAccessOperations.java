@@ -26,6 +26,7 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInput;
@@ -120,7 +121,7 @@ public class TestAlluxioCacheFileSystemAccessOperations
                 .disableTTL();
 
         tracingFileSystemFactory = new TracingFileSystemFactory(testingTelemetry.getTracer(), new MemoryFileSystemFactory());
-        alluxioCache = new AlluxioCache(testingTelemetry.getTracer(), configuration);
+        alluxioCache = new AlluxioCache(testingTelemetry.getTracer(), configuration, new LocalDiskSpaceManager());
         fileSystem = cacheFileSystem(alluxioCache, cacheKeyProvider);
         pageStore = PageStore.create(Iterables.getOnlyElement(PageStoreOptions.create(AlluxioConfigurationFactory.create(configuration))));
     }
@@ -466,7 +467,7 @@ public class TestAlluxioCacheFileSystemAccessOperations
             throws Exception
     {
         AlluxioCache zeroTtlCache = new AlluxioCache(testingTelemetry.getTracer(), cacheConfiguration("zero_ttl_cache")
-                .setCacheTTL(new Duration(0, SECONDS)));
+                .setCacheTTL(new Duration(0, SECONDS)), new LocalDiskSpaceManager());
         try {
             CacheFileSystem zeroTtlFileSystem = cacheFileSystem(zeroTtlCache, cacheKeyProvider);
             Location location = createFile("zero_ttl", PAGE_SIZE);

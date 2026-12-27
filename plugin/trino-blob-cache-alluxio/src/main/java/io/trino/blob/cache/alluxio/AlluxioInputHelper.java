@@ -17,6 +17,7 @@ import alluxio.client.file.CacheContext;
 import alluxio.client.file.URIStatus;
 import alluxio.client.file.cache.CacheManager;
 import alluxio.client.file.cache.PageId;
+import alluxio.client.file.cache.store.PageStoreDir;
 import alluxio.conf.AlluxioConfiguration;
 import alluxio.conf.PropertyKey;
 import io.opentelemetry.api.trace.Span;
@@ -43,6 +44,7 @@ public class AlluxioInputHelper
     private final URIStatus status;
     private final String cacheKey;
     private final CacheManager cacheManager;
+    private final PageStoreDir cacheDirectory;
     private final AlluxioCacheStats statistics;
     private final String location;
     private final int pageSize;
@@ -54,6 +56,7 @@ public class AlluxioInputHelper
             String cacheKey,
             URIStatus status,
             CacheManager cacheManager,
+            PageStoreDir cacheDirectory,
             AlluxioConfiguration configuration,
             AlluxioCacheStats statistics)
     {
@@ -62,6 +65,7 @@ public class AlluxioInputHelper
         this.cacheKey = requireNonNull(cacheKey, "cacheKey is null");
         this.fileLength = status.getLength();
         this.cacheManager = requireNonNull(cacheManager, "cacheManager is null");
+        this.cacheDirectory = requireNonNull(cacheDirectory, "cacheDirectory is null");
         this.pageSize = (int) requireNonNull(configuration, "configuration is null").getBytes(PropertyKey.USER_CLIENT_CACHE_PAGE_SIZE);
         this.statistics = requireNonNull(statistics, "statistics is null");
         this.location = requireNonNull(location, "location is null");
@@ -134,9 +138,18 @@ public class AlluxioInputHelper
         return new PageAlignedRead(pageStart, pageEnd, pageOffset);
     }
 
+    // Alluxio logs an error for every put into a directory that has no room for a page and no page to evict
+    private boolean hasRoomForPage()
+    {
+        return cacheDirectory.getCachedBytes() > 0 || cacheDirectory.getCapacityBytes() >= pageSize;
+    }
+
     // Put length bytes from readBuffer into cache between pageStart and pageEnd
     public void putCache(long pageStart, long pageEnd, byte[] readBuffer, int length)
     {
+        if (!hasRoomForPage()) {
+            return;
+        }
         Span span = tracer.spanBuilder("Alluxio.writeCache")
                 .setAttribute(CACHE_KEY, cacheKey)
                 .setAttribute(CACHE_FILE_LOCATION, location)
