@@ -66,6 +66,7 @@ import io.trino.cost.StatsCalculator;
 import io.trino.cost.StatsCalculatorModule.StatsRulesProvider;
 import io.trino.cost.StatsNormalizer;
 import io.trino.cost.TaskCountEstimator;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.eventlistener.EventListenerConfig;
 import io.trino.eventlistener.EventListenerManager;
 import io.trino.exchange.ExchangeManagerConfig;
@@ -344,6 +345,7 @@ public class PlanTester
     private final CoordinatorDynamicCatalogManager catalogManager;
     private final PluginManager pluginManager;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
+    private final LocalDiskSpaceManager diskSpaceManager;
     private final CacheManagerRegistry cacheManagerRegistry;
     private final TaskManagerConfig taskManagerConfig;
     private final OptimizerConfig optimizerConfig;
@@ -386,7 +388,8 @@ public class PlanTester
         LazyCatalogFactory catalogFactory = new LazyCatalogFactory();
         this.catalogFactory = catalogFactory;
         SecretsResolver secretsResolver = new SecretsResolver(ImmutableMap.of());
-        this.cacheManagerRegistry = new CacheManagerRegistry(noop(), noopTracer(), secretsResolver, new CacheManagerConfig());
+        this.diskSpaceManager = new LocalDiskSpaceManager();
+        this.cacheManagerRegistry = new CacheManagerRegistry(noop(), noopTracer(), diskSpaceManager, secretsResolver, new CacheManagerConfig());
         this.catalogManager = new CoordinatorDynamicCatalogManager(new InMemoryCatalogStore(), catalogFactory, cacheManagerRegistry, directExecutor());
         this.transactionManager = InMemoryTransactionManager.create(
                 new TransactionManagerConfig().setIdleTimeout(new Duration(1, TimeUnit.DAYS)),
@@ -462,7 +465,8 @@ public class PlanTester
                 optimizerConfig,
                 secretsResolver,
                 evaluator,
-                cacheManagerRegistry));
+                cacheManagerRegistry,
+                diskSpaceManager));
         this.splitManager = new SplitManager(createSplitManagerProvider(catalogManager), tracer, new QueryManagerConfig());
         this.pageSourceManager = new PageSourceManager(createPageSourceProviderFactory(catalogManager));
         this.pageSinkManager = new PageSinkManager(createPageSinkProvider(catalogManager));
@@ -623,6 +627,7 @@ public class PlanTester
         scheduledExecutor.shutdownNow();
         catalogManager.stop();
         cacheManagerRegistry.shutdown();
+        diskSpaceManager.destroy();
         finalizerService.destroy();
     }
 

@@ -24,6 +24,7 @@ import io.trino.spi.cache.CacheRequirements;
 import io.trino.spi.cache.ConnectorCacheFactory;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.classloader.ThreadContextClassLoader;
+import io.trino.spi.disk.DiskSpaceManager;
 import jakarta.annotation.PreDestroy;
 
 import java.io.File;
@@ -52,6 +53,7 @@ public class CacheManagerRegistry
 
     private final OpenTelemetry openTelemetry;
     private final Tracer tracer;
+    private final DiskSpaceManager diskSpaceManager;
     private final SecretsResolver secretsResolver;
     private final List<File> configFiles;
 
@@ -67,11 +69,13 @@ public class CacheManagerRegistry
     public CacheManagerRegistry(
             OpenTelemetry openTelemetry,
             Tracer tracer,
+            DiskSpaceManager diskSpaceManager,
             SecretsResolver secretsResolver,
             CacheManagerConfig config)
     {
         this.openTelemetry = requireNonNull(openTelemetry, "openTelemetry is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.secretsResolver = requireNonNull(secretsResolver, "secretsResolver is null");
         this.configFiles = List.copyOf(config.getCacheManagerConfigFiles());
     }
@@ -116,7 +120,7 @@ public class CacheManagerRegistry
 
         BlobCacheManager manager;
         try (ThreadContextClassLoader _ = new ThreadContextClassLoader(factory.getClass().getClassLoader())) {
-            manager = factory.create(secretsResolver.getResolvedConfiguration(properties), new CacheManagerContextInstance(openTelemetry, tracer));
+            manager = factory.create(secretsResolver.getResolvedConfiguration(properties), new CacheManagerContextInstance(openTelemetry, tracer, diskSpaceManager));
         }
 
         blobCacheManagers.put(name, new LoadedCacheManager(name, manager));
