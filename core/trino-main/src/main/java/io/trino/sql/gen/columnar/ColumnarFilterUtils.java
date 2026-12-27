@@ -58,7 +58,7 @@ public final class ColumnarFilterUtils
         return outputCount;
     }
 
-    static int filterUnsetBitsRange(long[] validity, int rawBitOffset, int offset, int size, int[] outputPositions)
+    public static int filterUnsetBitsRange(long[] validity, int rawBitOffset, int offset, int size, int[] outputPositions)
     {
         int outputCount = 0;
         int end = offset + size;
