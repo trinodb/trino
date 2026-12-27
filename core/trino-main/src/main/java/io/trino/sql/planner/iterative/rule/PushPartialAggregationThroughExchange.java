@@ -150,7 +150,7 @@ public class PushPartialAggregationThroughExchange
             return Optional.of(split(aggregationNode, context));
         }
 
-        if (!decomposable || !preferPartialAggregation(context.getSession())) {
+        if (!decomposable || (aggregationNode.getStep() == SINGLE && !preferPartialAggregation(context.getSession()))) {
             return Optional.empty();
         }
 
