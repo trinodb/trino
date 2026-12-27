@@ -330,6 +330,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         if: matrix.commit != ''
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base
           persist-credentials: false
@@ -393,6 +397,10 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout tags so version in Manifest is set properly
           persist-credentials: false
@@ -444,6 +452,10 @@ jobs:
     timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base for GIB
           persist-credentials: false
@@ -665,6 +677,10 @@ jobs:
       NEEDS_WEB_UI: ${{ contains(matrix.modules, 'trino-web-ui') || (contains(matrix.modules, 'trino-main') && (matrix.profile == 'test-core' || matrix.profile == '')) }}
     steps:
       - uses: actions/checkout@v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base for GIB
           persist-credentials: false
