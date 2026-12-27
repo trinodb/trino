@@ -233,6 +233,34 @@ public class TestDistinctAggregations
     }
 
     @Test
+    public void testGroupedMixedDistinctOnJoinedColumns()
+    {
+        // the scalar subquery delays turning the outer join into an inner join until after the distinct aggregation is rewritten,
+        // and then the join condition makes the argument of min equal to the argument of count(DISTINCT)
+        assertThat(assertions.query(
+                """
+                SELECT l.k, count(*), min(r.x), count(DISTINCT l.x)
+                FROM (VALUES ('a', 1), ('a', 2), ('a', 2), ('b', 3)) l(k, x)
+                RIGHT JOIN (VALUES 1, 2, 3, 4) r(x) ON l.x = r.x
+                WHERE l.x > (SELECT min(v) FROM (VALUES 0, 1) t(v))
+                GROUP BY l.k
+                """))
+                .matches("VALUES ('a', BIGINT '3', 1, BIGINT '2'), ('b', BIGINT '1', 3, BIGINT '1')");
+    }
+
+    @Test
+    public void testGroupedMixedDistinctWithLambdaArgument()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT k, reduce_agg(x, 0, (a, b) -> a + b, (a, b) -> a + b), count(DISTINCT x)
+                FROM (VALUES ('a', 1), ('a', 2), ('a', 2), ('b', 3)) t(k, x)
+                GROUP BY k
+                """))
+                .matches("VALUES ('a', 5, BIGINT '2'), ('b', 3, BIGINT '1')");
+    }
+
+    @Test
     public void testMixedDistinctWithFilter()
     {
         assertThat(assertions.query(

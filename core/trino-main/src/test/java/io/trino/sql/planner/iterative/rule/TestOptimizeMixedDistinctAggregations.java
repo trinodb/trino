@@ -80,10 +80,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct"),
                                                         ImmutableList.of("b")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b"))))));
 
@@ -109,11 +112,14 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
                                 aggregation(
                                         singleGroupingSet("b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct"),
                                                         ImmutableList.of("b"),
                                                         ImmutableList.of("c")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c"))))));
 
@@ -141,11 +147,14 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
                                 aggregation(
                                         singleGroupingSet("b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct"),
                                                         ImmutableList.of("b"),
                                                         ImmutableList.of("c")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c"))))));
 
@@ -174,12 +183,15 @@ public class TestOptimizeMixedDistinctAggregations
                                 aggregation(
                                         singleGroupingSet("b", "c", "group_id"),
                                         ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "d"),
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct", "d-non-distinct"),
                                                         ImmutableList.of("b"),
                                                         ImmutableList.of("c")),
+                                                ImmutableMap.of("a-non-distinct", "a", "d-non-distinct", "d"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "d"))))));
 
@@ -208,12 +220,15 @@ public class TestOptimizeMixedDistinctAggregations
                                 aggregation(
                                         singleGroupingSet("b", "c", "group_id"),
                                         ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a"),
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct"),
                                                         ImmutableList.of("b"),
                                                         ImmutableList.of("c")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c"))))));
     }
@@ -281,10 +296,13 @@ public class TestOptimizeMixedDistinctAggregations
                                                 "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                         aggregation(
                                                 singleGroupingSet("b", "group_id"),
-                                                ImmutableMap.of("non-distinct", aggregationFunction("count", ImmutableList.of("a"))),
-                                                groupId(ImmutableList.of(
-                                                                ImmutableList.of("a"),
+                                                ImmutableMap.of("non-distinct", aggregationFunction("count", ImmutableList.of("a-non-distinct"))),
+                                                groupId(
+                                                        ImmutableList.of(
+                                                                ImmutableList.of("a-non-distinct"),
                                                                 ImmutableList.of("b")),
+                                                        ImmutableMap.of("a-non-distinct", "a"),
+                                                        ImmutableList.of(),
                                                         "group_id",
                                                         values("a", "b")))))));
 
@@ -309,10 +327,13 @@ public class TestOptimizeMixedDistinctAggregations
                                                 "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                         aggregation(
                                                 singleGroupingSet("groupingKey", "b", "group_id"),
-                                                ImmutableMap.of("non-distinct", aggregationFunction("count", ImmutableList.of("a"))),
-                                                groupId(ImmutableList.of(
-                                                                ImmutableList.of("a", "groupingKey"),
+                                                ImmutableMap.of("non-distinct", aggregationFunction("count", ImmutableList.of("a-non-distinct"))),
+                                                groupId(
+                                                        ImmutableList.of(
+                                                                ImmutableList.of("groupingKey", "a-non-distinct"),
                                                                 ImmutableList.of("b", "groupingKey")),
+                                                        ImmutableMap.of("a-non-distinct", "a"),
+                                                        ImmutableList.of(),
                                                         "group_id",
                                                         values("a", "b", "groupingKey")))))));
     }
@@ -409,10 +430,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("nested", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct"),
                                                         ImmutableList.of("nested")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "nested"))))));
     }
@@ -474,10 +498,13 @@ public class TestOptimizeMixedDistinctAggregations
                                                 singleGroupingSet("b", "group_id"),
                                                 ImmutableMap.of(
                                                         "count", aggregationFunction("count", ImmutableList.of()),
-                                                        "non-distinct", aggregationFunction("count", ImmutableList.of("a"))),
-                                                groupId(ImmutableList.of(
-                                                                ImmutableList.of("a"),
+                                                        "non-distinct", aggregationFunction("count", ImmutableList.of("a-non-distinct"))),
+                                                groupId(
+                                                        ImmutableList.of(
+                                                                ImmutableList.of("a-non-distinct"),
                                                                 ImmutableList.of("b")),
+                                                        ImmutableMap.of("a-non-distinct", "a"),
+                                                        ImmutableList.of(),
                                                         "group_id",
                                                         values("a", "b")))))));
     }
@@ -513,10 +540,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey", "b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "groupingKey"))))));
 
@@ -542,11 +572,14 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey"),
                                                         ImmutableList.of("c", "groupingKey")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "groupingKey"))))));
 
@@ -574,11 +607,14 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey"),
                                                         ImmutableList.of("c", "groupingKey")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "groupingKey"))))));
 
@@ -607,12 +643,15 @@ public class TestOptimizeMixedDistinctAggregations
                                 aggregation(
                                         singleGroupingSet("groupingKey", "b", "c", "group_id"),
                                         ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "d", "groupingKey"),
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey", "a-non-distinct", "d-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey"),
                                                         ImmutableList.of("c", "groupingKey")),
+                                                ImmutableMap.of("a-non-distinct", "a", "d-non-distinct", "d"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "d", "groupingKey"))))));
 
@@ -641,12 +680,15 @@ public class TestOptimizeMixedDistinctAggregations
                                 aggregation(
                                         singleGroupingSet("groupingKey", "b", "c", "group_id"),
                                         ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey"),
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey"),
                                                         ImmutableList.of("c", "groupingKey")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "groupingKey"))))));
     }
@@ -749,10 +791,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey1", "groupingKey2", "b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey1", "groupingKey2"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey1", "groupingKey2")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "groupingKey1", "groupingKey2"))))));
 
@@ -778,11 +823,14 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey1", "groupingKey2"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey1", "groupingKey2"),
                                                         ImmutableList.of("c", "groupingKey1", "groupingKey2")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "groupingKey1", "groupingKey2"))))));
 
@@ -810,11 +858,14 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey1", "groupingKey2"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey1", "groupingKey2"),
                                                         ImmutableList.of("c", "groupingKey1", "groupingKey2")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "groupingKey1", "groupingKey2"))))));
 
@@ -843,12 +894,15 @@ public class TestOptimizeMixedDistinctAggregations
                                 aggregation(
                                         singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
                                         ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "d", "groupingKey1", "groupingKey2"),
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct", "d-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey1", "groupingKey2"),
                                                         ImmutableList.of("c", "groupingKey1", "groupingKey2")),
+                                                ImmutableMap.of("a-non-distinct", "a", "d-non-distinct", "d"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "d", "groupingKey1", "groupingKey2"))))));
 
@@ -877,12 +931,15 @@ public class TestOptimizeMixedDistinctAggregations
                                 aggregation(
                                         singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
                                         ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey1", "groupingKey2"),
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey1", "groupingKey2"),
                                                         ImmutableList.of("c", "groupingKey1", "groupingKey2")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "c", "groupingKey1", "groupingKey2"))))));
     }
@@ -909,10 +966,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("a-non-distinct"),
                                                         ImmutableList.of("b")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b"))))));
     }
@@ -944,10 +1004,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey", "b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "groupingKey"))))));
     }
@@ -978,10 +1041,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey", "b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "groupingKey"))))));
     }
@@ -1033,10 +1099,13 @@ public class TestOptimizeMixedDistinctAggregations
                                         "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
                                 aggregation(
                                         singleGroupingSet("groupingKey1", "groupingKey2", "b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a"))),
-                                        groupId(ImmutableList.of(
-                                                        ImmutableList.of("a", "groupingKey1", "groupingKey2"),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
                                                         ImmutableList.of("b", "groupingKey1", "groupingKey2")),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
                                                 "group_id",
                                                 values("a", "b", "groupingKey1", "groupingKey2"))))));
     }

@@ -78,7 +78,11 @@ public class GroupIdMatcher
                 String expectedGroupingSetSymbol = expectedGroupingSet.get(j);
                 if (!groupingColumns.getOrDefault(expectedGroupingSetSymbol, expectedGroupingSetSymbol).equals(expectedGroupingSetSymbol)) {
                     // new symbol
-                    newAliases.put(expectedGroupingSetSymbol, actualGroupingSet.get(j).toSymbolReference());
+                    Symbol actualGroupingSetSymbol = actualGroupingSet.get(j);
+                    if (groupIdNode.getGroupingColumns().get(actualGroupingSetSymbol).equals(actualGroupingSetSymbol)) {
+                        return NO_MATCH;
+                    }
+                    newAliases.put(expectedGroupingSetSymbol, actualGroupingSetSymbol.toSymbolReference());
                 }
             }
         }
