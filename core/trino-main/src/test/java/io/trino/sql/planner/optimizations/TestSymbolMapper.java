@@ -14,6 +14,8 @@
 package io.trino.sql.planner.optimizations;
 
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -21,12 +23,15 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.WhenClause;
+import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SymbolsExtractor;
+import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.DataOrganizationSpecification;
 import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.TableFinishNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.rowpattern.AggregatedSetDescriptor;
 import io.trino.sql.planner.rowpattern.AggregationValuePointer;
@@ -40,13 +45,16 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.optimizations.SymbolMapper.symbolMapper;
 import static io.trino.sql.planner.optimizations.SymbolMapper.symbolReallocator;
 import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
 import static io.trino.sql.planner.plan.SkipToPosition.PAST_LAST;
+import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestSymbolMapper
@@ -203,5 +211,21 @@ public class TestSymbolMapper
         assertThat(let.name()).isEqualTo(bound);
         assertThat(let.value()).isEqualTo(to.toSymbolReference());
         assertThat(let.body()).isEqualTo(bound.toSymbolReference());
+    }
+
+    @Test
+    public void testCanonicalizeTableFinishOutputs()
+    {
+        PlanBuilder p = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        Symbol rows = new Symbol(BIGINT, "rows");
+        Symbol mappedRows = new Symbol(BIGINT, "mapped_rows");
+        TableFinishNode node = p.tableFinish(
+                p.values(),
+                p.createTarget(TEST_CATALOG_HANDLE, new SchemaTableName("schema", "table"), true, WriterScalingOptions.ENABLED, false),
+                rows);
+
+        TableFinishNode mapped = symbolMapper(Map.of(rows, mappedRows)).map(node, node.getSource());
+
+        assertThat(mapped.getOutputSymbols()).containsExactly(mappedRows);
     }
 }

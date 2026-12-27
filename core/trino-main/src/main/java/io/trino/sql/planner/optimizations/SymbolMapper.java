@@ -615,7 +615,7 @@ public class SymbolMapper
                 node.getId(),
                 source,
                 node.getTarget(),
-                node.getOutputSymbols(),
+                map(node.getOutputSymbols()),
                 node.getStatisticsAggregation().map(this::map),
                 node.getStatisticsAggregationDescriptor().map(descriptor -> descriptor.map(this::map)));
     }
