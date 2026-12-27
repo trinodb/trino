@@ -1604,7 +1604,7 @@ public final class V2LocalExecutionPlanner
                         isOuterJoinKeys(keys) && readsPartitionedRows(join.getRight()) && hasDistinctChannels(join) &&
                         (join.getType() == FULL
                                 ? join.getDynamicFilters().isEmpty() && readsPartitionedRows(join.getLeft())
-                                : keyCount == 1 ? supportsSingleKeyDynamicFilters(join, keys) : hasMultiKeyDynamicFilters(join, keys));
+                                : supportsDynamicFilters(join, keys));
             }
             if (join.getType() != INNER) {
                 return false;
@@ -1622,7 +1622,7 @@ public final class V2LocalExecutionPlanner
                 };
                 return supportedDistribution &&
                         keys.build().stream().allMatch(symbol -> HashJoin.isSupportedKeyType(symbol.type())) &&
-                        hasMultiKeyDynamicFilters(join, keys);
+                        supportsDynamicFilters(join, keys);
             }
             if (!HashJoin.isSupportedKeyType(type)) {
                 return false;
@@ -1636,43 +1636,27 @@ public final class V2LocalExecutionPlanner
             }
             return type.equals(keys.build().getFirst().type()) &&
                     (join.getFilter().isEmpty() || supportsJoinFilter(join)) &&
-                    supportsSingleKeyDynamicFilters(join, keys);
+                    supportsDynamicFilters(join, keys);
         }
 
-        private static boolean hasMultiKeyDynamicFilters(JoinNode join, JoinKeys keys)
+        private boolean supportsDynamicFilters(JoinNode join, JoinKeys keys)
         {
-            Map<DynamicFilterId, Symbol> filters = join.getDynamicFilters();
-            if (filters.size() <= keys.build().size() &&
-                    hasDistinctSymbols(ImmutableList.copyOf(filters.values())) &&
-                    keys.build().containsAll(filters.values())) {
-                return true;
+            List<Symbol> symbols = ImmutableList.copyOf(join.getDynamicFilters().values());
+            if (!hasDistinctSymbols(symbols)) {
+                return false;
             }
-            return join.getFilter().isPresent() &&
-                    join.getDistributionType().equals(Optional.of(REPLICATED)) &&
-                    isReplicatedBuild(join) &&
-                    hasDistinctSymbols(ImmutableList.copyOf(filters.values())) &&
-                    filters.values().stream().allMatch(symbol -> symbol.type().isOrderable());
-        }
-
-        private boolean supportsSingleKeyDynamicFilters(JoinNode join, JoinKeys keys)
-        {
-            Map<DynamicFilterId, Symbol> filters = join.getDynamicFilters();
-            if (filters.isEmpty()) {
-                return true;
-            }
-            if (filters.size() == 1 && getOnlyElement(filters.values()).equals(keys.build().getFirst())) {
+            if (keys.build().containsAll(symbols)) {
                 return true;
             }
             // The collector publishes each extra build-column domain (for example from a range join
             // filter) to the coordinator, and to a local probe scan, both of which apply the
             // consumer's comparison operator as in stock. Without that scan, nothing in this stage
-            // consumes them.
+            // consumes them. Only a one-key join publishes them to a colocated scan.
             return join.getFilter().isPresent() &&
-                    hasDistinctSymbols(ImmutableList.copyOf(filters.values())) &&
-                    filters.values().stream().allMatch(symbol -> symbol.type().isOrderable()) &&
+                    symbols.stream().allMatch(symbol -> symbol.type().isOrderable()) &&
                     ((join.getDistributionType().equals(Optional.of(REPLICATED)) && isReplicatedBuild(join)) ||
-                            (hasRepartitionedBuild(join) && (isRepartitionedRemoteProbe(join.getLeft()) || isScanFreeJoinProbe(join.getLeft()))) ||
-                            colocatedProbe(join, keys) instanceof ColocatedScans);
+                            isScanFreePartitionedJoin(join) ||
+                            (keys.build().size() == 1 && colocatedProbe(join, keys) instanceof ColocatedScans));
         }
 
         // One to three keys of the types the hash join supports, of one type on both sides of each clause
@@ -1735,7 +1719,7 @@ public final class V2LocalExecutionPlanner
             if (join.getDistributionType().equals(Optional.of(REPLICATED))) {
                 return true;
             }
-            if (!isScanFreeMultiKeyJoin(join)) {
+            if (!isScanFreePartitionedJoin(join)) {
                 return false;
             }
             Set<Symbol> inputs = SymbolsExtractor.extractUnique(join.getFilter().orElseThrow());
@@ -1743,14 +1727,19 @@ public final class V2LocalExecutionPlanner
                     (join.getRight() instanceof ExchangeNode gather && isSingleLocalGather(gather));
         }
 
-        private boolean isScanFreeMultiKeyJoin(JoinNode join)
+        private boolean isScanFreePartitionedJoin(JoinNode join)
         {
             return join.getDistributionType().equals(Optional.of(PARTITIONED)) &&
-                    (isScanFreeMultiKeySide(join.getLeft()) || isScanFreeJoinProbe(join.getLeft())) &&
-                    isScanFreeMultiKeySide(join.getRight());
+                    isScanFreeProbe(join.getLeft()) &&
+                    isScanFreeSide(join.getRight());
         }
 
-        private boolean isScanFreeMultiKeySide(PlanNode side)
+        private boolean isScanFreeProbe(PlanNode probe)
+        {
+            return isScanFreeSide(probe) || isScanFreeJoinProbe(probe);
+        }
+
+        private boolean isScanFreeSide(PlanNode side)
         {
             if (isRepartitionedRemoteProbe(side)) {
                 return true;
@@ -1758,7 +1747,7 @@ public final class V2LocalExecutionPlanner
             if (searchFrom(side).whereIsInstanceOfAny(TableScanNode.class).matches()) {
                 return false;
             }
-            // A scan-free multi-key side may contain REPLICATE remotes only inside the build of a
+            // A scan-free side may contain REPLICATE remotes only inside the build of a
             // validated DF-free broadcast cross join (as in TPC-DS q14b stage 1), never as a bare remote.
             return hasRepartitionedMainStream(side);
         }
@@ -1797,14 +1786,6 @@ public final class V2LocalExecutionPlanner
         private static boolean hasDistinctSymbols(List<Symbol> symbols)
         {
             return ImmutableSet.copyOf(symbols).size() == symbols.size();
-        }
-
-        private static boolean hasRepartitionedBuild(JoinNode join)
-        {
-            return join.getDistributionType().equals(Optional.of(PARTITIONED)) &&
-                    join.getRight() instanceof ExchangeNode exchange && exchange.getScope() == LOCAL &&
-                    exchange.getOrderingScheme().isEmpty() && exchange.getSources().size() == 1 &&
-                    isRepartitionedRemoteSource(getOnlyElement(exchange.getSources()));
         }
 
         private static boolean isSingleLocalGather(ExchangeNode exchange)
@@ -2187,7 +2168,7 @@ public final class V2LocalExecutionPlanner
                 }
                 else if (keys.build().size() > 1) {
                     List<Type> keyTypes = types(keys.build());
-                    if (isScanFreeMultiKeyJoin(join) &&
+                    if (isScanFreePartitionedJoin(join) &&
                             (buildStreams == StreamRequirement.FIXED ||
                                     (join.getRight() instanceof ExchangeNode gather && isSingleLocalGather(gather)))) {
                         localProbes = ImmutableSet.of();
@@ -2223,14 +2204,10 @@ public final class V2LocalExecutionPlanner
                         }
                     }
                 }
-                else if (isRepartitionedRemoteProbe(join.getLeft())) {
-                    // A remote source, or an aggregation or a union over repartitioned remote
-                    // sources, scans nothing in this stage, so only other stages consume the filter.
-                    localProbes = ImmutableSet.of();
-                }
-                else if (isScanFreeJoinProbe(join.getLeft())) {
-                    // The join below plans its own probe. With no scan in this probe, only
-                    // other stages consume the filter, as for a remote probe.
+                else if (isScanFreeProbe(join.getLeft())) {
+                    // A remote source, an aggregation or a union over repartitioned remote sources,
+                    // or a join that plans its own probe scans nothing in this stage, so only other
+                    // stages consume the filters.
                     localProbes = ImmutableSet.of();
                 }
                 else if (buildStreams == StreamRequirement.FIXED && join.getLeft() instanceof AggregationNode partial && partial.getSource() instanceof FilterNode filter &&
