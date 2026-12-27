@@ -15,6 +15,7 @@ package io.trino.blob.cache.alluxio;
 
 import alluxio.client.file.URIStatus;
 import alluxio.client.file.cache.CacheManager;
+import alluxio.client.file.cache.store.PageStoreDir;
 import alluxio.conf.AlluxioConfiguration;
 import io.opentelemetry.api.trace.Tracer;
 import io.trino.spi.cache.Blob;
@@ -44,6 +45,7 @@ final class AlluxioBlob
             String cacheKey,
             URIStatus status,
             CacheManager cacheManager,
+            PageStoreDir cacheDirectory,
             AlluxioConfiguration configuration,
             AlluxioCacheStats statistics)
     {
@@ -51,7 +53,7 @@ final class AlluxioBlob
         this.description = delegate.toString();
         this.length = requireNonNull(status, "status is null").getLength();
         this.statistics = requireNonNull(statistics, "statistics is null");
-        this.helper = new AlluxioInputHelper(tracer, description, cacheKey, status, cacheManager, configuration, statistics);
+        this.helper = new AlluxioInputHelper(tracer, description, cacheKey, status, cacheManager, cacheDirectory, configuration, statistics);
     }
 
     @Override

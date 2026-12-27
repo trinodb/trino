@@ -38,6 +38,12 @@ applies to the whole disk and not only to the spill files on it. A spill path
 whose disk has no room left under the threshold is not used for new spills, and
 a spill that needs more room than the disk has left under it fails.
 
+The `alluxio` [file system cache](/object-storage/file-system-cache) on the same
+disk stays within the threshold too. The cache gives space back when spilling
+needs it, so a disk that is full of cached data still counts as available. The
+threshold is enforced by reclaiming cache space and can be exceeded until a
+later disk space reading triggers a successful reclaim.
+
 ## `spiller-threads`
 
 - **Type:** {ref}`prop-type-integer`

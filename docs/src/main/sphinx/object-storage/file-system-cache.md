@@ -164,6 +164,10 @@ configuration.
     directory. Each value is an integer between 1 and 100. Order of values must
     be identical to the directories list. If multiple directories use the same
     disk, ensure that total percentages per drive remains below 100 percent.
+    On a disk shared with spill directories, the cache is also limited by
+    [`spiller-max-used-space-threshold`](/admin/properties-spilling), which can
+    be exceeded until a later disk space reading triggers a successful reclaim
+    of cache space.
     Configuring either `fs.cache.max-sizes` or
     `fs.cache.max-disk-usage-percentages` is required.
 * - `fs.cache.ttl`
@@ -193,6 +197,9 @@ The `local` cache manager uses the same properties and default values as the
   4kB and with a minimum of 16kB for each page. Trino removes the least frequently
   read files when 95 percent of the maximum size is in use, or when the disk is
   full.
+* The cache does not give space back to spilling, and is not limited by
+  [`spiller-max-used-space-threshold`](/admin/properties-spilling). Use a
+  different disk than the spill directories.
 * The additional property `fs.cache.page-protection` selects how cached data is
   protected on the disks:
   * `NONE`, the default, detects most, but not all, data that was lost in a power
@@ -308,7 +315,17 @@ RAM disk used as an in-memory cache.
 
 In all cases, avoid using the root partition and disk of the node. Instead
 attach one or more dedicated storage devices for the cache on each node. Storage
-should be local, dedicated on each node, and not shared.
+should be local, dedicated on each node, and not shared with other
+applications.
+
+A cache directory of the `alluxio` cache manager can use the same disk as the
+[spill](/admin/spill) directories of the node. The cache then gives space back
+when spilling needs it, and the cache and spill together are limited by
+[`spiller-max-used-space-threshold`](/admin/properties-spilling) of that disk.
+The threshold is enforced by reclaiming cache space and can be exceeded until a
+later disk space reading triggers a successful reclaim.
+On such a disk the cache holds less than `fs.cache.max-sizes` or
+`fs.cache.max-disk-usage-percentages` allow whenever that threshold is lower.
 
 Your deployment method for Trino decides how to attach storage and create the
 directories for caching. Typically you need to connect a fast storage system,
