@@ -17,6 +17,9 @@ import com.google.common.collect.Comparators;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Multiset;
+import com.google.common.collect.Streams;
+import com.google.common.graph.Traverser;
 import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.cost.PlanCostEstimate;
@@ -54,13 +57,16 @@ import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.UnnestNode;
 
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMultiset.toImmutableMultiset;
 import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
@@ -88,6 +94,7 @@ import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static java.lang.Double.isNaN;
 import static java.util.Comparator.comparingDouble;
 import static java.util.Objects.requireNonNull;
+import static java.util.function.Function.identity;
 
 /**
  * A plan with one join that can still choose between broadcasting and partitioning its build side once the build
@@ -129,7 +136,8 @@ public record AdaptiveJoinPlan(
     /**
      * Chooses the join with the largest probe side among those that can broadcast or partition with the same result.
      * A broadcast join is left alone when its build side is known to be well below the limit. A plan node this does not
-     * know rules its fragment out. The session must have the V2 properties, which exist only when the cluster enables V2.
+     * know rules its fragment out, and so does a shared fragment next to the join. The session must have the V2 properties,
+     * which exist only when the cluster enables V2.
      */
     public static Optional<AdaptiveJoinPlan> create(Session session, SubPlan plan)
     {
@@ -138,10 +146,13 @@ public record AdaptiveJoinPlan(
                 getJoinDistributionType(session) != JoinDistributionType.AUTOMATIC) {
             return Optional.empty();
         }
+        Multiset<PlanFragmentId> consumers = plan.getAllFragments().stream()
+                .flatMap(AdaptiveJoinPlan::sourceFragments)
+                .collect(toImmutableMultiset());
         // Skips the root stage, because findProbePath does not accept the output node above its joins
-        return plan.getChildren().stream()
-                .flatMap(AdaptiveJoinPlan::stages)
+        return stages(plan.getChildren())
                 .flatMap(stage -> findCandidates(session, stage).stream())
+                .filter(candidate -> hasOnlyOwnStages(candidate, consumers))
                 .filter(candidate -> canDeferDecision(session, candidate))
                 // An unknown size sorts first, and max keeps the first of equal candidates
                 .max(comparingDouble(candidate -> isNaN(candidate.probeSize()) ? -1 : candidate.probeSize()))
@@ -252,6 +263,26 @@ public record AdaptiveJoinPlan(
                 .map(input -> new BuildStage(input, child(stage, getOnlyElement(input.source().getSourceFragmentIds()))));
     }
 
+    /**
+     * The output of the build stage has no type before the choice, but another consumer needs one from the start. The other
+     * stages around the join change their consumer with the choice, so nothing else can read them.
+     */
+    private static boolean hasOnlyOwnStages(Candidate candidate, Multiset<PlanFragmentId> consumers)
+    {
+        PlanFragment joinFragment = candidate.joinStage().getFragment();
+        return Stream.of(
+                        Stream.of(joinFragment.getId()),
+                        sourceFragments(joinFragment),
+                        candidate.probeStage().stream().flatMap(probeStage -> sourceFragments(probeStage.getFragment())))
+                .flatMap(identity())
+                .allMatch(fragmentId -> consumers.count(fragmentId) == 1);
+    }
+
+    private static Stream<PlanFragmentId> sourceFragments(PlanFragment fragment)
+    {
+        return fragment.getRemoteSourceNodes().stream().flatMap(source -> source.getSourceFragmentIds().stream());
+    }
+
     private static boolean canDeferDecision(Session session, Candidate candidate)
     {
         // The join stage starts after the build stage, so nothing the build stage needs can wait for the join stage
@@ -260,7 +291,7 @@ public record AdaptiveJoinPlan(
                 .map(probeStage -> getProducedDynamicFilters(probeStage.getFragment().getRoot()))
                 .orElse(ImmutableSet.of());
         Set<DynamicFilterId> filters = union(joinStageFilters, probeStageFilters);
-        if (stages(candidate.buildStage()).anyMatch(stage -> !Collections.disjoint(getOutboundDynamicFilters(stage.getFragment()), filters))) {
+        if (stages(ImmutableList.of(candidate.buildStage())).anyMatch(stage -> !Collections.disjoint(getOutboundDynamicFilters(stage.getFragment()), filters))) {
             return false;
         }
         PlanFragment build = candidate.buildStage().getFragment();
@@ -470,26 +501,32 @@ public record AdaptiveJoinPlan(
     // Picks the children the fragment reads, the first one if a stage is given twice
     private static SubPlan createStage(PlanFragment fragment, List<SubPlan> stages)
     {
-        return new SubPlan(fragment, fragment.getRemoteSourceNodes().stream()
-                .flatMap(source -> source.getSourceFragmentIds().stream())
+        return new SubPlan(fragment, sourceFragments(fragment)
                 .map(id -> stages.stream().filter(stage -> stage.getFragment().getId().equals(id)).findFirst().orElseThrow())
                 .collect(toImmutableList()));
     }
 
+    // A shared stage stays one object, also if both the replacement and another stage read it
     private static SubPlan replaceStage(SubPlan plan, SubPlan replacement)
     {
-        if (plan.getFragment().getId().equals(replacement.getFragment().getId())) {
-            return replacement;
+        Map<SubPlan, SubPlan> replaced = new HashMap<>();
+        for (SubPlan stage : Traverser.forGraph(SubPlan::getChildren).depthFirstPostOrder(plan)) {
+            if (stage.getFragment().getId().equals(replacement.getFragment().getId())) {
+                replaced.put(stage, replacement);
+                continue;
+            }
+            List<SubPlan> children = stage.getChildren().stream()
+                    .map(replaced::get)
+                    .collect(toImmutableList());
+            replaced.put(stage, children.equals(stage.getChildren()) ? stage : new SubPlan(stage.getFragment(), children));
         }
-        List<SubPlan> children = plan.getChildren().stream()
-                .map(child -> replaceStage(child, replacement))
-                .collect(toImmutableList());
-        return new SubPlan(plan.getFragment(), children);
+        return replaced.get(plan);
     }
 
-    private static Stream<SubPlan> stages(SubPlan plan)
+    // Has a stage with several consumers once
+    private static Stream<SubPlan> stages(List<SubPlan> plans)
     {
-        return Stream.concat(Stream.of(plan), plan.getChildren().stream().flatMap(AdaptiveJoinPlan::stages));
+        return Streams.stream(Traverser.forGraph(SubPlan::getChildren).depthFirstPreOrder(plans));
     }
 
     private static SubPlan child(SubPlan stage, PlanFragmentId id)
