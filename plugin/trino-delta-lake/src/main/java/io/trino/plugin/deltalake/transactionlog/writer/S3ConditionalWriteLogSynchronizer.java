@@ -14,31 +14,23 @@
 package io.trino.plugin.deltalake.transactionlog.writer;
 
 import com.google.inject.Inject;
-import io.airlift.log.Logger;
-import io.airlift.slice.Slice;
-import io.airlift.slice.Slices;
-import io.trino.filesystem.FileMayHaveAlreadyExistedException;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
-import io.trino.filesystem.TrinoInput;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
 import io.trino.plugin.deltalake.DeltaLakeTableCredentials;
 import io.trino.spi.connector.ConnectorSession;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.FileAlreadyExistsException;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.plugin.deltalake.transactionlog.writer.TransactionLogEntryVerifier.isEntryStored;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 
 public class S3ConditionalWriteLogSynchronizer
         implements TransactionLogSynchronizer
 {
-    private static final Logger log = Logger.get(S3ConditionalWriteLogSynchronizer.class);
-
     private final DeltaLakeFileSystemFactory fileSystemFactory;
 
     @Inject
@@ -59,41 +51,12 @@ public class S3ConditionalWriteLogSynchronizer
         try {
             fileSystem.newOutputFile(newLogEntryPath).createExclusive(entryContents);
         }
-        catch (FileAlreadyExistsException e) {
-            throw new TransactionConflictException("Conflict detected while writing Transaction Log entry %s to S3".formatted(newLogEntryPath), e);
-        }
-        catch (FileMayHaveAlreadyExistedException mayExistException) {
-            // Check if the object was actually created by a previous attempt of AWS SDK's implicit retries
-            // This is workaround for AWS SDK limitation: https://github.com/aws/aws-sdk-java-v2/issues/6580
-            try {
-                try (TrinoInput trinoInput = fileSystem.newInputFile(newLogEntryPath).newInput()) {
-                    Slice readBack = trinoInput.readTail(entryContents.length + 1);
-                    // The contents are unique per query, so if they match, we know we created it
-                    boolean createdByUs = readBack.equals(Slices.wrappedBuffer(entryContents));
-                    if (createdByUs) {
-                        // This should be a rare situation. Since we're masking a potential problem, log so that it surfaces if it becomes frequent.
-                        log.warn(
-                                """
-                                Potential conflict falsely detected while writing Transaction Log entry %s to S3. \
-                                This may happen in rare cases when network retries are involved. \
-                                If this happens frequently, consider inspecting network infrastructure between Trino and S3.""",
-                                newLogEntryPath);
-                    }
-                    else {
-                        throw new TransactionConflictException("Conflict detected while writing Transaction Log entry %s to S3".formatted(newLogEntryPath), mayExistException);
-                    }
-                }
-            }
-            catch (IOException | RuntimeException verificationException) {
-                TransactionConflictException conflictException = new TransactionConflictException(
-                        "Potential conflict suspected while writing Transaction Log entry %s to S3. Conflicting object provenance could not be verified".formatted(newLogEntryPath),
-                        verificationException);
-                conflictException.addSuppressed(mayExistException);
-                throw conflictException;
-            }
-        }
         catch (IOException e) {
-            throw new UncheckedIOException(e);
+            // The object might have been created by this call, for example by a previous attempt of AWS SDK's implicit retries,
+            // or when a proxy sent the request again. This is workaround for AWS SDK limitation: https://github.com/aws/aws-sdk-java-v2/issues/6580
+            if (!isEntryStored(fileSystem, newLogEntryPath, entryContents, e)) {
+                throw new TransactionCommitStateUnknownException(newLogEntryPath, e);
+            }
         }
     }
 

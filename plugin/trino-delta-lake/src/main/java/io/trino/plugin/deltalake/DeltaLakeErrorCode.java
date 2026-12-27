@@ -27,6 +27,7 @@ public enum DeltaLakeErrorCode
     DELTA_LAKE_BAD_DATA(2, EXTERNAL),
     DELTA_LAKE_BAD_WRITE(3, EXTERNAL),
     DELTA_LAKE_FILESYSTEM_ERROR(4, EXTERNAL),
+    DELTA_LAKE_COMMIT_STATE_UNKNOWN(5, EXTERNAL, true),
     /**/;
 
     private final ErrorCode errorCode;
@@ -34,6 +35,11 @@ public enum DeltaLakeErrorCode
     DeltaLakeErrorCode(int code, ErrorType type)
     {
         errorCode = new ErrorCode(code + 0x0506_0000, name(), type);
+    }
+
+    DeltaLakeErrorCode(int code, ErrorType type, boolean fatal)
+    {
+        errorCode = new ErrorCode(code + 0x0506_0000, name(), type, fatal);
     }
 
     @Override

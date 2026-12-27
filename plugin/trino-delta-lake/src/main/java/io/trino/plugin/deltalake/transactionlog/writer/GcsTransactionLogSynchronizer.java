@@ -21,10 +21,9 @@ import io.trino.plugin.deltalake.DeltaLakeTableCredentials;
 import io.trino.spi.connector.ConnectorSession;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
-import java.nio.file.FileAlreadyExistsException;
 import java.util.Optional;
 
+import static io.trino.plugin.deltalake.transactionlog.writer.TransactionLogEntryVerifier.isEntryStored;
 import static java.util.Objects.requireNonNull;
 
 public class GcsTransactionLogSynchronizer
@@ -47,11 +46,11 @@ public class GcsTransactionLogSynchronizer
         try {
             fileSystem.newOutputFile(newLogEntryPath).createExclusive(entryContents);
         }
-        catch (FileAlreadyExistsException e) {
-            throw new TransactionConflictException("Conflict detected while writing Transaction Log entry " + newLogEntryPath + " to GCS", e);
-        }
         catch (IOException e) {
-            throw new UncheckedIOException(e);
+            // An existing entry is not necessarily a conflict, it might have been created by a previous attempt of the client's implicit retries
+            if (!isEntryStored(fileSystem, newLogEntryPath, entryContents, e)) {
+                throw new TransactionCommitStateUnknownException(newLogEntryPath, e);
+            }
         }
     }
 

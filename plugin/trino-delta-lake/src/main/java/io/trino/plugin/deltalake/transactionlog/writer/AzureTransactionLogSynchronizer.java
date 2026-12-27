@@ -26,6 +26,7 @@ import java.io.UncheckedIOException;
 import java.util.Optional;
 import java.util.UUID;
 
+import static io.trino.plugin.deltalake.transactionlog.writer.TransactionLogEntryVerifier.isEntryStored;
 import static java.util.Objects.requireNonNull;
 
 public class AzureTransactionLogSynchronizer
@@ -46,7 +47,7 @@ public class AzureTransactionLogSynchronizer
     {
         Location tmpFilePath = newLogEntryPath.appendSuffix("." + UUID.randomUUID() + ".tmp");
 
-        boolean conflict = false;
+        boolean renameFailed = false;
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         try {
             try (OutputStream outputStream = fileSystem.newOutputFile(tmpFilePath).create()) {
@@ -56,20 +57,29 @@ public class AzureTransactionLogSynchronizer
                 fileSystem.renameFile(tmpFilePath, newLogEntryPath);
             }
             catch (IOException e) {
-                conflict = true;
+                renameFailed = true;
                 throw e;
             }
         }
         catch (IOException e) {
+            boolean temporaryFileDeleted = false;
             try {
                 fileSystem.deleteFile(tmpFilePath);
+                temporaryFileDeleted = true;
             }
             catch (IOException | RuntimeException ex) {
                 if (!e.equals(ex)) {
                     e.addSuppressed(ex);
                 }
             }
-            if (conflict) {
+            if (renameFailed) {
+                if (isEntryStored(fileSystem, newLogEntryPath, entryContents, e)) {
+                    return;
+                }
+                if (!temporaryFileDeleted) {
+                    throw new TransactionCommitStateUnknownException(newLogEntryPath, e);
+                }
+                // Without the temporary file the rename can no longer succeed, so the commit can be retried
                 throw new TransactionConflictException("Conflict detected while writing Transaction Log entry to ADLS", e);
             }
             throw new UncheckedIOException(e);

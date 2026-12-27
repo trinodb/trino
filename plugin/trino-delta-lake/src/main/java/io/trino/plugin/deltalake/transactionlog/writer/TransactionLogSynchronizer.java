@@ -25,6 +25,7 @@ public interface TransactionLogSynchronizer
      * Performs atomic write of transaction log entry file.
      *
      * @throws TransactionConflictException If file cannot be written because of conflict with other transaction
+     * @throws TransactionCommitStateUnknownException If writing failed, but the file may have been written or may still be written
      * @throws RuntimeException If some other unexpected error occurs
      */
     void write(ConnectorSession session, Optional<DeltaLakeTableCredentials> tableCredentials, String clusterId, Location newLogEntryPath, byte[] entryContents);
