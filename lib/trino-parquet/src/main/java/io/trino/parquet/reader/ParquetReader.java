@@ -532,7 +532,8 @@ public class ParquetReader
         @Override
         public boolean trySelectPositions(int[] positions, int offset, int size)
         {
-            if (!options.isSelectedPositionsPushdownEnabled()) {
+            // There is nothing to select when all positions remain
+            if (size == selectedPositions.positionCount() || !options.isSelectedPositionsPushdownEnabled()) {
                 return false;
             }
             SelectedPositions newSelectedPositions = selectedPositions.selectPositionsView(positions, offset, size);

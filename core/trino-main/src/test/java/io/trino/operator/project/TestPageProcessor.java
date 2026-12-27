@@ -14,6 +14,7 @@
 package io.trino.operator.project;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Ints;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -40,6 +41,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -296,13 +298,26 @@ public class TestPageProcessor
                 ImmutableList.of(new InputPageProjection(0)),
                 OptionalInt.of(MAX_BATCH_SIZE));
 
-        SourcePage inputPage = SourcePage.create(createLongSequenceBlock(0, 100));
+        for (int positionCount : new int[] {1, 100}) {
+            List<Integer> offeredPositions = new ArrayList<>();
+            SourcePage inputPage = new TestingSourcePage(positionCount, createLongSequenceBlock(0, positionCount))
+            {
+                @Override
+                public boolean trySelectPositions(int[] positions, int offset, int size)
+                {
+                    offeredPositions.addAll(Ints.asList(positions).subList(offset, offset + size));
+                    return false;
+                }
+            };
 
-        Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, inputPage);
+            Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, inputPage);
 
-        List<Optional<Page>> outputPages = ImmutableList.copyOf(output);
-        Page outputPage = getOnlyElement(outputPages).orElseThrow();
-        assertPageEquals(ImmutableList.of(BIGINT), outputPage, new Page(createLongSequenceBlock(0, 100)));
+            List<Optional<Page>> outputPages = ImmutableList.copyOf(output);
+            Page outputPage = getOnlyElement(outputPages).orElseThrow();
+            assertPageEquals(ImmutableList.of(BIGINT), outputPage, new Page(createLongSequenceBlock(0, positionCount)));
+            // the page has to know that its remaining columns are needed
+            assertThat(offeredPositions).containsExactlyElementsOf(IntStream.range(0, positionCount).boxed().toList());
+        }
     }
 
     @Test

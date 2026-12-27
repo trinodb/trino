@@ -51,6 +51,7 @@ import static io.trino.operator.WorkProcessor.ProcessState.finished;
 import static io.trino.operator.WorkProcessor.ProcessState.ofResult;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.block.DictionaryId.randomDictionaryId;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 
@@ -72,6 +73,8 @@ public class PageProcessor
 
     private FilterEvaluator dynamicFilterEvaluator;
     private int projectBatchSize;
+    // Every element is its own index. Grows to the largest page
+    private int[] identityPositions = new int[0];
 
     public PageProcessor(Optional<FilterEvaluator> filterEvaluator, Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier, List<? extends PageProjection> projections, OptionalInt initialBatchSize)
     {
@@ -158,26 +161,23 @@ public class PageProcessor
             return WorkProcessor.of(new Page(selectedPositions.size()));
         }
 
-        if (!selectedPositions.isAllPositions(page.getPositionCount())) {
-            int[] positions;
-            int positionsOffset;
-            if (selectedPositions.isList()) {
-                positions = selectedPositions.getPositions();
-                positionsOffset = selectedPositions.getOffset();
-            }
-            else {
-                positions = new int[selectedPositions.size()];
-                positionsOffset = 0;
-                for (int index = 0; index < positions.length; index++) {
-                    positions[index] = selectedPositions.getOffset() + index;
-                }
-            }
-            if (page.trySelectPositions(positions, positionsOffset, selectedPositions.size())) {
-                selectedPositions = positionsRange(0, selectedPositions.size());
-            }
+        // Also done when all positions remain, as it tells the page that the columns not loaded by the filters are needed
+        int[] positions = selectedPositions.isList() ? selectedPositions.getPositions() : identityPositions(page.getPositionCount());
+        if (page.trySelectPositions(positions, selectedPositions.getOffset(), selectedPositions.size())) {
+            selectedPositions = positionsRange(0, selectedPositions.size());
         }
 
         return WorkProcessor.create(new ProjectSelectedPositions(session, memoryContext, metrics, page, selectedPositions));
+    }
+
+    private int[] identityPositions(int positionCount)
+    {
+        if (identityPositions.length < positionCount) {
+            // Doubled, as the first pages of a scan have a growing number of positions
+            identityPositions = new int[max(positionCount, identityPositions.length * 2)];
+            Arrays.setAll(identityPositions, index -> index);
+        }
+        return identityPositions;
     }
 
     private class ProjectSelectedPositions

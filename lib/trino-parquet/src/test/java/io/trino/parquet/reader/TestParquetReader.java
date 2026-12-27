@@ -856,7 +856,8 @@ public class TestParquetReader
                 if (secondSelection.length == 0) {
                     continue;
                 }
-                assertThat(page.trySelectPositions(secondSelection, 0, secondSelection.length)).isTrue();
+                boolean positionsRemoved = secondSelection.length < page.getPositionCount();
+                assertThat(page.trySelectPositions(secondSelection, 0, secondSelection.length)).isEqualTo(positionsRemoved);
 
                 Block projectedBlock = page.getBlock(2);
                 for (int position = 0; position < page.getPositionCount(); position++) {
