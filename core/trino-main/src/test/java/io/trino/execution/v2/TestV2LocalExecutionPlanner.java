@@ -193,6 +193,7 @@ import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.collect.Maps.filterKeys;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
@@ -5727,8 +5728,26 @@ final class TestV2LocalExecutionPlanner
         assertThat(prepare(session, fragment(fixedJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
         assertThat(prepare(session, fragment(gatheredJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
 
+        // A range filter also publishes the domain of a build column that is no key, as in TPC-DS Q72
+        var idFilterId = new DynamicFilterId("id_df");
+        var rangeFilters = ImmutableMap.of(addrFilterId, buildAddr, zipFilterId, buildZip, idFilterId, buildId);
+        var range = Optional.<Expression>of(comparison(LESS_THAN, buildId.toSymbolReference(), probeId.toSymbolReference()));
+        var fixedRangeJoin = builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), range, distribution, rangeFilters);
+        var gatheredRangeJoin = builder.join(INNER, probe, gatherBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), range, distribution, rangeFilters);
+        var rightRangeJoin = builder.join(RIGHT, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), range, distribution, rangeFilters);
+        // One key takes the same rule, here for a build computed above its remote source
+        var computedBuild = new ProjectNode(new PlanNodeId("computed_build"), remoteBuild, Assignments.identity(remoteBuild.getOutputSymbols()));
+        var oneKeyBuild = partitionedExchange(new PlanNodeId("one_key_build"), LOCAL, computedBuild, ImmutableList.of(buildAddr));
+        var oneKeyRangeJoin = builder.join(INNER, probe, oneKeyBuild, ImmutableList.of(criteria.getFirst()), ImmutableList.of(probeId), ImmutableList.of(buildId), range, distribution, ImmutableMap.of(addrFilterId, buildAddr, idFilterId, buildId));
+        for (var join : ImmutableList.of(fixedRangeJoin, gatheredRangeJoin, rightRangeJoin, oneKeyRangeJoin)) {
+            assertThat(prepare(session, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        }
+        // Builders on streams that split a key would each miss some of its rows
+        assertThat(prepare(session, fragment(oneKeyRangeJoin.replaceChildren(ImmutableList.of(probe, hashBuild)), FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
+                .isEqualTo(new Declined("Single stream required above exchange " + hashBuild.getId()));
+
         // A DOUBLE key is supported. Negative controls: wrong hash order, mismatched key types, constant/DF filter,
-        // 4-key LEFT (kept <= 3), non-key DF, duplicate DF target, empty DFs, scan/replicated build, scan probe.
+        // 4-key LEFT (kept <= 3), non-key DF without a filter, duplicate DF target, scan/replicated build, scan probe.
         assertThat(prepare(
                 session,
                 fragment(
@@ -5781,7 +5800,8 @@ final class TestV2LocalExecutionPlanner
                 builder.join(LEFT, fourProbe, fourGatherBuild, fourKeys, ImmutableList.of(probeAddr), ImmutableList.of(buildAddr), Optional.empty(), distribution, ImmutableMap.of()),
                 builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, ImmutableMap.of(addrFilterId, buildCountry)),
                 builder.join(INNER, probe, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, ImmutableMap.of(addrFilterId, buildAddr, zipFilterId, buildAddr)),
-                builder.join(INNER, probe, replicatedBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, filters))) {
+                builder.join(INNER, probe, replicatedBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), Optional.empty(), distribution, filters),
+                builder.join(RIGHT, scanFilter, hashBuild, criteria, ImmutableList.of(probeId), ImmutableList.of(buildId), range, distribution, rangeFilters))) {
             assertThat(prepare(session, fragment(invalid, FIXED_HASH_DISTRIBUTION, ImmutableList.of())))
                     .isEqualTo(new Declined("Unsupported JoinNode at " + invalid.getId()));
         }
@@ -5870,6 +5890,41 @@ final class TestV2LocalExecutionPlanner
                         List.of(10L, 100L),
                         List.of(15L, 101L),
                         List.of(16L, 105L));
+                assertClosed(task, buffer, plan.pipelines());
+            }
+        }
+
+        // Two keys leave some of the four builders without rows, and one key has only NULL in the range column.
+        // Neither narrows the published domains.
+        for (var join : ImmutableList.of(fixedRangeJoin, gatheredRangeJoin, oneKeyRangeJoin)) {
+            try (var executor = newSingleThreadScheduledExecutor()) {
+                var task = v2TaskContext(executor, executor, session);
+                var buffer = outputBuffer(task);
+                var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+                assertThat(plan.pipelines().get(1).getDriverInstances()).hasValue(join == gatheredRangeJoin ? 1 : 4);
+                runRemoteInput(task, plan.pipelines().getFirst(), new Page(
+                        createStringsBlock("US", "US", "US"),
+                        createLongsBlock(100L, 103L, null),
+                        createCharsBlock(zipType, Arrays.asList("a", "a", "b")),
+                        createIntsBlock(10, 10, 20),
+                        createDoublesBlock(0.0, 0.0, 0.0)));
+                run(task, plan.pipelines().get(1));
+                var domains = ImmutableMap.of(
+                        addrFilterId, Domain.multipleValues(INTEGER, ImmutableList.of(10L, 20L)),
+                        zipFilterId, Domain.multipleValues(zipType, ImmutableList.of(utf8Slice("a"), utf8Slice("b"))),
+                        idFilterId, Domain.create(ValueSet.of(BIGINT, 100L, 103L), true));
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(filterKeys(domains, join.getDynamicFilters()::containsKey));
+                runRemoteInput(task, plan.pipelines().getLast(), new Page(
+                        createLongsBlock(100, 101, 104, 104),
+                        createIntsBlock(10, 10, 10, 20),
+                        createCharsBlock(zipType, Arrays.asList("a", "a", "a", "b")),
+                        createStringsBlock("US", "US", "US", "US"),
+                        createCharsBlock(shortZip, Arrays.asList("a", "a", "a", "b")),
+                        createDoublesBlock(0.0, 0.0, 0.0, 0.0)));
+                assertThat(joinPairs(buffer)).containsExactlyInAnyOrder(
+                        List.of(101L, 100L),
+                        List.of(104L, 100L),
+                        List.of(104L, 103L));
                 assertClosed(task, buffer, plan.pipelines());
             }
         }
@@ -6499,29 +6554,45 @@ final class TestV2LocalExecutionPlanner
                 Optional.empty(),
                 partitioned,
                 ImmutableMap.of(df1, rightK1, df2, rightK2));
-        try (var executor = newSingleThreadScheduledExecutor()) {
-            var task = v2TaskContext(executor, executor, session);
-            var buffer = outputBuffer(task);
-            var plan = createTestingV2Planner().bind(task, prepared(task, fragment(crossGroupedJoin, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
-            // Probe-first bind order: probe remote[0], probe broadcast remote[1] -> build[2], build remote[3], build broadcast remote[4] -> build[5], hash build[6] (4 drivers), probe[7].
-            assertThat(plan.pipelines()).hasSize(8);
-            assertThat(plan.pipelines().get(6).getDriverInstances()).hasValue(4);
-            runRemoteInput(task, plan.pipelines().get(0), new Page(createIntsBlock(10, 20), createIntsBlock(1, 2), createLongsBlock(5L, 1L)));
-            runRemoteInput(task, plan.pipelines().get(1), new Page(createLongsBlock(2L)));
-            run(task, plan.pipelines().get(2));
-            runRemoteInput(task, plan.pipelines().get(3), new Page(createIntsBlock(10, 20), createIntsBlock(1, 2), createLongsBlock(7L, 1L)));
-            runRemoteInput(task, plan.pipelines().get(4), new Page(createLongsBlock(3L)));
-            run(task, plan.pipelines().get(5));
-            run(task, plan.pipelines().get(6));
-            assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(ImmutableMap.of(
-                    df1, Domain.singleValue(INTEGER, 10L),
-                    df2, Domain.singleValue(INTEGER, 1L)));
-            run(task, plan.pipelines().getLast());
-            List<List<?>> rows = toMaterializedResult(ImmutableList.of(INTEGER, BIGINT, BIGINT), pages(buffer)).getMaterializedRows().stream()
-                    .<List<?>>map(MaterializedRow::getFields)
-                    .toList();
-            assertThat(rows).containsExactly(List.of(10, 5L, 7L));
-            assertClosed(task, buffer, plan.pipelines());
+        // A join on one of the grouping keys takes the same probe, and hashes its build again
+        var oneKeyCrossGroupedJoin = builder.join(
+                INNER,
+                leftProj,
+                partitionedExchange(new PlanNodeId("one_key_hash"), LOCAL, rightProj, ImmutableList.of(rightK1)),
+                ImmutableList.of(new EquiJoinClause(leftK1, rightK1)),
+                ImmutableList.of(leftK1, leftCnt),
+                ImmutableList.of(rightCnt),
+                Optional.empty(),
+                partitioned,
+                ImmutableMap.of(df1, rightK1));
+        for (var join : ImmutableList.of(crossGroupedJoin, oneKeyCrossGroupedJoin)) {
+            try (var executor = newSingleThreadScheduledExecutor()) {
+                var task = v2TaskContext(executor, executor, session);
+                var buffer = outputBuffer(task);
+                var plan = createTestingV2Planner().bind(task, prepared(task, fragment(join, FIXED_HASH_DISTRIBUTION, ImmutableList.of())), buffer);
+                // Probe-first bind order: probe remote[0], probe broadcast remote[1] -> build[2], build remote[3], build broadcast remote[4] -> build[5], hash build[6] (4 drivers), probe[7].
+                // The second hash of the one-key build adds a pipeline before the probe.
+                assertThat(plan.pipelines()).hasSize(join == crossGroupedJoin ? 8 : 9);
+                var builds = plan.pipelines().subList(6, plan.pipelines().size() - 1);
+                assertThat(builds).allSatisfy(pipeline -> assertThat(pipeline.getDriverInstances()).hasValue(4));
+                runRemoteInput(task, plan.pipelines().get(0), new Page(createIntsBlock(10, 20), createIntsBlock(1, 2), createLongsBlock(5L, 1L)));
+                runRemoteInput(task, plan.pipelines().get(1), new Page(createLongsBlock(2L)));
+                run(task, plan.pipelines().get(2));
+                runRemoteInput(task, plan.pipelines().get(3), new Page(createIntsBlock(10, 20), createIntsBlock(1, 2), createLongsBlock(7L, 1L)));
+                runRemoteInput(task, plan.pipelines().get(4), new Page(createLongsBlock(3L)));
+                run(task, plan.pipelines().get(5));
+                builds.forEach(pipeline -> run(task, pipeline));
+                var domains = ImmutableMap.of(
+                        df1, Domain.singleValue(INTEGER, 10L),
+                        df2, Domain.singleValue(INTEGER, 1L));
+                assertThat(task.getCurrentDynamicFilterDomains().getDynamicFilterDomains()).isEqualTo(filterKeys(domains, join.getDynamicFilters()::containsKey));
+                run(task, plan.pipelines().getLast());
+                List<List<?>> rows = toMaterializedResult(ImmutableList.of(INTEGER, BIGINT, BIGINT), pages(buffer)).getMaterializedRows().stream()
+                        .<List<?>>map(MaterializedRow::getFields)
+                        .toList();
+                assertThat(rows).containsExactly(List.of(10, 5L, 7L));
+                assertClosed(task, buffer, plan.pipelines());
+            }
         }
 
         // Without dynamic filters both INNER joins keep their grouped builds on every exchange reader, with nothing to publish

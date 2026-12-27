@@ -60,6 +60,7 @@ import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.DynamicFilters;
+import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.Partitioning;
@@ -3985,22 +3986,23 @@ public class TestEngineParity
     public void testRangeDynamicFilterJoinRoute()
     {
         // tpcds/q72 stage 11 pattern: partitioned single-key INTEGER INNER join with a range
-        // filter that publishes both an EQUAL key DF and a GREATER_THAN non-key build-column DF.
+        // filter that publishes both an EQUAL key DF and a GREATER_THAN non-key build-column DF. At
+        // scale, tpcds/q72 joins the same way on two keys.
         String[] setup = {
                 """
                 CREATE TABLE IF NOT EXISTS memory.default.v2_rdf_probe AS
-                SELECT CAST(k AS integer) AS k, CAST(q AS integer) AS q
+                SELECT CAST(k AS integer) AS k, CAST(j AS integer) AS j, CAST(q AS integer) AS q
                 FROM (VALUES
-                    (1, 5), (1, 10), (1, 15), (1, 25), (1, NULL),
-                    (2, 10), (2, 20), (2, 30), (2, 40), (2, NULL),
-                    (3, 100), (3, 200),
-                    (4, 1), (4, 2), (4, 3),
-                    (NULL, 500)) t(k, q)
+                    (1, 10, 5), (1, 10, 10), (1, 10, 15), (1, 11, 25), (1, 10, NULL),
+                    (2, 20, 10), (2, 20, 20), (2, 20, 30), (2, 20, 40), (2, 20, NULL),
+                    (3, 30, 100), (3, 30, 200),
+                    (4, 40, 1), (4, 40, 2), (4, 40, 3),
+                    (NULL, 50, 500)) t(k, j, q)
                 """,
                 """
                 CREATE TABLE IF NOT EXISTS memory.default.v2_rdf_build AS
-                SELECT CAST(k AS integer) AS k, CAST(q AS integer) AS q
-                FROM (VALUES (1, 10), (1, NULL), (2, 20), (NULL, 50)) t(k, q)
+                SELECT CAST(k AS integer) AS k, CAST(j AS integer) AS j, CAST(q AS integer) AS q
+                FROM (VALUES (1, 10, 10), (1, 10, NULL), (2, 20, 20), (NULL, 50, 50)) t(k, j, q)
                 """,
                 """
                 CREATE TABLE IF NOT EXISTS memory.default.v2_rdf_build_nulls AS
@@ -4009,13 +4011,15 @@ public class TestEngineParity
                 """,
         };
 
-        record RangeCase(String name, String sql, long expectedResultRows, long expectedProbeOutputRows) {}
+        record RangeCase(String name, JoinType type, int keys, String sql, long expectedResultRows, long expectedProbeOutputRows) {}
 
         List<RangeCase> cases = ImmutableList.of(
                 // Key DF {1, 2} matches 10 probe rows; GREATER_THAN range DF (q > 10) further prunes to 5 rows;
                 // join filter (b.q < p.q) keeps 4 matching rows: (1,15,10), (1,25,10), (2,30,20), (2,40,20).
                 new RangeCase(
                         "values_and_nulls",
+                        INNER,
+                        1,
                         """
                         SELECT p.k, p.q, b.q
                         FROM memory.default.v2_rdf_probe p
@@ -4027,6 +4031,8 @@ public class TestEngineParity
                 // Key DF {1, 2} matches 10 rows, but all-NULL build q publishes ONLY_NULL -> GREATER_THAN prunes all rows.
                 new RangeCase(
                         "all_null_range_column",
+                        INNER,
+                        1,
                         """
                         SELECT p.k, p.q, b.q
                         FROM memory.default.v2_rdf_probe p
@@ -4038,6 +4044,8 @@ public class TestEngineParity
                 // Empty build publishes NONE for both DFs -> consumer prunes all rows.
                 new RangeCase(
                         "empty_build",
+                        INNER,
+                        1,
                         """
                         SELECT p.k, p.q, b.q
                         FROM memory.default.v2_rdf_probe p
@@ -4045,7 +4053,32 @@ public class TestEngineParity
                         WHERE b.k < 0 AND b.q < p.q
                         """,
                         0,
-                        0));
+                        0),
+                // The second key's DF also drops (1,11,25), and the join filter keeps (1,10,15), (2,20,30), (2,20,40).
+                new RangeCase(
+                        "two_keys",
+                        INNER,
+                        2,
+                        """
+                        SELECT p.k, p.q, b.q
+                        FROM memory.default.v2_rdf_probe p
+                        JOIN memory.default.v2_rdf_build b ON p.k = b.k AND p.j = b.j
+                        WHERE b.q < p.q
+                        """,
+                        3,
+                        4),
+                // The two build rows with a NULL key or a NULL q also leave the join, unmatched.
+                new RangeCase(
+                        "two_keys_right_join",
+                        RIGHT,
+                        2,
+                        """
+                        SELECT p.k, p.q, b.q
+                        FROM memory.default.v2_rdf_probe p
+                        RIGHT JOIN memory.default.v2_rdf_build b ON p.k = b.k AND p.j = b.j AND b.q < p.q
+                        """,
+                        5,
+                        4));
 
         for (RangeCase rangeCase : cases) {
             QualificationCase.Builder builder = statement(
@@ -4058,6 +4091,11 @@ public class TestEngineParity
                     .session(TASK_CONCURRENCY, "4")
                     .operators("DynamicFilterSourceOperator", "HashBuilderOperator", "LookupJoinOperator")
                     .runsOnV2("HashBuilderSink", "HashJoinOperator");
+            if (rangeCase.keys() > 1) {
+                // Several builders each collect their part of the domains
+                builder.session(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
+                        .runsOnV2("HashBuildStagingSink", "HashBuildFinalizerSource", "HashBuildFinalizer", "HashJoinOperator");
+            }
             if (rangeCase.name().equals("empty_build")) {
                 // Keep the probe stage running to exercise NONE dynamic-filter pruning instead of join short-circuit cancellation.
                 builder.session(JOIN_SHORT_CIRCUIT_ENABLED, "false");
@@ -4073,24 +4111,24 @@ public class TestEngineParity
             List<StageInfo> stages = stages(comparison.stock());
             StageInfo joining = getOnlyElement(stages.stream().filter(stage -> searchFrom(stage.plan().getRoot()).whereIsInstanceOfAny(JoinNode.class).matches()).toList());
             JoinNode join = (JoinNode) searchFrom(joining.plan().getRoot()).whereIsInstanceOfAny(JoinNode.class).findOnlyElement();
-            assertThat(join.getType()).describedAs(plan).isEqualTo(INNER);
+            assertThat(join.getType()).describedAs(plan).isEqualTo(rangeCase.type());
             assertThat(join.getDistributionType()).describedAs(plan).contains(PARTITIONED);
-            assertThat(join.getCriteria()).describedAs(plan).hasSize(1);
-            assertThat(join.getCriteria().getFirst().getLeft().type()).describedAs(plan).isEqualTo(IntegerType.INTEGER);
+            assertThat(join.getCriteria()).describedAs(plan).hasSize(rangeCase.keys()).allSatisfy(clause -> assertThat(clause.getLeft().type()).isEqualTo(IntegerType.INTEGER));
             assertThat(join.getFilter()).describedAs(plan).isPresent();
-            assertThat(join.getDynamicFilters()).describedAs(plan).hasSize(2);
-            assertThat(join.getDynamicFilters().values()).describedAs(plan).contains(join.getCriteria().getFirst().getRight());
+            assertThat(drivers(comparison.v2(), joining, rangeCase.keys() > 1 ? "HashBuildFinalizer" : "HashBuilderSink")).describedAs(plan).isNotEmpty().containsOnly(rangeCase.keys() > 1 ? 4 : 1);
+            assertThat(join.getDynamicFilters()).describedAs(plan).hasSize(rangeCase.keys() + 1);
+            assertThat(join.getDynamicFilters().values()).describedAs(plan).containsAll(join.getCriteria().stream().map(EquiJoinClause::getRight).toList());
 
-            // Both dynamic filters complete on stock and V2 with identical simplified domains.
+            // Every dynamic filter completes on stock and V2 with identical simplified domains.
             DynamicFiltersStats stockFilters = queryInfo(comparison.stock()).getQueryStats().getDynamicFiltersStats();
             DynamicFiltersStats v2Filters = queryInfo(comparison.v2()).getQueryStats().getDynamicFiltersStats();
-            assertThat(stockFilters.getTotalDynamicFilters()).describedAs(plan).isEqualTo(2);
-            assertThat(stockFilters.getDynamicFiltersCompleted()).describedAs(plan).isEqualTo(2);
-            assertThat(v2Filters.getTotalDynamicFilters()).describedAs(plan).isEqualTo(2);
-            assertThat(v2Filters.getDynamicFiltersCompleted()).describedAs(plan).isEqualTo(2);
+            assertThat(stockFilters.getTotalDynamicFilters()).describedAs(plan).isEqualTo(rangeCase.keys() + 1);
+            assertThat(stockFilters.getDynamicFiltersCompleted()).describedAs(plan).isEqualTo(rangeCase.keys() + 1);
+            assertThat(v2Filters.getTotalDynamicFilters()).describedAs(plan).isEqualTo(rangeCase.keys() + 1);
+            assertThat(v2Filters.getDynamicFiltersCompleted()).describedAs(plan).isEqualTo(rangeCase.keys() + 1);
             assertEqualsIgnoreOrder(v2Filters.getDynamicFilterDomainStats(), stockFilters.getDynamicFilterDomainStats(), plan);
 
-            // Consumer scan stage applies both EQUAL and GREATER_THAN and prunes identically to stock.
+            // Consumer scan stage applies each EQUAL and the GREATER_THAN and prunes identically to stock.
             StageInfo probeStage = getOnlyElement(stages.stream()
                     .filter(stage -> searchFrom(stage.plan().getRoot())
                             .where(node -> node instanceof FilterNode filter && DynamicFilters.extractDynamicFilters(filter.getPredicate()).dynamicConjuncts().stream()
@@ -4103,9 +4141,10 @@ public class TestEngineParity
                     .findAll().stream()
                     .flatMap(node -> DynamicFilters.extractDynamicFilters(((FilterNode) node).getPredicate()).dynamicConjuncts().stream())
                     .toList();
-            assertThat(consumerDescriptors).describedAs(plan)
-                    .extracting(DynamicFilters.Descriptor::getOperator)
-                    .containsExactlyInAnyOrder(EQUAL, GREATER_THAN);
+            assertEqualsIgnoreOrder(
+                    consumerDescriptors.stream().map(DynamicFilters.Descriptor::getOperator).toList(),
+                    ImmutableList.<ComparisonOperator>builder().addAll(nCopies(rangeCase.keys(), EQUAL)).add(GREATER_THAN).build(),
+                    plan);
             List<TaskRoute> v2ProbeTasks = tasks(comparison.v2(), probeStage);
             List<TaskRoute> stockProbeTasks = tasks(comparison.stock(), probeStage);
             if (rangeCase.expectedProbeOutputRows() > 0) {
