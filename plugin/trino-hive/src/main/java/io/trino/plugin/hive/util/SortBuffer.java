@@ -74,9 +74,14 @@ public class SortBuffer
         return pageSortBuffer == null;
     }
 
+    public boolean isFull()
+    {
+        return usedMemoryBytes() >= maxMemoryBytes;
+    }
+
     public boolean canAdd(Page page)
     {
-        return (usedMemoryBytes() < maxMemoryBytes) &&
+        return !isFull() &&
                 ((((long) rowCount) + page.getPositionCount()) <= Integer.MAX_VALUE);
     }
 

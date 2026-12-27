@@ -14,9 +14,8 @@
 package io.trino.plugin.hive;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Streams;
 import com.google.common.primitives.Ints;
-import com.google.common.util.concurrent.ListenableFuture;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
@@ -45,19 +44,20 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
-import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.util.concurrent.Futures.immediateFuture;
-import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.plugin.hive.FileWriter.allBlocked;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_TOO_MANY_OPEN_PARTITIONS;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_WRITER_CLOSE_ERROR;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.CompletableFuture.completedFuture;
 import static java.util.stream.Collectors.toList;
 
 public class HivePageSink
@@ -84,14 +84,23 @@ public class HivePageSink
 
     private final long targetMaxFileSize;
     private final long idleWriterMinFileSize;
+    @GuardedBy("this")
     private final List<RollbackAction> closedWriterRollbackActions = new ArrayList<>();
     private final List<Slice> partitionUpdates = new ArrayList<>();
     private final List<Boolean> activeWriters = new ArrayList<>();
 
     private final boolean isMergeSink;
-    private long writtenBytes;
-    private long memoryUsage;
-    private long validationCpuNanos;
+    private final Executor writerCommitExecutor;
+    private final List<Slice> mergeResults = new ArrayList<>();
+    @GuardedBy("this")
+    private boolean aborted;
+    @GuardedBy("this")
+    private boolean finishing;
+    @GuardedBy("this")
+    private int nextWriterToFinish;
+    private volatile long writtenBytes;
+    private volatile long memoryUsage;
+    private volatile long validationCpuNanos;
     private long currentOpenWriters;
 
     public HivePageSink(
@@ -102,7 +111,8 @@ public class HivePageSink
             PageIndexerFactory pageIndexerFactory,
             int maxOpenWriters,
             JsonCodec<PartitionUpdate> partitionUpdateCodec,
-            ConnectorSession session)
+            ConnectorSession session,
+            Executor writerCommitExecutor)
     {
         this.writerFactory = requireNonNull(writerFactory, "writerFactory is null");
 
@@ -115,6 +125,7 @@ public class HivePageSink
         this.partitionUpdateCodec = requireNonNull(partitionUpdateCodec, "partitionUpdateCodec is null");
 
         this.isMergeSink = acidTransaction.isMerge();
+        this.writerCommitExecutor = requireNonNull(writerCommitExecutor, "writerCommitExecutor is null");
         requireNonNull(bucketInfo, "bucketInfo is null");
         this.pagePartitioner = new HiveWriterPagePartitioner(
                 inputColumns,
@@ -182,49 +193,171 @@ public class HivePageSink
     @Override
     public CompletableFuture<Collection<Slice>> finish()
     {
-        return toCompletableFuture(isMergeSink ? doMergeSinkFinish() : doInsertSinkFinish());
+        return finishWriters();
     }
 
-    private ListenableFuture<Collection<Slice>> doMergeSinkFinish()
+    // Commits one writer at a time, on the calling thread or on writerCommitExecutor after a writer waited for disk space.
+    // CPU time spent on writerCommitExecutor is not charged to the query.
+    private CompletableFuture<Collection<Slice>> finishWriters()
     {
-        ImmutableList.Builder<Slice> resultSlices = ImmutableList.builder();
-        for (HiveWriter writer : writers) {
-            if (writer == null) {
-                continue;
+        synchronized (this) {
+            if (aborted) {
+                throw new CancellationException("Page sink aborted");
             }
-            writer.commit();
-            MergeFileWriter mergeFileWriter = (MergeFileWriter) writer.getFileWriter();
-            PartitionUpdateAndMergeResults results = mergeFileWriter.getPartitionUpdateAndMergeResults(writer.getPartitionUpdate());
-            resultSlices.add(wrappedBuffer(PartitionUpdateAndMergeResults.CODEC.toJsonBytes(results)));
+            finishing = true;
         }
-        List<Slice> result = resultSlices.build();
-        writtenBytes = writers.stream()
-                .filter(Objects::nonNull)
-                .mapToLong(HiveWriter::getWrittenBytes)
-                .sum();
-        return immediateFuture(result);
+        CompletableFuture<?> blocked;
+        Collection<Slice> fragments = ImmutableList.of();
+        try {
+            blocked = commitRemainingWriters();
+            if (blocked == NOT_BLOCKED) {
+                fragments = takeFragments();
+            }
+        }
+        catch (Throwable failure) {
+            endFinishStep().ifPresent(rollbackActions -> rollbackAfterAbort(rollbackActions, failure));
+            throw failure;
+        }
+        Optional<List<RollbackAction>> rollbackActions = endFinishStep();
+        if (rollbackActions.isPresent()) {
+            CancellationException cancellation = new CancellationException("Page sink aborted");
+            rollbackAfterAbort(rollbackActions.get(), cancellation);
+            throw cancellation;
+        }
+        if (blocked == NOT_BLOCKED) {
+            return completedFuture(fragments);
+        }
+        // The step has ended, so an abort that arrives before the resumed step rolls back every writer.
+        // The resumed step prepares the writer again and commits it once it has nothing to wait for.
+        return blocked.thenComposeAsync(_ -> finishWriters(), writerCommitExecutor);
     }
 
-    private ListenableFuture<Collection<Slice>> doInsertSinkFinish()
+    // Returns NOT_BLOCKED once every writer is committed, or the future of a writer that waits for disk space
+    private CompletableFuture<?> commitRemainingWriters()
     {
-        for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
-            closeWriter(writerIndex);
+        while (true) {
+            int writerIndex;
+            HiveWriter writer;
+            synchronized (this) {
+                if (aborted) {
+                    throw new CancellationException("Page sink aborted");
+                }
+                writerIndex = nextWriterToFinish;
+                if (writerIndex >= writers.size()) {
+                    return NOT_BLOCKED;
+                }
+                // An abort leaves this writer to the running finish step
+                writer = writers.get(writerIndex);
+            }
+            if (writer != null) {
+                long currentWritten = writer.getWrittenBytes();
+                long currentMemory = writer.getMemoryUsage();
+                CompletableFuture<?> blocked = writer.prepareCommit();
+                writtenBytes += (writer.getWrittenBytes() - currentWritten);
+                memoryUsage += (writer.getMemoryUsage() - currentMemory);
+                if (blocked != NOT_BLOCKED) {
+                    return blocked;
+                }
+                if (isAborted()) {
+                    throw new CancellationException("Page sink aborted");
+                }
+                if (isMergeSink) {
+                    commitMergeWriter(writer);
+                }
+                else {
+                    closeWriter(writerIndex);
+                }
+            }
+            writerFinished();
+        }
+    }
+
+    private synchronized Collection<Slice> takeFragments()
+    {
+        if (isMergeSink) {
+            writtenBytes = writers.stream()
+                    .filter(Objects::nonNull)
+                    .mapToLong(HiveWriter::getWrittenBytes)
+                    .sum();
+            return ImmutableList.copyOf(mergeResults);
         }
         writers.clear();
+        return ImmutableList.copyOf(partitionUpdates);
+    }
 
-        return immediateFuture(ImmutableList.copyOf(partitionUpdates));
+    private void commitMergeWriter(HiveWriter writer)
+    {
+        writer.commit();
+        MergeFileWriter mergeFileWriter = (MergeFileWriter) writer.getFileWriter();
+        PartitionUpdateAndMergeResults results = mergeFileWriter.getPartitionUpdateAndMergeResults(writer.getPartitionUpdate());
+        mergeResults.add(wrappedBuffer(PartitionUpdateAndMergeResults.CODEC.toJsonBytes(results)));
+    }
+
+    private synchronized void writerFinished()
+    {
+        nextWriterToFinish++;
+    }
+
+    private synchronized boolean isAborted()
+    {
+        return aborted;
+    }
+
+    // Ends a finish step. When the sink was aborted while the step ran, returns the rollback of what the step still holds.
+    private synchronized Optional<List<RollbackAction>> endFinishStep()
+    {
+        finishing = false;
+        if (!aborted) {
+            return Optional.empty();
+        }
+        return Optional.of(detachWriters());
     }
 
     @Override
     public void abort()
     {
-        List<RollbackAction> rollbackActions = Streams.concat(
-                        writers.stream()
-                                // writers can contain nulls if an exception is thrown when doAppend expands the writer list
-                                .filter(Objects::nonNull)
-                                .map(writer -> writer::rollback),
-                        closedWriterRollbackActions.stream())
-                .collect(toImmutableList());
+        List<RollbackAction> rollbackActions;
+        synchronized (this) {
+            aborted = true;
+            // A running finish step rolls back the writer that it holds once it sees the abort
+            rollbackActions = detachWriters();
+        }
+        rollback(rollbackActions);
+    }
+
+    // Detaches the open writers and the rollback actions of the closed ones, other than the writer that a running finish step holds
+    @GuardedBy("this")
+    private List<RollbackAction> detachWriters()
+    {
+        List<RollbackAction> rollbackActions = new ArrayList<>();
+        for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
+            HiveWriter writer = writers.get(writerIndex);
+            boolean heldByFinishStep = finishing && writerIndex == nextWriterToFinish;
+            // writers can contain nulls if an exception is thrown when doAppend expands the writer list
+            if (writer != null && !heldByFinishStep) {
+                rollbackActions.add(writer::rollback);
+                writers.set(writerIndex, null);
+            }
+        }
+        rollbackActions.addAll(closedWriterRollbackActions);
+        closedWriterRollbackActions.clear();
+        return rollbackActions;
+    }
+
+    // Rolls back for an abort that has already returned, so the failure is logged as well as attached
+    private static void rollbackAfterAbort(List<RollbackAction> rollbackActions, Throwable failure)
+    {
+        try {
+            rollback(rollbackActions);
+        }
+        catch (RuntimeException rollbackFailure) {
+            LOG.warn(rollbackFailure, "Failed to roll back the writers of an aborted page sink");
+            failure.addSuppressed(rollbackFailure);
+        }
+    }
+
+    private static void rollback(List<RollbackAction> rollbackActions)
+    {
         RuntimeException rollbackException = null;
         for (RollbackAction rollbackAction : rollbackActions) {
             try {
@@ -245,12 +378,13 @@ public class HivePageSink
     @Override
     public CompletableFuture<?> appendPage(Page page)
     {
-        writePage(page);
-        return NOT_BLOCKED;
+        return writePage(page);
     }
 
-    private void writePage(Page page)
+    // Returns a future that completes when the writers of the page can take more rows
+    private CompletableFuture<?> writePage(Page page)
     {
+        CompletableFuture<?> blocked = NOT_BLOCKED;
         int[] writerIndexes = getWriterIndexes(page);
 
         // position count for each writer
@@ -296,12 +430,15 @@ public class HivePageSink
             long currentMemory = writer.getMemoryUsage();
 
             writer.append(pageForWriter);
+            blocked = allBlocked(blocked, writer.isBlocked());
 
             writtenBytes += (writer.getWrittenBytes() - currentWritten);
             memoryUsage += (writer.getMemoryUsage() - currentMemory);
             // Mark this writer as active (i.e. not idle)
             activeWriters.set(index, true);
         }
+
+        return blocked;
     }
 
     private void closeWriter(int writerIndex)
@@ -314,13 +451,16 @@ public class HivePageSink
         long currentWritten = writer.getWrittenBytes();
         long currentMemory = writer.getMemoryUsage();
 
-        closedWriterRollbackActions.add(writer.commit());
+        RollbackAction rollbackAction = writer.commit();
+        synchronized (this) {
+            closedWriterRollbackActions.add(rollbackAction);
+            writers.set(writerIndex, null);
+        }
 
         writtenBytes += (writer.getWrittenBytes() - currentWritten);
         memoryUsage -= currentMemory;
         validationCpuNanos += writer.getValidationCpuNanos();
 
-        writers.set(writerIndex, null);
         currentOpenWriters--;
 
         PartitionUpdate partitionUpdate = writer.getPartitionUpdate();

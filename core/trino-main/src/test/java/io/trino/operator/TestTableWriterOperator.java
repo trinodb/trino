@@ -273,6 +273,35 @@ public class TestTableWriterOperator
         assertThat(memoryContext.getUserMemory()).isEqualTo(0);
     }
 
+    @Test
+    public void testIdleWritersStayOpenAfterFinish()
+            throws Exception
+    {
+        IdleWriterPageSink pageSink = new IdleWriterPageSink();
+        PageSinkManager pageSinkManager = new PageSinkManager(CatalogServiceProvider.singleton(TEST_CATALOG_HANDLE, new ConstantPageSinkProvider(pageSink)));
+        DriverContext driverContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION)
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext();
+        driverContext.getPipelineContext().getTaskContext().setMaxWriterCount(1);
+        try (Operator operator = createTableWriterOperator(
+                pageSinkManager,
+                new DevNullOperatorFactory(1, new PlanNodeId("test")),
+                ImmutableList.of(BIGINT, VARBINARY),
+                TEST_SESSION,
+                driverContext)) {
+            pageSink.setCompletedBytes(1L << 40);
+            operator.addInput(rowPagesBuilder(BIGINT).row(42).buildPage());
+            operator.getOutput();
+            assertThat(pageSink.getIdleWriterCloses()).isEqualTo(1);
+
+            pageSink.setCompletedBytes(1L << 41);
+            operator.addInput(rowPagesBuilder(BIGINT).row(42).buildPage());
+            operator.finish();
+            operator.getOutput();
+            assertThat(pageSink.getIdleWriterCloses()).isEqualTo(1);
+        }
+    }
+
     private void assertMemoryIsReleased(TableWriterOperator tableWriterOperator)
     {
         OperatorContext tableWriterOperatorOperatorContext = tableWriterOperator.getOperatorContext();
@@ -460,5 +489,49 @@ public class TestTableWriterOperator
             }
             pages.clear();
         }
+    }
+
+    private static class IdleWriterPageSink
+            implements ConnectorPageSink
+    {
+        private long completedBytes;
+        private int idleWriterCloses;
+
+        void setCompletedBytes(long completedBytes)
+        {
+            this.completedBytes = completedBytes;
+        }
+
+        int getIdleWriterCloses()
+        {
+            return idleWriterCloses;
+        }
+
+        @Override
+        public CompletableFuture<?> appendPage(Page page)
+        {
+            return NOT_BLOCKED;
+        }
+
+        @Override
+        public long getCompletedBytes()
+        {
+            return completedBytes;
+        }
+
+        @Override
+        public void closeIdleWriters()
+        {
+            idleWriterCloses++;
+        }
+
+        @Override
+        public CompletableFuture<Collection<Slice>> finish()
+        {
+            return completedFuture(ImmutableList.of());
+        }
+
+        @Override
+        public void abort() {}
     }
 }

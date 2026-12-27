@@ -18,6 +18,7 @@ import io.trino.plugin.hive.PartitionUpdate.UpdateMode;
 import io.trino.spi.Page;
 
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static java.util.Objects.requireNonNull;
@@ -75,6 +76,16 @@ public class HiveWriter
         fileWriter.appendRows(dataPage);
         rowCount += dataPage.getPositionCount();
         inputSizeInBytes += dataPage.getSizeInBytes();
+    }
+
+    public CompletableFuture<?> isBlocked()
+    {
+        return fileWriter.isBlocked();
+    }
+
+    public CompletableFuture<?> prepareCommit()
+    {
+        return fileWriter.prepareCommit();
     }
 
     public RollbackAction commit()

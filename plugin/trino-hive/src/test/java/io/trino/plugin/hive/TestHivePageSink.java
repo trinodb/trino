@@ -16,8 +16,17 @@ package io.trino.plugin.hive;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
+import io.trino.disk.ControlledDiskSpaceAccount;
+import io.trino.disk.ControlledDiskSpaceManager;
+import io.trino.disk.LocalDiskSpaceManager;
+import io.trino.disk.RecordingDiskSpaceManager;
+import io.trino.disk.RecordingDiskSpaceManager.Event;
+import io.trino.disk.TestingDiskDevice;
+import io.trino.disk.TestingReclaimableDiskCache;
 import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
@@ -49,6 +58,8 @@ import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.disk.DiskSpaceCacheAccount;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -59,23 +70,39 @@ import io.trino.tpch.LineItemGenerator;
 import io.trino.tpch.TpchColumnType;
 import io.trino.tpch.TpchColumnTypes;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.disk.RecordingDiskSpaceManager.Event.CLOSE;
+import static io.trino.disk.RecordingDiskSpaceManager.Event.WRITE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.FILE_INPUT_FORMAT;
 import static io.trino.metastore.AcidOperation.MERGE;
@@ -123,12 +150,15 @@ import static io.trino.tpch.LineItemColumn.SHIP_MODE;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.Math.round;
 import static java.lang.String.format;
+import static java.util.concurrent.Executors.newCachedThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestHivePageSink
 {
+    private static final long DISK_BYTES = DataSize.of(64, MEGABYTE).toBytes();
     private static final int NUM_ROWS = 1000;
     private static final String SCHEMA_NAME = "test";
     private static final String TABLE_NAME = "test";
@@ -242,6 +272,233 @@ public class TestHivePageSink
         }
 
         assertThat(pageSink.getMemoryUsage()).isGreaterThan(40_000_000);
+    }
+
+    @Test
+    void testAppendPageBlocksWhileSortedWriterWaitsForDiskSpace(@TempDir Path stagingDirectory)
+    {
+        TestingDiskDevice device = new TestingDiskDevice(DISK_BYTES);
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(device, DISK_BYTES);
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> device, new TestingTicker());
+        try (DiskSpaceCacheAccount _ = diskSpaceManager.createCacheAccount("cache", stagingDirectory, DISK_BYTES, cache)) {
+            ConnectorPageSink pageSink = createSortedPageSink(stagingDirectory, diskSpaceManager, LineItemColumn.STATUS, 1);
+
+            CompletableFuture<?> blocked = pageSink.appendPage(createPage(_ -> true, 100));
+            assertThat(blocked).isNotDone();
+            assertThat(cache.pendingReclaims()).isEqualTo(1);
+
+            cache.completeReclaims();
+            assertThat(blocked).isCompleted();
+            pageSink.abort();
+        }
+    }
+
+    @Test
+    void testAppendPageBlocksUntilAllSortedWritersHaveDiskSpace(@TempDir Path stagingDirectory)
+    {
+        assertAppendPageBlocksOnEachSortedWriter(stagingDirectory, 0, 1);
+        assertAppendPageBlocksOnEachSortedWriter(stagingDirectory, 1, 0);
+    }
+
+    private static void assertAppendPageBlocksOnEachSortedWriter(Path stagingDirectory, int firstGrantedAccount, int secondGrantedAccount)
+    {
+        ControlledDiskSpaceManager diskSpaceManager = new ControlledDiskSpaceManager();
+        ConnectorPageSink pageSink = createSortedPageSink(stagingDirectory, diskSpaceManager, LineItemColumn.ORDER_KEY, 2);
+
+        CompletableFuture<?> blocked = pageSink.appendPage(createPage(_ -> true, 100));
+        assertThat(blocked).isNotDone();
+        List<ControlledDiskSpaceAccount> accounts = diskSpaceManager.accounts();
+        assertThat(accounts).hasSize(2);
+        assertThat(accounts).allSatisfy(account -> assertThat(account.pendingReservations()).isEqualTo(1));
+
+        accounts.get(firstGrantedAccount).grantReservations();
+        assertThat(blocked).isNotDone();
+        assertThat(accounts.get(secondGrantedAccount).pendingReservations()).isEqualTo(1);
+
+        accounts.get(secondGrantedAccount).grantReservations();
+        assertThat(blocked).isCompleted();
+        pageSink.abort();
+    }
+
+    @Test
+    void testFinishWaitsForSortedWriterDiskSpace(@TempDir Path stagingDirectory)
+            throws IOException
+    {
+        TestingDiskDevice device = new TestingDiskDevice(DISK_BYTES);
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(device, DISK_BYTES);
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> device, new TestingTicker());
+        try (DiskSpaceCacheAccount _ = diskSpaceManager.createCacheAccount("cache", stagingDirectory, DISK_BYTES, cache)) {
+            ConnectorPageSink pageSink = createSortedPageSink(stagingDirectory, diskSpaceManager, LineItemColumn.STATUS, 1);
+            appendPageWaitingForDiskSpace(pageSink, cache, stagingDirectory);
+
+            CompletableFuture<Collection<Slice>> finished = pageSink.finish();
+            assertThat(finished).isNotDone();
+            assertThat(countFiles(stagingDirectory)).isEqualTo(1);
+
+            cache.completeReclaims();
+            assertThat(finished).isCompleted();
+            assertThat(finished.join()).hasSize(1);
+            assertThat(countFiles(stagingDirectory)).isZero();
+        }
+    }
+
+    @Test
+    void testFinishCommitsOneSortedWriterAtATime(@TempDir Path stagingDirectory)
+    {
+        RecordingDiskSpaceManager diskSpaceManager = new RecordingDiskSpaceManager();
+        ConnectorPageSink pageSink = createSortedPageSink(stagingDirectory, diskSpaceManager, LineItemColumn.ORDER_KEY, 2);
+        pageSink.appendPage(createPage(_ -> true, 100));
+        pageSink.appendPage(createPage(_ -> true, 100));
+        assertThat(pageSink.finish()).succeedsWithin(10, SECONDS)
+                .satisfies(fragments -> assertThat(fragments).hasSize(2));
+
+        // The second writer writes its last temp file after the first writer released its disk space
+        List<Event> events = diskSpaceManager.events();
+        assertThat(events.subList(events.indexOf(CLOSE) + 1, events.size()))
+                .startsWith(WRITE)
+                .containsOnlyOnce(CLOSE)
+                .endsWith(CLOSE);
+    }
+
+    @Test
+    void testAbortWhileFinishWaitsForSortedWriterDiskSpace(@TempDir Path stagingDirectory)
+            throws IOException
+    {
+        TestingDiskDevice device = new TestingDiskDevice(DISK_BYTES);
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(device, DISK_BYTES);
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> device, new TestingTicker());
+        try (DiskSpaceCacheAccount _ = diskSpaceManager.createCacheAccount("cache", stagingDirectory, DISK_BYTES, cache)) {
+            ConnectorPageSink pageSink = createSortedPageSink(stagingDirectory, diskSpaceManager, LineItemColumn.STATUS, 1);
+            appendPageWaitingForDiskSpace(pageSink, cache, stagingDirectory);
+
+            CompletableFuture<Collection<Slice>> finished = pageSink.finish();
+            assertThat(finished).isNotDone();
+
+            pageSink.abort();
+            assertThat(finished).failsWithin(10, SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(CancellationException.class);
+            assertThat(countFiles(stagingDirectory)).isZero();
+        }
+    }
+
+    @Test
+    void testAbortWhileResumedFinishFlushesSortedWriter(@TempDir Path stagingDirectory)
+            throws Exception
+    {
+        CountDownLatch flushEntered = new CountDownLatch(1);
+        CountDownLatch flushReleased = new CountDownLatch(1);
+        AtomicReference<ControlledDiskSpaceAccount> flushingAccount = new AtomicReference<>();
+        ControlledDiskSpaceManager diskSpaceManager = new ControlledDiskSpaceManager();
+        ConnectorPageSink pageSink = createSortedPageSink(stagingDirectory, diskSpaceManager, LineItemColumn.ORDER_KEY, 2);
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-hive-page-sink-%s"));
+        try {
+            CompletableFuture<?> blocked = pageSink.appendPage(createPage(_ -> true, 100));
+            diskSpaceManager.grantReservations();
+            assertThat(blocked).isCompleted();
+            assertThat(pageSink.appendPage(createPage(_ -> true, 100))).isNotDone();
+            assertThat(countFiles(stagingDirectory)).isEqualTo(2);
+            CompletableFuture<Collection<Slice>> finished = pageSink.finish();
+            assertThat(finished).isNotDone();
+
+            // The granting thread resumes the finish and stays inside the flush of the first writer
+            diskSpaceManager.onWrittenBytesAdded(account -> {
+                if (flushingAccount.compareAndSet(null, account)) {
+                    flushEntered.countDown();
+                    assertThat(awaitUninterruptibly(flushReleased, 10, SECONDS)).isTrue();
+                }
+            });
+            executor.execute(diskSpaceManager::grantReservations);
+            assertThat(flushEntered.await(10, SECONDS)).isTrue();
+
+            Future<?> aborted = executor.submit(pageSink::abort);
+            assertThat(aborted).succeedsWithin(10, SECONDS);
+            List<ControlledDiskSpaceAccount> untouchedAccounts = diskSpaceManager.accounts().stream()
+                    .filter(account -> account != flushingAccount.get())
+                    .collect(toImmutableList());
+            assertThat(untouchedAccounts).hasSize(1);
+            assertThat(untouchedAccounts.getFirst().closeCount()).isEqualTo(1);
+            assertThat(flushingAccount.get().closeCount()).isZero();
+            assertThat(finished).isNotDone();
+
+            flushReleased.countDown();
+            assertThat(finished).failsWithin(10, SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(CancellationException.class);
+            assertThat(diskSpaceManager.accounts()).allSatisfy(account -> assertThat(account.closeCount()).isEqualTo(1));
+            assertThat(countFiles(stagingDirectory)).isZero();
+        }
+        finally {
+            flushReleased.countDown();
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void testCompletedBytesOfSortedWriterOpenAtFinish(@TempDir Path stagingDirectory)
+    {
+        TestingDiskDevice device = new TestingDiskDevice(DISK_BYTES);
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> device, new TestingTicker());
+        ConnectorPageSink pageSink = createSortedPageSink(stagingDirectory, diskSpaceManager, LineItemColumn.STATUS, 1);
+        assertThat(pageSink.appendPage(createPage(_ -> true, 100))).isCompleted();
+        assertThat(pageSink.appendPage(createPage(_ -> true, 100))).isCompleted();
+
+        CompletableFuture<Collection<Slice>> finished = pageSink.finish();
+        assertThat(finished).succeedsWithin(10, SECONDS).satisfies(fragments -> {
+            long outputFileBytes = fragments.stream()
+                    .map(fragment -> jsonCodec(PartitionUpdate.class).fromJson(fragment.getBytes()))
+                    .mapToLong(PartitionUpdate::getOnDiskDataSizeInBytes)
+                    .sum();
+            assertThat(outputFileBytes).isPositive();
+            assertThat(pageSink.getCompletedBytes()).isEqualTo(outputFileBytes);
+        });
+        assertThat(pageSink.getMemoryUsage()).isZero();
+    }
+
+    // Leaves the sink with one temporary file and a writer whose next flush waits for the cache to give up space
+    private static void appendPageWaitingForDiskSpace(ConnectorPageSink pageSink, TestingReclaimableDiskCache cache, Path stagingDirectory)
+            throws IOException
+    {
+        CompletableFuture<?> blocked = pageSink.appendPage(createPage(_ -> true, 100));
+        cache.completeReclaims();
+        assertThat(blocked).isCompleted();
+        assertThat(pageSink.appendPage(createPage(_ -> true, 100))).isNotDone();
+        assertThat(countFiles(stagingDirectory)).isEqualTo(1);
+    }
+
+    private static long countFiles(Path directory)
+            throws IOException
+    {
+        try (Stream<Path> files = Files.walk(directory)) {
+            return files.filter(Files::isRegularFile).count();
+        }
+    }
+
+    private static ConnectorPageSink createSortedPageSink(Path stagingDirectory, DiskSpaceManager diskSpaceManager, LineItemColumn bucketColumn, int bucketCount)
+    {
+        HiveConfig config = new HiveConfig()
+                .setHiveStorageFormat(ORC)
+                .setHiveCompressionCodec(NONE)
+                .setTemporaryStagingDirectoryPath(stagingDirectory.toString());
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        HiveMetastore metastore = createTestingFileHiveMetastore(fileSystemFactory, Location.of("memory:///metastore"));
+        BucketInfo bucketInfo = new BucketInfo(
+                ImmutableList.of(bucketColumn.getColumnName()),
+                BUCKETING_V2,
+                bucketCount,
+                ImmutableList.of(new SortingColumn(LineItemColumn.STATUS.getColumnName(), ASCENDING)));
+        return createPageSink(
+                fileSystemFactory,
+                new HiveTransactionHandle(false),
+                config,
+                new SortingFileWriterConfig().setWriterSortBufferSize(DataSize.of(1, BYTE)),
+                metastore,
+                makeFileName(config),
+                new HiveWriterStats(),
+                getColumnHandles(),
+                ImmutableList.of(),
+                Optional.of(bucketInfo),
+                diskSpaceManager);
     }
 
     @Test
@@ -576,6 +833,33 @@ public class TestHivePageSink
             List<String> partitionedBy,
             Optional<BucketInfo> bucketInfo)
     {
+        return createPageSink(
+                fileSystemFactory,
+                transaction,
+                config,
+                sortingFileWriterConfig,
+                metastore,
+                location,
+                stats,
+                columnHandles,
+                partitionedBy,
+                bucketInfo,
+                DiskSpaceManager.NO_OP);
+    }
+
+    private static ConnectorPageSink createPageSink(
+            TrinoFileSystemFactory fileSystemFactory,
+            HiveTransactionHandle transaction,
+            HiveConfig config,
+            SortingFileWriterConfig sortingFileWriterConfig,
+            HiveMetastore metastore,
+            Location location,
+            HiveWriterStats stats,
+            List<HiveColumnHandle> columnHandles,
+            List<String> partitionedBy,
+            Optional<BucketInfo> bucketInfo,
+            DiskSpaceManager diskSpaceManager)
+    {
         LocationHandle locationHandle = new LocationHandle(location, location, DIRECT_TO_TARGET_NEW_DIRECTORY);
         HiveOutputTableHandle handle = new HiveOutputTableHandle(
                 SCHEMA_NAME,
@@ -592,7 +876,7 @@ public class TestHivePageSink
                 NO_ACID_TRANSACTION,
                 false,
                 false);
-        return createPageSinkProvider(fileSystemFactory, config, sortingFileWriterConfig, metastore, stats)
+        return createPageSinkProvider(fileSystemFactory, config, sortingFileWriterConfig, metastore, stats, diskSpaceManager)
                 .createPageSink(transaction, getHiveSession(config), handle, Optional.empty(), TESTING_PAGE_SINK_ID);
     }
 
@@ -602,6 +886,17 @@ public class TestHivePageSink
             SortingFileWriterConfig sortingFileWriterConfig,
             HiveMetastore metastore,
             HiveWriterStats stats)
+    {
+        return createPageSinkProvider(fileSystemFactory, config, sortingFileWriterConfig, metastore, stats, DiskSpaceManager.NO_OP);
+    }
+
+    private static HivePageSinkProvider createPageSinkProvider(
+            TrinoFileSystemFactory fileSystemFactory,
+            HiveConfig config,
+            SortingFileWriterConfig sortingFileWriterConfig,
+            HiveMetastore metastore,
+            HiveWriterStats stats,
+            DiskSpaceManager diskSpaceManager)
     {
         return new HivePageSinkProvider(
                 getDefaultHiveFileWriterFactories(config, fileSystemFactory),
@@ -614,7 +909,9 @@ public class TestHivePageSink
                 sortingFileWriterConfig,
                 new HiveLocationService(HDFS_FILE_SYSTEM_FACTORY, config),
                 jsonCodec(PartitionUpdate.class),
-                stats);
+                stats,
+                diskSpaceManager,
+                newDirectExecutorService());
     }
 
     private static List<HiveColumnHandle> getColumnHandles()

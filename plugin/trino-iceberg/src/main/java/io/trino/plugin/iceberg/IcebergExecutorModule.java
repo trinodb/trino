@@ -46,6 +46,7 @@ public class IcebergExecutorModule
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergDeleteLoading.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergParquetPrefetch.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergWriterClose.class));
+        closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForIcebergWriterCommit.class));
     }
 
     @Singleton
@@ -137,5 +138,14 @@ public class IcebergExecutorModule
     {
         // Writer closing flushes final parts and commits objects to storage; parallelism is bounded by BoundedExecutor
         return newThreadPerTaskExecutor(virtualThreadsNamed("iceberg-writer-close-" + catalogName + "#v%s"));
+    }
+
+    @Provides
+    @Singleton
+    @ForIcebergWriterCommit
+    public ExecutorService createWriterCommitExecutor(CatalogName catalogName)
+    {
+        // Sorted writers that waited for disk space merge and commit here; parallelism is bounded by BoundedExecutor
+        return newCachedThreadPool(daemonThreadsNamed("iceberg-writer-commit-" + catalogName + "-%s"));
     }
 }

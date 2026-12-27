@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.json.JsonCodec;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.TrinoFileSystemFactory;
@@ -38,6 +39,7 @@ import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableExecuteHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.TypeManager;
 
 import java.util.List;
@@ -45,6 +47,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.metastore.cache.CachingHiveMetastore.createPerTransactionCache;
@@ -53,6 +57,9 @@ import static java.util.Objects.requireNonNull;
 public class HivePageSinkProvider
         implements ConnectorPageSinkProvider
 {
+    // Bound the writers per catalog per node that commit after waiting for disk space
+    private static final int WRITER_COMMIT_PARALLELISM = Runtime.getRuntime().availableProcessors();
+
     private final Set<HiveFileWriterFactory> fileWriterFactories;
     private final TrinoFileSystemFactory fileSystemFactory;
     private final PageSorter pageSorter;
@@ -68,6 +75,8 @@ public class HivePageSinkProvider
     private final long perTransactionMetastoreCacheMaximumSize;
     private final boolean temporaryStagingDirectoryEnabled;
     private final String temporaryStagingDirectoryPath;
+    private final DiskSpaceManager diskSpaceManager;
+    private final Executor writerCommitExecutor;
 
     @Inject
     public HivePageSinkProvider(
@@ -81,7 +90,9 @@ public class HivePageSinkProvider
             SortingFileWriterConfig sortingFileWriterConfig,
             LocationService locationService,
             JsonCodec<PartitionUpdate> partitionUpdateCodec,
-            HiveWriterStats hiveWriterStats)
+            HiveWriterStats hiveWriterStats,
+            DiskSpaceManager diskSpaceManager,
+            @ForHiveWriterCommit ExecutorService writerCommitExecutor)
     {
         this.fileWriterFactories = ImmutableSet.copyOf(requireNonNull(fileWriterFactories, "fileWriterFactories is null"));
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
@@ -98,6 +109,8 @@ public class HivePageSinkProvider
         this.perTransactionMetastoreCacheMaximumSize = config.getPerTransactionMetastoreCacheMaximumSize();
         this.temporaryStagingDirectoryEnabled = config.isTemporaryStagingDirectoryEnabled();
         this.temporaryStagingDirectoryPath = config.getTemporaryStagingDirectoryPath();
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
+        this.writerCommitExecutor = new BoundedExecutor(requireNonNull(writerCommitExecutor, "writerCommitExecutor is null"), WRITER_COMMIT_PARALLELISM);
     }
 
     @Override
@@ -186,7 +199,8 @@ public class HivePageSinkProvider
                 session,
                 hiveWriterStats,
                 temporaryStagingDirectoryEnabled,
-                temporaryStagingDirectoryPath);
+                temporaryStagingDirectoryPath,
+                diskSpaceManager);
 
         return new HivePageSink(
                 writerFactory,
@@ -196,6 +210,7 @@ public class HivePageSinkProvider
                 pageIndexerFactory,
                 maxOpenPartitions,
                 partitionUpdateCodec,
-                session);
+                session,
+                writerCommitExecutor);
     }
 }

@@ -254,7 +254,8 @@ Hive connector documentation.
 * - `hive.temporary-staging-directory-path`
   - Controls the location of temporary staging directory that is used for write
     operations. The `${USER}` placeholder can be used to use a different
-    location for each user.
+    location for each user. Temporary files of sorted writes staged on local
+    disk share that disk's budget with spilling and the file system cache.
   - `/tmp/presto-${USER}`
 * - `hive.hive-views.enabled`
   - Enable translation for [Hive views](hive-views).
