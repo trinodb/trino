@@ -44,8 +44,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReadWriteLock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -93,9 +92,7 @@ public class DirectExchangeClient
     @GuardedBy("memoryContextLock")
     @Nullable
     private LocalMemoryContext memoryContext;
-    private final ReadWriteLock memoryContextLock = new ReentrantReadWriteLock();
-    private final Lock memoryContextReadLock = memoryContextLock.readLock();
-    private final Lock memoryContextWriteLock = memoryContextLock.writeLock();
+    private final Lock memoryContextLock = new ReentrantLock();
     private final Executor pageBufferClientCallbackExecutor;
     private final TaskFailureListener taskFailureListener;
 
@@ -239,7 +236,7 @@ public class DirectExchangeClient
             return null;
         }
 
-        // updating retained memory might be expensive, therefore it needs to be updated outside of exclusive lock
+        // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
         updateRetainedMemory();
         scheduleRequestIfNecessary();
 
@@ -357,7 +354,7 @@ public class DirectExchangeClient
             }
             // Buffer may already be closed at this point. In such situation the buffer is expected to simply ignore this call.
             buffer.addPages(client.getRemoteTaskId(), pages);
-            // updating retained memory might be expensive, therefore it needs to be updated outside of exclusive lock
+            // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
             updateRetainedMemory();
         }
 
@@ -376,20 +373,21 @@ public class DirectExchangeClient
 
     private void updateRetainedMemory()
     {
-        memoryContextReadLock.lock();
+        // The size is read and charged under one lock, so a thread delayed between the two cannot overwrite a newer charge
+        memoryContextLock.lock();
         try {
             if (memoryContext != null) {
                 memoryContext.setBytes(buffer.getRetainedSizeInBytes());
             }
         }
         finally {
-            memoryContextReadLock.unlock();
+            memoryContextLock.unlock();
         }
     }
 
     private void releaseMemoryContext()
     {
-        memoryContextWriteLock.lock();
+        memoryContextLock.lock();
         try {
             if (memoryContext != null) {
                 memoryContext.setBytes(0);
@@ -398,7 +396,7 @@ public class DirectExchangeClient
             }
         }
         finally {
-            memoryContextWriteLock.unlock();
+            memoryContextLock.unlock();
         }
     }
 
