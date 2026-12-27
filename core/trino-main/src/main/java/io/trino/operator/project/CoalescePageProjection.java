@@ -17,11 +17,14 @@ import io.trino.operator.project.ColumnarScalarFunctionPageProjection.Argument;
 import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.ByteArrayBlock;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.Fixed12Block;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShortArrayBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
@@ -162,6 +165,16 @@ public final class CoalescePageProjection
         }
         // All operands have the same type, so their values are stored in the same way
         return switch (activeOperands.getFirst().valueBlock()) {
+            case ByteArrayBlock _ -> {
+                byte[] values = new byte[positionCount];
+                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                yield new ByteArrayBlock(positionCount, valueIsValid, values);
+            }
+            case ShortArrayBlock _ -> {
+                short[] values = new short[positionCount];
+                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                yield new ShortArrayBlock(positionCount, valueIsValid, values);
+            }
             case IntArrayBlock _ -> {
                 int[] values = new int[positionCount];
                 Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
@@ -176,6 +189,11 @@ public final class CoalescePageProjection
                 long[] values = new long[positionCount * 2];
                 Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
                 yield new Int128ArrayBlock(positionCount, valueIsValid, values);
+            }
+            case Fixed12Block _ -> {
+                int[] values = new int[positionCount * 3];
+                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                yield new Fixed12Block(positionCount, valueIsValid, values);
             }
             default -> mergeOperands(activeOperands, selectedPositions);
         };
@@ -244,9 +262,12 @@ public final class CoalescePageProjection
     private static int copyRawRange(ValueBlock block, int position, int length, int[] nullRows, Object output)
     {
         switch (block) {
+            case ByteArrayBlock bytes -> System.arraycopy(bytes.getRawValues(), bytes.getRawValuesOffset() + position, output, 0, length);
+            case ShortArrayBlock shorts -> System.arraycopy(shorts.getRawValues(), shorts.getRawValuesOffset() + position, output, 0, length);
             case IntArrayBlock ints -> System.arraycopy(ints.getRawValues(), ints.getRawValuesOffset() + position, output, 0, length);
             case LongArrayBlock longs -> System.arraycopy(longs.getRawValues(), longs.getRawValuesOffset() + position, output, 0, length);
             case Int128ArrayBlock int128s -> System.arraycopy(int128s.getRawValues(), (int128s.getRawOffset() + position) * 2, output, 0, length * 2);
+            case Fixed12Block fixed12s -> System.arraycopy(fixed12s.getRawValues(), (fixed12s.getRawOffset() + position) * 3, output, 0, length * 3);
             default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
         }
 
@@ -262,9 +283,12 @@ public final class CoalescePageProjection
     private static int copyRawPositions(ValueBlock block, int[] positions, int start, int length, int[] nullRows, Object output)
     {
         switch (block) {
+            case ByteArrayBlock bytes -> gatherBytes(bytes.getRawValues(), bytes.getRawValuesOffset(), positions, start, length, (byte[]) output);
+            case ShortArrayBlock shorts -> gatherShorts(shorts.getRawValues(), shorts.getRawValuesOffset(), positions, start, length, (short[]) output);
             case IntArrayBlock ints -> gatherInts(ints.getRawValues(), ints.getRawValuesOffset(), positions, start, length, (int[]) output);
             case LongArrayBlock longs -> gatherLongs(longs.getRawValues(), longs.getRawValuesOffset(), positions, start, length, (long[]) output);
             case Int128ArrayBlock int128s -> gatherInt128s(int128s.getRawValues(), int128s.getRawOffset(), positions, start, length, (long[]) output);
+            case Fixed12Block fixed12s -> gatherFixed12s(fixed12s.getRawValues(), fixed12s.getRawOffset(), positions, start, length, (int[]) output);
             default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
         }
 
@@ -297,6 +321,16 @@ public final class CoalescePageProjection
 
         int[] valuePositions = collectValuePositions(operand, selectedPositions, rows, rowCount);
         return switch (operand.getUnderlyingValueBlock()) {
+            case ByteArrayBlock bytes -> {
+                int offset = bytes.getRawValuesOffset();
+                copyBytes(bytes.getRawValues(), offset, valuePositions, rows, rowCount, (byte[]) output);
+                yield retainNullRows(bytes.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
+            }
+            case ShortArrayBlock shorts -> {
+                int offset = shorts.getRawValuesOffset();
+                copyShorts(shorts.getRawValues(), offset, valuePositions, rows, rowCount, (short[]) output);
+                yield retainNullRows(shorts.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
+            }
             case IntArrayBlock ints -> {
                 int offset = ints.getRawValuesOffset();
                 copyInts(ints.getRawValues(), offset, valuePositions, rows, rowCount, (int[]) output);
@@ -312,6 +346,11 @@ public final class CoalescePageProjection
                 copyInt128s(int128s.getRawValues(), offset, valuePositions, rows, rowCount, (long[]) output);
                 yield retainNullRows(int128s.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
+            case Fixed12Block fixed12s -> {
+                int offset = fixed12s.getRawOffset();
+                copyFixed12s(fixed12s.getRawValues(), offset, valuePositions, rows, rowCount, (int[]) output);
+                yield retainNullRows(fixed12s.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
+            }
             default -> throw new IllegalArgumentException("Unsupported block: " + operand.getUnderlyingValueBlock().getClass().getName());
         };
     }
@@ -320,9 +359,12 @@ public final class CoalescePageProjection
     private static void fillRows(ValueBlock block, int[] rows, int rowCount, Object output)
     {
         switch (block) {
+            case ByteArrayBlock bytes -> fillBytes(bytes.getRawValues(), bytes.getRawValuesOffset(), rows, rowCount, (byte[]) output);
+            case ShortArrayBlock shorts -> fillShorts(shorts.getRawValues(), shorts.getRawValuesOffset(), rows, rowCount, (short[]) output);
             case IntArrayBlock ints -> fillInts(ints.getRawValues(), ints.getRawValuesOffset(), rows, rowCount, (int[]) output);
             case LongArrayBlock longs -> fillLongs(longs.getRawValues(), longs.getRawValuesOffset(), rows, rowCount, (long[]) output);
             case Int128ArrayBlock int128s -> fillInt128s(int128s.getRawValues(), int128s.getRawOffset(), rows, rowCount, (long[]) output);
+            case Fixed12Block fixed12s -> fillFixed12s(fixed12s.getRawValues(), fixed12s.getRawOffset(), rows, rowCount, (int[]) output);
             default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
         }
     }
@@ -378,6 +420,20 @@ public final class CoalescePageProjection
         return valuePositions;
     }
 
+    private static void copyBytes(byte[] values, int offset, int[] valuePositions, int[] rows, int rowCount, byte[] output)
+    {
+        for (int index = 0; index < rowCount; index++) {
+            output[rows[index]] = values[offset + valuePositions[index]];
+        }
+    }
+
+    private static void copyShorts(short[] values, int offset, int[] valuePositions, int[] rows, int rowCount, short[] output)
+    {
+        for (int index = 0; index < rowCount; index++) {
+            output[rows[index]] = values[offset + valuePositions[index]];
+        }
+    }
+
     private static void copyInts(int[] values, int offset, int[] valuePositions, int[] rows, int rowCount, int[] output)
     {
         for (int index = 0; index < rowCount; index++) {
@@ -402,6 +458,31 @@ public final class CoalescePageProjection
         }
     }
 
+    private static void copyFixed12s(int[] values, int offset, int[] valuePositions, int[] rows, int rowCount, int[] output)
+    {
+        for (int index = 0; index < rowCount; index++) {
+            int outputIndex = rows[index] * 3;
+            int valueIndex = (offset + valuePositions[index]) * 3;
+            output[outputIndex] = values[valueIndex];
+            output[outputIndex + 1] = values[valueIndex + 1];
+            output[outputIndex + 2] = values[valueIndex + 2];
+        }
+    }
+
+    private static void gatherBytes(byte[] values, int offset, int[] positions, int start, int length, byte[] output)
+    {
+        for (int row = 0; row < length; row++) {
+            output[row] = values[offset + positions[start + row]];
+        }
+    }
+
+    private static void gatherShorts(short[] values, int offset, int[] positions, int start, int length, short[] output)
+    {
+        for (int row = 0; row < length; row++) {
+            output[row] = values[offset + positions[start + row]];
+        }
+    }
+
     private static void gatherInts(int[] values, int offset, int[] positions, int start, int length, int[] output)
     {
         for (int row = 0; row < length; row++) {
@@ -422,6 +503,32 @@ public final class CoalescePageProjection
             int valueIndex = (offset + positions[start + row]) * 2;
             output[row * 2] = values[valueIndex];
             output[row * 2 + 1] = values[valueIndex + 1];
+        }
+    }
+
+    private static void gatherFixed12s(int[] values, int offset, int[] positions, int start, int length, int[] output)
+    {
+        for (int row = 0; row < length; row++) {
+            int valueIndex = (offset + positions[start + row]) * 3;
+            output[row * 3] = values[valueIndex];
+            output[row * 3 + 1] = values[valueIndex + 1];
+            output[row * 3 + 2] = values[valueIndex + 2];
+        }
+    }
+
+    private static void fillBytes(byte[] values, int offset, int[] rows, int rowCount, byte[] output)
+    {
+        byte value = values[offset];
+        for (int index = 0; index < rowCount; index++) {
+            output[rows[index]] = value;
+        }
+    }
+
+    private static void fillShorts(short[] values, int offset, int[] rows, int rowCount, short[] output)
+    {
+        short value = values[offset];
+        for (int index = 0; index < rowCount; index++) {
+            output[rows[index]] = value;
         }
     }
 
@@ -449,6 +556,19 @@ public final class CoalescePageProjection
             int outputIndex = rows[index] * 2;
             output[outputIndex] = first;
             output[outputIndex + 1] = second;
+        }
+    }
+
+    private static void fillFixed12s(int[] values, int offset, int[] rows, int rowCount, int[] output)
+    {
+        int first = values[offset * 3];
+        int second = values[offset * 3 + 1];
+        int third = values[offset * 3 + 2];
+        for (int index = 0; index < rowCount; index++) {
+            int outputIndex = rows[index] * 3;
+            output[outputIndex] = first;
+            output[outputIndex + 1] = second;
+            output[outputIndex + 2] = third;
         }
     }
 

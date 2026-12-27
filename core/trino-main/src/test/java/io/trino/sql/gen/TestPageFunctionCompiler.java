@@ -68,6 +68,7 @@ import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
@@ -148,6 +149,8 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -404,8 +407,8 @@ public class TestPageFunctionCompiler
     @Test
     public void testColumnarCoalesceRawValues()
     {
-        // Types that are merged in raw arrays, and SMALLINT, which is not
-        for (Type type : ImmutableList.of(SMALLINT, INTEGER, BIGINT, createDecimalType(38, 2))) {
+        // One type for each block that is merged in raw arrays, and BOOLEAN, which is not
+        for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER, BIGINT, createDecimalType(38, 2), createTimestampType(12), BOOLEAN)) {
             Block first = createSequenceWithNulls(type, 1000, position -> position % 3 != 1);
             Block second = createSequenceWithNulls(type, 2000, position -> position % 5 == 2);
             Block third = createSequenceWithNulls(type, 3000, position -> position % 7 < 4);
@@ -425,7 +428,13 @@ public class TestPageFunctionCompiler
             }
             Object fallback = 7L;
             if (type.getJavaType() == Int128.class) {
-                fallback = Int128.valueOf(7);
+                fallback = Int128.valueOf(3, 7);
+            }
+            else if (type.getJavaType() == LongTimestamp.class) {
+                fallback = new LongTimestamp((3L << 32) | 5, 7);
+            }
+            else if (type.getJavaType() == boolean.class) {
+                fallback = true;
             }
             // First operand is a dictionary with an ids offset
             COLUMNAR.assertEquivalent(
@@ -446,6 +455,17 @@ public class TestPageFunctionCompiler
             }
             else if (type.getJavaType() == Int128.class) {
                 type.writeObject(builder, Int128.valueOf(position, start + position));
+            }
+            else if (type.getJavaType() == LongTimestamp.class) {
+                // Sets all three ints of the value, to different values
+                type.writeObject(builder, new LongTimestamp(((long) position << 32) | (start + position), start - position));
+            }
+            else if (type.getJavaType() == boolean.class) {
+                // Differs between any two starts in many positions
+                type.writeBoolean(builder, Integer.bitCount(start + position) % 2 == 0);
+            }
+            else if (type.equals(TINYINT)) {
+                type.writeLong(builder, (byte) (start + position));
             }
             else {
                 type.writeLong(builder, start + position);
