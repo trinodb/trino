@@ -506,6 +506,28 @@ public class TestDeltaLakeMetadata
     }
 
     /**
+     * @see databricks73.pruning.uppercase_columns_partitions
+     * @see deltalake.write_stats_as_json_partition_column_mapping_name
+     */
+    @Test
+    public void testGetPartitionColumns()
+            throws Exception
+    {
+        assertPartitionColumn("databricks73/pruning/uppercase_columns_partitions", "ALA");
+        assertPartitionColumn("deltalake/write_stats_as_json_partition_column_mapping_name", "a_string");
+    }
+
+    private void assertPartitionColumn(String fixture, String expectedColumn)
+            throws Exception
+    {
+        DeltaLakeMetadata deltaLakeMetadata = deltaLakeMetadataFactory.create(SESSION.getIdentity());
+        ConnectorTableHandle tableHandle = deltaLakeMetadata.getTableHandle(SESSION, registerFixtureTable(fixture), Optional.empty(), Optional.empty());
+        assertThat(deltaLakeMetadata.getPartitionColumns(SESSION, tableHandle))
+                .containsExactly(deltaLakeMetadata.getColumnHandles(SESSION, tableHandle).get(expectedColumn));
+        deltaLakeMetadata.cleanupQuery(SESSION);
+    }
+
+    /**
      * @see deltalake.checksum
      * @see deltalake.checksum_missing_latest
      * @see deltalake.checksum_without_metadata

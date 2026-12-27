@@ -270,6 +270,12 @@ public class LakehouseMetadata
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle table)
+    {
+        return forHandle(table).getPartitionColumns(session, table);
+    }
+
+    @Override
     public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle table)
     {
         return forHandle(table).getTableSchema(session, table);

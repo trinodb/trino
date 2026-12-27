@@ -643,6 +643,12 @@ public class HiveMetadata
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle table)
+    {
+        return ImmutableSet.copyOf(((HiveTableHandle) table).getPartitionColumns());
+    }
+
+    @Override
     public ConnectorTableMetadata getTableMetadata(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
         HiveTableHandle handle = (HiveTableHandle) tableHandle;

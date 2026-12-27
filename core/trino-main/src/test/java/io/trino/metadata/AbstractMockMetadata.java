@@ -236,6 +236,12 @@ public abstract class AbstractMockMetadata
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(Session session, TableHandle tableHandle)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public TableSchema getTableSchema(Session session, TableHandle tableHandle)
     {
         throw new UnsupportedOperationException();

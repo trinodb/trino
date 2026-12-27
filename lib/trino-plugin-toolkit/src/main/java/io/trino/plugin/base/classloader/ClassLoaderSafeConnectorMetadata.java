@@ -277,6 +277,14 @@ public class ClassLoaderSafeConnectorMetadata
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle table)
+    {
+        try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {
+            return delegate.getPartitionColumns(session, table);
+        }
+    }
+
+    @Override
     public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle table)
     {
         try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {

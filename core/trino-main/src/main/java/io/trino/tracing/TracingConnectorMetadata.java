@@ -246,6 +246,15 @@ public class TracingConnectorMetadata
     }
 
     @Override
+    public Set<ColumnHandle> getPartitionColumns(ConnectorSession session, ConnectorTableHandle table)
+    {
+        Span span = startSpan("getPartitionColumns", table);
+        try (var _ = scopedSpan(span)) {
+            return delegate.getPartitionColumns(session, table);
+        }
+    }
+
+    @Override
     public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle table)
     {
         Span span = startSpan("getTableSchema", table);
