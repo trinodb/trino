@@ -7,8 +7,7 @@
 Apache Iceberg is an open table format for huge analytic datasets.
 The Iceberg connector allows querying data stored in files written in Iceberg
 format, as defined in the [Iceberg Table Spec](https://iceberg.apache.org/spec/).
-The connector supports Apache Iceberg table spec versions 1 and 2.
-Support for format version 3 is experimental.
+The connector supports Apache Iceberg table spec versions 1, 2, and 3.
 
 The table state is maintained in metadata files. All changes to table
 state create a new metadata file and replace the old metadata with an atomic
@@ -1289,12 +1288,12 @@ connector using a {doc}`WITH </sql/create-table-as>` clause.
   - Optionally specifies the file system location URI for the table.
 * - `format_version`
   - Optionally specifies the format version of the Iceberg specification to use
-    for new tables; `1`, `2`, or `3`. Defaults to `2`. Version `2` is required
-    for row level deletes. Version `3` support is experimental. Row-level
-    updates and deletes on version `3` tables use deletion vectors. The
-    `add_files` and `add_files_from_table` procedures are not supported on
-    version `3` tables, and writing to encrypted tables is not supported.
-    Version `3` is required for tables containing `VARIANT` columns.
+    for new tables; `1`, `2`, or `3`. Defaults to `2`. Version `2` or later is
+    required for row level deletes. Row-level updates and deletes on version `3`
+    tables use deletion vectors. The `add_files` and `add_files_from_table`
+    procedures are not supported on version `3` tables, and writing to encrypted
+    tables or to tables with `UNKNOWN` columns is not supported. Version `3` is
+    required for tables containing `VARIANT` columns.
     Version `3` tables cannot have columns named `_row_id`,
     `_last_updated_sequence_number`, `$row_id`, or
     `$last_updated_sequence_number`, so a table with such a column cannot be
