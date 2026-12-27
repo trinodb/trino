@@ -439,6 +439,28 @@ class TestHive3OnDataLake
     }
 
     @Test
+    void testAcidTableWithHiddenLookingName()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String tableName = "_test_acid_hidden_name_" + randomNameSuffix();
+        String testTable = getFullyQualifiedTestTableName(tableName);
+
+        assertUpdate("CREATE TABLE " + testTable + " (id integer, val integer) WITH (format = 'ORC', transactional = true)");
+        try {
+            assertUpdate(session, "INSERT INTO " + testTable + " VALUES (1, 10), (2, 20), (3, 30)", 3);
+            assertQuery("SELECT id, val FROM " + testTable, "VALUES (1, 10), (2, 20), (3, 30)");
+
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE id = 2", 1);
+            assertQuery("SELECT id, val FROM " + testTable, "VALUES (1, 10), (3, 30)");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + testTable);
+        }
+    }
+
+    @Test
     void testSqlStandardAdminDdlAndOwnerPrivilegesOnRealHms()
     {
         Session adminRoleNone = sqlStandardSession("hive", new SelectedRole(NONE, Optional.empty()));
