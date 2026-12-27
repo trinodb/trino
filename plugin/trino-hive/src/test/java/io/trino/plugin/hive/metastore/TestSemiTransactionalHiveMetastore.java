@@ -27,6 +27,7 @@ import io.trino.metastore.PartitionStatistics;
 import io.trino.metastore.PartitionWithStatistics;
 import io.trino.metastore.StatisticsUpdateMode;
 import io.trino.metastore.Table;
+import io.trino.plugin.hive.PartitionNotFoundException;
 import io.trino.plugin.hive.TableInvalidationCallback;
 import io.trino.plugin.hive.metastore.SemiTransactionalHiveMetastore.PartitionUpdateInfo;
 import io.trino.plugin.hive.metastore.SemiTransactionalHiveMetastore.UpdateStatisticsBatch;
@@ -40,6 +41,8 @@ import io.trino.spi.connector.TableNotFoundException;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -228,6 +231,29 @@ final class TestSemiTransactionalHiveMetastore
         assertThat(storedPartitionStatistics(PARTITION_NAME)).isEqualTo(EXISTING_STATISTICS);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testStatisticsOfPartitionDroppedInTransaction(boolean deleteData)
+    {
+        transactionalMetastore.dropPartition(SESSION, PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName(), toPartitionValues(SECOND_PARTITION_NAME), deleteData);
+
+        assertThatThrownBy(() -> partitionStatistics(SECOND_PARTITION_NAME)).isInstanceOf(PartitionNotFoundException.class);
+        assertThatThrownBy(() -> partitionStatistics(PARTITION_NAME, SECOND_PARTITION_NAME)).isInstanceOf(PartitionNotFoundException.class);
+        assertThat(partitionStatistics(PARTITION_NAME)).isEqualTo(ImmutableMap.of(PARTITION_NAME, EXISTING_STATISTICS));
+    }
+
+    @Test
+    void testStatisticsOfMissingPartitionOfTableCreatedInTransaction()
+    {
+        Table table = Table.builder(metastore.getTable(PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName()).orElseThrow())
+                .setTableName("test_new_partitioned_table")
+                .build();
+        transactionalMetastore.createTable(SESSION, table, NO_PRIVILEGES, Optional.empty(), Optional.empty(), false, PartitionStatistics.empty(), false);
+
+        assertThatThrownBy(() -> transactionalMetastore.getPartitionStatistics(table.getDatabaseName(), table.getTableName(), ImmutableSet.of("a", "b"), ImmutableSet.of(PARTITION_NAME)))
+                .isInstanceOf(PartitionNotFoundException.class);
+    }
+
     @Test
     void testBatchesGroupPartitionsByTableAndMode()
     {
@@ -381,6 +407,11 @@ final class TestSemiTransactionalHiveMetastore
         return new PartitionStatistics(
                 getHiveBasicStatistics(partition.getParameters()),
                 metastore.getPartitionColumnStatistics(PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName(), ImmutableSet.of(partitionName), ImmutableSet.of("a", "b")).get(partitionName));
+    }
+
+    private Map<String, PartitionStatistics> partitionStatistics(String... partitionNames)
+    {
+        return transactionalMetastore.getPartitionStatistics(PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName(), ImmutableSet.of("a", "b"), ImmutableSet.copyOf(partitionNames));
     }
 
     // applies the update, then reports it as failed, like a metastore response lost after the write
