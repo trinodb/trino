@@ -44,6 +44,8 @@ import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.JoinNode.EquiJoinClause;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.RemoteSourceNode;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -128,6 +130,10 @@ final class TestJoinSkewCoordinator
         assertThat(create(testSessionBuilder().build(), PARTITIONS)).describedAs("disabled").isEmpty();
         assertThat(create(SESSION, new int[1])).describedAs("one partition").isEmpty();
         assertThat(create(SESSION, new int[] {0, 1, 0, 1})).describedAs("two buckets in a partition").isEmpty();
+        PlanNode reader = new RemoteSourceNode(new PlanNodeId("reader"), SECOND_PROBE, ImmutableList.of(PROBE_KEY), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        assertThat(create(SESSION, PARTITIONS, fragment(new PlanFragmentId("5"), reader, FIXED_HASH_DISTRIBUTION, Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of()))))
+                .describedAs("another consumer of one probe source")
+                .isEmpty();
     }
 
     @Test
@@ -364,7 +370,7 @@ final class TestJoinSkewCoordinator
         return new OutputSkewReport(rowCount, ImmutableList.copyOf(hotKeys));
     }
 
-    private Optional<JoinSkewCoordinator> create(Session session, int[] bucketToPartition)
+    private Optional<JoinSkewCoordinator> create(Session session, int[] bucketToPartition, PlanFragment... otherConsumers)
     {
         PlanBuilder builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, session);
         JoinNode join = builder.join(
@@ -375,11 +381,13 @@ final class TestJoinSkewCoordinator
                 new EquiJoinClause(PROBE_KEY, BUILD_KEY));
         return JoinSkewCoordinator.create(
                 session,
-                ImmutableList.of(
-                        fragment(JOIN, join, FIXED_HASH_DISTRIBUTION, Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of())),
-                        fragment(PROBE, builder.values(PROBE_KEY), FIXED_ARBITRARY_DISTRIBUTION, Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(PROBE_KEY))),
-                        fragment(SECOND_PROBE, builder.values(PROBE_KEY), FIXED_ARBITRARY_DISTRIBUTION, Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(PROBE_KEY))),
-                        fragment(BUILD, builder.values(BUILD_KEY), FIXED_ARBITRARY_DISTRIBUTION, Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(BUILD_KEY)))),
+                ImmutableList.<PlanFragment>builder()
+                        .add(otherConsumers)
+                        .add(fragment(JOIN, join, FIXED_HASH_DISTRIBUTION, Partitioning.create(FIXED_ARBITRARY_DISTRIBUTION, ImmutableList.of())))
+                        .add(fragment(PROBE, builder.values(PROBE_KEY), FIXED_ARBITRARY_DISTRIBUTION, Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(PROBE_KEY))))
+                        .add(fragment(SECOND_PROBE, builder.values(PROBE_KEY), FIXED_ARBITRARY_DISTRIBUTION, Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(PROBE_KEY))))
+                        .add(fragment(BUILD, builder.values(BUILD_KEY), FIXED_ARBITRARY_DISTRIBUTION, Partitioning.create(FIXED_HASH_DISTRIBUTION, ImmutableList.of(BUILD_KEY))))
+                        .build(),
                 _ -> bucketToPartition,
                 directExecutor(),
                 timer);

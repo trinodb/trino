@@ -145,11 +145,16 @@ public final class JoinSkewCoordinator
         this.timer = requireNonNull(timer, "timer is null");
 
         Map<PlanFragmentId, PlanFragment> fragmentsById = Maps.uniqueIndex(fragments, PlanFragment::getId);
+        ExchangeConsumers exchangeConsumers = ExchangeConsumers.create(fragments);
         ImmutableMap.Builder<PlanFragmentId, SaltedJoin> joins = ImmutableMap.builder();
         ImmutableMap.Builder<PlanFragmentId, SaltedJoin> joinsByProbeSource = ImmutableMap.builder();
         for (PlanFragment fragment : fragments) {
             SaltableJoin.find(fragment).ifPresent(saltable -> {
                 List<PlanFragmentId> probeSources = saltable.probeSources();
+                // Another consumer of a shared fragment needs every row of a key in the key's own partition
+                if (probeSources.stream().anyMatch(source -> exchangeConsumers.getConsumerCount(source) > 1)) {
+                    return;
+                }
                 // All sources of a fragment share its partitioning
                 int[] bucketToPartition = outputBucketToPartition.apply(probeSources.getFirst());
                 if (bucketToPartition.length < 2 || !Arrays.equals(bucketToPartition, IntStream.range(0, bucketToPartition.length).toArray())) {
@@ -165,7 +170,6 @@ public final class JoinSkewCoordinator
                 getOnlyElement(keyOrders).ifPresent(keyOrder -> {
                     SaltedJoin join = new SaltedJoin(saltable.joinId(), probeSources, keyOrder, bucketToPartition.length, maxBuildBytes);
                     joins.put(fragment.getId(), join);
-                    // A fragment has one consumer, so only this join reads the salted rows
                     probeSources.forEach(source -> joinsByProbeSource.put(source, join));
                 });
             });

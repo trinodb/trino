@@ -15,6 +15,7 @@ package io.trino.tests.v2;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Uninterruptibles;
 import com.google.inject.Scopes;
 import io.airlift.http.client.HttpRequestFilter;
@@ -40,6 +41,7 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.PartitionFunctionProvider;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
@@ -76,6 +78,7 @@ import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_CO
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
+import static io.trino.SystemSessionProperties.SHARE_COMMON_FRAGMENTS;
 import static io.trino.SystemSessionProperties.SPILL_ENABLED;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.execution.FailureInjector.InjectedFailureType.TASK_FAILURE;
@@ -214,6 +217,28 @@ public class TestV2JoinHotKeySalting
                 // The join reads the union through two remote sources, which salting does not support
                 new Case("inner_union_probe", SUMMARY + "FROM (SELECT * FROM " + PROBE + " WHERE id % 3 = 0 UNION ALL SELECT * FROM " + PROBE + " WHERE id % 3 <> 0) p JOIN " + BUILD + " b ON p.k = b.k"),
                 new Case("large_key", SUMMARY + "FROM " + PROBE + " p JOIN " + HUNDRED_ROWS_BUILD + " b ON p.k = b.k", ImmutableMap.of(JOIN_HOT_KEY_SALTING_MAX_BUILD_SIZE, "1kB")));
+    }
+
+    @Test
+    public void testSharedProbeSource()
+    {
+        // The window function needs all rows of a key in one task
+        String sql =
+                """
+                WITH p AS (SELECT CASE WHEN partkey % 5 = 0 THEN partkey ELSE 7 END k, slow_order(orderkey) * 10 + linenumber id FROM lineitem)
+                SELECT 'join', count(*), checksum(p.id), checksum(b.v) FROM p JOIN %s b ON p.k = b.k
+                UNION ALL
+                SELECT 'window', count(*), checksum(id), checksum(c) FROM (SELECT id, count(*) OVER (PARTITION BY k) c FROM p)
+                """.replace("%s", BUILD);
+        Outcome outcome = run(withProperties(new Case("shared_probe", sql, ImmutableMap.of(SHARE_COMMON_FRAGMENTS, "true")), true), sql);
+        QueryInfo queryInfo = getDistributedQueryRunner().getCoordinator().getQueryManager().getFullQueryInfo(outcome.result().queryId());
+        List<PlanFragmentId> sources = queryInfo.getStages().orElseThrow().getStages().stream()
+                .flatMap(stage -> stage.plan().getRemoteSourceNodes().stream())
+                .flatMap(source -> source.getSourceFragmentIds().stream())
+                .collect(toImmutableList());
+        assertThat(sources).describedAs("sources of all exchanges").hasSizeGreaterThan(ImmutableSet.copyOf(sources).size());
+        assertEqualsIgnoreOrder(outcome.result().result(), runWithoutSalting(new Case("separate_probes", sql)).result().result());
+        assertThat(largestShare(outcome)).isGreaterThan(0.75);
     }
 
     /**
@@ -459,6 +484,14 @@ public class TestV2JoinHotKeySalting
                 Uninterruptibles.sleepUninterruptibly(1, MILLISECONDS);
             }
             return orderKey;
+        }
+
+        // Only deterministic fragments are shared
+        @ScalarFunction("slow_order")
+        @SqlType(StandardTypes.BIGINT)
+        public static long slowOrder(@SqlType(StandardTypes.BIGINT) long orderKey)
+        {
+            return pace(orderKey);
         }
     }
 
