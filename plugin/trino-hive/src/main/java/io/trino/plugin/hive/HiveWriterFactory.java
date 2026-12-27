@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.hive;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -136,8 +135,7 @@ public class HiveWriterFactory
     private final Table table;
     private final DataSize sortBufferSize;
     private final int maxOpenSortFiles;
-    private final boolean sortedWritingTempStagingPathEnabled;
-    private final String sortedWritingTempStagingPath;
+    private final Optional<SortedWriteStagingDirectory> sortedWriteStagingDirectory;
     private final InsertExistingPartitionsBehavior insertExistingPartitionsBehavior;
 
     private final ConnectorSession session;
@@ -192,8 +190,7 @@ public class HiveWriterFactory
         this.pageSorter = requireNonNull(pageSorter, "pageSorter is null");
         this.sortBufferSize = requireNonNull(sortBufferSize, "sortBufferSize is null");
         this.maxOpenSortFiles = maxOpenSortFiles;
-        this.sortedWritingTempStagingPathEnabled = sortedWritingTempStagingPathEnabled;
-        this.sortedWritingTempStagingPath = requireNonNull(sortedWritingTempStagingPath, "sortedWritingTempStagingPath is null");
+        requireNonNull(sortedWritingTempStagingPath, "sortedWritingTempStagingPath is null");
         this.insertExistingPartitionsBehavior = getInsertExistingPartitionsBehavior(session);
 
         // divide input columns into partition and data columns
@@ -242,6 +239,12 @@ public class HiveWriterFactory
 
         this.sortedBy = ImmutableList.copyOf(requireNonNull(sortedBy, "sortedBy is null"));
         this.session = requireNonNull(session, "session is null");
+        if (!sortedBy.isEmpty() && sortedWritingTempStagingPathEnabled) {
+            this.sortedWriteStagingDirectory = Optional.of(SortedWriteStagingDirectory.create(sortedWritingTempStagingPath, session.getIdentity().getUser(), fileSystem));
+        }
+        else {
+            this.sortedWriteStagingDirectory = Optional.empty();
+        }
         this.hiveWriterStats = requireNonNull(hiveWriterStats, "hiveWriterStats is null");
     }
 
@@ -487,11 +490,12 @@ public class HiveWriterFactory
         }
 
         if (!sortedBy.isEmpty()) {
+            TrinoFileSystem tempFileSystem = fileSystem;
             Location tempFilePath;
-            if (sortedWritingTempStagingPathEnabled) {
-                String stagingPath = sortedWritingTempStagingPath.replace("${USER}", session.getIdentity().getUser());
-                Location tempPrefix = setSchemeToFileIfAbsent(Location.of(stagingPath));
-                tempFilePath = tempPrefix.appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
+            if (sortedWriteStagingDirectory.isPresent()) {
+                SortedWriteStagingDirectory stagingDirectory = sortedWriteStagingDirectory.get();
+                tempFileSystem = stagingDirectory.fileSystem();
+                tempFilePath = stagingDirectory.location().appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
             }
             else {
                 tempFilePath = path.parentDirectory().appendPath(".tmp-sort." + path.fileName());
@@ -518,7 +522,7 @@ public class HiveWriterFactory
             }
 
             hiveFileWriter = new SortingFileWriter(
-                    fileSystem,
+                    tempFileSystem,
                     tempFilePath,
                     hiveFileWriter,
                     sortBufferSize,
@@ -691,7 +695,6 @@ public class HiveWriterFactory
                 .orElse("");
     }
 
-    @VisibleForTesting
     static Location setSchemeToFileIfAbsent(Location location)
     {
         if (location.scheme().isPresent()) {
