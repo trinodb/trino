@@ -23,7 +23,10 @@ import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.parquet.ParquetPrefetcher.Prefetch;
 import io.trino.parquet.reader.ChunkedInputStream;
+import io.trino.spi.metrics.Metrics;
+import jakarta.annotation.Nullable;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -31,6 +34,7 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -46,17 +50,37 @@ import static java.util.Objects.requireNonNull;
 public abstract class AbstractParquetDataSource
         implements ParquetDataSource
 {
+    public static final String PREFETCHED_BYTES = "ParquetPrefetchedBytes";
+    public static final String PREFETCHED_BYTES_UNUSED = "ParquetPrefetchedBytesUnused";
+    public static final String PREFETCH_WAIT_TIME = "ParquetPrefetchWaitTime";
+
     private final ParquetDataSourceId id;
     private final long estimatedSize;
     private final ParquetReaderOptions options;
+    // Null when nothing is prefetched
+    @Nullable
+    private final ParquetPrefetcher prefetcher;
     private long readTimeNanos;
     private long readBytes;
 
     protected AbstractParquetDataSource(ParquetDataSourceId id, long estimatedSize, ParquetReaderOptions options)
     {
+        this(id, estimatedSize, options, Optional.empty());
+    }
+
+    /**
+     * Prefetches the planned ranges if there is a limiter and the options enable it. A subclass passing a limiter implements {@link #readPrefetched},
+     * and calls {@link #close()} and {@link #getMetrics()} of this class when it overrides them.
+     */
+    protected AbstractParquetDataSource(ParquetDataSourceId id, long estimatedSize, ParquetReaderOptions options, Optional<ParquetPrefetchLimiter> prefetchLimiter)
+    {
         this.id = requireNonNull(id, "id is null");
         this.estimatedSize = estimatedSize;
         this.options = requireNonNull(options, "options is null");
+        this.prefetcher = prefetchLimiter
+                .filter(_ -> options.isPrefetchEnabled())
+                .map(limiter -> new ParquetPrefetcher(limiter, options.getMaxPrefetchSize().toBytes(), this::readPrefetched))
+                .orElse(null);
     }
 
     protected Slice readTailInternal(int length)
@@ -69,6 +93,24 @@ public abstract class AbstractParquetDataSource
     protected abstract void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
             throws IOException;
 
+    /**
+     * Fills the buffer from the given position. Called from other threads while this data source is reading, so it must not use
+     * the input or the state of this data source. An interrupt has to end the read, as closing the data source waits for it.
+     *
+     * @return the metrics of the input used for the read
+     */
+    protected Metrics readPrefetched(long position, byte[] buffer)
+            throws IOException
+    {
+        throw new UnsupportedOperationException("Prefetch is not supported by " + getClass().getName());
+    }
+
+    @Override
+    public final boolean isPrefetchEnabled()
+    {
+        return prefetcher != null;
+    }
+
     @Override
     public ParquetDataSourceId getId()
     {
@@ -78,12 +120,18 @@ public abstract class AbstractParquetDataSource
     @Override
     public final long getReadBytes()
     {
+        if (prefetcher != null) {
+            return readBytes + prefetcher.getReadBytes();
+        }
         return readBytes;
     }
 
     @Override
     public final long getReadTimeNanos()
     {
+        if (prefetcher != null) {
+            return readTimeNanos + prefetcher.getWaitNanos();
+        }
         return readTimeNanos;
     }
 
@@ -91,6 +139,30 @@ public abstract class AbstractParquetDataSource
     public final long getEstimatedSize()
     {
         return estimatedSize;
+    }
+
+    /**
+     * Returns the metrics of the prefetches
+     */
+    @Override
+    public Metrics getMetrics()
+    {
+        if (prefetcher != null) {
+            return prefetcher.getMetrics();
+        }
+        return Metrics.EMPTY;
+    }
+
+    /**
+     * Ends the prefetches and releases their memory
+     */
+    @Override
+    public void close()
+            throws IOException
+    {
+        if (prefetcher != null) {
+            prefetcher.releaseAll();
+        }
     }
 
     @Override
@@ -138,7 +210,7 @@ public abstract class AbstractParquetDataSource
 
         return planChunksRead(diskRanges, memoryContext).asMap()
                 .entrySet().stream()
-                .collect(toImmutableMap(Entry::getKey, entry -> new ChunkedInputStream(entry.getValue())));
+                .collect(toImmutableMap(Entry::getKey, entry -> new ChunkedInputStream(entry.getValue(), isPrefetchEnabled())));
     }
 
     @VisibleForTesting
@@ -218,6 +290,24 @@ public abstract class AbstractParquetDataSource
                         public long getDiskOffset()
                         {
                             return diskRange.offset();
+                        }
+
+                        @Override
+                        public long getReadOffset()
+                        {
+                            return mergedRange.offset();
+                        }
+
+                        @Override
+                        public void prefetch(boolean soon)
+                        {
+                            mergedRangeLoader.prefetch(soon);
+                        }
+
+                        @Override
+                        public boolean isReadStarted()
+                        {
+                            return mergedRangeLoader.isReadStarted();
                         }
 
                         @Override
@@ -301,6 +391,10 @@ public abstract class AbstractParquetDataSource
         private final DiskRange range;
         private final LocalMemoryContext readerMemoryUsage;
         private Slice data;
+        // Null when the range is not prefetched, or the prefetched data was used
+        @Nullable
+        private Prefetch prefetch;
+        private boolean readStarted;
         private int referenceCount = 1;
 
         public ReferenceCountedReader(DiskRange range, AggregatedMemoryContext memoryContext)
@@ -323,15 +417,53 @@ public abstract class AbstractParquetDataSource
         }
 
         @Override
+        public void prefetch(boolean soon)
+        {
+            if (prefetcher == null || readStarted || referenceCount == 0) {
+                return;
+            }
+            prefetch = prefetcher.tryStart(range, readerMemoryUsage, soon);
+            readStarted = prefetch != null;
+        }
+
+        @Override
+        public boolean isReadStarted()
+        {
+            return readStarted;
+        }
+
+        @Override
         public Slice read()
                 throws IOException
         {
             checkState(referenceCount > 0, "Chunk reader is already closed");
 
+            if (prefetch != null && prefetch.isReleased()) {
+                prefetch = null;
+            }
+            if (prefetch != null) {
+                prefetcher.await(prefetch);
+                Prefetch ended = prefetch;
+                prefetch = null;
+                data = prefetcher.finish(ended);
+            }
             if (data == null) {
+                readStarted = true;
+                if (prefetcher != null) {
+                    prefetcher.releaseAbandoned();
+                }
                 // Charge the range before allocating its buffer, so a refused charge allocates nothing
                 int length = toIntExact(range.length());
-                readerMemoryUsage.setBytes(length);
+                try {
+                    readerMemoryUsage.setBytes(length);
+                }
+                catch (RuntimeException e) {
+                    // The scan does not need the memory of the prefetches, so it only fails if the range is refused without them
+                    if (prefetcher == null || !prefetcher.releaseAll()) {
+                        throw e;
+                    }
+                    readerMemoryUsage.setBytes(length);
+                }
                 try {
                     data = readFully(range.offset(), length);
                 }
@@ -352,7 +484,14 @@ public abstract class AbstractParquetDataSource
             referenceCount--;
             if (referenceCount == 0) {
                 data = null;
-                readerMemoryUsage.setBytes(0);
+                if (prefetch != null) {
+                    // Releases the memory once the read has ended
+                    prefetcher.abandon(prefetch);
+                    prefetch = null;
+                }
+                else {
+                    readerMemoryUsage.setBytes(0);
+                }
             }
         }
 

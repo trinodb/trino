@@ -22,6 +22,30 @@ public interface ChunkReader
 {
     long getDiskOffset();
 
+    /**
+     * Position in the file of the read which returns this chunk. Chunks with the same position are read together.
+     */
+    default long getReadOffset()
+    {
+        return getDiskOffset();
+    }
+
+    /**
+     * Starts reading the chunk without waiting for it, if the data source can do that now.
+     * Does nothing if the chunk was read, is being read, or was freed.
+     *
+     * @param soon whether the chunk is expected to be needed soon, false to leave part of the space for prefetches of chunks that are
+     */
+    default void prefetch(boolean soon) {}
+
+    /**
+     * Returns whether the chunk was read or is being read. Stays true once it is.
+     */
+    default boolean isReadStarted()
+    {
+        return false;
+    }
+
     Slice read()
             throws IOException;
 

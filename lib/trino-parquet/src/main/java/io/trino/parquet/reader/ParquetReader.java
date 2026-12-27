@@ -198,6 +198,11 @@ public class ParquetReader
     private final Optional<FileDecryptionContext> decryptionContext;
     private final boolean forceSelectedPositionsPushdown;
 
+    // The primitive fields under each column field, empty when prefetch is disabled
+    private final List<List<PrimitiveField>> columnPrimitiveFields;
+    // The columns of the next row group whose prefetch is not started yet, empty when prefetch is disabled
+    private List<NextRowGroupColumn> nextRowGroupColumns = ImmutableList.of();
+
     public ParquetReader(
             Optional<String> fileCreatedBy,
             List<Column> columnFields,
@@ -358,6 +363,14 @@ public class ParquetReader
             }
         }
         this.codecMetrics = ImmutableMap.copyOf(codecMetrics);
+        if (dataSource.isPrefetchEnabled()) {
+            this.columnPrimitiveFields = columnFields.stream()
+                    .map(column -> getPrimitiveFields(ImmutableList.of(column.field())))
+                    .collect(toImmutableList());
+        }
+        else {
+            this.columnPrimitiveFields = ImmutableList.of();
+        }
         this.chunkReaders = dataSource.planRead(ranges, memoryContext);
         this.offsetIndexLoaders = offsetIndexLoaders.buildOrThrow();
     }
@@ -373,6 +386,7 @@ public class ParquetReader
         levelsReaders.clear();
         // Release the offset indexes of the column chunks which were not opened
         filteredOffsetIndexes.clear();
+        nextRowGroupColumns = ImmutableList.of();
 
         for (ChunkedInputStream chunkedInputStream : chunkReaders.values()) {
             chunkedInputStream.close();
@@ -522,6 +536,9 @@ public class ParquetReader
         @Override
         public Page getPage()
         {
+            if (selectedPositions.positionCount() > 0) {
+                prefetchUnloadedColumns();
+            }
             // ensure all blocks are loaded
             for (int i = 0; i < blocks.length; i++) {
                 getBlock(i);
@@ -532,6 +549,11 @@ public class ParquetReader
         @Override
         public boolean trySelectPositions(int[] positions, int offset, int size)
         {
+            // The engine calls this for the rows that remain after all of its filters. The selectPositions method does not tell the same,
+            // as a connector also calls it to remove deleted rows, before the filters are evaluated.
+            if (size > 0) {
+                prefetchUnloadedColumns();
+            }
             // There is nothing to select when all positions remain
             if (size == selectedPositions.positionCount() || !options.isSelectedPositionsPushdownEnabled()) {
                 return false;
@@ -573,6 +595,25 @@ public class ParquetReader
             SelectedPositions newSelectedPositions = selectedPositions.selectPositions(positions, offset, size);
             selectPositions(newSelectedPositions, positions, offset, size);
             resetSelectionTracking();
+        }
+
+        /**
+         * Called once rows of this page are known to be needed, which makes it likely that the remaining columns are needed too
+         */
+        private void prefetchUnloadedColumns()
+        {
+            if (!dataSource.isPrefetchEnabled() || currentPageId != expectedPageId) {
+                return;
+            }
+            if (currentRowGroup == rowGroups.size() || columnReaders.isEmpty()) {
+                // The reader is finished or closed
+                return;
+            }
+            for (int channel = 0; channel < columnFields.size(); channel++) {
+                if (blocks[channel] == null) {
+                    prefetchUnopenedColumnChunks(columnPrimitiveFields.get(channel));
+                }
+            }
         }
 
         private void resetSelectionTracking()
@@ -1078,6 +1119,10 @@ public class ParquetReader
         if (nextRowInGroup >= currentGroupRowCount && !advanceToNextRowGroup()) {
             return -1;
         }
+        // In the first half of the row group, more of its columns may still turn out to be needed, and they are needed sooner
+        if (!nextRowGroupColumns.isEmpty() && nextRowInGroup >= currentGroupRowCount / 2) {
+            nextRowGroupColumns.removeIf(NextRowGroupColumn::tryPrefetch);
+        }
 
         batchSize = min(nextBatchSize, maxBatchSize);
         nextBatchSize = min(batchSize * BATCH_SIZE_GROWTH_FACTOR, options.getMaxReadBlockRowCount());
@@ -1141,7 +1186,62 @@ public class ParquetReader
         }
         nextRowInGroup = 0L;
         initializeColumnReaders();
+        if (dataSource.isPrefetchEnabled()) {
+            nextRowGroupColumns = createNextRowGroupColumns();
+        }
         return true;
+    }
+
+    private List<NextRowGroupColumn> createNextRowGroupColumns()
+    {
+        int nextRowGroup = findNextRowGroupWithRows();
+        if (nextRowGroup < 0) {
+            return ImmutableList.of();
+        }
+        List<NextRowGroupColumn> columns = new ArrayList<>(primitiveFields.size());
+        for (PrimitiveField field : primitiveFields) {
+            columns.add(new NextRowGroupColumn(
+                    columnReaders.get(field.getId()),
+                    chunkReaders.get(new ChunkKey(field.getId(), currentRowGroup)),
+                    chunkReaders.get(new ChunkKey(field.getId(), nextRowGroup))));
+        }
+        return columns;
+    }
+
+    private int findNextRowGroupWithRows()
+    {
+        for (int rowGroup = currentRowGroup + 1; rowGroup < rowGroups.size(); rowGroup++) {
+            FilteredRowRanges rowRanges = blockRowRanges[rowGroup];
+            long rowCount = rowRanges == null ? rowGroups.get(rowGroup).prunedBlockMetadata().getRowCount() : rowRanges.getRowCount();
+            if (rowCount > 0) {
+                return rowGroup;
+            }
+        }
+        return -1;
+    }
+
+    /**
+     * A column of the next row group which is prefetched once the column was opened in the current row group, and has nothing left to start reading there
+     */
+    private record NextRowGroupColumn(ColumnReader currentColumnReader, ChunkedInputStream currentChunks, ChunkedInputStream nextChunks)
+    {
+        /**
+         * Returns whether the first chunk of the next row group is being read
+         */
+        public boolean tryPrefetch()
+        {
+            return currentColumnReader.hasPageReader() && !currentChunks.hasUnstartedChunks() && nextChunks.prefetchFirstChunk(false);
+        }
+    }
+
+    private void prefetchUnopenedColumnChunks(List<PrimitiveField> fields)
+    {
+        for (PrimitiveField field : fields) {
+            if (!columnReaders.get(field.getId()).hasPageReader()) {
+                // Opening the column reads its first page, which may be a dictionary, even when the rows are in a later chunk
+                chunkReaders.get(new ChunkKey(field.getId(), currentRowGroup)).prefetchFirstChunk(true);
+            }
+        }
     }
 
     private void freeCurrentRowGroupBuffers()
