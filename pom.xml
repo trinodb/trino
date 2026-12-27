@@ -613,7 +613,7 @@
             <dependency>
                 <groupId>io.airlift</groupId>
                 <artifactId>aircompressor-v3</artifactId>
-                <version>3.17</version>
+                <version>3.18</version>
             </dependency>
 
             <dependency>
