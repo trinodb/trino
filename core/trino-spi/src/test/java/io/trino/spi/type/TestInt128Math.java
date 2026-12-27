@@ -404,6 +404,18 @@ final class TestInt128Math
         assertDivideAllSigns("91876239068653385135111144006577417093", 6, "270000", 0);
         // quotient rounds up to 2^127
         assertDivideAllSigns("68056473384187692692674921486353642291", 1, "4", 0);
+
+        // remainder is less than half of the rescaled divisor, but more than half of the divisor
+        assertDivideAllSigns("4", 0, "3", 1);
+        assertDivideAllSigns("170141183460469231731687303715884105724", 0, "34028236692093846346337460743176821145", 1);
+        // remainder is exactly half of the rescaled divisor
+        assertDivideAllSigns("170141183460469231731687303715884105725", 0, "34028236692093846346337460743176821145", 1);
+        // quotient is rounded up from a non-zero value
+        assertDivideAllSigns("45", 0, "3", 1);
+        // rescaled divisor does not fit in 128 bits
+        assertDivideAllSigns("4", 0, "34028236692093846346337460743176821146", 1);
+        // twice the remainder fits in 128 bits only without the common scale factor
+        assertThat(divideRoundUp(0, 20, 37, 0, 30, 37)).isEqualTo(Int128.ONE);
     }
 
     @Test

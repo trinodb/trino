@@ -908,6 +908,13 @@ public final class Int128Math
             divisorHigh = tmpHigh;
         }
 
+        if (divisorScaleFactor > 0 && dividendScaleFactor > 0) {
+            // cancel the common power of ten, so that one operand is not scaled and twice the remainder fits in 128 bits
+            int commonScaleFactor = Math.min(dividendScaleFactor, divisorScaleFactor);
+            dividendScaleFactor -= commonScaleFactor;
+            divisorScaleFactor -= commonScaleFactor;
+        }
+
         dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, remainder);
 
         long truncatedQuotientHigh = quotient[0];
@@ -917,7 +924,19 @@ public final class Int128Math
         long remainderLow = remainder[1];
         long remainderHigh = remainder[0];
 
-        if (compareUnsigned(remainderHigh, remainderLow, divisorHigh, divisorLow) >= 0) {
+        boolean roundUp;
+        if (divisorScaleFactor > 0) {
+            // the rescaled divisor may not fit in 128 bits, so divide by it instead (the quotient is 0 or 1)
+            // remainder is no longer needed, so it is reused as a scratch buffer
+            long[] roundingQuotient = new long[2];
+            dividePositives(remainderHigh, remainderLow, 0, divisorHigh, divisorLow, divisorScaleFactor, roundingQuotient, remainder);
+            roundUp = roundingQuotient[1] != 0;
+        }
+        else {
+            roundUp = compareUnsigned(remainderHigh, remainderLow, divisorHigh, divisorLow) >= 0;
+        }
+
+        if (roundUp) {
             incrementUnsafe(quotient, 0);
         }
 
