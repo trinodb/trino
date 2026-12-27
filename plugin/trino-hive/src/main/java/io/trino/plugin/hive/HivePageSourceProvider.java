@@ -289,9 +289,8 @@ public class HivePageSourceProvider
                         transforms.column(inputChannel);
                     }
                 }
-                case INTERIM -> {
-                    // interim columns don't show up in output
-                }
+                // interim columns don't show up in output
+                case INTERIM -> transforms.forceTransforms();
             }
         }
         return transforms.build(pageSource);
