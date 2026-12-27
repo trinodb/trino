@@ -35,6 +35,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
@@ -81,6 +82,9 @@ import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -141,9 +145,12 @@ public class BenchmarkColumnarScalarFunctions
             "length_varbinary",
             "row_field",
             "row_constructor",
+            "coalesce_tinyint",
+            "coalesce_smallint",
             "coalesce_integer",
             "coalesce_bigint",
             "coalesce_decimal",
+            "coalesce_timestamp",
     })
     public String function;
 
@@ -339,14 +346,20 @@ public class BenchmarkColumnarScalarFunctions
         }
         else if (function.startsWith("coalesce_")) {
             inputType = switch (function) {
+                case "coalesce_tinyint" -> TINYINT;
+                case "coalesce_smallint" -> SMALLINT;
                 case "coalesce_integer" -> INTEGER;
                 case "coalesce_bigint" -> BIGINT;
                 case "coalesce_decimal" -> createDecimalType(38, 2);
+                case "coalesce_timestamp" -> createTimestampType(12);
                 default -> throw new IllegalArgumentException("Unknown function: " + function);
             };
             Object fallback = 0L;
             if (inputType.getJavaType() == Int128.class) {
                 fallback = Int128.ZERO;
+            }
+            else if (inputType.getJavaType() == LongTimestamp.class) {
+                fallback = new LongTimestamp(0, 0);
             }
             expression = new Coalesce(new Reference(inputType, "input"), new Constant(inputType, fallback));
             Block values = createNumbersBlockWithNulls(inputType);
@@ -486,6 +499,15 @@ public class BenchmarkColumnarScalarFunctions
             else if (type.getJavaType() == Int128.class) {
                 type.writeObject(builder, Int128.valueOf(position, random.nextLong()));
             }
+            else if (type.getJavaType() == LongTimestamp.class) {
+                type.writeObject(builder, new LongTimestamp(random.nextLong(1L << 50), random.nextInt(1_000_000)));
+            }
+            else if (type.equals(TINYINT)) {
+                type.writeLong(builder, (byte) random.nextInt());
+            }
+            else if (type.equals(SMALLINT)) {
+                type.writeLong(builder, (short) random.nextInt());
+            }
             else {
                 type.writeLong(builder, random.nextInt(1_000_000));
             }
@@ -586,7 +608,7 @@ public class BenchmarkColumnarScalarFunctions
     @Test
     public void testBenchmark()
     {
-        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "normalize", "length_varchar", "length_varbinary", "row_field", "row_constructor", "coalesce_integer", "coalesce_bigint", "coalesce_decimal")) {
+        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "normalize", "length_varchar", "length_varbinary", "row_field", "row_constructor", "coalesce_tinyint", "coalesce_smallint", "coalesce_integer", "coalesce_bigint", "coalesce_decimal", "coalesce_timestamp")) {
             for (String encoding : ImmutableList.of("flat", "dictionary", "fresh_dictionary", "rle")) {
                 for (String selection : ImmutableList.of("all", "sparse", "very_sparse")) {
                     this.function = function;
