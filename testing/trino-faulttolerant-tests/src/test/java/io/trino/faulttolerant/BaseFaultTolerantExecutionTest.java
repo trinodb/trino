@@ -44,7 +44,7 @@ public abstract class BaseFaultTolerantExecutionTest
                 """.formatted(partitioningTablePropertyName);
         @Language("SQL") String selectFileInfo = "SELECT distinct \"$path\" FROM test_table_writer_skew_mitigation";
 
-        Session session = withSingleWriterPerTask(getSession());
+        Session session = withDisabledExchangeCompression(withSingleWriterPerTask(getSession()));
 
         // force single writer task to verify there is exactly one writer per task
         assertUpdate(withUnlimitedTargetTaskInputSize(session), createTableSql, 1000000);
@@ -69,6 +69,14 @@ public abstract class BaseFaultTolerantExecutionTest
                 .setSystemProperty("task_min_writer_count", "1")
                 .setSystemProperty("task_max_writer_count", "1")
                 .setSystemProperty("task_scale_writers_enabled", "false")
+                .build();
+    }
+
+    private static Session withDisabledExchangeCompression(Session session)
+    {
+        return Session.builder(session)
+                // disable exchange compression so spooling file counts do not depend on compression ratio differences
+                .setSystemProperty("exchange_compression_codec", "NONE")
                 .build();
     }
 
