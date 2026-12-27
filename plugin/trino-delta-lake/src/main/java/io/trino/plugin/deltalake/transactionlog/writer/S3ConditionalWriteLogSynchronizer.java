@@ -67,7 +67,7 @@ public class S3ConditionalWriteLogSynchronizer
             // This is workaround for AWS SDK limitation: https://github.com/aws/aws-sdk-java-v2/issues/6580
             try {
                 try (TrinoInput trinoInput = fileSystem.newInputFile(newLogEntryPath).newInput()) {
-                    Slice readBack = trinoInput.readFully(0, entryContents.length + 1);
+                    Slice readBack = trinoInput.readTail(entryContents.length + 1);
                     // The contents are unique per query, so if they match, we know we created it
                     boolean createdByUs = readBack.equals(Slices.wrappedBuffer(entryContents));
                     if (createdByUs) {
