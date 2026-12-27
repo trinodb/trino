@@ -81,13 +81,26 @@ public class Int128ColumnAdapter
     }
 
     @Override
-    public void decodeDictionaryIds(long[] values, int offset, int length, int[] ids, long[] dictionary)
+    public void decodeDictionaryIds(long[] values, int offset, int length, int[] ids, int idsOffset, long[] dictionary)
     {
         for (int i = 0; i < length; i++) {
-            int id = 2 * ids[i];
+            int dictionaryIndex = 2 * ids[idsOffset + i];
             int destinationIndex = 2 * (offset + i);
-            values[destinationIndex] = dictionary[id];
-            values[destinationIndex + 1] = dictionary[id + 1];
+            values[destinationIndex] = dictionary[dictionaryIndex];
+            values[destinationIndex + 1] = dictionary[dictionaryIndex + 1];
+        }
+    }
+
+    @Override
+    public void decodeScatteredDictionaryIds(long[] values, int offset, long validBits, int[] ids, int idsOffset, long[] dictionary)
+    {
+        int count = Long.bitCount(validBits);
+        for (int i = 0; i < count; i++) {
+            int dictionaryIndex = 2 * ids[idsOffset + i];
+            int destinationIndex = 2 * (offset + Long.numberOfTrailingZeros(validBits));
+            values[destinationIndex] = dictionary[dictionaryIndex];
+            values[destinationIndex + 1] = dictionary[dictionaryIndex + 1];
+            validBits &= validBits - 1;
         }
     }
 

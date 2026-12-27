@@ -77,10 +77,20 @@ public class ByteColumnAdapter
     }
 
     @Override
-    public void decodeDictionaryIds(byte[] values, int offset, int length, int[] ids, byte[] dictionary)
+    public void decodeDictionaryIds(byte[] values, int offset, int length, int[] ids, int idsOffset, byte[] dictionary)
     {
         for (int i = 0; i < length; i++) {
-            values[offset + i] = dictionary[ids[i]];
+            values[offset + i] = dictionary[ids[idsOffset + i]];
+        }
+    }
+
+    @Override
+    public void decodeScatteredDictionaryIds(byte[] values, int offset, long validBits, int[] ids, int idsOffset, byte[] dictionary)
+    {
+        int count = Long.bitCount(validBits);
+        for (int i = 0; i < count; i++) {
+            values[offset + Long.numberOfTrailingZeros(validBits)] = dictionary[ids[idsOffset + i]];
+            validBits &= validBits - 1;
         }
     }
 

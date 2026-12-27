@@ -125,7 +125,59 @@ public interface ColumnAdapter<BufferType>
         }
     }
 
-    void decodeDictionaryIds(BufferType values, int offset, int length, int[] ids, BufferType dictionary);
+    void decodeDictionaryIds(BufferType values, int offset, int length, int[] ids, int idsOffset, BufferType dictionary);
+
+    /// Decodes one id for every set bit of `validBits`, where bit 0 is the position `offset`. Other positions are not
+    /// written.
+    void decodeScatteredDictionaryIds(BufferType values, int offset, long validBits, int[] ids, int idsOffset, BufferType dictionary);
+
+    /// Decodes the ids of the non-null values directly to the positions that are set in the validity bitmap, which uses
+    /// the [io.trino.spi.block.Bitmap] encoding.
+    default void decodeNullableDictionaryIds(BufferType values, long[] valueIsValid, int offset, int nonNullCount, int length, int[] ids, BufferType dictionary)
+    {
+        // Benchmarking shows decoding value by value is faster once a validity word contains this many short runs.
+        int scatteredTransitionThreshold = 8;
+        int idsOffset = 0;
+        int endOffset = offset + length;
+        while (offset < endOffset) {
+            int bitsInWord = Math.min(Long.SIZE, endOffset - offset);
+            long validBits = getBits(valueIsValid, 0, offset, bitsInWord);
+            if (validBits == 0) {
+                offset += bitsInWord;
+                continue;
+            }
+            if (validBits == -1L) {
+                // Decode adjacent words without nulls in one call
+                int validCount = Long.SIZE;
+                while (endOffset - offset - validCount >= Long.SIZE && getBits(valueIsValid, 0, offset + validCount, Long.SIZE) == -1L) {
+                    validCount += Long.SIZE;
+                }
+                decodeDictionaryIds(values, offset, validCount, ids, idsOffset, dictionary);
+                idsOffset += validCount;
+                offset += validCount;
+                continue;
+            }
+            if (countTransitions(validBits, bitsInWord) >= scatteredTransitionThreshold) {
+                decodeScatteredDictionaryIds(values, offset, validBits, ids, idsOffset, dictionary);
+                idsOffset += Long.bitCount(validBits);
+            }
+            else {
+                int runOffset = offset;
+                while (validBits != 0) {
+                    int nullCount = Long.numberOfTrailingZeros(validBits);
+                    runOffset += nullCount;
+                    validBits >>>= nullCount;
+                    int validCount = Long.numberOfTrailingZeros(~validBits);
+                    decodeDictionaryIds(values, runOffset, validCount, ids, idsOffset, dictionary);
+                    idsOffset += validCount;
+                    runOffset += validCount;
+                    validBits >>>= validCount;
+                }
+            }
+            offset += bitsInWord;
+        }
+        checkArgument(idsOffset == nonNullCount, "Validity bitmap has %s non-null values, but nonNullCount is %s", idsOffset, nonNullCount);
+    }
 
     long getSizeInBytes(BufferType values);
 

@@ -674,6 +674,9 @@ public class FlatColumnReader<BufferType>
             else if (nonNullCount == valuesCount) {
                 valueDecoder.read(values, offset, nonNullCount);
             }
+            else if (valueDecoder instanceof DictionaryDecoder<T> dictionaryDecoder) {
+                dictionaryDecoder.readNullable(values, valueIsValid, offset, nonNullCount, valuesCount);
+            }
             else {
                 // Read data values to a temporary array and unpack the nulls to the actual destination
                 T tmpBuffer = columnAdapter.createTemporaryBuffer(offset, nonNullCount, values);
@@ -745,10 +748,7 @@ public class FlatColumnReader<BufferType>
                 decoder.readDictionaryIds(ids, offset, valuesCount);
             }
             else {
-                // Read data values to a temporary array and unpack the nulls to the actual destination
-                int[] tmpBuffer = new int[nonNullCount];
-                decoder.readDictionaryIds(tmpBuffer, 0, nonNullCount);
-                unpackDictionaryNullId(tmpBuffer, ids, valueIsValid, offset, valuesCount, decoder.getDictionarySize());
+                decoder.readNullableDictionaryIds(ids, valueIsValid, offset, nonNullCount, valuesCount);
             }
             totalNullsCount += valuesCount - nonNullCount;
         }

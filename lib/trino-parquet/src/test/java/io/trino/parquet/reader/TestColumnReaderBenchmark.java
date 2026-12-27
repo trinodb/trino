@@ -90,6 +90,19 @@ public class TestColumnReaderBenchmark
     }
 
     @Test
+    public void testNullableDictionaryColumnReaderBenchmark()
+            throws IOException
+    {
+        BenchmarkNullableDictionaryColumnReader benchmark = new BenchmarkNullableDictionaryColumnReader();
+        benchmark.columnTypes = "ALL";
+        benchmark.nullPercentage = 10;
+        benchmark.nullRunLength = 1;
+        benchmark.dictionarySize = 100;
+        benchmark.setup();
+        benchmark.read();
+    }
+
+    @Test
     public void testNestedColumnReaderBenchmark()
             throws IOException
     {

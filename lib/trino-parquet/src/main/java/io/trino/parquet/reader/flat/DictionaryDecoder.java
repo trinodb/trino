@@ -20,11 +20,24 @@ import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.spi.block.Block;
 import jakarta.annotation.Nullable;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.slice.SizeOf.sizeOf;
+import static io.trino.spi.block.Bitmap.countTransitions;
+import static io.trino.spi.block.Bitmap.getBits;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+import static java.util.Arrays.fill;
 import static java.util.Objects.requireNonNull;
 
 public final class DictionaryDecoder<T>
         implements ValueDecoder<T>
 {
+    // Benchmarking shows copying value by value is faster once a validity word contains this many short runs
+    private static final int SCATTERED_TRANSITION_THRESHOLD = 8;
+    private static final int MIN_IDS_BUFFER_SIZE = 1024;
+    // Reads of nested columns can have any number of values, so the array of a larger read is not retained
+    private static final int MAX_IDS_BUFFER_SIZE = 16 * 1024;
+
     private final T dictionary;
     private final ColumnAdapter<T> columnAdapter;
     private final int dictionarySize;
@@ -33,6 +46,8 @@ public final class DictionaryDecoder<T>
     private final long retainedSizeInBytes;
 
     private ValueDecoder<int[]> dictionaryIdsReader;
+    // Reused, because a new array for every read pushes the dictionary out of the CPU cache
+    private int[] idsBuffer = new int[0];
     @Nullable
     private Block dictionaryBlock;
 
@@ -57,9 +72,14 @@ public final class DictionaryDecoder<T>
     @Override
     public void read(T values, int offset, int length)
     {
-        int[] ids = new int[length];
-        dictionaryIdsReader.read(ids, 0, length);
-        columnAdapter.decodeDictionaryIds(values, offset, length, ids, dictionary);
+        columnAdapter.decodeDictionaryIds(values, offset, length, readIds(length), 0, dictionary);
+    }
+
+    /// Reads the non-null values to the positions that are set in the validity bitmap, which uses the
+    /// [io.trino.spi.block.Bitmap] encoding.
+    public void readNullable(T values, long[] valueIsValid, int offset, int nonNullCount, int length)
+    {
+        columnAdapter.decodeNullableDictionaryIds(values, valueIsValid, offset, nonNullCount, length, readIds(nonNullCount), dictionary);
     }
 
     @Override
@@ -70,12 +90,81 @@ public final class DictionaryDecoder<T>
 
     public long getRetainedSizeInBytes()
     {
-        return retainedSizeInBytes;
+        return retainedSizeInBytes + sizeOf(idsBuffer);
     }
 
     public void readDictionaryIds(int[] ids, int offset, int length)
     {
         dictionaryIdsReader.read(ids, offset, length);
+    }
+
+    /// Reads the ids of the non-null values to the positions that are set in the validity bitmap, which uses the
+    /// [io.trino.spi.block.Bitmap] encoding. Null positions get the dictionary size, which is the id of null in the
+    /// dictionary block.
+    public void readNullableDictionaryIds(int[] ids, long[] valueIsValid, int offset, int nonNullCount, int length)
+    {
+        int[] nonNullIds = readIds(nonNullCount);
+        int nullId = dictionarySize;
+        int nonNullIdsOffset = 0;
+        int endOffset = offset + length;
+        while (offset < endOffset) {
+            int bitsInWord = min(Long.SIZE, endOffset - offset);
+            long validBits = getBits(valueIsValid, 0, offset, bitsInWord);
+            if (validBits == 0) {
+                fill(ids, offset, offset + bitsInWord, nullId);
+                offset += bitsInWord;
+                continue;
+            }
+            int validCount = Long.bitCount(validBits);
+            if (validCount == bitsInWord) {
+                System.arraycopy(nonNullIds, nonNullIdsOffset, ids, offset, bitsInWord);
+            }
+            else if (countTransitions(validBits, bitsInWord) >= SCATTERED_TRANSITION_THRESHOLD) {
+                fill(ids, offset, offset + bitsInWord, nullId);
+                for (int i = 0; i < validCount; i++) {
+                    ids[offset + Long.numberOfTrailingZeros(validBits)] = nonNullIds[nonNullIdsOffset + i];
+                    validBits &= validBits - 1;
+                }
+            }
+            else {
+                placeIdRuns(nonNullIds, nonNullIdsOffset, ids, offset, bitsInWord, validBits, nullId);
+            }
+            nonNullIdsOffset += validCount;
+            offset += bitsInWord;
+        }
+        checkArgument(nonNullIdsOffset == nonNullCount, "Validity bitmap has %s non-null values, but nonNullCount is %s", nonNullIdsOffset, nonNullCount);
+    }
+
+    private static void placeIdRuns(int[] nonNullIds, int nonNullIdsOffset, int[] ids, int offset, int length, long validBits, int nullId)
+    {
+        int endOffset = offset + length;
+        while (offset < endOffset) {
+            int nullCount = min(Long.numberOfTrailingZeros(validBits), endOffset - offset);
+            if (nullCount == 1) {
+                // Avoid Arrays.fill overhead for a single null
+                ids[offset] = nullId;
+            }
+            else if (nullCount > 0) {
+                fill(ids, offset, offset + nullCount, nullId);
+            }
+            offset += nullCount;
+            if (offset == endOffset) {
+                break;
+            }
+            validBits >>>= nullCount;
+
+            int validCount = Long.numberOfTrailingZeros(~validBits);
+            if (validCount == 1) {
+                // Avoid System.arraycopy overhead for a single value
+                ids[offset] = nonNullIds[nonNullIdsOffset];
+            }
+            else {
+                System.arraycopy(nonNullIds, nonNullIdsOffset, ids, offset, validCount);
+            }
+            nonNullIdsOffset += validCount;
+            offset += validCount;
+            validBits >>>= validCount;
+        }
     }
 
     public Block getDictionaryBlock()
@@ -96,6 +185,20 @@ public final class DictionaryDecoder<T>
     public int getDictionarySize()
     {
         return dictionarySize;
+    }
+
+    /// Returns an array that starts with the next `length` ids. The next read overwrites it.
+    private int[] readIds(int length)
+    {
+        int[] ids = idsBuffer;
+        if (ids.length < length) {
+            ids = new int[max(length, MIN_IDS_BUFFER_SIZE)];
+            if (ids.length <= MAX_IDS_BUFFER_SIZE) {
+                idsBuffer = ids;
+            }
+        }
+        dictionaryIdsReader.read(ids, 0, length);
+        return ids;
     }
 
     public interface DictionaryDecoderProvider<T>

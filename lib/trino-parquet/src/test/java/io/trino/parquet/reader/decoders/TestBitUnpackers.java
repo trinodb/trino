@@ -52,8 +52,13 @@ public class TestBitUnpackers
                 // Some iterations unpack into the middle of the output, as the decoders do
                 int outputOffset = (i % 3) * 5;
 
-                int[] parquetUnpackerOutput = new int[outputOffset + length];
-                int[] optimizedUnpackerOutput = new int[outputOffset + length];
+                int[] parquetUnpackerOutput = new int[outputOffset + length + 32];
+                int[] optimizedUnpackerOutput = new int[outputOffset + length + 32];
+                // Decoders reuse the output, so every value must be written, even at bit width 0, and nothing around the values
+                Arrays.fill(parquetUnpackerOutput, -1);
+                Arrays.fill(optimizedUnpackerOutput, -1);
+                // The Parquet unpacker writes nothing at bit width 0
+                Arrays.fill(parquetUnpackerOutput, outputOffset, outputOffset + length, 0);
                 parquetUnpacker.unpack(parquetUnpackerOutput, outputOffset, asSliceStream(buffer, padding, dataSize), length);
                 SimpleSliceInputStream optimizedUnpackerInput = asSliceStream(buffer, padding, dataSize);
                 optimizedUnpacker.unpack(optimizedUnpackerOutput, outputOffset, optimizedUnpackerInput, length);
