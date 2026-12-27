@@ -348,14 +348,14 @@ public class SemiTransactionalHiveMetastore
         }
         TableSource tableSource = getTableSource(databaseName, tableName);
         Map<List<String>, Action<PartitionAndMore>> partitionActionsOfTable = partitionActions.computeIfAbsent(table.get().getSchemaTableName(), _ -> new HashMap<>());
-        ImmutableSet.Builder<String> partitionNamesToQuery = ImmutableSet.builder();
+        ImmutableSet.Builder<String> partitionNamesToQueryBuilder = ImmutableSet.builder();
         ImmutableMap.Builder<String, PartitionStatistics> resultBuilder = ImmutableMap.builder();
         for (String partitionName : partitionNames) {
             List<String> partitionValues = toPartitionValues(partitionName);
             Action<PartitionAndMore> partitionAction = partitionActionsOfTable.get(partitionValues);
             if (partitionAction == null) {
                 switch (tableSource) {
-                    case PRE_EXISTING_TABLE -> partitionNamesToQuery.add(partitionName);
+                    case PRE_EXISTING_TABLE -> partitionNamesToQueryBuilder.add(partitionName);
                     case CREATED_IN_THIS_TRANSACTION -> resultBuilder.put(partitionName, PartitionStatistics.empty());
                 }
             }
@@ -364,12 +364,12 @@ public class SemiTransactionalHiveMetastore
             }
         }
 
-        Set<String> missingPartitions = partitionNamesToQuery.build();
-        if (missingPartitions.isEmpty()) {
+        Set<String> partitionNamesToQuery = partitionNamesToQueryBuilder.build();
+        if (partitionNamesToQuery.isEmpty()) {
             return resultBuilder.buildOrThrow();
         }
 
-        Map<String, Partition> existingPartitions = getExistingPartitions(databaseName, tableName, partitionNames);
+        Map<String, Partition> existingPartitions = getExistingPartitions(databaseName, tableName, partitionNamesToQuery);
         if (delegate.useSparkTableStatistics()) {
             Map<String, Partition> unprocessedPartitions = new HashMap<>();
             existingPartitions.forEach((partitionName, partition) -> {
