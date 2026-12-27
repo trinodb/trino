@@ -83,136 +83,128 @@ public final class CoalescePageProjection
             return type.createBlockBuilder(null, 0).build();
         }
 
-        List<ActiveOperand> activeOperands = null;
-        int[] unresolvedPositions = null;
-        int unresolvedCount = 0;
-
+        Block first = null;
         for (int argumentIndex = 0; argumentIndex < arguments.size(); argumentIndex++) {
             Argument argument = arguments.get(argumentIndex);
-            if (!argument.isInput()) {
-                Block constant = argument.constant();
-                if (constant.isNull(0)) {
-                    continue;
-                }
-                if (activeOperands == null) {
-                    return RunLengthEncodedBlock.create(constant, positionCount);
-                }
-                // Span the whole page because mergeOperands indexes by page position
-                activeOperands.add(new ActiveOperand(RunLengthEncodedBlock.create(constant, page.getPositionCount())));
-                break;
+            if (first == null && !argument.isInput() && !argument.constant().isNull(0)) {
+                return RunLengthEncodedBlock.create(argument.constant(), positionCount);
             }
-
-            Block block = page.getBlock(argument.inputChannel());
-            if (block instanceof RunLengthEncodedBlock run && run.isNull(0)) {
+            Block block = loadOperand(argument, page);
+            if (block == null) {
                 continue;
             }
-            if (!block.mayHaveNull()) {
-                if (activeOperands == null) {
+
+            if (first == null) {
+                if (!block.mayHaveNull()) {
                     return selectedPositions.select(block);
                 }
-                activeOperands.add(new ActiveOperand(block));
-                break;
-            }
-
-            if (activeOperands == null) {
                 NullState nullState = selectedNullState(block, selectedPositions);
                 if (nullState == NullState.NONE) {
                     return selectedPositions.select(block);
                 }
-                if (nullState == NullState.ALL) {
-                    continue;
+                if (nullState == NullState.SOME) {
+                    first = block;
                 }
-                activeOperands = new ArrayList<>(arguments.size() - argumentIndex);
-                activeOperands.add(new ActiveOperand(block));
                 continue;
             }
 
-            if (argumentIndex == arguments.size() - 1) {
-                activeOperands.add(new ActiveOperand(block));
-                break;
+            Block merged = mergeRawOperands(first, block, argumentIndex + 1, page, selectedPositions);
+            if (merged != null) {
+                return merged;
             }
-
-            if (unresolvedPositions == null) {
-                unresolvedPositions = collectNullPositions(activeOperands.getFirst(), selectedPositions);
-                unresolvedCount = unresolvedPositions.length;
-            }
-            ValueBlock valueBlock = block.getUnderlyingValueBlock();
-            int remainingCount = 0;
-            boolean filledAny = false;
-            for (int index = 0; index < unresolvedCount; index++) {
-                int position = unresolvedPositions[index];
-                if (valueBlock.isNull(block.getUnderlyingValuePosition(position))) {
-                    unresolvedPositions[remainingCount++] = position;
-                }
-                else {
-                    filledAny = true;
-                }
-            }
-            if (filledAny) {
-                activeOperands.add(new ActiveOperand(block));
-            }
-            unresolvedCount = remainingCount;
-            if (unresolvedCount == 0) {
-                break;
-            }
+            return mergeOperands(first, block, argumentIndex + 1, page, selectedPositions);
         }
 
-        if (activeOperands == null) {
+        if (first == null) {
             return RunLengthEncodedBlock.create(type, null, positionCount);
         }
-        if (activeOperands.size() == 1) {
-            return selectedPositions.select(activeOperands.getFirst().block());
+        return selectedPositions.select(first);
+    }
+
+    /// Returns the operand, or null if it is a null constant or run.
+    ///
+    /// A constant spans the whole page because the merges index by page position.
+    @Nullable
+    private static Block loadOperand(Argument argument, SourcePage page)
+    {
+        if (!argument.isInput()) {
+            Block constant = argument.constant();
+            if (constant.isNull(0)) {
+                return null;
+            }
+            return RunLengthEncodedBlock.create(constant, page.getPositionCount());
         }
+
+        Block block = page.getBlock(argument.inputChannel());
+        if (block instanceof RunLengthEncodedBlock run && run.isNull(0)) {
+            return null;
+        }
+        return block;
+    }
+
+    /// Merges the operands in raw arrays, or returns null if the type is not stored in a supported array.
+    ///
+    /// The caller passes the second operand, because it can return the first without a copy until it finds one that is
+    /// not a null run.
+    @Nullable
+    private Block mergeRawOperands(Block first, Block second, int nextArgumentIndex, SourcePage page, SelectedPositions selectedPositions)
+    {
+        int positionCount = selectedPositions.size();
         // All operands have the same type, so their values are stored in the same way
-        return switch (activeOperands.getFirst().valueBlock()) {
+        return switch (first.getUnderlyingValueBlock()) {
             case ByteArrayBlock _ -> {
                 byte[] values = new byte[positionCount];
-                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                Optional<long[]> valueIsValid = mergeRawValues(first, second, nextArgumentIndex, page, selectedPositions, values);
                 yield new ByteArrayBlock(positionCount, valueIsValid, values);
             }
             case ShortArrayBlock _ -> {
                 short[] values = new short[positionCount];
-                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                Optional<long[]> valueIsValid = mergeRawValues(first, second, nextArgumentIndex, page, selectedPositions, values);
                 yield new ShortArrayBlock(positionCount, valueIsValid, values);
             }
             case IntArrayBlock _ -> {
                 int[] values = new int[positionCount];
-                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                Optional<long[]> valueIsValid = mergeRawValues(first, second, nextArgumentIndex, page, selectedPositions, values);
                 yield new IntArrayBlock(positionCount, valueIsValid, values);
             }
             case LongArrayBlock _ -> {
                 long[] values = new long[positionCount];
-                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                Optional<long[]> valueIsValid = mergeRawValues(first, second, nextArgumentIndex, page, selectedPositions, values);
                 yield new LongArrayBlock(positionCount, valueIsValid, values);
             }
             case Int128ArrayBlock _ -> {
                 long[] values = new long[positionCount * 2];
-                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                Optional<long[]> valueIsValid = mergeRawValues(first, second, nextArgumentIndex, page, selectedPositions, values);
                 yield new Int128ArrayBlock(positionCount, valueIsValid, values);
             }
             case Fixed12Block _ -> {
                 int[] values = new int[positionCount * 3];
-                Optional<long[]> valueIsValid = mergeRawValues(activeOperands, selectedPositions, values);
+                Optional<long[]> valueIsValid = mergeRawValues(first, second, nextArgumentIndex, page, selectedPositions, values);
                 yield new Fixed12Block(positionCount, valueIsValid, values);
             }
-            default -> mergeOperands(activeOperands, selectedPositions);
+            default -> null;
         };
     }
 
     /// Merges one operand at a time, and passes only the rows that are still null to the next operand.
     /// The first operand is copied without a list of its rows.
+    /// The operands after the second are loaded only while a row is still null.
     ///
     /// Returns the validity of the output, or empty if no row is null.
-    private static Optional<long[]> mergeRawValues(List<ActiveOperand> activeOperands, SelectedPositions selectedPositions, Object output)
+    private Optional<long[]> mergeRawValues(Block first, Block second, int nextArgumentIndex, SourcePage page, SelectedPositions selectedPositions, Object output)
     {
         int positionCount = selectedPositions.size();
         int[] nullRows = new int[positionCount];
-        int nullCount = copyFirstOperand(activeOperands.getFirst().block(), selectedPositions, nullRows, output);
-        for (ActiveOperand operand : activeOperands.subList(1, activeOperands.size())) {
-            nullCount = mergeRawOperand(operand.block(), selectedPositions, nullRows, nullCount, output);
-            if (nullCount == 0) {
-                return Optional.empty();
+        int nullCount = copyFirstOperand(first, selectedPositions, nullRows, output);
+        nullCount = mergeRawOperand(second, selectedPositions, nullRows, nullCount, output);
+        for (int argumentIndex = nextArgumentIndex; nullCount > 0 && argumentIndex < arguments.size(); argumentIndex++) {
+            Block block = loadOperand(arguments.get(argumentIndex), page);
+            if (block != null) {
+                nullCount = mergeRawOperand(block, selectedPositions, nullRows, nullCount, output);
             }
+        }
+        if (nullCount == 0) {
+            return Optional.empty();
         }
 
         long[] outputIsValid = Bitmap.allocateWords(positionCount, true);
@@ -314,7 +306,7 @@ public final class CoalescePageProjection
     private static int mergeRawOperand(Block operand, SelectedPositions selectedPositions, int[] rows, int rowCount, Object output)
     {
         if (operand instanceof RunLengthEncodedBlock run) {
-            // The run is not null, because project skips null runs
+            // The run is not null, because loadOperand skips null runs
             fillRows(run.getUnderlyingValueBlock(), rows, rowCount, output);
             return 0;
         }
@@ -572,7 +564,60 @@ public final class CoalescePageProjection
         }
     }
 
-    private Block mergeOperands(List<ActiveOperand> activeOperands, SelectedPositions selectedPositions)
+    /// Merges the operands row by row in a block builder, for types without a raw merge.
+    ///
+    /// Operands that fill no row are left out, except the last one. An operand is loaded only while a row is still null.
+    private Block mergeOperands(Block first, Block second, int nextArgumentIndex, SourcePage page, SelectedPositions selectedPositions)
+    {
+        List<ActiveOperand> activeOperands = new ArrayList<>(arguments.size() - nextArgumentIndex + 2);
+        activeOperands.add(new ActiveOperand(first));
+        int[] unresolvedPositions = null;
+        int unresolvedCount = 0;
+
+        // The second operand is already loaded, and is the argument before the next one
+        for (int argumentIndex = nextArgumentIndex - 1; argumentIndex < arguments.size(); argumentIndex++) {
+            Block block = argumentIndex < nextArgumentIndex ? second : loadOperand(arguments.get(argumentIndex), page);
+            if (block == null) {
+                continue;
+            }
+
+            if (!block.mayHaveNull() || argumentIndex == arguments.size() - 1) {
+                activeOperands.add(new ActiveOperand(block));
+                break;
+            }
+
+            if (unresolvedPositions == null) {
+                unresolvedPositions = collectNullPositions(activeOperands.getFirst(), selectedPositions);
+                unresolvedCount = unresolvedPositions.length;
+            }
+            ValueBlock valueBlock = block.getUnderlyingValueBlock();
+            int remainingCount = 0;
+            boolean filledAny = false;
+            for (int index = 0; index < unresolvedCount; index++) {
+                int position = unresolvedPositions[index];
+                if (valueBlock.isNull(block.getUnderlyingValuePosition(position))) {
+                    unresolvedPositions[remainingCount++] = position;
+                }
+                else {
+                    filledAny = true;
+                }
+            }
+            if (filledAny) {
+                activeOperands.add(new ActiveOperand(block));
+            }
+            unresolvedCount = remainingCount;
+            if (unresolvedCount == 0) {
+                break;
+            }
+        }
+
+        if (activeOperands.size() == 1) {
+            return selectedPositions.select(first);
+        }
+        return buildFirstNonNull(activeOperands, selectedPositions);
+    }
+
+    private Block buildFirstNonNull(List<ActiveOperand> activeOperands, SelectedPositions selectedPositions)
     {
         int positionCount = selectedPositions.size();
         int offset = selectedPositions.getOffset();

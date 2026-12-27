@@ -148,6 +148,7 @@ public class BenchmarkColumnarScalarFunctions
             "coalesce_tinyint",
             "coalesce_smallint",
             "coalesce_integer",
+            "coalesce_integer_column",
             "coalesce_bigint",
             "coalesce_decimal",
             "coalesce_timestamp",
@@ -344,6 +345,15 @@ public class BenchmarkColumnarScalarFunctions
             pageSupplier = () -> new Page(Arrays.stream(blocks).map(block -> encode(block, encoding)).toArray(Block[]::new));
             layout = layoutBuilder.buildOrThrow();
         }
+        else if (function.equals("coalesce_integer_column")) {
+            // Merges three operands. With two input columns, the dictionary encodings reach the projection as a dictionary
+            inputType = INTEGER;
+            expression = new Coalesce(new Reference(INTEGER, "input"), new Reference(INTEGER, "second"), new Constant(INTEGER, 0L));
+            Block values = createNumbersBlockWithNulls(INTEGER, 42);
+            Block second = createNumbersBlockWithNulls(INTEGER, 43);
+            pageSupplier = () -> new Page(encode(values, encoding), second);
+            layout = ImmutableMap.of(new Symbol(INTEGER, "input"), 0, new Symbol(INTEGER, "second"), 1);
+        }
         else if (function.startsWith("coalesce_")) {
             inputType = switch (function) {
                 case "coalesce_tinyint" -> TINYINT;
@@ -362,7 +372,7 @@ public class BenchmarkColumnarScalarFunctions
                 fallback = new LongTimestamp(0, 0);
             }
             expression = new Coalesce(new Reference(inputType, "input"), new Constant(inputType, fallback));
-            Block values = createNumbersBlockWithNulls(inputType);
+            Block values = createNumbersBlockWithNulls(inputType, 42);
             pageSupplier = () -> new Page(encode(values, encoding));
             layout = ImmutableMap.of(new Symbol(inputType, "input"), 0);
         }
@@ -487,10 +497,10 @@ public class BenchmarkColumnarScalarFunctions
         return builder.build();
     }
 
-    private static Block createNumbersBlockWithNulls(Type type)
+    private static Block createNumbersBlockWithNulls(Type type, long seed)
     {
         // 10% of the values are null, at random positions, because branches on a regular pattern are predictable
-        Random random = new Random(42);
+        Random random = new Random(seed);
         BlockBuilder builder = type.createBlockBuilder(null, POSITION_COUNT);
         for (int position = 0; position < POSITION_COUNT; position++) {
             if (random.nextInt(10) == 0) {
@@ -608,7 +618,7 @@ public class BenchmarkColumnarScalarFunctions
     @Test
     public void testBenchmark()
     {
-        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "normalize", "length_varchar", "length_varbinary", "row_field", "row_constructor", "coalesce_tinyint", "coalesce_smallint", "coalesce_integer", "coalesce_bigint", "coalesce_decimal", "coalesce_timestamp")) {
+        for (String function : ImmutableList.of("map_keys", "map_values", "map_entries", "map_cardinality", "flatten", "reverse", "trim_array", "slice", "array_first", "array_last", "element_at", "element_at_nulls", "element_at_column", "cardinality", "cardinality_nulls", "concat", "concat_nulls", "map_element_at", "map_element_at_bigint", "map_element_at_missing", "map_subscript", "lower_noop", "upper", "lower_utf8", "lower_mixed", "substr", "trim", "trim_noop", "split_part", "replace", "replace_noop", "to_utf8", "from_utf8", "normalize", "length_varchar", "length_varbinary", "row_field", "row_constructor", "coalesce_tinyint", "coalesce_smallint", "coalesce_integer", "coalesce_integer_column", "coalesce_bigint", "coalesce_decimal", "coalesce_timestamp")) {
             for (String encoding : ImmutableList.of("flat", "dictionary", "fresh_dictionary", "rle")) {
                 for (String selection : ImmutableList.of("all", "sparse", "very_sparse")) {
                     this.function = function;
