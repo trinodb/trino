@@ -42,6 +42,14 @@ public interface ParquetDataSource
 
     <K> Map<K, ChunkedInputStream> planRead(ListMultimap<K, DiskRange> diskRanges, AggregatedMemoryContext memoryContext);
 
+    /**
+     * Returns whether the streams planned by this data source can read ahead of their use
+     */
+    default boolean isPrefetchEnabled()
+    {
+        return false;
+    }
+
     default Metrics getMetrics()
     {
         return Metrics.EMPTY;

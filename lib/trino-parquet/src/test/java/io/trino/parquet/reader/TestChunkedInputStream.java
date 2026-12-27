@@ -16,6 +16,7 @@ package io.trino.parquet.reader;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.parquet.ChunkReader;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -24,6 +25,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.List;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -188,6 +190,84 @@ public class TestChunkedInputStream
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Position 13 is outside of the chunk at 10 with 2 bytes");
         pastChunk.close();
+    }
+
+    @Test
+    public void testNextChunkPrefetched()
+            throws IOException
+    {
+        List<PrefetchedChunkReader> chunkReaders = IntStream.range(0, 6)
+                .mapToObj(PrefetchedChunkReader::new)
+                .collect(toImmutableList());
+        ChunkedInputStream input = new ChunkedInputStream(chunkReaders, true);
+        // the stream may be used for its first bytes only
+        input.getSlice(1);
+        assertThat(chunkReaders).extracting(ChunkReader::isReadStarted).containsExactly(true, false, false, false, false, false);
+        // a quarter of the first chunk is used, and a refused prefetch is requested again
+        chunkReaders.get(1).refusePrefetch = true;
+        input.getSlice(1);
+        assertThat(chunkReaders).extracting(ChunkReader::isReadStarted).containsExactly(true, false, false, false, false, false);
+        chunkReaders.get(1).refusePrefetch = false;
+        input.getSlice(1);
+        assertThat(chunkReaders).extracting(ChunkReader::isReadStarted).containsExactly(true, true, false, false, false, false);
+        // the prefetched chunk is used
+        input.skipTo(8);
+        assertThat(chunkReaders).extracting(ChunkReader::isReadStarted).containsExactly(true, true, true, false, false, false);
+        // the prefetched chunk is not used, so the next ones are not prefetched
+        input.skipTo(24);
+        input.getSlice(16);
+        assertThat(chunkReaders).extracting(ChunkReader::isReadStarted).containsExactly(true, true, true, true, true, false);
+        input.close();
+
+        // the first read returns a dictionary and two runs of pages
+        PrefetchedChunkReader nextRead = new PrefetchedChunkReader(3);
+        input = new ChunkedInputStream(ImmutableList.of(new PrefetchedChunkReader(0), new PrefetchedChunkReader(1, 0), new PrefetchedChunkReader(2, 0), nextRead), true);
+        input.getSlice(8);
+        input.getSlice(1);
+        assertThat(nextRead.isReadStarted()).isFalse();
+        input.getSlice(1);
+        assertThat(nextRead.isReadStarted()).isTrue();
+        input.close();
+    }
+
+    /**
+     * One of consecutive chunks of 8 bytes
+     */
+    private static class PrefetchedChunkReader
+            extends TestingChunkReader
+    {
+        private final long readOffset;
+        private boolean refusePrefetch;
+        private boolean prefetched;
+
+        public PrefetchedChunkReader(int index)
+        {
+            this(index, index * 8L);
+        }
+
+        public PrefetchedChunkReader(int index, long readOffset)
+        {
+            super(Slices.allocate(8), index * 8L);
+            this.readOffset = readOffset;
+        }
+
+        @Override
+        public long getReadOffset()
+        {
+            return readOffset;
+        }
+
+        @Override
+        public void prefetch(boolean soon)
+        {
+            prefetched |= !refusePrefetch;
+        }
+
+        @Override
+        public boolean isReadStarted()
+        {
+            return prefetched || isRead();
+        }
     }
 
     @ParameterizedTest
