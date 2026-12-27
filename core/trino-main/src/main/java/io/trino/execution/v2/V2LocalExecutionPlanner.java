@@ -1837,16 +1837,14 @@ public final class V2LocalExecutionPlanner
             return StreamRequirement.SINGLE;
         }
 
-        // An INNER or RIGHT join publishes one domain of its key (or at least one for multi-key builds). A LEFT or
-        // FULL join publishes none, and so may an INNER join on any number of keys: as for a LEFT join, its builders
-        // then fill no collector and no probe scan waits for them.
+        // An INNER or RIGHT join publishes one domain of its key, any number of them for multi-key builds, or none. A
+        // LEFT or FULL join always publishes none. Without one, the builders fill no collector and no probe scan waits
+        // for them.
         private static boolean hasGroupedBuildDynamicFilters(JoinNode join, List<Symbol> keys)
         {
             return (join.getType() == LEFT || join.getType() == FULL)
                     ? join.getDynamicFilters().isEmpty()
-                    : keys.size() == 1
-                      ? join.getDynamicFilters().size() == 1 || (join.getType() == INNER && join.getDynamicFilters().isEmpty())
-                      : !join.getDynamicFilters().isEmpty() || join.getType() == INNER;
+                    : keys.size() > 1 || join.getDynamicFilters().size() <= 1;
         }
 
         // A probe row looks up only the partition of its key, which holds every build row with
