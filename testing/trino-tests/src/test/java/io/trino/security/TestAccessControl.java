@@ -870,6 +870,18 @@ public class TestAccessControl
     }
 
     @Test
+    public void testTableFunctionRequiredColumnsAfterHiddenColumn()
+    {
+        reset();
+
+        // tpch tables have a hidden row_number column ahead of the visible ones
+        assertAccessDenied(
+                "SELECT * FROM TABLE(exclude_columns(TABLE(tpch.tiny.nation), descriptor(comment)))",
+                "Cannot select from columns \\[nationkey, regionkey, name] in table .*.nation.*",
+                privilege("nation.regionkey", SELECT_COLUMN));
+    }
+
+    @Test
     public void testAnalyzeAccessControl()
     {
         reset();
