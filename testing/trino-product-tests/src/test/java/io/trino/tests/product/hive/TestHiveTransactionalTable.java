@@ -506,6 +506,53 @@ class TestHiveTransactionalTable
 
     @Test
     @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
+    void testDeleteRowsWrittenByHiveMerge(HiveTransactionalEnvironment env)
+            throws SQLException
+    {
+        String tableName = "test_delete_rows_written_by_hive_merge_" + randomNameSuffix();
+        try {
+            // TODO: also test an unbucketed table and several buckets. The table has one bucket because Trino can lose deletes in
+            //  the others until https://github.com/trinodb/trino/pull/33134 and https://github.com/trinodb/trino/pull/33135
+            env.executeHiveUpdate("CREATE TABLE " + tableName + " (id INT, writer STRING) " +
+                    BUCKETED_DEFAULT.getHiveClustering("id", 1) + " " +
+                    "STORED AS ORC " +
+                    hiveTableProperties(ACID, BUCKETED_DEFAULT));
+            env.executeHiveUpdate("INSERT INTO " + tableName + " VALUES (1, 'insert'), (2, 'insert'), (3, 'insert')");
+
+            // Hive writes the updated and the inserted rows as two statements of one transaction, and each statement
+            // numbers its rows from zero. Hive returns deleted rows again if the delete file mixes the statements.
+            try (Connection connection = env.createHiveConnection();
+                    Statement statement = connection.createStatement()) {
+                // Hive 3.1 fails with a NullPointerException when it runs this MERGE as a map join
+                statement.execute("SET hive.auto.convert.join=false");
+                statement.executeUpdate(
+                        """
+                        MERGE INTO %s t
+                        USING (SELECT explode(array(1, 2, 4, 5)) AS id) s
+                        ON t.id = s.id
+                        WHEN MATCHED THEN UPDATE SET writer = 'merge'
+                        WHEN NOT MATCHED THEN INSERT VALUES (s.id, 'merge')
+                        """.formatted(tableName));
+            }
+            // each statement wrote two rows to the same bucket of its own directory
+            assertThat(env.executeTrino("SELECT regexp_extract(\"$path\", '[^/]+/[^/]+$'), count(*) FROM %s WHERE writer = 'merge' GROUP BY 1".formatted(tableName))).containsOnly(
+                    row("delta_0000002_0000002_0000/bucket_00000", 2L),
+                    row("delta_0000002_0000002_0001/bucket_00000", 2L));
+
+            env.executeTrinoUpdate("DELETE FROM %s WHERE writer = 'merge'".formatted(tableName));
+            verifySelectForTrinoAndHive(env, "SELECT * FROM " + tableName, row(3, "insert"));
+
+            env.compactTableAndWait("major", tableName, Duration.ofMinutes(6));
+            verifySelectForTrinoAndHive(env, "SELECT * FROM " + tableName, row(3, "insert"));
+            assertThat((String) env.executeTrino("SELECT \"$path\" FROM " + tableName).getOnlyValue()).contains("/base_");
+        }
+        finally {
+            env.executeHiveUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
+    }
+
+    @Test
+    @Timeout(value = TEST_TIMEOUT, unit = MILLISECONDS)
     void testInsertRowIdCorrectness(HiveTransactionalEnvironment env)
     {
         String tableName = "test_insert_row_id_correctness_" + randomNameSuffix();
