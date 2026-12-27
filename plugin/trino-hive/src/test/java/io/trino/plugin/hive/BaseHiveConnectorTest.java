@@ -5194,6 +5194,13 @@ public abstract class BaseHiveConnectorTest
                     assertEqualsIgnoreOrder(actualOutOfTransaction, expectedBefore);
                     MaterializedResult actualInTransaction = computeActual(transactionSession, "SELECT * FROM tmp_delete_insert");
                     assertEqualsIgnoreOrder(actualInTransaction, expectedAfter);
+                    assertQuery(
+                            transactionSession,
+                            "SHOW STATS FOR tmp_delete_insert",
+                            "VALUES " +
+                                    "('a', null, 4, 0, null, '101', '302'), " +
+                                    "('z', null, 3, 0, null, '1', '3'), " +
+                                    "(null, null, null, null, 6, null, null)");
                 });
 
         MaterializedResult actualAfterTransaction = computeActual(session, "SELECT * FROM tmp_delete_insert");
