@@ -16,6 +16,7 @@ package io.trino.plugin.hive;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.testing.TestingTicker;
@@ -81,6 +82,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
@@ -162,6 +164,13 @@ public class TestHivePageSink
     private static final int NUM_ROWS = 1000;
     private static final String SCHEMA_NAME = "test";
     private static final String TABLE_NAME = "test";
+    private static final long MERGE_WRITE_ID = 7;
+    private static final List<Type> ACID_TYPES = createAcidColumnTrinoTypes(rowType(field("value", BIGINT)));
+    private static final int WRITER_0_BUCKET = computeBucketValue(0, 0);
+    private static final int WRITER_0_OTHER_STATEMENT_BUCKET = computeBucketValue(0, 1);
+    private static final int WRITER_1_BUCKET = computeBucketValue(1, 0);
+    private static final int WRITER_2_BUCKET = computeBucketValue(2, 0);
+    private static final int WRITER_3_BUCKET = computeBucketValue(3, 0);
 
     @Test
     void testAllFormats()
@@ -512,8 +521,16 @@ public class TestHivePageSink
     void testMergeSinkSortsDeletedRowsWithTemporaryFiles()
             throws IOException
     {
-        // one page fills the sort buffer, so adding the second page writes the first to a temporary file
-        testMergeSinkSortsDeletedRows(new SortingFileWriterConfig().setWriterSortBufferSize(DataSize.of(1, BYTE)), 1);
+        // each page fills the sort buffer, so adding the next page writes the buffered rows to a temporary file
+        testMergeSinkSortsDeletedRows(new SortingFileWriterConfig().setWriterSortBufferSize(DataSize.of(1, BYTE)), 2);
+    }
+
+    @Test
+    void testMergeSinkSortsDeletedRowsWithCombinedTemporaryFiles()
+            throws IOException
+    {
+        // finishing writes the last page to a third temporary file, so two of the three are combined before the final merge
+        testMergeSinkSortsDeletedRows(new SortingFileWriterConfig().setWriterSortBufferSize(DataSize.of(1, BYTE)).setMaxOpenSortFiles(2), 2);
     }
 
     private static void testMergeSinkSortsDeletedRows(SortingFileWriterConfig sortingFileWriterConfig, int expectedTemporaryFiles)
@@ -523,10 +540,169 @@ public class TestHivePageSink
                 .setHiveStorageFormat(ORC)
                 .setHiveCompressionCodec(NONE);
         TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
-        HiveMetastore metastore = createTestingFileHiveMetastore(fileSystemFactory, Location.of("memory:///metastore"));
-        HiveTransactionHandle transaction = new HiveTransactionHandle(false);
         Location location = makeFileName(config);
 
+        ConnectorMergeSink mergeSink = createMergeSink(fileSystemFactory, config, sortingFileWriterConfig, location, Optional.empty());
+        storeDeletesOfSeveralWriters(mergeSink);
+        assertThat(countTemporarySortFiles(fileSystemFactory, location)).isEqualTo(expectedTemporaryFiles);
+        getFutureValue(mergeSink.finish());
+
+        // a reader applies only the delete file named like the data file, so the rows of each writer go to its own file
+        int delete = DELETE.getOperationNumber();
+        assertDeleteFiles(fileSystemFactory, config, location, ImmutableMap.of(
+                "bucket_00000", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 3L, WRITER_0_BUCKET, 5L, MERGE_WRITE_ID, null)
+                        .row(delete, 3L, WRITER_0_OTHER_STATEMENT_BUCKET, 2L, MERGE_WRITE_ID, null)
+                        .row(delete, 6L, WRITER_0_BUCKET, 0L, MERGE_WRITE_ID, null)
+                        .row(delete, 6L, WRITER_0_BUCKET, 1L, MERGE_WRITE_ID, null)
+                        .row(delete, 6L, WRITER_0_BUCKET, 9L, MERGE_WRITE_ID, null)
+                        .build(),
+                "bucket_00001", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 1L, WRITER_1_BUCKET, 6L, MERGE_WRITE_ID, null)
+                        .row(delete, 3L, WRITER_1_BUCKET, 4L, MERGE_WRITE_ID, null)
+                        .row(delete, 4L, WRITER_1_BUCKET, 3L, MERGE_WRITE_ID, null)
+                        .row(delete, 4L, WRITER_1_BUCKET, 8L, MERGE_WRITE_ID, null)
+                        .row(delete, 5L, WRITER_1_BUCKET, 2L, MERGE_WRITE_ID, null)
+                        .build(),
+                "bucket_00003", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 2L, WRITER_3_BUCKET, 7L, MERGE_WRITE_ID, null)
+                        .row(delete, 6L, WRITER_3_BUCKET, 0L, MERGE_WRITE_ID, null)
+                        .build()));
+        assertThat(countTemporarySortFiles(fileSystemFactory, location)).isZero();
+    }
+
+    @Test
+    void testMergeSinksOfOnePartitionUseSeparateTemporaryFiles()
+            throws IOException
+    {
+        HiveConfig config = new HiveConfig()
+                .setHiveStorageFormat(ORC)
+                .setHiveCompressionCodec(NONE);
+        SortingFileWriterConfig sortingFileWriterConfig = new SortingFileWriterConfig().setWriterSortBufferSize(DataSize.of(1, BYTE));
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        Location location = makeFileName(config);
+
+        // the deletes of an unbucketed table are spread over several tasks, so several sinks write the same delete delta
+        ConnectorMergeSink firstMergeSink = createMergeSink(fileSystemFactory, config, sortingFileWriterConfig, location, Optional.empty());
+        ConnectorMergeSink secondMergeSink = createMergeSink(fileSystemFactory, config, sortingFileWriterConfig, location, Optional.empty());
+        firstMergeSink.storeMergedRows(createDeletePage(
+                createLongsBlock(6L, 3L, 3L),
+                createIntsBlock(WRITER_0_BUCKET, WRITER_2_BUCKET, WRITER_0_BUCKET),
+                createLongsBlock(1L, 4L, 5L)));
+        secondMergeSink.storeMergedRows(createDeletePage(
+                createLongsBlock(5L, 4L),
+                createIntsBlock(WRITER_1_BUCKET, WRITER_3_BUCKET),
+                createLongsBlock(2L, 8L)));
+        firstMergeSink.storeMergedRows(createDeletePage(
+                createLongsBlock(2L, 6L),
+                createIntsBlock(WRITER_2_BUCKET, WRITER_0_BUCKET),
+                createLongsBlock(7L, 0L)));
+        secondMergeSink.storeMergedRows(createDeletePage(
+                createLongsBlock(1L, 4L),
+                createIntsBlock(WRITER_1_BUCKET, WRITER_3_BUCKET),
+                createLongsBlock(6L, 3L)));
+        assertThat(countTemporarySortFiles(fileSystemFactory, location)).isEqualTo(2);
+        getFutureValue(firstMergeSink.finish());
+        getFutureValue(secondMergeSink.finish());
+
+        int delete = DELETE.getOperationNumber();
+        assertDeleteFiles(fileSystemFactory, config, location, ImmutableMap.of(
+                "bucket_00000", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 3L, WRITER_0_BUCKET, 5L, MERGE_WRITE_ID, null)
+                        .row(delete, 6L, WRITER_0_BUCKET, 0L, MERGE_WRITE_ID, null)
+                        .row(delete, 6L, WRITER_0_BUCKET, 1L, MERGE_WRITE_ID, null)
+                        .build(),
+                "bucket_00001", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 1L, WRITER_1_BUCKET, 6L, MERGE_WRITE_ID, null)
+                        .row(delete, 5L, WRITER_1_BUCKET, 2L, MERGE_WRITE_ID, null)
+                        .build(),
+                "bucket_00002", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 2L, WRITER_2_BUCKET, 7L, MERGE_WRITE_ID, null)
+                        .row(delete, 3L, WRITER_2_BUCKET, 4L, MERGE_WRITE_ID, null)
+                        .build(),
+                "bucket_00003", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 4L, WRITER_3_BUCKET, 3L, MERGE_WRITE_ID, null)
+                        .row(delete, 4L, WRITER_3_BUCKET, 8L, MERGE_WRITE_ID, null)
+                        .build()));
+        assertThat(countTemporarySortFiles(fileSystemFactory, location)).isZero();
+    }
+
+    @Test
+    void testMergeSinkWritesDeletesOfBucketedTableToBucketFile()
+            throws IOException
+    {
+        HiveConfig config = new HiveConfig()
+                .setHiveStorageFormat(ORC)
+                .setHiveCompressionCodec(NONE);
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        Location location = makeFileName(config);
+
+        BucketInfo bucketInfo = new BucketInfo(ImmutableList.of("value"), BUCKETING_V2, 4, ImmutableList.of());
+        ConnectorMergeSink mergeSink = createMergeSink(fileSystemFactory, config, new SortingFileWriterConfig(), location, Optional.of(bucketInfo));
+        // Hive bucketing puts the value 6 in bucket 2 of 4
+        mergeSink.storeMergedRows(createDeletePage(
+                6L,
+                createLongsBlock(6L, 3L, 2L, 3L),
+                createIntsBlock(WRITER_0_BUCKET, WRITER_1_BUCKET, WRITER_3_BUCKET, WRITER_0_BUCKET),
+                createLongsBlock(1L, 4L, 7L, 5L)));
+        getFutureValue(mergeSink.finish());
+
+        // the merge writer of a bucket writes every deleted row it receives to the one delete file of the bucket, sorted by the row ids alone
+        int delete = DELETE.getOperationNumber();
+        assertDeleteFiles(fileSystemFactory, config, location, ImmutableMap.of(
+                "bucket_00002", MaterializedResult.resultBuilder(ACID_TYPES)
+                        .row(delete, 2L, WRITER_3_BUCKET, 7L, MERGE_WRITE_ID, null)
+                        .row(delete, 3L, WRITER_0_BUCKET, 5L, MERGE_WRITE_ID, null)
+                        .row(delete, 3L, WRITER_1_BUCKET, 4L, MERGE_WRITE_ID, null)
+                        .row(delete, 6L, WRITER_0_BUCKET, 1L, MERGE_WRITE_ID, null)
+                        .build()));
+    }
+
+    @Test
+    void testMergeSinkAbortAfterFinishRemovesDeleteFiles()
+            throws IOException
+    {
+        HiveConfig config = new HiveConfig()
+                .setHiveStorageFormat(ORC)
+                .setHiveCompressionCodec(NONE);
+        SortingFileWriterConfig sortingFileWriterConfig = new SortingFileWriterConfig().setWriterSortBufferSize(DataSize.of(1, BYTE));
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        Location location = makeFileName(config);
+
+        // a sink is aborted after it finished when the query fails before the sink reports what it wrote
+        ConnectorMergeSink mergeSink = createMergeSink(fileSystemFactory, config, sortingFileWriterConfig, location, Optional.empty());
+        storeDeletesOfSeveralWriters(mergeSink);
+        getFutureValue(mergeSink.finish());
+        assertThat(listFileNames(fileSystemFactory, location)).isEqualTo(ImmutableSet.of("bucket_00000", "bucket_00001", "bucket_00003"));
+        mergeSink.abort();
+        assertThat(listFileNames(fileSystemFactory, location)).isEmpty();
+    }
+
+    // The deletes of rows of three writers. The rows of each page are unsorted, and the last page holds the rows of one writer only.
+    private static void storeDeletesOfSeveralWriters(ConnectorMergeSink mergeSink)
+    {
+        mergeSink.storeMergedRows(createDeletePage(
+                createLongsBlock(6L, 3L, 3L, 6L, 6L),
+                createIntsBlock(WRITER_0_BUCKET, WRITER_1_BUCKET, WRITER_0_BUCKET, WRITER_3_BUCKET, WRITER_0_BUCKET),
+                createLongsBlock(1L, 4L, 5L, 0L, 0L)));
+        mergeSink.storeMergedRows(createDeletePage(
+                createLongsBlock(5L, 3L, 6L, 2L),
+                createIntsBlock(WRITER_1_BUCKET, WRITER_0_OTHER_STATEMENT_BUCKET, WRITER_0_BUCKET, WRITER_3_BUCKET),
+                createLongsBlock(2L, 2L, 9L, 7L)));
+        mergeSink.storeMergedRows(createDeletePage(
+                createLongsBlock(4L, 4L, 1L),
+                createIntsBlock(WRITER_1_BUCKET, WRITER_1_BUCKET, WRITER_1_BUCKET),
+                createLongsBlock(8L, 3L, 6L)));
+    }
+
+    private static ConnectorMergeSink createMergeSink(
+            TrinoFileSystemFactory fileSystemFactory,
+            HiveConfig config,
+            SortingFileWriterConfig sortingFileWriterConfig,
+            Location location,
+            Optional<BucketInfo> bucketInfo)
+    {
+        HiveMetastore metastore = createTestingFileHiveMetastore(fileSystemFactory, Location.of("memory:///metastore"));
         Table.Builder table = Table.builder()
                 .setDatabaseName(SCHEMA_NAME)
                 .setTableName(TABLE_NAME)
@@ -537,46 +713,48 @@ public class TestHivePageSink
         table.getStorageBuilder()
                 .setStorageFormat(ORC.toStorageFormat())
                 .setLocation(location.toString());
-        long writeId = 7;
         HiveInsertTableHandle insertHandle = new HiveInsertTableHandle(
                 SCHEMA_NAME,
                 TABLE_NAME,
                 ImmutableList.of(createBaseColumn("value", 0, HIVE_LONG, BIGINT, REGULAR, Optional.empty())),
                 new HivePageSinkMetadata(new SchemaTableName(SCHEMA_NAME, TABLE_NAME), Optional.of(table.build()), ImmutableMap.of()),
                 new LocationHandle(location, location, DIRECT_TO_TARGET_EXISTING_DIRECTORY),
-                Optional.empty(),
+                bucketInfo,
                 ORC,
                 ORC,
-                new AcidTransaction(MERGE, 1, writeId),
+                new AcidTransaction(MERGE, 1, MERGE_WRITE_ID),
                 false);
         HiveTableHandle tableHandle = new HiveTableHandle(SCHEMA_NAME, TABLE_NAME, ImmutableMap.of(), ImmutableList.of(), ImmutableList.of(), Optional.empty());
-        ConnectorMergeSink mergeSink = createPageSinkProvider(fileSystemFactory, config, sortingFileWriterConfig, metastore, new HiveWriterStats())
-                .createMergeSink(transaction, getHiveSession(config), new HiveMergeTableHandle(tableHandle, insertHandle), Optional.empty(), TESTING_PAGE_SINK_ID, MemoryContext.NO_LIMIT);
+        return createPageSinkProvider(fileSystemFactory, config, sortingFileWriterConfig, metastore, new HiveWriterStats())
+                .createMergeSink(new HiveTransactionHandle(false), getHiveSession(config), new HiveMergeTableHandle(tableHandle, insertHandle), Optional.empty(), TESTING_PAGE_SINK_ID, MemoryContext.NO_LIMIT);
+    }
 
-        int bucket = computeBucketValue(0, 0);
-        int otherStatementBucket = computeBucketValue(0, 1);
-        mergeSink.storeMergedRows(createDeletePage(createLongsBlock(6L, 3L, 6L), createIntsBlock(bucket, bucket, bucket), createLongsBlock(1L, 5L, 0L)));
-        mergeSink.storeMergedRows(createDeletePage(createLongsBlock(3L, 6L), createIntsBlock(otherStatementBucket, bucket), createLongsBlock(2L, 9L)));
-        assertThat(countTemporarySortFiles(fileSystemFactory, location)).isEqualTo(expectedTemporaryFiles);
-        getFutureValue(mergeSink.finish());
-
-        List<Type> acidTypes = createAcidColumnTrinoTypes(rowType(field("value", BIGINT)));
+    private static void assertDeleteFiles(TrinoFileSystemFactory fileSystemFactory, HiveConfig config, Location location, Map<String, MaterializedResult> expectedFiles)
+            throws IOException
+    {
+        Location deleteDelta = location.appendPath(deleteDeltaSubdir(MERGE_WRITE_ID, 0));
+        assertThat(listFileNames(fileSystemFactory, deleteDelta)).isEqualTo(expectedFiles.keySet());
         ImmutableList.Builder<HiveColumnHandle> acidColumns = ImmutableList.builder();
-        for (int i = 0; i < acidTypes.size(); i++) {
-            acidColumns.add(createBaseColumn(ACID_COLUMN_NAMES.get(i), i, toHiveType(acidTypes.get(i)), acidTypes.get(i), REGULAR, Optional.empty()));
+        for (int i = 0; i < ACID_TYPES.size(); i++) {
+            acidColumns.add(createBaseColumn(ACID_COLUMN_NAMES.get(i), i, toHiveType(ACID_TYPES.get(i)), ACID_TYPES.get(i), REGULAR, Optional.empty()));
         }
-        Location deleteDelta = location.appendPath(deleteDeltaSubdir(writeId, 0)).appendPath("bucket_00000");
-        try (ConnectorPageSource pageSource = createPageSource(fileSystemFactory, transaction, config, deleteDelta, acidColumns.build())) {
-            int delete = DELETE.getOperationNumber();
-            assertThat(materializeSourceDataStream(pageSource, acidTypes))
-                    .containsExactlyElementsOf(MaterializedResult.resultBuilder(acidTypes)
-                            .row(delete, 3L, bucket, 5L, writeId, null)
-                            .row(delete, 3L, otherStatementBucket, 2L, writeId, null)
-                            .row(delete, 6L, bucket, 0L, writeId, null)
-                            .row(delete, 6L, bucket, 1L, writeId, null)
-                            .row(delete, 6L, bucket, 9L, writeId, null)
-                            .build());
+        for (Map.Entry<String, MaterializedResult> expectedFile : expectedFiles.entrySet()) {
+            try (ConnectorPageSource pageSource = createPageSource(fileSystemFactory, new HiveTransactionHandle(false), config, deleteDelta.appendPath(expectedFile.getKey()), acidColumns.build())) {
+                assertThat(materializeSourceDataStream(pageSource, ACID_TYPES))
+                        .containsExactlyElementsOf(expectedFile.getValue());
+            }
         }
+    }
+
+    private static Set<String> listFileNames(TrinoFileSystemFactory fileSystemFactory, Location location)
+            throws IOException
+    {
+        ImmutableSet.Builder<String> fileNames = ImmutableSet.builder();
+        FileIterator files = fileSystemFactory.create(ConnectorIdentity.ofUser("test")).listFiles(location);
+        while (files.hasNext()) {
+            fileNames.add(files.next().location().fileName());
+        }
+        return fileNames.build();
     }
 
     private static int countTemporarySortFiles(TrinoFileSystemFactory fileSystemFactory, Location location)
@@ -594,9 +772,14 @@ public class TestHivePageSink
 
     private static Page createDeletePage(Block originalTransactions, Block buckets, Block rowIds)
     {
+        return createDeletePage(null, originalTransactions, buckets, rowIds);
+    }
+
+    private static Page createDeletePage(Long value, Block originalTransactions, Block buckets, Block rowIds)
+    {
         int positionCount = rowIds.getPositionCount();
         return new Page(
-                RunLengthEncodedBlock.create(BIGINT, null, positionCount),
+                RunLengthEncodedBlock.create(BIGINT, value, positionCount),
                 RunLengthEncodedBlock.create(TINYINT, (long) DELETE_OPERATION_NUMBER, positionCount),
                 RunLengthEncodedBlock.create(INTEGER, 0L, positionCount),
                 RowBlock.fromFieldBlocks(positionCount, new Block[] {originalTransactions, buckets, rowIds}));

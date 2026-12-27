@@ -24,6 +24,7 @@ import io.trino.testing.QueryRunner;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.ResourceLock;
 
 import java.util.Map;
 import java.util.Optional;
@@ -184,6 +185,48 @@ class TestHive3OnDataLake
         }
         finally {
             assertUpdate("DROP TABLE " + testTable);
+        }
+    }
+
+    @Test
+    @ResourceLock(HIVE_JOBS_LOCK)
+    void testDeleteFromUnbucketedAcidTableWithSeveralWriters()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String sourceName = "test_several_writers_source_" + randomNameSuffix();
+        String tableName = "test_several_writers_" + randomNameSuffix();
+        String hiveSourceName = getHiveTestTableName(sourceName);
+        String hiveTableName = getHiveTestTableName(tableName);
+        String testTable = getFullyQualifiedTestTableName(tableName);
+        try {
+            // A map-only Hive job with two input files writes the data files of two writers, bucket_00000 and bucket_00001
+            hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveSourceName + " (id int) STORED AS TEXTFILE");
+            hiveFlociDataLake.floci().putObject(bucketName, "1\n2\n3\n4\n".getBytes(UTF_8), HIVE_TEST_SCHEMA + "/" + sourceName + "/a.txt");
+            hiveFlociDataLake.floci().putObject(bucketName, "11\n12\n13\n14\n".getBytes(UTF_8), HIVE_TEST_SCHEMA + "/" + sourceName + "/b.txt");
+            hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveTableName + " (id int) STORED AS ORC TBLPROPERTIES ('transactional'='true')");
+            hiveFlociDataLake.runOnHive(
+                    "set hive.merge.mapfiles=false; " +
+                            "set hive.stats.autogather=false; " +
+                            "set hive.stats.column.autogather=false; " +
+                            "set hive.input.format=org.apache.hadoop.hive.ql.io.HiveInputFormat; " +
+                            "INSERT INTO " + hiveTableName + " SELECT id FROM " + hiveSourceName);
+            assertQuery("SELECT DISTINCT regexp_extract(\"$path\", '[^/]+$') FROM " + testTable, "VALUES 'bucket_00000', 'bucket_00001'");
+
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE id IN (2, 3, 12, 13)", 4);
+
+            assertQuery("SELECT id FROM " + testTable, "VALUES 1, 4, 11, 14");
+            assertThat(hiveFlociDataLake.runOnHive("SELECT id FROM " + hiveTableName))
+                    .containsPattern("[ |]+1[ |]+")
+                    .containsPattern("[ |]+4[ |]+")
+                    .containsPattern("[ |]+11[ |]+")
+                    .containsPattern("[ |]+14[ |]+")
+                    .doesNotContainPattern("[ |]+(2|3|12|13)[ |]+");
+        }
+        finally {
+            hiveFlociDataLake.runOnHive("DROP TABLE IF EXISTS " + hiveTableName);
+            hiveFlociDataLake.runOnHive("DROP TABLE IF EXISTS " + hiveSourceName);
         }
     }
 
@@ -387,6 +430,7 @@ class TestHive3OnDataLake
     }
 
     @Test
+    @ResourceLock(HIVE_JOBS_LOCK)
     void testAcidDeleteWholePartitionRetainsPartition()
     {
         Session session = Session.builder(getQueryRunner().getDefaultSession())

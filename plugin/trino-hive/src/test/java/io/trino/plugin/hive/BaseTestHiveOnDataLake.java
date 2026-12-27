@@ -91,6 +91,8 @@ abstract class BaseTestHiveOnDataLake
     private static final DataSize HIVE_S3_STREAMING_PART_SIZE = DataSize.of(5, MEGABYTE);
     // keeps the whole-cache flush from running while a test asserts on a stale metastore cache entry
     private static final String METASTORE_CACHE_LOCK = "metastore-cache";
+    // keeps Hive's local-mode MapReduce jobs from colliding when two tests start them at the same moment
+    protected static final String HIVE_JOBS_LOCK = "hive-jobs";
 
     protected final HiveFlociDataLake hiveFlociDataLake;
     protected final String bucketName;
@@ -2516,6 +2518,7 @@ abstract class BaseTestHiveOnDataLake
 
     @Test
     @ResourceLock(METASTORE_CACHE_LOCK)
+    @ResourceLock(HIVE_JOBS_LOCK)
     public void testUnsupportedDropSchemaCascadeWithNonHiveTable()
     {
         String schemaName = "test_unsupported_drop_schema_cascade_" + randomNameSuffix();

@@ -33,6 +33,7 @@ import io.trino.metastore.Table;
 import io.trino.plugin.hive.HiveSessionProperties.InsertExistingPartitionsBehavior;
 import io.trino.plugin.hive.LocationService.WriteInfo;
 import io.trino.plugin.hive.PartitionUpdate.UpdateMode;
+import io.trino.plugin.hive.SortingFileWriter.DerivedSortColumn;
 import io.trino.plugin.hive.acid.AcidTransaction;
 import io.trino.plugin.hive.metastore.HivePageSinkMetadataProvider;
 import io.trino.plugin.hive.orc.OrcFileWriterFactory;
@@ -556,19 +557,27 @@ public class HiveWriterFactory
 
     public interface RowIdSortingFileWriterMaker
     {
-        SortingFileWriter makeFileWriter(FileWriter deleteFileWriter, Location path);
+        SortingFileWriter makeFileWriter(FileWriter deleteFileWriter, Location path, List<DerivedSortColumn> derivedSortColumns);
     }
 
-    public SortingFileWriter makeRowIdSortingWriter(FileWriter deleteFileWriter, Location path)
+    public SortingFileWriter makeRowIdSortingWriter(FileWriter deleteFileWriter, Location path, List<DerivedSortColumn> derivedSortColumns)
     {
         Location parentPath = setSchemeToFileIfAbsent(path.parentDirectory());
-        Location tempFilePath = parentPath.appendPath(".tmp-sort." + path.fileName());
-        // The columns are: originalTransaction, bucket, rowId
-        // Hive requires the deleted rows to be sorted by all three, and shows deleted rows again when they are not
-        List<Integer> sortFields = ImmutableList.of(ORIGINAL_TRANSACTION_CHANNEL, BUCKET_CHANNEL, ROW_ID_CHANNEL);
-        List<SortOrder> sortOrders = ImmutableList.of(ASC_NULLS_FIRST, ASC_NULLS_FIRST, ASC_NULLS_FIRST);
+        // Several merge writers of one partition write the same delete delta directory, so each needs its own temporary files
+        Location tempFilePath = parentPath.appendPath(".tmp-sort.%s.%s".formatted(path.fileName(), randomUUID()));
         // The types are indexed by sortField in the SortFileWriter stack
         List<Type> types = ImmutableList.of(BIGINT, INTEGER, BIGINT);
+        // The rows are sorted by the derived columns first, which follow the original columns
+        ImmutableList.Builder<Integer> sortFields = ImmutableList.builder();
+        ImmutableList.Builder<SortOrder> sortOrders = ImmutableList.builder();
+        for (int i = 0; i < derivedSortColumns.size(); i++) {
+            sortFields.add(types.size() + i);
+            sortOrders.add(ASC_NULLS_FIRST);
+        }
+        // The columns are: originalTransaction, bucket, rowId
+        // Hive requires the deleted rows to be sorted by all three, and shows deleted rows again when they are not
+        sortFields.add(ORIGINAL_TRANSACTION_CHANNEL, BUCKET_CHANNEL, ROW_ID_CHANNEL);
+        sortOrders.add(ASC_NULLS_FIRST, ASC_NULLS_FIRST, ASC_NULLS_FIRST);
 
         return new SortingFileWriter(
                 fileSystem,
@@ -577,11 +586,11 @@ public class HiveWriterFactory
                 sortBufferSize,
                 maxOpenSortFiles,
                 types,
-                sortFields,
-                sortOrders,
+                sortFields.build(),
+                sortOrders.build(),
                 pageSorter,
                 typeManager.getTypeOperators(),
-                ImmutableList.of(),
+                derivedSortColumns,
                 Optional.empty(),
                 diskSpaceManager);
     }
