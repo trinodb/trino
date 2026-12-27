@@ -5176,6 +5176,8 @@ public abstract class BaseHiveConnectorTest
                         assertEqualsIgnoreOrder(actualFromAnotherTransaction, expectedBefore);
                         MaterializedResult actualFromCurrentTransaction = computeActual(transactionSession, "SELECT * FROM tmp_delete_insert");
                         assertEqualsIgnoreOrder(actualFromCurrentTransaction, expectedAfter);
+                        // planning ANALYZE reads statistics for the listed partitions, including partition 4 dropped above
+                        assertQueryFails(transactionSession, "EXPLAIN (TYPE DISTRIBUTED) ANALYZE tmp_delete_insert WITH (partitions = ARRAY[ARRAY['4']])", "Partition .* not found");
                         rollback();
                     });
         }

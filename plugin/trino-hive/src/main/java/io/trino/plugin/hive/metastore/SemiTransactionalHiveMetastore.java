@@ -356,11 +356,14 @@ public class SemiTransactionalHiveMetastore
             if (partitionAction == null) {
                 switch (tableSource) {
                     case PRE_EXISTING_TABLE -> partitionNamesToQueryBuilder.add(partitionName);
-                    case CREATED_IN_THIS_TRANSACTION -> resultBuilder.put(partitionName, PartitionStatistics.empty());
+                    case CREATED_IN_THIS_TRANSACTION -> throw new PartitionNotFoundException(table.get().getSchemaTableName(), partitionValues);
                 }
             }
             else {
-                resultBuilder.put(partitionName, partitionAction.data().statistics());
+                resultBuilder.put(partitionName, switch (partitionAction.type()) {
+                    case ADD, ALTER, INSERT_EXISTING, MERGE -> partitionAction.data().statistics();
+                    case DROP, DROP_PRESERVE_DATA -> throw new PartitionNotFoundException(table.get().getSchemaTableName(), partitionValues);
+                });
             }
         }
 
@@ -2765,7 +2768,7 @@ public class SemiTransactionalHiveMetastore
         @Override
         public T data()
         {
-            checkState(type != ActionType.DROP);
+            checkState(type != ActionType.DROP && type != ActionType.DROP_PRESERVE_DATA, "%s action has no data", type);
             return data;
         }
     }
