@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.hive;
 
+import io.trino.plugin.hive.util.AcidBucketCodec;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RowBlock;
@@ -37,7 +38,8 @@ public class HiveUpdateBucketFunction
     {
         Block block = page.getBlock(0);
         SqlRow bucketRow = ((RowBlock) block.getUnderlyingValueBlock()).getRow(block.getUnderlyingValuePosition(position));
-        long value = INTEGER.getInt(bucketRow.getRawFieldBlock(BUCKET_CHANNEL), bucketRow.getRawIndex());
-        return (int) (value & Integer.MAX_VALUE) % bucketCount;
+        int value = INTEGER.getInt(bucketRow.getRawFieldBlock(BUCKET_CHANNEL), bucketRow.getRawIndex());
+        // The value also holds the Hive statement ID, but every delete for a delete file must reach its one writer
+        return AcidBucketCodec.forBucket(value).decodeWriterId(value) % bucketCount;
     }
 }
