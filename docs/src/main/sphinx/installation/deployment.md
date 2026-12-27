@@ -27,6 +27,19 @@
   trino hard nproc 128000
   ```
 
+Linux 6.17 and newer give each process its own small futex hash table, which
+tracks waiting threads. The small table reduces throughput when many queries run
+concurrently. At startup, Trino switches to the larger table of the host. The
+switch does not need any configuration. On these kernels, the server log confirms
+it with a message such as the following:
+
+```text
+Parked threads use the futex hash table of the host instead of 128 slots for this process
+```
+
+If the message is missing on such a kernel, verify that the security profile of
+the container or service allows the `prctl` system call.
+
 (requirements-java)=
 ### Java runtime environment
 
