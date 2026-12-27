@@ -231,6 +231,51 @@ class TestHive3OnDataLake
     }
 
     @Test
+    @ResourceLock(HIVE_JOBS_LOCK)
+    void testDeleteFromAcidTableWithOriginalFiles()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String sourceName = "test_original_files_source_" + randomNameSuffix();
+        String tableName = "test_original_files_" + randomNameSuffix();
+        String hiveSourceName = getHiveTestTableName(sourceName);
+        String hiveTableName = getHiveTestTableName(tableName);
+        String testTable = getFullyQualifiedTestTableName(tableName);
+        try {
+            // A map-only Hive job with two input files writes the original files 000000_0 and 000001_0
+            hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveSourceName + " (id int) STORED AS TEXTFILE");
+            hiveFlociDataLake.floci().putObject(bucketName, "1\n2\n3\n4\n".getBytes(UTF_8), HIVE_TEST_SCHEMA + "/" + sourceName + "/a.txt");
+            hiveFlociDataLake.floci().putObject(bucketName, "11\n12\n13\n14\n".getBytes(UTF_8), HIVE_TEST_SCHEMA + "/" + sourceName + "/b.txt");
+            hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveTableName + " (id int) STORED AS ORC TBLPROPERTIES ('transactional'='false')");
+            hiveFlociDataLake.runOnHive(
+                    "set hive.merge.mapfiles=false; " +
+                            "set hive.stats.autogather=false; " +
+                            "set hive.stats.column.autogather=false; " +
+                            "set hive.input.format=org.apache.hadoop.hive.ql.io.HiveInputFormat; " +
+                            "INSERT INTO " + hiveTableName + " SELECT id FROM " + hiveSourceName);
+            hiveFlociDataLake.runOnHive("ALTER TABLE " + hiveTableName + " SET TBLPROPERTIES ('transactional'='true')");
+            assertQuery("SELECT DISTINCT regexp_extract(\"$path\", '[^/]+$') FROM " + testTable, "VALUES '000000_0', '000001_0'");
+
+            // Each engine deletes a row from each file, at positions the other engine leaves alone
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE id IN (3, 12)", 2);
+            hiveFlociDataLake.runOnHive("set hive.stats.autogather=false; DELETE FROM " + hiveTableName + " WHERE id IN (1, 14)");
+
+            assertQuery("SELECT id FROM " + testTable, "VALUES 2, 4, 11, 13");
+            assertThat(hiveFlociDataLake.runOnHive("SELECT id FROM " + hiveTableName))
+                    .containsPattern("[ |]+2[ |]+")
+                    .containsPattern("[ |]+4[ |]+")
+                    .containsPattern("[ |]+11[ |]+")
+                    .containsPattern("[ |]+13[ |]+")
+                    .doesNotContainPattern("[ |]+(1|3|12|14)[ |]+");
+        }
+        finally {
+            hiveFlociDataLake.runOnHive("DROP TABLE IF EXISTS " + hiveTableName);
+            hiveFlociDataLake.runOnHive("DROP TABLE IF EXISTS " + hiveSourceName);
+        }
+    }
+
+    @Test
     public void testTableLocationTopOfTheBucket()
     {
         String topBucketName = "test-bucket-" + randomNameSuffix();

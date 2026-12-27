@@ -208,7 +208,6 @@ public class OrcPageSourceFactory
                 legacyTimeZone,
                 withSessionOrcReaderOptions(orcReaderOptions, session),
                 acidInfo,
-                bucketNumber,
                 originalFile,
                 transaction,
                 stats,
@@ -229,7 +228,6 @@ public class OrcPageSourceFactory
             DateTimeZone legacyFileTimeZone,
             OrcReaderOptions options,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
             boolean originalFile,
             AcidTransaction transaction,
             FileFormatDataSourceStats stats,
@@ -417,7 +415,7 @@ public class OrcPageSourceFactory
             boolean appendRowNumberColumn = false;
             if (transaction.isMerge()) {
                 if (originalFile) {
-                    transforms.transform(new MergedRowAdaptationWithOriginalFiles(originalFileRowId.orElse(0L), bucketNumber.orElse(0)));
+                    transforms.transform(new MergedRowAdaptationWithOriginalFiles(originalFileRowId.orElse(0L), acidInfo.orElseThrow().bucketId()));
                     appendRowNumberColumn = true;
                 }
                 else {
@@ -446,7 +444,6 @@ public class OrcPageSourceFactory
                             session.getIdentity(),
                             fileSystemFactory,
                             info,
-                            bucketNumber,
                             memoryUsage));
 
             ConnectorPageSource pageSource = new OrcPageSource(

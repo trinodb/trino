@@ -36,7 +36,6 @@ import jakarta.annotation.Nullable;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.ObjLongConsumer;
@@ -66,7 +65,6 @@ public class OrcDeletedRows
     private final OrcDeleteDeltaPageSourceFactory pageSourceFactory;
     private final TrinoFileSystem fileSystem;
     private final AcidInfo acidInfo;
-    private final OptionalInt bucketNumber;
     private final LocalMemoryContext memoryUsage;
 
     private State state = State.NOT_LOADED;
@@ -89,14 +87,12 @@ public class OrcDeletedRows
             ConnectorIdentity identity,
             TrinoFileSystemFactory fileSystemFactory,
             AcidInfo acidInfo,
-            OptionalInt bucketNumber,
             AggregatedMemoryContext memoryContext)
     {
         this.sourceFileName = requireNonNull(sourceFileName, "sourceFileName is null");
         this.pageSourceFactory = requireNonNull(pageSourceFactory, "pageSourceFactory is null");
         this.fileSystem = requireNonNull(fileSystemFactory, "fileSystemFactory is null").create(identity);
         this.acidInfo = requireNonNull(acidInfo, "acidInfo is null");
-        this.bucketNumber = requireNonNull(bucketNumber, "bucketNumber is null");
         this.memoryUsage = memoryContext.newLocalMemoryContext(OrcDeletedRows.class.getSimpleName());
     }
 
@@ -217,10 +213,8 @@ public class OrcDeletedRows
             if (startRowId.isPresent()) {
                 // original transaction ID is always 0 for original file row delete delta.
                 originalTransaction = 0;
-                // For original files set the bucket number to original bucket number if table was bucketed or to 0 if it was not.
-                // Set statement Id to 0.
-                // Verified manually that this is consistent with Hive 3.1 behavior.
-                bucket = bucketNumber.orElse(0);
+                // Hive uses the bucket number in the original file name as the writer ID, even in an unbucketed table.
+                bucket = acidInfo.bucketId();
                 statementId = 0;
                 // In case of original files, calculate row ID is start row ID of the page + current position in the page
                 row = startRowId.orElseThrow() + position;
