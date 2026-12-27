@@ -357,7 +357,7 @@ public class FeaturesConfig
     }
 
     @Config("spiller-max-used-space-threshold")
-    @ConfigDescription("If disk space usage ratio of a given spill path is above this threshold, this spill path is not eligible for spilling")
+    @ConfigDescription("Fraction of the disk of a spill path that may be in use")
     public FeaturesConfig setSpillMaxUsedSpaceThreshold(Ratio spillMaxUsedSpaceThreshold)
     {
         this.spillMaxUsedSpaceThreshold = spillMaxUsedSpaceThreshold;
