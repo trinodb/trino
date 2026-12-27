@@ -427,9 +427,10 @@ public class TestPageFunctionCompiler
             if (type.getJavaType() == Int128.class) {
                 fallback = Int128.valueOf(7);
             }
+            // First operand is a dictionary with an ids offset
             COLUMNAR.assertEquivalent(
                     new Coalesce(new Reference(type, "a"), new Reference(type, "b"), new Constant(type, fallback)),
-                    new Input("a", type, first),
+                    new Input("a", type, dictionaryOverRegion(type, first)),
                     new Input("b", type, second));
         }
     }

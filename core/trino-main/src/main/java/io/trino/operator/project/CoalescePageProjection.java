@@ -30,12 +30,12 @@ import io.trino.sql.ir.Coalesce;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.sql.gen.columnar.ColumnarFilterUtils.filterUnsetBitsRange;
 import static java.util.Objects.requireNonNull;
 
 public final class CoalescePageProjection
@@ -182,38 +182,121 @@ public final class CoalescePageProjection
     }
 
     /// Merges one operand at a time, and passes only the rows that are still null to the next operand.
+    /// The first operand is copied without a list of its rows.
     ///
     /// Returns the validity of the output, or empty if no row is null.
     private static Optional<long[]> mergeRawValues(List<ActiveOperand> activeOperands, SelectedPositions selectedPositions, Object output)
     {
-        int nullCount = selectedPositions.size();
-        int[] nullRows = new int[nullCount];
-        for (int row = 0; row < nullCount; row++) {
-            nullRows[row] = row;
-        }
-
-        int[] valuePositions = new int[nullCount];
-        for (ActiveOperand operand : activeOperands) {
-            collectValuePositions(operand.block(), selectedPositions, nullRows, nullCount, valuePositions);
-            nullCount = mergeRawOperand(operand.valueBlock(), valuePositions, nullRows, nullCount, output);
+        int positionCount = selectedPositions.size();
+        int[] nullRows = new int[positionCount];
+        int nullCount = copyFirstOperand(activeOperands.getFirst().block(), selectedPositions, nullRows, output);
+        for (ActiveOperand operand : activeOperands.subList(1, activeOperands.size())) {
+            nullCount = mergeRawOperand(operand.block(), selectedPositions, nullRows, nullCount, output);
             if (nullCount == 0) {
                 return Optional.empty();
             }
         }
 
-        long[] outputIsValid = Bitmap.allocateWords(selectedPositions.size(), true);
+        long[] outputIsValid = Bitmap.allocateWords(positionCount, true);
         for (int index = 0; index < nullCount; index++) {
             Bitmap.clear(outputIsValid, 0, nullRows[index]);
         }
         return Optional.of(outputIsValid);
     }
 
+    /// Copies the values of all rows to the output, collects the rows with a null value, and returns their count.
+    ///
+    /// The merge starts only if some selected values are null and some are not. So the operand is not a run, and its
+    /// value block has a validity bitmap.
+    private static int copyFirstOperand(Block first, SelectedPositions selectedPositions, int[] nullRows, Object output)
+    {
+        int offset = selectedPositions.getOffset();
+        int length = selectedPositions.size();
+        return switch (first) {
+            case ValueBlock block -> {
+                if (selectedPositions.isList()) {
+                    yield copyRawPositions(block, selectedPositions.getPositions(), offset, length, nullRows, output);
+                }
+                yield copyRawRange(block, offset, length, nullRows, output);
+            }
+            case DictionaryBlock dictionaryBlock -> {
+                ValueBlock dictionary = dictionaryBlock.getDictionary();
+                int[] ids = dictionaryBlock.getRawIds();
+                int idsOffset = dictionaryBlock.getRawIdsOffset();
+                if (selectedPositions.isList()) {
+                    int[] positions = selectedPositions.getPositions();
+                    int[] selectedIds = new int[length];
+                    for (int row = 0; row < length; row++) {
+                        selectedIds[row] = ids[idsOffset + positions[offset + row]];
+                    }
+                    yield copyRawPositions(dictionary, selectedIds, 0, length, nullRows, output);
+                }
+                yield copyRawPositions(dictionary, ids, idsOffset + offset, length, nullRows, output);
+            }
+            case RunLengthEncodedBlock _ -> throw new IllegalArgumentException("First operand is a run");
+        };
+    }
+
+    /// Copies a range of values to the start of the output, collects the rows with a null value, and returns their count.
+    ///
+    /// This also copies the values of null positions, like [#mergeRawOperand].
+    /// The range must have a null, so the block has a validity bitmap.
+    private static int copyRawRange(ValueBlock block, int position, int length, int[] nullRows, Object output)
+    {
+        switch (block) {
+            case IntArrayBlock ints -> System.arraycopy(ints.getRawValues(), ints.getRawValuesOffset() + position, output, 0, length);
+            case LongArrayBlock longs -> System.arraycopy(longs.getRawValues(), longs.getRawValuesOffset() + position, output, 0, length);
+            case Int128ArrayBlock int128s -> System.arraycopy(int128s.getRawValues(), (int128s.getRawOffset() + position) * 2, output, 0, length * 2);
+            default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
+        }
+
+        Bitmap validity = block.getValidityBitmap().orElseThrow();
+        // The position is part of the bit offset, so the result has output rows, which start at zero, and not block positions
+        return filterUnsetBitsRange(validity.getRawWords(), validity.getRawBitOffset() + position, 0, length, nullRows);
+    }
+
+    /// Copies the values of a list of positions to the start of the output, collects the rows with a null value, and
+    /// returns their count.
+    ///
+    /// Like [#copyRawRange], this needs a null at one of the positions.
+    private static int copyRawPositions(ValueBlock block, int[] positions, int start, int length, int[] nullRows, Object output)
+    {
+        switch (block) {
+            case IntArrayBlock ints -> gatherInts(ints.getRawValues(), ints.getRawValuesOffset(), positions, start, length, (int[]) output);
+            case LongArrayBlock longs -> gatherLongs(longs.getRawValues(), longs.getRawValuesOffset(), positions, start, length, (long[]) output);
+            case Int128ArrayBlock int128s -> gatherInt128s(int128s.getRawValues(), int128s.getRawOffset(), positions, start, length, (long[]) output);
+            default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
+        }
+
+        Bitmap validity = block.getValidityBitmap().orElseThrow();
+        return collectNullRows(validity.getRawWords(), validity.getRawBitOffset(), positions, start, length, nullRows);
+    }
+
+    /// Collects the rows with a null value at their position, and returns their count.
+    private static int collectNullRows(long[] valueIsValid, int offset, int[] positions, int start, int length, int[] nullRows)
+    {
+        int nullCount = 0;
+        for (int row = 0; row < length; row++) {
+            int bitIndex = offset + positions[start + row];
+            nullRows[nullCount] = row;
+            nullCount += nullBit(valueIsValid, bitIndex);
+        }
+        return nullCount;
+    }
+
     /// Copies the values of the rows to the output, and retains the rows that are still null.
     ///
     /// This also copies the values of null positions, which the next operand overwrites or the validity hides.
-    private static int mergeRawOperand(ValueBlock block, int[] valuePositions, int[] rows, int rowCount, Object output)
+    private static int mergeRawOperand(Block operand, SelectedPositions selectedPositions, int[] rows, int rowCount, Object output)
     {
-        return switch (block) {
+        if (operand instanceof RunLengthEncodedBlock run) {
+            // The run is not null, because project skips null runs
+            fillRows(run.getUnderlyingValueBlock(), rows, rowCount, output);
+            return 0;
+        }
+
+        int[] valuePositions = collectValuePositions(operand, selectedPositions, rows, rowCount);
+        return switch (operand.getUnderlyingValueBlock()) {
             case IntArrayBlock ints -> {
                 int offset = ints.getRawValuesOffset();
                 copyInts(ints.getRawValues(), offset, valuePositions, rows, rowCount, (int[]) output);
@@ -229,8 +312,19 @@ public final class CoalescePageProjection
                 copyInt128s(int128s.getRawValues(), offset, valuePositions, rows, rowCount, (long[]) output);
                 yield retainNullRows(int128s.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
-            default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
+            default -> throw new IllegalArgumentException("Unsupported block: " + operand.getUnderlyingValueBlock().getClass().getName());
         };
+    }
+
+    /// Copies the first value of the block to each of the rows.
+    private static void fillRows(ValueBlock block, int[] rows, int rowCount, Object output)
+    {
+        switch (block) {
+            case IntArrayBlock ints -> fillInts(ints.getRawValues(), ints.getRawValuesOffset(), rows, rowCount, (int[]) output);
+            case LongArrayBlock longs -> fillLongs(longs.getRawValues(), longs.getRawValuesOffset(), rows, rowCount, (long[]) output);
+            case Int128ArrayBlock int128s -> fillInt128s(int128s.getRawValues(), int128s.getRawOffset(), rows, rowCount, (long[]) output);
+            default -> throw new IllegalArgumentException("Unsupported block: " + block.getClass().getName());
+        }
     }
 
     /// Moves the rows with a null value to the front of the rows, and returns their count.
@@ -241,21 +335,26 @@ public final class CoalescePageProjection
         }
         int nullCount = 0;
         for (int index = 0; index < rowCount; index++) {
+            int bitIndex = offset + valuePositions[index];
             // This writes every row, because a branch on unpredictable nulls is slower
             rows[nullCount] = rows[index];
-            nullCount += Bitmap.isSet(valueIsValid, offset, valuePositions[index]) ? 0 : 1;
+            nullCount += nullBit(valueIsValid, bitIndex);
         }
         return nullCount;
     }
 
-    /// Finds the position of each row in the underlying value block.
-    private static void collectValuePositions(Block block, SelectedPositions selectedPositions, int[] rows, int rowCount, int[] valuePositions)
+    /// Returns 1 for a null and 0 for a value, so that callers can count nulls without a branch.
+    ///
+    /// The word is inverted first on purpose, because inverting the extracted bit compiled to a much slower loop on Intel.
+    private static int nullBit(long[] valueIsValid, int bitIndex)
     {
-        if (block instanceof RunLengthEncodedBlock) {
-            Arrays.fill(valuePositions, 0, rowCount, 0);
-            return;
-        }
+        return (int) (~valueIsValid[bitIndex >>> 6] >>> bitIndex) & 1;
+    }
 
+    /// Finds the position of each row in the underlying value block.
+    private static int[] collectValuePositions(Block block, SelectedPositions selectedPositions, int[] rows, int rowCount)
+    {
+        int[] valuePositions = new int[rowCount];
         int offset = selectedPositions.getOffset();
         if (selectedPositions.isList()) {
             int[] positions = selectedPositions.getPositions();
@@ -276,6 +375,7 @@ public final class CoalescePageProjection
                 valuePositions[index] = ids[idsOffset + valuePositions[index]];
             }
         }
+        return valuePositions;
     }
 
     private static void copyInts(int[] values, int offset, int[] valuePositions, int[] rows, int rowCount, int[] output)
@@ -299,6 +399,56 @@ public final class CoalescePageProjection
             int valueIndex = (offset + valuePositions[index]) * 2;
             output[outputIndex] = values[valueIndex];
             output[outputIndex + 1] = values[valueIndex + 1];
+        }
+    }
+
+    private static void gatherInts(int[] values, int offset, int[] positions, int start, int length, int[] output)
+    {
+        for (int row = 0; row < length; row++) {
+            output[row] = values[offset + positions[start + row]];
+        }
+    }
+
+    private static void gatherLongs(long[] values, int offset, int[] positions, int start, int length, long[] output)
+    {
+        for (int row = 0; row < length; row++) {
+            output[row] = values[offset + positions[start + row]];
+        }
+    }
+
+    private static void gatherInt128s(long[] values, int offset, int[] positions, int start, int length, long[] output)
+    {
+        for (int row = 0; row < length; row++) {
+            int valueIndex = (offset + positions[start + row]) * 2;
+            output[row * 2] = values[valueIndex];
+            output[row * 2 + 1] = values[valueIndex + 1];
+        }
+    }
+
+    private static void fillInts(int[] values, int offset, int[] rows, int rowCount, int[] output)
+    {
+        int value = values[offset];
+        for (int index = 0; index < rowCount; index++) {
+            output[rows[index]] = value;
+        }
+    }
+
+    private static void fillLongs(long[] values, int offset, int[] rows, int rowCount, long[] output)
+    {
+        long value = values[offset];
+        for (int index = 0; index < rowCount; index++) {
+            output[rows[index]] = value;
+        }
+    }
+
+    private static void fillInt128s(long[] values, int offset, int[] rows, int rowCount, long[] output)
+    {
+        long first = values[offset * 2];
+        long second = values[offset * 2 + 1];
+        for (int index = 0; index < rowCount; index++) {
+            int outputIndex = rows[index] * 2;
+            output[outputIndex] = first;
+            output[outputIndex + 1] = second;
         }
     }
 
