@@ -15,6 +15,8 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.graph.Traverser;
 import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.sql.PlannerContext;
@@ -163,6 +165,56 @@ final class TestAdaptiveJoinPlan
         broadcast.forEach((name, sql) -> assertThat(AdaptiveJoinPlan.create(ADAPTIVE, plan(sql, REPLICATED))).describedAs(name).isEmpty());
     }
 
+    @Test
+    void testSharedFragments()
+    {
+        Session sharing = Session.builder(planningSession(PARTITIONED))
+                .setSystemProperty("share_common_fragments", "true")
+                .setSystemProperty("enable_dynamic_filtering", "false")
+                .build();
+        @Language("SQL") String build = "WITH s AS (SELECT name, nationkey FROM supplier) " +
+                "SELECT p.name, s.name FROM part p JOIN s ON p.size = s.nationkey UNION ALL SELECT c.name, s.name FROM customer c JOIN s ON c.nationkey = s.nationkey";
+        Map<String, String> ineligible = ImmutableMap.of(
+                "build", build,
+                "probe", "WITH c AS (SELECT name, nationkey FROM customer) " +
+                        "SELECT c.name, s.name FROM c JOIN supplier s ON c.nationkey = s.nationkey UNION ALL SELECT c.name, p.name FROM c JOIN part p ON c.nationkey = p.size",
+                "join", "WITH j AS (SELECT c.custkey, s.name FROM customer c JOIN supplier s ON c.nationkey = s.nationkey) SELECT a.name, b.name FROM j a JOIN j b ON a.custkey = b.custkey",
+                "child of the probe", "SELECT c.name, s.name FROM (SELECT c.name, c.nationkey, r.comment FROM customer c CROSS JOIN region r) c JOIN supplier s ON c.nationkey = s.nationkey AND c.comment = s.comment " +
+                        "UNION ALL SELECT p.name, r.comment FROM part p CROSS JOIN region r");
+        ineligible.forEach((name, sql) -> {
+            SubPlan plan = plan(sql, sharing);
+            assertThat(hasSharedFragment(plan)).describedAs(name).isTrue();
+            assertThat(AdaptiveJoinPlan.create(ADAPTIVE, plan)).describedAs(name).isEmpty();
+        });
+
+        // The join with the largest probe side has a shared build side
+        AdaptiveJoinPlan next = AdaptiveJoinPlan.create(ADAPTIVE, plan(build + " UNION ALL SELECT s.name, c.name FROM supplier s JOIN customer c ON s.suppkey = c.custkey", sharing)).orElseThrow();
+        assertThat(describe(new SubPlan(fragment(next.partitionedPlan(), next.probeFragmentId()), ImmutableList.of()))).contains("table = test_catalog:tiny:supplier]");
+        assertConsistent(next);
+
+        SubPlan belowBuild = plan(
+                """
+                WITH p AS (SELECT partkey, size, name FROM part)
+                SELECT c.name, b.name
+                FROM customer c
+                JOIN (SELECT p1.size, p2.name FROM p p1 JOIN p p2 ON p1.partkey = p2.partkey) b ON c.nationkey = b.size
+                UNION ALL
+                SELECT s.name, p.name FROM supplier s RIGHT JOIN p ON s.suppkey = p.partkey
+                """,
+                sharing);
+        assertThat(hasSharedFragment(belowBuild)).isTrue();
+        assertConsistent(AdaptiveJoinPlan.create(ADAPTIVE, belowBuild).orElseThrow());
+    }
+
+    private static boolean hasSharedFragment(SubPlan plan)
+    {
+        List<PlanFragmentId> sources = plan.getAllFragments().stream()
+                .flatMap(fragment -> fragment.getRemoteSourceNodes().stream())
+                .flatMap(source -> source.getSourceFragmentIds().stream())
+                .toList();
+        return ImmutableSet.copyOf(sources).size() < sources.size();
+    }
+
     private static void assertConsistent(AdaptiveJoinPlan plan)
     {
         List<PlanFragmentId> changed = ImmutableList.of(plan.buildFragmentId(), plan.joinFragmentId(), plan.probeFragmentId());
@@ -177,6 +229,7 @@ final class TestAdaptiveJoinPlan
         });
         for (SubPlan form : ImmutableList.of(plan.partitionedPlan(), plan.broadcastPlan())) {
             form.sanityCheck();
+            assertThat(Traverser.forGraph(SubPlan::getChildren).depthFirstPreOrder(form)).describedAs("one stage for each fragment").hasSameSizeAs(form.getAllFragments());
             assertThat(form.getAllFragments().stream().flatMap(fragment -> nodeIds(fragment).stream())).doesNotHaveDuplicates();
             for (PlanFragment fragment : form.getAllFragments()) {
                 ValidateDependenciesChecker.validate(fragment.getRoot());
