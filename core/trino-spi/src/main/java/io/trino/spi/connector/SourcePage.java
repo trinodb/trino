@@ -93,6 +93,8 @@ public interface SourcePage
      * decoding data that has not been accessed yet. Returns whether the selection was applied.
      * If this method returns false, the logical contents and position count of the page must remain unchanged.
      * <p>
+     * The engine calls this method after all of its filters, even when every position remains, so an implementation may use it to start loading the remaining columns.
+     * <p>
      * The positions array is owned by the caller and may only be accessed for the duration of
      * this call. An implementation must copy any positions it retains.
      */
