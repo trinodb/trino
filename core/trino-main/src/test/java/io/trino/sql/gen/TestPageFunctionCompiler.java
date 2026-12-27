@@ -348,60 +348,77 @@ public class TestPageFunctionCompiler
                 new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b")),
                 new Input("a", BIGINT, a),
                 new Input("b", BIGINT, dictionaryB));
-        // Null RLE operand after the first operand is skipped
+        // First input is returned without a copy when every later operand is a null RLE
         Block nullRun = RunLengthEncodedBlock.create(BIGINT.createNullBlock(), 8);
+        Coalesce onlyNullRun = new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "nullRun"));
+        PageProjection onlyNullRunProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(onlyNullRun, ImmutableMap.of(new Symbol(BIGINT, "a"), 0, new Symbol(BIGINT, "nullRun"), 1), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(project(onlyNullRunProjection, new Page(a, nullRun), SelectedPositions.positionsRange(0, a.getPositionCount())))
+                .isSameAs(a);
+        COLUMNAR.assertEquivalent(onlyNullRun, new Input("a", BIGINT, a), new Input("nullRun", BIGINT, nullRun));
+        // Null RLE operand after the first or a later operand is skipped
         COLUMNAR.assertEquivalent(
-                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "nullRun"), new Reference(BIGINT, "b")),
+                new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "nullRun"), new Reference(BIGINT, "b"), new Reference(BIGINT, "nullRun"), new Reference(BIGINT, "nonNull")),
                 new Input("a", BIGINT, a),
                 new Input("nullRun", BIGINT, nullRun),
-                new Input("b", BIGINT, b));
+                new Input("b", BIGINT, b),
+                new Input("nonNull", BIGINT, nonNull));
 
-        // Variable-width strings
+        // Variable-width strings, which are not merged in raw arrays, with a null constant between the operands
         Block s1 = createStringsBlock("first", null, "third", null, null, "sixth");
         Block s2 = createStringsBlock("x", "second", null, null, "fifth", "y");
         COLUMNAR.assertEquivalent(
-                new Coalesce(new Reference(VARCHAR, "s1"), new Reference(VARCHAR, "s2"), new Constant(VARCHAR, utf8Slice("fallback"))),
+                new Coalesce(new Reference(VARCHAR, "s1"), new Reference(VARCHAR, "s2"), new Constant(VARCHAR, null), new Constant(VARCHAR, utf8Slice("fallback"))),
                 new Input("s1", VARCHAR, s1),
                 new Input("s2", VARCHAR, s2));
+        // First input is returned without a copy when no later operand fills a row
+        Block nullStrings = createStringsBlock(null, null, null, null, null, null);
+        Coalesce nothingFilled = new Coalesce(new Reference(VARCHAR, "s1"), new Reference(VARCHAR, "nullStrings"), new Constant(VARCHAR, null));
+        PageProjection nothingFilledProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(nothingFilled, ImmutableMap.of(new Symbol(VARCHAR, "s1"), 0, new Symbol(VARCHAR, "nullStrings"), 1), SQL_STANDARD, Optional.empty())
+                .get();
+        assertThat(project(nothingFilledProjection, new Page(s1, nullStrings), SelectedPositions.positionsRange(0, s1.getPositionCount())))
+                .isSameAs(s1);
+        COLUMNAR.assertEquivalent(nothingFilled, new Input("s1", VARCHAR, s1), new Input("nullStrings", VARCHAR, nullStrings));
 
-        // Trailing operand is not loaded when earlier operands cover every selected row
-        Coalesce threeArgs = new Coalesce(new Reference(BIGINT, "a"), new Reference(BIGINT, "b"), new Reference(BIGINT, "c"));
-        PageProjection threeArgsProjection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+        // Trailing operands are not loaded when earlier operands cover every selected row, for a type merged in raw arrays and one that is not
+        assertCoalesceLoadsTrailingOperandIfNeeded(BIGINT, createLongsBlock(1L, 2L, 3L, 4L, null));
+        assertCoalesceLoadsTrailingOperandIfNeeded(BOOLEAN, createBooleansBlock(true, false, false, true, null));
+    }
+
+    private static void assertCoalesceLoadsTrailingOperandIfNeeded(Type type, Block values)
+    {
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
                 .compileProjection(
-                        threeArgs,
+                        new Coalesce(new Reference(type, "a"), new Reference(type, "b"), new Reference(type, "c"), new Reference(type, "d")),
                         ImmutableMap.of(
-                                new Symbol(BIGINT, "a"), 0,
-                                new Symbol(BIGINT, "b"), 1,
-                                new Symbol(BIGINT, "c"), 2),
+                                new Symbol(type, "a"), 0,
+                                new Symbol(type, "b"), 1,
+                                new Symbol(type, "c"), 2,
+                                new Symbol(type, "d"), 3),
                         SQL_STANDARD,
                         Optional.empty())
                 .get();
-        TestingSourcePage coveredByFirstTwo = new TestingSourcePage(
-                2,
-                createLongsBlock(1L, null),
-                createLongsBlock(null, 2L),
-                createLongsBlock(3L, 4L));
-        Block coveredResult = threeArgsProjection.project(
-                SESSION,
-                threeArgsProjection.getInputChannels().getInputChannels(coveredByFirstTwo),
-                SelectedPositions.positionsRange(0, 2));
-        assertBlockValues(coveredResult, 1L, 2L);
-        assertThat(coveredResult.mayHaveNull()).isFalse();
-        assertThat(coveredByFirstTwo.wasLoaded(0)).isTrue();
-        assertThat(coveredByFirstTwo.wasLoaded(1)).isTrue();
-        assertThat(coveredByFirstTwo.wasLoaded(2)).isFalse();
 
-        TestingSourcePage needsThird = new TestingSourcePage(
-                2,
-                createLongsBlock(1L, null),
-                createLongsBlock(null, null),
-                createLongsBlock(3L, 4L));
-        Block thirdResult = threeArgsProjection.project(
-                SESSION,
-                threeArgsProjection.getInputChannels().getInputChannels(needsThird),
-                SelectedPositions.positionsRange(0, 2));
-        assertBlockValues(thirdResult, 1L, 4L);
-        assertThat(needsThird.wasLoaded(2)).isTrue();
+        // Positions in the values for each operand, where position 4 is null and the result is always {0, 1, 2, 3}
+        int[] notNeeded = {1, 0, 3, 2};
+        int[][][] operandPositions = {
+                {{0, 4, 4, 4}, {4, 1, 2, 3}, notNeeded, notNeeded},
+                {{0, 4, 4, 4}, {4, 1, 4, 4}, {4, 4, 2, 3}, notNeeded},
+                {{0, 4, 4, 4}, {4, 4, 4, 4}, {4, 1, 4, 4}, {4, 4, 2, 3}},
+        };
+        for (int[][] positions : operandPositions) {
+            TestingSourcePage page = new TestingSourcePage(4, Arrays.stream(positions)
+                    .map(operand -> values.copyPositions(operand, 0, 4))
+                    .toArray(Block[]::new));
+            Block result = projection.project(SESSION, projection.getInputChannels().getInputChannels(page), SelectedPositions.positionsRange(0, 4));
+            assertBlockEquals(type, result, values.getRegion(0, 4));
+            assertThat(result.mayHaveNull()).isFalse();
+            for (int channel = 0; channel < positions.length; channel++) {
+                assertThat(page.wasLoaded(channel)).isEqualTo(positions[channel] != notNeeded);
+            }
+        }
     }
 
     @Test
