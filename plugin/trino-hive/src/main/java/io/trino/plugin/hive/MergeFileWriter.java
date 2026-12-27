@@ -14,14 +14,18 @@
 package io.trino.plugin.hive;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.io.Closer;
 import io.trino.filesystem.Location;
 import io.trino.metastore.HiveType;
 import io.trino.plugin.hive.HiveWriterFactory.RowIdSortingFileWriterMaker;
+import io.trino.plugin.hive.SortingFileWriter.DerivedSortColumn;
 import io.trino.plugin.hive.acid.AcidTransaction;
 import io.trino.plugin.hive.orc.OrcFileWriterFactory;
+import io.trino.plugin.hive.util.AcidBucketCodec;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
@@ -30,6 +34,7 @@ import io.trino.spi.connector.MergePage;
 import io.trino.spi.type.TypeManager;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -38,6 +43,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.orc.OrcWriter.OrcOperation.DELETE;
 import static io.trino.orc.OrcWriter.OrcOperation.INSERT;
@@ -48,6 +54,7 @@ import static io.trino.plugin.hive.HiveStorageFormat.ORC;
 import static io.trino.plugin.hive.acid.AcidSchema.ACID_COLUMN_NAMES;
 import static io.trino.plugin.hive.acid.AcidSchema.createAcidSchema;
 import static io.trino.plugin.hive.orc.OrcFileWriter.computeBucketValue;
+import static io.trino.plugin.hive.util.AcidTables.bucketFileName;
 import static io.trino.plugin.hive.util.AcidTables.deleteDeltaSubdir;
 import static io.trino.plugin.hive.util.AcidTables.deltaSubdir;
 import static io.trino.plugin.hive.util.HiveTypeUtil.getTypeDescriptor;
@@ -70,6 +77,12 @@ public final class MergeFileWriter
     private static final Block DELETE_OPERATION_BLOCK = writeNativeValue(INTEGER, (long) DELETE.getOperationNumber());
     private static final Block INSERT_OPERATION_BLOCK = writeNativeValue(INTEGER, (long) INSERT.getOperationNumber());
 
+    // Sorts the rows of each writer together, so the delete files of an unbucketed table can be written one at a time
+    private static final DerivedSortColumn WRITER_ID_SORT_COLUMN = new DerivedSortColumn(INTEGER, page -> {
+        int[] writerIds = decodeWriterIds(page.getBlock(BUCKET_CHANNEL));
+        return new IntArrayBlock(writerIds.length, Optional.empty(), writerIds);
+    });
+
     private final AcidTransaction transaction;
     private final OptionalInt bucketNumber;
     private final Block bucketValueBlock;
@@ -82,7 +95,6 @@ public final class MergeFileWriter
     private final OrcFileWriterFactory orcFileWriterFactory;
     private final HiveCompressionCodec compressionCodec;
     private final Map<String, String> hiveAcidSchema;
-    private final String bucketFilename;
     private Optional<FileWriter> deleteFileWriter = Optional.empty();
     private Optional<FileWriter> insertFileWriter = Optional.empty();
 
@@ -117,7 +129,6 @@ public final class MergeFileWriter
             matcher = BUCKET_PATH_MATCHER.matcher(bucketPath);
             checkArgument(matcher.matches(), "bucketPath doesn't have the required format: %s", bucketPath);
         }
-        this.bucketFilename = matcher.group("filenameBase");
         long writeId = transaction.getWriteId();
         this.deltaDirectory = Location.of(matcher.group("rootDir")).appendPath(deltaSubdir(writeId, statementId));
         this.deleteDeltaDirectory = Location.of(matcher.group("rootDir")).appendPath(deleteDeltaSubdir(writeId, statementId));
@@ -241,39 +252,47 @@ public final class MergeFileWriter
     private FileWriter getOrCreateInsertFileWriter()
     {
         if (insertFileWriter.isEmpty()) {
-            insertFileWriter = orcFileWriterFactory.createFileWriter(
-                    deltaDirectory.appendPath(bucketFilename),
-                    ACID_COLUMN_NAMES,
-                    ORC.toStorageFormat(),
-                    compressionCodec,
-                    hiveAcidSchema,
-                    session,
-                    bucketNumber,
-                    transaction,
-                    true,
-                    WriterKind.INSERT);
+            int bucket = bucketNumber.orElse(0);
+            insertFileWriter = Optional.of(createOrcFileWriter(bucketFileName(deltaDirectory, bucket), bucket, WriterKind.INSERT));
         }
-        return getWriter(insertFileWriter);
+        return insertFileWriter.orElseThrow();
     }
 
     private FileWriter getOrCreateDeleteFileWriter()
     {
         if (deleteFileWriter.isEmpty()) {
-            Location deletePath = deleteDeltaDirectory.appendPath(bucketFilename);
-            FileWriter writer = getWriter(orcFileWriterFactory.createFileWriter(
-                    deletePath,
-                    ACID_COLUMN_NAMES,
-                    ORC.toStorageFormat(),
-                    compressionCodec,
-                    hiveAcidSchema,
-                    session,
-                    bucketNumber,
-                    transaction,
-                    true,
-                    WriterKind.DELETE));
-            deleteFileWriter = Optional.of(sortingFileWriterMaker.makeFileWriter(new DeleteFileWriter(writer), deletePath));
+            // In an unbucketed table, this path only names the temporary sort files; the delete files are named by writer
+            Location deletePath = bucketFileName(deleteDeltaDirectory, bucketNumber.orElse(0));
+            List<DerivedSortColumn> derivedSortColumns = bucketNumber.isPresent() ? ImmutableList.of() : ImmutableList.of(WRITER_ID_SORT_COLUMN);
+            deleteFileWriter = Optional.of(sortingFileWriterMaker.makeFileWriter(new DeleteFileWriter(), deletePath, derivedSortColumns));
         }
-        return getWriter(deleteFileWriter);
+        return deleteFileWriter.orElseThrow();
+    }
+
+    private FileWriter createOrcFileWriter(Location path, int bucket, WriterKind writerKind)
+    {
+        return orcFileWriterFactory.createFileWriter(
+                        path,
+                        ACID_COLUMN_NAMES,
+                        ORC.toStorageFormat(),
+                        compressionCodec,
+                        hiveAcidSchema,
+                        session,
+                        OptionalInt.of(bucket),
+                        transaction,
+                        true,
+                        writerKind)
+                .orElseThrow(() -> new IllegalArgumentException("writer is not present"));
+    }
+
+    private static int[] decodeWriterIds(Block bucketBlock)
+    {
+        int[] writerIds = new int[bucketBlock.getPositionCount()];
+        for (int position = 0; position < writerIds.length; position++) {
+            int bucketValue = INTEGER.getInt(bucketBlock, position);
+            writerIds[position] = AcidBucketCodec.forBucket(bucketValue).decodeWriterId(bucketValue);
+        }
+        return writerIds;
     }
 
     private static Block createRowIdBlock(int positionCount, int rowCounter)
@@ -286,42 +305,65 @@ public final class MergeFileWriter
         return new LongArrayBlock(positionCount, Optional.empty(), rowIds);
     }
 
-    private static FileWriter getWriter(Optional<FileWriter> writer)
-    {
-        return writer.orElseThrow(() -> new IllegalArgumentException("writer is not present"));
-    }
-
     /**
-     * Writes the sorted row ids of the deleted rows. The other ACID columns have the same value in every row, so they
-     * are added here instead of being sorted with the row ids.
+     * Writes the sorted row ids of the deleted rows. Readers apply only the delete file named like the data file. In a
+     * bucketed table that is the file of this writer's bucket. In an unbucketed table, every Hive writer has its own
+     * data file, and a merge writer may receive deletes of rows written by any of them, so the rows of each writer go
+     * to the file named for that writer. The rows arrive sorted by writer ID, so the files are written one at a time.
+     * The other ACID columns have the same value in every row, so they are added here instead of being sorted with the
+     * row ids.
      */
     private final class DeleteFileWriter
             implements FileWriter
     {
-        private final FileWriter orcFileWriter;
-
-        public DeleteFileWriter(FileWriter orcFileWriter)
-        {
-            this.orcFileWriter = requireNonNull(orcFileWriter, "orcFileWriter is null");
-        }
+        private final List<RollbackAction> committedFileRollbackActions = new ArrayList<>();
+        private long committedFilesWrittenBytes;
+        private long committedFilesValidationCpuNanos;
+        private Optional<FileWriter> orcFileWriter = Optional.empty();
+        // The writer ID of the file being written, or of the last file written. In a bucketed table, this is the bucket
+        // number, which names the file.
+        private int fileWriterId = -1;
 
         @Override
         public long getWrittenBytes()
         {
-            return orcFileWriter.getWrittenBytes();
+            return committedFilesWrittenBytes + orcFileWriter.map(FileWriter::getWrittenBytes).orElse(0L);
         }
 
         @Override
         public long getMemoryUsage()
         {
-            return orcFileWriter.getMemoryUsage();
+            return orcFileWriter.map(FileWriter::getMemoryUsage).orElse(0L);
         }
 
         @Override
         public void appendRows(Page rowIdPage)
         {
+            if (bucketNumber.isPresent()) {
+                appendRows(bucketNumber.orElseThrow(), rowIdPage);
+                return;
+            }
+            int[] writerIds = decodeWriterIds(rowIdPage.getBlock(BUCKET_CHANNEL));
+            int start = 0;
+            for (int position = 1; position <= writerIds.length; position++) {
+                if (position == writerIds.length || writerIds[position] != writerIds[start]) {
+                    appendRows(writerIds[start], rowIdPage.getRegion(start, position - start));
+                    start = position;
+                }
+            }
+        }
+
+        private void appendRows(int writerId, Page rowIdPage)
+        {
+            if (writerId != fileWriterId) {
+                // A committed file cannot be reopened, so the rows of each writer must arrive together
+                checkState(writerId > fileWriterId, "Deleted rows are not sorted by writer ID: %s after %s", writerId, fileWriterId);
+                commitFile();
+                orcFileWriter = Optional.of(createOrcFileWriter(bucketFileName(deleteDeltaDirectory, writerId), writerId, WriterKind.DELETE));
+                fileWriterId = writerId;
+            }
             int positionCount = rowIdPage.getPositionCount();
-            orcFileWriter.appendRows(new Page(
+            orcFileWriter.orElseThrow().appendRows(new Page(
                     RunLengthEncodedBlock.create(DELETE_OPERATION_BLOCK, positionCount),
                     rowIdPage.getBlock(ORIGINAL_TRANSACTION_CHANNEL),
                     rowIdPage.getBlock(BUCKET_CHANNEL),
@@ -330,22 +372,47 @@ public final class MergeFileWriter
                     RunLengthEncodedBlock.create(hiveRowTypeNullsBlock, positionCount)));
         }
 
+        private void commitFile()
+        {
+            if (orcFileWriter.isEmpty()) {
+                return;
+            }
+            FileWriter writer = orcFileWriter.orElseThrow();
+            committedFileRollbackActions.add(writer.commit());
+            committedFilesWrittenBytes += writer.getWrittenBytes();
+            committedFilesValidationCpuNanos += writer.getValidationCpuNanos();
+            orcFileWriter = Optional.empty();
+        }
+
         @Override
         public RollbackAction commit()
         {
-            return orcFileWriter.commit();
+            commitFile();
+            List<RollbackAction> rollbackActions = ImmutableList.copyOf(committedFileRollbackActions);
+            return () -> {
+                try (Closer closer = Closer.create()) {
+                    rollbackActions.forEach(rollbackAction -> closer.register(rollbackAction::run));
+                }
+            };
         }
 
         @Override
         public void rollback()
         {
-            orcFileWriter.rollback();
+            // Make sure the file being written and the files already committed all get rolled back
+            try (Closer closer = Closer.create()) {
+                orcFileWriter.ifPresent(writer -> closer.register(writer::rollback));
+                committedFileRollbackActions.forEach(rollbackAction -> closer.register(rollbackAction::run));
+            }
+            catch (IOException e) {
+                throw new RuntimeException(e);
+            }
         }
 
         @Override
         public long getValidationCpuNanos()
         {
-            return orcFileWriter.getValidationCpuNanos();
+            return committedFilesValidationCpuNanos + orcFileWriter.map(FileWriter::getValidationCpuNanos).orElse(0L);
         }
     }
 }
