@@ -1214,26 +1214,62 @@ public final class DomainTranslator
 
         private Optional<Domain> createRangeDomain(Type type, Slice constantPrefix)
         {
-            int lastIncrementable = -1;
-            for (int position = 0; position < constantPrefix.length(); position += lengthOfCodePoint(constantPrefix, position)) {
-                // Get last ASCII character to increment, so that character length in bytes does not change.
-                // Also prefer not to produce non-ASCII if input is all-ASCII, to be on the safe side with connectors.
-                // TODO remove those limitations
-                if (getCodePointAt(constantPrefix, position) < 127) {
-                    lastIncrementable = position;
-                }
-            }
-
-            if (lastIncrementable == -1) {
+            if (constantPrefix.length() == 0) {
                 return Optional.empty();
             }
 
-            Slice lowerBound = constantPrefix;
-            Slice upperBound = constantPrefix.slice(0, lastIncrementable + lengthOfCodePoint(constantPrefix, lastIncrementable)).copy();
-            setCodePointAt(getCodePointAt(constantPrefix, lastIncrementable) + 1, upperBound, lastIncrementable);
+            // Derive [prefix, next_prefix) so connectors can prune with UTF-8 min/max stats.
+            // next_prefix increments the last Unicode scalar value (skipping the surrogate
+            // gap U+D800..U+DFFF). If every code point is U+10FFFF, only a lower bound is possible.
+            Optional<Slice> exclusiveUpperBound = nextUtf8Prefix(constantPrefix);
+            if (exclusiveUpperBound.isPresent()) {
+                return Optional.of(Domain.create(
+                        ValueSet.ofRanges(Range.range(type, constantPrefix, true, exclusiveUpperBound.get(), false)),
+                        false));
+            }
 
-            Domain domain = Domain.create(ValueSet.ofRanges(Range.range(type, lowerBound, true, upperBound, false)), false);
-            return Optional.of(domain);
+            return Optional.of(Domain.create(
+                    ValueSet.ofRanges(Range.greaterThanOrEqual(type, constantPrefix)),
+                    false));
+        }
+
+        private static Optional<Slice> nextUtf8Prefix(Slice prefix)
+        {
+            int lastIncrementableOffset = -1;
+            int lastIncrementableCodePoint = -1;
+            int afterLastIncrementable = -1;
+            for (int position = 0; position < prefix.length(); ) {
+                int codePoint = getCodePointAt(prefix, position);
+                int codePointLength = lengthOfCodePoint(prefix, position);
+                if (codePoint < Character.MAX_CODE_POINT) {
+                    lastIncrementableOffset = position;
+                    lastIncrementableCodePoint = codePoint;
+                    afterLastIncrementable = position + codePointLength;
+                }
+                position += codePointLength;
+            }
+
+            if (lastIncrementableOffset == -1) {
+                return Optional.empty();
+            }
+
+            int nextCodePoint = lastIncrementableCodePoint + 1;
+            // Surrogate code points are not valid Unicode scalar values and have no UTF-8 encoding.
+            if (nextCodePoint == Character.MIN_SURROGATE) {
+                nextCodePoint = Character.MAX_SURROGATE + 1;
+            }
+
+            int nextCodePointLength = lengthOfCodePoint(nextCodePoint);
+            if (nextCodePointLength == afterLastIncrementable - lastIncrementableOffset) {
+                Slice upperBound = prefix.slice(0, afterLastIncrementable).copy();
+                setCodePointAt(nextCodePoint, upperBound, lastIncrementableOffset);
+                return Optional.of(upperBound);
+            }
+
+            Slice upperBound = Slices.allocate(lastIncrementableOffset + nextCodePointLength);
+            upperBound.setBytes(0, prefix, 0, lastIncrementableOffset);
+            setCodePointAt(nextCodePoint, upperBound, lastIncrementableOffset);
+            return Optional.of(upperBound);
         }
 
         @Override

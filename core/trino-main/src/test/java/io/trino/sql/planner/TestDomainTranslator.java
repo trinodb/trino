@@ -2034,7 +2034,7 @@ public class TestDomainTranslator
                 C_VARCHAR,
                 Domain.multipleValues(varcharType, ImmutableList.of(utf8Slice("abc\u007f\u0123\udbfe"))));
 
-        // non-ASCII prefix
+        // non-ASCII prefix (increment last code point, including when mixed with ASCII)
         testSimpleComparison(
                 like(C_VARCHAR, "abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf0%"),
                 C_VARCHAR,
@@ -2044,7 +2044,83 @@ public class TestDomainTranslator
                                 varcharType,
                                 utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf0"),
                                 true,
-                                utf8Slice("abc\u0123\ud83d\ude80def\u007f"),
+                                utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf1"),
+                                false)),
+                        false));
+
+        // pure non-ASCII CJK / emoji prefixes (regression for https://github.com/trinodb/trino/issues/32875)
+        testSimpleComparison(
+                like(C_VARCHAR, "\u4E2D\u6587%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\u4E2D\u6587%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\u4E2D\u6587"),
+                                true,
+                                utf8Slice("\u4E2D\u6588"),
+                                false)),
+                        false));
+        testSimpleComparison(
+                like(C_VARCHAR, "\uD83D\uDE80\uD83D\uDD25\u4E2D%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\uD83D\uDE80\uD83D\uDD25\u4E2D%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\uD83D\uDE80\uD83D\uDD25\u4E2D"),
+                                true,
+                                utf8Slice("\uD83D\uDE80\uD83D\uDD25\u4E2E"),
+                                false)),
+                        false));
+        testSimpleComparison(
+                like(C_VARCHAR, "\u4E2D\u6587_%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\u4E2D\u6587_%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\u4E2D\u6587"),
+                                true,
+                                utf8Slice("\u4E2D\u6588"),
+                                false)),
+                        false));
+
+        // surrogate gap: U+D7FF is followed by U+E000
+        testSimpleComparison(
+                like(C_VARCHAR, "\uD7FF%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\uD7FF%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\uD7FF"),
+                                true,
+                                utf8Slice("\uE000"),
+                                false)),
+                        false));
+
+        // all U+10FFFF: only a lower bound can be derived
+        String maxCodePoint = Character.toString(Character.MAX_CODE_POINT);
+        testSimpleComparison(
+                like(C_VARCHAR, maxCodePoint + maxCodePoint + "%"),
+                C_VARCHAR,
+                like(C_VARCHAR, maxCodePoint + maxCodePoint + "%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.greaterThanOrEqual(varcharType, utf8Slice(maxCodePoint + maxCodePoint))),
+                        false));
+
+        // carry over trailing U+10FFFF into the preceding code point
+        testSimpleComparison(
+                like(C_VARCHAR, "a" + maxCodePoint + "%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "a" + maxCodePoint + "%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("a" + maxCodePoint),
+                                true,
+                                utf8Slice("b"),
                                 false)),
                         false));
 
@@ -2095,7 +2171,7 @@ public class TestDomainTranslator
         // complement
         assertUnsupportedPredicate(not(startsWith(C_VARCHAR, stringLiteral("abc"))));
 
-        // non-ASCII
+        // non-ASCII (increment last code point)
         testSimpleComparison(
                 startsWith(C_VARCHAR, stringLiteral("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf0")),
                 C_VARCHAR,
@@ -2105,7 +2181,33 @@ public class TestDomainTranslator
                                 varcharType,
                                 utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf0"),
                                 true,
-                                utf8Slice("abc\u0123\ud83d\ude80def\u007f"),
+                                utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf1"),
+                                false)),
+                        false));
+
+        // pure non-ASCII CJK / emoji prefixes
+        testSimpleComparison(
+                startsWith(C_VARCHAR, stringLiteral("\u4E2D\u6587")),
+                C_VARCHAR,
+                startsWith(C_VARCHAR, stringLiteral("\u4E2D\u6587")),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\u4E2D\u6587"),
+                                true,
+                                utf8Slice("\u4E2D\u6588"),
+                                false)),
+                        false));
+        testSimpleComparison(
+                startsWith(C_VARCHAR, stringLiteral("\uD83D\uDE80\uD83D\uDD25\u4E2D")),
+                C_VARCHAR,
+                startsWith(C_VARCHAR, stringLiteral("\uD83D\uDE80\uD83D\uDD25\u4E2D")),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\uD83D\uDE80\uD83D\uDD25\u4E2D"),
+                                true,
+                                utf8Slice("\uD83D\uDE80\uD83D\uDD25\u4E2E"),
                                 false)),
                         false));
     }
