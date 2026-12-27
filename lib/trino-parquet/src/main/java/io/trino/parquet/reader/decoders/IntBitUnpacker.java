@@ -18,6 +18,8 @@ import io.trino.parquet.reader.SimpleSliceInputStream;
 public interface IntBitUnpacker
 {
     /**
+     * Writes all {@code length} values. Implementations must not assume that {@code output} holds zeros.
+     *
      * @param length must be a multiple of 8
      */
     void unpack(int[] output, int outputOffset, SimpleSliceInputStream input, int length);

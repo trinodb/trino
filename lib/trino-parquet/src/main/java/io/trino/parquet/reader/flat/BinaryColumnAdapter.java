@@ -168,14 +168,14 @@ public class BinaryColumnAdapter
     }
 
     @Override
-    public void decodeDictionaryIds(BinaryBuffer values, int offset, int length, int[] ids, BinaryBuffer dictionary)
+    public void decodeDictionaryIds(BinaryBuffer values, int offset, int length, int[] ids, int idsOffset, BinaryBuffer dictionary)
     {
         Slice dictionarySlice = dictionary.asSlice();
         int[] outputOffsets = values.getOffsets();
         int[] dictionaryOffsets = dictionary.getOffsets();
         int outputLength = 0;
         for (int i = 0; i < length; i++) {
-            int id = ids[i];
+            int id = ids[idsOffset + i];
             int positionLength = dictionaryOffsets[id + 1] - dictionaryOffsets[id];
             outputLength += positionLength;
             outputOffsets[offset + i + 1] = outputOffsets[offset + i] + positionLength;
@@ -183,7 +183,7 @@ public class BinaryColumnAdapter
         byte[] outputChunk = new byte[outputLength];
         int outputIndex = 0;
         for (int i = 0; i < length; i++) {
-            int id = ids[i];
+            int id = ids[idsOffset + i];
             int startIndex = dictionaryOffsets[id];
             int endIndex = dictionaryOffsets[id + 1];
             int positionLength = endIndex - startIndex;
@@ -192,6 +192,22 @@ public class BinaryColumnAdapter
         }
 
         values.addChunk(Slices.wrappedBuffer(outputChunk));
+    }
+
+    @Override
+    public void decodeScatteredDictionaryIds(BinaryBuffer values, int offset, long validBits, int[] ids, int idsOffset, BinaryBuffer dictionary)
+    {
+        // ignore as decodeNullableDictionaryIds is overridden
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void decodeNullableDictionaryIds(BinaryBuffer values, long[] valueIsValid, int offset, int nonNullCount, int length, int[] ids, BinaryBuffer dictionary)
+    {
+        // Every call of decodeDictionaryIds adds a chunk to the buffer, so decode all values in one call and place their offsets afterwards
+        BinaryBuffer temporaryBuffer = createTemporaryBuffer(offset, nonNullCount, values);
+        decodeDictionaryIds(temporaryBuffer, 0, nonNullCount, ids, 0, dictionary);
+        unpackNullValues(temporaryBuffer, values, valueIsValid, offset, nonNullCount, length);
     }
 
     @Override

@@ -25,7 +25,7 @@ import static io.trino.parquet.reader.decoders.IntBitUnpackers.getIntBitUnpacker
 public final class VectorIntBitUnpackers
 {
     private static final IntBitUnpacker[] UNPACKERS = {
-            new Unpacker0(),
+            getIntBitUnpacker(0),
             new Unpacker1(),
             new Unpacker2(),
             new Unpacker3(),
@@ -61,20 +61,6 @@ public final class VectorIntBitUnpackers
     }
 
     private VectorIntBitUnpackers() {}
-
-    private static final class Unpacker0
-            implements IntBitUnpacker
-    {
-        @Override
-        public void unpack(
-                int[] output,
-                int outputOffset,
-                SimpleSliceInputStream input,
-                int length)
-        {
-            // Do nothing
-        }
-    }
 
     private static final class Unpacker1
             implements IntBitUnpacker

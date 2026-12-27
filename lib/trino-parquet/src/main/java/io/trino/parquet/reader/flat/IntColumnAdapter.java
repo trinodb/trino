@@ -77,10 +77,20 @@ public class IntColumnAdapter
     }
 
     @Override
-    public void decodeDictionaryIds(int[] values, int offset, int length, int[] ids, int[] dictionary)
+    public void decodeDictionaryIds(int[] values, int offset, int length, int[] ids, int idsOffset, int[] dictionary)
     {
         for (int i = 0; i < length; i++) {
-            values[offset + i] = dictionary[ids[i]];
+            values[offset + i] = dictionary[ids[idsOffset + i]];
+        }
+    }
+
+    @Override
+    public void decodeScatteredDictionaryIds(int[] values, int offset, long validBits, int[] ids, int idsOffset, int[] dictionary)
+    {
+        int count = Long.bitCount(validBits);
+        for (int i = 0; i < count; i++) {
+            values[offset + Long.numberOfTrailingZeros(validBits)] = dictionary[ids[idsOffset + i]];
+            validBits &= validBits - 1;
         }
     }
 

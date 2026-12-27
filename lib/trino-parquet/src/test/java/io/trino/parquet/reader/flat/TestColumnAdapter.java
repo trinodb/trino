@@ -13,10 +13,16 @@
  */
 package io.trino.parquet.reader.flat;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Bytes;
+import com.google.common.primitives.Ints;
+import com.google.common.primitives.Longs;
+import com.google.common.primitives.Shorts;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.function.Function;
 import java.util.stream.IntStream;
 
 import static io.trino.parquet.reader.flat.BinaryColumnAdapter.BINARY_ADAPTER;
@@ -28,6 +34,7 @@ import static io.trino.parquet.reader.flat.IntColumnAdapter.INT_ADAPTER;
 import static io.trino.parquet.reader.flat.LongColumnAdapter.LONG_ADAPTER;
 import static io.trino.parquet.reader.flat.ShortColumnAdapter.SHORT_ADAPTER;
 import static io.trino.spi.block.Bitmap.allocateWords;
+import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.Bitmap.orPackedBits;
 import static io.trino.spi.block.Bitmap.set;
@@ -59,6 +66,25 @@ final class TestColumnAdapter
     };
     // Positions after the batch, which must not be written
     private static final int DESTINATION_PADDING = 5;
+
+    static final int DICTIONARY_SIZE = 97;
+
+    static final List<ValidityPattern> VALIDITY_PATTERNS = ImmutableList.of(
+            new ValidityPattern("63 valid", 63, -1L),
+            new ValidityPattern("64 valid", 64, -1L),
+            new ValidityPattern("65 valid", 65, -1L, -1L),
+            new ValidityPattern("63 null", 63, 0),
+            new ValidityPattern("64 null", 64, 0),
+            new ValidityPattern("65 null", 65, 0, 0),
+            new ValidityPattern("valid words and a partial word", 200, -1L, -1L, -1L, -1L),
+            new ValidityPattern("valid words between null words", 384, 0, 0, -1L, -1L, 0, -1L),
+            new ValidityPattern("valid words next to runs", 320, 0x0000_FFFF_0000_FFFFL, -1L, -1L, 0x7FFF_FFFF_FFFF_FFFFL, -1L),
+            new ValidityPattern("valid words next to scattered values", 320, 0xAAAA_AAAA_AAAA_AAAAL, -1L, -1L, 0x5555_5555_5555_5555L, -1L),
+            new ValidityPattern("only bit 63 valid", 192, 1L << 63, -1L, 1L << 63),
+            new ValidityPattern("trailing nulls", 192, 0x00FFL, 0x00FFL, 0),
+            new ValidityPattern("7 transitions", 128, 0xFF00_FF00_FF00_FF00L, 0x00FF_00FF_00FF_00FFL),
+            new ValidityPattern("8 transitions", 128, 0x7F00_FF00_FF00_FF00L, 0x80FF_00FF_00FF_00FFL),
+            new ValidityPattern("scattered values in a partial word", 126, -1L, 0x5555_5555_5555_5555L));
 
     @Test
     void testUnpackNullValues()
@@ -235,6 +261,68 @@ final class TestColumnAdapter
         }
     }
 
+    @Test
+    void testDecodeNullableDictionaryIds()
+    {
+        for (ValidityPattern pattern : VALIDITY_PATTERNS) {
+            for (int offset : new int[] {0, 37}) {
+                assertDecodeNullableDictionaryIds(BIT_ADAPTER, TestColumnAdapter::createBitBuffer, pattern, offset);
+                assertDecodeNullableDictionaryIds(BYTE_ADAPTER, values -> Bytes.toArray(Ints.asList(values)), pattern, offset);
+                assertDecodeNullableDictionaryIds(SHORT_ADAPTER, values -> Shorts.toArray(Ints.asList(values)), pattern, offset);
+                assertDecodeNullableDictionaryIds(INT_ADAPTER, int[]::clone, pattern, offset);
+                assertDecodeNullableDictionaryIds(LONG_ADAPTER, values -> Longs.toArray(Ints.asList(values)), pattern, offset);
+                assertDecodeNullableDictionaryIds(FIXED12_ADAPTER, values -> IntStream.of(values).flatMap(value -> IntStream.of(value, value + 1000, value + 2000)).toArray(), pattern, offset);
+                assertDecodeNullableDictionaryIds(INT128_ADAPTER, values -> IntStream.of(values).flatMap(value -> IntStream.of(value, value + 1000)).asLongStream().toArray(), pattern, offset);
+            }
+        }
+    }
+
+    private static <T> void assertDecodeNullableDictionaryIds(ColumnAdapter<T> adapter, Function<int[], T> bufferFactory, ValidityPattern pattern, int offset)
+    {
+        T dictionary = bufferFactory.apply(IntStream.range(0, DICTIONARY_SIZE).toArray());
+        int nonNullCount = pattern.nonNullCount();
+        int[] ids = createIds(nonNullCount);
+        // A boolean is the lowest bit of the value, so both a set and a clear bit are tested as the initial value
+        for (int initialValue : new int[] {-1, -2}) {
+            T values = bufferFactory.apply(pattern.createInitialValues(offset, initialValue));
+            adapter.decodeNullableDictionaryIds(values, pattern.valueIsValid(offset), offset, nonNullCount, pattern.length(), ids, dictionary);
+            assertThat(values)
+                    .as("%s, %s, offset %s, initial value %s", adapter.getClass().getSimpleName(), pattern.name(), offset, initialValue)
+                    .usingRecursiveComparison()
+                    .isEqualTo(bufferFactory.apply(pattern.createExpectedValues(offset, initialValue, ids, initialValue)));
+        }
+    }
+
+    @Test
+    void testDecodeNullableDictionaryIdsWithWrongNonNullCount()
+    {
+        long[] valueIsValid = allocateWords(128, true);
+        for (int nonNullCount : new int[] {64, 127, 129}) {
+            assertThatThrownBy(() -> LONG_ADAPTER.decodeNullableDictionaryIds(new long[128], valueIsValid, 0, nonNullCount, 128, new int[200], new long[1]))
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("Validity bitmap has 128 non-null values, but nonNullCount is %s", nonNullCount);
+        }
+    }
+
+    /// Returns ids in an irregular order, so that values from wrong ids are detected
+    static int[] createIds(int count)
+    {
+        return IntStream.range(0, count)
+                .map(index -> index * 31 % DICTIONARY_SIZE)
+                .toArray();
+    }
+
+    private static BitBuffer createBitBuffer(int[] values)
+    {
+        BitBuffer buffer = new BitBuffer(values.length);
+        for (int position = 0; position < values.length; position++) {
+            if ((values[position] & 1) != 0) {
+                set(buffer.getValues(), 0, position);
+            }
+        }
+        return buffer;
+    }
+
     private static long[] alternatingValidity(int positionCount)
     {
         long[] valueIsValid = allocateWords(positionCount, false);
@@ -249,5 +337,43 @@ final class TestColumnAdapter
         return (int) IntStream.range(destinationOffset, destinationOffset + positionCount)
                 .filter(position -> isSet(valueIsValid, 0, position))
                 .count();
+    }
+
+    /// Validity of `length` positions, 64 in every word. In the created arrays, more positions come before and after them.
+    record ValidityPattern(String name, int length, long... words)
+    {
+        private static final int TRAILING_POSITIONS = 70;
+
+        int nonNullCount()
+        {
+            return (int) IntStream.range(0, length)
+                    .filter(position -> isSet(words, 0, position))
+                    .count();
+        }
+
+        /// The positions before and after the pattern are valid, so that reading them is detected
+        long[] valueIsValid(int offset)
+        {
+            long[] valueIsValid = allocateWords(offset + length + TRAILING_POSITIONS, true);
+            copyBits(words, 0, valueIsValid, offset, length);
+            return valueIsValid;
+        }
+
+        int[] createInitialValues(int offset, int initialValue)
+        {
+            int[] values = new int[offset + length + TRAILING_POSITIONS];
+            Arrays.fill(values, initialValue);
+            return values;
+        }
+
+        int[] createExpectedValues(int offset, int initialValue, int[] nonNullValues, int nullValue)
+        {
+            int[] values = createInitialValues(offset, initialValue);
+            int nonNullIndex = 0;
+            for (int position = 0; position < length; position++) {
+                values[offset + position] = isSet(words, 0, position) ? nonNullValues[nonNullIndex++] : nullValue;
+            }
+            return values;
+        }
     }
 }
