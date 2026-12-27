@@ -14,9 +14,14 @@
 
 package io.trino.sql.planner;
 
+import com.google.common.collect.ImmutableMap;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.tpch.TpchTable;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.List;
+import java.util.Map;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
@@ -30,6 +35,18 @@ public class TestTpchCostBasedPlan
     public TestTpchCostBasedPlan()
     {
         super("tpch_sf1000_parquet", false);
+    }
+
+    @ParameterizedTest
+    @MethodSource("getQueryResourcePaths")
+    public void testV2AcceptsEveryFragment(String queryResourcePath)
+    {
+        Map<PlanFragmentId, String> declines = switch (queryResourcePath) {
+            // Filtered NOT EXISTS right join whose build aggregation lost the local exchange above it: V2 splits a filtered build per stream only for a one-key inner join
+            case "/sql/trino/tpch/q21.sql" -> ImmutableMap.of(new PlanFragmentId("2"), "Single stream required above exchange");
+            default -> ImmutableMap.of();
+        };
+        assertV2AcceptsEveryFragment(queryResourcePath, declines);
     }
 
     @Override

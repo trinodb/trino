@@ -22,6 +22,10 @@ import com.google.errorprone.annotations.FormatMethod;
 import io.airlift.log.Logger;
 import io.trino.Session;
 import io.trino.Session.SessionBuilder;
+import io.trino.execution.v2.V2LocalExecutionPlanner;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Declined;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Preparation;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.sql.DynamicFilters;
@@ -33,6 +37,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.ValuesNode;
@@ -48,6 +53,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -61,6 +69,7 @@ import static com.google.common.io.Resources.getResource;
 import static io.trino.SystemSessionProperties.IGNORE_STATS_CALCULATOR_FAILURES;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
@@ -157,6 +166,37 @@ public abstract class BaseCostBasedPlanTest
     public void test(String queryResourcePath)
     {
         assertThat(generateQueryPlan(readQuery(queryResourcePath))).isEqualTo(read(getQueryPlanResourcePath(queryResourcePath)));
+    }
+
+    // V2 accepts every fragment of the query, with several drivers for each join and aggregation, except those in declines, each declined with a reason containing its text
+    protected void assertV2AcceptsEveryFragment(String queryResourcePath, Map<PlanFragmentId, String> declines)
+    {
+        PlanTester planTester = getPlanTester();
+        Session session = Session.builder(planTester.getDefaultSession())
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .build();
+        planTester.inTransaction(session, transactionSession -> {
+            Plan plan = planTester.createPlan(transactionSession, readQuery(queryResourcePath), planTester.getPlanOptimizers(false), OPTIMIZED_AND_VALIDATED, NOOP, createPlanOptimizersStatsCollector());
+            List<PlanFragment> fragments = planTester.createSubPlans(transactionSession, plan, false).getAllFragments();
+            assertThat(fragments).extracting(PlanFragment::getId).containsAll(declines.keySet());
+            for (PlanFragment fragment : fragments) {
+                // The scheduler sets the bucket mapping before a task gets its fragment
+                PlanFragment scheduled = fragment.withOutputPartitioning(Optional.of(new int[] {0}), OptionalInt.empty(), false);
+                Preparation preparation = V2LocalExecutionPlanner.prepare(transactionSession, scheduled);
+                String decline = declines.get(fragment.getId());
+                if (decline == null) {
+                    assertThat(preparation)
+                            .describedAs("Fragment %s", fragment.getId())
+                            .isInstanceOf(Prepared.class);
+                }
+                else {
+                    assertThat(preparation)
+                            .describedAs("Fragment %s, which V2 declines", fragment.getId())
+                            .isInstanceOfSatisfying(Declined.class, declined -> assertThat(declined.reason()).contains(decline));
+                }
+            }
+            return null;
+        });
     }
 
     protected void assertExplainAnalyzePlan(String queryResourcePath)

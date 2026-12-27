@@ -14,9 +14,14 @@
 
 package io.trino.sql.planner;
 
+import com.google.common.collect.ImmutableMap;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.tpcds.Table;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.List;
+import java.util.Map;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 
@@ -30,6 +35,18 @@ public class TestPartitionedTpcdsCostBasedPlan
     protected TestPartitionedTpcdsCostBasedPlan()
     {
         super("tpcds_sf1000_parquet_part", true);
+    }
+
+    @ParameterizedTest
+    @MethodSource("getQueryResourcePaths")
+    public void testV2AcceptsEveryFragment(String queryResourcePath)
+    {
+        Map<PlanFragmentId, String> declines = switch (queryResourcePath) {
+            // Filtered four-key inner join whose build aggregation lost the local exchange above it: it builds on one stream, and its dynamic filters then need a colocated probe
+            case "/sql/trino/tpcds/q75.sql" -> ImmutableMap.of(new PlanFragmentId("1"), "Unsupported partitioned dynamic filter at ");
+            default -> ImmutableMap.of();
+        };
+        assertV2AcceptsEveryFragment(queryResourcePath, declines);
     }
 
     @Override
