@@ -40,6 +40,7 @@ import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
@@ -62,16 +63,22 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Maps.uniqueIndex;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -1157,6 +1164,62 @@ public class TestDirectExchangeClient
         assertThat(exchangeClient.getRunningClients()).hasSize(2);
     }
 
+    @Test
+    @Timeout(10)
+    public void testMemoryChargeMatchesBufferAfterDelayedUpdate()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(10, Unit.MEGABYTE);
+        TaskId taskId = new TaskId(new StageId("query", 1), 0, 0);
+        StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(scheduler, DataSize.of(1, Unit.MEGABYTE));
+        buffer.addTask(taskId);
+        HoldFirstUpdateMemoryContext memoryContext = new HoldFirstUpdateMemoryContext();
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                buffer,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(new MockExchangeRequestProcessor(maxResponseSize), scheduler),
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {});
+
+        // a reader takes the only page, and is delayed before it charges memory for the now empty buffer
+        buffer.addPages(taskId, ImmutableList.of(createSerializedPage(1)));
+        Future<Slice> delayedPoll = scheduler.submit(exchangeClient::pollPage);
+        FutureTask<Slice> secondPoll = new FutureTask<>(exchangeClient::pollPage);
+        try {
+            memoryContext.awaitHeldUpdate();
+
+            // meanwhile two pages arrive, and another reader takes one and charges memory for the page left,
+            // unless it has to wait for the delayed reader to finish its update
+            buffer.addPages(taskId, ImmutableList.of(createSerializedPage(2), createSerializedPage(3)));
+            Thread secondReader = new Thread(secondPoll, "test-second-reader");
+            secondReader.setDaemon(true);
+            secondReader.start();
+            assertEventually(() -> assertThat(secondPoll.isDone() || secondReader.getState() == Thread.State.WAITING)
+                    .describedAs("second reader is done or waiting")
+                    .isTrue());
+        }
+        finally {
+            memoryContext.releaseHeldUpdate();
+        }
+
+        assertThat(delayedPoll.get(10, SECONDS)).isNotNull();
+        assertThat(secondPoll.get(10, SECONDS)).isNotNull();
+        assertThat(memoryContext.getBytes()).isEqualTo(buffer.getRetainedSizeInBytes());
+
+        exchangeClient.close();
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
     private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, HttpPageBufferClient.ClientCallback callback)
     {
         return new HttpPageBufferClient(
@@ -1242,5 +1305,61 @@ public class TestDirectExchangeClient
 
         @Override
         public void clientFailed(HttpPageBufferClient client, Throwable cause) {}
+    }
+
+    // Blocks the first setBytes call, after the caller has read the size and before the size is stored, until released
+    private static class HoldFirstUpdateMemoryContext
+            implements LocalMemoryContext
+    {
+        private final AtomicBoolean holdFirstUpdate = new AtomicBoolean(true);
+        private final CountDownLatch updateHeld = new CountDownLatch(1);
+        private final CountDownLatch updateReleased = new CountDownLatch(1);
+        private final AtomicLong bytes = new AtomicLong();
+
+        public void awaitHeldUpdate()
+                throws InterruptedException
+        {
+            updateHeld.await();
+        }
+
+        public void releaseHeldUpdate()
+        {
+            updateReleased.countDown();
+        }
+
+        @Override
+        public long getBytes()
+        {
+            return bytes.get();
+        }
+
+        @Override
+        public ListenableFuture<Void> setBytes(long bytes)
+        {
+            if (holdFirstUpdate.compareAndSet(true, false)) {
+                updateHeld.countDown();
+                awaitUninterruptibly(updateReleased);
+            }
+            this.bytes.set(bytes);
+            return immediateVoidFuture();
+        }
+
+        @Override
+        public ListenableFuture<Void> addBytes(long delta)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean trySetBytes(long bytes)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void close()
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 }
