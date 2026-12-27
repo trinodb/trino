@@ -4119,7 +4119,7 @@ final class TestV2LocalExecutionPlanner
     }
 
     @Test
-    void testLeftGroupedBuildRouting()
+    void testOuterGroupedBuildRouting()
     {
         // A LEFT join over a FINAL grouped on its key builds on every exchange reader,
         // as the decorrelated scalar subqueries of TPC-DS Q01 and Q32 and TPC-H Q2 plan it
@@ -4130,7 +4130,14 @@ final class TestV2LocalExecutionPlanner
         for (List<Type> types : ImmutableList.<List<Type>>of(ImmutableList.of(BIGINT, BIGINT), ImmutableList.of(INTEGER, INTEGER, INTEGER))) {
             assertThat(prepare(TEST_SESSION, fragment(leftJoin(groupedBuildJoin(types), Optional.empty())))).isInstanceOf(Prepared.class);
         }
-        // but not with an ARRAY key or a gathered probe, while a join filter, a key computed above
+        // A RIGHT join does too, also when it has no dynamic filter to publish
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        for (List<Type> types : ImmutableList.<List<Type>>of(ImmutableList.of(INTEGER), ImmutableList.of(INTEGER, INTEGER, INTEGER))) {
+            var join = groupedBuildJoin(types);
+            var right = builder.join(RIGHT, DistributionType.PARTITIONED, join.getLeft(), join.getRight(), join.getCriteria().toArray(EquiJoinClause[]::new));
+            assertThat(prepare(TEST_SESSION, fragment(right, FIXED_HASH_DISTRIBUTION, ImmutableList.of()))).isInstanceOf(Prepared.class);
+        }
+        // But not with an ARRAY key or a gathered probe, while a join filter, a key computed above
         // another grouping, a ranking partitioned on a symbol the exchange does not hash, or an INNER
         // join's dynamic filter over counts of VALUES leaves a build of one stream over the hashed exchange
         var inner = groupedBuildJoin(INTEGER);
