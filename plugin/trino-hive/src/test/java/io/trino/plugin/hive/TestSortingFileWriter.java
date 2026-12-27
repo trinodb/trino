@@ -32,9 +32,11 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_WRITER_DATA_ERROR;
 import static io.trino.plugin.hive.HiveTestUtils.PAGE_SORTER;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestSortingFileWriter
@@ -77,6 +79,39 @@ public class TestSortingFileWriter
 
         assertThat(writer.getMemoryUsage()).isEqualTo(emptyMemoryUsage);
         assertThat(listFiles(fileSystem)).isEmpty();
+    }
+
+    @Test
+    public void testRollbackDeletesInputsOfFailedMerge()
+            throws IOException
+    {
+        TrinoFileSystem fileSystem = new MemoryFileSystem();
+        SortingFileWriter writer = createWriter(fileSystem, 2);
+        for (int i = 0; i < 100; i++) {
+            writer.appendRows(createPage(10_000));
+        }
+        fileSystem.deleteFile(listFiles(fileSystem).getFirst());
+
+        assertTrinoExceptionThrownBy(writer::commit).hasErrorCode(HIVE_WRITER_DATA_ERROR);
+        writer.rollback();
+
+        assertThat(listFiles(fileSystem)).isEmpty();
+    }
+
+    private static SortingFileWriter createWriter(TrinoFileSystem fileSystem, int maxOpenTempFiles)
+    {
+        return new SortingFileWriter(
+                fileSystem,
+                TEMP_DIRECTORY.appendPath("sort"),
+                new NoOpFileWriter(),
+                DataSize.of(1, MEGABYTE),
+                maxOpenTempFiles,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableList.of(ASC_NULLS_FIRST),
+                PAGE_SORTER,
+                new TypeOperators(),
+                ImmutableList.of());
     }
 
     private static Page createPage(int positionCount)

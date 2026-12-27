@@ -240,7 +240,17 @@ public final class SortingFileWriter
                     .mapToObj(_ -> tempFiles.poll())
                     .collect(toImmutableList());
 
-            writeTempFile(writer -> mergeFiles(smallestFiles, writer::writePage));
+            boolean merged = false;
+            try {
+                writeTempFile(writer -> mergeFiles(smallestFiles, writer::writePage));
+                merged = true;
+            }
+            finally {
+                if (!merged) {
+                    // rollback deletes the inputs of a failed merge
+                    tempFiles.addAll(smallestFiles);
+                }
+            }
         }
     }
 
@@ -270,16 +280,22 @@ public final class SortingFileWriter
     private void writeTempFile(Consumer<TempFileWriter> consumer)
     {
         Location tempFile = getTempFileName();
+        boolean done = false;
 
         try (TempFileWriter writer = new TempFileWriter(types, fileSystem, tempFile)) {
             consumer.accept(writer);
             writer.close();
             tempFiles.add(new TempFile(tempFile, writer.getWrittenBytes()));
             tempFilesWrittenBytes += writer.getWrittenBytes();
+            done = true;
         }
         catch (IOException | UncheckedIOException e) {
-            cleanupFiles(fileSystem, ImmutableList.of(tempFile));
             throw new TrinoException(HIVE_WRITER_DATA_ERROR, "Failed to write temporary file: " + tempFile, e);
+        }
+        finally {
+            if (!done) {
+                cleanupFiles(fileSystem, ImmutableList.of(tempFile));
+            }
         }
     }
 
