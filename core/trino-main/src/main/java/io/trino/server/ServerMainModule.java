@@ -37,6 +37,7 @@ import io.trino.SystemSessionProperties;
 import io.trino.SystemSessionPropertiesProvider;
 import io.trino.block.BlockJsonSerde;
 import io.trino.connector.system.SystemConnectorModule;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.dispatcher.DispatchManager;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.DynamicFilterConfig;
@@ -118,6 +119,7 @@ import io.trino.spi.VersionEmbedder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.function.FunctionBundle;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
@@ -499,6 +501,9 @@ public class ServerMainModule
         newExporter(binder).export(SpillerStats.class).withGeneratedName();
         binder.bind(LocalSpillManager.class).in(Scopes.SINGLETON);
         configBinder(binder).bindConfig(NodeSpillConfig.class);
+
+        // Disk space
+        binder.bind(DiskSpaceManager.class).to(LocalDiskSpaceManager.class).in(Scopes.SINGLETON);
 
         // Dynamic Filtering
         configBinder(binder).bindConfig(DynamicFilterConfig.class);

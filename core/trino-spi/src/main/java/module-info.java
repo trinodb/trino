@@ -25,6 +25,7 @@ module trino.spi {
     exports io.trino.spi.cache;
     exports io.trino.spi.classloader;
     exports io.trino.spi.connector;
+    exports io.trino.spi.disk;
     exports io.trino.spi.eventlistener;
     exports io.trino.spi.exchange;
     exports io.trino.spi.expression;
