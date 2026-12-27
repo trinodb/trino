@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.json.JsonCodec;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
@@ -43,6 +44,7 @@ import io.trino.spi.block.SqlRow;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.LongTimestamp;
@@ -65,12 +67,14 @@ import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicLong;
@@ -86,6 +90,7 @@ import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.geospatial.serde.JtsGeometrySerde.OGC_CRS84_SRID;
 import static io.trino.geospatial.serde.JtsGeometrySerde.ewkbToWkb;
 import static io.trino.geospatial.serde.JtsGeometrySerde.extractSrid;
+import static io.trino.plugin.hive.FileWriter.allBlocked;
 import static io.trino.plugin.iceberg.GeoSpatialUtils.isGeospatialType;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_TOO_MANY_OPEN_PARTITIONS;
@@ -126,6 +131,8 @@ import static io.trino.spi.type.UuidType.trinoUuidToJavaUuid;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.CompletableFuture.completedFuture;
+import static java.util.concurrent.CompletableFuture.failedFuture;
 import static org.apache.iceberg.FileContent.DATA;
 import static org.apache.iceberg.TableProperties.METRICS_MODE_COLUMN_CONF_PREFIX;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
@@ -157,9 +164,18 @@ public class IcebergPageSink
     private final Integer sortingFileWriterMaxOpenFiles;
     private final TrinoFileSystem tempFileSystem;
     private final Location tempDirectory;
+    private final Optional<Path> localTempDirectory;
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
     private final IcebergWriterCloser writerCloser;
+    private final Executor writerCommitExecutor;
+    @GuardedBy("this")
+    private boolean aborted;
+    @GuardedBy("this")
+    private boolean finishing;
+    @GuardedBy("this")
+    private int nextWriterToFinish;
+    private final DiskSpaceManager diskSpaceManager;
     private final List<Type> columnTypes;
     // Per sort field: index path from root struct to the leaf field (e.g. [1, 0] for top.nested)
     private final List<List<Integer>> sortIndexPaths;
@@ -198,7 +214,9 @@ public class IcebergPageSink
             Optional<String> sortedWritingLocalStagingPath,
             TypeManager typeManager,
             PageSorter pageSorter,
-            Executor writerCloseExecutor)
+            DiskSpaceManager diskSpaceManager,
+            Executor writerCloseExecutor,
+            Executor writerCommitExecutor)
     {
         requireNonNull(partitionColumns, "partitionColumns is null");
         this.outputSchema = requireNonNull(outputSchema, "outputSchema is null");
@@ -226,11 +244,14 @@ public class IcebergPageSink
         // and write-validation CPU stay counted against the query (ThreadMXBean returns -1 on virtual threads).
         // The same holds for Parquet writers that choose how variants are shredded: a small file is shredded and encoded
         // when it is closed. This takes much more memory than the buffered pages, so only one file does it at a time.
+        // A sorted writer that waited for disk space at finish resumes on writerCommitExecutor, and its CPU time there is not charged to the query.
         requireNonNull(writerCloseExecutor, "writerCloseExecutor is null");
         Executor closeExecutor = useSortedWriters() || (fileFormat == ORC && getOrcWriterValidatePercentage(session) > 0.0) || choosesVariantShredding()
                 ? directExecutor()
                 : writerCloseExecutor;
         this.writerCloser = new IcebergWriterCloser(closeExecutor, this::commitWriter);
+        this.writerCommitExecutor = requireNonNull(writerCommitExecutor, "writerCommitExecutor is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.columnTypes = getTopLevelColumns(outputSchema, typeManager).stream()
                 .map(IcebergColumnHandle::getType)
                 .collect(toImmutableList());
@@ -254,10 +275,12 @@ public class IcebergPageSink
             SortedWriteStagingDirectory stagingDirectory = SortedWriteStagingDirectory.create(sortedWritingLocalStagingPath.get(), session.getIdentity().getUser(), fileSystem);
             this.tempFileSystem = stagingDirectory.fileSystem();
             this.tempDirectory = stagingDirectory.location();
+            this.localTempDirectory = stagingDirectory.localPath();
         }
         else {
             this.tempFileSystem = fileSystem;
             this.tempDirectory = Location.of(locationProvider.newDataLocation("trino-tmp-files"));
+            this.localTempDirectory = Optional.empty();
         }
 
         if (sortedWritingEnabled) {
@@ -299,13 +322,98 @@ public class IcebergPageSink
     @Override
     public CompletableFuture<?> appendPage(Page page)
     {
-        writePage(page);
-        return NOT_BLOCKED;
+        return writePage(page);
     }
 
     @Override
     public CompletableFuture<Collection<Slice>> finish()
     {
+        return finishWriters();
+    }
+
+    // Closes the writers from the calling thread, or from writerCommitExecutor after a sorted writer waited for disk space.
+    // CPU time spent on writerCommitExecutor is not charged to the query.
+    private CompletableFuture<Collection<Slice>> finishWriters()
+    {
+        synchronized (this) {
+            if (aborted) {
+                return failedFuture(new CancellationException("Page sink aborted"));
+            }
+            finishing = true;
+        }
+        CompletableFuture<?> blocked;
+        CompletableFuture<Collection<Slice>> result = completedFuture(ImmutableList.of());
+        try {
+            blocked = closeSortedWriters();
+            if (blocked == NOT_BLOCKED) {
+                result = writerCloser.finish(commitTasks, takeOpenWriters());
+            }
+        }
+        catch (Throwable failure) {
+            endFinishStep().ifPresent(openWriters -> abortAfterSinkAbort(openWriters, failure));
+            if (failure instanceof CancellationException) {
+                return failedFuture(failure);
+            }
+            throw failure;
+        }
+        Optional<List<WriteContext>> openWriters = endFinishStep();
+        if (openWriters.isPresent()) {
+            CancellationException cancellation = new CancellationException("Page sink aborted");
+            abortAfterSinkAbort(openWriters.get(), cancellation);
+            return failedFuture(cancellation);
+        }
+        if (blocked == NOT_BLOCKED) {
+            return result;
+        }
+        // The step has ended, so an abort that arrives before the resumed step aborts every writer.
+        // The resumed step prepares the writer again and closes it once it has nothing to wait for.
+        return blocked.thenComposeAsync(_ -> finishWriters(), writerCommitExecutor);
+    }
+
+    // Returns NOT_BLOCKED once every sorted writer is closed, or the future of a writer that waits for disk space.
+    // Each writer closes before the next is prepared, so one writer at a time holds space for its merge.
+    private CompletableFuture<?> closeSortedWriters()
+    {
+        if (!useSortedWriters()) {
+            return NOT_BLOCKED;
+        }
+        while (true) {
+            int writerIndex;
+            WriteContext writeContext;
+            synchronized (this) {
+                if (aborted) {
+                    throw new CancellationException("Page sink aborted");
+                }
+                writerIndex = nextWriterToFinish;
+                if (writerIndex >= writers.size()) {
+                    return NOT_BLOCKED;
+                }
+                // An abort leaves this writer to the running finish step
+                writeContext = writers.get(writerIndex);
+            }
+            if (writeContext != null) {
+                IcebergFileWriter writer = writeContext.getWriter();
+                long currentWritten = writer.getWrittenBytes();
+                CompletableFuture<?> blocked = writer.prepareCommit();
+                writtenBytes.addAndGet(writer.getWrittenBytes() - currentWritten);
+                memoryUsage += writeContext.updateMemoryUsage(writer.getMemoryUsage());
+                if (blocked != NOT_BLOCKED) {
+                    return blocked;
+                }
+                if (isAborted()) {
+                    throw new CancellationException("Page sink aborted");
+                }
+                closeWriter(writerIndex);
+            }
+            writerFinished();
+        }
+    }
+
+    private synchronized List<WriteContext> takeOpenWriters()
+    {
+        if (aborted) {
+            throw new CancellationException("Page sink aborted");
+        }
         List<WriteContext> openWriters = new ArrayList<>();
         for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
             WriteContext writeContext = writers.get(writerIndex);
@@ -318,26 +426,73 @@ public class IcebergPageSink
         writers.clear();
         activeWriters.clear();
         currentOpenWriters = 0;
+        return openWriters;
+    }
 
-        return writerCloser.finish(commitTasks, openWriters);
+    private synchronized void writerFinished()
+    {
+        nextWriterToFinish++;
+    }
+
+    private synchronized boolean isAborted()
+    {
+        return aborted;
+    }
+
+    // Ends a finish step. When the sink was aborted while the step ran, returns the open writers that the step still holds.
+    private synchronized Optional<List<WriteContext>> endFinishStep()
+    {
+        finishing = false;
+        if (!aborted) {
+            return Optional.empty();
+        }
+        return Optional.of(detachOpenWriters());
     }
 
     @Override
     public void abort()
     {
-        List<WriteContext> openWriters = new ArrayList<>();
-        for (int i = 0; i < writers.size(); i++) {
-            WriteContext writeContext = writers.get(i);
-            if (writeContext != null) {
-                writers.set(i, null);
-                openWriters.add(writeContext);
-            }
+        List<WriteContext> openWriters;
+        synchronized (this) {
+            aborted = true;
+            // A running finish step aborts the writer that it holds once it sees the abort
+            openWriters = detachOpenWriters();
         }
         writerCloser.abort(openWriters);
     }
 
-    private void writePage(Page page)
+    // Detaches the open writers, other than the sorted writer that a running finish step holds
+    @GuardedBy("this")
+    private List<WriteContext> detachOpenWriters()
     {
+        List<WriteContext> openWriters = new ArrayList<>();
+        for (int writerIndex = 0; writerIndex < writers.size(); writerIndex++) {
+            WriteContext writeContext = writers.get(writerIndex);
+            boolean heldByFinishStep = finishing && useSortedWriters() && writerIndex == nextWriterToFinish;
+            if (writeContext != null && !heldByFinishStep) {
+                writers.set(writerIndex, null);
+                openWriters.add(writeContext);
+            }
+        }
+        return openWriters;
+    }
+
+    // Aborts for a sink abort that has already returned, so the failure is logged as well as attached
+    private void abortAfterSinkAbort(List<WriteContext> openWriters, Throwable failure)
+    {
+        try {
+            writerCloser.abort(openWriters);
+        }
+        catch (RuntimeException abortFailure) {
+            LOG.warn(abortFailure, "Failed to roll back the writers of an aborted page sink");
+            failure.addSuppressed(abortFailure);
+        }
+    }
+
+    // Returns a future that completes when the writers of the page can take more rows
+    private CompletableFuture<?> writePage(Page page)
+    {
+        CompletableFuture<?> blocked = NOT_BLOCKED;
         fixedLengthChecks.forEach((channel, check) -> check.accept(page.getBlock(channel)));
 
         int[] writerIndexes = getWriterIndexes(page);
@@ -387,12 +542,15 @@ public class IcebergPageSink
             pageForWriter = transformGeometryColumnsForWrite(pageForWriter);
 
             writer.appendRows(pageForWriter);
+            blocked = allBlocked(blocked, writer.isBlocked());
 
             writtenBytes.addAndGet(writer.getWrittenBytes() - currentWritten);
             memoryUsage += writeContext.updateMemoryUsage(writer.getMemoryUsage());
             // Mark this writer as active (i.e. not idle)
             activeWriters.set(index, true);
         }
+
+        return blocked;
     }
 
     /**
@@ -611,7 +769,9 @@ public class IcebergPageSink
                         sortIndexPaths,
                         sortFields,
                         pageSorter,
-                        typeManager.getTypeOperators());
+                        typeManager.getTypeOperators(),
+                        localTempDirectory,
+                        diskSpaceManager);
                 writer = new WriteContext(sortedFileWriter, outputPath, partitionData);
             }
             else {
@@ -660,7 +820,9 @@ public class IcebergPageSink
     private void closeWriter(int writerIndex)
     {
         WriteContext writeContext = requireNonNull(writers.get(writerIndex), "writer is null");
-        writers.set(writerIndex, null);
+        synchronized (this) {
+            writers.set(writerIndex, null);
+        }
         currentOpenWriters--;
         memoryUsage += writeContext.updateMemoryUsage(0);
         commitTasks.add(writerCloser.closeSynchronously(writeContext));

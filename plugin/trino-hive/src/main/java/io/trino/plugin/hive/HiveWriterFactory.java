@@ -42,11 +42,13 @@ import io.trino.spi.PageSorter;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -136,6 +138,7 @@ public class HiveWriterFactory
     private final DataSize sortBufferSize;
     private final int maxOpenSortFiles;
     private final Optional<SortedWriteStagingDirectory> sortedWriteStagingDirectory;
+    private final DiskSpaceManager diskSpaceManager;
     private final InsertExistingPartitionsBehavior insertExistingPartitionsBehavior;
 
     private final ConnectorSession session;
@@ -168,7 +171,8 @@ public class HiveWriterFactory
             ConnectorSession session,
             HiveWriterStats hiveWriterStats,
             boolean sortedWritingTempStagingPathEnabled,
-            String sortedWritingTempStagingPath)
+            String sortedWritingTempStagingPath,
+            DiskSpaceManager diskSpaceManager)
     {
         this.fileWriterFactories = ImmutableSet.copyOf(requireNonNull(fileWriterFactories, "fileWriterFactories is null"));
         this.fileSystem = fileSystemFactory.create(session);
@@ -191,6 +195,7 @@ public class HiveWriterFactory
         this.sortBufferSize = requireNonNull(sortBufferSize, "sortBufferSize is null");
         this.maxOpenSortFiles = maxOpenSortFiles;
         requireNonNull(sortedWritingTempStagingPath, "sortedWritingTempStagingPath is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.insertExistingPartitionsBehavior = getInsertExistingPartitionsBehavior(session);
 
         // divide input columns into partition and data columns
@@ -491,10 +496,12 @@ public class HiveWriterFactory
 
         if (!sortedBy.isEmpty()) {
             TrinoFileSystem tempFileSystem = fileSystem;
+            Optional<Path> localTempDirectory = Optional.empty();
             Location tempFilePath;
             if (sortedWriteStagingDirectory.isPresent()) {
                 SortedWriteStagingDirectory stagingDirectory = sortedWriteStagingDirectory.get();
                 tempFileSystem = stagingDirectory.fileSystem();
+                localTempDirectory = stagingDirectory.localPath();
                 tempFilePath = stagingDirectory.location().appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
             }
             else {
@@ -532,7 +539,9 @@ public class HiveWriterFactory
                     sortOrders,
                     pageSorter,
                     typeManager.getTypeOperators(),
-                    ImmutableList.of());
+                    ImmutableList.of(),
+                    localTempDirectory,
+                    diskSpaceManager);
         }
 
         return new HiveWriter(
@@ -572,7 +581,9 @@ public class HiveWriterFactory
                 sortOrders,
                 pageSorter,
                 typeManager.getTypeOperators(),
-                ImmutableList.of());
+                ImmutableList.of(),
+                Optional.empty(),
+                diskSpaceManager);
     }
 
     private void validateSchema(Optional<String> partitionName, Map<String, String> schema)

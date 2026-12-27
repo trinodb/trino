@@ -19,7 +19,14 @@ import com.google.common.collect.ImmutableSet;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.json.JsonCodec;
 import io.airlift.slice.Slice;
+import io.airlift.testing.TestingTicker;
 import io.airlift.units.DataSize;
+import io.trino.disk.ControlledDiskSpaceManager;
+import io.trino.disk.LocalDiskSpaceManager;
+import io.trino.disk.RecordingDiskSpaceManager;
+import io.trino.disk.RecordingDiskSpaceManager.Event;
+import io.trino.disk.TestingDiskDevice;
+import io.trino.disk.TestingReclaimableDiskCache;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
@@ -42,6 +49,8 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.disk.DiskSpaceCacheAccount;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.TypeOperators;
 import io.trino.testing.TestingConnectorSession;
 import org.apache.iceberg.LocationProviders;
@@ -53,7 +62,11 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.io.TempDir;
 
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -70,11 +83,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.IntFunction;
+import java.util.stream.Stream;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.disk.RecordingDiskSpaceManager.Event.CLOSE;
+import static io.trino.disk.RecordingDiskSpaceManager.Event.WRITE;
 import static io.trino.operator.FlatSortPageSorter.createTestingPageSorter;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_WRITER_CLOSE_ERROR;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
@@ -82,6 +99,7 @@ import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergTestUtils.SESSION;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static java.util.concurrent.CompletableFuture.runAsync;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -106,11 +124,13 @@ final class TestIcebergPageSink
             new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())));
     private static final PageSorter PAGE_SORTER = createTestingPageSorter();
     private final ExecutorService executor = newCachedThreadPool(daemonThreadsNamed("test-iceberg-sink-%s"));
+    private final ExecutorService commitExecutor = newCachedThreadPool(daemonThreadsNamed("test-iceberg-commit-%s"));
 
     @AfterAll
     void tearDown()
     {
         executor.shutdownNow();
+        commitExecutor.shutdownNow();
     }
 
     @Test
@@ -181,6 +201,290 @@ final class TestIcebergPageSink
         assertThat(finishFuture.get(5, SECONDS)).hasSize(1);
         assertThat(commitThread.get()).isSameAs(driverThread);
         assertThat(asyncSubmissions.get()).isZero();
+    }
+
+    @Test
+    void testAppendPageBlocksWhileSortedWriterWaitsForDiskSpace(@TempDir Path stagingDirectory)
+    {
+        long diskBytes = DataSize.of(64, MEGABYTE).toBytes();
+        TestingDiskDevice device = new TestingDiskDevice(diskBytes);
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(device, diskBytes);
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> device, new TestingTicker());
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 0, () -> {}));
+        List<TrinoSortField> sortFields = ImmutableList.of(new TrinoSortField(2, "identity", SortOrder.ASC_NULLS_FIRST));
+        try (DiskSpaceCacheAccount _ = diskSpaceManager.createCacheAccount("cache", stagingDirectory, diskBytes, cache)) {
+            IcebergPageSink sink = createPageSink(
+                    PartitionSpec.unpartitioned(),
+                    factory,
+                    DataSize.of(100, MEGABYTE),
+                    sortFields,
+                    executor,
+                    SESSION,
+                    PARQUET,
+                    DataSize.of(1, BYTE),
+                    Optional.of(stagingDirectory.toString()),
+                    diskSpaceManager);
+
+            CompletableFuture<?> blocked = sink.appendPage(page(new long[] {1, 2}));
+            assertThat(blocked).isNotDone();
+            assertThat(cache.pendingReclaims()).isEqualTo(1);
+
+            cache.completeReclaims();
+            assertThat(blocked).isCompleted();
+            sink.abort();
+        }
+    }
+
+    @Test
+    void testFinishWaitsForSortedWriterDiskSpace(@TempDir Path stagingDirectory)
+    {
+        long diskBytes = DataSize.of(64, MEGABYTE).toBytes();
+        TestingDiskDevice device = new TestingDiskDevice(diskBytes);
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(device, diskBytes);
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> device, new TestingTicker());
+        AtomicReference<String> commitThreadName = new AtomicReference<>();
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 0, () -> commitThreadName.set(Thread.currentThread().getName())));
+        List<TrinoSortField> sortFields = ImmutableList.of(new TrinoSortField(2, "identity", SortOrder.ASC_NULLS_FIRST));
+        try (DiskSpaceCacheAccount _ = diskSpaceManager.createCacheAccount("cache", stagingDirectory, diskBytes, cache)) {
+            IcebergPageSink sink = createPageSink(
+                    SCHEMA,
+                    PartitionSpec.unpartitioned(),
+                    factory,
+                    DataSize.of(100, MEGABYTE),
+                    sortFields,
+                    executor,
+                    commitExecutor,
+                    SESSION,
+                    PARQUET,
+                    DataSize.of(1, BYTE),
+                    Optional.of(stagingDirectory.toString()),
+                    diskSpaceManager);
+
+            assertThat(sink.appendPage(page(new long[] {1, 2}))).isNotDone();
+            cache.completeReclaims();
+            assertThat(sink.appendPage(page(new long[] {3, 4}))).isNotDone();
+
+            CompletableFuture<Collection<Slice>> finished = sink.finish();
+            assertThat(finished).isNotDone();
+
+            cache.completeReclaims();
+            assertThat(finished).succeedsWithin(5, SECONDS)
+                    .satisfies(fragments -> assertThat(fragments).hasSize(1));
+            assertThat(commitThreadName.get()).startsWith("test-iceberg-commit");
+            // One merged append and the commit footer
+            assertThat(sink.getCompletedBytes()).isEqualTo(550);
+        }
+    }
+
+    @Test
+    void testFinishClosesOneSortedWriterAtATime(@TempDir Path stagingDirectory)
+    {
+        RecordingDiskSpaceManager diskSpaceManager = new RecordingDiskSpaceManager();
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 0, () -> {}));
+        List<TrinoSortField> sortFields = ImmutableList.of(new TrinoSortField(2, "identity", SortOrder.ASC_NULLS_FIRST));
+        IcebergPageSink sink = createPageSink(
+                PARTITIONED_SPEC,
+                factory,
+                DataSize.of(100, MEGABYTE),
+                sortFields,
+                executor,
+                SESSION,
+                PARQUET,
+                DataSize.of(1, BYTE),
+                Optional.of(stagingDirectory.toString()),
+                diskSpaceManager);
+        sink.appendPage(page(new long[] {1, 1, 2, 2}));
+        sink.appendPage(page(new long[] {1, 1, 2, 2}));
+        assertThat(sink.finish()).succeedsWithin(5, SECONDS)
+                .satisfies(fragments -> assertThat(fragments).hasSize(2));
+
+        // The second writer writes its last temp file after the first writer released its disk space
+        List<Event> events = diskSpaceManager.events();
+        assertThat(events.subList(events.indexOf(CLOSE) + 1, events.size()))
+                .startsWith(WRITE)
+                .containsOnlyOnce(CLOSE)
+                .endsWith(CLOSE);
+    }
+
+    @Test
+    void testAbortWhileFinishWaitsForSortedWriterDiskSpace(@TempDir Path stagingDirectory)
+    {
+        long diskBytes = DataSize.of(64, MEGABYTE).toBytes();
+        TestingDiskDevice device = new TestingDiskDevice(diskBytes);
+        TestingReclaimableDiskCache cache = new TestingReclaimableDiskCache(device, diskBytes);
+        LocalDiskSpaceManager diskSpaceManager = new LocalDiskSpaceManager(_ -> device, new TestingTicker());
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 0, () -> {}));
+        List<TrinoSortField> sortFields = ImmutableList.of(new TrinoSortField(2, "identity", SortOrder.ASC_NULLS_FIRST));
+        try (DiskSpaceCacheAccount _ = diskSpaceManager.createCacheAccount("cache", stagingDirectory, diskBytes, cache)) {
+            IcebergPageSink sink = createPageSink(
+                    PartitionSpec.unpartitioned(),
+                    factory,
+                    DataSize.of(100, MEGABYTE),
+                    sortFields,
+                    executor,
+                    SESSION,
+                    PARQUET,
+                    DataSize.of(1, BYTE),
+                    Optional.of(stagingDirectory.toString()),
+                    diskSpaceManager);
+
+            assertThat(sink.appendPage(page(new long[] {1, 2}))).isNotDone();
+            cache.completeReclaims();
+            assertThat(sink.appendPage(page(new long[] {3, 4}))).isNotDone();
+
+            CompletableFuture<Collection<Slice>> finished = sink.finish();
+            assertThat(finished).isNotDone();
+
+            sink.abort();
+            assertThat(finished).failsWithin(5, SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(CancellationException.class);
+            assertThat(factory.writers.getFirst().writerRollbacks).hasValue(1);
+        }
+    }
+
+    // Abort during a sorted writer commit that resumed after a disk space wait
+    @Test
+    void testAbortDuringResumedSortedWriterCommit(@TempDir Path stagingDirectory)
+            throws Exception
+    {
+        ControlledDiskSpaceManager diskSpaceManager = new ControlledDiskSpaceManager();
+        CountDownLatch commitStarted = new CountDownLatch(1);
+        CountDownLatch releaseCommit = new CountDownLatch(1);
+        AtomicReference<String> commitThreadName = new AtomicReference<>();
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 0, () -> {
+            commitThreadName.set(Thread.currentThread().getName());
+            commitStarted.countDown();
+            assertThat(awaitUninterruptibly(releaseCommit, 5, SECONDS)).isTrue();
+        }));
+        List<TrinoSortField> sortFields = ImmutableList.of(new TrinoSortField(2, "identity", SortOrder.ASC_NULLS_FIRST));
+        IcebergPageSink sink = createPageSink(
+                SCHEMA,
+                PARTITIONED_SPEC,
+                factory,
+                DataSize.of(100, MEGABYTE),
+                sortFields,
+                executor,
+                commitExecutor,
+                SESSION,
+                PARQUET,
+                DataSize.of(1, BYTE),
+                Optional.of(stagingDirectory.toString()),
+                diskSpaceManager);
+        try {
+            CompletableFuture<?> blocked = sink.appendPage(page(new long[] {1, 1, 2, 2}));
+            diskSpaceManager.grantReservations();
+            assertThat(blocked).isCompleted();
+            assertThat(sink.appendPage(page(new long[] {1, 1, 2, 2}))).isNotDone();
+            assertThat(factory.writers).hasSize(2);
+            FakeWriter committingWriter = factory.writers.get(0);
+            FakeWriter untouchedWriter = factory.writers.get(1);
+
+            CompletableFuture<Collection<Slice>> finished = sink.finish();
+            assertThat(finished).isNotDone();
+            diskSpaceManager.grantReservations();
+            assertThat(commitStarted.await(5, SECONDS)).isTrue();
+            assertThat(commitThreadName.get()).startsWith("test-iceberg-commit");
+            assertThat(committingWriter.commitCalled).isTrue();
+
+            // The abort returns and rolls back the untouched writer while the first writer commits
+            assertThat(runAsync(sink::abort, executor)).succeedsWithin(5, SECONDS);
+            assertThat(untouchedWriter.writerRollbacks).hasValue(1);
+            assertThat(committingWriter.writerRollbacks).hasValue(0);
+            assertThat(committingWriter.committedRollbacks).hasValue(0);
+            assertThat(finished).isNotDone();
+
+            releaseCommit.countDown();
+            assertThat(finished).failsWithin(5, SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(CancellationException.class);
+            // The committed sorting writer rolls back through its own action, which only removes temporary files
+            assertThat(committingWriter.writerRollbacks).hasValue(0);
+            assertThat(untouchedWriter.commitCalled).isFalse();
+            assertThat(untouchedWriter.writerRollbacks).hasValue(1);
+            assertThat(untouchedWriter.committedRollbacks).hasValue(0);
+        }
+        finally {
+            diskSpaceManager.grantReservations();
+            releaseCommit.countDown();
+        }
+    }
+
+    // Abort during a sorted writer flush that resumed after a disk space wait
+    @Test
+    void testAbortDuringResumedSortedWriterFlush(@TempDir Path stagingDirectory)
+            throws Exception
+    {
+        ControlledDiskSpaceManager diskSpaceManager = new ControlledDiskSpaceManager();
+        CountDownLatch flushStarted = new CountDownLatch(1);
+        CountDownLatch releaseFlush = new CountDownLatch(1);
+        AtomicReference<String> flushThreadName = new AtomicReference<>();
+        FakeWriterFactory factory = new FakeWriterFactory(_ -> new FakeWriter(500, 250, 50, 0, () -> {}));
+        List<TrinoSortField> sortFields = ImmutableList.of(new TrinoSortField(2, "identity", SortOrder.ASC_NULLS_FIRST));
+        IcebergPageSink sink = createPageSink(
+                SCHEMA,
+                PARTITIONED_SPEC,
+                factory,
+                DataSize.of(100, MEGABYTE),
+                sortFields,
+                executor,
+                commitExecutor,
+                SESSION,
+                PARQUET,
+                DataSize.of(1, BYTE),
+                Optional.of(stagingDirectory.toString()),
+                diskSpaceManager);
+        try {
+            CompletableFuture<?> blocked = sink.appendPage(page(new long[] {1, 1, 2, 2}));
+            diskSpaceManager.grantReservations();
+            assertThat(blocked).isCompleted();
+            assertThat(sink.appendPage(page(new long[] {1, 1, 2, 2}))).isNotDone();
+            assertThat(factory.writers).hasSize(2);
+            FakeWriter flushingWriter = factory.writers.get(0);
+            FakeWriter untouchedWriter = factory.writers.get(1);
+
+            CompletableFuture<Collection<Slice>> finished = sink.finish();
+            assertThat(finished).isNotDone();
+            diskSpaceManager.onWrittenBytesAdded(_ -> {
+                if (flushThreadName.compareAndSet(null, Thread.currentThread().getName())) {
+                    flushStarted.countDown();
+                    assertThat(awaitUninterruptibly(releaseFlush, 5, SECONDS)).isTrue();
+                }
+            });
+            diskSpaceManager.grantReservations();
+            assertThat(flushStarted.await(5, SECONDS)).isTrue();
+            assertThat(flushThreadName.get()).startsWith("test-iceberg-commit");
+
+            // The abort returns and rolls back the untouched writer while the first writer flushes
+            assertThat(runAsync(sink::abort, executor)).succeedsWithin(5, SECONDS);
+            assertThat(untouchedWriter.writerRollbacks).hasValue(1);
+            assertThat(flushingWriter.writerRollbacks).hasValue(0);
+            assertThat(countFiles(stagingDirectory)).isPositive();
+            assertThat(finished).isNotDone();
+
+            releaseFlush.countDown();
+            assertThat(finished).failsWithin(5, SECONDS)
+                    .withThrowableOfType(ExecutionException.class)
+                    .withCauseInstanceOf(CancellationException.class);
+            assertThat(flushingWriter.commitCalled).isFalse();
+            assertThat(flushingWriter.writerRollbacks).hasValue(1);
+            assertThat(untouchedWriter.commitCalled).isFalse();
+            assertThat(untouchedWriter.writerRollbacks).hasValue(1);
+            assertThat(diskSpaceManager.accounts()).allSatisfy(account -> assertThat(account.closeCount()).isEqualTo(1));
+            assertThat(countFiles(stagingDirectory)).isZero();
+        }
+        finally {
+            diskSpaceManager.grantReservations();
+            releaseFlush.countDown();
+        }
+    }
+
+    private static long countFiles(Path directory)
+            throws IOException
+    {
+        try (Stream<Path> files = Files.walk(directory)) {
+            return files.filter(Files::isRegularFile).count();
+        }
     }
 
     @Test
@@ -494,9 +798,8 @@ final class TestIcebergPageSink
 
         CompletableFuture<Collection<Slice>> finishFuture = sink.finish();
         assertThatThrownBy(() -> finishFuture.get(5, SECONDS))
-                .isInstanceOf(ExecutionException.class)
-                .hasCauseInstanceOf(CancellationException.class)
-                .hasMessageContaining("Page sink aborted");
+                .isInstanceOf(CancellationException.class)
+                .hasRootCauseMessage("Page sink aborted");
     }
 
     private static IcebergPageSink createPageSink(
@@ -531,6 +834,50 @@ final class TestIcebergPageSink
             ConnectorSession session,
             IcebergFileFormat fileFormat)
     {
+        return createPageSink(schema, spec, writerFactory, targetMaxFileSize, sortFields, writerCloseExecutor, writerCloseExecutor, session, fileFormat, DataSize.of(16, MEGABYTE), Optional.empty(), DiskSpaceManager.NO_OP);
+    }
+
+    private static IcebergPageSink createPageSink(
+            PartitionSpec spec,
+            IcebergFileWriterFactory writerFactory,
+            DataSize targetMaxFileSize,
+            List<TrinoSortField> sortFields,
+            Executor writerCloseExecutor,
+            ConnectorSession session,
+            IcebergFileFormat fileFormat,
+            DataSize sortingFileWriterBufferSize,
+            Optional<String> sortedWritingLocalStagingPath,
+            DiskSpaceManager diskSpaceManager)
+    {
+        return createPageSink(
+                SCHEMA,
+                spec,
+                writerFactory,
+                targetMaxFileSize,
+                sortFields,
+                writerCloseExecutor,
+                writerCloseExecutor,
+                session,
+                fileFormat,
+                sortingFileWriterBufferSize,
+                sortedWritingLocalStagingPath,
+                diskSpaceManager);
+    }
+
+    private static IcebergPageSink createPageSink(
+            Schema schema,
+            PartitionSpec spec,
+            IcebergFileWriterFactory writerFactory,
+            DataSize targetMaxFileSize,
+            List<TrinoSortField> sortFields,
+            Executor writerCloseExecutor,
+            Executor writerCommitExecutor,
+            ConnectorSession session,
+            IcebergFileFormat fileFormat,
+            DataSize sortingFileWriterBufferSize,
+            Optional<String> sortedWritingLocalStagingPath,
+            DiskSpaceManager diskSpaceManager)
+    {
         return new IcebergPageSink(
                 schema,
                 spec,
@@ -548,12 +895,14 @@ final class TestIcebergPageSink
                 sortFields,
                 sortFields.isEmpty() ? 0 : 1,
                 targetMaxFileSize,
-                DataSize.of(16, MEGABYTE),
+                sortingFileWriterBufferSize,
                 10,
-                Optional.empty(),
+                sortedWritingLocalStagingPath,
                 TESTING_TYPE_MANAGER,
                 PAGE_SORTER,
-                writerCloseExecutor);
+                diskSpaceManager,
+                writerCloseExecutor,
+                writerCommitExecutor);
     }
 
     private static Page page(long[] parts)

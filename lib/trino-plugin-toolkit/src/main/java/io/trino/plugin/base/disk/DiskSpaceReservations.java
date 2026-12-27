@@ -34,7 +34,10 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 /**
  * Bounded waits for disk space reservations.
  * <p>
- * Spill waits here on a spill thread.
+ * Spill waits here on a spill thread. A sorted write waits here on a driver thread when it closes
+ * an idle writer, rotates a file, flushes a sort buffer that a merge sink filled,
+ * or flushes a sort buffer whose reservation was refused ahead of the flush.
+ * Page sinks report every other sorted write reservation through the future of {@code appendPage} or {@code finish}.
  */
 public final class DiskSpaceReservations
 {
@@ -59,7 +62,8 @@ public final class DiskSpaceReservations
     public static Outcome awaitReservation(DiskSpaceReservationAccount account, long bytes, CompletableFuture<Boolean> reservation, Duration timeout)
             throws IOException
     {
-        // TODO: spillers should wait on the reservation without blocking a thread
+        // TODO: spillers, idle writer closes, file rotations, merge sinks and sort buffer flushes whose early reservation
+        //  was refused should wait on the reservation without blocking a thread
         try {
             if (reservation.get(timeout.toMillis(), MILLISECONDS)) {
                 return Outcome.GRANTED;

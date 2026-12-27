@@ -39,6 +39,7 @@ public class HiveExecutorModule
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForHiveMetadata.class));
         closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForHiveSplitManager.class));
         closingBinder(binder).registerExecutor(Key.get(ScheduledExecutorService.class, ForHiveTransactionHeartbeats.class));
+        closingBinder(binder).registerExecutor(Key.get(ExecutorService.class, ForHiveWriterCommit.class));
     }
 
     @Provides
@@ -61,6 +62,15 @@ public class HiveExecutorModule
     public ExecutorService createSplitSourceExecutor(CatalogName catalogName)
     {
         return newCachedThreadPool(daemonThreadsNamed("hive-split-source-" + catalogName + "-%s"));
+    }
+
+    @Provides
+    @Singleton
+    @ForHiveWriterCommit
+    public ExecutorService createWriterCommitExecutor(CatalogName catalogName)
+    {
+        // Sorted writers that waited for disk space merge and commit here; HivePageSinkProvider bounds the parallelism with BoundedExecutor
+        return newCachedThreadPool(daemonThreadsNamed("hive-writer-commit-" + catalogName + "-%s"));
     }
 
     @Provides

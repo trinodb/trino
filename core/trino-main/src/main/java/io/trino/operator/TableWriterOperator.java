@@ -399,6 +399,10 @@ public class TableWriterOperator
 
     private void tryClosingIdleWriters()
     {
+        if (state != State.RUNNING) {
+            // finish commits every writer
+            return;
+        }
         long physicalWrittenDataSize = getTaskContext().getPhysicalWrittenDataSize();
         OptionalInt writerCount = getTaskContext().getMaxWriterCount();
         if (writerCount.isEmpty() || physicalWrittenDataSize - lastPhysicalWrittenDataSize <= idleWriterMinDataSizeThreshold.toBytes() * writerCount.orElseThrow()) {
