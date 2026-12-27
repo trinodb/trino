@@ -38,6 +38,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.Multimaps.asMap;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.TABLE_IS_TRANSACTIONAL;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.TABLE_TRANSACTIONAL_PROPERTIES;
+import static io.trino.plugin.hive.fs.HiveFileIterator.isHiddenOrWithinHiddenParentDirectory;
 import static java.lang.Integer.parseInt;
 import static java.lang.Long.parseLong;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -313,8 +314,7 @@ public final class AcidTables
         FileIterator iterator = fileSystem.listFiles(directory);
         while (iterator.hasNext()) {
             FileEntry file = iterator.next();
-            String path = file.location().path();
-            if (!path.contains("/_") && !path.contains("/.")) {
+            if (!isHiddenOrWithinHiddenParentDirectory(file.location(), directory)) {
                 files.add(file);
             }
         }

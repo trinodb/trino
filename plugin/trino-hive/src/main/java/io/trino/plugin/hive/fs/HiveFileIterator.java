@@ -89,13 +89,18 @@ public class HiveFileIterator
         return containsHiddenPathPartAfterIndex(path, lastSeparator + 1);
     }
 
-    @VisibleForTesting
-    static boolean isHiddenOrWithinHiddenParentDirectory(Location path, Location rootLocation)
+    public static boolean isHiddenOrWithinHiddenParentDirectory(Location path, Location rootLocation)
     {
+        requireNonNull(path, "path is null");
+        requireNonNull(rootLocation, "rootLocation is null");
         String pathString = path.toString();
         String prefix = rootLocation.toString();
         checkArgument(pathString.startsWith(prefix), "path %s does not start with prefix %s", pathString, prefix);
-        return containsHiddenPathPartAfterIndex(pathString, prefix.endsWith("/") ? prefix.length() : prefix.length() + 1);
+        if (prefix.endsWith("/")) {
+            return containsHiddenPathPartAfterIndex(pathString, prefix.length());
+        }
+        checkArgument(pathString.length() == prefix.length() || pathString.charAt(prefix.length()) == '/', "path %s is not within %s", pathString, prefix);
+        return containsHiddenPathPartAfterIndex(pathString, prefix.length() + 1);
     }
 
     @VisibleForTesting

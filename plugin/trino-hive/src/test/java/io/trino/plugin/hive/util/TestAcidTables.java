@@ -478,6 +478,42 @@ public class TestAcidTables
         assertThat(deltas.get(1).path()).isEqualTo("memory:///tbl/part1/delete_delta_029_029");
     }
 
+    @Test
+    public void testHiddenLookingParentDirectories()
+            throws IOException
+    {
+        // Only path parts below the listed directory decide whether a file is hidden
+        TrinoFileSystem fileSystem = new MemoryFileSystem();
+        createFile(fileSystem, "memory:///_db/.tbl/part1/base_5/bucket_0", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/base_5/_orc_acid_version", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/delta_006_006/bucket_0", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/delta_006_006/_orc_acid_version", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/delete_delta_007_007/bucket_0", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/delete_delta_007_007/_orc_acid_version", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/_tmp/delta_008_008/bucket_0", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/.hive-staging_1/delta_009_009/bucket_0", FAKE_DATA);
+        createFile(fileSystem, "memory:///_db/.tbl/part1/subdir/_SUCCESS", FAKE_DATA);
+
+        AcidState state = getAcidState(
+                fileSystem,
+                Location.of("memory:///_db/.tbl/part1"),
+                new ValidWriteIdList("tbl:100:%d:".formatted(Long.MAX_VALUE)));
+
+        assertThat(state.baseDirectory()).contains(Location.of("memory:///_db/.tbl/part1/base_5"));
+        assertThat(state.baseFiles()).hasSize(1);
+        assertThat(state.baseFiles().get(0).location()).isEqualTo(Location.of("memory:///_db/.tbl/part1/base_5/bucket_0"));
+        assertThat(state.originalFiles()).isEmpty();
+
+        List<ParsedDelta> deltas = state.deltas();
+        assertThat(deltas).hasSize(2);
+        assertThat(deltas.get(0).path()).isEqualTo("memory:///_db/.tbl/part1/delta_006_006");
+        assertThat(deltas.get(0).files()).hasSize(1);
+        assertThat(deltas.get(0).files().get(0).location()).isEqualTo(Location.of("memory:///_db/.tbl/part1/delta_006_006/bucket_0"));
+        assertThat(deltas.get(1).path()).isEqualTo("memory:///_db/.tbl/part1/delete_delta_007_007");
+        assertThat(deltas.get(1).files()).hasSize(1);
+        assertThat(deltas.get(1).files().get(0).location()).isEqualTo(Location.of("memory:///_db/.tbl/part1/delete_delta_007_007/bucket_0"));
+    }
+
     private static void createFile(TrinoFileSystem fileSystem, String location, byte[] data)
             throws IOException
     {
