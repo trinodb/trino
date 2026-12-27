@@ -31,6 +31,7 @@ import io.trino.parquet.Field;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
 import io.trino.parquet.crypto.FileDecryptionProperties;
@@ -129,6 +130,9 @@ public class ParquetPageSourceFactory
             HiveColumnHandle.ColumnType.SYNTHESIZED,
             Optional.empty());
 
+    // These file systems do not have the latency of object storage which prefetch hides. Also, prefetches are interrupted when they are not needed,
+    // and interrupting an HDFS short-circuit read can close a file channel that is shared with other readers.
+    private static final Set<String> SCHEMES_WITHOUT_PREFETCH = ImmutableSet.of("local", "file", "memory", "hdfs", "viewfs");
     private static final Set<String> PARQUET_SERDE_CLASS_NAMES = ImmutableSet.<String>builder()
             .add(PARQUET_HIVE_SERDE_CLASS)
             .add("parquet.hive.serde.ParquetHiveSerDe")
@@ -320,8 +324,25 @@ public class ParquetPageSourceFactory
             FileFormatDataSourceStats stats)
             throws IOException
     {
+        return createDataSource(inputFile, estimatedFileSize, options, memoryContext, stats, Optional.empty());
+    }
+
+    /**
+     * @param prefetchLimiter used when the options enable prefetch, unless the file is small or is not in object storage
+     */
+    public static ParquetDataSource createDataSource(
+            TrinoInputFile inputFile,
+            OptionalLong estimatedFileSize,
+            ParquetReaderOptions options,
+            AggregatedMemoryContext memoryContext,
+            FileFormatDataSourceStats stats,
+            Optional<ParquetPrefetchLimiter> prefetchLimiter)
+            throws IOException
+    {
         if (estimatedFileSize.isEmpty() || estimatedFileSize.orElseThrow() > options.getSmallFileThreshold().toBytes()) {
-            return new TrinoParquetDataSource(inputFile, options, stats);
+            // A location without a scheme is a legacy HDFS location
+            boolean objectStorage = inputFile.location().scheme().filter(scheme -> !SCHEMES_WITHOUT_PREFETCH.contains(scheme)).isPresent();
+            return new TrinoParquetDataSource(inputFile, options, stats, objectStorage ? prefetchLimiter : Optional.empty());
         }
         return new MemoryParquetDataSource(inputFile, memoryContext, stats);
     }

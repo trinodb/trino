@@ -114,6 +114,8 @@ public class IcebergConfig
     private boolean bucketExecutionEnabled = true;
     private ParquetFooterCacheType parquetFooterCacheType = NONE;
     private DataSize parquetFooterCacheMemoryMaxSize = DataSize.of(10, MEGABYTE);
+    private boolean parquetPrefetchEnabled;
+    private DataSize parquetPrefetchMaxSize = DataSize.of(32, MEGABYTE);
     private int domainCompactionThreshold = 1000;
 
     public CatalogType getCatalogType()
@@ -774,6 +776,34 @@ public class IcebergConfig
     public IcebergConfig setParquetFooterCacheMemoryMaxSize(DataSize parquetFooterCacheMemoryMaxSize)
     {
         this.parquetFooterCacheMemoryMaxSize = parquetFooterCacheMemoryMaxSize;
+        return this;
+    }
+
+    public boolean isParquetPrefetchEnabled()
+    {
+        return parquetPrefetchEnabled;
+    }
+
+    @Config("iceberg.parquet-prefetch.enabled")
+    @ConfigDescription("Read Parquet column data from object storage ahead of its use")
+    public IcebergConfig setParquetPrefetchEnabled(boolean parquetPrefetchEnabled)
+    {
+        this.parquetPrefetchEnabled = parquetPrefetchEnabled;
+        return this;
+    }
+
+    @NotNull
+    @MinDataSize("0B")
+    public DataSize getParquetPrefetchMaxSize()
+    {
+        return parquetPrefetchMaxSize;
+    }
+
+    @Config("iceberg.parquet-prefetch.max-size")
+    @ConfigDescription("Maximum size of the Parquet column data read ahead of its use for a file")
+    public IcebergConfig setParquetPrefetchMaxSize(DataSize parquetPrefetchMaxSize)
+    {
+        this.parquetPrefetchMaxSize = parquetPrefetchMaxSize;
         return this;
     }
 

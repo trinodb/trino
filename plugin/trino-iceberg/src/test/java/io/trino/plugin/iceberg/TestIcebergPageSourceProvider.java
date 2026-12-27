@@ -19,14 +19,21 @@ import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
+import io.trino.filesystem.ForwardingTrinoFileSystem;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.hdfs.HdfsFileSystemFactory;
 import io.trino.filesystem.local.LocalInputFile;
+import io.trino.filesystem.memory.MemoryFileSystemFactory;
+import io.trino.filesystem.memory.MemoryInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.cache.MemoryParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
@@ -35,6 +42,7 @@ import io.trino.parquet.reader.ChunkedInputStream;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
@@ -46,10 +54,12 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.metrics.Metric;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
@@ -64,6 +74,7 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.avro.DataWriter;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.mapping.MappingUtil;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -84,10 +95,12 @@ import static io.airlift.units.DataSize.Unit.BYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.parquet.AbstractParquetDataSource.PREFETCHED_BYTES;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.PARQUET_PREFETCH_ENABLED;
 import static io.trino.plugin.iceberg.IcebergTestUtils.ENCRYPTION_MANAGER_FACTORY;
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -287,6 +300,68 @@ class TestIcebergPageSourceProvider
     }
 
     @Test
+    void testParquetPrefetch()
+            throws IOException
+    {
+        Location remoteFile = Location.of("s3://bucket/data.parquet");
+        assertThat(readParquetFileMetrics(remoteFile, ImmutableMap.of())).doesNotContainKey(PREFETCHED_BYTES);
+        assertThat(readParquetFileMetrics(remoteFile, ImmutableMap.of(PARQUET_PREFETCH_ENABLED, true)))
+                .hasEntrySatisfying(PREFETCHED_BYTES, bytes -> assertThat(((LongCount) bytes).getTotal()).isPositive());
+        // only reads from object storage are prefetched, and a location without a scheme is in HDFS
+        for (String location : ImmutableList.of("local:///data.parquet", "hdfs://namenode/data.parquet", "/data.parquet")) {
+            assertThat(readParquetFileMetrics(Location.of(location), ImmutableMap.of(PARQUET_PREFETCH_ENABLED, true))).doesNotContainKey(PREFETCHED_BYTES);
+        }
+    }
+
+    private static Map<String, Metric<?>> readParquetFileMetrics(Location location, Map<String, Object> sessionProperties)
+            throws IOException
+    {
+        ColumnIdentity regionkeyIdentity = new ColumnIdentity(1, "regionkey", PRIMITIVE, ImmutableList.of());
+        IcebergColumnHandle regionkeyHandle = IcebergColumnHandle.optional(regionkeyIdentity).columnType(BIGINT).build();
+        Schema tableSchema = new Schema(optional(regionkeyIdentity.getId(), "regionkey", Types.LongType.get()));
+        Slice data = writeParquetFile(ParquetWriterOptions.builder().build(), ImmutableList.of(BIGINT), ImmutableList.of("regionkey"), ImmutableList.of(new Page(createBigintBlock(1L, 2L, 3L))));
+
+        TrinoFileSystemFactory fileSystemFactory = identity -> new ForwardingTrinoFileSystem(new MemoryFileSystemFactory().create(identity))
+        {
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length)
+            {
+                return new MemoryInputFile(location, data);
+            }
+        };
+        ConnectorSession session = createSession(ImmutableMap.<String, Object>builder()
+                .put("parquet_small_file_threshold", "0B")
+                .putAll(sessionProperties)
+                .buildOrThrow());
+        try (ConnectorPageSource pageSource = createPageSourceProvider(fileSystemFactory, MemoryContext.NO_LIMIT).createPageSource(
+                session,
+                ImmutableList.of(regionkeyHandle),
+                tableSchema,
+                PartitionSpec.unpartitioned(),
+                new PartitionData(new Object[] {}),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                TupleDomain.all(),
+                TupleDomain.all(),
+                location.toString(),
+                0,
+                data.length(),
+                data.length(),
+                3, // fileRecordCount
+                PARQUET,
+                new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                OptionalLong.of(0), // dataSequenceNumber
+                OptionalLong.empty(),
+                Optional.of(MappingUtil.create(tableSchema)), // the file has no field ids
+                newSimpleAggregatedMemoryContext(),
+                Optional.empty())) {
+            Page page = pageSource.getNextSourcePage().getPage();
+            assertThat(BIGINT.getLong(page.getBlock(0), 0)).isEqualTo(1L);
+            return pageSource.getMetrics().getMetrics();
+        }
+    }
+
+    @Test
     void testParquetFooterCacheMissAndHit()
             throws IOException
     {
@@ -389,6 +464,11 @@ class TestIcebergPageSourceProvider
 
     private static TestingConnectorSession createSession()
     {
+        return createSession(ImmutableMap.of());
+    }
+
+    private static TestingConnectorSession createSession(Map<String, Object> propertyValues)
+    {
         return TestingConnectorSession.builder()
                 .setPropertyMetadata(new IcebergSessionProperties(
                         new IcebergConfig(),
@@ -397,14 +477,20 @@ class TestIcebergPageSourceProvider
                         new OrcWriterConfig(),
                         PARQUET_READER_CONFIG,
                         new ParquetWriterConfig()).getSessionProperties())
+                .setPropertyValues(propertyValues)
                 .build();
     }
 
     private static IcebergPageSourceProvider createPageSourceProvider(MemoryContext memoryContext)
     {
+        return createPageSourceProvider(new HdfsFileSystemFactory(HDFS_ENVIRONMENT, HDFS_FILE_SYSTEM_STATS), memoryContext);
+    }
+
+    private static IcebergPageSourceProvider createPageSourceProvider(TrinoFileSystemFactory fileSystemFactory, MemoryContext memoryContext)
+    {
         BlocksHashFactory blocksHashFactory = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())).createBlocksHashFactory();
         return new IcebergPageSourceProvider(
-                new DefaultIcebergFileSystemFactory(new HdfsFileSystemFactory(HDFS_ENVIRONMENT, HDFS_FILE_SYSTEM_STATS)),
+                new DefaultIcebergFileSystemFactory(fileSystemFactory),
                 FILE_IO_FACTORY,
                 new FileFormatDataSourceStats(),
                 ORC_READER_CONFIG.toOrcReaderOptions(),
@@ -415,7 +501,8 @@ class TestIcebergPageSourceProvider
                 ENCRYPTION_MANAGER_FACTORY,
                 memoryContext,
                 new IcebergConfig().getDomainCompactionThreshold(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                new ParquetPrefetchLimiter(newDirectExecutorService()));
     }
 
     private static class TestingParquetFooterCache

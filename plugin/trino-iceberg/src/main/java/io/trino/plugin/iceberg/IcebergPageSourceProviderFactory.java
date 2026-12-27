@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
 import io.trino.orc.OrcReaderOptions;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
@@ -47,6 +48,7 @@ public class IcebergPageSourceProviderFactory
     private final EncryptionManagerFactory encryptionManagerFactory;
     private final int domainCompactionThreshold;
     private final Executor deleteLoadingExecutor;
+    private final ParquetPrefetchLimiter parquetPrefetchLimiter;
 
     @Inject
     public IcebergPageSourceProviderFactory(
@@ -60,13 +62,16 @@ public class IcebergPageSourceProviderFactory
             BlocksHashFactory blocksHashFactory,
             IcebergConfig config,
             EncryptionManagerFactory encryptionManagerFactory,
-            @ForIcebergDeleteLoading ExecutorService deleteLoadingExecutor)
+            @ForIcebergDeleteLoading ExecutorService deleteLoadingExecutor,
+            @ForIcebergParquetPrefetch ExecutorService parquetPrefetchExecutor)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileIoFactory = requireNonNull(fileIoFactory, "fileIoFactory is null");
         this.fileFormatDataSourceStats = requireNonNull(fileFormatDataSourceStats, "fileFormatDataSourceStats is null");
         this.orcReaderOptions = orcReaderConfig.toOrcReaderOptions();
-        this.parquetReaderOptions = parquetReaderConfig.toParquetReaderOptions();
+        this.parquetReaderOptions = ParquetReaderOptions.builder(parquetReaderConfig.toParquetReaderOptions())
+                .withMaxPrefetchSize(config.getParquetPrefetchMaxSize())
+                .build();
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
         this.parquetFooterCache = requireNonNull(parquetFooterCache, "parquetFooterCache is null");
         this.blocksHashFactory = requireNonNull(blocksHashFactory, "blocksHashFactory is null");
@@ -79,11 +84,12 @@ public class IcebergPageSourceProviderFactory
         else {
             this.deleteLoadingExecutor = new BoundedExecutor(deleteLoadingExecutor, config.getDeleteLoadingParallelism());
         }
+        this.parquetPrefetchLimiter = new ParquetPrefetchLimiter(parquetPrefetchExecutor);
     }
 
     @Override
     public IcebergPageSourceProvider createPageSourceProvider(MemoryContext memoryContext)
     {
-        return new IcebergPageSourceProvider(fileSystemFactory, fileIoFactory, fileFormatDataSourceStats, orcReaderOptions, parquetReaderOptions, typeManager, parquetFooterCache, blocksHashFactory, encryptionManagerFactory, memoryContext, domainCompactionThreshold, deleteLoadingExecutor);
+        return new IcebergPageSourceProvider(fileSystemFactory, fileIoFactory, fileFormatDataSourceStats, orcReaderOptions, parquetReaderOptions, typeManager, parquetFooterCache, blocksHashFactory, encryptionManagerFactory, memoryContext, domainCompactionThreshold, deleteLoadingExecutor, parquetPrefetchLimiter);
     }
 }

@@ -90,6 +90,7 @@ public final class IcebergSessionProperties
     private static final String PARQUET_SMALL_FILE_THRESHOLD = "parquet_small_file_threshold";
     private static final String PARQUET_IGNORE_STATISTICS = "parquet_ignore_statistics";
     private static final String PARQUET_VECTORIZED_DECODING_ENABLED = "parquet_vectorized_decoding_enabled";
+    static final String PARQUET_PREFETCH_ENABLED = "parquet_prefetch_enabled";
     private static final String PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT = "parquet_writer_row_group_max_row_count";
     private static final String PARQUET_WRITER_PAGE_INDEX_ENABLED = "parquet_writer_page_index_enabled";
     private static final String PARQUET_WRITER_PAGE_SIZE = "parquet_writer_page_size";
@@ -268,6 +269,11 @@ public final class IcebergSessionProperties
                         PARQUET_VECTORIZED_DECODING_ENABLED,
                         "Enable using Java Vector API for faster decoding of parquet files",
                         parquetReaderConfig.isVectorizedDecodingEnabled(),
+                        false))
+                .add(booleanProperty(
+                        PARQUET_PREFETCH_ENABLED,
+                        "Read Parquet column data from object storage ahead of its use",
+                        icebergConfig.isParquetPrefetchEnabled(),
                         false))
                 .add(integerProperty(
                         PARQUET_WRITER_ROW_GROUP_MAX_ROW_COUNT,
@@ -566,6 +572,11 @@ public final class IcebergSessionProperties
     public static boolean isParquetVectorizedDecodingEnabled(ConnectorSession session)
     {
         return session.getProperty(PARQUET_VECTORIZED_DECODING_ENABLED, Boolean.class);
+    }
+
+    public static boolean isParquetPrefetchEnabled(ConnectorSession session)
+    {
+        return session.getProperty(PARQUET_PREFETCH_ENABLED, Boolean.class);
     }
 
     public static boolean isParquetWriterPageIndexEnabled(ConnectorSession session)

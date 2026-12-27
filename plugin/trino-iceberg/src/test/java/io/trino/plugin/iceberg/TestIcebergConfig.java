@@ -100,6 +100,8 @@ public class TestIcebergConfig
                 .setBucketExecutionEnabled(true)
                 .setParquetFooterCacheType(NONE)
                 .setParquetFooterCacheMemoryMaxSize(DataSize.of(10, MEGABYTE))
+                .setParquetPrefetchEnabled(false)
+                .setParquetPrefetchMaxSize(DataSize.of(32, MEGABYTE))
                 .setDomainCompactionThreshold(1000));
     }
 
@@ -153,6 +155,8 @@ public class TestIcebergConfig
                 .put("iceberg.bucket-execution", "false")
                 .put("iceberg.parquet-footer-cache.type", "MEMORY")
                 .put("iceberg.parquet-footer-cache.memory.max-size", "42MB")
+                .put("iceberg.parquet-prefetch.enabled", "true")
+                .put("iceberg.parquet-prefetch.max-size", "64MB")
                 .put("iceberg.domain-compaction-threshold", "10000")
                 .buildOrThrow();
 
@@ -203,6 +207,8 @@ public class TestIcebergConfig
                 .setBucketExecutionEnabled(false)
                 .setParquetFooterCacheType(MEMORY)
                 .setParquetFooterCacheMemoryMaxSize(DataSize.of(42, MEGABYTE))
+                .setParquetPrefetchEnabled(true)
+                .setParquetPrefetchMaxSize(DataSize.of(64, MEGABYTE))
                 .setDomainCompactionThreshold(10000);
 
         assertFullMapping(properties, expected);
