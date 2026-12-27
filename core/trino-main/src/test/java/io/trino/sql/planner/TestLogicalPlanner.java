@@ -108,6 +108,7 @@ import static io.trino.SystemSessionProperties.DISTRIBUTED_SORT;
 import static io.trino.SystemSessionProperties.FILTERING_SEMI_JOIN_TO_INNER;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.PREFER_PARTIAL_AGGREGATION;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.StandardErrorCode.SUBQUERY_MULTIPLE_ROWS;
@@ -2657,7 +2658,17 @@ public class TestLogicalPlanner
     @Test
     public void testGroupingSetsWithDefaultValue()
     {
+        assertGroupingSetsWithDefaultValue(getPlanTester().getDefaultSession());
+        // the partial aggregation produces the default intermediate for the () grouping set, so it is pushed below the remote exchange even when partial aggregation is not preferred
+        assertGroupingSetsWithDefaultValue(Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(PREFER_PARTIAL_AGGREGATION, "false")
+                .build());
+    }
+
+    private void assertGroupingSetsWithDefaultValue(Session session)
+    {
         assertDistributedPlan("SELECT orderkey, COUNT(DISTINCT k) FROM (SELECT orderkey, 1 k FROM orders) GROUP BY GROUPING SETS ((), orderkey)",
+                session,
                 output(
                         anyTree(
                                 aggregation(

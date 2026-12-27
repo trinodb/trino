@@ -40,6 +40,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.singleGroupingSet;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
+import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 
 public class TestPushPartialAggregationThroughExchange
@@ -186,7 +187,7 @@ public class TestPushPartialAggregationThroughExchange
                     Symbol count = p.symbol("count", BIGINT);
                     return p.aggregation(af -> af
                             .singleGroupingSet(a)
-                            .step(PARTIAL)
+                            .step(SINGLE)
                             .addAggregation(count, PlanBuilder.aggregation("count", ImmutableList.of(new Reference(INTEGER, "b_times_5"))), ImmutableList.of(INTEGER))
                             .source(p.project(
                                     Assignments.builder()
