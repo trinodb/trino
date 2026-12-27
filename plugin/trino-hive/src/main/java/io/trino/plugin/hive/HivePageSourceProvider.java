@@ -55,7 +55,6 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -88,8 +87,6 @@ public class HivePageSourceProvider
     public static final int ORIGINAL_TRANSACTION_CHANNEL = 0;
     public static final int BUCKET_CHANNEL = 1;
     public static final int ROW_ID_CHANNEL = 2;
-    // The original file path looks like this: /root/dir/nnnnnnn_m(_copy_ccc)?
-    private static final Pattern ORIGINAL_FILE_PATH_MATCHER = Pattern.compile("(?s)(?<rootDir>.*)/(?<filename>(?<bucketNumber>\\d+)_(?<rest>.*)?)$");
 
     private final TypeManager typeManager;
     private final int domainCompactionThreshold;
@@ -125,7 +122,9 @@ public class HivePageSourceProvider
                 .map(HiveColumnHandle.class::cast)
                 .collect(toList());
 
-        boolean originalFile = ORIGINAL_FILE_PATH_MATCHER.matcher(hiveSplit.getPath()).matches();
+        boolean originalFile = hiveSplit.getAcidInfo()
+                .map(acidInfo -> !acidInfo.originalFiles().isEmpty())
+                .orElse(false);
 
         List<ColumnMapping> columnMappings = ColumnMapping.buildColumnMappings(
                 hiveSplit.getPartitionName(),

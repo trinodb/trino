@@ -415,6 +415,30 @@ class TestHive3OnDataLake
     }
 
     @Test
+    void testAcidDeleteAndUpdateInTableWithDigitPrefixedName()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        // The table directory is named like a pre-ACID original file
+        String testTable = getFullyQualifiedTestTableName("\"1_test_acid_digit_name_" + randomNameSuffix() + "\"");
+
+        // CREATE TABLE AS writes original files and INSERT writes a delta
+        assertUpdate("CREATE TABLE " + testTable + " WITH (format = 'ORC', transactional = true) AS SELECT * FROM (VALUES (1, 10), (2, 20), (5, 50)) t(id, val)", 3);
+        try {
+            assertUpdate(session, "INSERT INTO " + testTable + " VALUES (3, 30), (4, 40), (6, 60)", 3);
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE id IN (2, 4)", 2);
+            assertUpdate(session, "UPDATE " + testTable + " SET val = val + 1 WHERE id IN (1, 3)", 2);
+            assertUpdate(session, "MERGE INTO " + testTable + " t USING (VALUES (5, 51), (6, 61)) s(id, val) ON t.id = s.id WHEN MATCHED THEN UPDATE SET val = s.val", 2);
+
+            assertQuery("SELECT id, val FROM " + testTable, "VALUES (1, 11), (3, 31), (5, 51), (6, 61)");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + testTable);
+        }
+    }
+
+    @Test
     void testSqlStandardAdminDdlAndOwnerPrivilegesOnRealHms()
     {
         Session adminRoleNone = sqlStandardSession("hive", new SelectedRole(NONE, Optional.empty()));
