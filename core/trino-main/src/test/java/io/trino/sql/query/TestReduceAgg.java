@@ -13,11 +13,13 @@
  */
 package io.trino.sql.query;
 
+import io.trino.Session;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -46,5 +48,17 @@ public class TestReduceAgg
                 "SELECT k, reduce_agg(value, 0, (a, b) -> a + b, (a, b) -> a + b) OVER (PARTITION BY k) " +
                         "FROM (VALUES ('a', 1), ('a', 2), ('b', 3), ('b', 4)) t(k, value)"))
                 .matches("VALUES ('a', 3), ('a', 3), ('b', 7), ('b', 7)");
+    }
+
+    @Test
+    public void testWithDistinctAggregation()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .build();
+        assertThat(assertions.query(session,
+                "SELECT reduce_agg(value, 0, (a, b) -> a + b, (a, b) -> a + b), count(DISTINCT k) " +
+                        "FROM (VALUES ('a', 1), ('a', 2), ('b', 3), ('b', 4)) t(k, value)"))
+                .matches("VALUES (10, BIGINT '2')");
     }
 }

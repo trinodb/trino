@@ -27,6 +27,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Lambda;
 import io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
@@ -262,6 +263,11 @@ public class OptimizeMixedDistinctAggregations
                     // first, let's create inner aggregation
                     ImmutableList.Builder<Expression> mappedArguments = ImmutableList.builder();
                     for (Expression argument : originalAggregation.getArguments()) {
+                        if (argument instanceof Lambda) {
+                            // lambda arguments do not read input columns, so pass them through unchanged
+                            mappedArguments.add(argument);
+                            continue;
+                        }
                         Symbol argumentSymbol = Symbol.from(argument);
 
                         Symbol finalArgumentSymbol = argumentSymbol;
