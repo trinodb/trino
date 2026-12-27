@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.slice.Slice;
 import io.airlift.tracing.Tracing;
+import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
@@ -42,17 +43,24 @@ import io.trino.spi.metrics.Metrics;
 import io.trino.split.RemoteSplit;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongSupplier;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
@@ -60,8 +68,10 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.operator.ExchangeOperator.REMOTE_CATALOG_HANDLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestSpoolingExchangeDataSource
@@ -73,7 +83,7 @@ public class TestSpoolingExchangeDataSource
     public void testPollPageUpdatesMemoryUsage()
     {
         LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
-        SpoolingExchangeDataSource dataSource = new SpoolingExchangeDataSource(new TestingExchangeSource(PAGE, 123, () -> {}), memoryContext);
+        SpoolingExchangeDataSource dataSource = new SpoolingExchangeDataSource(new TestingExchangeSource(PAGE, () -> 123, () -> {}), memoryContext);
 
         assertThat(dataSource.pollPage()).isEqualTo(PAGE);
         assertThat(memoryContext.getBytes()).isEqualTo(123);
@@ -85,7 +95,7 @@ public class TestSpoolingExchangeDataSource
     @Test
     public void testMetricsKeptAfterClose()
     {
-        TestingExchangeSource exchangeSource = new TestingExchangeSource(PAGE, 123, () -> {});
+        TestingExchangeSource exchangeSource = new TestingExchangeSource(PAGE, () -> 123, () -> {});
         SpoolingExchangeDataSource dataSource = new SpoolingExchangeDataSource(exchangeSource, newSimpleAggregatedMemoryContext().newLocalMemoryContext("test"));
 
         dataSource.close();
@@ -101,13 +111,58 @@ public class TestSpoolingExchangeDataSource
         AtomicReference<SpoolingExchangeDataSource> dataSource = new AtomicReference<>();
         // Simulate another driver closing the shared data source and destroying the memory context
         // of the operator owning it while pollPage is reading from the exchange source
-        TestingExchangeSource exchangeSource = new TestingExchangeSource(PAGE, 123, () -> {
+        TestingExchangeSource exchangeSource = new TestingExchangeSource(PAGE, () -> 123, () -> {
             dataSource.get().close();
             operatorMemoryContext.close();
         });
         dataSource.set(new SpoolingExchangeDataSource(exchangeSource, memoryContext));
 
         assertThat(dataSource.get().pollPage()).isEqualTo(PAGE);
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    @Timeout(10)
+    public void testMemoryUsageMatchesSourceAfterDelayedPoll()
+            throws Exception
+    {
+        LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
+        AtomicLong bufferedBytes = new AtomicLong(200);
+        AtomicBoolean holdFirstUsage = new AtomicBoolean(true);
+        CountDownLatch usageHeld = new CountDownLatch(1);
+        CountDownLatch usageReleased = new CountDownLatch(1);
+        // Every read frees buffered memory, and the first poll is delayed after it reads the memory usage
+        TestingExchangeSource exchangeSource = new TestingExchangeSource(
+                PAGE,
+                () -> {
+                    long usage = bufferedBytes.get();
+                    if (holdFirstUsage.compareAndSet(true, false)) {
+                        usageHeld.countDown();
+                        awaitUninterruptibly(usageReleased);
+                    }
+                    return usage;
+                },
+                () -> bufferedBytes.addAndGet(-100));
+        SpoolingExchangeDataSource dataSource = new SpoolingExchangeDataSource(exchangeSource, memoryContext);
+
+        FutureTask<Slice> delayedPoll = new FutureTask<>(dataSource::pollPage);
+        FutureTask<Slice> secondPoll = new FutureTask<>(dataSource::pollPage);
+        try {
+            startDaemonThread(delayedPoll, "test-delayed-reader");
+            usageHeld.await();
+
+            // Another driver reads the rest and charges the now empty source, unless it has to wait for the delayed poll
+            Thread secondReader = startDaemonThread(secondPoll, "test-second-reader");
+            assertEventually(new Duration(5, SECONDS), () -> assertThat(secondPoll.isDone() || secondReader.getState() == Thread.State.BLOCKED)
+                    .describedAs("second reader is done or blocked")
+                    .isTrue());
+        }
+        finally {
+            usageReleased.countDown();
+        }
+
+        assertThat(delayedPoll.get(10, SECONDS)).isEqualTo(PAGE);
+        assertThat(secondPoll.get(10, SECONDS)).isEqualTo(PAGE);
         assertThat(memoryContext.getBytes()).isEqualTo(0);
     }
 
@@ -143,7 +198,7 @@ public class TestSpoolingExchangeDataSource
                     @Override
                     public ExchangeSource createSource()
                     {
-                        return new TestingExchangeSource(PAGE, 123, () -> {});
+                        return new TestingExchangeSource(PAGE, () -> 123, () -> {});
                     }
 
                     @Override
@@ -176,18 +231,26 @@ public class TestSpoolingExchangeDataSource
         }
     }
 
+    private static Thread startDaemonThread(Runnable task, String name)
+    {
+        Thread thread = new Thread(task, name);
+        thread.setDaemon(true);
+        thread.start();
+        return thread;
+    }
+
     private static class TestingExchangeSource
             implements ExchangeSource
     {
         private final Slice data;
-        private final long memoryUsage;
+        private final LongSupplier memoryUsage;
         private final Runnable onRead;
         private boolean closed;
 
-        public TestingExchangeSource(Slice data, long memoryUsage, Runnable onRead)
+        public TestingExchangeSource(Slice data, LongSupplier memoryUsage, Runnable onRead)
         {
             this.data = requireNonNull(data, "data is null");
-            this.memoryUsage = memoryUsage;
+            this.memoryUsage = requireNonNull(memoryUsage, "memoryUsage is null");
             this.onRead = requireNonNull(onRead, "onRead is null");
         }
 
@@ -222,7 +285,7 @@ public class TestSpoolingExchangeDataSource
         @Override
         public long getMemoryUsage()
         {
-            return memoryUsage;
+            return memoryUsage.getAsLong();
         }
 
         @Override

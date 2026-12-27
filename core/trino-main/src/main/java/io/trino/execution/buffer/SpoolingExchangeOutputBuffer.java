@@ -49,6 +49,7 @@ public class SpoolingExchangeOutputBuffer
     private volatile ExchangeSink exchangeSink;
     private Optional<Metrics> finalSinkMetrics;
     private final Lazy<LocalMemoryContext> memoryContextSupplier;
+    private final Object memoryUsageLock = new Object();
 
     private final AtomicLong peakMemoryUsage = new AtomicLong();
     private final LongAdder totalPagesAdded = new LongAdder();
@@ -210,7 +211,7 @@ public class SpoolingExchangeOutputBuffer
         totalRowsAdded.add(addedPositions);
         outputStats.updateRowCount(addedPositions);
         outputStats.updatePartitionDataSize(partition, dataSizeInBytes);
-        updateMemoryUsage(sink.getMemoryUsage());
+        updateMemoryUsage(sink);
     }
 
     @Override
@@ -285,33 +286,31 @@ public class SpoolingExchangeOutputBuffer
         return stateMachine.getFailureCause();
     }
 
-    private void updateMemoryUsage(long bytes)
+    private void updateMemoryUsage(ExchangeSink sink)
     {
-        LocalMemoryContext context = getMemoryContextOrNull();
-        if (context != null) {
-            context.setBytes(bytes);
-        }
-        updatePeakMemoryUsage(bytes);
-    }
-
-    private void updatePeakMemoryUsage(long bytes)
-    {
-        while (true) {
-            long currentValue = peakMemoryUsage.get();
-            if (currentValue >= bytes) {
+        // Drivers enqueue concurrently, so the usage is read and charged under one lock;
+        // otherwise a delayed enqueue could overwrite a newer charge with a stale usage.
+        synchronized (memoryUsageLock) {
+            // a finished or aborted buffer releases the sink before it closes the memory context
+            if (exchangeSink == null) {
                 return;
             }
-            if (peakMemoryUsage.compareAndSet(currentValue, bytes)) {
-                return;
+            long bytes = sink.getMemoryUsage();
+            LocalMemoryContext context = getMemoryContextOrNull();
+            if (context != null) {
+                context.setBytes(bytes);
             }
+            peakMemoryUsage.accumulateAndGet(bytes, Math::max);
         }
     }
 
     private void forceFreeMemory()
     {
-        LocalMemoryContext context = getMemoryContextOrNull();
-        if (context != null) {
-            context.close();
+        synchronized (memoryUsageLock) {
+            LocalMemoryContext context = getMemoryContextOrNull();
+            if (context != null) {
+                context.close();
+            }
         }
     }
 

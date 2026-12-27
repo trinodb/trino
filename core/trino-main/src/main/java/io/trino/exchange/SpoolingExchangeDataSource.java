@@ -65,18 +65,20 @@ public class SpoolingExchangeDataSource
         }
 
         Slice data = exchangeSource.read();
-        updateMemoryUsage(exchangeSource.getMemoryUsage());
+        updateMemoryUsage(exchangeSource);
         return data;
     }
 
-    private synchronized void updateMemoryUsage(long bytes)
+    private synchronized void updateMemoryUsage(ExchangeSource exchangeSource)
     {
         // This data source is shared between all ExchangeOperator instances of a pipeline while the
         // memory context belongs to the operator that created it. Once close() completes, that operator
         // may already be destroyed together with its memory context, so the memory usage must not be
         // updated anymore. Synchronizing with close() guarantees no update can slip in after it returns.
+        // The usage is read under the same lock, so a delayed poll cannot overwrite a newer charge with
+        // a stale usage.
         if (!closed) {
-            memoryContext.setBytes(bytes);
+            memoryContext.setBytes(exchangeSource.getMemoryUsage());
         }
     }
 
