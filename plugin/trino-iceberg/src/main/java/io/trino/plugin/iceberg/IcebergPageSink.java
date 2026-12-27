@@ -25,6 +25,7 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.geospatial.serde.JtsGeometrySerde;
 import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.RollbackAction;
+import io.trino.plugin.hive.SortedWriteStagingDirectory;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
 import io.trino.spi.Page;
 import io.trino.spi.PageIndexer;
@@ -154,6 +155,7 @@ public class IcebergPageSink
     private final boolean sortedWritingEnabled;
     private final DataSize sortingFileWriterBufferSize;
     private final Integer sortingFileWriterMaxOpenFiles;
+    private final TrinoFileSystem tempFileSystem;
     private final Location tempDirectory;
     private final TypeManager typeManager;
     private final PageSorter pageSorter;
@@ -248,10 +250,15 @@ public class IcebergPageSink
         this.columnsWithGeometry = columnsWithGeometry.buildOrThrow();
         this.fixedLengthChecks = fixedLengthChecks.buildOrThrow();
 
-        this.tempDirectory = sortedWritingLocalStagingPath
-                .map(path -> path.replace("${USER}", session.getIdentity().getUser()))
-                .map(IcebergPageSink::createLocalSchemeIfAbsent)
-                .orElseGet(() -> Location.of(locationProvider.newDataLocation("trino-tmp-files")));
+        if (useSortedWriters() && sortedWritingLocalStagingPath.isPresent()) {
+            SortedWriteStagingDirectory stagingDirectory = SortedWriteStagingDirectory.create(sortedWritingLocalStagingPath.get(), session.getIdentity().getUser(), fileSystem);
+            this.tempFileSystem = stagingDirectory.fileSystem();
+            this.tempDirectory = stagingDirectory.location();
+        }
+        else {
+            this.tempFileSystem = fileSystem;
+            this.tempDirectory = Location.of(locationProvider.newDataLocation("trino-tmp-files"));
+        }
 
         if (sortedWritingEnabled) {
             ImmutableList.Builder<List<Integer>> sortIndexPaths = ImmutableList.builder();
@@ -595,7 +602,7 @@ public class IcebergPageSink
                 Location tempFilePrefix = tempDirectory.appendPath(fileNameProvider.newSortTempFilePrefix(session));
                 WriteContext writerContext = createWriter(outputPath, partitionData);
                 IcebergFileWriter sortedFileWriter = new IcebergSortingFileWriter(
-                        fileSystem,
+                        tempFileSystem,
                         tempFilePrefix,
                         writerContext.getWriter(),
                         sortingFileWriterBufferSize,
@@ -894,15 +901,6 @@ public class IcebergPageSink
             }
         }
         throw new IllegalArgumentException("Could not find field " + fieldId + " in schema");
-    }
-
-    private static Location createLocalSchemeIfAbsent(String path)
-    {
-        Location location = Location.of(path);
-        if (location.scheme().isPresent()) {
-            return location;
-        }
-        return Location.of("local:///" + location.path());
     }
 
     static long getTargetMaxFileSizeBytes(Map<String, String> storageProperties, DataSize targetMaxFileSize)
