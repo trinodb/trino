@@ -82,15 +82,23 @@ public final class SpillPathSelector
                 CacheLoader.from(path -> isAccessible(path) && isSeeminglyHealthy(path)));
     }
 
-    public synchronized Path nextSpillPath()
+    public Path nextSpillPath()
+    {
+        return nextSpillPath(this::isBelowUsedSpaceThreshold);
+    }
+
+    /// Returns a path that passes the first of the free space checks that any healthy path passes.
+    synchronized Path nextSpillPath(FreeSpaceCheck... freeSpaceChecks)
     {
         int spillPathsCount = spillPaths.size();
-        for (int i = 0; i < spillPathsCount; ++i) {
-            int pathIndex = (roundRobinIndex + i) % spillPathsCount;
-            Path path = spillPaths.get(pathIndex);
-            if (hasEnoughDiskSpace(path) && spillPathHealthCache.getUnchecked(path)) {
-                roundRobinIndex = (roundRobinIndex + i + 1) % spillPathsCount;
-                return path;
+        for (FreeSpaceCheck freeSpaceCheck : freeSpaceChecks) {
+            for (int i = 0; i < spillPathsCount; ++i) {
+                int pathIndex = (roundRobinIndex + i) % spillPathsCount;
+                Path path = spillPaths.get(pathIndex);
+                if (hasEnoughDiskSpace(path, freeSpaceCheck) && spillPathHealthCache.getUnchecked(path)) {
+                    roundRobinIndex = (roundRobinIndex + i + 1) % spillPathsCount;
+                    return path;
+                }
             }
         }
         if (spillPaths.isEmpty()) {
@@ -114,14 +122,12 @@ public final class SpillPathSelector
     }
 
     @GuardedBy("this")
-    private boolean hasEnoughDiskSpace(Path path)
+    private boolean hasEnoughDiskSpace(Path path, FreeSpaceCheck freeSpaceCheck)
     {
         try {
-            FileStore fileStore = getFileStore(path);
-            long usableSpace = fileStore.getUsableSpace();
-            long totalSpace = fileStore.getTotalSpace();
+            boolean hasEnoughDiskSpace = freeSpaceCheck.hasEnoughDiskSpace(path);
             freeSpaceFailures.remove(path);
-            return usableSpace > totalSpace * (1.0 - maxUsedSpaceThreshold);
+            return hasEnoughDiskSpace;
         }
         catch (IOException e) {
             if (freeSpaceFailures.put(path, e) == null) {
@@ -129,6 +135,15 @@ public final class SpillPathSelector
             }
             return false;
         }
+    }
+
+    private boolean isBelowUsedSpaceThreshold(Path path)
+            throws IOException
+    {
+        FileStore fileStore = getFileStore(path);
+        long usableSpace = fileStore.getUsableSpace();
+        long totalSpace = fileStore.getTotalSpace();
+        return usableSpace > totalSpace * (1.0 - maxUsedSpaceThreshold);
     }
 
     private static boolean isAccessible(Path path)
@@ -146,5 +161,11 @@ public final class SpillPathSelector
             log.warn(e, "Health check failed for spill %s", path);
             return false;
         }
+    }
+
+    interface FreeSpaceCheck
+    {
+        boolean hasEnoughDiskSpace(Path path)
+                throws IOException;
     }
 }

@@ -33,8 +33,10 @@ cause JVM to pause for lengthy periods, causing queries to fail.
 - **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.9`
 
-If disk space usage ratio of a given spill path is above this threshold,
-this spill path is not eligible for spilling.
+The fraction of the disk of a spill path that may be in use. The threshold
+applies to the whole disk and not only to the spill files on it. A spill path
+whose disk has no room left under the threshold is not used for new spills, and
+a spill that needs more room than the disk has left under it fails.
 
 ## `spiller-threads`
 
