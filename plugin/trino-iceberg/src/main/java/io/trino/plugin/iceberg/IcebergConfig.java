@@ -78,6 +78,7 @@ public class IcebergConfig
     private boolean tableStatisticsEnabled = true;
     private boolean collectExtendedStatisticsOnWrite = true;
     private boolean projectionPushdownEnabled = true;
+    private boolean purgeDataOnDropTableEnabled = true;
     private boolean registerTableProcedureEnabled;
     private boolean addFilesProcedureEnabled;
     private Optional<String> hiveCatalogName = Optional.empty();
@@ -293,6 +294,19 @@ public class IcebergConfig
     public IcebergConfig setProjectionPushdownEnabled(boolean projectionPushdownEnabled)
     {
         this.projectionPushdownEnabled = projectionPushdownEnabled;
+        return this;
+    }
+
+    public boolean isPurgeDataOnDropTableEnabled()
+    {
+        return purgeDataOnDropTableEnabled;
+    }
+
+    @Config("iceberg.purge-data-on-drop-table.enabled")
+    @ConfigDescription("Delete data and metadata files when dropping a table")
+    public IcebergConfig setPurgeDataOnDropTableEnabled(boolean purgeDataOnDropTableEnabled)
+    {
+        this.purgeDataOnDropTableEnabled = purgeDataOnDropTableEnabled;
         return this;
     }
 

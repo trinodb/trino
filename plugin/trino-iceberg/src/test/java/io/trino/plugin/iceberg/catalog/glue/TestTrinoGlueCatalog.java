@@ -175,6 +175,7 @@ public class TestTrinoGlueCatalog
                     UNSUPPORTED_DELETION_VECTOR_WRITER,
                     Optional.empty(),
                     false,
+                    true,
                     new OrcReaderConfig().toOrcReaderOptions(),
                     new ParquetReaderConfig().toParquetReaderOptions(),
                     _ -> false,

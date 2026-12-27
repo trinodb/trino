@@ -555,6 +555,7 @@ public class IcebergMetadata
     private final TableStatisticsWriter tableStatisticsWriter;
     private final Optional<HiveMetastoreFactory> metastoreFactory;
     private final boolean addFilesProcedureEnabled;
+    private final boolean purgeDataOnDropTableEnabled;
     private final OrcReaderOptions orcReaderOptions;
     private final ParquetReaderOptions parquetReaderOptions;
     private final Predicate<String> allowedExtraProperties;
@@ -588,6 +589,7 @@ public class IcebergMetadata
             DeletionVectorWriter deletionVectorWriter,
             Optional<HiveMetastoreFactory> metastoreFactory,
             boolean addFilesProcedureEnabled,
+            boolean purgeDataOnDropTableEnabled,
             OrcReaderOptions orcReaderOptions,
             ParquetReaderOptions parquetReaderOptions,
             Predicate<String> allowedExtraProperties,
@@ -608,6 +610,7 @@ public class IcebergMetadata
         this.tableStatisticsWriter = requireNonNull(tableStatisticsWriter, "tableStatisticsWriter is null");
         this.metastoreFactory = requireNonNull(metastoreFactory, "metastoreFactory is null");
         this.addFilesProcedureEnabled = addFilesProcedureEnabled;
+        this.purgeDataOnDropTableEnabled = purgeDataOnDropTableEnabled;
         this.orcReaderOptions = requireNonNull(orcReaderOptions, "orcReaderOptions is null");
         this.parquetReaderOptions = requireNonNull(parquetReaderOptions, "parquetReaderOptions is null");
         this.allowedExtraProperties = requireNonNull(allowedExtraProperties, "allowedExtraProperties is null");
@@ -2772,10 +2775,21 @@ public class IcebergMetadata
     public void dropTable(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
         if (tableHandle instanceof CorruptedIcebergTableHandle corruptedTableHandle) {
-            catalog.dropCorruptedTable(session, corruptedTableHandle.schemaTableName());
+            if (purgeDataOnDropTableEnabled) {
+                catalog.dropCorruptedTable(session, corruptedTableHandle.schemaTableName());
+            }
+            else {
+                catalog.dropTableWithoutPurge(session, corruptedTableHandle.schemaTableName());
+            }
+            return;
+        }
+
+        SchemaTableName tableName = ((IcebergTableHandle) tableHandle).getSchemaTableName();
+        if (purgeDataOnDropTableEnabled) {
+            catalog.dropTable(session, tableName);
         }
         else {
-            catalog.dropTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
+            catalog.dropTableWithoutPurge(session, tableName);
         }
     }
 

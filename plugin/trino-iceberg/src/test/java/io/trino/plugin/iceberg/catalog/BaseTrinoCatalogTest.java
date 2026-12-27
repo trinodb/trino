@@ -39,10 +39,12 @@ import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.type.VarcharType;
 import io.trino.testing.TestingConnectorSession;
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -81,6 +83,7 @@ import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public abstract class BaseTrinoCatalogTest
 {
@@ -159,6 +162,7 @@ public abstract class BaseTrinoCatalogTest
                     UNSUPPORTED_DELETION_VECTOR_WRITER,
                     Optional.empty(),
                     false,
+                    true,
                     new OrcReaderConfig().toOrcReaderOptions(),
                     new ParquetReaderConfig().toParquetReaderOptions(),
                     _ -> false,
@@ -204,6 +208,7 @@ public abstract class BaseTrinoCatalogTest
                     UNSUPPORTED_DELETION_VECTOR_WRITER,
                     Optional.empty(),
                     false,
+                    true,
                     new OrcReaderConfig().toOrcReaderOptions(),
                     new ParquetReaderConfig().toParquetReaderOptions(),
                     _ -> false,
@@ -266,6 +271,38 @@ public abstract class BaseTrinoCatalogTest
             catch (Exception e) {
                 LOG.warn("Failed to clean up namespace: %s", namespace);
             }
+        }
+    }
+
+    @Test
+    public void testDropTableWithoutPurge()
+            throws Exception
+    {
+        TrinoCatalog catalog = createTrinoCatalog(false);
+        String namespace = "test_drop_table_without_purge_" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName(namespace, "table_name");
+        catalog.createNamespace(SESSION, namespace, defaultNamespaceProperties(namespace), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+        try {
+            catalog.newCreateTableTransaction(
+                            SESSION,
+                            schemaTableName,
+                            new Schema(Types.NestedField.optional(1, "col1", Types.LongType.get())),
+                            PartitionSpec.unpartitioned(),
+                            SortOrder.unsorted(),
+                            Optional.of(arbitraryTableLocation(catalog, SESSION, schemaTableName)),
+                            ImmutableMap.of())
+                    .commitTransaction();
+            BaseTable table = catalog.loadTable(SESSION, schemaTableName);
+            String metadataLocation = table.operations().current().metadataFileLocation();
+
+            catalog.dropTableWithoutPurge(SESSION, schemaTableName);
+            assertThat(catalog.listTables(SESSION, Optional.of(namespace))).isEmpty();
+            assertThatThrownBy(() -> catalog.loadTable(SESSION, schemaTableName))
+                    .isInstanceOf(TableNotFoundException.class);
+            assertThat(table.io().newInputFile(metadataLocation).exists()).isTrue();
+        }
+        finally {
+            catalog.dropNamespace(SESSION, namespace);
         }
     }
 

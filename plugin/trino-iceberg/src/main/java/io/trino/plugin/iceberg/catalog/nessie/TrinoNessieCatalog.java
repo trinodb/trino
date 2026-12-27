@@ -260,6 +260,12 @@ public class TrinoNessieCatalog
     @Override
     public void dropCorruptedTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
+        dropTableWithoutPurge(session, schemaTableName);
+    }
+
+    @Override
+    public void dropTableWithoutPurge(ConnectorSession session, SchemaTableName schemaTableName)
+    {
         IcebergTable table = nessieClient.table(toIdentifier(schemaTableName));
         if (table == null) {
             throw new TableNotFoundException(schemaTableName);

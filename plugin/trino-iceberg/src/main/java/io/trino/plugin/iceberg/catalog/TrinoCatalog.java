@@ -140,7 +140,20 @@ public interface TrinoCatalog
 
     void unregisterTable(ConnectorSession session, SchemaTableName tableName);
 
+    /**
+     * Removes the table from the catalog and deletes its data and metadata files,
+     * unless the catalog leaves the file cleanup to an external process.
+     */
     void dropTable(ConnectorSession session, SchemaTableName schemaTableName);
+
+    /**
+     * Removes the table from the catalog without deleting its data and metadata files.
+     * Implementations must also support tables with missing or invalid metadata.
+     */
+    default void dropTableWithoutPurge(ConnectorSession session, SchemaTableName schemaTableName)
+    {
+        unregisterTable(session, schemaTableName);
+    }
 
     void dropCorruptedTable(ConnectorSession session, SchemaTableName schemaTableName);
 

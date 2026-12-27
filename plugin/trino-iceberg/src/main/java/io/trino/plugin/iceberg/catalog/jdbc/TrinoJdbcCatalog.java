@@ -361,6 +361,7 @@ public class TrinoJdbcCatalog
         if (!jdbcCatalog.dropTable(toIdentifier(tableName), false)) {
             throw new TableNotFoundException(tableName);
         }
+        invalidateTableCache(tableName);
     }
 
     @Override
