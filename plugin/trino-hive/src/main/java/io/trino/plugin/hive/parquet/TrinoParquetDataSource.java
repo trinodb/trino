@@ -18,11 +18,13 @@ import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.parquet.AbstractParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.spi.metrics.Metrics;
 
 import java.io.IOException;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -30,13 +32,21 @@ public class TrinoParquetDataSource
         extends AbstractParquetDataSource
 {
     private final FileFormatDataSourceStats stats;
+    private final TrinoInputFile file;
     private final TrinoInput input;
 
     public TrinoParquetDataSource(TrinoInputFile file, ParquetReaderOptions options, FileFormatDataSourceStats stats)
             throws IOException
     {
-        super(new ParquetDataSourceId(file.location().toString()), file.length(), options);
+        this(file, options, stats, Optional.empty());
+    }
+
+    public TrinoParquetDataSource(TrinoInputFile file, ParquetReaderOptions options, FileFormatDataSourceStats stats, Optional<ParquetPrefetchLimiter> prefetchLimiter)
+            throws IOException
+    {
+        super(new ParquetDataSourceId(file.location().toString()), file.length(), options, prefetchLimiter);
         this.stats = requireNonNull(stats, "stats is null");
+        this.file = file;
         this.input = file.newInput();
     }
 
@@ -44,7 +54,12 @@ public class TrinoParquetDataSource
     public void close()
             throws IOException
     {
-        input.close();
+        try {
+            super.close();
+        }
+        finally {
+            input.close();
+        }
     }
 
     @Override
@@ -67,8 +82,24 @@ public class TrinoParquetDataSource
     }
 
     @Override
+    protected Metrics readPrefetched(long position, byte[] buffer)
+            throws IOException
+    {
+        // TrinoInput is not necessarily safe for concurrent reads, so every prefetch opens its own
+        try (TrinoInput prefetchInput = file.newInput()) {
+            long readStart = System.nanoTime();
+            prefetchInput.readFully(position, buffer, 0, buffer.length);
+            stats.readDataBytesPerSecond(buffer.length, System.nanoTime() - readStart);
+            return prefetchInput.getMetrics();
+        }
+    }
+
+    @Override
     public Metrics getMetrics()
     {
-        return input.getMetrics();
+        if (!isPrefetchEnabled()) {
+            return input.getMetrics();
+        }
+        return input.getMetrics().mergeWith(super.getMetrics());
     }
 }

@@ -24,6 +24,7 @@ import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.hdfs.HdfsFileSystemFactory;
 import io.trino.filesystem.local.LocalInputFile;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
@@ -298,7 +299,8 @@ public class BenchmarkDeleteManagerParallelLoading
                 ENCRYPTION_MANAGER_FACTORY,
                 MemoryContext.NO_LIMIT,
                 new IcebergConfig().getDomainCompactionThreshold(),
-                newDirectExecutorService());
+                newDirectExecutorService(),
+                new ParquetPrefetchLimiter(newDirectExecutorService()));
 
         TrinoFileSystem fileSystem = FILE_SYSTEM_FACTORY.create(SESSION);
         if (readLatencyMillis > 0) {

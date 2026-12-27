@@ -41,6 +41,7 @@ import io.trino.parquet.Field;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.parquet.cache.ParquetFooterCacheKey;
@@ -202,6 +203,7 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.getParquetSmallFi
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isOrcBloomFiltersEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isOrcNestedLazy;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetIgnoreStatistics;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetPrefetchEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetUseColumnIndex;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isParquetVectorizedDecodingEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFromMetadata;
@@ -270,6 +272,7 @@ public class IcebergPageSourceProvider
     private final Map<Integer, Function<PartitionData, PartitionKey>> partitionKeyFactories = new ConcurrentHashMap<>();
     private final Map<PartitionKey, DeleteManager> partitionedDeleteManagers = new ConcurrentHashMap<>();
     private final Executor deleteLoadingExecutor;
+    private final ParquetPrefetchLimiter parquetPrefetchLimiter;
 
     public IcebergPageSourceProvider(
             IcebergFileSystemFactory fileSystemFactory,
@@ -283,7 +286,8 @@ public class IcebergPageSourceProvider
             EncryptionManagerFactory encryptionManagerFactory,
             MemoryContext sharedMemoryContext,
             int domainCompactionThreshold,
-            Executor deleteLoadingExecutor)
+            Executor deleteLoadingExecutor,
+            ParquetPrefetchLimiter parquetPrefetchLimiter)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
         this.fileIoFactory = requireNonNull(fileIoFactory, "fileIoFactory is null");
@@ -295,6 +299,7 @@ public class IcebergPageSourceProvider
         this.blocksHashFactory = requireNonNull(blocksHashFactory, "blocksHashFactory is null");
         this.encryptionManagerFactory = requireNonNull(encryptionManagerFactory, "encryptionManagerFactory is null");
         this.deleteLoadingExecutor = requireNonNull(deleteLoadingExecutor, "deleteLoadingExecutor is null");
+        this.parquetPrefetchLimiter = requireNonNull(parquetPrefetchLimiter, "parquetPrefetchLimiter is null");
         this.providerMemoryContext = newAggregatedMemoryContext(requireNonNull(sharedMemoryContext, "sharedMemoryContext is null"));
         this.deleteFilterCacheMemoryContext = providerMemoryContext.newLocalMemoryContext("EqualityDeleteFilterCache");
         checkArgument(domainCompactionThreshold >= 1, "domainCompactionThreshold must be at least 1");
@@ -750,6 +755,7 @@ public class IcebergPageSourceProvider
                     fileSchema,
                     dataColumns,
                     withSessionParquetReaderOptions(parquetReaderOptions, session),
+                    parquetPrefetchLimiter,
                     predicate,
                     domainCompactionThreshold,
                     fileFormatDataSourceStats,
@@ -1227,6 +1233,7 @@ public class IcebergPageSourceProvider
             Schema tableSchema,
             List<IcebergColumnHandle> columns,
             ParquetReaderOptions options,
+            ParquetPrefetchLimiter prefetchLimiter,
             TupleDomain<IcebergColumnHandle> effectivePredicate,
             int domainCompactionThreshold,
             FileFormatDataSourceStats fileFormatDataSourceStats,
@@ -1241,7 +1248,7 @@ public class IcebergPageSourceProvider
     {
         ParquetDataSource dataSource = null;
         try {
-            dataSource = createDataSource(inputFile, OptionalLong.of(fileSize), options, memoryContext, fileFormatDataSourceStats);
+            dataSource = createDataSource(inputFile, OptionalLong.of(fileSize), options, memoryContext, fileFormatDataSourceStats, Optional.of(prefetchLimiter));
             ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), parquetFileDecryptionProperties, parquetFooterCache, new ParquetFooterCacheKey(inputFile.location().toString(), fileSize));
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
             MessageType fileSchema = fileMetaData.getSchema();
@@ -2188,6 +2195,7 @@ public class IcebergPageSourceProvider
                 .withBloomFilter(useParquetBloomFilter(session))
                 .withUseColumnIndex(isParquetUseColumnIndex(session))
                 .withVectorizedDecodingEnabled(isParquetVectorizedDecodingEnabled(session))
+                .withPrefetchEnabled(isParquetPrefetchEnabled(session))
                 .build();
     }
 }
