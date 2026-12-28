@@ -116,24 +116,6 @@ public record SimdSupport(Set<SimdCapability> capabilities)
 
     private static SimdSupport detectX86SimdSupport(int preferredVectorBitWidth, Set<String> flags)
     {
-        enum X86SimdInstructionSet
-        {
-            avx2,
-            bmi2,
-            avx512f,
-            avx512vbmi2,
-        }
-
-        EnumSet<X86SimdInstructionSet> x86Flags = EnumSet.noneOf(X86SimdInstructionSet.class);
-
-        if (!flags.isEmpty()) {
-            for (X86SimdInstructionSet instructionSet : X86SimdInstructionSet.values()) {
-                if (flags.contains(instructionSet.name())) {
-                    x86Flags.add(instructionSet);
-                }
-            }
-        }
-
         // Unclear which x86_64 platforms would lack 256 bit SIMD registers, so disable vectorization
         // because it's likely that intrinsics are missing or perform worse
         if (preferredVectorBitWidth < 256) {
@@ -141,20 +123,20 @@ public record SimdSupport(Set<SimdCapability> capabilities)
         }
 
         EnumSet<SimdCapability> capabilities = EnumSet.noneOf(SimdCapability.class);
-        if (x86Flags.contains(X86SimdInstructionSet.avx512vbmi2)) {
+        if (flags.contains("avx512vbmi2")) {
             capabilities.add(COMPRESS_BYTE);
             capabilities.add(EXPAND_BYTE);
             capabilities.add(COMPRESS_SHORT);
             capabilities.add(EXPAND_SHORT);
         }
-        if (x86Flags.contains(X86SimdInstructionSet.avx512f)) {
+        if (flags.contains("avx512f")) {
             capabilities.add(COMPRESS_INT);
             capabilities.add(EXPAND_INT);
             capabilities.add(COMPRESS_LONG);
             capabilities.add(EXPAND_LONG);
             capabilities.add(COMPRESS_POSITIONS);
         }
-        if (x86Flags.contains(X86SimdInstructionSet.avx2) && x86Flags.contains(X86SimdInstructionSet.bmi2)) {
+        if (flags.contains("avx2") && flags.contains("bmi2")) {
             capabilities.add(COMPRESS_POSITIONS);
         }
         return new SimdSupport(capabilities);
@@ -162,24 +144,8 @@ public record SimdSupport(Set<SimdCapability> capabilities)
 
     private static SimdSupport detectArmSimdSupport(int preferredVectorBitWidth, Set<String> flags)
     {
-        enum ArmSimdInstructionSet
-        {
-            sve,
-            sve2,
-        }
-
-        EnumSet<ArmSimdInstructionSet> armFlags = EnumSet.noneOf(ArmSimdInstructionSet.class);
-
-        if (!flags.isEmpty()) {
-            for (ArmSimdInstructionSet instructionSet : ArmSimdInstructionSet.values()) {
-                if (flags.contains(instructionSet.name())) {
-                    armFlags.add(instructionSet);
-                }
-            }
-        }
-
         // NEON support is often too slow to make this worthwhile
-        if (!armFlags.contains(ArmSimdInstructionSet.sve)) {
+        if (!flags.contains("sve")) {
             return SimdSupport.NONE;
         }
 
@@ -196,7 +162,7 @@ public record SimdSupport(Set<SimdCapability> capabilities)
         // As of JDK 25, SVE 2 intrinsics for Vector#expand(VectorMask) over int and long, but not byte or short. JDK 26 add intrinsics
         // for byte and short on SVE 2, SVE 1, and NEON in https://bugs.openjdk.org/browse/JDK-8363989. We can reconsider enabling vectorized
         // expansion for those types at some point in the future. Expansion for byte and short therefore stays disabled here.
-        if (armFlags.contains(ArmSimdInstructionSet.sve2)) {
+        if (flags.contains("sve2")) {
             capabilities.add(EXPAND_INT);
             if (preferredVectorBitWidth > 128) { // ensure minimum register width for long
                 capabilities.add(EXPAND_LONG);
