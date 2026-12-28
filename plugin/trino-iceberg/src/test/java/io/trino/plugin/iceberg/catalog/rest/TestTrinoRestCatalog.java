@@ -23,13 +23,9 @@ import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
-import io.trino.plugin.iceberg.CommitTaskData;
 import io.trino.plugin.iceberg.DefaultIcebergFileSystemFactory;
 import io.trino.plugin.iceberg.IcebergConfig;
-import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.IcebergSessionProperties;
-import io.trino.plugin.iceberg.NdvSketchAlgorithm;
-import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.Security;
@@ -39,12 +35,10 @@ import io.trino.plugin.iceberg.procedure.IcebergExpireSnapshotsHandle;
 import io.trino.plugin.iceberg.procedure.IcebergOptimizeManifestsHandle;
 import io.trino.plugin.iceberg.procedure.IcebergRollbackToSnapshotHandle;
 import io.trino.plugin.iceberg.procedure.IcebergTableExecuteHandle;
-import io.trino.spi.NodeVersion;
 import io.trino.spi.TrinoException;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
-import io.trino.spi.connector.ConnectorExpressionEvaluator;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
@@ -96,10 +90,6 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
-import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
-import static io.airlift.json.JsonCodec.jsonCodec;
-import static io.airlift.units.Duration.ZERO;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.metastore.TableInfo.ExtendedRelationType.OTHER_VIEW;
 import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
@@ -108,11 +98,9 @@ import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergTableProperties.FILE_FORMAT_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.FORMAT_VERSION_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.LOCATION_PROPERTY;
-import static io.trino.plugin.iceberg.IcebergTestUtils.TABLE_STATISTICS_READER;
 import static io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType.NONE;
 import static io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType.USER;
 import static io.trino.plugin.iceberg.catalog.rest.RestCatalogTestUtils.backendCatalog;
-import static io.trino.plugin.iceberg.delete.DeletionVectorWriter.UNSUPPORTED_DELETION_VECTOR_WRITER;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.EXPIRE_SNAPSHOTS;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.OPTIMIZE_MANIFESTS;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ROLLBACK_TO_SNAPSHOT;
@@ -121,7 +109,6 @@ import static io.trino.spi.StandardErrorCode.SCHEMA_NOT_EMPTY;
 import static io.trino.spi.connector.RetryMode.NO_RETRIES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
@@ -332,7 +319,7 @@ public class TestTrinoRestCatalog
     {
         try (RESTSessionCatalog restSessionCatalog = restCatalogWithEndpoints(ImmutableList.of(Endpoint.V1_LOAD_NAMESPACE, Endpoint.V1_CREATE_TABLE))) {
             TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
-            ConnectorMetadata metadata = createIcebergMetadata(catalog);
+            ConnectorMetadata metadata = createIcebergMetadata(catalog, new DefaultIcebergFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY));
             ConnectorTableMetadata tableMetadata = new ConnectorTableMetadata(
                     new SchemaTableName("test", "test_table"),
                     ImmutableList.of(new ColumnMetadata("c", BIGINT)),
@@ -490,32 +477,6 @@ public class TestTrinoRestCatalog
                 .withFileSizeInBytes(10)
                 .withRecordCount(1)
                 .build();
-    }
-
-    private static ConnectorMetadata createIcebergMetadata(TrinoCatalog catalog)
-    {
-        return new IcebergMetadata(
-                new CatalogName("iceberg"),
-                PLANNER_CONTEXT.getTypeManager(),
-                jsonCodec(CommitTaskData.class),
-                catalog,
-                new DefaultIcebergFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY),
-                TABLE_STATISTICS_READER,
-                new TableStatisticsWriter(new NodeVersion("test-version")),
-                UNSUPPORTED_DELETION_VECTOR_WRITER,
-                Optional.empty(),
-                false,
-                new OrcReaderConfig().toOrcReaderOptions(),
-                new ParquetReaderConfig().toParquetReaderOptions(),
-                _ -> false,
-                newDirectExecutorService(),
-                directExecutor(),
-                newDirectExecutorService(),
-                newDirectExecutorService(),
-                0,
-                ZERO,
-                ConnectorExpressionEvaluator.NO_OP,
-                NdvSketchAlgorithm.THETA);
     }
 
     private static RESTSessionCatalog restCatalogWithEndpoints(List<Endpoint> endpoints)

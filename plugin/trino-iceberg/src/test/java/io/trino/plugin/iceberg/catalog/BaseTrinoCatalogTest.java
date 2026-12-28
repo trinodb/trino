@@ -26,6 +26,7 @@ import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.plugin.iceberg.CommitTaskData;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.IcebergFileFormat;
+import io.trino.plugin.iceberg.IcebergFileSystemFactory;
 import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.IcebergSessionProperties;
 import io.trino.plugin.iceberg.NdvSketchAlgorithm;
@@ -147,30 +148,7 @@ public abstract class BaseTrinoCatalogTest
                     .contains(schema);
 
             // Test with IcebergMetadata, should the ConnectorMetadata implementation behavior depend on that class
-            ConnectorMetadata icebergMetadata = new IcebergMetadata(
-                    new CatalogName("iceberg"),
-                    PLANNER_CONTEXT.getTypeManager(),
-                    jsonCodec(CommitTaskData.class),
-                    catalog,
-                    (_, _) -> {
-                        throw new UnsupportedOperationException();
-                    },
-                    TABLE_STATISTICS_READER,
-                    new TableStatisticsWriter(new NodeVersion("test-version")),
-                    UNSUPPORTED_DELETION_VECTOR_WRITER,
-                    Optional.empty(),
-                    false,
-                    new OrcReaderConfig().toOrcReaderOptions(),
-                    new ParquetReaderConfig().toParquetReaderOptions(),
-                    _ -> false,
-                    newDirectExecutorService(),
-                    directExecutor(),
-                    newDirectExecutorService(),
-                    newDirectExecutorService(),
-                    0,
-                    ZERO,
-                    ConnectorExpressionEvaluator.NO_OP,
-                    NdvSketchAlgorithm.THETA);
+            ConnectorMetadata icebergMetadata = createIcebergMetadata(catalog);
             assertThat(icebergMetadata.schemaExists(SESSION, namespace)).as("icebergMetadata.schemaExists(namespace)")
                     .isFalse();
             assertThat(icebergMetadata.schemaExists(SESSION, schema)).as("icebergMetadata.schemaExists(schema)")
@@ -193,30 +171,7 @@ public abstract class BaseTrinoCatalogTest
         TrinoCatalog catalog = createTrinoCatalog(false);
         createNamespaceWithProperties(catalog, namespace, ImmutableMap.of("invalid_property", "test-value"));
         try {
-            ConnectorMetadata icebergMetadata = new IcebergMetadata(
-                    new CatalogName("iceberg"),
-                    PLANNER_CONTEXT.getTypeManager(),
-                    jsonCodec(CommitTaskData.class),
-                    catalog,
-                    (_, _) -> {
-                        throw new UnsupportedOperationException();
-                    },
-                    TABLE_STATISTICS_READER,
-                    new TableStatisticsWriter(new NodeVersion("test-version")),
-                    UNSUPPORTED_DELETION_VECTOR_WRITER,
-                    Optional.empty(),
-                    false,
-                    new OrcReaderConfig().toOrcReaderOptions(),
-                    new ParquetReaderConfig().toParquetReaderOptions(),
-                    _ -> false,
-                    newDirectExecutorService(),
-                    directExecutor(),
-                    newDirectExecutorService(),
-                    newDirectExecutorService(),
-                    0,
-                    ZERO,
-                    ConnectorExpressionEvaluator.NO_OP,
-                    NdvSketchAlgorithm.THETA);
+            ConnectorMetadata icebergMetadata = createIcebergMetadata(catalog);
 
             assertThat(icebergMetadata.getSchemaProperties(SESSION, namespace))
                     .doesNotContainKey("invalid_property");
@@ -686,6 +641,39 @@ public abstract class BaseTrinoCatalogTest
             assertThat(catalog.listTables(SESSION, Optional.of("non_existing"))).isEmpty();
             assertThat(catalog.listIcebergTables(SESSION, ImmutableList.of("non_existing"))).isEmpty();
         }
+    }
+
+    protected IcebergMetadata createIcebergMetadata(TrinoCatalog catalog)
+    {
+        return createIcebergMetadata(catalog, (_, _) -> {
+            throw new UnsupportedOperationException();
+        });
+    }
+
+    protected IcebergMetadata createIcebergMetadata(TrinoCatalog catalog, IcebergFileSystemFactory fileSystemFactory)
+    {
+        return new IcebergMetadata(
+                new CatalogName("iceberg"),
+                PLANNER_CONTEXT.getTypeManager(),
+                jsonCodec(CommitTaskData.class),
+                catalog,
+                fileSystemFactory,
+                TABLE_STATISTICS_READER,
+                new TableStatisticsWriter(new NodeVersion("test-version")),
+                UNSUPPORTED_DELETION_VECTOR_WRITER,
+                Optional.empty(),
+                false,
+                new OrcReaderConfig().toOrcReaderOptions(),
+                new ParquetReaderConfig().toParquetReaderOptions(),
+                _ -> false,
+                newDirectExecutorService(),
+                directExecutor(),
+                newDirectExecutorService(),
+                newDirectExecutorService(),
+                0,
+                ZERO,
+                ConnectorExpressionEvaluator.NO_OP,
+                NdvSketchAlgorithm.THETA);
     }
 
     protected ExtendedRelationType getViewType()
