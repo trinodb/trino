@@ -33,7 +33,6 @@ import static io.trino.spi.type.Int128Math.rescaleTruncate;
 import static io.trino.spi.type.Int128Math.shiftLeftMultiPrecision;
 import static io.trino.spi.type.Int128Math.shiftRight;
 import static io.trino.spi.type.Int128Math.shiftRightMultiPrecision;
-import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -427,6 +426,10 @@ final class TestInt128Math
         assertDivideAllSigns("91876239068653385135111144006577417093", 6, "270000", 0);
         // quotient rounds up to 2^127
         assertDivideAllSigns("68056473384187692692674921486353642291", 1, "4", 0);
+
+        // Int128.MAX_VALUE quotient and remainder do not overflow
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.ONE, 0);
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.MAX_VALUE, 0);
     }
 
     @Test
@@ -805,55 +808,65 @@ final class TestInt128Math
         BigInteger expectedQuotient = new BigDecimal(rescaledDividend).divide(new BigDecimal(rescaledDivisor), RoundingMode.HALF_UP).toBigIntegerExact();
         BigInteger expectedRemainder = rescaledDividend.remainder(rescaledDivisor);
 
-        boolean overflowIsExpected = expectedQuotient.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) >= 0 || expectedRemainder.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) >= 0;
+        boolean quotientOverflowIsExpected = expectedQuotient.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) > 0;
+        // remainder() uses dividePositives(), which also overflows when the unsigned truncated quotient exceeds 128 bits
+        boolean remainderOverflowIsExpected = expectedRemainder.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) > 0
+                || rescaledDividend.divide(rescaledDivisor).abs().bitLength() > 128;
 
-        Int128 quotient;
-        Int128 remainder;
-        try {
-            quotient = divideRoundUp(
+        String expression = "%s / %s ([%s * 10^%d] / [%s * 10^%d])".formatted(
+                rescaledDividend,
+                rescaledDivisor,
+                dividendBigInteger,
+                dividendRescaleFactor,
+                divisorBigInteger,
+                divisorRescaleFactor);
+
+        if (quotientOverflowIsExpected) {
+            assertThatThrownBy(() -> divideRoundUp(
                     dividend.getHigh(),
                     dividend.getLow(),
                     dividendRescaleFactor,
                     divisor.getHigh(),
                     divisor.getLow(),
-                    divisorRescaleFactor);
-
-            remainder = remainder(
-                    dividend.getHigh(),
-                    dividend.getLow(),
-                    dividendRescaleFactor,
-                    divisor.getHigh(),
-                    divisor.getLow(),
-                    divisorRescaleFactor);
-
-            if (overflowIsExpected) {
-                throw new AssertionError("overflow is expected");
-            }
-
-            BigInteger actualQuotient = quotient.toBigInteger();
-            BigInteger actualRemainder = remainder.toBigInteger();
-
-            if (expectedQuotient.equals(actualQuotient) && expectedRemainder.equals(actualRemainder)) {
-                return;
-            }
-
-            throw new AssertionError(format(
-                    "%s / %s ([%s * 2^%d] / [%s * 2^%d]) Expected: %s(%s). Actual: %s(%s)",
-                    rescaledDividend,
-                    rescaledDivisor,
-                    dividendBigInteger,
-                    dividendRescaleFactor,
-                    divisorBigInteger,
-                    divisorRescaleFactor,
-                    expectedQuotient,
-                    expectedRemainder,
-                    actualQuotient,
-                    actualRemainder));
+                    divisorRescaleFactor))
+                    .as("quotient of %s", expression)
+                    .isInstanceOf(ArithmeticException.class);
         }
-        catch (ArithmeticException e) {
-            if (!overflowIsExpected) {
-                throw new AssertionError("overflow wasn't expected");
-            }
+        else {
+            Int128 quotient = divideRoundUp(
+                    dividend.getHigh(),
+                    dividend.getLow(),
+                    dividendRescaleFactor,
+                    divisor.getHigh(),
+                    divisor.getLow(),
+                    divisorRescaleFactor);
+            assertThat(quotient.toBigInteger())
+                    .as("quotient of %s", expression)
+                    .isEqualTo(expectedQuotient);
+        }
+
+        if (remainderOverflowIsExpected) {
+            assertThatThrownBy(() -> remainder(
+                    dividend.getHigh(),
+                    dividend.getLow(),
+                    dividendRescaleFactor,
+                    divisor.getHigh(),
+                    divisor.getLow(),
+                    divisorRescaleFactor))
+                    .as("remainder of %s", expression)
+                    .isInstanceOf(ArithmeticException.class);
+        }
+        else {
+            Int128 remainder = remainder(
+                    dividend.getHigh(),
+                    dividend.getLow(),
+                    dividendRescaleFactor,
+                    divisor.getHigh(),
+                    divisor.getLow(),
+                    divisorRescaleFactor);
+            assertThat(remainder.toBigInteger())
+                    .as("remainder of %s", expression)
+                    .isEqualTo(expectedRemainder);
         }
     }
 
