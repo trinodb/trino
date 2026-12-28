@@ -25,11 +25,11 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.OrderingScheme;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.assertions.ExpressionMatcher;
-import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.iterative.rule.MergePatternRecognitionNodes.MergePatternRecognitionNodesWithProject;
 import io.trino.sql.planner.iterative.rule.MergePatternRecognitionNodes.MergePatternRecognitionNodesWithoutProject;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.RowsPerMatch;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.planner.rowpattern.AggregatedSetDescriptor;
 import io.trino.sql.planner.rowpattern.AggregationValuePointer;
@@ -61,13 +61,14 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.windowFunction;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
+import static io.trino.sql.planner.plan.RowsPerMatch.ALL_OMIT_EMPTY;
 import static io.trino.sql.planner.plan.RowsPerMatch.ALL_SHOW_EMPTY;
+import static io.trino.sql.planner.plan.RowsPerMatch.ALL_WITH_UNMATCHED;
 import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
 import static io.trino.sql.planner.plan.RowsPerMatch.WINDOW;
 import static io.trino.sql.planner.plan.SkipToPosition.LAST;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.sql.planner.plan.WindowNode.Frame.DEFAULT_FRAME;
-import static io.trino.type.UnknownType.UNKNOWN;
 
 public class TestMergePatternRecognitionNodes
         extends BaseRuleTest
@@ -92,9 +93,13 @@ public class TestMergePatternRecognitionNodes
     {
         tester().assertThat(new MergePatternRecognitionNodesWithoutProject())
                 .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.patternRecognition(childBuilder -> childBuilder
+                                .rowsPerMatch(WINDOW)
+                                .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                 .pattern(new IrLabel("X"))
                                 .addVariableDefinition(new IrLabel("X"), FALSE)
                                 .source(p.values(p.symbol("a")))))))
@@ -102,11 +107,15 @@ public class TestMergePatternRecognitionNodes
 
         tester().assertThat(new MergePatternRecognitionNodesWithProject())
                 .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.project(
                                 Assignments.identity(p.symbol("a")),
                                 p.patternRecognition(childBuilder -> childBuilder
+                                        .rowsPerMatch(WINDOW)
+                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                         .pattern(new IrLabel("X"))
                                         .addVariableDefinition(new IrLabel("X"), FALSE)
                                         .source(p.values(p.symbol("a"))))))))
@@ -116,17 +125,48 @@ public class TestMergePatternRecognitionNodes
         ResolvedFunction count = tester().getMetadata().resolveBuiltinFunction(CHAR_VARCHAR_COERCION, "count", ImmutableList.of(BIGINT));
         tester().assertThat(new MergePatternRecognitionNodesWithoutProject())
                 .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(
                                 new IrLabel("X"),
                                 comparison(GREATER_THAN, new Call(count, ImmutableList.of(new Reference(BIGINT, "a"))), new Constant(BIGINT, 5L)))
                         .source(p.patternRecognition(childBuilder -> childBuilder
+                                .rowsPerMatch(WINDOW)
+                                .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                 .pattern(new IrLabel("X"))
                                 .addVariableDefinition(
                                         new IrLabel("X"),
                                         comparison(GREATER_THAN, new Call(count, ImmutableList.of(new Reference(BIGINT, "b"))), new Constant(BIGINT, 5L)))
                                 .source(p.values(p.symbol("a"), p.symbol("b", INTEGER)))))))
                 .doesNotFire();
+    }
+
+    @Test
+    public void testDoesNotMergeMatchRecognize()
+    {
+        // MATCH_RECOGNIZE can drop, duplicate, or collapse rows, so the parent's matches can differ from the child's
+        for (RowsPerMatch rowsPerMatch : ImmutableList.of(ONE, ALL_SHOW_EMPTY, ALL_OMIT_EMPTY, ALL_WITH_UNMATCHED)) {
+            tester().assertThat(new MergePatternRecognitionNodesWithoutProject())
+                    .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
+                            .addMeasure(
+                                    p.symbol("parent_measure"),
+                                    new Reference(BIGINT, "pointer"),
+                                    ImmutableMap.of("pointer", new MatchNumberValuePointer()))
+                            .rowsPerMatch(rowsPerMatch)
+                            .pattern(new IrLabel("X"))
+                            .addVariableDefinition(new IrLabel("X"), TRUE)
+                            .source(p.patternRecognition(childBuilder -> childBuilder
+                                    .addMeasure(
+                                            p.symbol("child_measure"),
+                                            new Reference(BIGINT, "pointer"),
+                                            ImmutableMap.of("pointer", new MatchNumberValuePointer()))
+                                    .rowsPerMatch(rowsPerMatch)
+                                    .pattern(new IrLabel("X"))
+                                    .addVariableDefinition(new IrLabel("X"), TRUE)
+                                    .source(p.values(p.symbol("a")))))))
+                    .doesNotFire();
+        }
     }
 
     @Test
@@ -143,7 +183,8 @@ public class TestMergePatternRecognitionNodes
                                 ImmutableMap.of("pointer", new ScalarValuePointer(
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "measure"))))
-                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.patternRecognition(childBuilder -> childBuilder
@@ -151,7 +192,8 @@ public class TestMergePatternRecognitionNodes
                                         p.symbol("measure"),
                                         new Reference(BIGINT, "pointer"),
                                         ImmutableMap.of("pointer", new MatchNumberValuePointer()))
-                                .rowsPerMatch(ALL_SHOW_EMPTY)
+                                .rowsPerMatch(WINDOW)
+                                .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                 .pattern(new IrLabel("X"))
                                 .addVariableDefinition(new IrLabel("X"), TRUE)
                                 .source(p.values(p.symbol("a")))))))
@@ -167,13 +209,13 @@ public class TestMergePatternRecognitionNodes
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "function"))))
                         .rowsPerMatch(WINDOW)
-                        .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.patternRecognition(childBuilder -> childBuilder
                                 .addWindowFunction(p.symbol("function"), new WindowNode.Function(lag, ImmutableList.of(p.symbol("a").toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false))
                                 .rowsPerMatch(WINDOW)
-                                .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                                .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                 .pattern(new IrLabel("X"))
                                 .addVariableDefinition(new IrLabel("X"), TRUE)
                                 .source(p.values(p.symbol("a")))))))
@@ -184,13 +226,13 @@ public class TestMergePatternRecognitionNodes
                 .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
                         .addWindowFunction(p.symbol("dependent"), new WindowNode.Function(lag, ImmutableList.of(p.symbol("function").toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false))
                         .rowsPerMatch(WINDOW)
-                        .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.patternRecognition(childBuilder -> childBuilder
                                 .addWindowFunction(p.symbol("function"), new WindowNode.Function(lag, ImmutableList.of(p.symbol("a").toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false))
                                 .rowsPerMatch(WINDOW)
-                                .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                                .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                 .pattern(new IrLabel("X"))
                                 .addVariableDefinition(new IrLabel("X"), TRUE)
                                 .source(p.values(p.symbol("a")))))))
@@ -201,7 +243,7 @@ public class TestMergePatternRecognitionNodes
                 .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
                         .addWindowFunction(p.symbol("dependent"), new WindowNode.Function(lag, ImmutableList.of(p.symbol("measure").toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false))
                         .rowsPerMatch(WINDOW)
-                        .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.patternRecognition(childBuilder -> childBuilder
@@ -210,7 +252,7 @@ public class TestMergePatternRecognitionNodes
                                         new Reference(BIGINT, "pointer"),
                                         ImmutableMap.of("pointer", new MatchNumberValuePointer()))
                                 .rowsPerMatch(WINDOW)
-                                .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                                .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                 .pattern(new IrLabel("X"))
                                 .addVariableDefinition(new IrLabel("X"), TRUE)
                                 .source(p.values(p.symbol("a")))))))
@@ -229,7 +271,8 @@ public class TestMergePatternRecognitionNodes
                                 ImmutableMap.of("pointer", new ScalarValuePointer(
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "measure"))))
-                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.project(
@@ -239,7 +282,8 @@ public class TestMergePatternRecognitionNodes
                                                 p.symbol("measure"),
                                                 new Reference(BIGINT, "pointer"),
                                                 ImmutableMap.of("pointer", new MatchNumberValuePointer()))
-                                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                                        .rowsPerMatch(WINDOW)
+                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                         .pattern(new IrLabel("X"))
                                         .addVariableDefinition(new IrLabel("X"), TRUE)
                                         .source(p.values(p.symbol("a"))))))))
@@ -254,7 +298,8 @@ public class TestMergePatternRecognitionNodes
                                 ImmutableMap.of("pointer", new ScalarValuePointer(
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "renamed"))))
-                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.project(
@@ -264,7 +309,8 @@ public class TestMergePatternRecognitionNodes
                                                 p.symbol("measure"),
                                                 new Reference(BIGINT, "pointer"),
                                                 ImmutableMap.of("pointer", new MatchNumberValuePointer()))
-                                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                                        .rowsPerMatch(WINDOW)
+                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                         .pattern(new IrLabel("X"))
                                         .addVariableDefinition(new IrLabel("X"), TRUE)
                                         .source(p.values(p.symbol("a"))))))))
@@ -279,7 +325,8 @@ public class TestMergePatternRecognitionNodes
                                 ImmutableMap.of("pointer", new ScalarValuePointer(
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "projected"))))
-                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.project(
@@ -289,7 +336,8 @@ public class TestMergePatternRecognitionNodes
                                                 p.symbol("measure"),
                                                 new Reference(BIGINT, "pointer"),
                                                 ImmutableMap.of("pointer", new MatchNumberValuePointer()))
-                                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                                        .rowsPerMatch(WINDOW)
+                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                         .pattern(new IrLabel("X"))
                                         .addVariableDefinition(new IrLabel("X"), TRUE)
                                         .source(p.values(p.symbol("a"))))))))
@@ -313,7 +361,7 @@ public class TestMergePatternRecognitionNodes
                                         new Symbol(BIGINT, "b"))))
                         .addWindowFunction(p.symbol("parent_function"), new WindowNode.Function(lag, ImmutableList.of(p.symbol("a").toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false))
                         .rowsPerMatch(WINDOW)
-                        .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .skipTo(LAST, ImmutableSet.of(new IrLabel("X")))
                         .seek()
                         .addSubset(new IrLabel("U"), ImmutableSet.of(new IrLabel("X")))
@@ -331,7 +379,7 @@ public class TestMergePatternRecognitionNodes
                                                     new Symbol(BIGINT, "a"))))
                                     .addWindowFunction(p.symbol("child_function"), new WindowNode.Function(lag, ImmutableList.of(p.symbol("b").toSymbolReference()), Optional.empty(), DEFAULT_FRAME, false, false))
                                     .rowsPerMatch(WINDOW)
-                                    .frame(new WindowNode.Frame(ROWS, CURRENT_ROW, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), NO_OTHERS))
+                                    .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                     .skipTo(LAST, ImmutableSet.of(new IrLabel("X")))
                                     .seek()
                                     .addSubset(new IrLabel("U"), ImmutableSet.of(new IrLabel("X")))
@@ -370,65 +418,6 @@ public class TestMergePatternRecognitionNodes
     }
 
     @Test
-    public void testMergeWithoutProjectAndPruneOutputs()
-    {
-        // with the option ONE ROW PER MATCH, only partitioning symbols and measures are the output of PatternRecognitionNode
-        // child_measure is not passed through the parent node, so a pruning projection is added on top of the merged node.
-        tester().assertThat(new MergePatternRecognitionNodesWithoutProject())
-                .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
-                        .partitionBy(ImmutableList.of(p.symbol("c")))
-                        .addMeasure(
-                                p.symbol("parent_measure"),
-                                new Reference(BIGINT, "pointer"),
-                                ImmutableMap.of("pointer", new ScalarValuePointer(
-                                        new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
-                                        new Symbol(BIGINT, "b"))))
-                        .rowsPerMatch(ONE)
-                        .pattern(new IrLabel("X"))
-                        .addVariableDefinition(new IrLabel("X"), TRUE)
-                        .source(p.patternRecognition(childBuilder -> {
-                            childBuilder
-                                    .partitionBy(ImmutableList.of(p.symbol("c")))
-                                    .addMeasure(
-                                            p.symbol("child_measure"),
-                                            new Reference(BIGINT, "pointer"),
-                                            ImmutableMap.of("pointer", new ScalarValuePointer(
-                                                    new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
-                                                    new Symbol(BIGINT, "a"))))
-                                    .rowsPerMatch(ONE)
-                                    .pattern(new IrLabel("X"))
-                                    .addVariableDefinition(new IrLabel("X"), TRUE)
-                                    .source(p.values(p.symbol("a"), p.symbol("b"), p.symbol("c")));
-                        }))))
-                .matches(
-                        project(
-                                ImmutableMap.of(
-                                        "c", expression(new Reference(BIGINT, "c")),
-                                        "parent_measure", expression(new Reference(BIGINT, "parent_measure"))),
-                                patternRecognition(
-                                        builder -> builder
-                                                .specification(specification(ImmutableList.of("c"), ImmutableList.of(), ImmutableMap.of()))
-                                                .addMeasure(
-                                                        "parent_measure",
-                                                        new Reference(BIGINT, "pointer"),
-                                                        ImmutableMap.of("pointer", new ScalarValuePointer(
-                                                                new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
-                                                                new Symbol(BIGINT, "b"))),
-                                                        BIGINT)
-                                                .addMeasure(
-                                                        "child_measure",
-                                                        new Reference(BIGINT, "pointer"),
-                                                        ImmutableMap.of("pointer", new ScalarValuePointer(
-                                                                new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
-                                                                new Symbol(BIGINT, "a"))),
-                                                        BIGINT)
-                                                .rowsPerMatch(ONE)
-                                                .pattern(new IrLabel("X"))
-                                                .addVariableDefinition(new IrLabel("X"), TRUE),
-                                        values("a", "b", "c"))));
-    }
-
-    @Test
     public void testMergeWithProject()
     {
         // project is based on pass-through symbols only
@@ -441,7 +430,8 @@ public class TestMergePatternRecognitionNodes
                                 ImmutableMap.of("pointer", new ScalarValuePointer(
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "a"))))
-                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.project(
@@ -458,7 +448,8 @@ public class TestMergePatternRecognitionNodes
                                                     ImmutableMap.of("pointer", new ScalarValuePointer(
                                                             new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
                                                             new Symbol(BIGINT, "b"))))
-                                            .rowsPerMatch(ALL_SHOW_EMPTY)
+                                            .rowsPerMatch(WINDOW)
+                                            .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                             .pattern(new IrLabel("X"))
                                             .addVariableDefinition(new IrLabel("X"), TRUE)
                                             .source(p.values(p.symbol("a"), p.symbol("b")));
@@ -492,7 +483,8 @@ public class TestMergePatternRecognitionNodes
                                                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
                                                                         new Symbol(BIGINT, "b"))),
                                                                 BIGINT)
-                                                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                                                        .rowsPerMatch(WINDOW)
+                                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                                         .pattern(new IrLabel("X"))
                                                         .addVariableDefinition(new IrLabel("X"), TRUE),
                                                 values("a", "b")))));
@@ -507,7 +499,8 @@ public class TestMergePatternRecognitionNodes
                                 ImmutableMap.of("pointer", new ScalarValuePointer(
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "a"))))
-                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.project(
@@ -524,7 +517,8 @@ public class TestMergePatternRecognitionNodes
                                                     ImmutableMap.of("pointer", new ScalarValuePointer(
                                                             new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
                                                             new Symbol(BIGINT, "b"))))
-                                            .rowsPerMatch(ALL_SHOW_EMPTY)
+                                            .rowsPerMatch(WINDOW)
+                                            .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                             .pattern(new IrLabel("X"))
                                             .addVariableDefinition(new IrLabel("X"), TRUE)
                                             .source(p.values(p.symbol("a"), p.symbol("b")));
@@ -558,7 +552,8 @@ public class TestMergePatternRecognitionNodes
                                                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
                                                                         new Symbol(BIGINT, "b"))),
                                                                 BIGINT)
-                                                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                                                        .rowsPerMatch(WINDOW)
+                                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                                         .pattern(new IrLabel("X"))
                                                         .addVariableDefinition(new IrLabel("X"), TRUE),
                                                 values("a", "b")))));
@@ -578,7 +573,8 @@ public class TestMergePatternRecognitionNodes
                                 ImmutableMap.of("pointer", new ScalarValuePointer(
                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
                                         new Symbol(BIGINT, "expression_1"))))
-                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(new IrLabel("X"), TRUE)
                         .source(p.project(
@@ -595,7 +591,8 @@ public class TestMergePatternRecognitionNodes
                                                     ImmutableMap.of("pointer", new ScalarValuePointer(
                                                             new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
                                                             new Symbol(BIGINT, "b"))))
-                                            .rowsPerMatch(ALL_SHOW_EMPTY)
+                                            .rowsPerMatch(WINDOW)
+                                            .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                             .pattern(new IrLabel("X"))
                                             .addVariableDefinition(new IrLabel("X"), TRUE)
                                             .source(p.values(p.symbol("a"), p.symbol("b")));
@@ -632,7 +629,8 @@ public class TestMergePatternRecognitionNodes
                                                                         new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
                                                                         new Symbol(BIGINT, "b"))),
                                                                 BIGINT)
-                                                        .rowsPerMatch(ALL_SHOW_EMPTY)
+                                                        .rowsPerMatch(WINDOW)
+                                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                                         .pattern(new IrLabel("X"))
                                                         .addVariableDefinition(new IrLabel("X"), TRUE),
                                                 project(
@@ -644,90 +642,13 @@ public class TestMergePatternRecognitionNodes
     }
 
     @Test
-    public void testOneRowPerMatchMergeWithParentDependingOnProject()
-    {
-        // project is based on pass-through symbols only
-        // it produces a symbol `expression_1` necessary for parent node, so it is partially moved to the source of merged node,
-        // and the remaining assignments are moved on top of merged node.
-        // with the option ONE ROW PER MATCH, only partitioning symbols and measures are the output of PatternRecognitionNode
-        tester().assertThat(new MergePatternRecognitionNodesWithProject())
-                .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
-                        .partitionBy(ImmutableList.of(p.symbol("a")))
-                        .addMeasure(
-                                p.symbol("parent_measure"),
-                                new Reference(BIGINT, "pointer"),
-                                ImmutableMap.of("pointer", new ScalarValuePointer(
-                                        new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
-                                        new Symbol(BIGINT, "expression_1"))))
-                        .rowsPerMatch(ONE)
-                        .pattern(new IrLabel("X"))
-                        .addVariableDefinition(new IrLabel("X"), TRUE)
-                        .source(p.project(
-                                Assignments.builder()
-                                        .put(p.symbol("a"), new Reference(BIGINT, "a"))
-                                        .put(p.symbol("child_measure"), new Reference(BIGINT, "child_measure"))
-                                        .put(p.symbol("expression_1"), new Call(MULTIPLY_BIGINT, ImmutableList.of(new Reference(BIGINT, "a"), new Reference(BIGINT, "a"))))
-                                        .put(p.symbol("expression_2"), new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "a"), new Reference(BIGINT, "a"))))
-                                        .build(),
-                                p.patternRecognition(childBuilder -> {
-                                    childBuilder
-                                            .partitionBy(ImmutableList.of(p.symbol("a")))
-                                            .addMeasure(
-                                                    p.symbol("child_measure"),
-                                                    new Reference(BIGINT, "pointer"),
-                                                    ImmutableMap.of("pointer", new ScalarValuePointer(
-                                                            new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
-                                                            new Symbol(BIGINT, "b"))))
-                                            .rowsPerMatch(ONE)
-                                            .pattern(new IrLabel("X"))
-                                            .addVariableDefinition(new IrLabel("X"), TRUE)
-                                            .source(p.values(p.symbol("a"), p.symbol("b")));
-                                })))))
-                .matches(
-                        project(
-                                ImmutableMap.of(
-                                        "a", expression(new Reference(BIGINT, "a")),
-                                        "parent_measure", expression(new Reference(BIGINT, "parent_measure"))),
-                                project(
-                                        ImmutableMap.of(
-                                                "a", expression(new Reference(BIGINT, "a")),
-                                                "parent_measure", expression(new Reference(BIGINT, "parent_measure")),
-                                                "child_measure", expression(new Reference(BIGINT, "child_measure")),
-                                                "expression_2", expression(new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "a"), new Reference(BIGINT, "a"))))),
-                                        patternRecognition(
-                                                builder -> builder
-                                                        .specification(specification(ImmutableList.of("a"), ImmutableList.of(), ImmutableMap.of()))
-                                                        .addMeasure(
-                                                                "parent_measure",
-                                                                new Reference(BIGINT, "pointer"),
-                                                                ImmutableMap.of("pointer", new ScalarValuePointer(
-                                                                        new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), true, true, 0, 0),
-                                                                        new Symbol(UNKNOWN, "expression_1"))),
-                                                                BIGINT)
-                                                        .addMeasure(
-                                                                "child_measure",
-                                                                new Reference(BIGINT, "pointer"),
-                                                                ImmutableMap.of("pointer", new ScalarValuePointer(
-                                                                        new LogicalIndexPointer(ImmutableSet.of(new IrLabel("X")), false, true, 0, 0),
-                                                                        new Symbol(UNKNOWN, "b"))),
-                                                                BIGINT)
-                                                        .rowsPerMatch(ONE)
-                                                        .pattern(new IrLabel("X"))
-                                                        .addVariableDefinition(new IrLabel("X"), TRUE),
-                                                project(
-                                                        ImmutableMap.of(
-                                                                "a", expression(new Reference(BIGINT, "a")),
-                                                                "b", expression(new Reference(BIGINT, "b")),
-                                                                "expression_1", PlanMatchPattern.expression(new Call(MULTIPLY_BIGINT, ImmutableList.of(new Reference(BIGINT, "a"), new Reference(BIGINT, "a"))))),
-                                                        values("a", "b"))))));
-    }
-
-    @Test
     public void testMergeWithAggregation()
     {
         ResolvedFunction count = tester().getMetadata().resolveBuiltinFunction(CHAR_VARCHAR_COERCION, "count", ImmutableList.of(BIGINT));
         tester().assertThat(new MergePatternRecognitionNodesWithoutProject())
                 .on(p -> p.patternRecognition(parentBuilder -> parentBuilder
+                        .rowsPerMatch(WINDOW)
+                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                         .pattern(new IrLabel("X"))
                         .addVariableDefinition(
                                 new IrLabel("X"),
@@ -739,6 +660,8 @@ public class TestMergePatternRecognitionNodes
                                         Optional.empty(),
                                         Optional.empty())))
                         .source(p.patternRecognition(childBuilder -> childBuilder
+                                .rowsPerMatch(WINDOW)
+                                .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                 .pattern(new IrLabel("X"))
                                 .addVariableDefinition(
                                         new IrLabel("X"),
@@ -753,6 +676,8 @@ public class TestMergePatternRecognitionNodes
                 .matches(
                         patternRecognition(
                                 builder -> builder
+                                        .rowsPerMatch(WINDOW)
+                                        .frame(ROWS_CURRENT_TO_UNBOUNDED)
                                         .pattern(new IrLabel("X"))
                                         .addVariableDefinition(
                                                 new IrLabel("X"),
