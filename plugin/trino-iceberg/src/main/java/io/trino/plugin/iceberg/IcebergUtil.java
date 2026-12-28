@@ -1494,7 +1494,7 @@ public final class IcebergUtil
                 FileEntry fileEntry = fileIterator.next();
                 Location fileLocation = fileEntry.location();
                 String fileName = fileLocation.fileName();
-                if (fileName.endsWith(METADATA_FILE_EXTENSION)) {
+                if (fileName.endsWith(METADATA_FILE_EXTENSION) || fileName.endsWith(METADATA_FILE_EXTENSION + ".gz")) {
                     int versionNumber = parseVersion(fileName);
                     if (versionNumber > latestMetadataVersion) {
                         latestMetadataVersion = versionNumber;
