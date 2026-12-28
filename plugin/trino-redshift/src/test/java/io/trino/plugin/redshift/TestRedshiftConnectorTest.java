@@ -27,7 +27,10 @@ import io.trino.plugin.jdbc.RemoteLogTracingEvent;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.planner.plan.AggregationNode;
+import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.GroupIdNode;
+import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorBehavior;
@@ -66,7 +69,9 @@ import static io.trino.plugin.redshift.TestingRedshiftServer.executeInRedshiftWi
 import static io.trino.plugin.redshift.TestingRedshiftServer.executeWithRedshiftWithRetry;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.Math.round;
 import static java.lang.String.format;
@@ -102,7 +107,7 @@ public class TestRedshiftConnectorTest
             case SUPPORTS_COMMENT_ON_COLUMN,
                  SUPPORTS_CANCELLATION,
                  SUPPORTS_JOIN_PUSHDOWN,
-                 SUPPORTS_JOIN_PUSHDOWN_WITH_VARCHAR_EQUALITY -> true;
+                 SUPPORTS_TOPN_PUSHDOWN_WITH_CHAR -> true;
             case SUPPORTS_ADD_COLUMN_NOT_NULL_CONSTRAINT,
                  SUPPORTS_ADD_COLUMN_WITH_COMMENT,
                  SUPPORTS_ADD_COLUMN_WITH_POSITION,
@@ -117,6 +122,8 @@ public class TestRedshiftConnectorTest
                  SUPPORTS_JOIN_PUSHDOWN_WITH_FULL_JOIN,
                  SUPPORTS_MAP_TYPE,
                  SUPPORTS_PREDICATE_ARITHMETIC_EXPRESSION_PUSHDOWN,
+                 SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_EQUALITY,
+                 SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY,
                  SUPPORTS_RENAME_TABLE_ACROSS_SCHEMAS,
                  SUPPORTS_ROW_TYPE,
                  SUPPORTS_ROW_LEVEL_UPDATE,
@@ -465,10 +472,9 @@ public class TestRedshiftConnectorTest
         String tableName = "distinct_strings" + randomNameSuffix();
 
         try (TestTable testTable = newTrinoTable(tableName, "(t_char CHAR(5), t_varchar VARCHAR(5))", rows)) {
-            // Single count(DISTINCT ...) can be pushed even down even if SUPPORTS_AGGREGATION_PUSHDOWN_COUNT_DISTINCT == false as GROUP BY
             assertThat(query("SELECT count(DISTINCT t_varchar) FROM " + testTable.getName()))
                     .matches("VALUES BIGINT '6'")
-                    .isFullyPushedDown();
+                    .isNotFullyPushedDown(AggregationNode.class);
 
             // Single count(DISTINCT ...) can be pushed down even if SUPPORTS_AGGREGATION_PUSHDOWN_COUNT_DISTINCT == false as GROUP BY
             assertThat(query("SELECT count(DISTINCT t_char) FROM " + testTable.getName()))
@@ -489,23 +495,34 @@ public class TestRedshiftConnectorTest
 
             assertThat(query(withMarkDistinct, "SELECT count(DISTINCT t_char), count(DISTINCT t_varchar) FROM " + testTable.getName()))
                     .matches("VALUES (BIGINT '6', BIGINT '6')")
-                    .isFullyPushedDown();
+                    .isNotFullyPushedDown(MarkDistinctNode.class, ExchangeNode.class, ExchangeNode.class);
 
             assertThat(query(withSingleStepDistinct, "SELECT count(DISTINCT t_char), count(DISTINCT t_varchar) FROM " + testTable.getName()))
                     .matches("VALUES (BIGINT '6', BIGINT '6')")
-                    .isFullyPushedDown();
+                    .isNotFullyPushedDown(node(AggregationNode.class, anyTree(node(TableScanNode.class))));
 
             assertThat(query(withPreAggregate, "SELECT count(DISTINCT t_char), count(DISTINCT t_varchar) FROM " + testTable.getName()))
                     .matches("VALUES (BIGINT '6', BIGINT '6')")
-                    .isFullyPushedDown();
+                    .isNotFullyPushedDown(node(AggregationNode.class, project(node(AggregationNode.class, anyTree(node(GroupIdNode.class, node(TableScanNode.class)))))));
         }
     }
 
     @Override
-    protected boolean expectCharMinMaxPushdown()
+    protected boolean expectCharGroupingPushdown()
     {
-        // Redshift compares CHAR values without padding, so CHAR min and max are not pushed down
-        return false;
+        // Redshift and Trino agree on CHAR equality
+        return true;
+    }
+
+    @Test
+    public void testVarcharMinMaxWithTrailingSpaces()
+    {
+        // Redshift compares 'a' and 'a ' as equal, so it could return either value as the min and the max
+        try (TestTable table = newTrinoTable("test_varchar_min_max", "(v varchar(5))", List.of("'a'", "'a '"))) {
+            assertThat(query("SELECT min(v), max(v) FROM " + table.getName()))
+                    .matches("VALUES (CAST('a' AS varchar(5)), CAST('a ' AS varchar(5)))")
+                    .isNotFullyPushedDown(AggregationNode.class);
+        }
     }
 
     @Test
@@ -601,7 +618,7 @@ public class TestRedshiftConnectorTest
 
             // GROUP BY and WHERE on varchar column
             // GROUP BY and WHERE on "other" (not aggregation key, not aggregation input)
-            assertThat(query("SELECT regionkey, sum(nationkey) FROM " + nation + " WHERE regionkey < 4 AND name > 'AAA' GROUP BY regionkey")).isFullyPushedDown();
+            assertThat(query("SELECT regionkey, sum(nationkey) FROM " + nation + " WHERE regionkey < 4 AND name > 'AAA' GROUP BY regionkey")).isNotFullyPushedDown(FilterNode.class);
             // GROUP BY above WHERE and LIMIT
             assertThat(query("SELECT regionkey, sum(nationkey) FROM (SELECT * FROM " + nation + " WHERE regionkey < 2 LIMIT 11) GROUP BY regionkey")).isFullyPushedDown();
             // GROUP BY above TopN
@@ -612,13 +629,13 @@ public class TestRedshiftConnectorTest
                     "SELECT n.regionkey, sum(c.acctbal) acctbals FROM " + nation + " n LEFT JOIN " + customer + " c USING (nationkey) GROUP BY 1"))
                     .isFullyPushedDown();
             // GROUP BY with WHERE on neither grouping nor aggregation column
-            assertThat(query("SELECT nationkey, min(regionkey) FROM " + nation + " WHERE name = 'ARGENTINA' GROUP BY nationkey")).isFullyPushedDown();
+            assertThat(query("SELECT nationkey, min(regionkey) FROM " + nation + " WHERE name = 'ARGENTINA' GROUP BY nationkey")).isNotFullyPushedDown(FilterNode.class);
             // aggregation on varchar column
             assertThat(query("SELECT count(name) FROM " + nation)).isFullyPushedDown();
             // aggregation on varchar column with GROUPING
             assertThat(query("SELECT nationkey, count(name) FROM " + nation + " GROUP BY nationkey")).isFullyPushedDown();
             // aggregation on varchar column with WHERE
-            assertThat(query("SELECT count(name) FROM " + nation + " WHERE name = 'ARGENTINA'")).isFullyPushedDown();
+            assertThat(query("SELECT count(name) FROM " + nation + " WHERE name = 'ARGENTINA'")).isNotFullyPushedDown(FilterNode.class);
         }
         finally {
             executeInRedshiftWithRetry("DROP TABLE IF EXISTS " + nation);
@@ -837,14 +854,15 @@ public class TestRedshiftConnectorTest
             assertThat(query(session, joinQuery.formatted("FULL JOIN", "l.c_decimal_10_2 = r.c_bigint")))
                     .joinIsNotFullyPushedDown();
 
+            // Redshift ignores trailing spaces when it compares varchar values, so varchar joins are not pushed down
             // Implicit cast between bounded varchar
             String joinWithBoundedVarchar = "SELECT l.id FROM %s l %s %s r ON l.c_varchar_50 = r.c_varchar_100".formatted(leftTable.getName(), "%s", rightTable.getName());
             assertThat(query(session, joinWithBoundedVarchar.formatted("LEFT JOIN")))
-                    .isFullyPushedDown();
+                    .joinIsNotFullyPushedDown();
             assertThat(query(session, joinWithBoundedVarchar.formatted("RIGHT JOIN")))
-                    .isFullyPushedDown();
+                    .joinIsNotFullyPushedDown();
             assertThat(query(session, joinWithBoundedVarchar.formatted("INNER JOIN")))
-                    .isFullyPushedDown();
+                    .joinIsNotFullyPushedDown();
             // Full Join pushdown is not supported
             assertThat(query(session, joinWithBoundedVarchar.formatted("FULL JOIN")))
                     .joinIsNotFullyPushedDown();
@@ -852,11 +870,11 @@ public class TestRedshiftConnectorTest
             // Implicit cast between bounded and max allowed precision varchar
             String joinWithMaxPrecisionVarchar = "SELECT l.id FROM %s l %s %s r ON l.c_varchar_50 = r.c_varchar".formatted(leftTable.getName(), "%s", rightTable.getName());
             assertThat(query(session, joinWithMaxPrecisionVarchar.formatted("LEFT JOIN")))
-                    .isFullyPushedDown();
+                    .joinIsNotFullyPushedDown();
             assertThat(query(session, joinWithMaxPrecisionVarchar.formatted("RIGHT JOIN")))
-                    .isFullyPushedDown();
+                    .joinIsNotFullyPushedDown();
             assertThat(query(session, joinWithMaxPrecisionVarchar.formatted("INNER JOIN")))
-                    .isFullyPushedDown();
+                    .joinIsNotFullyPushedDown();
             // Full Join pushdown is not supported
             assertThat(query(session, joinWithMaxPrecisionVarchar.formatted("FULL JOIN")))
                     .joinIsNotFullyPushedDown();

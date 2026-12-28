@@ -390,6 +390,7 @@ public abstract class BaseJdbcConnectorTest
         }
 
         boolean supportsPushdownWithVarcharInequality = hasBehavior(SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY);
+        boolean supportsCharGroupingPushdown = expectCharGroupingPushdown();
         boolean supportsCountDistinctPushdown = hasBehavior(SUPPORTS_AGGREGATION_PUSHDOWN_COUNT_DISTINCT);
         boolean supportsSumDistinctPushdown = hasBehavior(SUPPORTS_AGGREGATION_PUSHDOWN);
 
@@ -406,18 +407,11 @@ public abstract class BaseJdbcConnectorTest
             // case-sensitive functions prevent pushdown
             assertConditionallyPushedDown(
                     getSession(),
-                    "SELECT max(a_string), min(a_string) FROM " + table.getName(),
+                    "SELECT max(a_string), min(a_string), max(a_char), min(a_char) FROM " + table.getName(),
                     supportsPushdownWithVarcharInequality,
                     aggregationOverTableScan)
                     .skippingTypesCheck()
-                    .matches("VALUES ('b', 'A')");
-            assertConditionallyPushedDown(
-                    getSession(),
-                    "SELECT max(a_char), min(a_char) FROM " + table.getName(),
-                    expectCharMinMaxPushdown(),
-                    aggregationOverTableScan)
-                    .skippingTypesCheck()
-                    .matches("VALUES ('b', 'A')");
+                    .matches("VALUES ('b', 'A', 'b', 'A')");
             // distinct over case-sensitive column prevents pushdown
             assertConditionallyPushedDown(
                     getSession(),
@@ -429,7 +423,7 @@ public abstract class BaseJdbcConnectorTest
             assertConditionallyPushedDown(
                     getSession(),
                     "SELECT distinct a_char FROM " + table.getName(),
-                    supportsPushdownWithVarcharInequality,
+                    supportsCharGroupingPushdown,
                     groupingAggregationOverTableScan)
                     .skippingTypesCheck()
                     .matches("VALUES 'A', 'B', 'a', 'b'");
@@ -444,7 +438,7 @@ public abstract class BaseJdbcConnectorTest
             assertConditionallyPushedDown(
                     getSession(),
                     "SELECT a_char, count(*) FROM " + table.getName() + " GROUP BY a_char",
-                    supportsPushdownWithVarcharInequality,
+                    supportsCharGroupingPushdown,
                     groupingAggregationOverTableScan)
                     .skippingTypesCheck()
                     .matches("VALUES ('A', BIGINT '1'), ('B', BIGINT '1'), ('a', BIGINT '1'), ('b', BIGINT '1')");
@@ -464,7 +458,7 @@ public abstract class BaseJdbcConnectorTest
             assertConditionallyPushedDown(
                     getSession(),
                     "SELECT count(DISTINCT a_char) FROM " + table.getName(),
-                    supportsPushdownWithVarcharInequality,
+                    supportsCharGroupingPushdown,
                     groupingAggregationOverTableScan)
                     .skippingTypesCheck()
                     .matches("VALUES BIGINT '4'");
@@ -482,6 +476,7 @@ public abstract class BaseJdbcConnectorTest
                     withMarkDistinct,
                     node(ExchangeNode.class, node(AggregationNode.class, anyTree(node(TableScanNode.class)))),
                     supportsPushdownWithVarcharInequality,
+                    supportsCharGroupingPushdown,
                     supportsCountDistinctPushdown,
                     supportsSumDistinctPushdown,
                     table);
@@ -489,6 +484,7 @@ public abstract class BaseJdbcConnectorTest
                     withSingleStep,
                     node(AggregationNode.class, anyTree(node(TableScanNode.class))),
                     supportsPushdownWithVarcharInequality,
+                    supportsCharGroupingPushdown,
                     supportsCountDistinctPushdown,
                     supportsSumDistinctPushdown,
                     table);
@@ -496,6 +492,7 @@ public abstract class BaseJdbcConnectorTest
                     withPreAggregate,
                     node(AggregationNode.class, project(node(AggregationNode.class, anyTree(node(GroupIdNode.class, node(TableScanNode.class)))))),
                     supportsPushdownWithVarcharInequality,
+                    supportsCharGroupingPushdown,
                     supportsCountDistinctPushdown,
                     supportsSumDistinctPushdown,
                     table);
@@ -506,6 +503,7 @@ public abstract class BaseJdbcConnectorTest
             Session session,
             PlanMatchPattern otherwiseExpected,
             boolean supportsPushdownWithVarcharInequality,
+            boolean supportsCharGroupingPushdown,
             boolean supportsCountDistinctPushdown,
             boolean supportsSumDistinctPushdown,
             TestTable table)
@@ -521,7 +519,7 @@ public abstract class BaseJdbcConnectorTest
         assertConditionallyPushedDown(
                 session,
                 "SELECT count(DISTINCT a_char), count(DISTINCT a_bigint) FROM " + table.getName(),
-                supportsPushdownWithVarcharInequality && supportsCountDistinctPushdown,
+                supportsCharGroupingPushdown && supportsCountDistinctPushdown,
                 otherwiseExpected)
                 .skippingTypesCheck()
                 .matches("VALUES (BIGINT '4', BIGINT '3')");
@@ -537,13 +535,13 @@ public abstract class BaseJdbcConnectorTest
         assertConditionallyPushedDown(
                 session,
                 "SELECT count(DISTINCT a_char), sum(DISTINCT a_bigint) FROM " + table.getName(),
-                supportsPushdownWithVarcharInequality && supportsSumDistinctPushdown,
+                supportsCharGroupingPushdown && supportsSumDistinctPushdown,
                 otherwiseExpected)
                 .skippingTypesCheck()
                 .matches(sumDistinctAggregationPushdownExpectedResult());
     }
 
-    protected boolean expectCharMinMaxPushdown()
+    protected boolean expectCharGroupingPushdown()
     {
         return hasBehavior(SUPPORTS_PREDICATE_PUSHDOWN_WITH_VARCHAR_INEQUALITY);
     }
