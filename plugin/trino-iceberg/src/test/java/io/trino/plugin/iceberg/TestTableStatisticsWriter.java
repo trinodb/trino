@@ -14,9 +14,16 @@
 
 package io.trino.plugin.iceberg;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.trino.plugin.iceberg.TestIcebergMaterializedViewSummary.FakeSnapshot;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.puffin.PuffinCompressionCodec;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
+
+import static org.apache.iceberg.SnapshotSummary.TOTAL_RECORDS_PROP;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestTableStatisticsWriter
@@ -31,5 +38,46 @@ public class TestTableStatisticsWriter
                 .isEmpty();
         assertThat(TableStatisticsWriter.tryGetCompressionCodec("my_codec"))
                 .isEmpty();
+    }
+
+    @Test
+    public void testMaySnapshotHaveDataWithNullSummary()
+    {
+        ManifestFile addedFilesManifest = manifestFile(true, false);
+        ManifestFile existingFilesManifest = manifestFile(false, true);
+        ManifestFile emptyManifest = manifestFile(false, false);
+
+        assertThat(TableStatisticsWriter.maySnapshotHaveData(
+                new FakeSnapshot(null, ImmutableList.of(addedFilesManifest)),
+                null))
+                .isTrue();
+        assertThat(TableStatisticsWriter.maySnapshotHaveData(
+                new FakeSnapshot(null, ImmutableList.of(existingFilesManifest)),
+                null))
+                .isTrue();
+        assertThat(TableStatisticsWriter.maySnapshotHaveData(
+                new FakeSnapshot(null, ImmutableList.of(emptyManifest)),
+                null))
+                .isFalse();
+        assertThat(TableStatisticsWriter.maySnapshotHaveData(
+                new FakeSnapshot(ImmutableMap.of(TOTAL_RECORDS_PROP, "0"), ImmutableList.of(addedFilesManifest)),
+                null))
+                .isFalse();
+        assertThat(TableStatisticsWriter.maySnapshotHaveData(
+                new FakeSnapshot(ImmutableMap.of(TOTAL_RECORDS_PROP, "5"), ImmutableList.of()),
+                null))
+                .isTrue();
+    }
+
+    private static ManifestFile manifestFile(boolean hasAddedFiles, boolean hasExistingFiles)
+    {
+        return (ManifestFile) Proxy.newProxyInstance(
+                ManifestFile.class.getClassLoader(),
+                new Class<?>[] {ManifestFile.class},
+                (_, method, _) -> switch (method.getName()) {
+                    case "hasAddedFiles" -> hasAddedFiles;
+                    case "hasExistingFiles" -> hasExistingFiles;
+                    default -> throw new UnsupportedOperationException("Unexpected method call: " + method.getName());
+                });
     }
 }
