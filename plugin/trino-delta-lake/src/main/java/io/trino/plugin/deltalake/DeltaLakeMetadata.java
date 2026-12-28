@@ -3887,12 +3887,12 @@ public class DeltaLakeMetadata
                 tableHandle.getMetadataEntry(),
                 tableHandle.getProtocolEntry(),
                 // Do not simplify the enforced constraint, the connector is guaranteeing the constraint will be applied as is.
-                // The unenforced constraint will still be checked by the engine.
+                // The engine still checks the unenforced constraint, except for metadata columns, so do not simplify their domains either.
                 tableHandle.getEnforcedPartitionConstraint()
                         .intersect(newEnforcedConstraint),
                 tableHandle.getNonPartitionConstraint()
                         .intersect(newUnenforcedConstraint)
-                        .simplify(domainCompactionThreshold)
+                        .transformDomains((column, domain) -> isMetadataColumnHandle(column) ? domain : domain.simplify(domainCompactionThreshold))
                         .intersect(tableHandle.getNonPartitionConstraint()),
                 Sets.union(tableHandle.getConstraintColumns(), newConstraintColumns),
                 tableHandle.isMerge(),
