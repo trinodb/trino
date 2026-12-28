@@ -36,7 +36,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.cloud.bigquery.storage.v1.WriteStream.Type.COMMITTED;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -44,6 +43,7 @@ import static io.trino.plugin.bigquery.BigQueryErrorCode.BIGQUERY_BAD_WRITE;
 import static io.trino.plugin.bigquery.BigQueryTypeUtils.readNativeValue;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
+import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.CompletableFuture.completedFuture;
 
 public class BigQueryPageSink
@@ -51,12 +51,14 @@ public class BigQueryPageSink
 {
     private final BigQueryWriteClient client;
     private final CreateWriteStreamRequest createWriteStreamRequest;
-    private final AtomicReference<WriteStream> writeStream = new AtomicReference<>();
     private final List<String> columnNames;
     private final List<Type> columnTypes;
     private final ConnectorPageSinkId pageSinkId;
     private final Optional<String> pageSinkIdColumnName;
     private final RetrySettings retrySettings;
+
+    private WriteStream writeStream;
+    private JsonStreamWriter writer;
 
     public BigQueryPageSink(
             BigQueryWriteClient client,
@@ -109,31 +111,41 @@ public class BigQueryPageSink
 
     private void insertWithCommitted(JSONArray batch)
     {
-        WriteStream stream = writeStream.updateAndGet(this::getOrCreateWriteStream);
-        try (JsonStreamWriter writer = JsonStreamWriter.newBuilder(stream.getName(), stream.getTableSchema(), client).setRetrySettings(retrySettings).build()) {
-            ApiFuture<AppendRowsResponse> future = writer.append(batch);
-            AppendRowsResponse response = future.get(); // Throw error
-            if (response.hasError()) {
-                throw new TrinoException(BIGQUERY_BAD_WRITE, format("Response has error: %s", response.getError().getMessage()));
+        AppendRowsResponse response;
+        try {
+            if (writeStream == null) {
+                writeStream = client.createWriteStream(createWriteStreamRequest);
             }
+            if (writer == null || writer.isClosed()) {
+                if (writer != null) {
+                    JsonStreamWriter closedWriter = writer;
+                    writer = null;
+                    closedWriter.close();
+                }
+                writer = JsonStreamWriter.newBuilder(writeStream.getName(), writeStream.getTableSchema(), client)
+                        .setRetrySettings(retrySettings)
+                        .build();
+            }
+            ApiFuture<AppendRowsResponse> future = writer.append(batch);
+            response = future.get(); // Throw error
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TrinoException(BIGQUERY_BAD_WRITE, "Failed to insert rows: " + requireNonNullElse(e.getMessage(), e), e);
         }
         catch (Exception e) {
-            throw new TrinoException(BIGQUERY_BAD_WRITE, "Failed to insert rows", e);
+            throw new TrinoException(BIGQUERY_BAD_WRITE, "Failed to insert rows: " + requireNonNullElse(e.getMessage(), e), e);
         }
-    }
 
-    private WriteStream getOrCreateWriteStream(WriteStream current)
-    {
-        if (current == null) {
-            return client.createWriteStream(createWriteStreamRequest);
+        if (response.hasError()) {
+            throw new TrinoException(BIGQUERY_BAD_WRITE, format("Response has error: %s", response.getError().getMessage()));
         }
-        return current;
     }
 
     @Override
     public CompletableFuture<Collection<Slice>> finish()
     {
-        client.close();
+        close();
         Slice value = Slices.allocate(Long.BYTES);
         value.setLong(0, pageSinkId.getId());
         return completedFuture(ImmutableList.of(value));
@@ -142,6 +154,15 @@ public class BigQueryPageSink
     @Override
     public void abort()
     {
-        client.close();
+        close();
+    }
+
+    private void close()
+    {
+        JsonStreamWriter currentWriter = writer;
+        writer = null;
+        try (client; currentWriter) {
+            // Closed in reverse order: writer before client
+        }
     }
 }
