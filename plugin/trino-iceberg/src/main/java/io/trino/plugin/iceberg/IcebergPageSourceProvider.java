@@ -213,6 +213,7 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFrom
 import static io.trino.plugin.iceberg.IcebergSessionProperties.useParquetBloomFilter;
 import static io.trino.plugin.iceberg.IcebergSplitSource.partitionMatchesPredicate;
 import static io.trino.plugin.iceberg.IcebergTypes.convertIcebergValueToTrino;
+import static io.trino.plugin.iceberg.IcebergTypes.isIcebergGeospatialType;
 import static io.trino.plugin.iceberg.IcebergUtil.convertToLowercase;
 import static io.trino.plugin.iceberg.IcebergUtil.deserializePartitionValue;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnHandle;
@@ -2011,11 +2012,6 @@ public class IcebergPageSourceProvider
         }
 
         builder.append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
-    }
-
-    private static boolean isIcebergGeospatialType(org.apache.iceberg.types.Type.PrimitiveType type)
-    {
-        return type instanceof Types.GeometryType || type instanceof Types.GeographyType;
     }
 
     private static int getIcebergGeospatialSrid(org.apache.iceberg.types.Type.PrimitiveType type)

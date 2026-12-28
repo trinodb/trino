@@ -222,10 +222,15 @@ public final class IcebergTypes
 
         // Geometry and Geography should never reach here - they're excluded from
         // partitioning and statistics
-        if (icebergType instanceof Types.GeometryType || icebergType instanceof Types.GeographyType) {
+        if (isIcebergGeospatialType(icebergType)) {
             throw new UnsupportedOperationException("Geometry/Geography values cannot be converted from Iceberg partition or statistics values");
         }
 
         throw new UnsupportedOperationException("Unsupported iceberg type: " + icebergType);
+    }
+
+    public static boolean isIcebergGeospatialType(Type type)
+    {
+        return type instanceof Types.GeometryType || type instanceof Types.GeographyType;
     }
 }

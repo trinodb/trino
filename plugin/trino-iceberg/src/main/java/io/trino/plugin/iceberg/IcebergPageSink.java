@@ -90,6 +90,7 @@ import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_TOO_MANY_OPEN_PAR
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getOrcWriterValidatePercentage;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isSortedWritingEnabled;
+import static io.trino.plugin.iceberg.IcebergTypes.isIcebergGeospatialType;
 import static io.trino.plugin.iceberg.IcebergUtil.getTopLevelColumns;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
 import static io.trino.plugin.iceberg.util.Timestamps.getTimestampTzMicros;
@@ -540,11 +541,6 @@ public class IcebergPageSink
         }
 
         builder.append(block.getUnderlyingValueBlock(), block.getUnderlyingValuePosition(position));
-    }
-
-    private static boolean isIcebergGeospatialType(PrimitiveType type)
-    {
-        return type instanceof Types.GeometryType || type instanceof Types.GeographyType;
     }
 
     private static int getIcebergGeospatialSrid(PrimitiveType type)

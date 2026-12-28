@@ -66,8 +66,12 @@ import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.locationtech.jts.geom.Coordinate;
+import org.locationtech.jts.geom.GeometryFactory;
+import org.locationtech.jts.io.WKBWriter;
 
 import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -2107,6 +2111,58 @@ public class TestIcebergV3
                                 "(2, VARCHAR 'POINT (12.5 -45.25)', 4326)");
             }
         }
+    }
+
+    @Test
+    void testReadGeometryBoundsWrittenByIceberg()
+            throws IOException
+    {
+        String tableName = "test_geometry_bounds_written_by_iceberg_" + randomNameSuffix();
+        Table table = createV3Table(tableName, new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "geom", Types.GeometryType.crs84())));
+
+        // Iceberg's own writer records a bounding box for each geometry column of a data file
+        GeometryFactory geometryFactory = new GeometryFactory();
+        WKBWriter wkbWriter = new WKBWriter();
+        appendDataFile(table, FileFormat.PARQUET, geometryRecord(table, 1, ByteBuffer.wrap(wkbWriter.write(geometryFactory.createPoint(new Coordinate(1, 2))))), null);
+        appendDataFile(table, FileFormat.PARQUET, geometryRecord(table, 2, ByteBuffer.wrap(wkbWriter.write(geometryFactory.createPoint(new Coordinate(3, -4))))), null);
+        appendDataFile(table, FileFormat.PARQUET, geometryRecord(table, 3, null), null);
+
+        assertThat(query("SELECT element_at(data_file.lower_bounds, 1), element_at(data_file.lower_bounds, 2), element_at(data_file.upper_bounds, 2) FROM \"" + tableName + "$entries\""))
+                .matches("VALUES " +
+                        "(VARCHAR '1', VARCHAR 'GeospatialBound(x=1.0, y=2.0)', VARCHAR 'GeospatialBound(x=1.0, y=2.0)'), " +
+                        "(VARCHAR '2', VARCHAR 'GeospatialBound(x=3.0, y=-4.0)', VARCHAR 'GeospatialBound(x=3.0, y=-4.0)'), " +
+                        "(VARCHAR '3', NULL, NULL)");
+
+        // spatial bounds are bounding boxes, not the minimum and maximum of the values, while the null counts still count
+        assertThat(computeActual("SHOW STATS FOR " + tableName).project("column_name", "nulls_fraction", "low_value", "high_value").getMaterializedRows())
+                .extracting(MaterializedRow::getFields)
+                .containsExactlyInAnyOrder(
+                        Arrays.asList("id", 0.0, "1", "3"),
+                        Arrays.asList("geom", 1.0 / 3, null, null),
+                        Arrays.asList(null, null, null, null));
+        assertThat(query("SELECT lower_bounds.\"1\", lower_bounds.\"2\" IS NULL, upper_bounds.\"2\" IS NULL FROM \"" + tableName + "$files\""))
+                .matches("VALUES (1, true, true), (2, true, true), (3, true, true)");
+        // the readable metrics show the bounds as JSON null
+        assertThat(query("SELECT json_extract_scalar(readable_metrics, '$.geom.null_value_count'), json_format(json_extract(readable_metrics, '$.geom.lower_bound')) FROM \"" + tableName + "$files\""))
+                .matches("VALUES (VARCHAR '0', VARCHAR 'null'), (VARCHAR '0', VARCHAR 'null'), (VARCHAR '1', VARCHAR 'null')");
+        assertThat(query("SELECT json_format(json_extract(readable_metrics, '$.geom.upper_bound')) FROM \"" + tableName + "$entries\""))
+                .matches("VALUES VARCHAR 'null', VARCHAR 'null', VARCHAR 'null'");
+
+        // a join on the geometry column gives the scan a dynamic filter on it
+        assertThat(query("SELECT count(*) FROM " + tableName + " a JOIN " + tableName + " b ON a.geom = b.geom"))
+                .matches("VALUES BIGINT '2'");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    private static Record geometryRecord(Table table, int id, ByteBuffer geometry)
+    {
+        Record record = GenericRecord.create(table.schema());
+        record.setField("id", id);
+        record.setField("geom", geometry);
+        return record;
     }
 
     @Test

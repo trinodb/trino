@@ -866,13 +866,20 @@ public class IcebergSplitSource
             Long nanValueCount = nanValueCounts == null ? null : nanValueCounts.get(fieldId);
             boolean mayContainNaN = nanValueCount == null || nanValueCount > 0;
             Type type = fieldIdToType.get(fieldId);
+            Object lowerBound = null;
+            Object upperBound = null;
+            // Spatial bounds describe a bounding box and cannot form a range of column values
+            if (column.getType().isOrderable()) {
+                lowerBound = lowerBounds == null ? null : fromByteBuffer(type, lowerBounds.get(fieldId));
+                upperBound = upperBounds == null ? null : fromByteBuffer(type, upperBounds.get(fieldId));
+            }
             domainBuilder.put(
                     column,
                     domainForStatistics(
                             column,
                             type,
-                            lowerBounds == null ? null : fromByteBuffer(type, lowerBounds.get(fieldId)),
-                            upperBounds == null ? null : fromByteBuffer(type, upperBounds.get(fieldId)),
+                            lowerBound,
+                            upperBound,
                             mayContainNulls,
                             mayContainNaN));
         }

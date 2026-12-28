@@ -108,6 +108,7 @@ import static com.google.common.collect.Maps.transformValues;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.trino.metastore.cache.CachingHiveMetastore.createPerTransactionCache;
+import static io.trino.plugin.geospatial.GeometryType.GEOMETRY;
 import static io.trino.plugin.iceberg.IcebergSplitSource.createFileStatisticsDomain;
 import static io.trino.plugin.iceberg.IcebergSplitSource.deleteFileDecryptionData;
 import static io.trino.plugin.iceberg.IcebergSplitSource.parquetFileDecryptionData;
@@ -423,6 +424,23 @@ public class TestIcebergSplitSource
                 ImmutableMap.of(bigintColumn, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1000L, true, 2000L, true)), true)));
         assertThat(createFileStatisticsDomain(primitiveTypes, lowerBound, upperBound, ImmutableMap.of(1, 1L), null, predicatedColumns))
                 .isEqualTo(domainLowerUpperBoundAllowNulls);
+    }
+
+    @Test
+    public void testGeometryStatisticsIgnoreBounds()
+    {
+        // the bounds of a geometry column are bounding boxes rather than values of the column, so they are not read, even when malformed
+        IcebergColumnHandle geometryColumn = IcebergColumnHandle.optional(new ColumnIdentity(1, "geom", ColumnIdentity.TypeCategory.PRIMITIVE, ImmutableList.of()))
+                .columnType(GEOMETRY)
+                .build();
+        Map<Integer, Type.PrimitiveType> primitiveTypes = ImmutableMap.of(1, Types.GeometryType.crs84());
+        Map<Integer, ByteBuffer> malformedBound = ImmutableMap.of(1, ByteBuffer.wrap(new byte[] {1}));
+        List<IcebergColumnHandle> predicatedColumns = ImmutableList.of(geometryColumn);
+
+        assertThat(createFileStatisticsDomain(primitiveTypes, malformedBound, malformedBound, ImmutableMap.of(1, 0L), null, predicatedColumns))
+                .isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(geometryColumn, Domain.notNull(GEOMETRY))));
+        assertThat(createFileStatisticsDomain(primitiveTypes, malformedBound, malformedBound, ImmutableMap.of(1, 1L), null, predicatedColumns))
+                .isEqualTo(TupleDomain.all());
     }
 
     @Test
