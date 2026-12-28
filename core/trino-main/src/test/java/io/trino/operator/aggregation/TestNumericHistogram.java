@@ -85,6 +85,51 @@ public class TestNumericHistogram
     }
 
     @Test
+    public void testNaN()
+    {
+        NumericHistogram histogram = new NumericHistogram(2);
+        histogram.add(1.0);
+        histogram.add(2.0);
+        histogram.add(Double.NaN);
+        histogram.add(Double.NaN);
+        histogram.add(Double.NaN);
+
+        assertThat(histogram.getBuckets()).isEqualTo(ImmutableMap.of(1.5, 2.0, Double.NaN, 3.0));
+
+        // a weightless negative infinity does not turn its neighbour into NaN
+        histogram = new NumericHistogram(2);
+        histogram.add(Double.NEGATIVE_INFINITY, 0);
+        histogram.add(5.0);
+        histogram.add(7.0);
+        histogram.add(Double.NaN);
+        assertThat(histogram.getBuckets()).isEqualTo(ImmutableMap.of(6.0, 2.0, Double.NaN, 1.0));
+
+        // NaN stays apart even when the other buckets are far apart
+        histogram = new NumericHistogram(2);
+        histogram.add(0.0);
+        histogram.add(1e200);
+        histogram.add(Double.NaN);
+        assertThat(histogram.getBuckets()).isEqualTo(ImmutableMap.of(5e199, 2.0, Double.NaN, 1.0));
+    }
+
+    @Test
+    public void testZeroWeights()
+    {
+        NumericHistogram histogram = new NumericHistogram(2);
+        histogram.add(1.0, 0);
+        histogram.add(2.0, 0);
+        histogram.add(3.0, 0);
+        assertThat(histogram.getBuckets()).isEqualTo(ImmutableMap.of(1.5, 0.0, 3.0, 0.0));
+
+        // a weightless infinite bucket merges into its neighbour without moving it
+        histogram = new NumericHistogram(2);
+        histogram.add(Double.NEGATIVE_INFINITY, 0);
+        histogram.add(5.0, 1);
+        histogram.add(Double.POSITIVE_INFINITY, 1);
+        assertThat(histogram.getBuckets()).isEqualTo(ImmutableMap.of(5.0, 1.0, Double.POSITIVE_INFINITY, 1.0));
+    }
+
+    @Test
     public void testRoundtrip()
     {
         NumericHistogram histogram = new NumericHistogram(100, 20);
