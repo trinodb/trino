@@ -248,8 +248,14 @@ on come from their `target` directories, so repackage any you change first:
 
 ```bash
 mvnd package -DskipTests -Dair.check.skip-all=true -pl <changed module>
-mvnd test -Dair.check.skip-all=true -pl <module> -Dtest=<TestClass>
+mvnd test -Dair.check.skip-all=true -Dmaven.compiler.useIncrementalCompilation=false -pl <module> -Dtest=<TestClass>
 ```
+
+Adding `-Dmaven.compiler.useIncrementalCompilation=false` compiles only modified `.java` files
+instead of recompiling the entire module on every edit (run `clean` if you delete/rename classes
+or change public method signatures or compile-time constants). When passing `-Dtest=...` across
+multiple `-pl` modules, add `-Dsurefire.failIfNoSpecifiedTests=false` so modules that do not
+contain the test class do not fail the build.
 
 Before opening a PR, run the static checks CI runs on the modules you changed. Both commands
 skip tests. The first runs the airbase checks and Javadoc. The second runs Error Prone.
@@ -259,14 +265,30 @@ mvnd verify -DskipTests -P ci -pl <changed modules>
 mvnd clean test-compile -Dair.check.skip-all=true -P errorprone-compiler -pl <changed modules>
 ```
 
+For fast local iteration on changed files without wiping `target/` (which preserves compiled
+classes, `checkstyle-cachefile`, and Javadoc staleness data):
+
+```bash
+# Format/check only modified files (quote the glob in zsh)
+mvnd -o -f <module>/pom.xml airstyle:format '-Dairstyle.includes=**/FileName.java'
+mvnd -o -f <module>/pom.xml checkstyle:check '-Dcheckstyle.includes=**/FileName.java'
+
+# Run Error Prone incrementally on touched files without `clean`
+touch <changed .java files>
+mvnd -o test-compile -Dair.check.skip-all=true -Dmaven.compiler.useIncrementalCompilation=false -P errorprone-compiler -pl <changed modules>
+```
+
 ## Running benchmarks
 
 Benchmarks use JMH. Compile them with annotation processing turned on. Without it, JMH
-generates no benchmark classes, or the run uses stale ones. Then run the benchmark's `main`
-method:
+generates no benchmark classes, or the run uses stale ones. Pass
+`-Dmaven.compiler.useIncrementalCompilation=false` (and `touch` the benchmark source if it was
+already compiled without annotation processing) to avoid recompiling every test class in the
+module. Then run the benchmark's `main` method:
 
 ```bash
-mvnd test-compile exec:exec -Dair.check.skip-all=true -Dmaven.compiler.proc=full -pl <module> \
+mvnd test-compile exec:exec -Dair.check.skip-all=true -Dmaven.compiler.proc=full \
+    -Dmaven.compiler.useIncrementalCompilation=false -pl <module> \
     -Dexec.classpathScope=test -Dexec.executable=java \
     -Dexec.args="-cp %classpath <benchmark class>"
 ```
