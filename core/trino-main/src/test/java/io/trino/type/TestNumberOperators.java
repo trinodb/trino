@@ -115,6 +115,7 @@ public class TestNumberOperators
     private final String[] decimals = new String[] {
             "0",
             "3",
+            "10000000",
             "1234",
             "1001",
             "3.14159",
@@ -1085,7 +1086,21 @@ public class TestNumberOperators
                 .isEqualTo(number("3"));
 
         assertThat(assertions.operator(DIVIDE, "NUMBER '999999999999999999'", "NUMBER '500000000000000000'"))
-                .isEqualTo(number("2"));
+                .isEqualTo(number("1.999999999999999998"));
+
+        // trailing zeros of an integer count as digits, as they do for decimal division
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '10000000'"))
+                .isEqualTo(number("1E-7"));
+
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '2000000'"))
+                .isEqualTo(number("5E-7"));
+
+        assertThat(assertions.operator(DIVIDE, "NUMBER '10000000'", "NUMBER '1234567'"))
+                .isEqualTo(number("8.10000591"));
+
+        // the result keeps the maximum precision of 200 digits
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1e300'", "NUMBER '3'"))
+                .isEqualTo(number("3." + "3".repeat(199) + "E+299"));
 
         assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '999999999999999999'"))
                 .isEqualTo(number("1E-18"));
@@ -1637,6 +1652,13 @@ public class TestNumberOperators
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1e-16383'", "NUMBER '3'")::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
                 .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '9e16383'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '1e16383'"))
+                .isEqualTo(number("1E-16383"));
 
         assertTrinoExceptionThrownBy(assertions.operator(ADD, "NUMBER '5e16384'", "NUMBER '5e16384'")::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
@@ -4195,12 +4217,21 @@ public class TestNumberOperators
                 .hasMessage("Value 1E+9 cannot be represented as varchar(3)");
     }
 
+    private static BigDecimal divideLikeDecimal(BigDecimal dividend, BigDecimal divisor)
+    {
+        BigDecimal strippedDividend = dividend.stripTrailingZeros();
+        BigDecimal strippedDivisor = divisor.stripTrailingZeros();
+        int dividendScale = max(strippedDividend.scale(), 0);
+        int divisorPrecision = strippedDivisor.precision() - min(strippedDivisor.scale(), 0);
+        return dividend.divide(divisor, max(6, dividendScale + divisorPrecision + 1), HALF_UP);
+    }
+
     private enum TestedArithmeticOperator
     {
         ADD("+", BigDecimal::add),
         SUBTRACT("-", BigDecimal::subtract),
         MULTIPLY("*", BigDecimal::multiply),
-        DIVIDE("/", (a, b) -> a.divide(b, max(6, a.stripTrailingZeros().scale() + b.stripTrailingZeros().precision() + 1), HALF_UP)),
+        DIVIDE("/", TestNumberOperators::divideLikeDecimal),
         MODULO("%", BigDecimal::remainder),
         /**/;
 
