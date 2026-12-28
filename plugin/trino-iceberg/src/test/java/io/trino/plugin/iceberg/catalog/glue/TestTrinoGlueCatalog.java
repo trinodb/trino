@@ -16,7 +16,6 @@ package io.trino.plugin.iceberg.catalog.glue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
-import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.TableInfo;
 import io.trino.plugin.hive.FlociS3AndGlue;
 import io.trino.plugin.hive.metastore.glue.GlueMetastoreStats;
@@ -97,6 +96,11 @@ public class TestTrinoGlueCatalog
 
     private TrinoCatalog createGlueTrinoCatalog(boolean useUniqueTableLocations, boolean useSystemSecurity)
     {
+        return createGlueTrinoCatalog(useUniqueTableLocations, useSystemSecurity, Optional.empty());
+    }
+
+    private TrinoCatalog createGlueTrinoCatalog(boolean useUniqueTableLocations, boolean useSystemSecurity, Optional<String> defaultWarehouseDir)
+    {
         GlueClient glueClient = floci.createGlueClient();
         IcebergGlueCatalogConfig catalogConfig = new IcebergGlueCatalogConfig();
         return new TrinoGlueCatalog(
@@ -116,7 +120,7 @@ public class TestTrinoGlueCatalog
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 useSystemSecurity,
-                Optional.empty(),
+                defaultWarehouseDir,
                 useUniqueTableLocations,
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
@@ -224,31 +228,7 @@ public class TestTrinoGlueCatalog
         Path tmpDirectory = Files.createTempDirectory("test_glue_catalog_default_location_");
         tmpDirectory.toFile().deleteOnExit();
 
-        TrinoFileSystemFactory fileSystemFactory = HDFS_FILE_SYSTEM_FACTORY;
-        GlueClient glueClient = floci.createGlueClient();
-        IcebergGlueCatalogConfig catalogConfig = new IcebergGlueCatalogConfig();
-        TrinoCatalog catalogWithDefaultLocation = new TrinoGlueCatalog(
-                new CatalogName("catalog_name"),
-                fileSystemFactory,
-                FILE_IO_FACTORY,
-                TESTING_TYPE_MANAGER,
-                catalogConfig.isCacheTableMetadata(),
-                new GlueIcebergTableOperationsProvider(
-                        fileSystemFactory,
-                        FILE_IO_FACTORY,
-                        TESTING_TYPE_MANAGER,
-                        catalogConfig,
-                        new GlueMetastoreStats(),
-                        glueClient,
-                        ENCRYPTION_MANAGER_FACTORY),
-                "test",
-                new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
-                false,
-                Optional.of(tmpDirectory.toAbsolutePath().toString()),
-                false,
-                new IcebergConfig().isHideMaterializedViewStorageTable(),
-                directExecutor(),
-                newDirectExecutorService());
+        TrinoCatalog catalogWithDefaultLocation = createGlueTrinoCatalog(false, false, Optional.of(tmpDirectory.toAbsolutePath().toString()));
 
         String namespace = "test_default_location_" + randomNameSuffix();
         String table = "tableName";
