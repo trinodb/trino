@@ -349,6 +349,7 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.QUERY_REJECTED;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.UNSUPPORTED_TABLE_TYPE;
+import static io.trino.spi.connector.RetryMode.NO_RETRIES;
 import static io.trino.spi.connector.RowChangeParadigm.DELETE_ROW_AND_INSERT_ROW;
 import static io.trino.spi.connector.SchemaTableName.schemaTableName;
 import static io.trino.spi.predicate.Range.greaterThanOrEqual;
@@ -486,6 +487,9 @@ public class DeltaLakeMetadata
     private final String nodeVersion;
     private final String nodeId;
     private final AtomicReference<Runnable> rollbackAction = new AtomicReference<>();
+    // With task retries, the finish step can run again after it has committed
+    private volatile boolean writeCommitted;
+    private volatile boolean statisticsUpdated;
     private final CachingExtendedStatisticsAccess statisticsAccess;
     private final boolean deleteSchemaLocationsFallback;
     private final boolean useUniqueTableLocation;
@@ -1800,7 +1804,8 @@ public class DeltaLakeMetadata
                 replace,
                 existingColumns,
                 readVersion,
-                protocolEntry);
+                protocolEntry,
+                retryMode != NO_RETRIES);
     }
 
     private Optional<String> getSchemaLocation(Database database)
@@ -1918,6 +1923,10 @@ public class DeltaLakeMetadata
             Collection<Slice> fragments,
             Collection<ComputedStatistics> computedStatistics)
     {
+        if (writeCommitted) {
+            return Optional.empty();
+        }
+
         DeltaLakeOutputTableHandle handle = (DeltaLakeOutputTableHandle) tableHandle;
 
         String schemaName = handle.schemaName();
@@ -1938,7 +1947,7 @@ public class DeltaLakeMetadata
                 .filter(column -> column.columnType() == PARTITION_KEY)
                 .map(DeltaLakeColumnHandle::basePhysicalColumnName)
                 .collect(toImmutableList());
-        boolean writeCommitted = false;
+        boolean logEntryWritten = false;
         try {
             TransactionLogWriter transactionLogWriter;
             long commitVersion = 0;
@@ -1986,7 +1995,7 @@ public class DeltaLakeMetadata
                 }
             }
             transactionLogWriter.flush();
-            writeCommitted = true;
+            logEntryWritten = true;
 
             Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(handle.toCredentialsHandle());
             if (handle.replace() && handle.readVersion().isPresent()) {
@@ -2031,9 +2040,9 @@ public class DeltaLakeMetadata
         }
         catch (Exception e) {
             // Remove the transaction log entry if the table creation fails
-            if (!writeCommitted) {
+            if (!logEntryWritten) {
                 // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, handle.location(), getTableCredentials(handle.toCredentialsHandle()), dataFileInfos);
+                cleanupFailedWrite(session, handle.location(), getTableCredentials(handle.toCredentialsHandle()), dataFileInfos, handle.retriesEnabled());
             }
             if (handle.readVersion().isEmpty()) {
                 Location transactionLogDir = Location.of(getTransactionLogDir(location));
@@ -2048,6 +2057,8 @@ public class DeltaLakeMetadata
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
 
+        // Set after the metastore update, which a retry must not skip
+        writeCommitted = true;
         return Optional.empty();
     }
 
@@ -2500,10 +2511,10 @@ public class DeltaLakeMetadata
         // This check acts as a safeguard in cases where the input columns may differ from the table metadata case-sensitively
         checkAllColumnsPassedOnInsert(tableMetadata, inputColumns);
 
-        return createInsertHandle(table, inputColumns);
+        return createInsertHandle(retryMode, table, inputColumns);
     }
 
-    private DeltaLakeInsertTableHandle createInsertHandle(DeltaLakeTableHandle table, List<DeltaLakeColumnHandle> inputColumns)
+    private DeltaLakeInsertTableHandle createInsertHandle(RetryMode retryMode, DeltaLakeTableHandle table, List<DeltaLakeColumnHandle> inputColumns)
     {
         String tableLocation = table.getLocation();
         return new DeltaLakeInsertTableHandle(
@@ -2513,6 +2524,7 @@ public class DeltaLakeMetadata
                 table.getProtocolEntry(),
                 inputColumns,
                 table.getReadVersion(),
+                retryMode != NO_RETRIES,
                 table.toCredentialsHandle());
     }
 
@@ -2547,17 +2559,19 @@ public class DeltaLakeMetadata
                 .map(dataFileInfoCodec::fromJson)
                 .collect(toImmutableList());
 
-        boolean writeCommitted = false;
         try {
-            IsolationLevel isolationLevel = getIsolationLevel(handle.metadataEntry());
-            AtomicReference<Long> readVersion = new AtomicReference<>(handle.readVersion());
-            long commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
-                    .get(context -> commitInsertOperation(session, handle, sourceTableHandles, isolationLevel, dataFileInfos, readVersion, context.getAttemptCount()));
-            writeCommitted = true;
-            writeCheckpointIfNeeded(session, handle.tableName(), handle.location(), tableCredentials, handle.readVersion(), handle.metadataEntry().getCheckpointInterval(), commitVersion, Optional.empty(), Optional.empty());
-            enqueueUpdateInfo(session, handle.tableName().getSchemaName(), handle.tableName().getTableName(), commitVersion, handle.metadataEntry().getSchemaString(), Optional.ofNullable(handle.metadataEntry().getDescription()));
+            // A retry after the commit only has to update the statistics, unless that is done too
+            if (!writeCommitted) {
+                IsolationLevel isolationLevel = getIsolationLevel(handle.metadataEntry());
+                AtomicReference<Long> readVersion = new AtomicReference<>(handle.readVersion());
+                long commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
+                        .get(context -> commitInsertOperation(session, handle, sourceTableHandles, isolationLevel, dataFileInfos, readVersion, context.getAttemptCount()));
+                writeCommitted = true;
+                writeCheckpointIfNeeded(session, handle.tableName(), handle.location(), tableCredentials, handle.readVersion(), handle.metadataEntry().getCheckpointInterval(), commitVersion, Optional.empty(), Optional.empty());
+                enqueueUpdateInfo(session, handle.tableName().getSchemaName(), handle.tableName().getTableName(), commitVersion, handle.metadataEntry().getSchemaString(), Optional.ofNullable(handle.metadataEntry().getDescription()));
+            }
 
-            if (isCollectExtendedStatisticsColumnStatisticsOnWrite(session) && !computedStatistics.isEmpty() && !dataFileInfos.isEmpty()) {
+            if (!statisticsUpdated && isCollectExtendedStatisticsColumnStatisticsOnWrite(session) && !computedStatistics.isEmpty() && !dataFileInfos.isEmpty()) {
                 // TODO (https://github.com/trinodb/trino/issues/16088) Add synchronization when version conflict for INSERT is resolved.
                 Optional<Instant> maxFileModificationTime = dataFileInfos.stream()
                         .map(DataFileInfo::creationTime)
@@ -2580,11 +2594,12 @@ public class DeltaLakeMetadata
         catch (Exception e) {
             if (!writeCommitted) {
                 // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, handle.location(), tableCredentials, dataFileInfos);
+                cleanupFailedWrite(session, handle.location(), tableCredentials, dataFileInfos, handle.retriesEnabled());
             }
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
 
+        statisticsUpdated = true;
         return Optional.empty();
     }
 
@@ -2873,7 +2888,7 @@ public class DeltaLakeMetadata
                 .filter(column -> column.columnType() != SYNTHESIZED)
                 .collect(toImmutableList());
 
-        DeltaLakeInsertTableHandle insertHandle = createInsertHandle(handle, inputColumns);
+        DeltaLakeInsertTableHandle insertHandle = createInsertHandle(retryMode, handle, inputColumns);
 
         Map<String, DeletionVectorEntry> deletionVectors = loadDeletionVectors(session, handle);
         return new DeltaLakeMergeTableHandle(handle.forMerge(), insertHandle, deletionVectors, findShallowCloneSourceTableLocation(session, handle));
@@ -2961,6 +2976,10 @@ public class DeltaLakeMetadata
             Collection<Slice> fragments,
             Collection<ComputedStatistics> computedStatistics)
     {
+        if (writeCommitted) {
+            return Optional.empty();
+        }
+
         DeltaLakeMergeTableHandle mergeHandle = (DeltaLakeMergeTableHandle) mergeTableHandle;
         DeltaLakeTableHandle handle = mergeHandle.tableHandle();
         Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(handle.toCredentialsHandle());
@@ -2977,7 +2996,6 @@ public class DeltaLakeMetadata
 
         Optional<Long> checkpointInterval = handle.getMetadataEntry().getCheckpointInterval();
 
-        boolean writeCommitted = false;
         try {
             IsolationLevel isolationLevel = getIsolationLevel(handle.getMetadataEntry());
             AtomicReference<Long> readVersion = new AtomicReference<>(handle.getReadVersion());
@@ -2997,7 +3015,7 @@ public class DeltaLakeMetadata
         catch (RuntimeException e) {
             if (!writeCommitted) {
                 // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, handle.getLocation(), tableCredentials, allFiles);
+                cleanupFailedWrite(session, handle.getLocation(), tableCredentials, allFiles, mergeHandle.insertTableHandle().retriesEnabled());
             }
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
@@ -3130,11 +3148,11 @@ public class DeltaLakeMetadata
         }
 
         return switch (procedureId) {
-            case OPTIMIZE -> getTableHandleForOptimize(tableHandle, executeProperties);
+            case OPTIMIZE -> getTableHandleForOptimize(tableHandle, executeProperties, retryMode);
         };
     }
 
-    private Optional<ConnectorTableExecuteHandle> getTableHandleForOptimize(DeltaLakeTableHandle tableHandle, Map<String, Object> executeProperties)
+    private Optional<ConnectorTableExecuteHandle> getTableHandleForOptimize(DeltaLakeTableHandle tableHandle, Map<String, Object> executeProperties, RetryMode retryMode)
     {
         checkWriteSupported(tableHandle);
 
@@ -3154,6 +3172,7 @@ public class DeltaLakeMetadata
                         tableHandle.getMetadataEntry().getOriginalPartitionColumns(),
                         maxScannedFileSize,
                         Optional.empty(),
+                        retryMode != NO_RETRIES,
                         tableHandle.toCredentialsHandle()),
                 tableHandle.getLocation()));
     }
@@ -3225,6 +3244,11 @@ public class DeltaLakeMetadata
 
     private Map<String, Long> finishOptimize(ConnectorSession session, DeltaLakeTableExecuteHandle executeHandle, Collection<Slice> fragments, List<Object> splitSourceInfo)
     {
+        if (writeCommitted) {
+            // A retry can't commit again, the first attempt has already removed the rewritten files
+            throw new TrinoException(DELTA_LAKE_BAD_WRITE, "OPTIMIZE has already been committed");
+        }
+
         DeltaTableOptimizeHandle optimizeHandle = (DeltaTableOptimizeHandle) executeHandle.procedureHandle();
         String tableLocation = executeHandle.tableLocation();
         Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(optimizeHandle.getCredentialsHandle());
@@ -3240,7 +3264,6 @@ public class DeltaLakeMetadata
                 .map(dataFileInfoCodec::fromJson)
                 .collect(toImmutableList());
 
-        boolean writeCommitted = false;
         try {
             IsolationLevel isolationLevel = getIsolationLevel(optimizeHandle.getMetadataEntry());
             AtomicReference<Long> readVersion = new AtomicReference<>(optimizeHandle.getCurrentVersion().orElseThrow(() -> new IllegalArgumentException("currentVersion not set")));
@@ -3269,7 +3292,7 @@ public class DeltaLakeMetadata
         catch (Exception e) {
             if (!writeCommitted) {
                 // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, executeHandle.tableLocation(), tableCredentials, dataFileInfos);
+                cleanupFailedWrite(session, executeHandle.tableLocation(), tableCredentials, dataFileInfos, optimizeHandle.isRetriesEnabled());
             }
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
@@ -3572,8 +3595,13 @@ public class DeltaLakeMetadata
         return false;
     }
 
-    private void cleanupFailedWrite(ConnectorSession session, String tableLocation, Optional<DeltaLakeTableCredentials> tableCredentials, List<DataFileInfo> dataFiles)
+    private void cleanupFailedWrite(ConnectorSession session, String tableLocation, Optional<DeltaLakeTableCredentials> tableCredentials, List<DataFileInfo> dataFiles, boolean retriesEnabled)
     {
+        if (retriesEnabled) {
+            // The finish step may run again and commit the same files, or may have committed them in an earlier attempt.
+            // VACUUM removes the files if the query fails.
+            return;
+        }
         Location location = Location.of(tableLocation);
         List<Location> filesToDelete = dataFiles.stream()
                 // DataFileInfo entries with a deletion vector reference existing source files,
