@@ -42,6 +42,7 @@ import static io.trino.sql.planner.iterative.rule.Util.restrictOutputs;
 import static io.trino.sql.planner.plan.Patterns.patternRecognition;
 import static io.trino.sql.planner.plan.Patterns.project;
 import static io.trino.sql.planner.plan.Patterns.source;
+import static io.trino.sql.planner.plan.RowsPerMatch.WINDOW;
 
 public final class MergePatternRecognitionNodes
 {
@@ -80,9 +81,7 @@ public final class MergePatternRecognitionNodes
                 return Result.empty();
             }
 
-            PlanNode result = merge(node, child);
-
-            return Result.ofPlanNode(restrictOutputs(context.getIdAllocator(), result, ImmutableSet.copyOf(node.getOutputSymbols())).orElse(result));
+            return Result.ofPlanNode(merge(node, child));
         }
     }
 
@@ -163,9 +162,13 @@ public final class MergePatternRecognitionNodes
 
     private static boolean patternRecognitionSpecificationsMatch(PatternRecognitionNode parent, PatternRecognitionNode child)
     {
-        return parent.getSpecification().equals(child.getSpecification()) &&
+        // The parent matches the rows the child outputs, so the merged node is only correct when the child
+        // outputs each input row exactly once. This holds for pattern recognition in window, but not for
+        // MATCH_RECOGNIZE, which can drop, duplicate, or collapse rows.
+        return parent.getRowsPerMatch() == WINDOW &&
+                child.getRowsPerMatch() == WINDOW &&
+                parent.getSpecification().equals(child.getSpecification()) &&
                 parent.getCommonBaseFrame().equals(child.getCommonBaseFrame()) &&
-                parent.getRowsPerMatch() == child.getRowsPerMatch() &&
                 parent.getSkipToLabels().equals(child.getSkipToLabels()) &&
                 parent.getSkipToPosition() == child.getSkipToPosition() &&
                 parent.isInitial() == child.isInitial() &&
