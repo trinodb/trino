@@ -1879,7 +1879,6 @@ public class TestIcebergV3
                     "(TIMESTAMP '2024-01-15 11:00:00.000000001', 3)," +
                     "(TIMESTAMP '2024-01-15 11:30:45.123456789', 4)", 4);
 
-            // Debug: Check what's actually in the table
             assertThat(query("SELECT d, b FROM " + tableName + " ORDER BY b"))
                     .matches("VALUES " +
                             "(TIMESTAMP '2024-01-15 10:00:00.000000001', INTEGER '1'), " +
@@ -1887,7 +1886,7 @@ public class TestIcebergV3
                             "(TIMESTAMP '2024-01-15 11:00:00.000000001', INTEGER '3'), " +
                             "(TIMESTAMP '2024-01-15 11:30:45.123456789', INTEGER '4')");
 
-            // Test filter at hour boundary - this is the failing case
+            // Test filter at hour boundary
             assertThat(query("SELECT b FROM " + tableName + " WHERE d >= TIMESTAMP '2024-01-15 11:00:00.000000000' ORDER BY b"))
                     .matches("VALUES INTEGER '3', INTEGER '4'");
 
@@ -2270,7 +2269,6 @@ public class TestIcebergV3
                     "(TIMESTAMP '2024-01-15 11:00:00.000000001 UTC', 3)," +
                     "(TIMESTAMP '2024-01-15 11:30:45.123456789 UTC', 4)", 4);
 
-            // Debug: Check what's actually in the table
             assertThat(query("SELECT d, b FROM " + tableName + " ORDER BY b"))
                     .matches("VALUES " +
                             "(TIMESTAMP '2024-01-15 10:00:00.000000001 UTC', INTEGER '1'), " +
@@ -2278,7 +2276,7 @@ public class TestIcebergV3
                             "(TIMESTAMP '2024-01-15 11:00:00.000000001 UTC', INTEGER '3'), " +
                             "(TIMESTAMP '2024-01-15 11:30:45.123456789 UTC', INTEGER '4')");
 
-            // Test filter at hour boundary - this is the failing case
+            // Test filter at hour boundary
             assertThat(query("SELECT b FROM " + tableName + " WHERE d >= TIMESTAMP '2024-01-15 11:00:00.000000000 UTC' ORDER BY b"))
                     .matches("VALUES INTEGER '3', INTEGER '4'");
         }
