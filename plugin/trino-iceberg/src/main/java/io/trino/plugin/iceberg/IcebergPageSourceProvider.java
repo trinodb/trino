@@ -224,6 +224,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getPartitionRow;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionValues;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.schemaFromHandles;
+import static io.trino.plugin.iceberg.util.AvroNameMapping.withFileFieldNames;
 import static io.trino.plugin.iceberg.util.OrcIcebergIds.fileColumnsByIcebergId;
 import static io.trino.plugin.iceberg.util.OrcTypeConverter.ORC_ICEBERG_ID_KEY;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
@@ -1427,8 +1428,16 @@ public class IcebergPageSourceProvider
         // The column orders in the generated schema might be different from the original order
         try (DataFileStream<?> avroFileReader = new DataFileStream<>(file.newStream(), new GenericDatumReader<>())) {
             org.apache.avro.Schema avroSchema = avroFileReader.getSchema();
-            boolean applyNameMapping = nameMapping.isPresent() && avroSchema.getFields().stream().anyMatch(not(AvroSchemaUtil::hasFieldId));
-            Set<Integer> fileColumnIds = avroFileFieldIds(avroSchema, nameMapping, inputFile.location());
+            Optional<NameMapping> fileNameMapping = Optional.empty();
+            if (nameMapping.isPresent() && avroSchema.getFields().stream().anyMatch(not(AvroSchemaUtil::hasFieldId))) {
+                fileNameMapping = nameMapping;
+                // Match names ignoring case, as the Parquet and ORC readers do, because migrate and add_files build the mapping from lowercase metastore names.
+                // A file with some field IDs keeps exact matching, so a replaced name cannot collide with an ID the file already has.
+                if (avroSchema.getFields().stream().noneMatch(AvroSchemaUtil::hasFieldId)) {
+                    fileNameMapping = Optional.of(withFileFieldNames(nameMapping.get(), avroSchema));
+                }
+            }
+            Set<Integer> fileColumnIds = avroFileFieldIds(avroSchema, fileNameMapping, inputFile.location());
 
             ImmutableList.Builder<String> columnNames = ImmutableList.builder();
             ImmutableList.Builder<Type> columnTypes = ImmutableList.builder();
@@ -1461,7 +1470,7 @@ public class IcebergPageSourceProvider
                     start,
                     length,
                     fileSchema,
-                    applyNameMapping ? nameMapping : Optional.empty(),
+                    fileNameMapping,
                     avroSchema.getFields().stream()
                             .map(org.apache.avro.Schema.Field::name)
                             .collect(toImmutableSet()),

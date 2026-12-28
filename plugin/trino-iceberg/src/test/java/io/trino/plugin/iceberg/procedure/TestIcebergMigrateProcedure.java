@@ -368,6 +368,39 @@ public class TestIcebergMigrateProcedure
         assertUpdate("DROP TABLE " + tableName);
     }
 
+    @Test
+    public void testMigrateAvroTableWithMixedCaseFields()
+    {
+        String tableName = "test_migrate_avro_mixed_case_" + randomNameSuffix();
+        String schemaLiteral =
+                """
+                {
+                  "type": "record",
+                  "name": "test",
+                  "fields": [
+                    {"name": "Foo", "type": "int"},
+                    {"name": "Rec", "type": ["null", {"type": "record", "name": "rec", "fields": [{"name": "Bar", "type": "int"}, {"name": "a", "type": "int"}]}]},
+                    {"name": "arr", "type": {"type": "array", "items": {"type": "record", "name": "item", "fields": [{"name": "Baz", "type": "int"}]}}},
+                    {"name": "m", "type": {"type": "map", "values": {"type": "record", "name": "entry", "fields": [{"name": "Qux", "type": "int"}]}}}
+                  ]
+                }
+                """;
+        assertUpdate("CREATE TABLE hive.tpch." + tableName + " (foo integer, rec row(bar integer, a integer), arr array(row(baz integer)), m map(varchar, row(qux integer))) " +
+                "WITH (format = 'AVRO', avro_schema_literal = '" + schemaLiteral + "')");
+        assertUpdate("INSERT INTO hive.tpch." + tableName + " VALUES (1, ROW(2, 5), ARRAY[ROW(3)], MAP(ARRAY['k'], ARRAY[ROW(4)]))", 1);
+        assertThat(query("SELECT foo, rec.bar, rec.a, arr[1].baz, m['k'].qux FROM hive.tpch." + tableName)).matches("VALUES (1, 2, 5, 3, 4)");
+
+        assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "')");
+        assertThat(query("SELECT foo, rec.bar, rec.a, arr[1].baz, m['k'].qux FROM " + tableName)).matches("VALUES (1, 2, 5, 3, 4)");
+
+        // The renamed field keeps the name a and gains bar in the name mapping, so the file's Bar must not match it ignoring case
+        assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN rec.bar");
+        assertUpdate("ALTER TABLE " + tableName + " RENAME COLUMN rec.a TO bar");
+        assertThat(query("SELECT rec.bar FROM " + tableName)).matches("VALUES 5");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
     @ParameterizedTest
     @MethodSource("fileFormats")
     public void testMigrateTableSchemaEvolution(IcebergFileFormat fileFormat)
