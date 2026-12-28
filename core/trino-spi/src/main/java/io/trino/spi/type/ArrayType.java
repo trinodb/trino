@@ -545,7 +545,7 @@ public class ArrayType
             long elementHash = valuesBlock.isNull(0) ? NULL_HASH_CODE : (long) hashOperator.invokeExact(valuesBlock, 0);
 
             long hash = 0;
-            for (int position = 0; position < valuesBlock.getPositionCount(); position++) {
+            for (int position = 0; position < rleBlock.getPositionCount(); position++) {
                 hash = 31 * hash + elementHash;
             }
             return hash;
