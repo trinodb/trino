@@ -349,6 +349,7 @@ public class TestDirectTrinoClient
 
         SettableFuture<QueryState> firstStateChange = SettableFuture.create();
         SettableFuture<QueryState> secondStateChange = SettableFuture.create();
+        SettableFuture<QueryState> thirdStateChange = SettableFuture.create();
         CountDownLatch inputsForwarded = new CountDownLatch(1);
         CountDownLatch firstBlocked = new CountDownLatch(1);
         CountDownLatch secondBlocked = new CountDownLatch(1);
@@ -433,7 +434,7 @@ public class TestDirectTrinoClient
                             }
                             case 3 -> {
                                 reblockedAfterStateChange.countDown();
-                                yield delegateQueryManager.getStateChange(queryId, currentState);
+                                yield thirdStateChange;
                             }
                             default -> delegateQueryManager.getStateChange(queryId, currentState);
                         };
@@ -503,10 +504,13 @@ public class TestDirectTrinoClient
                 DispatchQuery dispatchQuery = queryFuture.get(10, SECONDS);
                 assertThat(dispatchQuery.getState()).isEqualTo(FINISHED);
                 assertThat(values).containsExactly(42L);
+                // The page ended this wait, so the client must cancel the future instead of leaving a listener on the query
+                assertThat(thirdStateChange.isCancelled()).isTrue();
             }
             finally {
                 firstStateChange.set(RUNNING);
                 secondStateChange.set(RUNNING);
+                thirdStateChange.set(RUNNING);
                 firstSplitBatch.complete(ImmutableList.of());
                 finishSplitSource.complete(ImmutableList.of());
                 interceptingQueryManager.stop();

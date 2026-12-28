@@ -379,6 +379,10 @@ public class DirectExchangeClient
         return clientCount;
     }
 
+    /**
+     * An added page may complete only one of the pending futures, so a caller must keep its future
+     * until it is done, instead of asking for another one.
+     */
     public ListenableFuture<Void> isBlocked()
     {
         return buffer.isBlocked();
