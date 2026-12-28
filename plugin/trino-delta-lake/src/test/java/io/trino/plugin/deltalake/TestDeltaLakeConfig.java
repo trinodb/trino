@@ -85,7 +85,8 @@ public class TestDeltaLakeConfig
                 .setMetadataParallelism(8)
                 .setMetadataVirtualThreadsEnabled(true)
                 .setCheckpointProcessingParallelism(4)
-                .setLoadMetadataFromChecksumFile(true));
+                .setLoadMetadataFromChecksumFile(true)
+                .setTransactionLogParallelReadEnabled(true));
     }
 
     @Test
@@ -133,6 +134,7 @@ public class TestDeltaLakeConfig
                 .put("delta.metadata.virtual-threads-enabled", "false")
                 .put("delta.checkpoint-processing.parallelism", "8")
                 .put("delta.load-metadata-from-checksum-file", "false")
+                .put("delta.transaction-log.parallel-read.enabled", "false")
                 .buildOrThrow();
 
         DeltaLakeConfig expected = new DeltaLakeConfig()
@@ -176,7 +178,8 @@ public class TestDeltaLakeConfig
                 .setMetadataParallelism(10)
                 .setMetadataVirtualThreadsEnabled(false)
                 .setCheckpointProcessingParallelism(8)
-                .setLoadMetadataFromChecksumFile(false);
+                .setLoadMetadataFromChecksumFile(false)
+                .setTransactionLogParallelReadEnabled(false);
 
         assertFullMapping(properties, expected);
     }

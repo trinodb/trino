@@ -14,13 +14,16 @@
 package io.trino.plugin.deltalake.transactionlog.reader;
 
 import io.airlift.units.DataSize;
+import io.trino.filesystem.TrinoFileSystem;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
 import io.trino.plugin.deltalake.DeltaLakeTableCredentials;
+import io.trino.plugin.deltalake.transactionlog.TransactionLogCommits;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.TransactionLogTail;
 import io.trino.spi.connector.ConnectorSession;
 
 import java.io.IOException;
 import java.util.Optional;
+import java.util.concurrent.Executor;
 
 import static java.util.Objects.requireNonNull;
 
@@ -30,12 +33,15 @@ public class FileSystemTransactionLogReader
     private final String tableLocation;
     private final Optional<DeltaLakeTableCredentials> tableCredentials;
     private final DeltaLakeFileSystemFactory fileSystemFactory;
+    private final Optional<Executor> parallelReadExecutor;
 
-    public FileSystemTransactionLogReader(String tableLocation, Optional<DeltaLakeTableCredentials> tableCredentials, DeltaLakeFileSystemFactory fileSystemFactory)
+    // With an executor, the commits are found with one listing and read on it in parallel
+    public FileSystemTransactionLogReader(String tableLocation, Optional<DeltaLakeTableCredentials> tableCredentials, DeltaLakeFileSystemFactory fileSystemFactory, Optional<Executor> parallelReadExecutor)
     {
         this.tableLocation = requireNonNull(tableLocation, "tableLocation is null");
         this.tableCredentials = requireNonNull(tableCredentials, "tableCredentials is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
+        this.parallelReadExecutor = requireNonNull(parallelReadExecutor, "parallelReadExecutor is null");
     }
 
     @Override
@@ -43,9 +49,14 @@ public class FileSystemTransactionLogReader
             ConnectorSession session,
             Optional<Long> startVersion,
             Optional<Long> endVersion,
-            DataSize transactionLogMaxCachedFileSize)
+            DataSize transactionLogMaxCachedFileSize,
+            Optional<TransactionLogCommits> commits)
             throws IOException
     {
-        return TransactionLogTail.loadNewTail(fileSystemFactory.create(session, tableCredentials), tableLocation, startVersion, endVersion, transactionLogMaxCachedFileSize);
+        TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
+        if (parallelReadExecutor.isEmpty()) {
+            return TransactionLogTail.loadNewTail(fileSystem, tableLocation, startVersion, endVersion, transactionLogMaxCachedFileSize);
+        }
+        return TransactionLogTail.loadNewTailWithListing(fileSystem, tableLocation, startVersion, endVersion, transactionLogMaxCachedFileSize, parallelReadExecutor.get(), commits);
     }
 }
