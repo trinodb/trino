@@ -66,7 +66,7 @@ public final class TestByteArrayValueDecoders
     private static final List<ParquetEncoding> ENCODINGS = ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY);
 
     private static final BiConsumer<BinaryBuffer, BinaryBuffer> BINARY_ASSERT = (actual, expected) -> {
-        assertThat(actual.getOffsets()).containsExactly(expected.getOffsets());
+        assertThat(actual.getOffsets()).isEqualTo(expected.getOffsets());
         assertThat(actual.asSlice()).isEqualTo(expected.asSlice());
     };
 

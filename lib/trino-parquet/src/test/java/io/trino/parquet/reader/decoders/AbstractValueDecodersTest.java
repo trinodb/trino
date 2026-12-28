@@ -63,7 +63,6 @@ import static io.trino.parquet.ParquetEncoding.PLAIN_DICTIONARY;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
 import static io.trino.parquet.ValuesType.VALUES;
 import static io.trino.testing.DataProviders.cartesianProduct;
-import static io.trino.testing.DataProviders.concat;
 import static io.trino.testing.DataProviders.toDataProvider;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -73,23 +72,24 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 @TestInstance(PER_CLASS)
 public abstract class AbstractValueDecodersTest
 {
-    private static final Object[][] SMALL_SIZE_RUNNERS = Stream.of(
-                    ImmutableList.of(fullDecoder()),
+    private static final List<Runner<?>> SMALL_SIZE_RUNNERS = Stream.of(
+                    ImmutableList.<Runner<?>>of(fullDecoder()),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::batchDecode, 1, 12),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::skippedBatchDecode, 0, 12))
             .flatMap(List::stream)
-            .collect(toDataProvider());
+            .collect(toImmutableList());
 
-    private static final Object[][] LARGE_SIZE_RUNNERS = Stream.of(
-                    ImmutableList.of(fullDecoder(), skipToBlockStart()),
+    private static final List<Runner<?>> LARGE_SIZE_RUNNERS = Stream.of(
+                    ImmutableList.<Runner<?>>of(fullDecoder(), skipToBlockStart()),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::batchDecode, 7, 8, 9, 31, 32, 33, 1024),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::skippedBatchDecode, 7, 8, 9, 31, 32, 33, 1024))
             .flatMap(List::stream)
-            .collect(toDataProvider());
+            .collect(toImmutableList());
 
-    private static final Object[][] RUNNERS_AND_SIZES = concat(
-            cartesianProduct(SMALL_SIZE_RUNNERS, Stream.of(10).collect(toDataProvider())),
-            cartesianProduct(LARGE_SIZE_RUNNERS, Stream.of(10_000).collect(toDataProvider())));
+    private static final Object[][] RUNNERS_AND_SIZES = new Object[][] {
+            {SMALL_SIZE_RUNNERS, 10},
+            {LARGE_SIZE_RUNNERS, 10_000},
+    };
 
     protected abstract Object[][] tests();
 
@@ -104,7 +104,7 @@ public abstract class AbstractValueDecodersTest
             TestType<T> testType,
             ParquetEncoding encoding,
             InputDataProvider inputDataProvider,
-            Runner<T> runner,
+            List<Runner<T>> runners,
             int dataSize)
     {
         PrimitiveField field = testType.field();
@@ -122,27 +122,33 @@ public abstract class AbstractValueDecodersTest
                 throw new UncheckedIOException(e);
             }
         });
-        ValuesReader valuesReader = getApacheParquetReader(encoding, field, dictionary);
-        ValueDecoder<T> apacheValuesDecoder = testType.apacheValuesDecoderProvider().apply(valuesReader);
-
         Optional<ValueDecoder<T>> dictionaryDecoder = dictionaryPage.map(page -> DictionaryDecoder.getDictionaryDecoder(
                 page,
                 testType.columnAdapter(),
                 testType.optimizedValuesDecoderProvider().create(PLAIN),
                 field.isRequired(),
                 false));
-        ValueDecoder<T> optimizedValuesDecoder = dictionaryDecoder.orElseGet(() -> testType.optimizedValuesDecoderProvider().create(encoding));
 
-        apacheValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
-        optimizedValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
         ColumnAdapter<T> columnAdapter = testType.columnAdapter();
-        T apacheValuesDecoderResult = columnAdapter.createBuffer(dataSize);
-        T optimizedValuesDecoderResult = columnAdapter.createBuffer(dataSize);
+        for (Runner<T> runner : runners) {
+            ValuesReader valuesReader = getApacheParquetReader(encoding, field, dictionary);
+            ValueDecoder<T> apacheValuesDecoder = testType.apacheValuesDecoderProvider().apply(valuesReader);
+            ValueDecoder<T> optimizedValuesDecoder = dictionaryDecoder.orElseGet(() -> testType.optimizedValuesDecoderProvider().create(encoding));
 
-        runner.run(apacheValuesDecoder, apacheValuesDecoderResult, dataSize);
-        runner.run(optimizedValuesDecoder, optimizedValuesDecoderResult, dataSize);
+            apacheValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
+            optimizedValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
+            T apacheValuesDecoderResult = columnAdapter.createBuffer(dataSize);
+            T optimizedValuesDecoderResult = columnAdapter.createBuffer(dataSize);
 
-        testType.assertion().accept(optimizedValuesDecoderResult, apacheValuesDecoderResult);
+            try {
+                runner.run(apacheValuesDecoder, apacheValuesDecoderResult, dataSize);
+                runner.run(optimizedValuesDecoder, optimizedValuesDecoderResult, dataSize);
+                testType.assertion().accept(optimizedValuesDecoderResult, apacheValuesDecoderResult);
+            }
+            catch (AssertionError | RuntimeException e) {
+                throw new AssertionError("Failed for runner " + runner, e);
+            }
+        }
     }
 
     interface Runner<T>
