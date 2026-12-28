@@ -57,6 +57,9 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Types;
 import org.joda.time.DateTimeZone;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
@@ -73,6 +76,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Random;
 import java.util.function.ToLongFunction;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.log.Level.ERROR;
@@ -93,6 +97,7 @@ import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -122,7 +127,9 @@ import static java.time.temporal.ChronoField.MICRO_OF_SECOND;
 import static java.util.Arrays.asList;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.decimalType;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.float16Type;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.intType;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.stringType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
@@ -713,7 +720,7 @@ public class TestTupleDomainParquetPredicate
     public void testLongDecimal()
             throws Exception
     {
-        ColumnDescriptor columnDescriptor = createColumnDescriptor(FIXED_LEN_BYTE_ARRAY, "LongDecimalColumn");
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(FIXED_LEN_BYTE_ARRAY, decimalType(5, 20), "LongDecimalColumn");
         DecimalType type = createDecimalType(20, 5);
         BigInteger maximum = new BigInteger("12345678901234512345");
 
@@ -730,14 +737,14 @@ public class TestTupleDomainParquetPredicate
         // fail on corrupted statistics
         assertThatExceptionOfType(ParquetCorruptionException.class)
                 .isThrownBy(() -> getDomain(columnDescriptor, type, 10, binaryColumnStats(100L, 10L), ID, UTC))
-                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required fixed_len_byte_array(0) LongDecimalColumn\": [min: 0x00000000000000000000000000000064, max: 0x0000000000000000000000000000000A, num_nulls: 0] [testFile]");
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required fixed_len_byte_array(0) LongDecimalColumn (DECIMAL(20,5))\": [min: 0x00000000000000000000000000000064, max: 0x0000000000000000000000000000000A, num_nulls: 0] [testFile]");
     }
 
     @Test
     public void testLongDecimalWithNoScale()
             throws Exception
     {
-        ColumnDescriptor columnDescriptor = createColumnDescriptor(FIXED_LEN_BYTE_ARRAY, "LongDecimalColumnWithNoScale");
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(FIXED_LEN_BYTE_ARRAY, decimalType(0, 20), "LongDecimalColumnWithNoScale");
         DecimalType type = createDecimalType(20, 0);
         Int128 zero = Int128.ZERO;
         Int128 hundred = Int128.valueOf(100L);
@@ -749,7 +756,7 @@ public class TestTupleDomainParquetPredicate
         // fail on corrupted statistics
         assertThatExceptionOfType(ParquetCorruptionException.class)
                 .isThrownBy(() -> getDomain(columnDescriptor, type, 10, binaryColumnStats(100L, 10L), ID, UTC))
-                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required fixed_len_byte_array(0) LongDecimalColumnWithNoScale\": [min: 0x00000000000000000000000000000064, max: 0x0000000000000000000000000000000A, num_nulls: 0] [testFile]");
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required fixed_len_byte_array(0) LongDecimalColumnWithNoScale (DECIMAL(20,0))\": [min: 0x00000000000000000000000000000064, max: 0x0000000000000000000000000000000A, num_nulls: 0] [testFile]");
     }
 
     @Test
@@ -890,6 +897,57 @@ public class TestTupleDomainParquetPredicate
         assertThatExceptionOfType(ParquetCorruptionException.class)
                 .isThrownBy(() -> getDomain(columnDescriptor, REAL, 10, floatColumnStats(maximum, minimum), ID, UTC))
                 .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required float FloatColumn\": [min: 40.3, max: 4.3, num_nulls: 0] [testFile]");
+    }
+
+    @ParameterizedTest
+    @MethodSource("statisticsTypeCombinations")
+    public void testStatisticsNarrowOnlyWhereTheReaderAgrees(PrimitiveTypeName physicalType, LogicalTypeAnnotation annotation, Type type, Domain expected)
+            throws ParquetCorruptionException
+    {
+        ColumnDescriptor column = createColumnDescriptor(physicalType, annotation, "TestColumn");
+        assertThat(getDomain(column, type, 10, statisticsFor(physicalType), ID, UTC)).isEqualTo(expected);
+    }
+
+    private static Stream<Arguments> statisticsTypeCombinations()
+    {
+        return Stream.of(
+                Arguments.of(INT32, null, BIGINT, create(ValueSet.ofRanges(range(BIGINT, 0L, true, 100L, true)), false)),
+                // the reader reads a fixed length byte array verbatim as an unbounded varchar
+                Arguments.of(FIXED_LEN_BYTE_ARRAY, null, VARCHAR, create(ValueSet.ofRanges(range(VARCHAR, utf8Slice("aa"), true, utf8Slice("bb"), true)), false)),
+                // the reader refuses the column
+                Arguments.of(INT32, null, BOOLEAN, notNull(BOOLEAN)),
+                // the reader takes the stored integer as the bits of the float
+                Arguments.of(INT32, null, REAL, notNull(REAL)),
+                // the reader reads a zero scale decimal as an integer, but a byte array holds its bounds as two's complement bytes
+                Arguments.of(BINARY, decimalType(0, 9), INTEGER, notNull(INTEGER)),
+                Arguments.of(FIXED_LEN_BYTE_ARRAY, decimalType(0, 9), BIGINT, notNull(BIGINT)),
+                // writers order the bounds of a half float by its value
+                Arguments.of(FIXED_LEN_BYTE_ARRAY, float16Type(), VARCHAR, notNull(VARCHAR)));
+    }
+
+    private static Statistics<?> statisticsFor(PrimitiveTypeName physicalType)
+    {
+        return switch (physicalType) {
+            case INT32 -> intColumnStats(0, 100);
+            case BINARY, FIXED_LEN_BYTE_ARRAY -> stringColumnStats("aa", "bb");
+            default -> throw new IllegalArgumentException("No statistics for " + physicalType);
+        };
+    }
+
+    @Test
+    public void testDictionaryTypeMismatchLeavesDomainUnnarrowed()
+            throws Exception
+    {
+        assertThat(getDomain(BIGINT, longDictionaryDescriptor(1, 2))).isEqualTo(create(ValueSet.of(BIGINT, 1L, 2L), true));
+
+        assertThat(getDomain(VARCHAR, floatDictionaryDescriptor(1.0f))).isEqualTo(all(VARCHAR));
+        assertThat(getDomain(REAL, longDictionaryDescriptor(1, 2))).isEqualTo(all(REAL));
+        assertThat(getDomain(DOUBLE, longDictionaryDescriptor(1, 2))).isEqualTo(all(DOUBLE));
+
+        // the null flag of the dictionary still applies
+        DictionaryDescriptor longDictionary = longDictionaryDescriptor(1, 2);
+        DictionaryDescriptor nonNullLongDictionary = new DictionaryDescriptor(longDictionary.getColumnDescriptor(), false, longDictionary.getDictionaryPage());
+        assertThat(getDomain(REAL, nonNullLongDictionary)).isEqualTo(notNull(REAL));
     }
 
     @Test
@@ -1258,6 +1316,60 @@ public class TestTupleDomainParquetPredicate
                 .isEqualTo(Optional.of(ImmutableList.of(columnA, columnB)));
     }
 
+    @ParameterizedTest
+    @MethodSource("unnarrowableColumns")
+    public void testNullCountsApplyWhereBoundsCannot(PrimitiveTypeName physicalType, LogicalTypeAnnotation annotation, Type type, Object value)
+            throws ParquetCorruptionException
+    {
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, Types.optional(physicalType).as(annotation).named("Test column"), 0, 0);
+        Map<ColumnDescriptor, Long> valueCounts = ImmutableMap.of(column, 10L);
+        TupleDomainParquetPredicate equalToValue = new TupleDomainParquetPredicate(withColumnDomains(ImmutableMap.of(column, singleValue(type, value))), List.of(column), UTC);
+        TupleDomainParquetPredicate equalToValueOrNull = new TupleDomainParquetPredicate(withColumnDomains(ImmutableMap.of(column, singleValue(type, value, true))), List.of(column), UTC);
+        TupleDomainParquetPredicate isNull = new TupleDomainParquetPredicate(withColumnDomains(ImmutableMap.of(column, onlyNull(type))), List.of(column), UTC);
+        Statistics<?> bounds = statisticsFor(physicalType);
+
+        Statistics<?> onlyNulls = Statistics.getBuilderForReading(column.getPrimitiveType()).withNumNulls(10).build();
+        assertThat(equalToValue.getIndexLookupCandidates(valueCounts, ImmutableMap.of(column, onlyNulls), ID)).isEmpty();
+        assertThat(isNull.getIndexLookupCandidates(valueCounts, ImmutableMap.of(column, bounds), ID)).isEmpty();
+
+        // The row group is kept otherwise. The column is a candidate for a closer look only where the null counts of its
+        // column index can prune: its null pages for a predicate that excludes null, when the column may hold one
+        Statistics<?> someNulls = Statistics.getBuilderForReading(column.getPrimitiveType())
+                .withMin(bounds.getMinBytes())
+                .withMax(bounds.getMaxBytes())
+                .withNumNulls(5)
+                .build();
+        assertThat(equalToValue.getIndexLookupCandidates(valueCounts, ImmutableMap.of(column, someNulls), ID)).isEqualTo(Optional.of(ImmutableList.of(column)));
+        assertThat(equalToValue.getIndexLookupCandidates(valueCounts, ImmutableMap.of(), ID)).isEqualTo(Optional.of(ImmutableList.of(column)));
+        assertThat(equalToValue.getIndexLookupCandidates(valueCounts, ImmutableMap.of(column, bounds), ID)).isEqualTo(Optional.of(ImmutableList.of()));
+        assertThat(equalToValueOrNull.getIndexLookupCandidates(valueCounts, ImmutableMap.of(), ID)).isEqualTo(Optional.of(ImmutableList.of()));
+
+        // and the total null count for an IS NULL predicate, when the row group statistics do not hold one
+        Statistics<?> unknownNulls = Statistics.getBuilderForReading(column.getPrimitiveType())
+                .withMin(bounds.getMinBytes())
+                .withMax(bounds.getMaxBytes())
+                .build();
+        assertThat(isNull.getIndexLookupCandidates(valueCounts, ImmutableMap.of(), ID)).isEqualTo(Optional.of(ImmutableList.of(column)));
+        assertThat(isNull.getIndexLookupCandidates(valueCounts, ImmutableMap.of(column, unknownNulls), ID)).isEqualTo(Optional.of(ImmutableList.of(column)));
+        assertThat(isNull.getIndexLookupCandidates(valueCounts, ImmutableMap.of(column, someNulls), ID)).isEqualTo(Optional.of(ImmutableList.of()));
+        ColumnIndex noNulls = ColumnIndexBuilder.build(
+                column.getPrimitiveType(),
+                BoundaryOrder.UNORDERED,
+                asList(false),
+                asList(0L),
+                asList(ByteBuffer.wrap(bounds.getMinBytes())),
+                asList(ByteBuffer.wrap(bounds.getMaxBytes())));
+        assertThat(getDomain(type, 10, noNulls, ID, column, UTC)).isEqualTo(notNull(type));
+    }
+
+    private static Stream<Arguments> unnarrowableColumns()
+    {
+        return Stream.of(
+                Arguments.of(BINARY, stringType(), createCharType(3), utf8Slice("a")),
+                Arguments.of(INT32, null, REAL, (long) floatToRawIntBits(1.0f)),
+                Arguments.of(BINARY, null, INTEGER, 42L));
+    }
+
     @Test
     public void testColumnIndexWithNullPages()
             throws Exception
@@ -1474,6 +1586,21 @@ public class TestTupleDomainParquetPredicate
         }
         return new DictionaryDescriptor(
                 new ColumnDescriptor(new String[] {"dummy"}, new PrimitiveType(OPTIONAL, PrimitiveTypeName.DOUBLE, 0, "DoubleColumn"), 1, 1),
+                true,
+                Optional.of(new DictionaryPage(Slices.wrappedBuffer(buf.toByteArray()), values.length, PLAIN_DICTIONARY)));
+    }
+
+    private DictionaryDescriptor longDictionaryDescriptor(long... values)
+            throws Exception
+    {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        try (LittleEndianDataOutputStream out = new LittleEndianDataOutputStream(buf)) {
+            for (long val : values) {
+                out.writeLong(val);
+            }
+        }
+        return new DictionaryDescriptor(
+                new ColumnDescriptor(new String[] {"dummy"}, new PrimitiveType(OPTIONAL, INT64, 0, "LongColumn"), 1, 1),
                 true,
                 Optional.of(new DictionaryPage(Slices.wrappedBuffer(buf.toByteArray()), values.length, PLAIN_DICTIONARY)));
     }

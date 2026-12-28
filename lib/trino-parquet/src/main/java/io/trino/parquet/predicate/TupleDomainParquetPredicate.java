@@ -30,6 +30,7 @@ import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.CharType;
 import io.trino.spi.type.DecimalConversions;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
@@ -53,6 +54,7 @@ import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
+import org.apache.parquet.schema.LogicalTypeAnnotation.Float16LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
@@ -118,17 +120,17 @@ public class TupleDomainParquetPredicate
 
     /**
      * Should the Parquet Reader process a file section with the specified statistics,
-     * and if it should, then return the columns are candidates for further inspection of more
-     * granular statistics from column index and dictionary.
+     * and if it should, then return the columns that are candidates for further inspection of more
+     * granular statistics from column index, bloom filter and dictionary.
      *
      * @param valueCounts the number of values for a column in the segment; this can be used with
      *         Statistics to determine if a column is only null
      * @param statistics column statistics
      * @param id Parquet file name
      * @return Optional.empty() if statistics were sufficient to eliminate the file section.
-     *         Otherwise, a list of columns for which page-level indices and dictionary could be consulted
+     *         Otherwise, a list of columns for which page-level indices, bloom filters and dictionary could be consulted
      *         to potentially eliminate the file section. An optional with empty list is returned if there is
-     *         going to be no benefit in looking at column index or dictionary for any column.
+     *         going to be no benefit in looking at column index, bloom filter or dictionary for any column.
      */
     public Optional<List<ColumnDescriptor>> getIndexLookupCandidates(
             Map<ColumnDescriptor, Long> valueCounts,
@@ -148,11 +150,19 @@ public class TupleDomainParquetPredicate
             if (effectivePredicateDomain == null) {
                 continue;
             }
+            // A column whose bounds cannot narrow its domain can still prune on null counts: the row group's below, and in
+            // the column index its null pages, for a predicate that excludes null, or the total null count, for IS NULL when
+            // the row group statistics lack one
+            boolean canNarrow = canNarrowDomain(effectivePredicateDomain.getType(), column.getPrimitiveType());
+            boolean excludesNull = !effectivePredicateDomain.isNullAllowed();
+            boolean onlyNull = effectivePredicateDomain.isOnlyNull();
 
             Statistics<?> columnStatistics = statistics.get(column);
             if (columnStatistics == null || columnStatistics.isEmpty()) {
                 // no stats for column
-                candidateColumns.add(column);
+                if (canNarrow || excludesNull || onlyNull) {
+                    candidateColumns.add(column);
+                }
                 continue;
             }
 
@@ -170,9 +180,14 @@ public class TupleDomainParquetPredicate
             if (!effectivePredicateDomain.overlaps(domain)) {
                 return Optional.empty();
             }
-            // If the predicate domain on a column includes the entire domain from column row-group statistics,
-            // then more granular statistics from page stats or dictionary for this column will not help to eliminate the row-group.
-            if (!effectivePredicateDomain.contains(domain)) {
+            if (canNarrow) {
+                // If the predicate domain on a column includes the entire domain from column row-group statistics,
+                // then more granular statistics from page stats or dictionary for this column will not help to eliminate the row-group.
+                if (!effectivePredicateDomain.contains(domain)) {
+                    candidateColumns.add(column);
+                }
+            }
+            else if ((excludesNull && domain.isNullAllowed()) || (onlyNull && !columnStatistics.isNumNullsSet())) {
                 candidateColumns.add(column);
             }
         }
@@ -344,6 +359,9 @@ public class TupleDomainParquetPredicate
         if (!statistics.hasNonNullValue() || statistics.genericGetMin() == null || statistics.genericGetMax() == null) {
             return Domain.create(ValueSet.all(type), hasNullValue);
         }
+        if (!canNarrowDomain(type, column.getPrimitiveType())) {
+            return Domain.create(ValueSet.all(type), hasNullValue);
+        }
 
         try {
             Object min = statistics.genericGetMin();
@@ -359,6 +377,45 @@ public class TupleDomainParquetPredicate
         catch (Exception e) {
             throw corruptionException(column.toString(), id, statistics, e);
         }
+    }
+
+    /**
+     * Whether the bounds of this column may narrow a domain of this type.
+     * <p>
+     * Statistics, column indexes and dictionaries are decoded as the physical type of the column, while the domain
+     * carries the type the reader produces, and schema evolution makes the two disagree. The bounds can narrow the
+     * domain only when the reader can produce the column at all, which
+     * {@link io.trino.parquet.reader.ColumnReaderFactory#isSupported} decides, when it produces each stored value
+     * unchanged, and when the bounds arrive as the Java values that {@link #getDomain} reads for the type. A decimal
+     * over an integer column is the exception: getDomain scales the bounds as the reader or a Hive coercion scales the
+     * values. The null counts apply either way.
+     */
+    private static boolean canNarrowDomain(Type type, PrimitiveType parquetType)
+    {
+        if (type instanceof DecimalType && isIntegerColumn(parquetType)) {
+            return true;
+        }
+        if (!isSupported(type, parquetType)) {
+            return false;
+        }
+        PrimitiveTypeName primitiveType = parquetType.getPrimitiveTypeName();
+        // the reader takes the stored integer as the bits of the float
+        if (type.equals(REAL) && primitiveType != FLOAT) {
+            return false;
+        }
+        // a zero scale decimal in a byte array is read as an integer, but its bounds are two's complement bytes
+        if (isIntegralType(type) && primitiveType != INT32 && primitiveType != INT64) {
+            return false;
+        }
+        // the reader pads and trims a char, so the stored bytes do not order like the values it produces
+        if (type instanceof CharType) {
+            return false;
+        }
+        // writers order the bounds of a half float by its value, not by the bytes the reader produces
+        if (type instanceof VarcharType && parquetType.getLogicalTypeAnnotation() instanceof Float16LogicalTypeAnnotation) {
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -605,7 +662,11 @@ public class TupleDomainParquetPredicate
 
     private static boolean isIntegerColumn(ColumnDescriptor column)
     {
-        PrimitiveType primitiveType = column.getPrimitiveType();
+        return isIntegerColumn(column.getPrimitiveType());
+    }
+
+    private static boolean isIntegerColumn(PrimitiveType primitiveType)
+    {
         return isIntegerAnnotationAndPrimitive(primitiveType.getLogicalTypeAnnotation(), primitiveType.getPrimitiveTypeName());
     }
 
@@ -677,6 +738,9 @@ public class TupleDomainParquetPredicate
             }
             hasNullValue = totalNullCount > 0;
         }
+        if (!canNarrowDomain(type, descriptor.getPrimitiveType())) {
+            return Domain.create(ValueSet.all(type), hasNullValue);
+        }
 
         try {
             int pageCount = minValues.size();
@@ -717,6 +781,12 @@ public class TupleDomainParquetPredicate
             return Domain.all(type);
         }
 
+        int dictionarySize = dictionaryPage.get().getDictionarySize();
+        if (dictionarySize > 0 && !canNarrowDomain(type, columnDescriptor.getPrimitiveType())) {
+            // the entries cannot narrow the domain, so the dictionary is not decoded
+            return Domain.create(ValueSet.all(type), dictionaryDescriptor.isNullAllowed());
+        }
+
         Dictionary dictionary;
         try {
             dictionary = dictionaryPage.get().getEncoding().initDictionary(columnDescriptor, dictionaryPage.get());
@@ -726,8 +796,6 @@ public class TupleDomainParquetPredicate
             // OK to ignore exception when reading dictionaries
             return Domain.all(type);
         }
-
-        int dictionarySize = dictionaryPage.get().getDictionarySize();
 
         if (dictionarySize == 0) {
             if (dictionaryDescriptor.isNullAllowed()) {
@@ -874,12 +942,12 @@ public class TupleDomainParquetPredicate
 
     /**
      * A lookup can rule a value out only when it hashes the value the way the writer hashed the column, over a column
-     * the reader can read. An integer, date or double type is looked up at the width of the column, see
+     * whose bounds can narrow the domain. An integer, date or double type is looked up at the width of the column, see
      * {@link #checkInBloomFilter(BloomFilter, Object, Type, PrimitiveTypeName)}.
      */
     private static boolean isBloomFilterSupported(Type type, PrimitiveType parquetType)
     {
-        if (!isSupported(type, parquetType)) {
+        if (!canNarrowDomain(type, parquetType)) {
             return false;
         }
         return switch (parquetType.getPrimitiveTypeName()) {
@@ -963,12 +1031,14 @@ public class TupleDomainParquetPredicate
         private final ColumnDescriptor columnDescriptor;
         private final Domain columnDomain;
         private final DateTimeZone timeZone;
+        private final boolean canNarrow;
 
         public DomainUserDefinedPredicate(ColumnDescriptor columnDescriptor, Domain domain, DateTimeZone timeZone)
         {
             this.columnDescriptor = requireNonNull(columnDescriptor, "columnDescriptor is null");
             this.columnDomain = domain;
             this.timeZone = timeZone;
+            this.canNarrow = canNarrowDomain(domain.getType(), columnDescriptor.getPrimitiveType());
         }
 
         @Override
@@ -984,7 +1054,8 @@ public class TupleDomainParquetPredicate
         @Override
         public boolean canDrop(org.apache.parquet.filter2.predicate.Statistics<T> statistic)
         {
-            if (statistic == null) {
+            // the page bounds arrive as the physical type of the column, like the statistics of the other entry points
+            if (statistic == null || !canNarrow) {
                 return false;
             }
 

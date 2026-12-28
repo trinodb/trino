@@ -213,8 +213,8 @@ public final class PredicateUtils
                     continue;
                 }
                 if (candidateColumns.get().isEmpty()) {
-                    // The page index cannot exclude any page when the row group statistics already prove that every row matches,
-                    // so the reader is not given the index and does not fetch it
+                    // No column can prune further, as the row group statistics already prove that every row matches or the
+                    // remaining columns hold no usable bounds or null counts, so the reader is not given the index and does not fetch it
                     rowGroupInfoBuilder.add(new RowGroupInfo(columnsMetadata, block.fileRowCountOffset(), Optional.empty()));
                     break;
                 }
