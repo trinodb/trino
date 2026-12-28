@@ -113,7 +113,6 @@ public abstract class AbstractDistributedEngineOnlyQueries
     {
         Session invalid = Session.builder(getSession()).setCatalog("invalid").build();
         assertQueryFails(invalid, "CREATE ROLE test", "System roles are not enabled");
-        assertQueryFails(invalid, "CREATE ROLE test", "System roles are not enabled");
         assertQueryFails(invalid, "DROP ROLE test", "line 1:1: Role 'test' does not exist");
         assertQueryFails(invalid, "GRANT test TO USER foo", "line 1:1: Role 'test' does not exist");
         assertQueryFails(invalid, "REVOKE test FROM USER foo", "line 1:1: Role 'test' does not exist");
