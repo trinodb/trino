@@ -42,7 +42,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterators.transform;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.MoreFutures.asVoid;
-import static io.airlift.concurrent.MoreFutures.checkSuccess;
+import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.util.MergeSortedPages.mergeSortedPages;
@@ -327,7 +327,7 @@ public class OrderByOperator
         if (!spillInProgress.isDone()) {
             return;
         }
-        checkSuccess(spillInProgress, "spilling failed");
+        getDone(spillInProgress);
         if (finishMemoryRevoke.isPresent()) {
             return;
         }
@@ -398,7 +398,7 @@ public class OrderByOperator
     {
         checkState(state == State.NEEDS_INPUT, "Operator is already finishing");
         requireNonNull(page, "page is null");
-        checkSuccess(spillInProgress, "spilling failed");
+        getDone(spillInProgress);
 
         if (usesFlatSortBuffer()) {
             // the buffer copies the rows, so the page is not retained
@@ -416,7 +416,7 @@ public class OrderByOperator
     @Override
     public Page getOutput()
     {
-        checkSuccess(spillInProgress, "spilling failed");
+        getDone(spillInProgress);
         if (state != State.HAS_OUTPUT) {
             return null;
         }
@@ -449,7 +449,7 @@ public class OrderByOperator
 
     private ListenableFuture<Void> spillToDisk()
     {
-        checkSuccess(spillInProgress, "spilling failed");
+        getDone(spillInProgress);
 
         if (revocableMemoryContext.getBytes() == 0) {
             verify(bufferPositionCount() == 0 || state == State.HAS_OUTPUT);

@@ -308,12 +308,17 @@ public final class JoinTestUtils
     public static class DummySpillerFactory
             implements SingleStreamSpillerFactory
     {
-        private volatile boolean failSpill;
+        private volatile RuntimeException spillFailure;
         private volatile boolean failUnspill;
 
         public DummySpillerFactory failSpill()
         {
-            failSpill = true;
+            return failSpill(new TrinoException(GENERIC_INTERNAL_ERROR, "Spill failed"));
+        }
+
+        public DummySpillerFactory failSpill(RuntimeException spillFailure)
+        {
+            this.spillFailure = requireNonNull(spillFailure, "spillFailure is null");
             return this;
         }
 
@@ -335,8 +340,8 @@ public final class JoinTestUtils
                 public ListenableFuture<DataSize> spill(Iterator<Page> pageIterator)
                 {
                     checkState(writing, "writing already finished");
-                    if (failSpill) {
-                        return immediateFailedFuture(new TrinoException(GENERIC_INTERNAL_ERROR, "Spill failed"));
+                    if (spillFailure != null) {
+                        return immediateFailedFuture(spillFailure);
                     }
                     Iterators.addAll(spills, pageIterator);
                     return immediateFuture(DataSize.ofBytes(0L));

@@ -56,7 +56,6 @@ import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.concurrent.MoreFutures.asVoid;
-import static io.airlift.concurrent.MoreFutures.checkSuccess;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
@@ -358,7 +357,7 @@ public class HashBuilderOperator
     private void spillInput(Page page)
     {
         checkState(spillInProgress.isDone(), "Previous spill still in progress");
-        checkSuccess(spillInProgress, "spilling failed");
+        getDone(spillInProgress);
         long spillStartNanos = System.nanoTime();
         spillInProgress = getSpiller().spill(page);
         addSuccessCallback(spillInProgress, dataSize -> {
@@ -558,7 +557,7 @@ public class HashBuilderOperator
             // Not ready to handle finish() yet
             return;
         }
-        checkSuccess(spillInProgress, "spilling failed");
+        getDone(spillInProgress);
         state = State.INPUT_SPILLED;
     }
 

@@ -65,7 +65,7 @@ import static com.google.common.collect.Iterables.concat;
 import static com.google.common.collect.Iterators.peekingIterator;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.MoreFutures.asVoid;
-import static io.airlift.concurrent.MoreFutures.checkSuccess;
+import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.FlatSortRowLayout.SHORT_STRING_MAX_LENGTH;
 import static io.trino.operator.PositionSearcher.findEndPosition;
@@ -963,7 +963,7 @@ public class WindowOperator
                 return;
             }
 
-            checkSuccess(spillInProgress.get(), "spilling failed");
+            getDone(spillInProgress.get());
             spillInProgress = Optional.empty();
 
             // No memory to reclaim
@@ -1233,7 +1233,7 @@ public class WindowOperator
                 return;
             }
 
-            checkSuccess(spillInProgress.get(), "spilling failed");
+            getDone(spillInProgress.get());
             spillInProgress = Optional.empty();
 
             // No memory to reclaim
