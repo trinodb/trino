@@ -13,7 +13,12 @@
  */
 package io.trino.plugin.elasticsearch;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
 import io.airlift.slice.Slices;
+import io.trino.plugin.base.expression.ConnectorExpressions;
 import io.trino.plugin.elasticsearch.aggregation.MetricAggregation;
 import io.trino.plugin.elasticsearch.aggregation.TermAggregation;
 import io.trino.plugin.elasticsearch.client.ElasticsearchClient;
@@ -25,31 +30,62 @@ import io.trino.plugin.elasticsearch.decoders.SmallintDecoder;
 import io.trino.plugin.elasticsearch.decoders.TinyintDecoder;
 import io.trino.plugin.elasticsearch.decoders.VarcharDecoder;
 import io.trino.plugin.elasticsearch.expression.TopN;
+import io.trino.plugin.elasticsearch.ptf.RawQuery;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.AggregationApplicationResult;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.Connector;
+import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorTableHandle;
+import io.trino.spi.connector.ConnectorTableMetadata;
+import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
+import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
+import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SortItem;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.connector.TableFunctionApplicationResult;
 import io.trino.spi.connector.TopNApplicationResult;
+import io.trino.spi.expression.Call;
+import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
+import io.trino.spi.function.table.ConnectorTableFunction;
+import io.trino.spi.function.table.Descriptor;
+import io.trino.spi.function.table.ScalarArgument;
+import io.trino.spi.function.table.TableFunctionAnalysis;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.transaction.IsolationLevel;
 import io.trino.spi.type.Type;
+import io.trino.testing.TestingConnectorContext;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.io.OutputStream;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Function;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.plugin.elasticsearch.ElasticsearchErrorCode.ELASTICSEARCH_CONNECTION_ERROR;
 import static io.trino.plugin.elasticsearch.ElasticsearchTableHandle.Type.AGGREGATION;
+import static io.trino.plugin.elasticsearch.ElasticsearchTableHandle.Type.QUERY;
 import static io.trino.plugin.elasticsearch.ElasticsearchTableHandle.Type.SCAN;
 import static io.trino.plugin.elasticsearch.expression.TopN.TopNSortItem.DEFAULT_SORT_BY_DOC;
+import static io.trino.spi.expression.StandardFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -59,7 +95,10 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestElasticsearchMetadata
 {
@@ -519,6 +558,407 @@ public class TestElasticsearchMetadata
         }
         finally {
             client.close();
+        }
+    }
+
+    @Test
+    public void testSingleHttpRequestForTablePlanningAndLikePushdown()
+            throws IOException
+    {
+        List<String> requests = new CopyOnWriteArrayList<>();
+        try (StubElasticsearchHttpServer server = new StubElasticsearchHttpServer(exchange -> {
+            requests.add(exchange.getRequestURI().toString());
+            return HttpResponse.json(200,
+                    """
+                    {
+                      "nation": {
+                        "settings": {
+                          "index.number_of_shards": "1"
+                        },
+                        "mappings": {
+                          "properties": {
+                            "name": { "type": "keyword" },
+                            "comment": { "type": "keyword" },
+                            "description": { "type": "text" },
+                            "nested": {
+                              "properties": {
+                                "kw": { "type": "keyword" }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                    """);
+        })) {
+            ElasticsearchConfig config = config(server.port());
+            ElasticsearchClient client = new ElasticsearchClient(config, Optional.empty(), Optional.empty());
+            try {
+                ElasticsearchMetadata metadata = new ElasticsearchMetadata(TESTING_TYPE_MANAGER, client, config);
+
+                ElasticsearchTableHandle handle = metadata.getTableHandle(
+                        SESSION,
+                        new SchemaTableName("default", "nation"),
+                        Optional.empty(),
+                        Optional.empty());
+                assertThat(handle).isNotNull();
+
+                Map<String, ColumnHandle> columnHandles = metadata.getColumnHandles(SESSION, handle);
+                ConnectorTableMetadata tableMetadata = metadata.getTableMetadata(SESSION, handle);
+                assertThat(tableMetadata.getColumns())
+                        .extracting(ColumnMetadata::getName)
+                        .contains("name", "comment", "description", "nested");
+
+                ConnectorExpression likeConjuncts = ConnectorExpressions.and(List.of(
+                        likeCall("name", "AL%"),
+                        likeCall("comment", "%fast%")));
+                Constraint constraint = new Constraint(
+                        TupleDomain.all(),
+                        likeConjuncts,
+                        Map.of(
+                                "name", columnHandles.get("name"),
+                                "comment", columnHandles.get("comment")));
+
+                ConstraintApplicationResult<ConnectorTableHandle> filterResult = metadata.applyFilter(SESSION, handle, constraint).orElseThrow();
+                ElasticsearchTableHandle filteredHandle = (ElasticsearchTableHandle) filterResult.getHandle();
+                assertThat(filteredHandle.regexes()).containsExactlyInAnyOrderEntriesOf(Map.of(
+                        "name", "AL.*",
+                        "comment", ".*fast.*"));
+                assertThat(filterResult.getRemainingExpression()).contains(Constant.TRUE);
+
+                // Before: 1 indexExists + 1 getTableHandle + 1 getColumnHandles + 1 getTableMetadata + 2 applyFilter LIKEs = 6 HTTP calls (5 with 1 LIKE)
+                // After: 1 single cached metadata HTTP call
+                assertThat(requests).containsExactly("/nation?flat_settings=true&filter_path=*.mappings,*.settings");
+            }
+            finally {
+                client.close();
+            }
+        }
+    }
+
+    @Test
+    public void testGetTableHandleHandles404WithEmptyFilterPathBodyAndRethrowsErrors()
+            throws IOException
+    {
+        List<String> requests = new CopyOnWriteArrayList<>();
+        try (StubElasticsearchHttpServer server = new StubElasticsearchHttpServer(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            requests.add(exchange.getRequestURI().toString());
+            return switch (path) {
+                case "/missing_empty_json" -> HttpResponse.json(404, "{}");
+                case "/missing_empty_body" -> HttpResponse.json(404, "");
+                case "/forbidden" -> HttpResponse.json(403, "{\"error\":{\"type\":\"security_exception\"}}");
+                case "/server_error" -> HttpResponse.json(500, "{\"error\":{\"type\":\"internal_error\"}}");
+                default -> HttpResponse.json(404, "{}");
+            };
+        })) {
+            ElasticsearchConfig config = config(server.port());
+            ElasticsearchClient client = new ElasticsearchClient(config, Optional.empty(), Optional.empty());
+            try {
+                ElasticsearchMetadata metadata = new ElasticsearchMetadata(TESTING_TYPE_MANAGER, client, config);
+
+                assertThat(metadata.getTableHandle(SESSION, new SchemaTableName("default", "missing_empty_json"), Optional.empty(), Optional.empty()))
+                        .isNull();
+                assertThat(metadata.getTableHandle(SESSION, new SchemaTableName("default", "missing_empty_body"), Optional.empty(), Optional.empty()))
+                        .isNull();
+                assertThat(requests).containsExactly(
+                        "/missing_empty_json?flat_settings=true&filter_path=*.mappings,*.settings",
+                        "/missing_empty_body?flat_settings=true&filter_path=*.mappings,*.settings");
+
+                assertThatThrownBy(() -> metadata.getTableHandle(SESSION, new SchemaTableName("default", "forbidden"), Optional.empty(), Optional.empty()))
+                        .isInstanceOf(TrinoException.class)
+                        .extracting(throwable -> ((TrinoException) throwable).getErrorCode())
+                        .isEqualTo(ELASTICSEARCH_CONNECTION_ERROR.toErrorCode());
+
+                assertThatThrownBy(() -> metadata.getTableHandle(SESSION, new SchemaTableName("default", "server_error"), Optional.empty(), Optional.empty()))
+                        .isInstanceOf(TrinoException.class)
+                        .extracting(throwable -> ((TrinoException) throwable).getErrorCode())
+                        .isEqualTo(ELASTICSEARCH_CONNECTION_ERROR.toErrorCode());
+            }
+            finally {
+                client.close();
+            }
+        }
+    }
+
+    @Test
+    public void testApplyFilterDoesNotPushDownLikeOnNestedKeywordSubfield()
+            throws IOException
+    {
+        List<String> requests = new CopyOnWriteArrayList<>();
+        try (StubElasticsearchHttpServer server = new StubElasticsearchHttpServer(exchange -> {
+            requests.add(exchange.getRequestURI().toString());
+            return HttpResponse.json(500, "{}");
+        })) {
+            ElasticsearchConfig config = config(server.port());
+            ElasticsearchClient client = new ElasticsearchClient(config, Optional.empty(), Optional.empty());
+            try {
+                ElasticsearchMetadata metadata = new ElasticsearchMetadata(TESTING_TYPE_MANAGER, client, config);
+
+                ElasticsearchColumnHandle nestedKeyword = new ElasticsearchColumnHandle(
+                        List.of("nested", "kw"),
+                        VARCHAR,
+                        new IndexMetadata.PrimitiveType("keyword"),
+                        new VarcharDecoder.Descriptor("nested.kw"),
+                        true,
+                        true);
+                ElasticsearchColumnHandle unsupportedKeyword = new ElasticsearchColumnHandle(
+                        List.of("kw_disabled"),
+                        VARCHAR,
+                        new IndexMetadata.PrimitiveType("keyword"),
+                        new VarcharDecoder.Descriptor("kw_disabled"),
+                        false,
+                        false);
+                ElasticsearchColumnHandle textCol = textColumn("description");
+                ElasticsearchColumnHandle idCol = (ElasticsearchColumnHandle) BuiltinColumns.ID.getColumnHandle();
+
+                Constraint constraint = new Constraint(
+                        TupleDomain.all(),
+                        ConnectorExpressions.and(List.of(
+                                likeCall("nested_kw", "foo%"),
+                                likeCall("kw_disabled", "bar%"),
+                                likeCall("description", "baz%"),
+                                likeCall("_id", "123%"))),
+                        Map.of(
+                                "nested_kw", nestedKeyword,
+                                "kw_disabled", unsupportedKeyword,
+                                "description", textCol,
+                                "_id", idCol));
+
+                assertThat(metadata.applyFilter(SESSION, scanHandle(), constraint)).isEmpty();
+                assertThat(requests).isEmpty();
+            }
+            finally {
+                client.close();
+            }
+        }
+    }
+
+    @Test
+    public void testStreamRelationColumnsFiltersBeforeFetchingMetadata()
+            throws IOException
+    {
+        List<String> metadataRequests = new CopyOnWriteArrayList<>();
+        String catIndicesJson = "["
+                + IntStream.range(0, 10)
+                .mapToObj(i -> "{\"index\":\"index_%d\",\"docs.count\":\"5\",\"docs.deleted\":\"0\"}".formatted(i))
+                .collect(joining(","))
+                + "]";
+
+        try (StubElasticsearchHttpServer server = new StubElasticsearchHttpServer(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/_cat/indices".equals(path)) {
+                return HttpResponse.json(200, catIndicesJson);
+            }
+            if ("/_aliases".equals(path)) {
+                return HttpResponse.json(200, "{}");
+            }
+            metadataRequests.add(path);
+            if ("/index_9".equals(path)) {
+                // Simulate concurrent deletion with filter_path empty body
+                return HttpResponse.json(404, "{}");
+            }
+            String indexName = path.substring(1);
+            return HttpResponse.json(200,
+                    """
+                    {
+                      "%s": {
+                        "settings": {
+                          "index.number_of_shards": "1"
+                        },
+                        "mappings": {
+                          "properties": {
+                            "name": { "type": "keyword" }
+                          }
+                        }
+                      }
+                    }
+                    """.formatted(indexName));
+        })) {
+            ElasticsearchConfig config = config(server.port());
+            ElasticsearchClient client = new ElasticsearchClient(config, Optional.empty(), Optional.empty());
+            try {
+                ElasticsearchMetadata metadata = new ElasticsearchMetadata(TESTING_TYPE_MANAGER, client, config);
+
+                List<RelationColumnsMetadata> results = ImmutableList.copyOf(metadata.streamRelationColumns(
+                        SESSION,
+                        Optional.of("default"),
+                        tables -> tables.stream()
+                                .filter(table -> table.getTableName().equals("index_3"))
+                                .collect(toImmutableSet())));
+
+                assertThat(results).singleElement().satisfies(relation -> {
+                    assertThat(relation.name()).isEqualTo(new SchemaTableName("default", "index_3"));
+                    assertThat(relation.tableColumns().orElseThrow())
+                            .extracting(ColumnMetadata::getName)
+                            .contains("name");
+                });
+                // Before: 10 mapping HTTP calls; After: 1 mapping HTTP call (-90%)
+                assertThat(metadataRequests).containsExactly("/index_3");
+
+                // Concurrently deleted index (404 with empty body) is skipped cleanly
+                List<RelationColumnsMetadata> deletedResults = ImmutableList.copyOf(metadata.streamRelationColumns(
+                        SESSION,
+                        Optional.of("default"),
+                        tables -> tables.stream()
+                                .filter(table -> table.getTableName().equals("index_9"))
+                                .collect(toImmutableSet())));
+                assertThat(deletedResults).isEmpty();
+                assertThat(metadataRequests).containsExactly("/index_3", "/index_9");
+            }
+            finally {
+                client.close();
+            }
+        }
+    }
+
+    @Test
+    public void testConnectorTransactionScopedMetadataAndRawQueryPtf()
+            throws IOException
+    {
+        List<String> metadataRequests = new CopyOnWriteArrayList<>();
+        try (StubElasticsearchHttpServer server = new StubElasticsearchHttpServer(exchange -> {
+            String path = exchange.getRequestURI().getPath();
+            if ("/_nodes/http".equals(path)) {
+                return HttpResponse.json(200, "{\"nodes\":{}}");
+            }
+            metadataRequests.add(path);
+            return HttpResponse.json(200,
+                    """
+                    {
+                      "nation": {
+                        "settings": {
+                          "index.number_of_shards": "1"
+                        },
+                        "mappings": {
+                          "properties": {
+                            "name": { "type": "keyword" }
+                          }
+                        }
+                      }
+                    }
+                    """);
+        })) {
+            Connector connector = new ElasticsearchConnectorFactory().create(
+                    "elasticsearch",
+                    ImmutableMap.of(
+                            "elasticsearch.host", InetAddress.getLoopbackAddress().getHostAddress(),
+                            "elasticsearch.port", String.valueOf(server.port()),
+                            "elasticsearch.default-schema-name", "default",
+                            "elasticsearch.ignore-publish-address", "true"),
+                    new TestingConnectorContext());
+            try {
+                ConnectorTransactionHandle tx1 = connector.beginTransaction(IsolationLevel.READ_COMMITTED, true, true);
+                ConnectorMetadata metadata1 = connector.getMetadata(SESSION, tx1);
+                ConnectorTransactionHandle tx2 = connector.beginTransaction(IsolationLevel.READ_COMMITTED, true, true);
+                ConnectorMetadata metadata2 = connector.getMetadata(SESSION, tx2);
+
+                assertThat(metadata1).isNotSameAs(metadata2);
+
+                // Within transaction 1: 1 HTTP call shared across getTableHandle + getColumnHandles + getTableMetadata
+                ConnectorTableHandle handle1 = metadata1.getTableHandle(SESSION, new SchemaTableName("default", "nation"), Optional.empty(), Optional.empty());
+                assertThat(handle1).isNotNull();
+                metadata1.getColumnHandles(SESSION, handle1);
+                metadata1.getTableMetadata(SESSION, handle1);
+                assertThat(metadataRequests).containsExactly("/nation");
+
+                // Transaction 2 gets a fresh cache and sees fresh metadata from Elasticsearch
+                ConnectorTableHandle handle2 = metadata2.getTableHandle(SESSION, new SchemaTableName("default", "nation"), Optional.empty(), Optional.empty());
+                assertThat(handle2).isNotNull();
+                assertThat(metadataRequests).containsExactly("/nation", "/nation");
+
+                // RawQuery PTF works without singleton ElasticsearchMetadata and makes no HTTP calls
+                ConnectorTableFunction rawQuery = connector.getTableFunctions().stream()
+                        .filter(function -> function.getName().equals(RawQuery.NAME))
+                        .findFirst()
+                        .orElseThrow();
+                TableFunctionAnalysis analysis = rawQuery.analyze(
+                        SESSION,
+                        tx1,
+                        Map.of(
+                                "SCHEMA", new ScalarArgument(VARCHAR, Slices.utf8Slice("default")),
+                                "INDEX", new ScalarArgument(VARCHAR, Slices.utf8Slice("nation")),
+                                "QUERY", new ScalarArgument(VARCHAR, Slices.utf8Slice("{\"query\":{\"match_all\":{}}}"))),
+                        null);
+                assertThat(analysis.getReturnedType())
+                        .contains(new Descriptor(List.of(new Descriptor.Field("result", Optional.of(VARCHAR)))));
+
+                TableFunctionApplicationResult<ConnectorTableHandle> applied = metadata1.applyTableFunction(SESSION, analysis.getHandle()).orElseThrow();
+                ElasticsearchTableHandle appliedHandle = (ElasticsearchTableHandle) applied.getTableHandle();
+                assertThat(appliedHandle.type()).isEqualTo(QUERY);
+                assertThat(appliedHandle.index()).isEqualTo("nation");
+                assertThat(applied.getColumnHandles()).hasSize(1);
+                assertThat(metadataRequests).containsExactly("/nation", "/nation");
+            }
+            finally {
+                connector.shutdown();
+            }
+        }
+    }
+
+    private static Call likeCall(String columnName, String pattern)
+    {
+        return new Call(
+                BOOLEAN,
+                LIKE_FUNCTION_NAME,
+                List.of(
+                        new Variable(columnName, VARCHAR),
+                        new Constant(Slices.utf8Slice(pattern), VARCHAR)));
+    }
+
+    private static ElasticsearchConfig config(int port)
+    {
+        return new ElasticsearchConfig()
+                .setHosts(List.of(InetAddress.getLoopbackAddress().getHostAddress()))
+                .setPort(port)
+                .setDefaultSchema("default")
+                .setIgnorePublishAddress(true);
+    }
+
+    private record HttpResponse(int statusCode, String body)
+    {
+        static HttpResponse json(int statusCode, String body)
+        {
+            return new HttpResponse(statusCode, body);
+        }
+    }
+
+    private static final class StubElasticsearchHttpServer
+            implements AutoCloseable
+    {
+        private final HttpServer server;
+
+        StubElasticsearchHttpServer(Function<HttpExchange, HttpResponse> handler)
+                throws IOException
+        {
+            server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+            server.createContext("/", exchange -> {
+                HttpResponse response = handler.apply(exchange);
+                exchange.getResponseHeaders().add("Content-Type", "application/json");
+                byte[] bodyBytes = response.body().getBytes(UTF_8);
+                if (bodyBytes.length == 0) {
+                    exchange.sendResponseHeaders(response.statusCode(), -1);
+                }
+                else {
+                    exchange.sendResponseHeaders(response.statusCode(), bodyBytes.length);
+                    try (OutputStream outputStream = exchange.getResponseBody()) {
+                        outputStream.write(bodyBytes);
+                    }
+                }
+                exchange.close();
+            });
+            server.start();
+        }
+
+        int port()
+        {
+            return server.getAddress().getPort();
+        }
+
+        @Override
+        public void close()
+        {
+            server.stop(0);
         }
     }
 

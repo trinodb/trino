@@ -13,12 +13,14 @@
  */
 package io.trino.plugin.elasticsearch;
 
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
+import io.trino.cache.NonEvictableCache;
 import io.trino.plugin.base.expression.ConnectorExpressions;
 import io.trino.plugin.base.projection.ApplyProjectionUtil;
 import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepresentation;
@@ -68,6 +70,7 @@ import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SortItem;
 import io.trino.spi.connector.TableColumnsMetadata;
 import io.trino.spi.connector.TableFunctionApplicationResult;
+import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.connector.TopNApplicationResult;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
@@ -92,7 +95,6 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
-import org.elasticsearch.client.ResponseException;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -105,7 +107,6 @@ import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
-import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
@@ -115,6 +116,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.SliceUtf8.getCodePointAt;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.extractSupportedProjectedColumns;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.replaceWithNewVariables;
 import static io.trino.plugin.elasticsearch.ElasticsearchErrorCode.ELASTICSEARCH_INVALID_METADATA;
@@ -146,9 +148,10 @@ public class ElasticsearchMetadata
 {
     private static final Logger log = Logger.get(ElasticsearchMetadata.class);
 
+    private static final int INDEX_METADATA_CACHE_SIZE = 1000;
     private static final String SYNTHETIC_COLUMN_NAME_PREFIX = "_efgnrtd_";
     private static final String PASSTHROUGH_QUERY_RESULT_COLUMN_NAME = "result";
-    private static final ColumnMetadata PASSTHROUGH_QUERY_RESULT_COLUMN_METADATA = ColumnMetadata.builder()
+    public static final ColumnMetadata PASSTHROUGH_QUERY_RESULT_COLUMN_METADATA = ColumnMetadata.builder()
             .setName(PASSTHROUGH_QUERY_RESULT_COLUMN_NAME)
             .setType(VARCHAR)
             .setNullable(true)
@@ -172,6 +175,8 @@ public class ElasticsearchMetadata
     private final Type ipAddressType;
     private final ElasticsearchClient client;
     private final String schemaName;
+    private final NonEvictableCache<String, Optional<IndexMetadata>> indexMetadataCache = buildNonEvictableCache(
+            CacheBuilder.newBuilder().maximumSize(INDEX_METADATA_CACHE_SIZE));
 
     @Inject
     public ElasticsearchMetadata(TypeManager typeManager, ElasticsearchClient client, ElasticsearchConfig config)
@@ -204,7 +209,8 @@ public class ElasticsearchMetadata
                 query = Optional.of(parts[1]);
             }
 
-            if (client.indexExists(table) && !client.getIndexMetadata(table).schema().fields().isEmpty()) {
+            Optional<IndexMetadata> indexMetadata = getIndexMetadataIfExists(table);
+            if (indexMetadata.isPresent() && !indexMetadata.get().schema().fields().isEmpty()) {
                 return new ElasticsearchTableHandle(SCAN, schemaName, table, query);
             }
         }
@@ -239,9 +245,21 @@ public class ElasticsearchMetadata
 
     private InternalTableMetadata makeInternalTableMetadata(String schema, String tableName)
     {
-        IndexMetadata metadata = client.getIndexMetadata(tableName);
+        IndexMetadata metadata = getIndexMetadataIfExists(tableName)
+                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(schema, tableName)));
         List<IndexMetadata.Field> fields = getColumnFields(metadata);
         return new InternalTableMetadata(new SchemaTableName(schema, tableName), makeColumnMetadata(fields), makeColumnHandles(fields));
+    }
+
+    private Optional<IndexMetadata> getIndexMetadataIfExists(String index)
+    {
+        Optional<IndexMetadata> cached = indexMetadataCache.getIfPresent(index);
+        if (cached != null) {
+            return cached;
+        }
+        Optional<IndexMetadata> metadata = client.getIndexMetadataIfExists(index);
+        indexMetadataCache.put(index, metadata);
+        return metadata;
     }
 
     private List<IndexMetadata.Field> getColumnFields(IndexMetadata metadata)
@@ -459,36 +477,27 @@ public class ElasticsearchMetadata
             return emptyIterator();
         }
 
-        Map<SchemaTableName, RelationColumnsMetadata> relationColumns = new HashMap<>();
-        listTables(session, schemaName).stream()
-                .flatMap(name -> {
-                    try {
-                        ConnectorTableMetadata tableMetadata = getTableMetadata(name.getSchemaName(), name.getTableName());
-                        return Stream.of(TableColumnsMetadata.forTable(tableMetadata.getTable(), tableMetadata.getColumns()));
-                    }
-                    catch (TrinoException e) {
-                        // this may happen when table is being deleted concurrently
-                        if (e.getCause() instanceof ResponseException cause && cause.getResponse().getStatusLine().getStatusCode() == 404) {
-                            return Stream.empty();
-                        }
-                        // this may happen when table contains unsupported types
-                        if (e.getErrorCode().equals(ELASTICSEARCH_INVALID_METADATA.toErrorCode())) {
-                            log.warn(e, "Failed to parse metadata of table %s during streaming table columns", name);
-                            return Stream.empty();
-                        }
-                        throw e;
-                    }
-                })
-                .forEach(columnsMetadata -> {
-                    SchemaTableName name = columnsMetadata.getTable();
-                    relationColumns.put(name, columnsMetadata.getColumns()
-                            .map(columns -> RelationColumnsMetadata.forTable(name, columns))
-                            .orElseGet(() -> RelationColumnsMetadata.forRedirectedTable(name)));
-                });
+        Set<SchemaTableName> allowedTables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        ImmutableList.Builder<RelationColumnsMetadata> relationColumns = ImmutableList.builder();
+        for (SchemaTableName name : allowedTables) {
+            try {
+                getIndexMetadataIfExists(name.getTableName())
+                        .ifPresent(metadata -> {
+                            List<IndexMetadata.Field> fields = getColumnFields(metadata);
+                            relationColumns.add(RelationColumnsMetadata.forTable(name, makeColumnMetadata(fields)));
+                        });
+            }
+            catch (TrinoException e) {
+                // this may happen when table contains unsupported types
+                if (e.getErrorCode().equals(ELASTICSEARCH_INVALID_METADATA.toErrorCode())) {
+                    log.warn(e, "Failed to parse metadata of table %s during streaming table columns", name);
+                    continue;
+                }
+                throw e;
+            }
+        }
 
-        return relationFilter.apply(relationColumns.keySet()).stream()
-                .map(relationColumns::get)
-                .iterator();
+        return relationColumns.build().iterator();
     }
 
     @Override
@@ -588,14 +597,14 @@ public class ElasticsearchMetadata
                         escape = Optional.of((Slice) ((Constant) arguments.get(2)).getValue());
                     }
 
-                    if (column.supportsPredicates() && !newRegexes.containsKey(columnName) && pattern instanceof Slice slice) {
-                        IndexMetadata metadata = client.getIndexMetadata(handle.index());
-                        if (metadata.schema()
-                                .fields().stream()
-                                .anyMatch(field -> columnName.equals(field.name()) && field.type() instanceof PrimitiveType && "keyword".equals(((PrimitiveType) field.type()).name()))) {
-                            newRegexes.put(columnName, likeToRegexp(slice, escape));
-                            continue;
-                        }
+                    if (column.path().size() == 1
+                            && column.supportsPredicates()
+                            && column.elasticsearchType() instanceof PrimitiveType primitiveType
+                            && "keyword".equals(primitiveType.name())
+                            && !newRegexes.containsKey(columnName)
+                            && pattern instanceof Slice slice) {
+                        newRegexes.put(columnName, likeToRegexp(slice, escape));
+                        continue;
                     }
                 }
             }

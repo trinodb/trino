@@ -15,6 +15,7 @@ package io.trino.plugin.elasticsearch;
 
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import com.google.inject.Provider;
 import io.airlift.bootstrap.LifeCycleManager;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorMetadata;
@@ -36,7 +37,7 @@ public class ElasticsearchConnector
         implements Connector
 {
     private final LifeCycleManager lifeCycleManager;
-    private final ElasticsearchMetadata metadata;
+    private final Provider<ElasticsearchMetadata> metadataProvider;
     private final ElasticsearchSplitManager splitManager;
     private final ElasticsearchPageSourceProvider pageSourceProvider;
     private final NodesSystemTable nodesSystemTable;
@@ -45,14 +46,14 @@ public class ElasticsearchConnector
     @Inject
     public ElasticsearchConnector(
             LifeCycleManager lifeCycleManager,
-            ElasticsearchMetadata metadata,
+            Provider<ElasticsearchMetadata> metadataProvider,
             ElasticsearchSplitManager splitManager,
             ElasticsearchPageSourceProvider pageSourceProvider,
             NodesSystemTable nodesSystemTable,
             Set<ConnectorTableFunction> connectorTableFunctions)
     {
         this.lifeCycleManager = requireNonNull(lifeCycleManager, "lifeCycleManager is null");
-        this.metadata = requireNonNull(metadata, "metadata is null");
+        this.metadataProvider = requireNonNull(metadataProvider, "metadataProvider is null");
         this.splitManager = requireNonNull(splitManager, "splitManager is null");
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
         this.nodesSystemTable = requireNonNull(nodesSystemTable, "nodesSystemTable is null");
@@ -69,7 +70,7 @@ public class ElasticsearchConnector
     @Override
     public ConnectorMetadata getMetadata(ConnectorSession session, ConnectorTransactionHandle transactionHandle)
     {
-        return metadata;
+        return metadataProvider.get();
     }
 
     @Override

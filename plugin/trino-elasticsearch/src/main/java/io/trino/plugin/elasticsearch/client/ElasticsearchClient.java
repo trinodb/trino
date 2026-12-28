@@ -373,26 +373,6 @@ public class ElasticsearchClient
         return left.isPrimary() ? 1 : -1;
     }
 
-    public boolean indexExists(String index)
-    {
-        String path = format("/%s/_mappings", index);
-
-        try {
-            Response response = client.performRequest("GET", path);
-
-            return response.getStatusLine().getStatusCode() == 200;
-        }
-        catch (ResponseException e) {
-            if (e.getResponse().getStatusLine().getStatusCode() == 404) {
-                return false;
-            }
-            throw new TrinoException(ELASTICSEARCH_CONNECTION_ERROR, e);
-        }
-        catch (IOException e) {
-            throw new TrinoException(ELASTICSEARCH_CONNECTION_ERROR, e);
-        }
-    }
-
     public List<String> getIndexes()
     {
         return Failsafe.with(INDEX_LISTING_RETRY_POLICY).get(this::listIndexes);
@@ -412,15 +392,12 @@ public class ElasticsearchClient
                     if (docsCount == 0 && deletedDocsCount == 0) {
                         try {
                             // without documents, the index won't have any dynamic mappings, but maybe there are some explicit ones
-                            if (getIndexMetadata(index).schema().fields().isEmpty()) {
+                            if (getIndexMetadataIfExists(index).map(metadata -> metadata.schema().fields().isEmpty()).orElse(true)) {
                                 continue;
                             }
                         }
                         catch (TrinoException e) {
                             if (e.getErrorCode().equals(ELASTICSEARCH_INVALID_METADATA.toErrorCode())) {
-                                continue;
-                            }
-                            if (e.getCause() instanceof ResponseException cause && cause.getResponse().getStatusLine().getStatusCode() == 404) {
                                 continue;
                             }
                             throw e;
@@ -456,6 +433,19 @@ public class ElasticsearchClient
                 throw new TrinoException(ELASTICSEARCH_INVALID_RESPONSE, e);
             }
         });
+    }
+
+    public Optional<IndexMetadata> getIndexMetadataIfExists(String index)
+    {
+        try {
+            return Optional.of(getIndexMetadata(index));
+        }
+        catch (TrinoException e) {
+            if (e.getCause() instanceof ResponseException responseException && responseException.getResponse().getStatusLine().getStatusCode() == 404) {
+                return Optional.empty();
+            }
+            throw e;
+        }
     }
 
     public IndexMetadata getIndexMetadata(String index)
