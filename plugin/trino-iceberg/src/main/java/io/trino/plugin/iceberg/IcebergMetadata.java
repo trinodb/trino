@@ -3315,32 +3315,24 @@ public class IcebergMetadata
         // Start explicitly with highestFieldId + 2 to account for existing columns and the new one being
         // added - instead of relying on addColumn in iceberg library to assign Ids
         AtomicInteger nextFieldId = new AtomicInteger(icebergTable.schema().highestFieldId() + 2);
-        try {
-            UpdateSchema updateSchema = icebergTable.updateSchema();
-            org.apache.iceberg.types.Type icebergType = toIcebergTypeForNewColumn(column.getType(), nextFieldId);
+        Type icebergType = toIcebergTypeForNewColumn(column.getType(), nextFieldId);
 
-            // Handle default value if present
-            Literal<?> defaultLiteral = column.getDefaultValue()
-                    .map(defaultValue -> {
-                        Object parsed = parseDefaultValue(defaultValue, column.getType());
-                        return toIcebergLiteral(parsed, icebergType);
-                    })
-                    .orElse(null);
+        // Handle default value if present
+        Literal<?> defaultLiteral = column.getDefaultValue()
+                .map(defaultValue -> {
+                    Object parsed = parseDefaultValue(defaultValue, column.getType());
+                    return toIcebergLiteral(parsed, icebergType);
+                })
+                .orElse(null);
 
+        commitSchemaUpdate(icebergTable, updateSchema -> {
             updateSchema.addColumn(null, column.getName(), icebergType, column.getComment().orElse(null), defaultLiteral);
             switch (position) {
                 case ColumnPosition.First _ -> updateSchema.moveFirst(column.getName());
                 case ColumnPosition.After after -> updateSchema.moveAfter(column.getName(), after.columnName());
                 case ColumnPosition.Last _ -> {}
             }
-            updateSchema.commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to add column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to add column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        }, "add column");
     }
 
     @Override
@@ -3356,17 +3348,7 @@ public class IcebergMetadata
         Object parsed = parseDefaultValue(defaultValue, columnHandle.getType());
         Literal<?> defaultLiteral = toIcebergLiteral(parsed, field.type());
 
-        try {
-            icebergTable.updateSchema()
-                    .updateColumnDefault(field.name(), defaultLiteral)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to set default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.updateColumnDefault(field.name(), defaultLiteral), "set default value");
     }
 
     @Override
@@ -3379,17 +3361,7 @@ public class IcebergMetadata
         checkDefaultValueCompatibility(formatVersion(icebergTable), true);
 
         NestedField field = icebergTable.schema().findField(columnHandle.getId());
-        try {
-            icebergTable.updateSchema()
-                    .updateColumnDefault(field.name(), null)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to drop default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to drop default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.updateColumnDefault(field.name(), null), "drop default value");
     }
 
     @Override
@@ -3407,17 +3379,9 @@ public class IcebergMetadata
             throw new TrinoException(COLUMN_ALREADY_EXISTS, "Field '%s' already exists".formatted(fieldName));
         }
 
-        try {
-            icebergTable.updateSchema()
-                    .addColumn(caseSensitiveParentName, fieldName, toIcebergTypeForNewColumn(type, new AtomicInteger())) // Iceberg library assigns fresh id internally
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to add field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to add field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        // Iceberg library assigns fresh id internally
+        Type icebergType = toIcebergTypeForNewColumn(type, new AtomicInteger());
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.addColumn(caseSensitiveParentName, fieldName, icebergType), "add field");
     }
 
     @Override
@@ -3460,17 +3424,7 @@ public class IcebergMetadata
             // So restricting user to dropping that column. https://github.com/trinodb/trino/issues/15729
             throw new TrinoException(NOT_SUPPORTED, "Cannot drop column which is used by an old partition spec: " + name);
         }
-        try {
-            icebergTable.updateSchema()
-                    .deleteColumn(name)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to drop column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to drop column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.deleteColumn(name), "drop column");
     }
 
     @Override
@@ -3479,17 +3433,7 @@ public class IcebergMetadata
         IcebergColumnHandle columnHandle = (IcebergColumnHandle) source;
         Table icebergTable = catalog.loadTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
         checkColumnNameNotReserved(formatVersion(icebergTable), target);
-        try {
-            icebergTable.updateSchema()
-                    .renameColumn(columnHandle.getName(), target)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to rename column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to rename column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.renameColumn(columnHandle.getName(), target), "rename column");
     }
 
     @Override
@@ -3500,17 +3444,7 @@ public class IcebergMetadata
         verify(field != null, "Field %s not found", String.join(".", fieldPath));
 
         String caseSensitiveFieldName = icebergTable.schema().findColumnName(field.fieldId());
-        try {
-            icebergTable.updateSchema()
-                    .renameColumn(caseSensitiveFieldName, target)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to rename field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to rename field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.renameColumn(caseSensitiveFieldName, target), "rename field");
     }
 
     @Override
@@ -3524,17 +3458,7 @@ public class IcebergMetadata
         Type sourceType = icebergTable.schema().findType(column.getName());
         AtomicInteger nextFieldId = new AtomicInteger(1);
         Type newType = toIcebergTypeForNewColumn(type, nextFieldId);
-        try {
-            UpdateSchema schemaUpdate = icebergTable.updateSchema();
-            buildUpdateSchema(column.getName(), sourceType, newType, schemaUpdate);
-            schemaUpdate.commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to set column type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set column type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> buildUpdateSchema(column.getName(), sourceType, newType, updateSchema), "set column type");
     }
 
     private static void buildUpdateSchema(String name, Type sourceType, Type newType, UpdateSchema schemaUpdate)
@@ -3616,17 +3540,7 @@ public class IcebergMetadata
         String caseSensitiveFieldName = icebergTable.schema().findColumnName(field.fieldId());
 
         Type icebergType = toIcebergTypeForNewColumn(type, new AtomicInteger());
-        UpdateSchema schemaUpdate = icebergTable.updateSchema();
-        try {
-            buildUpdateSchema(caseSensitiveFieldName, field.type(), icebergType, schemaUpdate);
-            schemaUpdate.commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to set field type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set field type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> buildUpdateSchema(caseSensitiveFieldName, field.type(), icebergType, updateSchema), "set field type");
     }
 
     @Override
@@ -3638,16 +3552,24 @@ public class IcebergMetadata
         Table icebergTable = catalog.loadTable(session, table.getSchemaTableName());
         verify(column.isBaseColumn(), "Cannot drop a not null constraint on nested fields");
 
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.makeColumnOptional(column.getName()), "drop a not null constraint");
+    }
+
+    private static void commitSchemaUpdate(Table icebergTable, Consumer<UpdateSchema> update, String operation)
+    {
         try {
-            icebergTable.updateSchema()
-                    .makeColumnOptional(column.getName())
-                    .commit();
+            UpdateSchema updateSchema = icebergTable.updateSchema();
+            update.accept(updateSchema);
+            updateSchema.commit();
+        }
+        catch (TrinoException e) {
+            throw e;
         }
         catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to drop a not null constraint: " + requireNonNullElse(e.getMessage(), e), e);
+            throw new TrinoException(NOT_SUPPORTED, "Failed to %s: %s".formatted(operation, requireNonNullElse(e.getMessage(), e)), e);
         }
         catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to drop a not null constraint: " + requireNonNullElse(e.getMessage(), e), e);
+            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to %s: %s".formatted(operation, requireNonNullElse(e.getMessage(), e)), e);
         }
     }
 

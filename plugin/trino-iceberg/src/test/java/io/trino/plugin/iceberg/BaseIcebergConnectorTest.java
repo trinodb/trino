@@ -155,6 +155,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.TRINO_QUERY_ID_NAME;
 import static io.trino.plugin.iceberg.IcebergUtil.TRINO_USER_NAME;
 import static io.trino.plugin.iceberg.IcebergUtil.getCompressionPropertyName;
 import static io.trino.plugin.iceberg.IcebergUtil.getLatestMetadataLocation;
+import static io.trino.spi.StandardErrorCode.DUPLICATE_COLUMN_NAME;
 import static io.trino.spi.predicate.Domain.multipleValues;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -2275,10 +2276,17 @@ public abstract class BaseIcebergConnectorTest
         assertQueryFails("CREATE TABLE " + tableName + " AS SELECT cast(NULL AS row(a row(x int, \"X\" int))) col", "Field name 'x' specified more than once");
 
         try (TestTable table = newTrinoTable("test_duplicated_field_names_", "(id int)")) {
-            assertQueryFails("ALTER TABLE " + table.getName() + " ADD COLUMN col row(x int, \"X\" int)", ".* Field name 'x' specified more than once");
+            assertThat(query("ALTER TABLE " + table.getName() + " ADD COLUMN col row(x int, \"X\" int)"))
+                    .failure()
+                    .hasErrorCode(DUPLICATE_COLUMN_NAME)
+                    .hasMessage("Field name 'x' specified more than once");
 
             assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN col row(\"X\" int)");
             assertQueryFails("ALTER TABLE " + table.getName() + " ADD COLUMN col.x int", "line 1:1: Field 'x' already exists");
+            assertThat(query("ALTER TABLE " + table.getName() + " ADD COLUMN col.y row(x int, \"X\" int)"))
+                    .failure()
+                    .hasErrorCode(DUPLICATE_COLUMN_NAME)
+                    .hasMessage("Field name 'x' specified more than once");
 
             assertQueryFails("ALTER TABLE " + table.getName() + " ALTER COLUMN col SET DATA TYPE row(x int, \"X\" int)", "Field name 'x' specified more than once");
         }
