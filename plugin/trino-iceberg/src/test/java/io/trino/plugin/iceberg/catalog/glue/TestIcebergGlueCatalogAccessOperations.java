@@ -301,7 +301,6 @@ public class TestIcebergGlueCatalogAccessOperations
                     "SELECT * FROM system.metadata.materialized_views WHERE catalog_name = CURRENT_CATALOG AND schema_name = CURRENT_SCHEMA",
                     ImmutableMultiset.<GlueMetastoreMethod>builder()
                             .add(GET_TABLES)
-                            .add(GET_TABLE)
                             .build());
 
             // pointed lookup

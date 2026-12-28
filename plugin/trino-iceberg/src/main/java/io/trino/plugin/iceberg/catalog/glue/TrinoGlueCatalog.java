@@ -394,6 +394,28 @@ public class TrinoGlueCatalog
                 TableInfo.ExtendedRelationType.fromTableTypeAndComment(getTableType(table), table.parameters().get(TABLE_COMMENT)));
     }
 
+    private List<Map.Entry<SchemaTableName, Table>> listGlueTables(
+            ConnectorSession session,
+            Optional<String> namespace,
+            Predicate<Table> tablePredicate)
+    {
+        List<Callable<List<Map.Entry<SchemaTableName, Table>>>> tasks = listNamespaces(session, namespace).stream()
+                .map(glueNamespace -> (Callable<List<Map.Entry<SchemaTableName, Table>>>) () -> getGlueTablesWithExceptionHandling(glueNamespace)
+                        .filter(tablePredicate)
+                        .map(table -> entry(new SchemaTableName(glueNamespace, table.name()), table))
+                        .collect(toImmutableList()))
+                .collect(toImmutableList());
+        try {
+            return processWithAdditionalThreads(tasks, metadataFetchingExecutor).stream()
+                    .flatMap(Collection::stream)
+                    .collect(toImmutableList());
+        }
+        catch (ExecutionException e) {
+            throwIfUnchecked(e.getCause());
+            throw new RuntimeException(e.getCause());
+        }
+    }
+
     @Override
     public Optional<Iterator<RelationColumnsMetadata>> streamRelationColumns(
             ConnectorSession session,
@@ -1058,6 +1080,30 @@ public class TrinoGlueCatalog
     }
 
     @Override
+    public Map<SchemaTableName, ConnectorViewDefinition> getViews(ConnectorSession session, Optional<String> namespace)
+    {
+        ImmutableMap.Builder<SchemaTableName, ConnectorViewDefinition> views = ImmutableMap.builder();
+        for (Map.Entry<SchemaTableName, Table> tableEntry : listGlueTables(session, namespace, table -> isTrinoView(getTableType(table), table.parameters()))) {
+            SchemaTableName name = tableEntry.getKey();
+            Table table = tableEntry.getValue();
+            TrinoViewUtil.getView(
+                            Optional.ofNullable(table.viewOriginalText()),
+                            getTableType(table),
+                            table.parameters(),
+                            Optional.ofNullable(table.owner()))
+                    .ifPresent(viewDefinition -> {
+                        views.put(name, viewDefinition);
+                        if (!materializedViewCache.asMap().containsKey(name) && !tableMetadataCache.asMap().containsKey(name)) {
+                            // Note: this is racy from cache invalidation perspective, but it should not matter here
+                            uncheckedCacheGet(viewCache, name, () -> viewDefinition);
+                            uncheckedCacheGet(glueTableCache, name, () -> table);
+                        }
+                    });
+        }
+        return views.buildOrThrow();
+    }
+
+    @Override
     public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
     {
         ConnectorViewDefinition cachedView = viewCache.getIfPresent(viewName);
@@ -1329,6 +1375,31 @@ public class TrinoGlueCatalog
                 LOG.warn(e, "Failed to delete storage table metadata '%s' for materialized view '%s'", storageMetadataLocation, view.name());
             }
         }
+    }
+
+    @Override
+    public Map<SchemaTableName, ConnectorMaterializedViewDefinition> getMaterializedViews(ConnectorSession session, Optional<String> namespace)
+    {
+        ImmutableMap.Builder<SchemaTableName, ConnectorMaterializedViewDefinition> materializedViews = ImmutableMap.builder();
+        for (Map.Entry<SchemaTableName, Table> tableEntry : listGlueTables(session, namespace, table -> isTrinoMaterializedView(getTableType(table), table.parameters()))) {
+            SchemaTableName name = tableEntry.getKey();
+            Table table = tableEntry.getValue();
+            try {
+                ConnectorMaterializedViewDefinition definition = createMaterializedViewDefinition(name, table);
+                materializedViews.put(name, definition);
+                if (!viewCache.asMap().containsKey(name) && !tableMetadataCache.asMap().containsKey(name)) {
+                    // Note: this is racy from cache invalidation perspective, but it should not matter here
+                    uncheckedCacheGet(materializedViewCache, name, () -> new MaterializedViewData(
+                            definition,
+                            Optional.ofNullable(table.parameters().get(METADATA_LOCATION_PROP))));
+                    uncheckedCacheGet(glueTableCache, name, () -> table);
+                }
+            }
+            catch (RuntimeException e) {
+                LOG.warn(e, "Failed to get materialized view definition for %s", name);
+            }
+        }
+        return materializedViews.buildOrThrow();
     }
 
     @Override

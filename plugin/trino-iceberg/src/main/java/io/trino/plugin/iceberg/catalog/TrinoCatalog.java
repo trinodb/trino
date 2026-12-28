@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg.catalog;
 
 import com.google.common.collect.ImmutableMap;
+import io.airlift.log.Logger;
 import io.trino.metastore.TableInfo;
 import io.trino.plugin.iceberg.ColumnIdentity;
 import io.trino.plugin.iceberg.UnknownTableTypeException;
@@ -207,6 +208,25 @@ public interface TrinoCatalog
     void updateMaterializedViewColumnComment(ConnectorSession session, SchemaTableName schemaViewName, String columnName, Optional<String> comment);
 
     void dropMaterializedView(ConnectorSession session, SchemaTableName viewName);
+
+    default Map<SchemaTableName, ConnectorMaterializedViewDefinition> getMaterializedViews(ConnectorSession session, Optional<String> namespace)
+    {
+        ImmutableMap.Builder<SchemaTableName, ConnectorMaterializedViewDefinition> materializedViews = ImmutableMap.builder();
+        for (TableInfo tableInfo : listTables(session, namespace)) {
+            if (tableInfo.extendedRelationType() != TableInfo.ExtendedRelationType.TRINO_MATERIALIZED_VIEW) {
+                continue;
+            }
+            SchemaTableName name = tableInfo.tableName();
+            try {
+                getMaterializedView(session, name).ifPresent(view -> materializedViews.put(name, view));
+            }
+            catch (RuntimeException e) {
+                // Materialized view can be being removed and this may cause all sorts of exceptions. Log, because we're catching broadly.
+                Logger.get(TrinoCatalog.class).warn(e, "Failed to access metadata of materialized view %s during listing", name);
+            }
+        }
+        return materializedViews.buildOrThrow();
+    }
 
     Optional<ConnectorMaterializedViewDefinition> getMaterializedView(ConnectorSession session, SchemaTableName viewName);
 
