@@ -1613,7 +1613,7 @@ public class LocalExecutionPlanner
                 inputLayout.put(assignment.symbol(), i);
             }
 
-            // compile expression using input layout and input types
+            // compile expression using input layout
             return pageFunctionCompiler.compileProjection(rewritten, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
         }
 
@@ -1753,13 +1753,13 @@ public class LocalExecutionPlanner
 
         private Supplier<PageProjection> prepareArgumentProjection(Expression argument, List<Symbol> inputSymbols)
         {
-            // prepare input layout and type provider for compilation
+            // prepare input layout for compilation
             ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
             for (int i = 0; i < inputSymbols.size(); i++) {
                 inputLayout.put(inputSymbols.get(i), i);
             }
 
-            // compile expression using input layout and input types
+            // compile expression using input layout
             return pageFunctionCompiler.compileProjection(argument, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
         }
 
@@ -2938,7 +2938,7 @@ public class LocalExecutionPlanner
             // consumed by table scan. This way table scan can filter data more efficiently.
             boolean waitForBuild = consumedLocalDynamicFilters;
             OperatorFactory operator;
-            if (useSpillingJoinOperator(spillEnabled, session)) {
+            if (spillEnabled || isForceSpillingOperator(session)) {
                 JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
                         isJoinShortCircuitEnabled(session),
@@ -4415,10 +4415,5 @@ public class LocalExecutionPlanner
                     .add("boundSignature", boundSignature)
                     .toString();
         }
-    }
-
-    private boolean useSpillingJoinOperator(boolean spillEnabled, Session session)
-    {
-        return spillEnabled || isForceSpillingOperator(session);
     }
 }
