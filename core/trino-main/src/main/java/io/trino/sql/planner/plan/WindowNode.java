@@ -33,7 +33,6 @@ import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.Iterables.concat;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
@@ -49,6 +48,7 @@ public class WindowNode
     private final DataOrganizationSpecification specification;
     private final int preSortedOrderPrefix;
     private final Map<Symbol, Function> windowFunctions;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public WindowNode(
@@ -79,6 +79,11 @@ public class WindowNode
         this.specification = specification;
         this.windowFunctions = ImmutableMap.copyOf(windowFunctions);
         this.preSortedOrderPrefix = preSortedOrderPrefix;
+        List<Symbol> sourceOutputSymbols = source.getOutputSymbols();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(sourceOutputSymbols.size() + this.windowFunctions.size())
+                .addAll(sourceOutputSymbols)
+                .addAll(this.windowFunctions.keySet())
+                .build();
     }
 
     @Override
@@ -90,7 +95,7 @@ public class WindowNode
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.copyOf(concat(source.getOutputSymbols(), windowFunctions.keySet()));
+        return outputSymbols;
     }
 
     public Set<Symbol> getCreatedSymbols()

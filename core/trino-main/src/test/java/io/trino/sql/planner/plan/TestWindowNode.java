@@ -112,6 +112,7 @@ public class TestWindowNode
         assertThat(actualNode.getFrames()).isEqualTo(windowNode.getFrames());
         assertThat(actualNode.getPrePartitionedInputs()).isEqualTo(windowNode.getPrePartitionedInputs());
         assertThat(actualNode.getPreSortedOrderPrefix()).isEqualTo(windowNode.getPreSortedOrderPrefix());
+        assertThat(actualNode.getOutputSymbols()).isEqualTo(windowNode.getOutputSymbols());
     }
 
     private static PlanNodeId newId()

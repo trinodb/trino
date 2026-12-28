@@ -29,6 +29,7 @@ public class AssignUniqueId
 {
     private final PlanNode source;
     private final Symbol idColumn;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public AssignUniqueId(
@@ -39,15 +40,17 @@ public class AssignUniqueId
         super(id);
         this.source = requireNonNull(source, "source is null");
         this.idColumn = requireNonNull(idColumn, "idColumn is null");
+        List<Symbol> sourceOutputSymbols = source.getOutputSymbols();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(sourceOutputSymbols.size() + 1)
+                .addAll(sourceOutputSymbols)
+                .add(idColumn)
+                .build();
     }
 
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.<Symbol>builder()
-                .addAll(source.getOutputSymbols())
-                .add(idColumn)
-                .build();
+        return outputSymbols;
     }
 
     @JsonProperty

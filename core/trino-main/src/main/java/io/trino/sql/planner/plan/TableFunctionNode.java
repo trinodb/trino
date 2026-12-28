@@ -23,7 +23,6 @@ import io.trino.metadata.TableFunctionHandle;
 import io.trino.spi.function.table.Argument;
 import io.trino.sql.planner.Symbol;
 
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -44,6 +43,7 @@ public class TableFunctionNode
     private final List<TableArgumentProperties> tableArgumentProperties;
     private final List<List<String>> copartitioningLists;
     private final TableFunctionHandle handle;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public TableFunctionNode(
@@ -68,6 +68,15 @@ public class TableFunctionNode
                 .map(ImmutableList::copyOf)
                 .collect(toImmutableList());
         this.handle = requireNonNull(handle, "handle is null");
+
+        ImmutableList.Builder<Symbol> outputSymbolsBuilder = ImmutableList.builder();
+        outputSymbolsBuilder.addAll(this.properOutputs);
+        for (TableArgumentProperties argumentProperties : this.tableArgumentProperties) {
+            for (PassThroughColumn column : argumentProperties.passThroughSpecification().columns()) {
+                outputSymbolsBuilder.add(column.symbol());
+            }
+        }
+        this.outputSymbols = outputSymbolsBuilder.build();
     }
 
     @JsonProperty
@@ -122,18 +131,7 @@ public class TableFunctionNode
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        ImmutableList.Builder<Symbol> symbols = ImmutableList.builder();
-
-        symbols.addAll(properOutputs);
-
-        tableArgumentProperties.stream()
-                .map(TableArgumentProperties::passThroughSpecification)
-                .map(PassThroughSpecification::columns)
-                .flatMap(Collection::stream)
-                .map(PassThroughColumn::symbol)
-                .forEach(symbols::add);
-
-        return symbols.build();
+        return outputSymbols;
     }
 
     @Override

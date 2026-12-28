@@ -30,7 +30,6 @@ import java.util.Map;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.util.MoreLists.listOfListsCopy;
 import static java.util.Objects.requireNonNull;
 
@@ -48,6 +47,8 @@ public class GroupIdNode
     private final List<Symbol> aggregationArguments;
 
     private final Symbol groupIdSymbol;
+    private final Set<Symbol> distinctGroupingSetSymbols;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public GroupIdNode(
@@ -70,17 +71,24 @@ public class GroupIdNode
         checkArgument(outputs.containsAll(aggregationArguments));
 
         checkArgument(Sets.intersection(groupingColumns.keySet(), ImmutableSet.copyOf(aggregationArguments)).isEmpty(), "aggregation columns and grouping set columns must be a disjoint set");
+
+        // Produce a stable ordering of grouping set symbols in the output
+        ImmutableSet.Builder<Symbol> distinctGroupingSetSymbolsBuilder = ImmutableSet.builder();
+        for (List<Symbol> groupingSet : this.groupingSets) {
+            distinctGroupingSetSymbolsBuilder.addAll(groupingSet);
+        }
+        this.distinctGroupingSetSymbols = distinctGroupingSetSymbolsBuilder.build();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(this.distinctGroupingSetSymbols.size() + this.aggregationArguments.size() + 1)
+                .addAll(this.distinctGroupingSetSymbols)
+                .addAll(this.aggregationArguments)
+                .add(this.groupIdSymbol)
+                .build();
     }
 
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        Set<Symbol> distinctGroupingSetSymbols = getDistinctGroupingSetSymbols();
-        return ImmutableList.<Symbol>builderWithExpectedSize(distinctGroupingSetSymbols.size() + aggregationArguments.size() + 1)
-                .addAll(distinctGroupingSetSymbols)
-                .addAll(aggregationArguments)
-                .add(groupIdSymbol)
-                .build();
+        return outputSymbols;
     }
 
     @Override
@@ -104,9 +112,7 @@ public class GroupIdNode
     @JsonIgnore
     public Set<Symbol> getDistinctGroupingSetSymbols()
     {
-        return groupingSets.stream()
-                .flatMap(List::stream)
-                .collect(toImmutableSet()); // Produce a stable ordering of grouping set symbols in the output
+        return distinctGroupingSetSymbols;
     }
 
     @JsonProperty
@@ -135,7 +141,6 @@ public class GroupIdNode
 
     public Set<Symbol> getInputSymbols()
     {
-        Set<Symbol> distinctGroupingSetSymbols = getDistinctGroupingSetSymbols();
         ImmutableSet.Builder<Symbol> builder = ImmutableSet.builderWithExpectedSize(aggregationArguments.size() + distinctGroupingSetSymbols.size());
         builder.addAll(aggregationArguments);
         for (Symbol groupingSetSymbol : distinctGroupingSetSymbols) {

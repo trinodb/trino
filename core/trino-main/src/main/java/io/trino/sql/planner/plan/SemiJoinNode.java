@@ -36,6 +36,7 @@ public class SemiJoinNode
     private final Symbol semiJoinOutput;
     private final Optional<DistributionType> distributionType;
     private final Optional<DynamicFilterId> dynamicFilterId;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public SemiJoinNode(
@@ -57,9 +58,15 @@ public class SemiJoinNode
         this.distributionType = requireNonNull(distributionType, "distributionType is null");
         this.dynamicFilterId = requireNonNull(dynamicFilterId, "dynamicFilterId is null");
 
-        checkArgument(source.getOutputSymbols().contains(sourceJoinSymbol), "Source does not contain join symbol");
+        List<Symbol> sourceOutputSymbols = source.getOutputSymbols();
+        checkArgument(sourceOutputSymbols.contains(sourceJoinSymbol), "Source does not contain join symbol");
         checkArgument(filteringSource.getOutputSymbols().contains(filteringSourceJoinSymbol), "Filtering source does not contain filtering join symbol");
         checkArgument(sourceJoinSymbol.type().equals(filteringSourceJoinSymbol.type()), "Type mismatch between source and filtering source join symbols");
+
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(sourceOutputSymbols.size() + 1)
+                .addAll(sourceOutputSymbols)
+                .add(semiJoinOutput)
+                .build();
     }
 
     public enum DistributionType
@@ -113,10 +120,7 @@ public class SemiJoinNode
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.<Symbol>builder()
-                .addAll(source.getOutputSymbols())
-                .add(semiJoinOutput)
-                .build();
+        return outputSymbols;
     }
 
     @Override

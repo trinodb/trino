@@ -16,6 +16,7 @@ package io.trino.sql.planner.plan;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.Immutable;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
@@ -49,9 +50,10 @@ public class CorrelatedJoinNode
 
     /**
      * HACK!
-     * Used for error reporting in case this ApplyNode is not supported
+     * Used for error reporting in case this correlated join is not supported
      */
     private final Node originSubquery;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public CorrelatedJoinNode(
@@ -70,7 +72,13 @@ public class CorrelatedJoinNode
         requireNonNull(filter, "filter is null");
         requireNonNull(originSubquery, "originSubquery is null");
 
-        checkArgument(input.getOutputSymbols().containsAll(correlation), "Input does not contain symbols from correlation");
+        List<Symbol> inputOutputSymbols = input.getOutputSymbols();
+        if (correlation.size() == 1) {
+            checkArgument(inputOutputSymbols.contains(correlation.getFirst()), "Input does not contain symbols from correlation");
+        }
+        else if (correlation.size() > 1) {
+            checkArgument(ImmutableSet.copyOf(inputOutputSymbols).containsAll(correlation), "Input does not contain symbols from correlation");
+        }
 
         this.input = input;
         this.subquery = subquery;
@@ -78,6 +86,11 @@ public class CorrelatedJoinNode
         this.type = type;
         this.filter = filter;
         this.originSubquery = originSubquery;
+        List<Symbol> subqueryOutputSymbols = subquery.getOutputSymbols();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(inputOutputSymbols.size() + subqueryOutputSymbols.size())
+                .addAll(inputOutputSymbols)
+                .addAll(subqueryOutputSymbols)
+                .build();
     }
 
     @JsonProperty("input")
@@ -126,10 +139,7 @@ public class CorrelatedJoinNode
     @JsonProperty("outputSymbols")
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.<Symbol>builder()
-                .addAll(input.getOutputSymbols())
-                .addAll(subquery.getOutputSymbols())
-                .build();
+        return outputSymbols;
     }
 
     @Override

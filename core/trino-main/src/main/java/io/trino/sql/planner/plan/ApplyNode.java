@@ -16,6 +16,8 @@ package io.trino.sql.planner.plan;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.Immutable;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.tree.Node;
@@ -64,6 +66,7 @@ public class ApplyNode
      * Used for error reporting in case this ApplyNode is not supported
      */
     private final Node originSubquery;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public ApplyNode(
@@ -81,13 +84,23 @@ public class ApplyNode
         requireNonNull(correlation, "correlation is null");
         requireNonNull(originSubquery, "originSubquery is null");
 
-        checkArgument(input.getOutputSymbols().containsAll(correlation), "Input does not contain symbols from correlation");
+        List<Symbol> inputOutputSymbols = input.getOutputSymbols();
+        if (correlation.size() == 1) {
+            checkArgument(inputOutputSymbols.contains(correlation.getFirst()), "Input does not contain symbols from correlation");
+        }
+        else if (correlation.size() > 1) {
+            checkArgument(ImmutableSet.copyOf(inputOutputSymbols).containsAll(correlation), "Input does not contain symbols from correlation");
+        }
 
         this.input = input;
         this.subquery = subquery;
-        this.subqueryAssignments = subqueryAssignments;
+        this.subqueryAssignments = ImmutableMap.copyOf(subqueryAssignments);
         this.correlation = ImmutableList.copyOf(correlation);
         this.originSubquery = originSubquery;
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(inputOutputSymbols.size() + this.subqueryAssignments.size())
+                .addAll(inputOutputSymbols)
+                .addAll(this.subqueryAssignments.keySet())
+                .build();
     }
 
     @JsonProperty("input")
@@ -130,10 +143,7 @@ public class ApplyNode
     @JsonProperty("outputSymbols")
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.<Symbol>builder()
-                .addAll(input.getOutputSymbols())
-                .addAll(subqueryAssignments.keySet())
-                .build();
+        return outputSymbols;
     }
 
     @Override

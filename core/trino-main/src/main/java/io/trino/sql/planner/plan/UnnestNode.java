@@ -16,16 +16,15 @@ package io.trino.sql.planner.plan;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.errorprone.annotations.Immutable;
 import io.trino.sql.planner.Symbol;
 
-import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
 @Immutable
@@ -37,6 +36,7 @@ public class UnnestNode
     private final List<Mapping> mappings;
     private final Optional<Symbol> ordinalitySymbol;
     private final JoinType joinType;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public UnnestNode(
@@ -50,26 +50,32 @@ public class UnnestNode
         super(id);
         this.source = requireNonNull(source, "source is null");
         this.replicateSymbols = ImmutableList.copyOf(requireNonNull(replicateSymbols, "replicateSymbols is null"));
-        checkArgument(source.getOutputSymbols().containsAll(replicateSymbols), "Source does not contain all replicateSymbols");
+        List<Symbol> sourceOutputSymbols = source.getOutputSymbols();
+        if (this.replicateSymbols.size() == 1) {
+            checkArgument(sourceOutputSymbols.contains(this.replicateSymbols.getFirst()), "Source does not contain all replicateSymbols");
+        }
+        else if (this.replicateSymbols.size() > 1) {
+            checkArgument(ImmutableSet.copyOf(sourceOutputSymbols).containsAll(this.replicateSymbols), "Source does not contain all replicateSymbols");
+        }
         requireNonNull(mappings, "mappings is null");
         checkArgument(!mappings.isEmpty(), "mappings is empty");
         this.mappings = ImmutableList.copyOf(mappings);
         this.ordinalitySymbol = requireNonNull(ordinalitySymbol, "ordinalitySymbol is null");
         this.joinType = requireNonNull(joinType, "joinType is null");
+
+        ImmutableList.Builder<Symbol> outputSymbolsBuilder = ImmutableList.builder();
+        outputSymbolsBuilder.addAll(this.replicateSymbols);
+        for (Mapping mapping : this.mappings) {
+            outputSymbolsBuilder.addAll(mapping.getOutputs());
+        }
+        this.ordinalitySymbol.ifPresent(outputSymbolsBuilder::add);
+        this.outputSymbols = outputSymbolsBuilder.build();
     }
 
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        ImmutableList.Builder<Symbol> outputSymbolsBuilder = ImmutableList.<Symbol>builder()
-                .addAll(replicateSymbols)
-                .addAll(mappings.stream()
-                        .map(Mapping::getOutputs)
-                        .flatMap(Collection::stream)
-                        .collect(toImmutableList()));
-
-        ordinalitySymbol.ifPresent(outputSymbolsBuilder::add);
-        return outputSymbolsBuilder.build();
+        return outputSymbols;
     }
 
     @JsonProperty
