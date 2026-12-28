@@ -49,4 +49,13 @@ public class TestArraySortAfterArrayDistinct
                 "SELECT ARRAY_DISTINCT(ARRAY_SORT(items, (x, y) -> IF(x < y, 1, IF(x = y, 0, -1)))) as result from (VALUES (ARRAY ['elephant', 'dog', 'cat', 'dog'])) t(items)"))
                 .matches("VALUES (ARRAY  ['elephant', 'dog', 'cat'])");
     }
+
+    @Test
+    public void testArrayDistinctAfterArraySortWithLambdaOnDistinguishableEqualValues()
+    {
+        // The comparator puts -0.0 first and array_distinct keeps it; compare as varchar because 0.0 and -0.0 are equal
+        assertThat(assertions.query(
+                "SELECT CAST(ARRAY_DISTINCT(ARRAY_SORT(items, (x, y) -> IF(CAST(x AS varchar) < CAST(y AS varchar), -1, IF(CAST(x AS varchar) = CAST(y AS varchar), 0, 1)))) AS array(varchar)) FROM (VALUES (ARRAY [DOUBLE '0.0', DOUBLE '-0.0'])) t(items)"))
+                .matches("VALUES (ARRAY [VARCHAR '-0E0'])");
+    }
 }

@@ -21,6 +21,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.operator.scalar.ArrayDistinctFunction;
 import io.trino.operator.scalar.ArraySortFunction;
 import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
@@ -36,6 +37,7 @@ import java.util.Set;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 
 public class ArraySortAfterArrayDistinct
         extends ExpressionRewriteRuleSet
@@ -91,6 +93,11 @@ public class ArraySortAfterArrayDistinct
                 if (resolvedFunction.name().equals(ARRAY_SORT_NAME)) {
                     List<Expression> arraySortArguments = call.arguments();
                     List<Type> arraySortArgumentsTypes = resolvedFunction.signature().getArgumentTypes();
+                    Type elementType = ((ArrayType) arraySortArgumentsTypes.get(0)).getElementType();
+                    // A comparator can put either of two equal but distinguishable elements first, and array_distinct keeps the first
+                    if (arraySortArguments.size() == 2 && !equalValuesAreIndistinguishable(elementType)) {
+                        return rewritten;
+                    }
 
                     Call arrayDistinctCall = BuiltinFunctionCallBuilder.resolve(metadata, getCharVarcharCoercion(session))
                             .setName(ArrayDistinctFunction.NAME)
