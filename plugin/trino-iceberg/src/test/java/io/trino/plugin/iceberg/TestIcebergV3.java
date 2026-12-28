@@ -62,6 +62,7 @@ import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.GeometryType;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -2167,42 +2168,23 @@ public class TestIcebergV3
     @Test
     void testUnsupportedGeographyAlgorithm()
     {
-        String hadoopTableName = "hadoop_unsupported_algo_" + randomNameSuffix();
-        Path hadoopTableLocation = dataDirectory.resolve(hadoopTableName);
-
-        Schema schema = new Schema(
-                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "geog", Types.GeographyType.of("OGC:CRS84", EdgeAlgorithm.VINCENTY)));
-
-        HADOOP_TABLES.create(
-                schema,
-                PartitionSpec.unpartitioned(),
-                SortOrder.unsorted(),
-                ImmutableMap.of(
-                        "format-version", "3",
-                        "write.format.default", "PARQUET"),
-                hadoopTableLocation.toString());
-
-        String registered = "registered_unsupported_algo_" + randomNameSuffix();
-        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')"
-                .formatted(registered, hadoopTableLocation));
-
-        assertQueryFails(
-                "SELECT * FROM " + registered,
-                ".*Unsupported geography algorithm.*");
-
-        assertUpdate("DROP TABLE " + registered);
+        assertUnsupportedGeographyType(Types.GeographyType.of("OGC:CRS84", EdgeAlgorithm.VINCENTY), ".*Unsupported geography algorithm.*");
     }
 
     @Test
     void testUnsupportedGeographyCrs()
     {
-        String hadoopTableName = "hadoop_unsupported_crs_" + randomNameSuffix();
+        assertUnsupportedGeographyType(Types.GeographyType.of("EPSG:3857", EdgeAlgorithm.SPHERICAL), ".*Unsupported geography CRS.*");
+    }
+
+    private void assertUnsupportedGeographyType(Types.GeographyType geographyType, @Language("RegExp") String expectedMessageRegExp)
+    {
+        String hadoopTableName = "hadoop_unsupported_geog_" + randomNameSuffix();
         Path hadoopTableLocation = dataDirectory.resolve(hadoopTableName);
 
         Schema schema = new Schema(
                 Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "geog", Types.GeographyType.of("EPSG:3857", EdgeAlgorithm.SPHERICAL)));
+                Types.NestedField.optional(2, "geog", geographyType));
 
         HADOOP_TABLES.create(
                 schema,
@@ -2213,15 +2195,15 @@ public class TestIcebergV3
                         "write.format.default", "PARQUET"),
                 hadoopTableLocation.toString());
 
-        String registered = "registered_unsupported_crs_" + randomNameSuffix();
+        String registered = "registered_unsupported_geog_" + randomNameSuffix();
         assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')"
                 .formatted(registered, hadoopTableLocation));
-
-        assertQueryFails(
-                "SELECT * FROM " + registered,
-                ".*Unsupported geography CRS.*");
-
-        assertUpdate("DROP TABLE " + registered);
+        try {
+            assertQueryFails("SELECT * FROM " + registered, expectedMessageRegExp);
+        }
+        finally {
+            assertUpdate("DROP TABLE " + registered);
+        }
     }
 
     @Test
