@@ -75,6 +75,17 @@ public class TestSearchResult
     }
 
     @Test
+    public void testResponseWithNullScrollId()
+    {
+        SearchResult result = ElasticsearchClient.parseSearchResponse(
+                """
+                {"_scroll_id":null,"timed_out":false,"_shards":{"failed":0},"hits":{"hits":[{"_id":"1"}]}}
+                """.getBytes(UTF_8));
+        assertThat(result.scrollId()).isEmpty();
+        assertThat(getOnlyElement(result.hits()).id()).isEqualTo("1");
+    }
+
+    @Test
     public void testRejectIncompleteSearch()
     {
         assertTrinoExceptionThrownBy(() -> ElasticsearchClient.parseSearchResponse(

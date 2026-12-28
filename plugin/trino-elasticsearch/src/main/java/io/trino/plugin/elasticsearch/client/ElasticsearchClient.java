@@ -792,14 +792,19 @@ public class ElasticsearchClient
 
     public SearchResult beginSearch(String index, int shard, JsonNode query, Optional<List<String>> fields, List<String> documentFields, List<TopNSortItem> sortItems, OptionalLong limit)
     {
+        checkArgument(limit.isEmpty() || limit.orElseThrow() >= 0, "limit must be non-negative");
+
         ObjectNode searchBody = JSON.objectNode();
         searchBody.set("query", query);
 
+        boolean useScroll;
         int size;
-        if (limit.isPresent() && limit.orElseThrow() < scrollSize) {
+        if (limit.isPresent() && limit.orElseThrow() <= scrollSize) {
+            useScroll = false;
             size = toIntExact(limit.orElseThrow());
         }
         else {
+            useScroll = true;
             size = scrollSize;
         }
         searchBody.put("size", size);
@@ -829,7 +834,13 @@ public class ElasticsearchClient
 
         LOG.debug("Begin search: %s:%s, query: %s", index, shard, searchBody);
 
-        String endpoint = format("/%s/_search?preference=_shards:%s&scroll=%sms&pre_filter_shard_size=1&allow_partial_search_results=false", index, shard, scrollTimeout.toMillis());
+        String endpoint;
+        if (useScroll) {
+            endpoint = format("/%s/_search?preference=_shards:%s&scroll=%sms&pre_filter_shard_size=1&allow_partial_search_results=false", index, shard, scrollTimeout.toMillis());
+        }
+        else {
+            endpoint = format("/%s/_search?preference=_shards:%s&pre_filter_shard_size=1&allow_partial_search_results=false", index, shard);
+        }
 
         long start = System.nanoTime();
         try {
@@ -1030,6 +1041,7 @@ public class ElasticsearchClient
         JsonNode root = parseCompleteSearchResponse(responseBody, "scan");
 
         Optional<String> scrollId = Optional.ofNullable(root.get("_scroll_id"))
+                .filter(node -> !node.isNull())
                 .map(JsonNode::asString);
 
         JsonNode hitsNode = root.path("hits").path("hits");
