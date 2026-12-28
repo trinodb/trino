@@ -6234,6 +6234,37 @@ public abstract class BaseHiveConnectorTest
     }
 
     @Test
+    public void testParquetPredicateOnDoubleTableOverFloatFile()
+    {
+        // a double table over a file written as real reads it the way a table whose column was widened from real does
+        String sourceTable = "test_widened_column_source_" + randomNameSuffix();
+        String widenedTable = "test_widened_column_double_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + sourceTable + " (c real) WITH (format = 'PARQUET')");
+        try {
+            assertUpdate("INSERT INTO " + sourceTable + " VALUES REAL '1.5', REAL '2.5'", 2);
+            assertUpdate(format("CREATE TABLE %s (c double) WITH (format = 'PARQUET', external_location = '%s')", widenedTable, getTableLocation(sourceTable)));
+
+            assertQuery("SELECT c FROM " + widenedTable + " WHERE c = DOUBLE '1.5'", "VALUES 1.5");
+
+            // the float statistics prune a value outside them
+            assertQueryStats(
+                    getSession(),
+                    "SELECT c FROM " + widenedTable + " WHERE c = DOUBLE '99.5'",
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(0),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+            assertQueryStats(
+                    ignoreParquetStatisticsSession(),
+                    "SELECT c FROM " + widenedTable + " WHERE c = DOUBLE '99.5'",
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(2),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + widenedTable);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+        }
+    }
+
+    @Test
     public void testParquetPredicateOnCoercedPartitionColumn()
             throws Exception
     {
@@ -6308,6 +6339,8 @@ public abstract class BaseHiveConnectorTest
             // a bigint that fits decimal(12, 1) is read exactly, and one that does not reads as null, which c = 99.0 never matches
             assertParquetPartitionWideningPrunes(tableName, "bigint", "decimal(12, 1)", ImmutableList.of("1", "2", "3"), "2", "99.0");
             assertParquetPartitionWideningPrunes(tableName, "decimal(10, 2)", "decimal(12, 4)", ImmutableList.of("1.25", "2.50"), "2.5", "9.75");
+            // a double holds every real exactly
+            assertParquetPartitionWideningPrunes(tableName, "real", "double", ImmutableList.of("REAL '1.5'", "REAL '2.5'"), "2.5", "9.5");
 
             // A decimal(8, 1) file under a decimal(10, 2) partition is read exactly, as are its statistics at the scale of the
             // decimal(12, 4) table, so they still prune

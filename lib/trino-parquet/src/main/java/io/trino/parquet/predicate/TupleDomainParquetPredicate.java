@@ -468,8 +468,8 @@ public class TupleDomainParquetPredicate
         if (type.equals(DOUBLE)) {
             SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
-                Double min = (Double) minimums.get(i);
-                Double max = (Double) maximums.get(i);
+                Double min = toDouble(minimums.get(i));
+                Double max = toDouble(maximums.get(i));
 
                 if (min.isNaN() || max.isNaN()) {
                     return Domain.create(ValueSet.all(type), hasNullValue);
@@ -558,6 +558,15 @@ public class TupleDomainParquetPredicate
         }
 
         return Domain.create(ValueSet.all(type), hasNullValue);
+    }
+
+    private static Double toDouble(Object value)
+    {
+        // the reader widens a float column to double, which holds every float exactly
+        if (value instanceof Float floatValue) {
+            return Double.valueOf(floatValue);
+        }
+        return (Double) value;
     }
 
     private static long getShortDecimal(Object value, DecimalType columnType, ColumnDescriptor column)
@@ -727,8 +736,14 @@ public class TupleDomainParquetPredicate
             return Domain.none(type);
         }
 
-        DictionaryValueConverter converter = new DictionaryValueConverter(dictionary);
-        Function<Integer, Object> convertFunction = converter.getConverter(columnDescriptor.getPrimitiveType());
+        Function<Integer, Object> convertFunction;
+        if (type.equals(DOUBLE) && columnDescriptor.getPrimitiveType().getPrimitiveTypeName() == FLOAT) {
+            // widened like the bounds in toDouble
+            convertFunction = index -> (double) dictionary.decodeToFloat(index);
+        }
+        else {
+            convertFunction = new DictionaryValueConverter(dictionary).getConverter(columnDescriptor.getPrimitiveType());
+        }
         List<Object> values = new ArrayList<>(dictionarySize);
         for (int i = 0; i < dictionarySize; i++) {
             values.add(convertFunction.apply(i));

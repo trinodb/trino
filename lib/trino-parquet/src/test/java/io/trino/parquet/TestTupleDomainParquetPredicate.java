@@ -893,6 +893,33 @@ public class TestTupleDomainParquetPredicate
     }
 
     @Test
+    public void testDoubleWithFloatColumn()
+            throws Exception
+    {
+        // files written before a column was widened from real to double still hold float statistics
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(FLOAT, "FloatColumn");
+        float minimum = 4.3f;
+        float maximum = 40.3f;
+        Domain floatRange = create(ValueSet.ofRanges(range(DOUBLE, (double) minimum, true, (double) maximum, true)), false).union(singleValue(DOUBLE, Double.NaN));
+
+        assertThat(getDomain(columnDescriptor, DOUBLE, 10, floatColumnStats(minimum, maximum), ID, UTC)).isEqualTo(floatRange);
+        assertThat(getDomain(columnDescriptor, DOUBLE, 10, floatColumnStats(NaN, NaN), ID, UTC)).isEqualTo(notNull(DOUBLE));
+
+        ColumnIndex columnIndex = ColumnIndexBuilder.build(
+                Types.required(FLOAT).named("test_float"),
+                BoundaryOrder.UNORDERED,
+                asList(false),
+                asList(0L),
+                toFloatByteBufferList(minimum),
+                toFloatByteBufferList(maximum));
+        assertThat(getDomain(DOUBLE, 200, columnIndex, ID, columnDescriptor, UTC)).isEqualTo(floatRange);
+
+        assertThat(getDomain(DOUBLE, floatDictionaryDescriptor(minimum))).isEqualTo(singleValue(DOUBLE, (double) minimum, true));
+        // a dictionary establishes NaN membership, as it does for a double column
+        assertThat(getDomain(DOUBLE, floatDictionaryDescriptor(minimum, NaN))).isEqualTo(create(ValueSet.of(DOUBLE, (double) minimum, Double.NaN), true));
+    }
+
+    @Test
     public void testDate()
             throws ParquetCorruptionException
     {
@@ -1457,6 +1484,11 @@ public class TestTupleDomainParquetPredicate
         return new LongTimestamp(
                 start.atZone(ZoneOffset.UTC).toInstant().getEpochSecond() * MICROSECONDS_PER_SECOND + start.getLong(MICRO_OF_SECOND),
                 toIntExact(round((start.getNano() % PICOSECONDS_PER_NANOSECOND) * (long) PICOSECONDS_PER_NANOSECOND, toIntExact(TimestampType.MAX_PRECISION - precision))));
+    }
+
+    private static List<ByteBuffer> toFloatByteBufferList(float value)
+    {
+        return ImmutableList.of(ByteBuffer.wrap(BytesUtils.intToBytes(floatToRawIntBits(value))));
     }
 
     private static List<ByteBuffer> toByteBufferList(Long... values)
