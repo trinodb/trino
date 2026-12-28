@@ -17,6 +17,7 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.execution.TaskId;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.spi.Page;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -29,7 +30,9 @@ import static com.google.common.base.Verify.verify;
 import static io.trino.operator.WorkProcessor.TransformationState.finished;
 import static io.trino.operator.WorkProcessor.TransformationState.ofResult;
 import static io.trino.operator.WorkProcessorOperatorAdapter.createAdapterOperatorFactory;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public class AssignUniqueIdOperator
@@ -37,6 +40,8 @@ public class AssignUniqueIdOperator
 {
     private static final long ROW_IDS_PER_REQUEST = 1L << 20L;
     private static final long MAX_ROW_ID = 1L << 40L;
+    private static final int MAX_PARTITION_ID = 1 << 14;
+    private static final int MAX_STAGE_ID = 1 << 10;
 
     public static OperatorFactory createOperatorFactory(int operatorId, PlanNodeId planNodeId, AtomicLong valuePool)
     {
@@ -127,6 +132,13 @@ public class AssignUniqueIdOperator
         {
             this.rowIdPool = requireNonNull(rowIdPool, "rowIdPool is null");
 
+            // Larger ids would overflow into the bits of another stage or partition and repeat its ids
+            if (taskId.stageId().id() >= MAX_STAGE_ID) {
+                throw new TrinoException(NOT_SUPPORTED, format("Stage id %s exceeds the largest stage id %s supported for unique row ids", taskId.stageId().id(), MAX_STAGE_ID - 1));
+            }
+            if (taskId.partitionId() >= MAX_PARTITION_ID) {
+                throw new TrinoException(NOT_SUPPORTED, format("Task partition id %s exceeds the largest task partition id %s supported for unique row ids", taskId.partitionId(), MAX_PARTITION_ID - 1));
+            }
             uniqueValueMask = (((long) taskId.stageId().id()) << 54) | (((long) taskId.partitionId()) << 40);
             requestValues();
         }

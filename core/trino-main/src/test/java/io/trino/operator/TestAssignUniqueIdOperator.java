@@ -14,6 +14,9 @@
 package io.trino.operator;
 
 import io.trino.RowPagesBuilder;
+import io.trino.execution.StageId;
+import io.trino.execution.TaskId;
+import io.trino.execution.TaskStateMachine;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.sql.planner.plan.PlanNodeId;
@@ -33,8 +36,10 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.operator.OperatorAssertion.toPages;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -104,6 +109,25 @@ final class TestAssignUniqueIdOperator
         collectIds(duplicateFactory, newDriverContext(taskContext, 1), ids);
 
         assertThat(ids).hasSize(2 * TOTAL_ROWS);
+    }
+
+    @Test
+    void testIdsOutsideLayoutFail()
+    {
+        // A stage or partition id too large for its bits would repeat the ids of another task
+        assertTrinoExceptionThrownBy(() -> runWithTaskId(new TaskId(new StageId("query", 1 << 10), 0, 0)))
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage("Stage id 1024 exceeds the largest stage id 1023 supported for unique row ids");
+        assertTrinoExceptionThrownBy(() -> runWithTaskId(new TaskId(new StageId("query", 0), 1 << 14, 0)))
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage("Task partition id 16384 exceeds the largest task partition id 16383 supported for unique row ids");
+    }
+
+    private void runWithTaskId(TaskId taskId)
+    {
+        OperatorFactory operatorFactory = AssignUniqueIdOperator.createOperatorFactory(0, new PlanNodeId("test"), new AtomicLong());
+        TaskContext taskContext = createTaskContext(executor, scheduledExecutor, TEST_SESSION, new TaskStateMachine(taskId, executor));
+        collectIds(operatorFactory, newDriverContext(taskContext, 0), new HashSet<>());
     }
 
     private static void collectIds(OperatorFactory operatorFactory, DriverContext driverContext, Set<Long> ids)
