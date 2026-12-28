@@ -247,8 +247,9 @@ public class AdaptiveReorderPartitionedJoin
         {
             // findBuildSideLocalExchange only looks through a partial aggregation
             verify(node.getStep() == PARTIAL, "Unexpected aggregation step: %s", node.getStep());
-            // Skip partial aggregation and rewrite sources which contains build side local exchange
-            return rewriteSources(this, node, context);
+            // Skip partial aggregation and rewrite source which contains build side local exchange
+            PlanNode newSource = ctx.rewrite(context.getLookup().resolve(node.getSource()));
+            return replaceChildren(node, ImmutableList.of(newSource));
         }
 
         @Override
@@ -315,12 +316,5 @@ public class AdaptiveReorderPartitionedJoin
             }
             return visitPlan(node, ctx);
         }
-    }
-
-    private static PlanNode rewriteSources(SimplePlanRewriter<Void> rewriter, PlanNode node, Context context)
-    {
-        ImmutableList.Builder<PlanNode> children = ImmutableList.builderWithExpectedSize(node.getSources().size());
-        node.getSources().forEach(source -> children.add(rewriteWith(rewriter, context.getLookup().resolve(source))));
-        return replaceChildren(node, children.build());
     }
 }
