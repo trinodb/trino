@@ -18,6 +18,7 @@ import io.trino.spi.block.ValueBlock;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.schema.PrimitiveType;
 
+import static java.lang.Double.isNaN;
 import static java.lang.Double.longBitsToDouble;
 
 public class DoubleValueWriter
@@ -53,7 +54,13 @@ public class DoubleValueWriter
         for (int i = 0; i < count; i++) {
             valuesWriter.writeDouble(value);
         }
-        statistics.updateStats(value);
+        if (isNaN(value)) {
+            // the statistics count each NaN value
+            statistics.incrementNanCount(count);
+        }
+        else {
+            statistics.updateStats(value);
+        }
     }
 
     @Override

@@ -19,6 +19,7 @@ import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.schema.PrimitiveType;
 
 import static java.lang.Float.intBitsToFloat;
+import static java.lang.Float.isNaN;
 
 public class RealValueWriter
         extends PrimitiveValueWriter
@@ -53,7 +54,13 @@ public class RealValueWriter
         for (int i = 0; i < count; i++) {
             valuesWriter.writeFloat(value);
         }
-        statistics.updateStats(value);
+        if (isNaN(value)) {
+            // the statistics count each NaN value
+            statistics.incrementNanCount(count);
+        }
+        else {
+            statistics.updateStats(value);
+        }
     }
 
     @Override
