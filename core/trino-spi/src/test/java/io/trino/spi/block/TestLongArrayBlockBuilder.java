@@ -13,12 +13,30 @@
  */
 package io.trino.spi.block;
 
+import org.junit.jupiter.api.Test;
+
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+
+import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestLongArrayBlockBuilder
         extends AbstractTestBlockBuilder<Long>
 {
+    @Test
+    public void testAppendPositionsFromSeveralBlocksUpdatesBlockBuilderStatus()
+    {
+        ValueBlock[] sources = {blockFromValues(List.of(1L, 2L)), blockFromValues(Arrays.asList(null, 3L))};
+        PageBuilderStatus pageBuilderStatus = new PageBuilderStatus(Integer.MAX_VALUE);
+        BlockBuilder builder = new LongArrayBlockBuilder(pageBuilderStatus.createBlockBuilderStatus(), 1);
+
+        builder.appendPositions(sources, new int[] {0, 1, 0}, new int[] {1, 1, 0}, 0, 3);
+        assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(3 * LongArrayBlock.SIZE_IN_BYTES_PER_POSITION);
+        builder.appendPositions(sources, new int[] {0, 1}, new int[] {1, 0}, 0, 2);
+        assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(5 * LongArrayBlock.SIZE_IN_BYTES_PER_POSITION);
+    }
+
     @Override
     protected BlockBuilder createBlockBuilder()
     {

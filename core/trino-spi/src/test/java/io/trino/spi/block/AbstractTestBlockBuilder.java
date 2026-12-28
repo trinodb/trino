@@ -21,6 +21,7 @@ import java.util.List;
 
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 abstract class AbstractTestBlockBuilder<T>
 {
@@ -227,6 +228,76 @@ abstract class AbstractTestBlockBuilder<T>
     }
 
     @Test
+    public void testAppendPositionsFromSeveralBlocks()
+    {
+        List<T> values = getTestValues();
+        for (int offset : OFFSETS) {
+            ValueBlock[] inputBlocks = {
+                    createOffsetBlock(values, offset),
+                    createOffsetBlock(values.reversed(), offset),
+                    // never selected
+                    null,
+                    createOffsetBlockWithOddPositionsNull(values, offset),
+            };
+
+            BlockBuilder blockBuilder = createBlockBuilder();
+            blockBuilder.appendPositions(inputBlocks, new int[] {-100, 0, 1, 1, 0, -100}, new int[] {-100, 0, 1, 0, 2, -100}, 1, 4);
+            assertThat(blockBuilder.buildValueBlock().mayHaveNull()).isFalse();
+            blockBuilder.appendPositions(inputBlocks, new int[] {-100, 0, 3, 3}, new int[] {-100, 1, 1, 2}, 1, 3);
+            assertThat(blockBuilder.buildValueBlock().mayHaveNull()).isTrue();
+            // append non-null values to a builder that already has nulls
+            blockBuilder.appendPositions(inputBlocks, new int[] {1, 0}, new int[] {4, 4}, 0, 2);
+            blockBuilder.appendPositions(inputBlocks, new int[] {-100, 1, -100}, new int[] {-100, 3, -100}, 1, 1);
+
+            assertThat(blockToValues(blockBuilder.buildValueBlock())).containsExactly(
+                    values.get(0),
+                    values.get(3),
+                    values.get(4),
+                    values.get(2),
+                    values.get(1),
+                    null,
+                    values.get(2),
+                    values.get(0),
+                    values.get(4),
+                    values.get(1));
+
+            blockBuilder = createBlockBuilder();
+            blockBuilder.appendPositions(inputBlocks, new int[] {3, 3}, new int[] {1, 3}, 0, 2);
+            // an all-null block should be converted to a RunLengthEncodedBlock
+            assertThat(blockBuilder.build()).isInstanceOf(RunLengthEncodedBlock.class);
+            assertThat(blockToValues(blockBuilder.buildValueBlock())).containsExactly(null, null);
+            blockBuilder.appendPositions(inputBlocks, new int[] {3, 0}, new int[] {1, 2}, 0, 2);
+            assertThat(blockToValues((ValueBlock) blockBuilder.build())).containsExactly(null, null, null, values.get(2));
+
+            // select only non-null values from a block with nulls
+            blockBuilder = createBlockBuilder();
+            blockBuilder.appendPositions(inputBlocks, new int[] {3, 3}, new int[] {4, 0}, 0, 2);
+            assertThat(blockBuilder.build().mayHaveNull()).isFalse();
+            assertThat(blockToValues((ValueBlock) blockBuilder.build())).containsExactly(values.get(4), values.get(0));
+        }
+    }
+
+    @Test
+    public void testAppendPositionsFromSeveralBlocksChecksRange()
+    {
+        ValueBlock[] inputBlocks = {createOffsetBlock(getTestValues(), 0)};
+        int[] twoElements = new int[2];
+        int[] threeElements = new int[3];
+        BlockBuilder blockBuilder = createBlockBuilder();
+
+        blockBuilder.appendPositions(inputBlocks, twoElements, twoElements, 2, 0);
+        assertThatThrownBy(() -> blockBuilder.appendPositions(inputBlocks, twoElements, twoElements, -1, 2))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> blockBuilder.appendPositions(inputBlocks, twoElements, twoElements, 1, -1))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> blockBuilder.appendPositions(inputBlocks, twoElements, threeElements, 1, 2))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> blockBuilder.appendPositions(inputBlocks, threeElements, twoElements, 1, 2))
+                .isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(blockBuilder.getPositionCount()).isZero();
+    }
+
+    @Test
     public void testResetTo()
     {
         List<T> values = getTestValues();
@@ -277,6 +348,10 @@ abstract class AbstractTestBlockBuilder<T>
             blockBuilder.resetTo(0);
             blockBuilder.appendPositions(inputValuesWithNull, new int[] {1, 2, 3}, 0, 3);
             assertThat(blockToValues(blockBuilder.buildValueBlock())).containsExactly(null, values.get(2), null);
+
+            blockBuilder.resetTo(0);
+            blockBuilder.appendPositions(new ValueBlock[] {inputValues, inputValuesWithNull}, new int[] {0, 1, 0}, new int[] {0, 1, 2}, 0, 3);
+            assertThat(blockToValues(blockBuilder.buildValueBlock())).containsExactly(values.get(0), null, values.get(2));
         }
     }
 

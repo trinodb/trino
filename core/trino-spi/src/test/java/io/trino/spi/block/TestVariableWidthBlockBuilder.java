@@ -16,9 +16,11 @@ package io.trino.spi.block;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slices;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.TrinoException;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static io.airlift.slice.SizeOf.SIZE_OF_INT;
@@ -26,6 +28,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.block.BlockUtil.MAX_ARRAY_SIZE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.ceil;
@@ -85,6 +88,49 @@ final class TestVariableWidthBlockBuilder
         builder.appendPositions(source, new int[] {-1, 3, 2, 1, -1}, 1, 3);
         assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(expectedBytes);
         assertThat(pageBuilderStatus.isFull()).isTrue();
+    }
+
+    @Test
+    public void testAppendPositionsFromSeveralBlocksUpdatesBlockBuilderStatus()
+    {
+        ValueBlock[] sources = {
+                blockFromValues(List.of("first")),
+                blockFromValues(Arrays.asList("second", null)),
+        };
+        int firstBytes = 2 * (Integer.BYTES + Byte.BYTES) + "first".length() + "second".length();
+        int secondBytes = 3 * (Integer.BYTES + Byte.BYTES) + 2 * "second".length();
+        PageBuilderStatus pageBuilderStatus = new PageBuilderStatus(firstBytes + secondBytes);
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(pageBuilderStatus.createBlockBuilderStatus(), 1, 0);
+
+        builder.appendPositions(sources, new int[] {0, 1}, new int[] {0, 0}, 0, 2);
+        assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(firstBytes);
+        assertThat(pageBuilderStatus.isFull()).isFalse();
+        // a null has no bytes besides the fixed size of a position
+        builder.appendPositions(sources, new int[] {1, 1, 1}, new int[] {0, 1, 0}, 0, 3);
+        assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(firstBytes + secondBytes);
+        assertThat(pageBuilderStatus.isFull()).isTrue();
+    }
+
+    @Test
+    public void testAppendPositionsFromSeveralBlocksExceedsMaxArraySize()
+    {
+        String value = "a".repeat(1 << 20);
+        ValueBlock[] sources = {blockFromValues(List.of(value)), blockFromValues(Arrays.asList((String) null))};
+        PageBuilderStatus pageBuilderStatus = new PageBuilderStatus(Integer.MAX_VALUE);
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(pageBuilderStatus.createBlockBuilderStatus(), 1, 0);
+        builder.append(sources[0], 0);
+        long sizeInBytes = pageBuilderStatus.getSizeInBytes();
+
+        // the total size fits in an int, overflows to a negative int, and overflows to a small positive int
+        for (int valueCount : new int[] {2047, 2048, 4097}) {
+            int[] blockIndexes = new int[valueCount + 1];
+            blockIndexes[0] = 1;
+            assertThatThrownBy(() -> builder.appendPositions(sources, blockIndexes, new int[valueCount + 1], 0, valueCount + 1))
+                    .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(GENERIC_INSUFFICIENT_RESOURCES.toErrorCode()));
+            assertThat(builder.getPositionCount()).isEqualTo(1);
+            assertThat(builder.buildValueBlock().mayHaveNull()).isFalse();
+            assertThat(pageBuilderStatus.getSizeInBytes()).isEqualTo(sizeInBytes);
+        }
     }
 
     @Test
@@ -393,7 +439,7 @@ final class TestVariableWidthBlockBuilder
     @Override
     protected List<String> getTestValues()
     {
-        return List.of("a", "bb", "cCc", "dddd", "eeEee");
+        return List.of("", "bb", "cCc", "dddd", "eeEee");
     }
 
     @Override
