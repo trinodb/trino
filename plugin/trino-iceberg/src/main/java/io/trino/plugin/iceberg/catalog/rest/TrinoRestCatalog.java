@@ -1388,40 +1388,48 @@ public class TrinoRestCatalog
 
     private Namespace findRemoteNamespace(ConnectorSession session, Namespace trinoNamespace)
     {
-        List<Namespace> matchingRemoteNamespaces = listNamespaces(session, Namespace.empty()).stream()
-                .filter(ns -> toTrinoNamespace(ns).equals(trinoNamespace))
-                .collect(toImmutableList());
-        if (matchingRemoteNamespaces.size() > 1) {
-            throw new TrinoException(NOT_SUPPORTED, "Duplicate namespace names are not supported with Iceberg REST catalog: " + matchingRemoteNamespaces);
+        if (trinoNamespace.isEmpty()) {
+            return trinoNamespace;
         }
-        return matchingRemoteNamespaces.isEmpty() ? trinoNamespace : matchingRemoteNamespaces.getFirst();
+        SessionContext sessionContext = convert(session);
+        List<Namespace> matchingParents = ImmutableList.of(Namespace.empty());
+        String[] targetLevels = trinoNamespace.levels();
+        for (int levelIndex = 0; levelIndex < targetLevels.length; levelIndex++) {
+            String targetLevel = targetLevels[levelIndex];
+            ImmutableList.Builder<Namespace> nextCandidates = ImmutableList.builder();
+            for (Namespace parent : matchingParents) {
+                List<Namespace> childNamespaces = listChildNamespaces(sessionContext, parent);
+                for (Namespace child : childNamespaces) {
+                    if (child.length() == levelIndex + 1 && child.level(levelIndex).toLowerCase(ENGLISH).equals(targetLevel)) {
+                        nextCandidates.add(child);
+                    }
+                }
+            }
+            matchingParents = nextCandidates.build();
+            if (matchingParents.isEmpty()) {
+                return trinoNamespace;
+            }
+        }
+        if (matchingParents.size() > 1) {
+            throw new TrinoException(NOT_SUPPORTED, "Duplicate namespace names are not supported with Iceberg REST catalog: " + matchingParents);
+        }
+        return matchingParents.getFirst();
     }
 
-    private List<Namespace> listNamespaces(ConnectorSession session, Namespace parentNamespace)
-    {
-        return listNamespaces(convert(session), parentNamespace);
-    }
-
-    private List<Namespace> listNamespaceIfExists(SessionContext sessionContext, Namespace namespace)
+    private List<Namespace> listChildNamespaces(SessionContext sessionContext, Namespace parentNamespace)
     {
         try {
-            return Stream.concat(Stream.of(namespace), listNamespaces(sessionContext, namespace).stream()).toList();
+            return apiCallStats.measure("listNamespaces", () -> restSessionCatalog.listNamespaces(sessionContext, parentNamespace), NoSuchNamespaceException.class);
         }
         catch (NoSuchNamespaceException e) {
-            return ImmutableList.of();
-        }
-    }
-
-    private List<Namespace> listNamespaces(SessionContext sessionContext, Namespace parentNamespace)
-    {
-        List<Namespace> childNamespaces;
-        try {
-            childNamespaces = apiCallStats.measure("listNamespaces", () -> restSessionCatalog.listNamespaces(sessionContext, parentNamespace), NoSuchNamespaceException.class);
+            if (!parentNamespace.isEmpty()) {
+                return ImmutableList.of();
+            }
+            throw e;
         }
         catch (RESTException e) {
             throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to list namespaces", e);
         }
-        return childNamespaces.stream().flatMap(childNamespace -> listNamespaceIfExists(sessionContext, childNamespace).stream()).toList();
     }
 
     private static Namespace toTrinoNamespace(Namespace namespace)
