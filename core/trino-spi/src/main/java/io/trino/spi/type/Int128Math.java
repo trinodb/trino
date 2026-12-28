@@ -33,7 +33,7 @@ public final class Int128Math
     private static final int NUMBER_OF_INTS = 2 * NUMBER_OF_LONGS;
 
     private static final Int128[] POWERS_OF_TEN = new Int128[39]; // 1..10^38 (largest value < Int128.MAX_VALUE)
-    private static final Int128[] POWERS_OF_FIVE = new Int128[54]; // 5^54 is the largest value < Int128.MAX_VALUE
+    private static final Int128[] POWERS_OF_FIVE = new Int128[54]; // 1..5^53
 
     private static final long ALL_BITS_SET_64 = 0xFFFFFFFFFFFFFFFFL;
     private static final long INT_BASE = 1L << 32;
@@ -51,7 +51,7 @@ public final class Int128Math
     private static final int[] POWERS_OF_FIVES_INT = new int[MAX_POWER_OF_FIVE_INT + 1];
 
     /**
-     * 5^27 fits in 2^31.
+     * 5^27 fits in 2^63.
      */
     private static final int MAX_POWER_OF_FIVE_LONG = 27;
     /**
@@ -749,8 +749,8 @@ public final class Int128Math
     }
 
     /**
-     * Scale down the value for 10**tenScale (this := this / 5**tenScale). This
-     * method rounds-up, eg 44/10=4, 44/10=5.
+     * Scale down the value for 10**tenScale (result := decimal / 10**tenScale).
+     * When roundUp is true, rounds half up (e.g. 44/10=4, 45/10=5).
      */
     private static void scaleDownTen(long high, long low, int tenScale, long[] result, int offset, boolean roundUp)
     {
