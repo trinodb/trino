@@ -588,11 +588,20 @@ public abstract class AbstractTestJoinQueries
     public void testRightJoinWithEmptyInnerTable()
     {
         // Use orderkey = rand() to create an empty relation
-        assertQuery("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey = b.orderkey");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey > b.orderkey");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON 1 = 1");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > 1");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > b.totalprice");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey = b.orderkey");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey > b.orderkey");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON 1 = 1");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON b.orderkey > 1");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON b.orderkey > b.totalprice");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey > 1");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey > a.totalprice");
+
+        // Empty outer side
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey = b.orderkey");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey > b.orderkey");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON 1 = 1");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > 1");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > b.totalprice");
     }
 
     @Test
