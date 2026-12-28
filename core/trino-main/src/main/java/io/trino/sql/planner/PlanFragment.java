@@ -231,8 +231,12 @@ public class PlanFragment
 
     private static Set<PlanNode> findSources(PlanNode node, Iterable<PlanNodeId> nodeIds)
     {
+        Set<PlanNodeId> nodeIdSet = ImmutableSet.copyOf(nodeIds);
+        if (nodeIdSet.isEmpty()) {
+            return ImmutableSet.of();
+        }
         ImmutableSet.Builder<PlanNode> nodes = ImmutableSet.builder();
-        findSources(node, ImmutableSet.copyOf(nodeIds), nodes);
+        findSources(node, nodeIdSet, nodes);
         return nodes.build();
     }
 
@@ -243,7 +247,7 @@ public class PlanFragment
         }
 
         for (PlanNode source : node.getSources()) {
-            nodes.addAll(findSources(source, nodeIds));
+            findSources(source, nodeIds, nodes);
         }
     }
 

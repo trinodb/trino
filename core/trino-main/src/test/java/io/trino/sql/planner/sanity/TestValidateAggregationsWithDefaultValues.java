@@ -189,6 +189,59 @@ public class TestValidateAggregationsWithDefaultValues
                 .hasMessage("Final aggregation with default value not separated from partial aggregation by local hash exchange");
     }
 
+    @Test
+    public void testStackedEmptyGroupingSetAggregationsValid()
+    {
+        PlanNode root = builder.values(symbol);
+        for (int i = 0; i < 5; i++) {
+            PlanNode source = root;
+            PlanNode partial = builder.aggregation(ap -> ap
+                    .step(PARTIAL)
+                    .groupingSets(groupingSets(ImmutableList.of(symbol), 2, ImmutableSet.of(0)))
+                    .source(source));
+            root = builder.aggregation(af -> af
+                    .step(FINAL)
+                    .groupingSets(groupingSets(ImmutableList.of(symbol), 2, ImmutableSet.of(0)))
+                    .source(partial));
+        }
+
+        validatePlan(root, false);
+        validatePlan(root, true);
+    }
+
+    @Test
+    public void testStackedEmptyGroupingSetAggregationsInvalidOuter()
+    {
+        // Inner FINAL->PARTIAL is valid on single node (separated by local repartition exchange),
+        // but outer FINAL->PARTIAL is not separated by a remote or local hash exchange.
+        PlanNode inner = builder.aggregation(
+                af -> af.step(FINAL)
+                        .groupingSets(groupingSets(ImmutableList.of(symbol), 2, ImmutableSet.of(0)))
+                        .source(builder.exchange(e -> e
+                                .type(REPARTITION)
+                                .scope(LOCAL)
+                                .fixedHashDistributionPartitioningScheme(ImmutableList.of(symbol), ImmutableList.of(symbol))
+                                .addInputsSet(symbol)
+                                .addSource(builder.aggregation(ap -> ap
+                                        .step(PARTIAL)
+                                        .groupingSets(groupingSets(ImmutableList.of(symbol), 2, ImmutableSet.of(0)))
+                                        .source(tableScanNode))))));
+        PlanNode root = builder.aggregation(
+                af -> af.step(FINAL)
+                        .groupingSets(groupingSets(ImmutableList.of(symbol), 2, ImmutableSet.of(0)))
+                        .source(builder.aggregation(ap -> ap
+                                .step(PARTIAL)
+                                .groupingSets(groupingSets(ImmutableList.of(symbol), 2, ImmutableSet.of(0)))
+                                .source(inner))));
+
+        assertThatThrownBy(() -> validatePlan(root, false))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Final aggregation with default value not separated from partial aggregation by remote hash exchange");
+        assertThatThrownBy(() -> validatePlan(root, true))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Final aggregation with default value not separated from partial aggregation by local hash exchange");
+    }
+
     private void validatePlan(PlanNode root, boolean forceSingleNode)
     {
         getPlanTester().inTransaction(session -> {
