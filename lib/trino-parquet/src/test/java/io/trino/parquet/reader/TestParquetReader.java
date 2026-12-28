@@ -219,6 +219,99 @@ public class TestParquetReader
     }
 
     @Test
+    public void testTrySelectPositionsFailureIsTransformed()
+            throws IOException
+    {
+        int rowCount = 4_096;
+        List<String> columnNames = ImmutableList.of("payload");
+        List<Type> types = ImmutableList.of(VARCHAR);
+        BlockBuilder values = VARCHAR.createBlockBuilder(null, rowCount);
+        for (int position = 0; position < rowCount; position++) {
+            VARCHAR.writeSlice(values, utf8Slice("%08d".formatted(position)));
+        }
+        Slice parquetFile = writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setDictionaryDisabledColumns(ImmutableSet.of("payload"))
+                        .setMaxPageSize(DataSize.ofBytes(8_192))
+                        .build(),
+                types,
+                columnNames,
+                ImmutableList.of(new Page(values.build())));
+
+        // Verify UncheckedIOException (wrapping ParquetCorruptionException from maxPageReadSize) is unwrapped and transformed
+        ParquetReaderOptions corruptionOptions = ParquetReaderOptions.builder()
+                .withMaxPageReadSize(DataSize.ofBytes(1))
+                .build();
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(
+                new TestingParquetDataSource(parquetFile, corruptionOptions),
+                Optional.empty());
+        assertThat(parquetMetadata.getBlocks().getFirst().columns().getFirst().getEncodingStats().hasDictionaryEncodedPages()).isFalse();
+
+        try (ParquetReader reader = createParquetReader(
+                new TestingParquetDataSource(parquetFile, corruptionOptions),
+                parquetMetadata,
+                corruptionOptions,
+                newSimpleAggregatedMemoryContext(),
+                types,
+                columnNames,
+                TupleDomain.all(),
+                false,
+                UTC,
+                exception -> new IllegalStateException("transformed", exception))) {
+            SourcePage page = reader.nextPage();
+            while (page.getPositionCount() < 1_024) {
+                page = reader.nextPage();
+            }
+
+            // A single run at the page edge skips ROW pushdown, so the PAGE probe initializes the column reader
+            int[] edgeRun = IntStream.range(0, 40).toArray();
+            SourcePage failingPage = page;
+            assertThatThrownBy(() -> failingPage.trySelectPositions(edgeRun, 0, edgeRun.length))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("transformed")
+                    .cause()
+                    .isInstanceOf(ParquetCorruptionException.class)
+                    .hasMessageContaining("exceeds maximum allowed size");
+        }
+
+        // Verify RuntimeException thrown while probing page-filtered pushdown is also transformed
+        ParquetReaderOptions defaultOptions = ParquetReaderOptions.defaultOptions();
+        ParquetDataSource failingDataSource = new TestingParquetDataSource(parquetFile, defaultOptions)
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+            {
+                throw new IllegalArgumentException("synthetic runtime failure");
+            }
+        };
+        try (ParquetReader reader = createParquetReader(
+                failingDataSource,
+                parquetMetadata,
+                defaultOptions,
+                newSimpleAggregatedMemoryContext(),
+                types,
+                columnNames,
+                TupleDomain.all(),
+                false,
+                UTC,
+                exception -> new IllegalStateException("transformed", exception))) {
+            SourcePage page = reader.nextPage();
+            while (page.getPositionCount() < 1_024) {
+                page = reader.nextPage();
+            }
+
+            int[] edgeRun = IntStream.range(0, 40).toArray();
+            SourcePage failingPage = page;
+            assertThatThrownBy(() -> failingPage.trySelectPositions(edgeRun, 0, edgeRun.length))
+                    .isInstanceOf(IllegalStateException.class)
+                    .hasMessage("transformed")
+                    .cause()
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessage("synthetic runtime failure");
+        }
+    }
+
+    @Test
     public void testColumnReaderMemoryUsage()
             throws IOException
     {

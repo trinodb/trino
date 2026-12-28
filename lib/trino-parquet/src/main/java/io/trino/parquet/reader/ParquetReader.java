@@ -526,8 +526,8 @@ public class ParquetReader
                     try {
                         readModes[channel] = getSelectedPositionsReadMode(columnFields.get(channel).field(), newSelectedPositions, unloadedColumnCount);
                     }
-                    catch (IOException e) {
-                        throw exceptionTransform.apply(e);
+                    catch (IOException | RuntimeException e) {
+                        throw transformException(e);
                     }
                     beneficial |= readModes[channel] != SelectedPositionsReadMode.FULL;
                 }
