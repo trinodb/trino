@@ -337,7 +337,6 @@ public class HiveWriterFactory
                             yield locationService.getTableWriteInfo(locationHandle, true);
                         }
                         case ERROR -> throw new TrinoException(HIVE_TABLE_READ_ONLY, "Unpartitioned Hive tables are immutable");
-                        default -> throw new IllegalArgumentException("Unsupported insert existing table behavior: " + insertExistingPartitionsBehavior);
                     };
                 }
 

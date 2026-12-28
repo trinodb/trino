@@ -977,7 +977,6 @@ public class SemiTransactionalHiveMetastore
                 switch (oldPartitionAction.type()) {
                     case DROP, DROP_PRESERVE_DATA -> throw new PartitionNotFoundException(table.getSchemaTableName(), partitionInfo.partitionValues());
                     case ADD, ALTER, INSERT_EXISTING, MERGE -> throw new UnsupportedOperationException("Inserting into a partition that were added, altered, or inserted into in the same transaction is not supported");
-                    default -> throw new IllegalStateException("Unknown action type: " + oldPartitionAction.type());
                 }
             }
         }
