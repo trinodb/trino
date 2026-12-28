@@ -204,7 +204,6 @@ public class TestTrinoSnowflakeCatalog
         // Trino schema names are always lowercase (until https://github.com/trinodb/trino/issues/17)
         String schema = namespace.toLowerCase(ENGLISH);
 
-        // Currently this is actually stored in lowercase by all Catalogs
         assertThat(catalog.namespaceExists(SESSION, namespace)).as("catalog.namespaceExists(namespace)")
                 .isTrue();
         assertThat(catalog.namespaceExists(SESSION, schema)).as("catalog.namespaceExists(schema)")

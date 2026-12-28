@@ -165,7 +165,6 @@ public class TestTrinoNessieCatalog
         String namespace = "testNonLowercaseNamespace" + randomNameSuffix();
         String schema = namespace.toLowerCase(ENGLISH);
 
-        // Currently this is actually stored in lowercase by all Catalogs
         catalog.createNamespace(SESSION, namespace, Map.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
         try {
             assertThat(catalog.namespaceExists(SESSION, namespace)).as("catalog.namespaceExists(namespace)")
