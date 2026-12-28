@@ -339,6 +339,37 @@ public abstract class AbstractTestGcsFileSystem
             assertThat(requests.get()).isEqualTo(1);
         }
 
+        // Loaded length on GcsInputFile is passed to newInput() so the first read sends one request
+        TrinoInputFile loadedInputFile = getFileSystem().newInputFile(location);
+        requests.set(0);
+        assertThat(loadedInputFile.length()).isEqualTo(10);
+        assertThat(requests.get()).isEqualTo(1);
+        try (TrinoInput input = loadedInputFile.newInput()) {
+            byte[] fullBuffer = new byte[4];
+            requests.set(0);
+            input.readFully(2, fullBuffer, 0, 4);
+            assertThat(new String(fullBuffer, UTF_8)).isEqualTo("2345");
+            assertThat(requests.get()).isEqualTo(1);
+        }
+        try (TrinoInput input = loadedInputFile.newInput()) {
+            byte[] tailBuffer = new byte[4];
+            requests.set(0);
+            assertThat(input.readTail(tailBuffer, 0, 4)).isEqualTo(4);
+            assertThat(new String(tailBuffer, UTF_8)).isEqualTo("6789");
+            assertThat(requests.get()).isEqualTo(1);
+        }
+
+        // Predeclared length still takes precedence over loaded length on GcsInputFile
+        TrinoInputFile declaredInputFile = getFileSystem().newInputFile(location, 5);
+        assertThat(declaredInputFile.lastModified()).isNotNull();
+        try (TrinoInput input = declaredInputFile.newInput()) {
+            byte[] tail = new byte[3];
+            requests.set(0);
+            assertThat(input.readTail(tail, 0, 3)).isEqualTo(3);
+            assertThat(new String(tail, UTF_8)).isEqualTo("234");
+            assertThat(requests.get()).isEqualTo(1);
+        }
+
         // Empty file read and then deleted
         Location emptyLocation = getRootLocation().appendPath("empty");
         getFileSystem().newOutputFile(emptyLocation).createOrOverwrite(new byte[0]);
