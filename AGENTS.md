@@ -22,6 +22,10 @@ applies the canonical Airstyle scheme, which is what CI checks. Scope a single f
 `mvnd -pl <module> airstyle:format -Dincludes=**/FileName.java`, and use `airstyle:check` to verify
 without rewriting.
 
+For fast changed-files-only formatting, Checkstyle, and incremental Error Prone without wiping
+`target/`, run `.github/bin/check-changed.sh` (pass `--format` to auto-format, or `--verify` to
+also run module-level `verify -DskipTests -P ci`).
+
 ## Product tests
 
 Prefer unit tests or in-JVM `DistributedQueryRunner` tests (including with Testcontainers) in the

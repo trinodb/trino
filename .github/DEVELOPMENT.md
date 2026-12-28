@@ -259,6 +259,15 @@ mvnd verify -DskipTests -P ci -pl <changed modules>
 mvnd clean test-compile -Dair.check.skip-all=true -P errorprone-compiler -pl <changed modules>
 ```
 
+For fast local iteration on changed files without wiping `target/` (avoiding full-module
+Checkstyle, Airstyle, and Error Prone runs):
+
+```bash
+.github/bin/check-changed.sh           # airstyle:check + checkstyle:check + incremental Error Prone
+.github/bin/check-changed.sh --format  # auto-format changed files first
+.github/bin/check-changed.sh --verify  # also run module-level verify -DskipTests -P ci
+```
+
 ## Running benchmarks
 
 Benchmarks use JMH. Compile them with annotation processing turned on. Without it, JMH
