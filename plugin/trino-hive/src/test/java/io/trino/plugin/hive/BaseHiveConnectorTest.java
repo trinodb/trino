@@ -6161,8 +6161,8 @@ public abstract class BaseHiveConnectorTest
                 assertUpdate("INSERT INTO " + tableName + " values (1, row(1, row(3, 'abc')))", 1);
                 assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN a");
                 assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN a row(c row(y varchar, x bigint), b bigint)");
-                // TODO: replace the following assertion with assertQuery once h2QueryRunner starts supporting row types
-                assertQuerySucceeds("SELECT a.c.y, a.c FROM " + tableName);
+                assertThat(query("SELECT a.c.y, a.c FROM " + tableName))
+                        .matches("VALUES (VARCHAR 'abc', CAST(ROW('abc', BIGINT '3') AS ROW(y varchar, x bigint)))");
             }
             finally {
                 assertUpdate("DROP TABLE IF EXISTS " + tableName);
