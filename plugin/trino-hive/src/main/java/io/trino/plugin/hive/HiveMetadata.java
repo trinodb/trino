@@ -102,6 +102,7 @@ import io.trino.spi.connector.DiscretePredicates;
 import io.trino.spi.connector.LocalProperty;
 import io.trino.spi.connector.MetadataProvider;
 import io.trino.spi.connector.ProjectionApplicationResult;
+import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RelationType;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.RowChangeParadigm;
@@ -165,6 +166,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 import java.util.regex.PatternSyntaxException;
 import java.util.stream.Stream;
@@ -185,6 +187,7 @@ import static io.trino.metastore.PrincipalPrivileges.fromHivePrivilegeInfos;
 import static io.trino.metastore.StatisticsUpdateMode.MERGE_INCREMENTAL;
 import static io.trino.metastore.StatisticsUpdateMode.OVERWRITE_ALL;
 import static io.trino.metastore.StorageFormat.VIEW_STORAGE_FORMAT;
+import static io.trino.metastore.TableInfo.ExtendedRelationType.TRINO_MATERIALIZED_VIEW;
 import static io.trino.metastore.type.Category.PRIMITIVE;
 import static io.trino.parquet.writer.ParquetWriter.SUPPORTED_BLOOM_FILTER_TYPES;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.extractSupportedProjectedColumns;
@@ -899,41 +902,94 @@ public class HiveMetadata
     @Override
     public Map<SchemaTableName, List<ColumnMetadata>> listTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
     {
-        throw new UnsupportedOperationException("The deprecated listTableColumns is not supported because streamTableColumns is implemented instead");
+        throw new UnsupportedOperationException("The deprecated listTableColumns is not supported because streamRelationColumns is implemented instead");
     }
 
     @Override
     public Iterator<TableColumnsMetadata> streamTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
     {
-        requireNonNull(prefix, "prefix is null");
-        return listTables(session, prefix).stream()
-                .flatMap(tableName -> streamTableColumns(session, tableName))
+        throw new UnsupportedOperationException("The deprecated streamTableColumns is not supported because streamRelationColumns is implemented instead");
+    }
+
+    @Override
+    public Iterator<RelationColumnsMetadata> streamRelationColumns(
+            ConnectorSession session,
+            Optional<String> schemaName,
+            UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        requireNonNull(schemaName, "schemaName is null");
+        requireNonNull(relationFilter, "relationFilter is null");
+
+        Map<SchemaTableName, TableInfo> tablesByName = streamTables(session, schemaName)
+                .collect(toImmutableMap(TableInfo::tableName, identity(), (_, second) -> second));
+
+        return relationFilter.apply(tablesByName.keySet()).stream()
+                .filter(tableName -> {
+                    TableInfo tableInfo = tablesByName.get(tableName);
+                    return tableInfo != null && tableInfo.extendedRelationType() != TRINO_MATERIALIZED_VIEW;
+                })
+                .map(tableName -> loadRelationColumnsMetadata(session, tableName))
+                .flatMap(Optional::stream)
                 .iterator();
     }
 
-    private Stream<TableColumnsMetadata> streamTableColumns(ConnectorSession session, SchemaTableName tableName)
+    private Optional<RelationColumnsMetadata> loadRelationColumnsMetadata(ConnectorSession session, SchemaTableName tableName)
     {
         try {
-            if (redirectTable(session, tableName).isPresent()) {
-                return Stream.of(TableColumnsMetadata.forRedirectedTable(tableName));
+            Optional<Table> optionalTable = metastore.getTable(tableName.getSchemaName(), tableName.getTableName());
+            if (optionalTable.isEmpty()) {
+                return Optional.empty();
             }
-            return Stream.of(TableColumnsMetadata.forTable(tableName, getTableMetadata(session, tableName).getColumns()));
+            Table table = optionalTable.get();
+
+            if (isTrinoMaterializedView(table)) {
+                return Optional.empty();
+            }
+
+            if (isTrinoView(table)) {
+                return tryToConnectorViewDefinition(session, tableName, table)
+                        .map(view -> RelationColumnsMetadata.forView(tableName, view.getColumns()));
+            }
+
+            if (isHiveView(table)) {
+                if (!translateHiveViews) {
+                    return Optional.empty();
+                }
+                Optional<ConnectorViewDefinition> view = tryToConnectorViewDefinition(session, tableName, table);
+                if (view.isPresent()) {
+                    return Optional.of(RelationColumnsMetadata.forView(tableName, view.get().getColumns()));
+                }
+                // Preserve fallback to stored metastore columns when Hive view translation fails
+                return Optional.of(RelationColumnsMetadata.forTable(tableName, getTableColumnMetadata(session, table, typeManager)));
+            }
+
+            if (redirectTable(session, table).isPresent()) {
+                return Optional.of(RelationColumnsMetadata.forRedirectedTable(tableName));
+            }
+
+            if (isIcebergTable(table) || isDeltaLakeTable(table)) {
+                return Optional.empty();
+            }
+
+            return Optional.of(RelationColumnsMetadata.forTable(tableName, getTableColumnMetadata(session, table, typeManager)));
         }
-        catch (HiveViewNotSupportedException e) {
+        catch (HiveViewNotSupportedException _) {
             // view is not supported
-            return Stream.empty();
+            return Optional.empty();
         }
-        catch (TableNotFoundException e) {
-            // it is not a table (e.g. it's a view) (TODO remove exception-driven logic for this case) OR
+        catch (TableNotFoundException _) {
             // table disappeared during listing operation
-            return Stream.empty();
+            return Optional.empty();
         }
         catch (TrinoException e) {
             // Skip this table if there's a failure due to Hive, a bad Serde, or bad metadata
             if (e.getErrorCode().getType() == ErrorType.EXTERNAL) {
-                return Stream.empty();
+                return Optional.empty();
             }
             throw e;
+        }
+        catch (RuntimeException e) {
+            throw new RuntimeException("Failed to construct table metadata for table " + tableName, e);
         }
     }
 
@@ -2966,6 +3022,34 @@ public class HiveMetadata
         return toConnectorViewDefinition(session, viewName, metastore.getTable(viewName.getSchemaName(), viewName.getTableName()));
     }
 
+    private Optional<ConnectorViewDefinition> tryToConnectorViewDefinition(ConnectorSession session, SchemaTableName viewName, Table table)
+    {
+        try {
+            return toConnectorViewDefinition(session, viewName, Optional.of(table));
+        }
+        catch (HiveViewNotSupportedException _) {
+            // Ignore hive views when translation is disabled
+        }
+        catch (TrinoException e) {
+            if (e.getErrorCode().equals(HIVE_VIEW_TRANSLATION_ERROR.toErrorCode())) {
+                // Ignore hive views for which translation fails
+            }
+            else if (e.getErrorCode().equals(HIVE_INVALID_VIEW_DATA.toErrorCode())) {
+                // Ignore views that are not valid
+            }
+            else if (e.getErrorCode().equals(HIVE_UNSUPPORTED_FORMAT.toErrorCode())) {
+                // Ignore views that are not supported
+            }
+            else if (e.getErrorCode().equals(TABLE_NOT_FOUND.toErrorCode()) || e instanceof TableNotFoundException || e instanceof ViewNotFoundException) {
+                // Ignore view that was dropped during query execution (race condition)
+            }
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Failed to get metadata for view: %s", viewName);
+        }
+        return Optional.empty();
+    }
+
     private Optional<ConnectorViewDefinition> toConnectorViewDefinition(ConnectorSession session, SchemaTableName viewName, Optional<Table> table)
     {
         return table
@@ -4000,14 +4084,11 @@ public class HiveMetadata
         // we need to chop off any "$partitions" and similar suffixes from table name while querying the metastore for the Table object
         TableNameSplitResult tableNameSplit = splitTableName(tableName.getTableName());
         Optional<Table> table = metastore.getTable(tableName.getSchemaName(), tableNameSplit.baseTableName());
-        if (table.isEmpty() || isSomeKindOfAView(table.get())) {
+        if (table.isEmpty()) {
             return Optional.empty();
         }
 
-        Optional<CatalogSchemaTableName> catalogSchemaTableName = Optional.<CatalogSchemaTableName>empty()
-                .or(() -> redirectTableToIceberg(icebergCatalogName, table.get()))
-                .or(() -> redirectTableToDeltaLake(deltaLakeCatalogName, table.get()))
-                .or(() -> redirectTableToHudi(hudiCatalogName, table.get()));
+        Optional<CatalogSchemaTableName> catalogSchemaTableName = redirectTable(icebergCatalogName, deltaLakeCatalogName, hudiCatalogName, table.get());
 
         // stitch back the suffix we cut off.
         return catalogSchemaTableName.map(name -> new CatalogSchemaTableName(
@@ -4015,6 +4096,30 @@ public class HiveMetadata
                 new SchemaTableName(
                         name.getSchemaTableName().getSchemaName(),
                         name.getSchemaTableName().getTableName() + tableNameSplit.suffix().orElse(""))));
+    }
+
+    private static Optional<CatalogSchemaTableName> redirectTable(ConnectorSession session, Table table)
+    {
+        return redirectTable(
+                getIcebergCatalogName(session),
+                getDeltaLakeCatalogName(session),
+                getHudiCatalogName(session),
+                table);
+    }
+
+    private static Optional<CatalogSchemaTableName> redirectTable(
+            Optional<String> icebergCatalogName,
+            Optional<String> deltaLakeCatalogName,
+            Optional<String> hudiCatalogName,
+            Table table)
+    {
+        if (isSomeKindOfAView(table)) {
+            return Optional.empty();
+        }
+        return Optional.<CatalogSchemaTableName>empty()
+                .or(() -> redirectTableToIceberg(icebergCatalogName, table))
+                .or(() -> redirectTableToDeltaLake(deltaLakeCatalogName, table))
+                .or(() -> redirectTableToHudi(hudiCatalogName, table));
     }
 
     private static Optional<CatalogSchemaTableName> redirectTableToIceberg(Optional<String> targetCatalogName, Table table)
