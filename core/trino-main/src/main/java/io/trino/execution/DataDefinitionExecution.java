@@ -133,6 +133,24 @@ public class DataDefinitionExecution<T extends Statement>
     }
 
     @Override
+    public DataSize getPhysicalInputDataSize()
+    {
+        return DataSize.ofBytes(0);
+    }
+
+    @Override
+    public DataSize getPhysicalWrittenDataSize()
+    {
+        return DataSize.ofBytes(0);
+    }
+
+    @Override
+    public DataSize getOutputDataSize()
+    {
+        return DataSize.ofBytes(0);
+    }
+
+    @Override
     public BasicQueryInfo getBasicQueryInfo()
     {
         return stateMachine.getFinalQueryInfo()

@@ -499,6 +499,24 @@ public class PipelinedQueryScheduler
         return stageManager.getTotalCpuTime();
     }
 
+    @Override
+    public long getPhysicalInputDataSize()
+    {
+        return stageManager.getPhysicalInputDataSize();
+    }
+
+    @Override
+    public long getPhysicalWrittenDataSize()
+    {
+        return stageManager.getPhysicalWrittenDataSize();
+    }
+
+    @Override
+    public long getOutputDataSize()
+    {
+        return stageManager.getOutputDataSize();
+    }
+
     private static class QueryOutputTaskLifecycleListener
             implements TaskLifecycleListener
     {

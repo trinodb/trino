@@ -277,4 +277,27 @@ class StageManager
                 .sum();
         return new Duration(millis, MILLISECONDS);
     }
+
+    public long getPhysicalInputDataSize()
+    {
+        long bytes = 0;
+        for (SqlStage stage : stages.values()) {
+            bytes += stage.getPhysicalInputDataSize();
+        }
+        return bytes;
+    }
+
+    public long getPhysicalWrittenDataSize()
+    {
+        long bytes = 0;
+        for (SqlStage stage : stages.values()) {
+            bytes += stage.getPhysicalWrittenDataSize();
+        }
+        return bytes;
+    }
+
+    public long getOutputDataSize()
+    {
+        return getOutputStage().getOutputDataSize();
+    }
 }
