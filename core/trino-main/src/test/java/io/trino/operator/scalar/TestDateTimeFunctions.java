@@ -347,6 +347,14 @@ public class TestDateTimeFunctions
 
         assertThat(assertions.expression("from_iso8601_timestamp_nanos('2001-08-22T03:34:56.123456789')", session))
                 .matches("TIMESTAMP '2001-08-22 03:34:56.123456789 -09:00'");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_iso8601_timestamp_nanos", "'+99999999-01-01T00:00:00Z'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Millis overflow: 3155633001244800000");
+
+        assertTrinoExceptionThrownBy(assertions.function("from_iso8601_timestamp_nanos", "'+999999999-01-01T00:00:00Z'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("long overflow");
     }
 
     @Test
