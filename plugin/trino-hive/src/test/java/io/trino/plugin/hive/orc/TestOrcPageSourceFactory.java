@@ -259,7 +259,6 @@ public class TestOrcPageSourceFactory
                         tupleDomain,
                         acidInfo,
                         OptionalInt.empty(),
-                        false,
                         NO_ACID_TRANSACTION,
                         MemoryContext.NO_LIMIT)
                 .orElseThrow();

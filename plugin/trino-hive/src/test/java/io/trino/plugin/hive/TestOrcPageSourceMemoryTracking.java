@@ -600,7 +600,6 @@ public class TestOrcPageSourceMemoryTracking
                     Optional.empty(),
                     Optional.empty(),
                     Optional.empty(),
-                    false,
                     NO_ACID_TRANSACTION,
                     columnMappings,
                     memoryContext).orElseThrow();

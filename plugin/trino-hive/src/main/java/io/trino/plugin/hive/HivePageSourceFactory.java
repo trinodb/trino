@@ -40,7 +40,6 @@ public interface HivePageSourceFactory
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction)
     {
         throw new UnsupportedOperationException("This page source factory does not implement createPageSource overload not accepting MemoryContext: " + getClass());
@@ -58,11 +57,10 @@ public interface HivePageSourceFactory
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction,
             MemoryContext memoryContext)
     {
-        return createPageSource(session, path, start, length, estimatedFileSize, fileModifiedTime, schema, columns, effectivePredicate, acidInfo, bucketNumber, originalFile, transaction)
+        return createPageSource(session, path, start, length, estimatedFileSize, fileModifiedTime, schema, columns, effectivePredicate, acidInfo, bucketNumber, transaction)
                 .map(pageSource -> new MemoryUsageReportingPageSource(pageSource, memoryContext));
     }
 }

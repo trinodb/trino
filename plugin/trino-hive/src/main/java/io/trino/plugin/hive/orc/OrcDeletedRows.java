@@ -404,7 +404,7 @@ public class OrcDeletedRows
             return directory.appendPath(fileName.substring(0, fileName.lastIndexOf('_')));
         }
 
-        if (!acidInfo.originalFiles().isEmpty()) {
+        if (acidInfo.hasOriginalFiles()) {
             // Original file format is different from delete delta, construct delete delta file path from bucket ID of original file.
             return bucketFileName(directory, acidInfo.bucketId());
         }

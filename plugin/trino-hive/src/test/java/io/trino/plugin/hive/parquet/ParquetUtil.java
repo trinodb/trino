@@ -97,7 +97,6 @@ final class ParquetUtil
                         domain,
                         Optional.empty(),
                         OptionalInt.empty(),
-                        false,
                         NO_ACID_TRANSACTION,
                         MemoryContext.NO_LIMIT)
                 .orElseThrow();

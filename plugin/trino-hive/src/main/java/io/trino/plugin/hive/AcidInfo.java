@@ -48,6 +48,11 @@ public record AcidInfo(
         originalFiles = ImmutableList.copyOf(originalFiles);
     }
 
+    public boolean hasOriginalFiles()
+    {
+        return !originalFiles.isEmpty();
+    }
+
     public long retainedSizeInBytes()
     {
         return INSTANCE_SIZE
