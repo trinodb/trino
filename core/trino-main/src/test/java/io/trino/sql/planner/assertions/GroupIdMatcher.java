@@ -14,18 +14,23 @@
 package io.trino.sql.planner.assertions;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.PlanNode;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.sql.planner.assertions.MatchResult.NO_MATCH;
 import static io.trino.sql.planner.assertions.MatchResult.match;
+import static java.util.stream.Collectors.toCollection;
 
 public class GroupIdMatcher
         implements Matcher
@@ -65,6 +70,7 @@ public class GroupIdMatcher
 
         SymbolAliases.Builder newAliases = SymbolAliases.builder()
                 .put(groupIdSymbol, groupIdNode.getGroupIdSymbol().toSymbolReference());
+        Map<String, Symbol> matchedNewSymbols = new HashMap<>();
         for (int i = 0; i < actualGroupingSets.size(); i++) {
             List<String> expectedGroupingSet = groupingSets.get(i);
             List<Symbol> actualGroupingSet = actualGroupingSets.get(i);
@@ -74,16 +80,43 @@ public class GroupIdMatcher
                     context.symbolAliases())) {
                 return NO_MATCH;
             }
-            for (int j = 0; j < expectedGroupingSet.size(); j++) {
-                String expectedGroupingSetSymbol = expectedGroupingSet.get(j);
-                if (!groupingColumns.getOrDefault(expectedGroupingSetSymbol, expectedGroupingSetSymbol).equals(expectedGroupingSetSymbol)) {
-                    // new symbol
-                    Symbol actualGroupingSetSymbol = actualGroupingSet.get(j);
-                    if (groupIdNode.getGroupingColumns().get(actualGroupingSetSymbol).equals(actualGroupingSetSymbol)) {
-                        return NO_MATCH;
-                    }
-                    newAliases.put(expectedGroupingSetSymbol, actualGroupingSetSymbol.toSymbolReference());
+            List<Symbol> remainingActualNewSymbols = actualGroupingSet.stream()
+                    .filter(actualSymbol -> !groupIdNode.getGroupingColumns().getOrDefault(actualSymbol, actualSymbol).equals(actualSymbol))
+                    .collect(toCollection(ArrayList::new));
+            ImmutableSet.Builder<Symbol> resolvedExpectedSymbols = ImmutableSet.builder();
+            List<String> unboundRenames = new ArrayList<>();
+            for (String expectedGroupingSetSymbol : expectedGroupingSet) {
+                String expectedInputAlias = groupingColumns.get(expectedGroupingSetSymbol);
+                if (expectedInputAlias == null || expectedInputAlias.equals(expectedGroupingSetSymbol)) {
+                    resolvedExpectedSymbols.add(context.symbolAliases().getSymbol(expectedGroupingSetSymbol));
+                    continue;
                 }
+                Symbol alreadyMatched = matchedNewSymbols.get(expectedGroupingSetSymbol);
+                if (alreadyMatched == null) {
+                    unboundRenames.add(expectedGroupingSetSymbol);
+                    continue;
+                }
+                if (!remainingActualNewSymbols.remove(alreadyMatched)) {
+                    return NO_MATCH;
+                }
+                resolvedExpectedSymbols.add(alreadyMatched);
+            }
+            for (String expectedGroupingSetSymbol : unboundRenames) {
+                Symbol expectedInputSymbol = context.symbolAliases().getSymbol(groupingColumns.get(expectedGroupingSetSymbol));
+                Optional<Symbol> matchedActualSymbol = remainingActualNewSymbols.stream()
+                        .filter(candidate -> !matchedNewSymbols.containsValue(candidate) && groupIdNode.getGroupingColumns().get(candidate).equals(expectedInputSymbol))
+                        .findFirst();
+                if (matchedActualSymbol.isEmpty()) {
+                    return NO_MATCH;
+                }
+                Symbol matched = matchedActualSymbol.get();
+                remainingActualNewSymbols.remove(matched);
+                matchedNewSymbols.put(expectedGroupingSetSymbol, matched);
+                newAliases.put(expectedGroupingSetSymbol, matched.toSymbolReference());
+                resolvedExpectedSymbols.add(matched);
+            }
+            if (!resolvedExpectedSymbols.build().equals(ImmutableSet.copyOf(actualGroupingSet))) {
+                return NO_MATCH;
             }
         }
 
