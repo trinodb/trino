@@ -201,7 +201,22 @@ public abstract class BaseJdbcClient
     }
 
     @Override
+    public List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema)
+    {
+        return listTableHandles(session, schema);
+    }
+
+    @Override
     public List<RelationCommentMetadata> getAllTableComments(ConnectorSession session, Optional<String> schema)
+    {
+        return listTableHandles(session, schema).stream()
+                .map(handle -> RelationCommentMetadata.forRelation(
+                        handle.getRequiredNamedRelation().getSchemaTableName(),
+                        handle.getRequiredNamedRelation().getComment()))
+                .collect(toImmutableList());
+    }
+
+    private List<JdbcTableHandle> listTableHandles(ConnectorSession session, Optional<String> schema)
     {
         try (Connection connection = connectionFactory.openConnection(session)) {
             ConnectorIdentity identity = session.getIdentity();
@@ -211,16 +226,20 @@ public abstract class BaseJdbcClient
             }
 
             try (ResultSet resultSet = getTables(connection, remoteSchema, Optional.empty())) {
-                ImmutableList.Builder<RelationCommentMetadata> list = ImmutableList.builder();
+                ImmutableList.Builder<JdbcTableHandle> tableHandles = ImmutableList.builder();
                 while (resultSet.next()) {
                     String remoteSchemaFromResultSet = getTableRemoteSchemaName(resultSet);
-                    String tableSchema = identifierMapping.fromRemoteSchemaName(remoteSchemaFromResultSet);
-                    String tableName = identifierMapping.fromRemoteTableName(remoteSchemaFromResultSet, resultSet.getString("TABLE_NAME"));
                     if (filterRemoteSchema(remoteSchemaFromResultSet)) {
-                        list.add(RelationCommentMetadata.forRelation(new SchemaTableName(tableSchema, tableName), getTableComment(resultSet)));
+                        RemoteTableName remoteTable = getRemoteTable(resultSet);
+                        String tableSchema = identifierMapping.fromRemoteSchemaName(remoteSchemaFromResultSet);
+                        String tableName = identifierMapping.fromRemoteTableName(remoteSchemaFromResultSet, remoteTable.getTableName());
+                        tableHandles.add(new JdbcTableHandle(
+                                new SchemaTableName(tableSchema, tableName),
+                                remoteTable,
+                                getTableComment(resultSet)));
                     }
                 }
-                return list.build();
+                return tableHandles.build();
             }
         }
         catch (SQLException e) {
