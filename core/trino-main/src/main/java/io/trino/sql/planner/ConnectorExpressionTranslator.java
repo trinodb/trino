@@ -106,6 +106,7 @@ import static io.trino.spi.expression.StandardFunctions.NOT_EQUAL_OPERATOR_FUNCT
 import static io.trino.spi.expression.StandardFunctions.NOT_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NULLIF_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.OR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.SUBSCRIPT_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.SUBTRACT_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.TRY_CAST_FUNCTION_NAME;
 import static io.trino.spi.function.OperatorType.ADD;
@@ -113,6 +114,7 @@ import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.NEGATION;
+import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -376,6 +378,14 @@ public final class ConnectorExpressionTranslator
                 ConnectorExpression argument = getOnlyElement(call.getArguments());
                 ResolvedFunction function = plannerContext.getMetadata().resolveOperator(getCharVarcharCoercion(session), NEGATION, ImmutableList.of(argument.getType()));
                 return translate(argument, lambdaArguments).map(value -> new Call(function, ImmutableList.of(value)));
+            }
+
+            if (SUBSCRIPT_FUNCTION_NAME.equals(call.getFunctionName()) && call.getArguments().size() == 2) {
+                ResolvedFunction function = plannerContext.getMetadata().resolveOperator(
+                        getCharVarcharCoercion(session),
+                        SUBSCRIPT,
+                        call.getArguments().stream().map(ConnectorExpression::getType).collect(toImmutableList()));
+                return translateCall(call.getFunctionName().getName(), function, call.getArguments(), lambdaArguments);
             }
 
             if (StandardFunctions.LIKE_FUNCTION_NAME.equals(call.getFunctionName())) {
@@ -835,6 +845,10 @@ public final class ConnectorExpressionTranslator
             else if (functionName.equals(builtinFunctionName(MODULO))) {
                 return process(node.arguments().get(0), context).flatMap(left -> process(node.arguments().get(1), context).map(right ->
                         new io.trino.spi.expression.Call(node.type(), MODULO_FUNCTION_NAME, ImmutableList.of(left, right))));
+            }
+            else if (functionName.equals(builtinFunctionName(SUBSCRIPT))) {
+                return process(node.arguments().get(0), context).flatMap(base -> process(node.arguments().get(1), context).map(key ->
+                        new io.trino.spi.expression.Call(node.type(), SUBSCRIPT_FUNCTION_NAME, ImmutableList.of(base, key))));
             }
 
             ImmutableList.Builder<ConnectorExpression> arguments = ImmutableList.builder();
