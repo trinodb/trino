@@ -576,6 +576,16 @@ public final class Session
 
     public SessionRepresentation toSessionRepresentation()
     {
+        return toSessionRepresentation(preparedStatements);
+    }
+
+    public SessionRepresentation toTaskSessionRepresentation()
+    {
+        return toSessionRepresentation(ImmutableMap.of());
+    }
+
+    private SessionRepresentation toSessionRepresentation(Map<String, String> preparedStatements)
+    {
         return new SessionRepresentation(
                 queryId.id(),
                 querySpan,
