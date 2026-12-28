@@ -2071,7 +2071,7 @@ public class PostgreSqlClient
         Optional<Long> getRowCountPartitionedTableFromPgClass(String schema, String tableName)
         {
             return handle.createQuery("" +
-                            "SELECT SUM(child.reltuples) " +
+                            "SELECT SUM(child.reltuples) FILTER (WHERE child.reltuples >= 0) " +
                             "FROM pg_inherits " +
                             "JOIN pg_class parent ON pg_inherits.inhparent = parent.oid " +
                             "JOIN pg_class child ON pg_inherits.inhrelid = child.oid " +
