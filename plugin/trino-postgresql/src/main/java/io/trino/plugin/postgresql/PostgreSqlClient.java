@@ -1334,13 +1334,14 @@ public class PostgreSqlClient
     {
         RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
         String schemaName = remoteTableName.getSchemaName().orElse(null);
-        Optional<Long> rowCount = statisticsDao.getRowCountFromPgClass(schemaName, remoteTableName.getTableName());
-        if (rowCount.isEmpty()) {
+        Optional<PgClassStatistics> optionalPgClassStatistics = statisticsDao.getPgClassStatistics(schemaName, remoteTableName.getTableName());
+        if (optionalPgClassStatistics.isEmpty()) {
             // Table not found
             return Optional.empty();
         }
 
-        if (statisticsDao.isPartitionedTable(schemaName, remoteTableName.getTableName())) {
+        PgClassStatistics pgClassStatistics = optionalPgClassStatistics.get();
+        if (pgClassStatistics.partitioned()) {
             Optional<Long> partitionedTableRowCount = statisticsDao.getRowCountPartitionedTableFromPgClass(schemaName, remoteTableName.getTableName());
             if (partitionedTableRowCount.isPresent()) {
                 return partitionedTableRowCount;
@@ -1349,13 +1350,14 @@ public class PostgreSqlClient
             return statisticsDao.getRowCountPartitionedTableFromPgStats(schemaName, remoteTableName.getTableName());
         }
 
-        if (rowCount.get() == 0) {
+        long rowCount = pgClassStatistics.rowCount();
+        if (rowCount == 0) {
             // `pg_class.reltuples = 0` may mean an empty table or a recently populated table (CTAS, LOAD or INSERT)
             // `pg_stat_all_tables.n_live_tup` can be way off, so we use it only as a fallback
-            rowCount = statisticsDao.getRowCountFromPgStat(schemaName, remoteTableName.getTableName());
+            return statisticsDao.getRowCountFromPgStat(schemaName, remoteTableName.getTableName());
         }
 
-        return rowCount;
+        return Optional.of(rowCount);
     }
 
     @Override
@@ -2039,16 +2041,18 @@ public class PostgreSqlClient
             this.handle = requireNonNull(handle, "handle is null");
         }
 
-        Optional<Long> getRowCountFromPgClass(String schema, String tableName)
+        Optional<PgClassStatistics> getPgClassStatistics(String schema, String tableName)
         {
-            return handle.createQuery("" +
-                            "SELECT reltuples " +
-                            "FROM pg_class " +
-                            "WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = :schema) " +
-                            "AND relname = :table_name")
+            return handle.createQuery(
+                            """
+                            SELECT reltuples, relkind = 'p' AS partitioned
+                            FROM pg_class
+                            WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = :schema)
+                            AND relname = :table_name
+                            """)
                     .bind("schema", schema)
                     .bind("table_name", tableName)
-                    .mapTo(Long.class)
+                    .map((rs, _) -> new PgClassStatistics(rs.getLong("reltuples"), rs.getBoolean("partitioned")))
                     .findOne();
         }
 
@@ -2104,22 +2108,9 @@ public class PostgreSqlClient
                             Optional.ofNullable(rs.getObject("avg_width", Integer.class))))
                     .list();
         }
-
-        boolean isPartitionedTable(String schema, String tableName)
-        {
-            return handle.createQuery("" +
-                            "SELECT true " +
-                            "FROM pg_class " +
-                            "WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = :schema) " +
-                            "AND relname = :table_name " +
-                            "AND relkind = 'p'")
-                    .bind("schema", schema)
-                    .bind("table_name", tableName)
-                    .mapTo(Boolean.class)
-                    .findOne()
-                    .orElse(false);
-        }
     }
+
+    private record PgClassStatistics(long rowCount, boolean partitioned) {}
 
     private record ColumnStatisticsResult(
             String columnName,
