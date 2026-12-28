@@ -220,6 +220,13 @@ final class TestInt128Math
         assertMultiply(Integer.MAX_VALUE, Integer.MIN_VALUE, (long) Integer.MAX_VALUE * Integer.MIN_VALUE);
         assertMultiply(new BigInteger("99999999999999"), new BigInteger("-1000000000000000000000000"), new BigInteger("-99999999999999000000000000000000000000"));
         assertMultiply(new BigInteger("12380837221737387489365741632769922889"), 3, new BigInteger("37142511665212162468097224898309768667"));
+        assertMultiply(Long.MIN_VALUE, 0, 0);
+        assertMultiply(Long.MIN_VALUE, 1, Long.MIN_VALUE);
+        assertMultiply(Long.MIN_VALUE, -1, BigInteger.valueOf(Long.MIN_VALUE).negate());
+        assertMultiply(Long.MIN_VALUE, 2, BigInteger.valueOf(Long.MIN_VALUE).multiply(TWO));
+        assertMultiply(Long.MIN_VALUE, Long.MIN_VALUE, BigInteger.valueOf(Long.MIN_VALUE).multiply(BigInteger.valueOf(Long.MIN_VALUE)));
+        assertMultiply(Long.MIN_VALUE, Long.MAX_VALUE, BigInteger.valueOf(Long.MIN_VALUE).multiply(BigInteger.valueOf(Long.MAX_VALUE)));
+        assertMultiply(Long.MAX_VALUE, Long.MIN_VALUE, BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.valueOf(Long.MIN_VALUE)));
     }
 
     @Test
@@ -832,7 +839,7 @@ final class TestInt128Math
 
     private static boolean isShort(BigInteger value)
     {
-        return value.abs().shiftRight(63).equals(BigInteger.ZERO);
+        return value.bitLength() < Long.SIZE;
     }
 
     private static void assertMultiply(BigInteger a, long b, BigInteger result)
