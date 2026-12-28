@@ -4599,65 +4599,32 @@ public abstract class BaseHiveConnectorTest
     {
         String tableName = "%s.%s.%s_table_skip_header_%s".formatted(getSession().getCatalog().get(), getSession().getSchema().get(), format.toLowerCase(ENGLISH), randomNameSuffix());
 
+        for (String tableProperties : ImmutableList.of(
+                "skip_header_line_count = 1",
+                "skip_footer_line_count = 1",
+                "skip_footer_line_count = 1,\n   skip_header_line_count = 1")) {
+            @Language("SQL") String createTableSql = format(
+                    """
+                    CREATE TABLE %s (
+                       name varchar
+                    )
+                    WITH (
+                       format = '%s',
+                       %s
+                    )\
+                    """,
+                    tableName,
+                    format,
+                    tableProperties);
+
+            assertUpdate(createTableSql);
+
+            MaterializedResult actual = computeActual("SHOW CREATE TABLE " + tableName);
+            assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
+            assertUpdate("DROP TABLE " + tableName);
+        }
+
         @Language("SQL") String createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name varchar
-                )
-                WITH (
-                   format = '%s',
-                   skip_header_line_count = 1
-                )\
-                """,
-                tableName,
-                format);
-
-        assertUpdate(createTableSql);
-
-        MaterializedResult actual = computeActual("SHOW CREATE TABLE " + tableName);
-        assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name varchar
-                )
-                WITH (
-                   format = '%s',
-                   skip_footer_line_count = 1
-                )\
-                """,
-                tableName,
-                format);
-
-        assertUpdate(createTableSql);
-
-        actual = computeActual("SHOW CREATE TABLE " + tableName);
-        assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name varchar
-                )
-                WITH (
-                   format = '%s',
-                   skip_footer_line_count = 1,
-                   skip_header_line_count = 1
-                )\
-                """,
-                tableName,
-                format);
-
-        assertUpdate(createTableSql);
-
-        actual = computeActual("SHOW CREATE TABLE " + tableName);
-        assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
                 """
                 CREATE TABLE %s
                 WITH (
@@ -4695,6 +4662,22 @@ public abstract class BaseHiveConnectorTest
     public void testInsertTableWithHeaderAndFooterForCsv()
     {
         String tableName = "%s.%s.csv_table_skip_header_%s".formatted(getSession().getCatalog().get(), getSession().getSchema().get(), randomNameSuffix());
+        assertInsertWithHeaderOrFooterFails(
+                tableName,
+                "skip_header_line_count = 2",
+                "Inserting into Hive table with value of skip.header.line.count property greater than 1 is not supported");
+        assertInsertWithHeaderOrFooterFails(
+                tableName,
+                "skip_footer_line_count = 1",
+                "Inserting into Hive table with skip.footer.line.count property not supported");
+        assertInsertWithHeaderOrFooterFails(
+                tableName,
+                "skip_footer_line_count = 1,\n   skip_header_line_count = 1",
+                "Inserting into Hive table with skip.footer.line.count property not supported");
+    }
+
+    private void assertInsertWithHeaderOrFooterFails(String tableName, String tableProperties, String expectedErrorMessage)
+    {
         @Language("SQL") String createTableSql = format(
                 """
                 CREATE TABLE %s (
@@ -4702,54 +4685,16 @@ public abstract class BaseHiveConnectorTest
                 )
                 WITH (
                    format = 'CSV',
-                   skip_header_line_count = 2
+                   %s
                 )\
                 """,
-                tableName);
+                tableName,
+                tableProperties);
 
         assertUpdate(createTableSql);
 
         assertThatThrownBy(() -> assertUpdate("INSERT INTO " + tableName + " VALUES ('name')"))
-                .hasMessageMatching("Inserting into Hive table with value of skip.header.line.count property greater than 1 is not supported");
-
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name VARCHAR
-                )
-                WITH (
-                   format = 'CSV',
-                   skip_footer_line_count = 1
-                )\
-                """,
-                tableName);
-
-        assertUpdate(createTableSql);
-
-        assertThatThrownBy(() -> assertUpdate("INSERT INTO " + tableName + " VALUES ('name')"))
-                .hasMessageMatching("Inserting into Hive table with skip.footer.line.count property not supported");
-
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name VARCHAR
-                )
-                WITH (
-                   format = 'CSV',
-                   skip_footer_line_count = 1,
-                   skip_header_line_count = 1
-                )\
-                """,
-                tableName);
-
-        assertUpdate(createTableSql);
-
-        assertThatThrownBy(() -> assertUpdate("INSERT INTO " + tableName + " VALUES ('name')"))
-                .hasMessageMatching("Inserting into Hive table with skip.footer.line.count property not supported");
+                .hasMessageMatching(expectedErrorMessage);
 
         assertUpdate("DROP TABLE " + tableName);
     }
