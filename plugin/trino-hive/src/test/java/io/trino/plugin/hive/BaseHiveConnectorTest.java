@@ -4757,17 +4757,10 @@ public abstract class BaseHiveConnectorTest
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_path");
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(STORAGE_FORMAT_PROPERTY, storageFormat);
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(PATH_COLUMN_NAME)) {
-                // $path should be hidden column
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                PATH_COLUMN_NAME);
         assertThat(getPartitions("test_path")).hasSize(3);
 
         MaterializedResult results = computeActual(session, format("SELECT *, \"%s\" FROM test_path", PATH_COLUMN_NAME));
@@ -4815,17 +4808,10 @@ public abstract class BaseHiveConnectorTest
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(BUCKETED_BY_PROPERTY, ImmutableList.of("col0"));
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(BUCKET_COUNT_PROPERTY, 2);
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, BUCKET_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(BUCKET_COLUMN_NAME)) {
-                // $bucket_number should be hidden column
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, BUCKET_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME),
+                BUCKET_COLUMN_NAME);
         assertThat(getBucketCount("test_bucket_hidden_column")).isEqualTo(2);
 
         MaterializedResult results = computeActual(format(
@@ -4866,16 +4852,10 @@ public abstract class BaseHiveConnectorTest
 
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_file_size");
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(FILE_SIZE_COLUMN_NAME)) {
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                FILE_SIZE_COLUMN_NAME);
         assertThat(getPartitions("test_file_size")).hasSize(3);
 
         MaterializedResult results = computeActual(format("SELECT *, \"%s\" FROM test_file_size", FILE_SIZE_COLUMN_NAME));
@@ -4926,16 +4906,10 @@ public abstract class BaseHiveConnectorTest
 
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_file_modified_time");
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(FILE_MODIFIED_TIME_COLUMN_NAME)) {
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                FILE_MODIFIED_TIME_COLUMN_NAME);
         assertThat(getPartitions("test_file_modified_time")).hasSize(3);
 
         Session sessionWithTimestampPrecision = withTimestampPrecision(getSession(), precision);
@@ -4981,16 +4955,10 @@ public abstract class BaseHiveConnectorTest
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_partition_hidden_column");
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(PARTITIONED_BY_PROPERTY, ImmutableList.of("col1", "col2"));
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", "col2", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(PARTITION_COLUMN_NAME)) {
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", "col2", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                PARTITION_COLUMN_NAME);
         assertThat(getPartitions("test_partition_hidden_column")).hasSize(9);
 
         MaterializedResult results = computeActual(format("SELECT *, \"%s\" FROM test_partition_hidden_column", PARTITION_COLUMN_NAME));
@@ -5002,6 +4970,14 @@ public abstract class BaseHiveConnectorTest
         assertThat(results.getRowCount()).isEqualTo(9);
 
         assertUpdate("DROP TABLE test_partition_hidden_column");
+    }
+
+    private static void assertColumnsWithHidden(TableMetadata tableMetadata, List<String> expectedColumnNames, String hiddenColumnName)
+    {
+        assertThat(tableMetadata.columns())
+                .extracting(ColumnMetadata::getName)
+                .containsExactlyElementsOf(expectedColumnNames);
+        assertThat(tableMetadata.column(hiddenColumnName).isHidden()).isTrue();
     }
 
     @Test
