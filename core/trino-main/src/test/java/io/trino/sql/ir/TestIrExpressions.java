@@ -184,6 +184,21 @@ public class TestIrExpressions
         assertThat(mayFailWithConstant(DIVIDE, INTERVAL_DAY_TIME, new Constant(DOUBLE, 0.0))).isTrue();
     }
 
+    @Test
+    public void testMayFailRoundNumber()
+    {
+        ResolvedFunction round = FUNCTIONS.resolveFunction("round", fromTypes(NUMBER, INTEGER));
+        Reference number = new Reference(NUMBER, "x");
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(round, ImmutableList.of(number, new Constant(INTEGER, 0L))))).isFalse();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(round, ImmutableList.of(number, new Constant(INTEGER, 2L))))).isFalse();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(round, ImmutableList.of(number, constantNull(INTEGER))))).isFalse();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(round, ImmutableList.of(number, new Constant(INTEGER, -1L))))).isTrue();
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(round, ImmutableList.of(number, new Reference(INTEGER, "decimals"))))).isTrue();
+
+        ResolvedFunction roundToInteger = FUNCTIONS.resolveFunction("round", fromTypes(NUMBER));
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(roundToInteger, ImmutableList.of(number)))).isFalse();
+    }
+
     private static boolean mayFailWithConstant(OperatorType operator, Type leftType, Constant right)
     {
         ResolvedFunction function = PLANNER_CONTEXT.getMetadata().resolveOperator(CHAR_VARCHAR_COERCION, operator, ImmutableList.of(leftType, right.type()));
