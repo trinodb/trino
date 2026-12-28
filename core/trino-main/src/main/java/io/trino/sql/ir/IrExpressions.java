@@ -573,14 +573,13 @@ public final class IrExpressions
         return switch (divisor.type()) {
             case TinyintType _, SmallintType _, IntegerType _, BigintType _ -> !modulo && (long) value == -1; // the minimum value has no positive counterpart
             case DecimalType divisorType -> {
+                if (modulo) {
+                    yield false;
+                }
                 DecimalType dividendType = (DecimalType) function.signature().getArgumentType(0);
                 BigInteger unscaledDivisor = divisorType.isShort() ? BigInteger.valueOf((long) value) : ((Int128) value).toBigInteger();
                 BigDecimal maxDividend = new BigDecimal(BigInteger.TEN.pow(dividendType.getPrecision()).subtract(BigInteger.ONE), dividendType.getScale());
                 BigDecimal positiveDivisor = new BigDecimal(unscaledDivisor.abs(), divisorType.getScale());
-                if (modulo) {
-                    // The operator computes the integer quotient too, and fails when it has more than 128 bits
-                    yield maxDividend.divideToIntegralValue(positiveDivisor).toBigInteger().bitLength() > 128;
-                }
                 // The result precision is capped, so the quotient of a small divisor may have too many digits. The operator
                 // also fails for every dividend when it has to scale the dividend up by the maximum precision or more.
                 DecimalType resultType = (DecimalType) function.signature().getReturnType();

@@ -930,6 +930,22 @@ public class TestDecimalOperators
         assertThat(assertions.operator(MODULO, "CAST(-9 AS DECIMAL(38,0))", "CAST(-3 AS DECIMAL(38,0))"))
                 .isEqualTo(decimal("00000000000000000000000000000000000000", createDecimalType(38)));
 
+        // quotient exceeds 128 bits, remainder fits
+        assertThat(assertions.operator(MODULO, "CAST('10000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.01'"))
+                .isEqualTo(decimal("0.00", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('-10000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.01'"))
+                .isEqualTo(decimal("0.00", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('20000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.03'"))
+                .isEqualTo(decimal("0.02", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('-20000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.03'"))
+                .isEqualTo(decimal("-0.02", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('10000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.00000000000000000000000000000000000003'"))
+                .isEqualTo(decimal(".00000000000000000000000000000000000001", createDecimalType(38, 38)));
+
         // division by zero tests
         assertTrinoExceptionThrownBy(assertions.operator(MODULO, "DECIMAL '1'", "DECIMAL '0'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);

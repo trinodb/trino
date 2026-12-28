@@ -162,8 +162,8 @@ public class TestIrExpressions
         // 1 / 0.5 fits decimal(38, 6), but the 32 fractional digits of the divisor are more than the operator can rescale by
         assertThat(mayFailWithConstant(DIVIDE, createDecimalType(1, 0), new Constant(createDecimalType(32, 32), Int128.valueOf(TEN.pow(31).multiply(BigInteger.valueOf(5)))))).isTrue();
 
-        // The integer quotient of a decimal modulo must fit in 128 bits, which hold any 38 digits but not 40
-        assertThat(mayFailWithConstant(MODULO, createDecimalType(38, 0), new Constant(createDecimalType(2, 2), 1L))).isTrue();
+        // Decimal modulo by a non-zero constant never overflows, even when the integer quotient exceeds 128 bits
+        assertThat(mayFailWithConstant(MODULO, createDecimalType(38, 0), new Constant(createDecimalType(2, 2), 1L))).isFalse();
         assertThat(mayFailWithConstant(MODULO, createDecimalType(12, 2), new Constant(createDecimalType(2, 0), 10L))).isFalse();
 
         // A NUMBER quotient can be out of range, but a remainder only when the divisor is at least 10^16384
