@@ -19,6 +19,7 @@ import com.google.common.io.Closer;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.trino.annotation.NotThreadSafe;
@@ -69,12 +70,16 @@ public class FileSingleStreamSpiller
     private final SpillerStats spillerStats;
     private final SpillContext localSpillContext;
     private final LocalMemoryContext memoryContext;
+    private final long fileBufferBytes;
 
     private final ListeningExecutorService executor;
 
     private final AtomicBoolean writable = new AtomicBoolean(true);
     private final AtomicLong spilledPagesInMemorySize = new AtomicLong();
     private ListenableFuture<DataSize> spillInProgress = immediateFuture(DataSize.ofBytes(0L));
+
+    @GuardedBy("this")
+    private boolean closed;
 
     private final Runnable fileSystemErrorHandler;
 
@@ -98,6 +103,7 @@ public class FileSingleStreamSpiller
         this.spillerStats = requireNonNull(spillerStats, "spillerStats is null");
         this.localSpillContext = spillContext.newLocalSpillContext();
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
+        this.fileBufferBytes = (long) SpillFile.BUFFER_SIZE * spillPaths.size();
         // HACK!
         // The writePages() method is called in a separate thread pool and it's possible that
         // these spiller thread can run concurrently with the close() method.
@@ -106,11 +112,12 @@ public class FileSingleStreamSpiller
         // 2. Can close/delete the temp file(s) used for spilling, which doesn't have any visible side effects, but still not desirable.
         // To hack around the first issue we reserve the memory in the constructor and we release it in the close() method.
         // This means we start accounting for the memory before the spiller thread allocates it, and we release the memory reservation
-        // before/after the spiller thread allocates that memory -- -- whether before or after depends on whether writePages() is in the
-        // middle of execution when close() is called (note that this applies to both readPages() and writePages() methods).
-        // getSpilledPages() adds the deserializer buffers to this reservation as it reads, on the driver thread,
-        // so the race does not apply to them.
-        this.memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * spillPaths.size());
+        // before/after the spiller thread allocates that memory -- whether before or after depends on whether writePages() is in the
+        // middle of execution when close() is called (note that this applies to both getAllSpilledPages() and writePages()).
+        // getSpilledPages() reads on the driver thread, so it adds its deserializer buffers to this reservation directly.
+        // The serializer of writePages() and the deserializers of getAllSpilledPages() run on the spiller threads, so they
+        // are counted through updateSerdeRetainedBytes(), which drops updates once close() has released the reservation.
+        this.memoryContext.setBytes(fileBufferBytes);
         this.fileSystemErrorHandler = requireNonNull(fileSystemErrorHandler, "filesystemErrorHandler is null");
         try {
             ImmutableList.Builder<SpillFile> builder = ImmutableList.builderWithExpectedSize(spillPaths.size());
@@ -168,13 +175,13 @@ public class FileSingleStreamSpiller
                 {
                     Iterator<Page> iterator = iterators.get(fileIndex);
                     if (!iterator.hasNext()) {
-                        memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * fileCount);
+                        memoryContext.setBytes(fileBufferBytes);
                         checkAllIteratorsExhausted(iterators);
                         return endOfData();
                     }
 
                     Page page = iterator.next();
-                    memoryContext.setBytes((long) SpillFile.BUFFER_SIZE * fileCount + deserializer.getRetainedSizeInBytes());
+                    memoryContext.setBytes(fileBufferBytes + deserializer.getRetainedSizeInBytes());
                     fileIndex = (fileIndex + 1) % fileCount;
                     return page;
                 }
@@ -202,8 +209,18 @@ public class FileSingleStreamSpiller
             futures.add(executor.submit(() -> {
                 PageDeserializer deserializer = serdeFactory.createDeserializer(encryptionKey);
                 ImmutableList.Builder<Page> pages = ImmutableList.builder();
+                long reportedDeserializerBytes = 0;
                 try (Closer closer = Closer.create()) {
-                    readFilePages(deserializer, file, closer).forEachRemaining(pages::add);
+                    Iterator<Page> filePages = readFilePages(deserializer, file, closer);
+                    while (filePages.hasNext()) {
+                        pages.add(filePages.next());
+                        long deserializerBytes = deserializer.getRetainedSizeInBytes();
+                        updateSerdeRetainedBytes(deserializerBytes - reportedDeserializerBytes);
+                        reportedDeserializerBytes = deserializerBytes;
+                    }
+                }
+                finally {
+                    updateSerdeRetainedBytes(-reportedDeserializerBytes);
                 }
                 return pages.build();
             }));
@@ -243,6 +260,7 @@ public class FileSingleStreamSpiller
         PageSerializer serializer = serdeFactory.createSerializer(encryptionKey);
 
         long spilledPagesBytes = 0;
+        long reportedSerializerBytes = 0;
         int fileIndex = currentFileIndex;
         int fileCount = spillFiles.size();
 
@@ -252,6 +270,10 @@ public class FileSingleStreamSpiller
                 long pageSizeInBytes = page.getSizeInBytes();
                 Slice serialized = serializer.serialize(page);
                 long serializedPageSize = serialized.length();
+
+                long serializerBytes = serializer.getRetainedSizeInBytes();
+                updateSerdeRetainedBytes(serializerBytes - reportedSerializerBytes);
+                reportedSerializerBytes = serializerBytes;
 
                 spillFiles.get(fileIndex).writeBytes(serialized);
 
@@ -274,6 +296,9 @@ public class FileSingleStreamSpiller
             fileSystemErrorHandler.run();
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to spill pages", e);
         }
+        finally {
+            updateSerdeRetainedBytes(-reportedSerializerBytes);
+        }
 
         return DataSize.ofBytes(spilledPagesBytes);
     }
@@ -284,7 +309,7 @@ public class FileSingleStreamSpiller
         encryptionKey = Optional.empty();
 
         closer.register(localSpillContext);
-        closer.register(() -> memoryContext.setBytes(0));
+        closer.register(this::releaseMemory);
         try {
             closer.close();
         }
@@ -292,6 +317,27 @@ public class FileSingleStreamSpiller
             fileSystemErrorHandler.run();
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to close spiller", e);
         }
+    }
+
+    private void updateSerdeRetainedBytes(long delta)
+    {
+        if (delta == 0) {
+            return;
+        }
+        synchronized (this) {
+            if (!closed) {
+                memoryContext.addBytes(delta);
+            }
+        }
+    }
+
+    private synchronized void releaseMemory()
+    {
+        if (closed) {
+            return;
+        }
+        closed = true;
+        memoryContext.setBytes(0);
     }
 
     private void checkNoSpillInProgress()
