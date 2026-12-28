@@ -1038,6 +1038,214 @@ public class TestTrinoRestCatalog
         catalog.dropNamespace(SESSION, namespace);
     }
 
+    @Test
+    public void testCaseInsensitiveGetViewSkipsLoadViewOnMiss()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        String catalogName = "iceberg_rest";
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger listViewsCount = new AtomicInteger();
+        AtomicInteger loadViewCount = new AtomicInteger();
+
+        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(countingBackend(backend, "listViews", listViewsCount), "loadView", loadViewCount))
+                .build();
+        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
+
+        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = createNamespaceListingCache();
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.empty(), Optional.of(viewListingCache));
+
+        String schema = "view_miss_skip_load_test_" + randomNameSuffix();
+        catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+        try {
+            Schema tableSchema = new Schema(Types.NestedField.required(1, "c", Types.LongType.get()));
+            backend.buildTable(TableIdentifier.of(schema, "regular_table"), tableSchema).create();
+            ((ViewCatalog) backend).buildView(TableIdentifier.of(schema, "Existing_View"))
+                    .withSchema(tableSchema)
+                    .withQuery("trino", "SELECT BIGINT '1' AS c")
+                    .withDefaultNamespace(Namespace.of(schema))
+                    .withLocation(warehouseLocation.resolve("existing_view").toUri().toString())
+                    .create();
+
+            listViewsCount.set(0);
+            loadViewCount.set(0);
+
+            assertThat(catalog.getView(SESSION, new SchemaTableName(schema, "regular_table"))).isEmpty();
+            assertThat(listViewsCount.get())
+                    .as("listViews invocations when probing a regular table via getView")
+                    .isEqualTo(1);
+            assertThat(loadViewCount.get())
+                    .as("loadView invocations when probing a regular table via getView")
+                    .isEqualTo(0);
+
+            assertThat(catalog.getView(SESSION, new SchemaTableName(schema, "missing_view"))).isEmpty();
+            assertThat(loadViewCount.get())
+                    .as("loadView invocations when probing a non-existent view via getView")
+                    .isEqualTo(0);
+
+            assertThat(catalog.getView(SESSION, new SchemaTableName(schema, "existing_view"))).isPresent();
+            assertThat(loadViewCount.get())
+                    .as("loadView invocations when loading an existing mixed-case view")
+                    .isEqualTo(1);
+        }
+        finally {
+            backend.dropTable(TableIdentifier.of(schema, "regular_table"));
+            ((ViewCatalog) backend).dropView(TableIdentifier.of(schema, "Existing_View"));
+            catalog.dropNamespace(SESSION, schema);
+        }
+    }
+
+    @Test
+    public void testCaseSensitiveGetViewCallsLoadViewOnMiss()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        String catalogName = "iceberg_rest";
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger loadViewCount = new AtomicInteger();
+
+        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, "loadView", loadViewCount))
+                .build();
+        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
+
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+
+        String schema = "view_miss_case_sensitive_test_" + randomNameSuffix();
+        catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+        try {
+            loadViewCount.set(0);
+
+            assertThat(catalog.getView(SESSION, new SchemaTableName(schema, "missing_view"))).isEmpty();
+            assertThat(loadViewCount.get())
+                    .as("loadView invocations on missing view when case-insensitive matching is disabled")
+                    .isEqualTo(1);
+        }
+        finally {
+            catalog.dropNamespace(SESSION, schema);
+        }
+    }
+
+    @Test
+    public void testCaseInsensitiveGetViewFindsOutOfBandViewAfterMiss()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        String catalogName = "iceberg_rest";
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger loadViewCount = new AtomicInteger();
+
+        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, "loadView", loadViewCount))
+                .build();
+        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
+
+        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = createNamespaceListingCache();
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.empty(), Optional.of(viewListingCache));
+
+        String schema = "view_oob_after_miss_test_" + randomNameSuffix();
+        catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+        try {
+            Schema viewSchema = new Schema(Types.NestedField.required(1, "c", Types.LongType.get()));
+            loadViewCount.set(0);
+
+            // Miss via getView (getCached = false) must not hide a view created out-of-band.
+            assertThat(catalog.getView(SESSION, new SchemaTableName(schema, "out_of_band_uncached"))).isEmpty();
+            assertThat(loadViewCount.get()).isEqualTo(0);
+
+            ((ViewCatalog) backend).buildView(TableIdentifier.of(schema, "Out_Of_Band_Uncached"))
+                    .withSchema(viewSchema)
+                    .withQuery("trino", "SELECT BIGINT '1' AS c")
+                    .withDefaultNamespace(Namespace.of(schema))
+                    .withLocation(warehouseLocation.resolve("out_of_band_uncached").toUri().toString())
+                    .create();
+
+            assertThat(catalog.getView(SESSION, new SchemaTableName(schema, "out_of_band_uncached"))).isPresent();
+            assertThat(loadViewCount.get()).isEqualTo(1);
+
+            // Miss via getIcebergView(..., getCached = true) must not be cached in remoteTableMappingCache
+            // or hidden by the cached namespace view listing.
+            assertThat(catalog.getIcebergView(SESSION, new SchemaTableName(schema, "out_of_band_cached"), true)).isEmpty();
+            assertThat(loadViewCount.get()).isEqualTo(1);
+
+            ((ViewCatalog) backend).buildView(TableIdentifier.of(schema, "Out_Of_Band_Cached"))
+                    .withSchema(viewSchema)
+                    .withQuery("trino", "SELECT BIGINT '2' AS c")
+                    .withDefaultNamespace(Namespace.of(schema))
+                    .withLocation(warehouseLocation.resolve("out_of_band_cached").toUri().toString())
+                    .create();
+
+            assertThat(catalog.getIcebergView(SESSION, new SchemaTableName(schema, "out_of_band_cached"), true)).isPresent();
+            assertThat(loadViewCount.get()).isEqualTo(2);
+        }
+        finally {
+            for (String name : List.of("Out_Of_Band_Uncached", "Out_Of_Band_Cached")) {
+                ((ViewCatalog) backend).dropView(TableIdentifier.of(schema, name));
+            }
+            catalog.dropNamespace(SESSION, schema);
+        }
+    }
+
+    @Test
+    public void testCaseInsensitiveGetViewFailsOnDuplicateViewNames()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        String catalogName = "iceberg_rest";
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger loadViewCount = new AtomicInteger();
+
+        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, "loadView", loadViewCount))
+                .build();
+        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
+
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true);
+
+        String schema = "view_duplicate_case_test_" + randomNameSuffix();
+        catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+        try {
+            Schema viewSchema = new Schema(Types.NestedField.required(1, "c", Types.LongType.get()));
+            ((ViewCatalog) backend).buildView(TableIdentifier.of(schema, "Duplicate_View"))
+                    .withSchema(viewSchema)
+                    .withQuery("trino", "SELECT BIGINT '1' AS c")
+                    .withDefaultNamespace(Namespace.of(schema))
+                    .withLocation(warehouseLocation.resolve("duplicate_view_1").toUri().toString())
+                    .create();
+            ((ViewCatalog) backend).buildView(TableIdentifier.of(schema, "duplicate_view"))
+                    .withSchema(viewSchema)
+                    .withQuery("trino", "SELECT BIGINT '2' AS c")
+                    .withDefaultNamespace(Namespace.of(schema))
+                    .withLocation(warehouseLocation.resolve("duplicate_view_2").toUri().toString())
+                    .create();
+
+            loadViewCount.set(0);
+
+            assertTrinoExceptionThrownBy(() -> catalog.getView(SESSION, new SchemaTableName(schema, "duplicate_view")))
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("Duplicate view names");
+            assertTrinoExceptionThrownBy(() -> catalog.getIcebergView(SESSION, new SchemaTableName(schema, "duplicate_view"), true))
+                    .hasErrorCode(NOT_SUPPORTED)
+                    .hasMessageContaining("Duplicate view names");
+            assertThat(loadViewCount.get()).isEqualTo(0);
+        }
+        finally {
+            for (String name : List.of("Duplicate_View", "duplicate_view")) {
+                ((ViewCatalog) backend).dropView(TableIdentifier.of(schema, name));
+            }
+            catalog.dropNamespace(SESSION, schema);
+        }
+    }
+
     private static ConnectorViewDefinition viewDefinition(@Language("SQL") String sql, ViewColumn... columns)
     {
         return new ConnectorViewDefinition(

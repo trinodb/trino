@@ -952,10 +952,14 @@ public class TrinoRestCatalog
             return Optional.empty();
         }
 
+        Optional<TableIdentifier> remoteView = toRemoteViewIfExists(session, toIdentifier(viewName), getCached);
+        if (remoteView.isEmpty()) {
+            return Optional.empty();
+        }
+
         try {
             SessionContext sessionContext = convert(session);
-            TableIdentifier remoteView = toRemoteView(session, viewName, getCached);
-            return Optional.of(apiCallStats.measure("loadView", () -> restSessionCatalog.loadView(sessionContext, remoteView), NoSuchViewException.class));
+            return Optional.of(apiCallStats.measure("loadView", () -> restSessionCatalog.loadView(sessionContext, remoteView.get()), NoSuchViewException.class));
         }
         catch (NoSuchViewException e) {
             return Optional.empty();
