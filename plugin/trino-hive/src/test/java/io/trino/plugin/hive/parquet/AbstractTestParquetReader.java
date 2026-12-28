@@ -964,6 +964,20 @@ public abstract class AbstractTestParquetReader
         }
     }
 
+    @Test
+    public void testDecimalBinaryAsVarchar()
+            throws Exception
+    {
+        // Hive reads the decimal as a decimal and coerces its value to varchar, keeping the declared scale
+        MessageType parquetSchema = parseMessageType("message hive_decimal { optional BINARY test (DECIMAL(10, 2)); }");
+        tester.testRoundTrip(
+                new JavaHiveDecimalObjectInspector(new DecimalTypeInfo(10, 2)),
+                ImmutableList.of(HiveDecimal.create(1234L, 2), HiveDecimal.create(-150L, 2)),
+                ImmutableList.of("12.34", "-1.50"),
+                VARCHAR,
+                Optional.of(parquetSchema));
+    }
+
     enum DecimalInput
     {
         INT32 {

@@ -108,6 +108,15 @@ public class TestColumnReaderFactory
     }
 
     @Test
+    public void testDecimalAnnotatedBinaryIsNotReadAsBytes()
+    {
+        PrimitiveType decimalBinary = primitiveType(BINARY, decimalType(2, 10));
+        for (Type type : ImmutableList.of(VARCHAR, createVarcharType(10), createCharType(10), VARBINARY, JSON)) {
+            assertNotSupported(type, decimalBinary);
+        }
+    }
+
+    @Test
     public void testReadableColumnsAreSupported()
     {
         // the reader takes a stored integer as the bits of a real, a legacy behavior these pin

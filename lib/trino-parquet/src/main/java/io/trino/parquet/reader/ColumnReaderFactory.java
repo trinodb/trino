@@ -317,9 +317,9 @@ public final class ColumnReaderFactory
         if (type instanceof DecimalType decimalType && isIntegerOrDecimalPrimitive(primitiveType)) {
             return annotation instanceof DecimalLogicalTypeAnnotation || (decimalType.isShort() && primitiveType == INT32 && isIntegerAnnotation(annotation));
         }
-        // the bounded varchar, char, json and plain binary readers
+        // the bounded varchar, char, json and plain binary readers, which would hand back the two's complement bytes of a decimal as the value
         if ((type instanceof AbstractVariableWidthType || type.getBaseName().equals(JSON)) && primitiveType == BINARY) {
-            return true;
+            return !(annotation instanceof DecimalLogicalTypeAnnotation);
         }
         if ((VARBINARY.equals(type) || VARCHAR.equals(type)) && primitiveType == FIXED_LEN_BYTE_ARRAY) {
             return !(annotation instanceof DecimalLogicalTypeAnnotation);
