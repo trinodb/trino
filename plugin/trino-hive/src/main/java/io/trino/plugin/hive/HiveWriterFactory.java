@@ -439,7 +439,7 @@ public class HiveWriterFactory
 
         boolean useAcidSchema = isCreateTransactionalTable || (table != null && isFullAcidTable(table.getParameters()));
 
-        FileWriter hiveFileWriter = null;
+        FileWriter hiveFileWriter;
 
         if (transaction.isMerge()) {
             OrcFileWriterFactory orcFileWriterFactory = (OrcFileWriterFactory) fileWriterFactories.stream()
@@ -460,6 +460,7 @@ public class HiveWriterFactory
                     hiveRowtype.get());
         }
         else {
+            hiveFileWriter = null;
             for (HiveFileWriterFactory fileWriterFactory : fileWriterFactories) {
                 Optional<FileWriter> fileWriter = fileWriterFactory.createFileWriter(
                         path,
@@ -480,55 +481,55 @@ public class HiveWriterFactory
                     break;
                 }
             }
-        }
 
-        if (hiveFileWriter == null) {
-            throw new TrinoException(HIVE_UNSUPPORTED_FORMAT, "Writing not supported for " + outputStorageFormat);
-        }
-
-        if (!sortedBy.isEmpty()) {
-            Location tempFilePath;
-            if (sortedWritingTempStagingPathEnabled) {
-                String stagingPath = sortedWritingTempStagingPath.replace("${USER}", session.getIdentity().getUser());
-                Location tempPrefix = setSchemeToFileIfAbsent(Location.of(stagingPath));
-                tempFilePath = tempPrefix.appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
-            }
-            else {
-                tempFilePath = path.parentDirectory().appendPath(".tmp-sort." + path.fileName());
+            if (hiveFileWriter == null) {
+                throw new TrinoException(HIVE_UNSUPPORTED_FORMAT, "Writing not supported for " + outputStorageFormat);
             }
 
-            List<Type> types = dataColumns.stream()
-                    .map(column -> getType(column.hiveType(), typeManager, getTimestampPrecision(session)))
-                    .collect(toImmutableList());
-
-            Map<String, Integer> columnIndexes = new HashMap<>();
-            for (int i = 0; i < dataColumns.size(); i++) {
-                columnIndexes.put(dataColumns.get(i).name(), i);
-            }
-
-            List<Integer> sortFields = new ArrayList<>();
-            List<SortOrder> sortOrders = new ArrayList<>();
-            for (SortingColumn column : sortedBy) {
-                Integer index = columnIndexes.get(column.columnName());
-                if (index == null) {
-                    throw new TrinoException(HIVE_INVALID_METADATA, format("Sorting column '%s' does exist in table '%s.%s'", column.columnName(), schemaName, tableName));
+            if (!sortedBy.isEmpty()) {
+                Location tempFilePath;
+                if (sortedWritingTempStagingPathEnabled) {
+                    String stagingPath = sortedWritingTempStagingPath.replace("${USER}", session.getIdentity().getUser());
+                    Location tempPrefix = setSchemeToFileIfAbsent(Location.of(stagingPath));
+                    tempFilePath = tempPrefix.appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
                 }
-                sortFields.add(index);
-                sortOrders.add(column.order().getSortOrder());
-            }
+                else {
+                    tempFilePath = path.parentDirectory().appendPath(".tmp-sort." + path.fileName());
+                }
 
-            hiveFileWriter = new SortingFileWriter(
-                    fileSystem,
-                    tempFilePath,
-                    hiveFileWriter,
-                    sortBufferSize,
-                    maxOpenSortFiles,
-                    types,
-                    sortFields,
-                    sortOrders,
-                    pageSorter,
-                    typeManager.getTypeOperators(),
-                    ImmutableList.of());
+                List<Type> types = dataColumns.stream()
+                        .map(column -> getType(column.hiveType(), typeManager, getTimestampPrecision(session)))
+                        .collect(toImmutableList());
+
+                Map<String, Integer> columnIndexes = new HashMap<>();
+                for (int i = 0; i < dataColumns.size(); i++) {
+                    columnIndexes.put(dataColumns.get(i).name(), i);
+                }
+
+                List<Integer> sortFields = new ArrayList<>();
+                List<SortOrder> sortOrders = new ArrayList<>();
+                for (SortingColumn column : sortedBy) {
+                    Integer index = columnIndexes.get(column.columnName());
+                    if (index == null) {
+                        throw new TrinoException(HIVE_INVALID_METADATA, format("Sorting column '%s' does not exist in table '%s.%s'", column.columnName(), schemaName, tableName));
+                    }
+                    sortFields.add(index);
+                    sortOrders.add(column.order().getSortOrder());
+                }
+
+                hiveFileWriter = new SortingFileWriter(
+                        fileSystem,
+                        tempFilePath,
+                        hiveFileWriter,
+                        sortBufferSize,
+                        maxOpenSortFiles,
+                        types,
+                        sortFields,
+                        sortOrders,
+                        pageSorter,
+                        typeManager.getTypeOperators(),
+                        ImmutableList.of());
+            }
         }
 
         return new HiveWriter(
