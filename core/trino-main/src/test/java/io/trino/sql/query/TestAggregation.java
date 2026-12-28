@@ -68,6 +68,30 @@ public class TestAggregation
     }
 
     @Test
+    void testDecimalAverageWithMinInt128Sum()
+    {
+        // Two values of -2^126 sum to exactly -2^127 (Int128.MIN_VALUE) without overflowing the accumulator
+        assertThat(assertions.query(
+                """
+                SELECT avg(x)
+                FROM (VALUES
+                    CAST('-85070591730234615865843651857942052864' AS DECIMAL(38,0)),
+                    CAST('-85070591730234615865843651857942052864' AS DECIMAL(38,0))) t(x)
+                """))
+                .matches("VALUES CAST('-85070591730234615865843651857942052864' AS DECIMAL(38,0))");
+
+        assertThat(assertions.query(
+                """
+                SELECT avg(x)
+                FROM (VALUES
+                    CAST('-85070591730234615865843651857942052864' AS DECIMAL(38,0)),
+                    CAST('-85070591730234615865843651857942052864' AS DECIMAL(38,0)),
+                    CAST('0' AS DECIMAL(38,0))) t(x)
+                """))
+                .matches("VALUES CAST('-56713727820156410577229101238628035243' AS DECIMAL(38,0))");
+    }
+
+    @Test
     public void testQuantifiedComparison()
     {
         assertThat(assertions.query("SELECT v > ALL (VALUES 1) FROM (VALUES (1, 1), (1, 2)) t(k, v) GROUP BY k"))

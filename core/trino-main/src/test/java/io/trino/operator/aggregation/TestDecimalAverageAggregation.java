@@ -66,6 +66,21 @@ public class TestDecimalAverageAggregation
     }
 
     @Test
+    void testMinInt128SumWithoutOverflow()
+    {
+        LongDecimalWithOverflowAndLongState state = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
+
+        addToState(state, TWO.pow(126).negate());
+        addToState(state, TWO.pow(126).negate());
+
+        assertThat(state.getLong()).isEqualTo(2);
+        assertThat(state.getOverflow()).isEqualTo(0);
+        assertThat(getDecimal(state)).isEqualTo(Int128.MIN_VALUE);
+
+        assertAverageEquals(state, TWO.pow(126).negate());
+    }
+
+    @Test
     public void testUnderflow()
     {
         LongDecimalWithOverflowAndLongState state = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
