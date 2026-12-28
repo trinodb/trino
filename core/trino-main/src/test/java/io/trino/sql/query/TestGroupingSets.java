@@ -85,6 +85,26 @@ public class TestGroupingSets
     }
 
     @Test
+    public void testEmptyGroupingSetWithLimitOverEmptyInput()
+    {
+        assertThat(assertions.query("" +
+                "SELECT a " +
+                "FROM (VALUES 1) t(a) " +
+                "WHERE a > 5 " +
+                "GROUP BY ROLLUP (a) " +
+                "LIMIT 10"))
+                .matches("VALUES CAST(NULL AS integer)");
+
+        assertThat(assertions.query("" +
+                "SELECT 1 " +
+                "FROM (VALUES 1) t(a) " +
+                "WHERE a > 5 " +
+                "GROUP BY GROUPING SETS ((), ()) " +
+                "LIMIT 10"))
+                .matches("VALUES 1, 1");
+    }
+
+    @Test
     public void testComplexCube()
     {
         assertThat(assertions.query(
