@@ -613,6 +613,8 @@ jobs:
         with:
           pull_request_number: ${{ github.event.client_payload.pull_request.number }}
           github_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Test build-matrix script
+        run: python3 .github/bin/build-matrix-schedule-aware.py test
       - name: Maven validate
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
@@ -623,6 +625,15 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           EVENT_SCHEDULE: ${{ github.event.schedule }}
           PR_LABELS: ${{ toJson(github.event.pull_request.labels) }}
+          # Whether the secrets referenced by requires-any-secret in schedule-config.yml are available, not their values
+          AZURE_ABFS_FLAT_ACCESS_KEY: ${{ secrets.AZURE_ABFS_FLAT_ACCESS_KEY != '' && 'present' || '' }}
+          AZURE_ABFS_HIERARCHICAL_ACCESS_KEY: ${{ secrets.AZURE_ABFS_HIERARCHICAL_ACCESS_KEY != '' && 'present' || '' }}
+          AZURE_ABFS_OAUTH_CLIENT_SECRET: ${{ secrets.AZURE_ABFS_OAUTH_CLIENT_SECRET != '' && 'present' || '' }}
+          BIGQUERY_CREDENTIALS_KEY: ${{ secrets.BIGQUERY_CREDENTIALS_KEY != '' && 'present' || '' }}
+          GCP_CREDENTIALS_KEY: ${{ secrets.GCP_CREDENTIALS_KEY != '' && 'present' || '' }}
+          REDSHIFT_AWS_SECRET_ACCESS_KEY: ${{ secrets.REDSHIFT_AWS_SECRET_ACCESS_KEY != '' && 'present' || '' }}
+          SHEETS_CREDENTIALS_KEY: ${{ secrets.SHEETS_CREDENTIALS_KEY != '' && 'present' || '' }}
+          TRINO_AWS_SECRET_ACCESS_KEY: ${{ secrets.TRINO_AWS_SECRET_ACCESS_KEY != '' && 'present' || '' }}
         run: |
           # GIB doesn't run on master, so make sure the file always exist
           touch gib-impacted.log
