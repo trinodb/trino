@@ -33,7 +33,7 @@ public enum GlueMetastoreMethod
     DELETE_PARTITION(GlueMetastoreStats::getDeletePartition),
     DELETE_TABLE(GlueMetastoreStats::getDeleteTable),
     GET_COLUMN_STATISTICS_FOR_PARTITION(GlueMetastoreStats::getGetColumnStatisticsForPartition),
-    GET_COLUMN_STATISTICS_FOR_TABLE(GlueMetastoreStats::getDeleteColumnStatisticsForTable),
+    GET_COLUMN_STATISTICS_FOR_TABLE(GlueMetastoreStats::getGetColumnStatisticsForTable),
     GET_DATABASE(GlueMetastoreStats::getGetDatabase),
     GET_DATABASES(GlueMetastoreStats::getGetDatabases),
     GET_PARTITION(GlueMetastoreStats::getGetPartition),

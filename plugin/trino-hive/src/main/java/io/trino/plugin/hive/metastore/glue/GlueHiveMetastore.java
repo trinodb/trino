@@ -820,9 +820,12 @@ public class GlueHiveMetastore
         PartitionStatistics existingTableStats = new PartitionStatistics(getHiveBasicStatistics(table.getParameters()), existingColumnStatistics);
         PartitionStatistics updatedStatistics = mode.updatePartitionStatistics(existingTableStats, statisticsUpdate);
 
-        stats.getUpdateTable().call(() -> glueClient.updateTable(builder -> builder
-                .databaseName(databaseName)
-                .tableInput(toGlueTableInput(table.withParameters(updateStatisticsParameters(table.getParameters(), updatedStatistics.basicStatistics()))))));
+        Map<String, String> updatedParameters = updateStatisticsParameters(table.getParameters(), updatedStatistics.basicStatistics());
+        if (!updatedParameters.equals(table.getParameters())) {
+            stats.getUpdateTable().call(() -> glueClient.updateTable(builder -> builder
+                    .databaseName(databaseName)
+                    .tableInput(toGlueTableInput(table.withParameters(updatedParameters)))));
+        }
 
         Map<String, Column> columns = Stream.concat(table.getDataColumns().stream(), table.getPartitionColumns().stream())
                 .collect(toImmutableMap(Column::getName, identity()));
@@ -1117,9 +1120,9 @@ public class GlueHiveMetastore
 
         // statistics are created after partitions because it is not clear if ordering matters in Glue
         var createStatisticsTasks = partitionsWithStatistics.stream()
-                .filter(partitionWithStatistics -> partitionWithStatistics.getStatistics() != PartitionStatistics.empty())
+                .filter(partitionWithStatistics -> !partitionWithStatistics.getStatistics().columnStatistics().isEmpty())
                 .map(partitionWithStatistics -> createUpdatePartitionStatisticsTasks(
-                        StatisticsUpdateMode.OVERWRITE_ALL,
+                        StatisticsUpdateMode.OVERWRITE_SOME_COLUMNS,
                         partitionWithStatistics.getPartition(),
                         partitionWithStatistics.getStatistics().columnStatistics()))
                 .flatMap(Collection::stream)
