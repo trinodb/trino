@@ -2309,7 +2309,7 @@ public abstract class AbstractTestJoinQueries
                     SELECT 'abc' AS col1a, 500 AS col1b FROM lineitem LIMIT 1
                   ) table1
                   JOIN (
-                    SELECT 'abc' AS col2a FROM lineitem LIMIT 1000000
+                    SELECT 'abc' AS col2a, orderkey, linenumber FROM lineitem LIMIT 1000
                   ) table2
                   ON table1.col1a = table2.col2a
                   WHERE rand() * 1000 > table1.col1b
@@ -2319,7 +2319,7 @@ public abstract class AbstractTestJoinQueries
         assertThat(row.getFieldCount()).isEqualTo(1);
         long count = (Long) row.getField(0);
         // Technically non-deterministic unit test but has essentially a next to impossible chance of a false positive
-        assertThat(count > 0 && count < 1000000).isTrue();
+        assertThat(count).isGreaterThan(0).isLessThan(1000);
     }
 
     @Test
