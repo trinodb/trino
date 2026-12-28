@@ -481,17 +481,7 @@ public class SymbolMapper
 
     public OrderingScheme map(OrderingScheme orderingScheme)
     {
-        ImmutableList.Builder<Symbol> newSymbols = ImmutableList.builder();
-        ImmutableMap.Builder<Symbol, SortOrder> newOrderings = ImmutableMap.builder();
-        Set<Symbol> added = new HashSet<>(orderingScheme.orderBy().size());
-        for (Symbol symbol : orderingScheme.orderBy()) {
-            Symbol canonical = map(symbol);
-            if (added.add(canonical)) {
-                newSymbols.add(canonical);
-                newOrderings.put(canonical, orderingScheme.ordering(symbol));
-            }
-        }
-        return new OrderingScheme(newSymbols.build(), newOrderings.buildOrThrow());
+        return map(orderingScheme, 0).orderingScheme();
     }
 
     public DistinctLimitNode map(DistinctLimitNode node, PlanNode source)
@@ -557,16 +547,7 @@ public class SymbolMapper
 
     public MergeWriterNode map(MergeWriterNode node, PlanNode source)
     {
-        // Intentionally does not use mapAndDistinct on columns as that would remove columns
-        List<Symbol> newOutputs = map(node.getOutputSymbols());
-
-        return new MergeWriterNode(
-                node.getId(),
-                source,
-                node.getTarget(),
-                map(node.getProjectedSymbols()),
-                node.getPartitioningScheme().map(partitioningScheme -> map(partitioningScheme, source.getOutputSymbols())),
-                newOutputs);
+        return map(node, source, node.getId());
     }
 
     public MergeWriterNode map(MergeWriterNode node, PlanNode source, PlanNodeId newId)
