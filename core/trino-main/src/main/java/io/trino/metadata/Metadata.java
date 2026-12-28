@@ -590,6 +590,8 @@ public interface Metadata
             Map<String, ColumnHandle> rightAssignments,
             JoinStatistics statistics);
 
+    Optional<TableHandle> applyUnionAll(Session session, List<TableHandle> tables, List<List<ConnectorExpression>> projections, List<Map<String, ColumnHandle>> assignments, List<String> outputNames);
+
     Optional<TopNApplicationResult<TableHandle>> applyTopN(
             Session session,
             TableHandle handle,

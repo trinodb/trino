@@ -1670,6 +1670,22 @@ public interface ConnectorMetadata
     }
 
     /**
+     * Replace all inputs with one scan preserving duplicates. Each branch projects the supplied connector expressions
+     * in output order. All inputs use the same catalog and transaction. The returned handle must expose the requested output names
+     * through getColumnHandles, with exactly the corresponding Trino types. Decline if any
+     * branch cannot be evaluated exactly, including its existing constraints and limits.
+     */
+    default Optional<ConnectorTableHandle> applyUnionAll(
+            ConnectorSession session,
+            List<ConnectorTableHandle> tables,
+            List<List<ConnectorExpression>> projections,
+            List<Map<String, ColumnHandle>> assignments,
+            List<String> outputNames)
+    {
+        return Optional.empty();
+    }
+
+    /**
      * Attempt to push down the TopN into the table scan.
      * <p>
      * Connectors can indicate whether they don't support topN pushdown or that the action had no effect

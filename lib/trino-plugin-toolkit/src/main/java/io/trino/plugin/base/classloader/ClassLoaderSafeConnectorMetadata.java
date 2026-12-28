@@ -1158,6 +1158,19 @@ public class ClassLoaderSafeConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> applyUnionAll(
+            ConnectorSession session,
+            List<ConnectorTableHandle> tables,
+            List<List<ConnectorExpression>> projections,
+            List<Map<String, ColumnHandle>> assignments,
+            List<String> outputNames)
+    {
+        try (ThreadContextClassLoader _ = new ThreadContextClassLoader(classLoader)) {
+            return delegate.applyUnionAll(session, tables, projections, assignments, outputNames);
+        }
+    }
+
+    @Override
     public Optional<TopNApplicationResult<ConnectorTableHandle>> applyTopN(
             ConnectorSession session,
             ConnectorTableHandle table,
