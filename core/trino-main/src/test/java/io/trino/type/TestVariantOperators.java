@@ -1497,6 +1497,9 @@ class TestVariantOperators
     @Test
     void testVariantToRowCast()
     {
+        assertCastFromVariant(Variant.NULL_VALUE, "ROW(a INTEGER)", null);
+        assertCastFromVariant(Variant.NULL_VALUE, "MAP(VARCHAR, INTEGER)", null);
+
         // Field names match the lowercase form of the variant field name, and unknown fields are ignored
         Variant object = Variant.ofObject(Map.of(
                 utf8Slice("Name"), Variant.ofString("alice"),

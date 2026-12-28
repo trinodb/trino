@@ -92,6 +92,10 @@ public class VariantToRowCast
     @UsedByGeneratedCode
     public static SqlRow toRow(RowType rowType, BlockBuilderAppender rowAppender, ConnectorSession connectorSession, Variant variant)
     {
+        if (variant.isNull()) {
+            return null;
+        }
+
         BlockBuilder blockBuilder = rowType.createBlockBuilder(null, 1);
         rowAppender.append(variant, blockBuilder);
         Block block = blockBuilder.build();
