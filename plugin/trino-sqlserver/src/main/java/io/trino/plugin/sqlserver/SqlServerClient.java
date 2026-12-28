@@ -138,7 +138,6 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.collect.MoreCollectors.toOptional;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.plugin.jdbc.CaseSensitivity.CASE_INSENSITIVE;
@@ -869,21 +868,14 @@ public class SqlServerClient
             String tableName = remoteTableName.getTableName();
 
             StatisticsDao statisticsDao = new StatisticsDao(handle);
-            Long tableObjectId = statisticsDao.getTableObjectId(catalog, schema, tableName);
-            if (tableObjectId == null) {
-                // Table not found
+            Optional<TableRowCount> tableRowCount = statisticsDao.getTableRowCount(catalog, schema, tableName);
+            if (tableRowCount.isEmpty() || tableRowCount.get().rowCount() == 0) {
+                // Table not found, disappeared, non-indexed view, or empty
                 return TableStatistics.empty();
             }
 
-            Long rowCount = statisticsDao.getRowCount(tableObjectId);
-            if (rowCount == null) {
-                // Table disappeared
-                return TableStatistics.empty();
-            }
-
-            if (rowCount == 0) {
-                return TableStatistics.empty();
-            }
+            long tableObjectId = tableRowCount.get().objectId();
+            long rowCount = tableRowCount.get().rowCount();
 
             TableStatistics.Builder tableStatistics = TableStatistics.builder();
             tableStatistics.setRowCount(Estimate.of(rowCount));
@@ -959,18 +951,17 @@ public class SqlServerClient
         }
     }
 
-    private static Map<String, String> getColumnNameToStatisticsName(JdbcTableHandle table, StatisticsDao statisticsDao, Long tableObjectId)
+    private static Map<String, String> getColumnNameToStatisticsName(JdbcTableHandle table, StatisticsDao statisticsDao, long tableObjectId)
     {
-        List<String> singleColumnStatistics = statisticsDao.getSingleColumnStatistics(tableObjectId);
-
         Map<String, String> columnNameToStatisticsName = new HashMap<>();
-        for (String statisticName : singleColumnStatistics) {
-            String columnName = statisticsDao.getSingleColumnStatisticsColumnName(tableObjectId, statisticName);
-            if (columnName == null) {
+        for (SingleColumnStatistic statistic : statisticsDao.getSingleColumnStatistics(tableObjectId)) {
+            if (statistic.columnName().isEmpty()) {
                 // Table or statistics disappeared
                 continue;
             }
 
+            String columnName = statistic.columnName().get();
+            String statisticName = statistic.statisticName();
             if (columnNameToStatisticsName.putIfAbsent(columnName, statisticName) != null) {
                 log.debug("Multiple statistics for %s in %s: %s and %s", columnName, table, columnNameToStatisticsName.get(columnName), statisticName);
             }
@@ -1445,60 +1436,58 @@ public class SqlServerClient
     {
         private final Handle handle;
 
-        public StatisticsDao(Handle handle)
+        StatisticsDao(Handle handle)
         {
             this.handle = requireNonNull(handle, "handle is null");
         }
 
-        Long getTableObjectId(String catalog, String schema, String tableName)
+        Optional<TableRowCount> getTableRowCount(String catalog, String schema, String tableName)
         {
-            return handle.createQuery("SELECT object_id(:table)")
+            // index_id: 0 = heap, 1 = clustered index, 2 or greater = non-clustered index
+            return handle.createQuery(
+                            """
+                            SELECT p.object_id, sum(p.rows) AS row_count
+                            FROM (SELECT object_id(:table) AS object_id) AS t
+                            JOIN sys.partitions AS p ON p.object_id = t.object_id
+                            WHERE p.index_id IN (0, 1)
+                            GROUP BY p.object_id
+                            """)
                     .bind("table", format("%s.%s.%s", catalog, schema, tableName))
-                    .mapTo(Long.class)
-                    .one();
+                    .map((resultSet, _) -> new TableRowCount(
+                            resultSet.getLong("object_id"),
+                            resultSet.getLong("row_count")))
+                    .findOne();
         }
 
-        Long getRowCount(long tableObjectId)
+        List<SingleColumnStatistic> getSingleColumnStatistics(long tableObjectId)
         {
-            return handle.createQuery("" +
-                            "SELECT sum(rows) row_count " +
-                            "FROM sys.partitions " +
-                            "WHERE object_id = :object_id " +
-                            "AND index_id IN (0, 1)") // 0 = heap, 1 = clustered index, 2 or greater = non-clustered index
+            return handle.createQuery(
+                            """
+                            SELECT s.name AS statistics_name, min(c.name) AS column_name
+                            FROM sys.stats AS s
+                            JOIN sys.stats_columns AS sc ON s.object_id = sc.object_id AND s.stats_id = sc.stats_id
+                            LEFT JOIN sys.columns AS c ON sc.object_id = c.object_id AND c.column_id = sc.column_id
+                            WHERE s.object_id = :object_id
+                            GROUP BY s.stats_id, s.name
+                            HAVING count(*) = 1
+                            ORDER BY s.name
+                            """)
                     .bind("object_id", tableObjectId)
-                    .mapTo(Long.class)
-                    .one();
-        }
-
-        List<String> getSingleColumnStatistics(long tableObjectId)
-        {
-            return handle.createQuery("" +
-                            "SELECT s.name " +
-                            "FROM sys.stats AS s " +
-                            "JOIN sys.stats_columns AS sc ON s.object_id = sc.object_id AND s.stats_id = sc.stats_id " +
-                            "WHERE s.object_id = :object_id " +
-                            "GROUP BY s.name " +
-                            "HAVING count(*) = 1 " +
-                            "ORDER BY s.name")
-                    .bind("object_id", tableObjectId)
-                    .mapTo(String.class)
+                    .map((resultSet, _) -> new SingleColumnStatistic(
+                            resultSet.getString("statistics_name"),
+                            Optional.ofNullable(resultSet.getString("column_name"))))
                     .list();
         }
+    }
 
-        String getSingleColumnStatisticsColumnName(long tableObjectId, String statisticsName)
+    private record TableRowCount(long objectId, long rowCount) {}
+
+    private record SingleColumnStatistic(String statisticName, Optional<String> columnName)
+    {
+        private SingleColumnStatistic
         {
-            return handle.createQuery("" +
-                            "SELECT c.name " +
-                            "FROM sys.stats AS s " +
-                            "JOIN sys.stats_columns AS sc ON s.object_id = sc.object_id AND s.stats_id = sc.stats_id " +
-                            "JOIN sys.columns AS c ON sc.object_id = c.object_id AND c.column_id = sc.column_id " +
-                            "WHERE s.object_id = :object_id " +
-                            "AND s.name = :statistics_name")
-                    .bind("object_id", tableObjectId)
-                    .bind("statistics_name", statisticsName)
-                    .mapTo(String.class)
-                    .collect(toOptional()) // verify there is no more than 1 column name returned
-                    .orElse(null);
+            requireNonNull(statisticName, "statisticName is null");
+            requireNonNull(columnName, "columnName is null");
         }
     }
 }
