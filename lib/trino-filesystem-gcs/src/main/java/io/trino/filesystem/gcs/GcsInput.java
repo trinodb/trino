@@ -17,22 +17,19 @@ import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
-import com.google.cloud.storage.Storage.BlobGetOption;
-import com.google.cloud.storage.StorageException;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.encryption.EncryptionKey;
 
 import java.io.EOFException;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-import static io.trino.filesystem.gcs.GcsUtils.encodedKey;
+import static io.trino.filesystem.gcs.GcsUtils.blobGetOptions;
 import static io.trino.filesystem.gcs.GcsUtils.getBlobOrThrow;
 import static io.trino.filesystem.gcs.GcsUtils.getReadChannel;
-import static io.trino.filesystem.gcs.GcsUtils.handleGcsException;
+import static io.trino.filesystem.gcs.GcsUtils.handleReadException;
 import static java.lang.Math.addExact;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -76,7 +73,7 @@ final class GcsInput
             }
         }
         catch (IOException | RuntimeException e) {
-            throw handleReadException(e);
+            throw handleReadException(e, location);
         }
     }
 
@@ -94,7 +91,7 @@ final class GcsInput
             return readNBytes(readChannel, buffer, bufferOffset, bufferLength);
         }
         catch (IOException | RuntimeException e) {
-            throw handleReadException(e);
+            throw handleReadException(e, location);
         }
     }
 
@@ -103,9 +100,9 @@ final class GcsInput
     {
         OptionalLong limit = readLimit(position, bufferLength, length);
         if (length.isPresent() && position < length.orElseThrow()) {
-            return getReadChannel(storage, BlobId.of(location.bucket(), location.path()), location, length.orElseThrow(), position, bufferLength, limit, key);
+            return getReadChannel(storage, BlobId.of(location.bucket(), location.path()), position, bufferLength, limit, key);
         }
-        Blob blob = getBlobOrThrow(storage, location, blobGetOptions());
+        Blob blob = getBlobOrThrow(storage, location, blobGetOptions(key));
         return getReadChannel(blob, location, position, bufferLength, limit, key);
     }
 
@@ -115,28 +112,9 @@ final class GcsInput
         if (length.isPresent() && length.orElseThrow() > 0) {
             return openReadChannel(max(0, length.orElseThrow() - bufferLength), bufferLength);
         }
-        Blob blob = getBlobOrThrow(storage, location, blobGetOptions());
+        Blob blob = getBlobOrThrow(storage, location, blobGetOptions(key));
         long offset = max(0, length.orElse(blob.getSize()) - bufferLength);
         return getReadChannel(blob, location, offset, bufferLength, readLimit(offset, bufferLength, OptionalLong.of(blob.getSize())), key);
-    }
-
-    private IOException handleReadException(Exception exception)
-            throws IOException
-    {
-        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
-            if (cause instanceof StorageException storageException) {
-                if (storageException.getCode() == 404) {
-                    FileNotFoundException fileNotFoundException = new FileNotFoundException("File %s not found".formatted(location));
-                    fileNotFoundException.initCause(exception);
-                    return fileNotFoundException;
-                }
-                return handleGcsException(storageException, "reading file", location);
-            }
-        }
-        if (exception instanceof IOException ioException) {
-            return ioException;
-        }
-        return handleGcsException((RuntimeException) exception, "reading file", location);
     }
 
     private void ensureOpen()
@@ -172,13 +150,6 @@ final class GcsInput
             readSize += bytesRead;
         }
         return readSize;
-    }
-
-    private BlobGetOption[] blobGetOptions()
-    {
-        return key
-                .map(encryption -> new BlobGetOption[] {BlobGetOption.decryptionKey(encodedKey(encryption))})
-                .orElseGet(() -> new BlobGetOption[0]);
     }
 
     private static OptionalLong readLimit(long position, int length, OptionalLong fileSize)
