@@ -467,6 +467,12 @@ public class SqlServerClient
     }
 
     @Override
+    public List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema)
+    {
+        return retryOnDeadlock(() -> super.getAllTableHandles(session, schema), "error when getting all table handles for '%s'".formatted(schema));
+    }
+
+    @Override
     public Iterator<RelationColumnsMetadata> getAllTableColumns(ConnectorSession session, Optional<String> schema)
     {
         return retryOnDeadlock(() -> super.getAllTableColumns(session, schema), "error when getting all table columns for '%s'".formatted(schema));

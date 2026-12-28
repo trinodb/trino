@@ -15,6 +15,7 @@ package io.trino.plugin.jdbc;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -57,7 +58,6 @@ import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.RowChangeParadigm;
 import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.SortItem;
 import io.trino.spi.connector.SystemTable;
 import io.trino.spi.connector.TableFunctionApplicationResult;
@@ -100,8 +100,10 @@ import static com.google.common.base.Splitter.fixedLength;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableListMultimap.toImmutableListMultimap;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Streams.stream;
 import static io.trino.plugin.base.expression.ConnectorExpressions.and;
 import static io.trino.plugin.base.expression.ConnectorExpressions.extractConjuncts;
@@ -1134,26 +1136,6 @@ public class DefaultJdbcMetadata
         return columnHandles.buildOrThrow();
     }
 
-    @Override
-    public Map<SchemaTableName, List<ColumnMetadata>> listTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
-    {
-        ImmutableMap.Builder<SchemaTableName, List<ColumnMetadata>> columns = ImmutableMap.builder();
-        List<SchemaTableName> tables = prefix.toOptionalSchemaTableName()
-                .<List<SchemaTableName>>map(ImmutableList::of)
-                .orElseGet(() -> listTables(session, prefix.getSchema()));
-        for (SchemaTableName tableName : tables) {
-            try {
-                jdbcClient.getTableHandle(session, tableName)
-                        .ifPresent(tableHandle -> columns.put(tableName, getColumnMetadata(session, tableHandle)));
-            }
-            catch (TableNotFoundException | AccessDeniedException e) {
-                // table disappeared during listing operation or user is not allowed to access it
-                // these exceptions are ignored because listTableColumns is used for metadata queries (SELECT FROM information_schema)
-            }
-        }
-        return columns.buildOrThrow();
-    }
-
     public List<ColumnMetadata> getColumnMetadata(ConnectorSession session, JdbcTableHandle tableHandle)
     {
         return getColumnHandles(session, tableHandle).values()
@@ -1167,13 +1149,36 @@ public class DefaultJdbcMetadata
     public Iterator<RelationColumnsMetadata> streamRelationColumns(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
         if (!isBulkListColumns(session)) {
-            return JdbcMetadata.super.streamRelationColumns(session, schemaName, relationFilter);
+            return streamRelationColumnsPerTable(session, schemaName, relationFilter);
         }
         Map<SchemaTableName, RelationColumnsMetadata> resultsByName = stream(jdbcClient.getAllTableColumns(session, schemaName))
                 .collect(toImmutableMap(RelationColumnsMetadata::name, identity()));
         return relationFilter.apply(resultsByName.keySet()).stream()
                 .map(resultsByName::get)
                 .iterator();
+    }
+
+    private Iterator<RelationColumnsMetadata> streamRelationColumnsPerTable(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        ImmutableListMultimap<SchemaTableName, JdbcTableHandle> handlesByName = jdbcClient.getAllTableHandles(session, schemaName).stream()
+                .collect(toImmutableListMultimap(
+                        handle -> handle.getRequiredNamedRelation().getSchemaTableName(),
+                        identity()));
+        ImmutableList.Builder<RelationColumnsMetadata> results = ImmutableList.builder();
+        for (SchemaTableName tableName : relationFilter.apply(handlesByName.keySet())) {
+            List<JdbcTableHandle> handles = handlesByName.get(tableName);
+            if (handles.size() > 1) {
+                throw new TrinoException(NOT_SUPPORTED, "Multiple tables matched: " + tableName);
+            }
+            try {
+                results.add(RelationColumnsMetadata.forTable(tableName, getColumnMetadata(session, getOnlyElement(handles))));
+            }
+            catch (TableNotFoundException | AccessDeniedException _) {
+                // table disappeared during listing operation or user is not allowed to access it
+                // these exceptions are ignored because streamRelationColumns is used for metadata queries (SELECT FROM information_schema)
+            }
+        }
+        return results.build().iterator();
     }
 
     @Override

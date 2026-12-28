@@ -206,6 +206,12 @@ public class DruidJdbcClient
         return ImmutableSet.of(DRUID_SCHEMA);
     }
 
+    @Override
+    protected boolean filterRemoteSchema(String schemaName)
+    {
+        return DRUID_SCHEMA.equals(schemaName);
+    }
+
     // Overridden to filter out tables that don't match schemaTableName
     @Override
     public Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName schemaTableName)

@@ -89,6 +89,12 @@ public abstract class ForwardingJdbcClient
     }
 
     @Override
+    public List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema)
+    {
+        return delegate().getAllTableHandles(session, schema);
+    }
+
+    @Override
     public Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName schemaTableName)
     {
         return delegate().getTableHandle(session, schemaTableName);

@@ -69,6 +69,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
 
 import static com.google.common.base.Throwables.throwIfInstanceOf;
+import static com.google.common.collect.Comparators.min;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.cache.CacheUtils.invalidateAllIf;
@@ -89,6 +90,7 @@ public class CachingJdbcClient
 
     private final Cache<IdentityCacheKey, Set<String>> schemaNamesCache;
     private final Cache<TableListingCacheKey, List<SchemaTableName>> tableNamesCache;
+    private final Cache<TableListingCacheKey, List<JdbcTableHandle>> allTableHandlesCache;
     private final Cache<TableHandlesByNameCacheKey, Optional<JdbcTableHandle>> tableHandlesByNameCache;
     private final Cache<TableHandlesByQueryCacheKey, JdbcTableHandle> tableHandlesByQueryCache;
     private final Cache<ProcedureHandlesByQueryCacheKey, JdbcProcedureHandle> procedureHandlesByQueryCache;
@@ -137,6 +139,7 @@ public class CachingJdbcClient
 
         schemaNamesCache = buildCache(ticker, cacheMaximumSize, schemaNamesCachingTtl);
         tableNamesCache = buildCache(ticker, cacheMaximumSize, tableNamesCachingTtl);
+        allTableHandlesCache = buildCache(ticker, cacheMaximumSize, min(metadataCachingTtl, tableNamesCachingTtl));
         tableHandlesByNameCache = buildCache(ticker, cacheMaximumSize, metadataCachingTtl);
         tableHandlesByQueryCache = buildCache(ticker, cacheMaximumSize, metadataCachingTtl);
         procedureHandlesByQueryCache = buildCache(ticker, cacheMaximumSize, metadataCachingTtl);
@@ -176,6 +179,13 @@ public class CachingJdbcClient
     {
         TableListingCacheKey key = new TableListingCacheKey(getIdentityKey(session), schema);
         return get(tableNamesCache, key, () -> delegate.getTableNames(session, schema));
+    }
+
+    @Override
+    public List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema)
+    {
+        TableListingCacheKey key = new TableListingCacheKey(getIdentityKey(session), schema);
+        return get(allTableHandlesCache, key, () -> delegate.getAllTableHandles(session, schema));
     }
 
     @Override
@@ -697,6 +707,7 @@ public class CachingJdbcClient
     {
         schemaNamesCache.invalidateAll();
         tableNamesCache.invalidateAll();
+        allTableHandlesCache.invalidateAll();
         tableHandlesByNameCache.invalidateAll();
         tableHandlesByQueryCache.invalidateAll();
         columnsCache.invalidateAll();
@@ -731,8 +742,9 @@ public class CachingJdbcClient
         invalidateColumnsCache(schemaTableName);
         invalidateAllIf(tableHandlesByNameCache, key -> key.tableName.equals(schemaTableName));
         tableHandlesByQueryCache.invalidateAll();
-        invalidateAllIf(tableNamesCache, key -> key.schemaName.equals(Optional.of(schemaTableName.getSchemaName())));
-        invalidateAllIf(tableCommentsCache, key -> key.schemaName.equals(Optional.of(schemaTableName.getSchemaName())));
+        invalidateAllIf(tableNamesCache, key -> key.matchesSchema(schemaTableName.getSchemaName()));
+        invalidateAllIf(allTableHandlesCache, key -> key.matchesSchema(schemaTableName.getSchemaName()));
+        invalidateAllIf(tableCommentsCache, key -> key.matchesSchema(schemaTableName.getSchemaName()));
         invalidateAllIf(statisticsCache, key -> key.mayReference(schemaTableName));
     }
 
@@ -751,6 +763,12 @@ public class CachingJdbcClient
     CacheStats getTableNamesCacheStats()
     {
         return tableNamesCache.stats();
+    }
+
+    @VisibleForTesting
+    CacheStats getAllTableHandlesCacheStats()
+    {
+        return allTableHandlesCache.stats();
     }
 
     @VisibleForTesting
@@ -827,6 +845,11 @@ public class CachingJdbcClient
             requireNonNull(identity, "identity is null");
             requireNonNull(schemaName, "schemaName is null");
         }
+
+        public boolean matchesSchema(String schema)
+        {
+            return schemaName.isEmpty() || schemaName.get().equals(schema);
+        }
     }
 
     private static <K, V> V get(Cache<K, V> cache, K key, Callable<V> loader)
@@ -856,6 +879,13 @@ public class CachingJdbcClient
     public CacheStatsMBean getTableNamesCache()
     {
         return new CacheStatsMBean(tableNamesCache);
+    }
+
+    @Managed
+    @Nested
+    public CacheStatsMBean getAllTableHandlesCache()
+    {
+        return new CacheStatsMBean(allTableHandlesCache);
     }
 
     @Managed
