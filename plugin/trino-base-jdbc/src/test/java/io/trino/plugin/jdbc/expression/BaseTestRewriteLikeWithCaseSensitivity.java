@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import io.trino.matching.Captures;
 import io.trino.matching.MatchCursor;
 import io.trino.plugin.base.expression.ConnectorExpressionRule;
+import io.trino.plugin.jdbc.CaseSensitivity;
 import io.trino.plugin.jdbc.JdbcColumnHandle;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.QueryParameter;
@@ -24,14 +25,15 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
 
 import java.sql.Types;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.trino.plugin.jdbc.CaseSensitivity.CASE_INSENSITIVE;
 import static io.trino.plugin.jdbc.CaseSensitivity.CASE_SENSITIVE;
-import static io.trino.plugin.jdbc.TestingJdbcTypeHandle.JDBC_BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -54,8 +56,9 @@ public abstract class BaseTestRewriteLikeWithCaseSensitivity
             public Map<String, ColumnHandle> getAssignments()
             {
                 return Map.of(
-                        "case_insensitive_value", new JdbcColumnHandle("case_insensitive_value", JDBC_BIGINT, VARCHAR),
-                        "case_sensitive_value", new JdbcColumnHandle("case_sensitive_value", new JdbcTypeHandle(Types.VARCHAR, Optional.of("varchar"), Optional.of(10), Optional.empty(), Optional.empty(), Optional.of(CASE_SENSITIVE)), VARCHAR));
+                        "case_insensitive_value", varcharColumn("case_insensitive_value", Optional.of(CASE_INSENSITIVE)),
+                        "case_sensitive_value", varcharColumn("case_sensitive_value", Optional.of(CASE_SENSITIVE)),
+                        "unknown_case_sensitivity_value", varcharColumn("unknown_case_sensitivity_value", Optional.empty()));
             }
 
             @Override
@@ -71,9 +74,17 @@ public abstract class BaseTestRewriteLikeWithCaseSensitivity
                     String name = variable.getName();
                     return Optional.of(new ParameterizedExpression("\"" + name.replace("\"", "\"\"") + "\"", ImmutableList.of(new QueryParameter(expression.getType(), Optional.of(name)))));
                 }
-                return Optional.empty();
+                if (expression instanceof Constant constant) {
+                    return Optional.of(new ParameterizedExpression("?", ImmutableList.of(new QueryParameter(constant.getType(), Optional.of(constant.getValue())))));
+                }
+                return Optional.of(new ParameterizedExpression("remote_function()", ImmutableList.of()));
             }
         });
+    }
+
+    private static JdbcColumnHandle varcharColumn(String name, Optional<CaseSensitivity> caseSensitivity)
+    {
+        return new JdbcColumnHandle(name, new JdbcTypeHandle(Types.VARCHAR, Optional.of("varchar"), Optional.of(10), Optional.empty(), Optional.empty(), caseSensitivity), VARCHAR);
     }
 
     protected void assertNoRewrite(Call expression)

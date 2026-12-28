@@ -15,6 +15,7 @@ package io.trino.plugin.sqlserver;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
@@ -31,6 +32,7 @@ import static io.trino.plugin.jdbc.JdbcWriteSessionProperties.NON_TRANSACTIONAL_
 import static io.trino.plugin.sqlserver.SqlServerQueryRunner.CATALOG;
 import static io.trino.plugin.sqlserver.SqlServerSessionProperties.BULK_COPY_FOR_WRITE;
 import static io.trino.plugin.sqlserver.SqlServerSessionProperties.BULK_COPY_FOR_WRITE_LOCK_DESTINATION_TABLE;
+import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
@@ -86,6 +88,23 @@ public class TestSqlServerConnectorTest
         assertQuery("SELECT count(*) FROM " + table, "SELECT count(*) + 1 FROM customer");
 
         assertUpdate("DROP TABLE " + table);
+    }
+
+    @Test
+    public void testNoLikePushdownForNonConstantPattern()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "test_like_pattern_column",
+                "(id int, v varchar(10) COLLATE Latin1_General_CS_AS, pattern varchar(max) COLLATE Latin1_General_CS_AS, escape_character varchar(max) COLLATE Latin1_General_CS_AS)",
+                ImmutableList.of("1, 'x[a]', '_[a]', '!'", "2, 'xa', '_[a]', '!'"))) {
+            for (String predicate : ImmutableList.of("v LIKE pattern", "v LIKE pattern ESCAPE '!'", "v LIKE '_[a]' ESCAPE escape_character")) {
+                assertThat(query("SELECT id FROM " + table.getName() + " WHERE " + predicate))
+                        .matches("VALUES 1")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertQueryFails("DELETE FROM " + table.getName() + " WHERE " + predicate, MODIFYING_ROWS_MESSAGE);
+            }
+        }
     }
 
     @Test
