@@ -33,6 +33,7 @@ import static io.trino.spi.type.Int128Math.rescaleTruncate;
 import static io.trino.spi.type.Int128Math.shiftLeftMultiPrecision;
 import static io.trino.spi.type.Int128Math.shiftRight;
 import static io.trino.spi.type.Int128Math.shiftRightMultiPrecision;
+import static java.lang.Integer.toUnsignedLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -365,7 +366,7 @@ final class TestInt128Math
         assertDivideAllSigns(new int[] {1, 1, 0xFFFFFFFF, 0}, new int[] {0xFFFFFFFF, 0x7FFFFFFF, 0, 0});
 
         // qhat is greater than q by 2
-        assertDivideAllSigns(new int[] {1, 1, 0xFFFFFFFF, 0}, new int[] {0xFFFFFFFF, 0x7FFFFFFF, 0, 0});
+        assertDivideAllSigns(Int128.valueOf(0x7FFFFFFFL, Long.MIN_VALUE), 0, Int128.valueOf(0, 0x80000000FFFFFFFFL), 0);
 
         // overflow after multiplyAndSubtract
         assertDivideAllSigns(new int[] {0x00000003, 0x00000000, 0x80000000, 0}, new int[] {0x00000001, 0x00000000, 0x20000000, 0});
@@ -974,7 +975,7 @@ final class TestInt128Math
     {
         checkArgument(value.length == 4, "Expected int[4]");
         return Int128.valueOf(
-                (((long) value[0]) << 32) | value[1],
-                (((long) value[2]) << 32) | value[3]);
+                (((long) value[3]) << 32) | toUnsignedLong(value[2]),
+                (((long) value[1]) << 32) | toUnsignedLong(value[0]));
     }
 }
