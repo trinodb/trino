@@ -49,6 +49,7 @@ import io.trino.spi.security.RoleGrant;
 import io.trino.spi.security.SelectedRole;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.session.ResourceEstimates;
+import io.trino.testing.TestingTransactionHandle;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -738,8 +739,10 @@ public class TestJdbcConnection
     public void testMixedCaseSchema()
             throws SQLException
     {
-        try (Connection conn = createConnectionCatalogSchema("test", "DeFaUlT")) {
-            assertThat(conn.createStatement().execute("select * from dummy")).isTrue();
+        try (Connection conn = createConnectionCatalogSchema("test", "DeFaUlT");
+                Statement statement = conn.createStatement();
+                ResultSet resultSet = statement.executeQuery("select * from dummy")) {
+            assertThat(resultSet.next()).isFalse();
         }
     }
 
@@ -747,8 +750,10 @@ public class TestJdbcConnection
     public void testMixedCaseCatalog()
             throws SQLException
     {
-        try (Connection conn = createConnectionCatalogSchema("TeSt", "default")) {
-            assertThat(conn.createStatement().execute("select * from dummy")).isTrue();
+        try (Connection conn = createConnectionCatalogSchema("TeSt", "default");
+                Statement statement = conn.createStatement();
+                ResultSet resultSet = statement.executeQuery("select * from dummy")) {
+            assertThat(resultSet.next()).isFalse();
         }
     }
 
@@ -1200,7 +1205,7 @@ public class TestJdbcConnection
                 })
                 .withSingleStatementWritesOnly(false)
                 .withBeginTransaction(() -> {
-                    ConnectorTransactionHandle transactionHandle = new TestTransactionHandle();
+                    ConnectorTransactionHandle transactionHandle = TestingTransactionHandle.create();
                     pendingTables.put(transactionHandle, ConcurrentHashMap.newKeySet());
                     return transactionHandle;
                 })
@@ -1215,7 +1220,4 @@ public class TestJdbcConnection
                 .withRollback(pendingTables::remove)
                 .build());
     }
-
-    private static final class TestTransactionHandle
-            implements ConnectorTransactionHandle {}
 }
