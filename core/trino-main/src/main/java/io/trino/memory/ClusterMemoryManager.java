@@ -461,20 +461,20 @@ public class ClusterMemoryManager
     private synchronized void updateMemoryPool(int queryCount)
     {
         // Update view of cluster memory and pools
-        List<MemoryInfo> nodeMemoryInfos = nodes.values().stream()
-                .map(RemoteNodeMemory::getInfo)
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .collect(toImmutableList());
-
-        long totalProcessors = nodeMemoryInfos.stream()
-                .mapToLong(MemoryInfo::getAvailableProcessors)
-                .sum();
+        ImmutableList.Builder<MemoryInfo> nodeMemoryInfosBuilder = ImmutableList.builderWithExpectedSize(nodes.size());
+        long totalProcessors = 0;
+        long totalClusterMemory = 0;
+        for (RemoteNodeMemory node : nodes.values()) {
+            Optional<MemoryInfo> info = node.getInfo();
+            if (info.isPresent()) {
+                MemoryInfo memoryInfo = info.get();
+                nodeMemoryInfosBuilder.add(memoryInfo);
+                totalProcessors += memoryInfo.getAvailableProcessors();
+                totalClusterMemory += memoryInfo.getPool().getMaxBytes();
+            }
+        }
+        List<MemoryInfo> nodeMemoryInfos = nodeMemoryInfosBuilder.build();
         totalAvailableProcessors.set(totalProcessors);
-
-        long totalClusterMemory = nodeMemoryInfos.stream()
-                .mapToLong(memoryInfo -> memoryInfo.getPool().getMaxBytes())
-                .sum();
         clusterMemoryBytes.set(totalClusterMemory);
 
         pool.update(nodeMemoryInfos, queryCount);
