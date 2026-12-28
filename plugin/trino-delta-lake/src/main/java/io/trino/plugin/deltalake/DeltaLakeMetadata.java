@@ -22,7 +22,6 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableTable;
 import com.google.common.collect.Sets;
-import com.google.common.collect.Streams;
 import dev.failsafe.Failsafe;
 import dev.failsafe.RetryPolicy;
 import io.airlift.json.JsonCodec;
@@ -395,9 +394,7 @@ import static java.util.Objects.requireNonNullElse;
 import static java.util.UUID.randomUUID;
 import static java.util.function.Function.identity;
 import static java.util.function.Predicate.not;
-import static java.util.stream.Collectors.collectingAndThen;
 import static java.util.stream.Collectors.partitioningBy;
-import static java.util.stream.Collectors.toUnmodifiableSet;
 
 public class DeltaLakeMetadata
         implements ConnectorMetadata
@@ -1213,26 +1210,35 @@ public class DeltaLakeMetadata
     @Override
     public Iterator<RelationCommentMetadata> streamRelationComments(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        Map<SchemaTableName, ConnectorViewDefinition> viewDefinitions = getViews(session, schemaName);
-        ImmutableList.Builder<RelationCommentMetadata> commentMetadataBuilder = ImmutableList.builderWithExpectedSize(viewDefinitions.size());
-        ImmutableSet.Builder<SchemaTableName> viewNamesBuilder = ImmutableSet.builderWithExpectedSize(viewDefinitions.size());
-        for (Entry<SchemaTableName, ConnectorViewDefinition> viewDefinitionEntry : viewDefinitions.entrySet()) {
-            RelationCommentMetadata relationCommentMetadata = RelationCommentMetadata.forRelation(viewDefinitionEntry.getKey(), viewDefinitionEntry.getValue().getComment());
-            commentMetadataBuilder.add(relationCommentMetadata);
-            viewNamesBuilder.add(relationCommentMetadata.name());
-        }
-        List<RelationCommentMetadata> views = commentMetadataBuilder.build();
-        Set<SchemaTableName> viewNames = viewNamesBuilder.build();
+        Map<SchemaTableName, TableInfo.ExtendedRelationType> relationTypes = streamTables(session, schemaName)
+                .collect(toImmutableMap(TableInfo::tableName, TableInfo::extendedRelationType, (_, second) -> second));
 
-        Stream<RelationCommentMetadata> tables = listTables(session, schemaName).stream()
-                .filter(tableName -> !viewNames.contains(tableName))
-                .collect(collectingAndThen(toUnmodifiableSet(), relationFilter)).stream()
-                .map(tableName -> getRelationCommentMetadata(session, tableName))
-                .filter(Objects::nonNull);
-
-        Set<SchemaTableName> availableViews = relationFilter.apply(viewNames);
-        return Streams.concat(views.stream().filter(commentMetadata -> availableViews.contains(commentMetadata.name())), tables)
+        Set<SchemaTableName> allowedRelations = relationFilter.apply(relationTypes.keySet());
+        return allowedRelations.stream()
+                .map(tableName -> getRelationCommentMetadata(session, tableName, relationTypes.get(tableName)))
+                .filter(Objects::nonNull)
                 .iterator();
+    }
+
+    private RelationCommentMetadata getRelationCommentMetadata(ConnectorSession session, SchemaTableName tableName, TableInfo.ExtendedRelationType relationType)
+    {
+        if (relationType == TableInfo.ExtendedRelationType.TRINO_VIEW) {
+            Optional<ConnectorViewDefinition> view;
+            try {
+                view = trinoViewHiveMetastore.getView(tableName);
+            }
+            catch (TrinoException e) {
+                if (e.getErrorCode().equals(TABLE_NOT_FOUND.toErrorCode()) || e instanceof TableNotFoundException || e instanceof ViewNotFoundException) {
+                    // Ignore view that was dropped during query execution (race condition)
+                    return null;
+                }
+                throw e;
+            }
+            if (view.isPresent()) {
+                return RelationCommentMetadata.forRelation(tableName, view.get().getComment());
+            }
+        }
+        return getRelationCommentMetadata(session, tableName);
     }
 
     private RelationCommentMetadata getRelationCommentMetadata(ConnectorSession session, SchemaTableName tableName)
