@@ -841,7 +841,8 @@ public class TestDynamicFilterService
     {
         DynamicFilterId filterId1 = new DynamicFilterId("filterId1");
         DynamicFilterId filterId2 = new DynamicFilterId("filterId2");
-        PlanFragment consumerOfFilterId1 = createPlan(filterId1, filterId2, SOURCE_DISTRIBUTION, REPLICATE);
+        // fragments of one query have distinct ids
+        PlanFragment consumerOfFilterId1 = createPlan(new PlanFragmentId("consumer_id"), filterId1, filterId2, SOURCE_DISTRIBUTION, REPLICATE);
 
         assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE))).isFalse();
         assertThat(isStageSchedulingNeededToCollectDynamicFilters(createPlan(filterId2, filterId1, FIXED_HASH_DISTRIBUTION, REPLICATE), consumerOfFilterId1)).isTrue();
@@ -1112,6 +1113,16 @@ public class TestDynamicFilterService
             PartitioningHandle stagePartitioning,
             ExchangeNode.Type exchangeType)
     {
+        return createPlan(new PlanFragmentId("plan_id"), consumedDynamicFilterId, producedDynamicFilterId, stagePartitioning, exchangeType);
+    }
+
+    private static PlanFragment createPlan(
+            PlanFragmentId fragmentId,
+            DynamicFilterId consumedDynamicFilterId,
+            DynamicFilterId producedDynamicFilterId,
+            PartitioningHandle stagePartitioning,
+            ExchangeNode.Type exchangeType)
+    {
         Symbol symbol = new Symbol(VARCHAR, "column");
         Symbol buildSymbol = new Symbol(VARCHAR, "buildColumn");
 
@@ -1132,7 +1143,7 @@ public class TestDynamicFilterService
 
         RemoteSourceNode remote = new RemoteSourceNode(new PlanNodeId("remote_id"), new PlanFragmentId("plan_fragment_id"), ImmutableList.of(buildSymbol), Optional.empty(), exchangeType, RetryPolicy.NONE);
         return new PlanFragment(
-                new PlanFragmentId("plan_id"),
+                fragmentId,
                 new JoinNode(
                         new PlanNodeId("join_id"),
                         INNER,

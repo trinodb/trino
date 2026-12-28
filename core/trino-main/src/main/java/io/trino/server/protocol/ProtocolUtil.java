@@ -273,10 +273,10 @@ public final class ProtocolUtil
             return null;
         }
 
-        return toStageStats(stages.getOutputStageId(), stages, globalUniqueNodes);
+        return toStageStats(stages.getOutputStageId(), stages, globalUniqueNodes, new HashSet<>());
     }
 
-    private static StageStats toStageStats(StageId stageId, BasicStagesInfo stages, Set<String> globalUniqueNodes)
+    private static StageStats toStageStats(StageId stageId, BasicStagesInfo stages, Set<String> globalUniqueNodes, Set<StageId> visitedStages)
     {
         BasicStageInfo stageInfo = stages.getStagesById().get(stageId);
         BasicStageStats stageStats = stageInfo.getStageStats();
@@ -307,7 +307,10 @@ public final class ProtocolUtil
         else {
             ImmutableList.Builder<StageStats> subStagesBuilder = ImmutableList.builderWithExpectedSize(subStages.size());
             for (StageId subStage : subStages) {
-                subStagesBuilder.add(toStageStats(subStage, stages, globalUniqueNodes));
+                // a stage read by several consumers is listed under the first one only
+                if (visitedStages.add(subStage)) {
+                    subStagesBuilder.add(toStageStats(subStage, stages, globalUniqueNodes, visitedStages));
+                }
             }
             builder.setSubStages(subStagesBuilder.build());
         }

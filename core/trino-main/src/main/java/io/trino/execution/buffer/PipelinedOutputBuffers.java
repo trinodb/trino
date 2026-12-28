@@ -47,10 +47,12 @@ public class PipelinedOutputBuffers
     private final boolean noMoreBufferIds;
     // buffers whose consumer stopped reading before it learned about all producer tasks; they can only be added
     private final Set<OutputBufferId> abandonedBufferIds;
+    // set when consumers of the buffer may wait for each other, so the producer must not wait for them
+    private final boolean noBlockOnFull;
 
     public static PipelinedOutputBuffers createInitial(BufferType type)
     {
-        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of());
+        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of(), false);
     }
 
     public static PipelinedOutputBuffers createInitial(PartitioningHandle partitioningHandle)
@@ -65,7 +67,7 @@ public class PipelinedOutputBuffers
         else {
             type = PARTITIONED;
         }
-        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of());
+        return new PipelinedOutputBuffers(0, type, ImmutableMap.of(), false, ImmutableSet.of(), false);
     }
 
     // Visible only for Jackson... Use the "with" methods instead
@@ -75,13 +77,15 @@ public class PipelinedOutputBuffers
             @JsonProperty("type") BufferType type,
             @JsonProperty("buffers") Map<OutputBufferId, Integer> buffers,
             @JsonProperty("noMoreBufferIds") boolean noMoreBufferIds,
-            @JsonProperty("abandonedBufferIds") Set<OutputBufferId> abandonedBufferIds)
+            @JsonProperty("abandonedBufferIds") Set<OutputBufferId> abandonedBufferIds,
+            @JsonProperty("noBlockOnFull") boolean noBlockOnFull)
     {
         super(version);
         this.type = requireNonNull(type, "type is null");
         this.buffers = ImmutableMap.copyOf(requireNonNull(buffers, "buffers is null"));
         this.noMoreBufferIds = noMoreBufferIds;
         this.abandonedBufferIds = ImmutableSet.copyOf(requireNonNull(abandonedBufferIds, "abandonedBufferIds is null"));
+        this.noBlockOnFull = noBlockOnFull;
     }
 
     @JsonProperty
@@ -108,6 +112,24 @@ public class PipelinedOutputBuffers
         return abandonedBufferIds;
     }
 
+    @JsonProperty
+    public boolean isNoBlockOnFull()
+    {
+        return noBlockOnFull;
+    }
+
+    /**
+     * Returns buffers that never block the producer when full. Used when the output is read by
+     * several consumers that may wait for each other, e.g. the build and the probe side of a join.
+     */
+    public PipelinedOutputBuffers withNoBlockOnFull()
+    {
+        if (noBlockOnFull) {
+            return this;
+        }
+        return new PipelinedOutputBuffers(getVersion() + 1, type, buffers, noMoreBufferIds, abandonedBufferIds, true);
+    }
+
     @Override
     public void checkValidTransition(OutputBuffers outputBuffers)
     {
@@ -116,6 +138,7 @@ public class PipelinedOutputBuffers
 
         PipelinedOutputBuffers newOutputBuffers = (PipelinedOutputBuffers) outputBuffers;
         checkState(type == newOutputBuffers.getType(), "newOutputBuffers has a different type %s, expected %s", newOutputBuffers.getType(), type);
+        checkState(!noBlockOnFull || newOutputBuffers.isNoBlockOnFull(), "noBlockOnFull cannot be unset");
 
         if (getVersion() > newOutputBuffers.getVersion()) {
             throw new IllegalArgumentException("newOutputBuffers version is older");
@@ -163,7 +186,8 @@ public class PipelinedOutputBuffers
                         .put(bufferId, partition)
                         .buildOrThrow(),
                 false,
-                abandonedBufferIds);
+                abandonedBufferIds,
+                noBlockOnFull);
     }
 
     public PipelinedOutputBuffers withBuffers(Map<OutputBufferId, Integer> buffers)
@@ -195,7 +219,7 @@ public class PipelinedOutputBuffers
         // add the existing buffers
         newBuffers.putAll(this.buffers);
 
-        return new PipelinedOutputBuffers(getVersion() + 1, type, newBuffers, false, abandonedBufferIds);
+        return new PipelinedOutputBuffers(getVersion() + 1, type, newBuffers, false, abandonedBufferIds, noBlockOnFull);
     }
 
     public PipelinedOutputBuffers withNoMoreBufferIds()
@@ -204,7 +228,7 @@ public class PipelinedOutputBuffers
             return this;
         }
 
-        return new PipelinedOutputBuffers(getVersion() + 1, type, buffers, true, abandonedBufferIds);
+        return new PipelinedOutputBuffers(getVersion() + 1, type, buffers, true, abandonedBufferIds, noBlockOnFull);
     }
 
     /**
@@ -225,7 +249,8 @@ public class PipelinedOutputBuffers
                 ImmutableSet.<OutputBufferId>builder()
                         .addAll(abandonedBufferIds)
                         .add(bufferId)
-                        .build());
+                        .build(),
+                noBlockOnFull);
     }
 
     private void checkHasBuffer(OutputBufferId bufferId, int partition)
@@ -287,13 +312,14 @@ public class PipelinedOutputBuffers
                 noMoreBufferIds == that.noMoreBufferIds &&
                 type == that.type &&
                 buffers.equals(that.buffers) &&
-                abandonedBufferIds.equals(that.abandonedBufferIds);
+                abandonedBufferIds.equals(that.abandonedBufferIds) &&
+                noBlockOnFull == that.noBlockOnFull;
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(getVersion(), type, buffers, noMoreBufferIds, abandonedBufferIds);
+        return Objects.hash(getVersion(), type, buffers, noMoreBufferIds, abandonedBufferIds, noBlockOnFull);
     }
 
     @Override
@@ -305,6 +331,7 @@ public class PipelinedOutputBuffers
                 .add("buffers", buffers)
                 .add("noMoreBufferIds", noMoreBufferIds)
                 .add("abandonedBufferIds", abandonedBufferIds)
+                .add("noBlockOnFull", noBlockOnFull)
                 .toString();
     }
 }
