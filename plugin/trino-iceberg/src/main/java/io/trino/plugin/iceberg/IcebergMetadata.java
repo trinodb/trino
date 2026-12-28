@@ -48,6 +48,8 @@ import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepres
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveStorageFormat;
 import io.trino.plugin.iceberg.aggregation.DataSketchStateSerializer;
+import io.trino.plugin.iceberg.aggregation.HllSketchStateSerializer;
+import io.trino.plugin.iceberg.aggregation.IcebergHllSketchForStats;
 import io.trino.plugin.iceberg.aggregation.IcebergThetaSketchForStats;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.delete.DeletionVectorWriter;
@@ -157,7 +159,6 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
-import org.apache.datasketches.theta.CompactThetaSketch;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
@@ -397,8 +398,9 @@ import static io.trino.plugin.iceberg.PartitionFields.parsePartitionFields;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
 import static io.trino.plugin.iceberg.SortFieldUtils.parseSortFields;
 import static io.trino.plugin.iceberg.StructLikeWrapperWithFieldIdToIndex.createStructLikeWrapper;
+import static io.trino.plugin.iceberg.TableStatisticsReader.columnsWithNdvSketch;
 import static io.trino.plugin.iceberg.TableStatisticsReader.getLatestStatisticsFile;
-import static io.trino.plugin.iceberg.TableStatisticsReader.readNdvs;
+import static io.trino.plugin.iceberg.TableStatisticsReader.resolveNdvSketchAlgorithm;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.INCREMENTAL_UPDATE;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.REPLACE;
 import static io.trino.plugin.iceberg.TableType.DATA;
@@ -529,8 +531,10 @@ public class IcebergMetadata
             .build();
     private static final String SYSTEM_SCHEMA = "system";
 
-    public static final String NUMBER_OF_DISTINCT_VALUES_NAME = "NUMBER_OF_DISTINCT_VALUES";
-    private static final FunctionName NUMBER_OF_DISTINCT_VALUES_FUNCTION = new FunctionName(IcebergThetaSketchForStats.NAME);
+    private static final String THETA_NUMBER_OF_DISTINCT_VALUES_NAME = "NUMBER_OF_DISTINCT_VALUES";
+    private static final FunctionName THETA_NUMBER_OF_DISTINCT_VALUES_FUNCTION = new FunctionName(IcebergThetaSketchForStats.NAME);
+    private static final String HLL_NUMBER_OF_DISTINCT_VALUES_NAME = "NUMBER_OF_DISTINCT_VALUES_HLL";
+    private static final FunctionName HLL_NUMBER_OF_DISTINCT_VALUES_FUNCTION = new FunctionName(IcebergHllSketchForStats.NAME);
 
     public static final int GET_METADATA_BATCH_SIZE = 1000;
     private static final MapSplitter MAP_SPLITTER = Splitter.on(",").trimResults().omitEmptyStrings().withKeyValueSeparator("=");
@@ -568,6 +572,7 @@ public class IcebergMetadata
     private final IcebergTableCredentialsProvider tableCredentialsProvider;
     private final DeletionVectorWriter deletionVectorWriter;
     private final ConnectorExpressionEvaluator evaluator;
+    private final NdvSketchAlgorithm ndvSketchAlgorithm;
 
     // Staged creation of a new table. The catalog may stage it remotely, so it is kept from beginCreateTable until
     // finishCreateTable commits it.
@@ -597,7 +602,8 @@ public class IcebergMetadata
             ExecutorService icebergFileDeleteExecutor,
             int materializedViewRefreshMaxSnapshotsToExpire,
             Duration materializedViewRefreshSnapshotRetentionPeriod,
-            ConnectorExpressionEvaluator evaluator)
+            ConnectorExpressionEvaluator evaluator,
+            NdvSketchAlgorithm ndvSketchAlgorithm)
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
@@ -620,6 +626,7 @@ public class IcebergMetadata
         this.materializedViewRefreshSnapshotRetentionPeriod = materializedViewRefreshSnapshotRetentionPeriod;
         this.tableCredentialsProvider = new IcebergTableCredentialsProvider(catalog);
         this.evaluator = requireNonNull(evaluator, "evaluator is null");
+        this.ndvSketchAlgorithm = requireNonNull(ndvSketchAlgorithm, "ndvSketchAlgorithm is null");
     }
 
     @Override
@@ -3378,41 +3385,44 @@ public class IcebergMetadata
         }
 
         if (tableReplace) {
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
+            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), ndvSketchAlgorithm, _ -> {});
         }
 
         ConnectorTableHandle tableHandle = getTableHandle(session, tableMetadata.getTable(), Optional.empty(), Optional.empty());
         if (tableHandle == null) {
             // Assume new table (CTAS), collect NDV stats on all columns
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
+            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), ndvSketchAlgorithm, _ -> {});
         }
         IcebergTableHandle table = checkValidTableHandle(tableHandle);
         if (table.getSnapshotId().isEmpty()) {
             // Table has no data (empty, or wiped out). Collect NDV stats on all columns
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
+            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), ndvSketchAlgorithm, _ -> {});
         }
 
         Table icebergTable = catalog.loadTable(session, table.getSchemaTableName());
         long snapshotId = table.getSnapshotId().orElseThrow();
         Snapshot snapshot = icebergTable.snapshot(snapshotId);
-        String totalRecords = snapshot.summary().get(TOTAL_RECORDS_PROP);
-        if (totalRecords != null && Long.parseLong(totalRecords) == 0) {
-            // Table has no data (empty, or wiped out). Collect NDV stats on all columns
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
-        }
-
+        Optional<StatisticsFile> latestStatisticsFile = getLatestStatisticsFile(icebergTable, snapshotId);
         Schema schema = SchemaParser.fromJson(table.getTableSchemaJson());
         List<IcebergColumnHandle> columns = getTopLevelColumns(schema, typeManager);
         Set<Integer> columnIds = columns.stream()
                 .map(IcebergColumnHandle::getId)
                 .collect(toImmutableSet());
-        Map<Integer, Long> ndvs = readNdvs(icebergTable, snapshotId, columnIds);
-        // Avoid collecting NDV stats on columns where we don't know the existing NDV count
+        // Statistics files of ancestor snapshots may still exist, so keep their algorithm even if the table has no data
+        NdvSketchAlgorithm algorithm = resolveNdvSketchAlgorithm(latestStatisticsFile, columnIds, ndvSketchAlgorithm);
+        String totalRecords = snapshot.summary().get(TOTAL_RECORDS_PROP);
+        if (totalRecords != null && Long.parseLong(totalRecords) == 0) {
+            // Table has no data (empty, or wiped out). Collect NDV stats on all columns
+            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), algorithm, _ -> {});
+        }
+
+        Set<Integer> columnIdsWithSketch = columnsWithNdvSketch(latestStatisticsFile, columnIds, algorithm);
+        // Avoid collecting NDV stats on columns without a sketch to merge with
         Set<String> columnsWithExtendedStatistics = columns.stream()
-                .filter(column -> ndvs.containsKey(column.getId()))
+                .filter(column -> columnIdsWithSketch.contains(column.getId()))
                 .map(IcebergColumnHandle::getName)
                 .collect(toImmutableSet());
-        return getStatisticsCollectionMetadata(tableMetadata, Optional.of(columnsWithExtendedStatistics), _ -> {});
+        return getStatisticsCollectionMetadata(tableMetadata, Optional.of(columnsWithExtendedStatistics), algorithm, _ -> {});
     }
 
     @Override
@@ -3428,6 +3438,11 @@ public class IcebergMetadata
         }
 
         ConnectorTableMetadata tableMetadata = getTableMetadata(session, handle);
+        Table icebergTable = catalog.loadTable(session, handle.getSchemaTableName());
+        Set<Integer> columnIds = icebergTable.schema().columns().stream()
+                .map(Types.NestedField::fieldId)
+                .collect(toImmutableSet());
+        NdvSketchAlgorithm algorithm = resolveNdvSketchAlgorithm(getLatestStatisticsFile(icebergTable, handle.getSnapshotId().orElseThrow()), columnIds, ndvSketchAlgorithm);
         Optional<Set<String>> analyzeColumnNames = getColumnNames(analyzeProperties)
                 .map(columnNames -> {
                     // validate that proper column names are passed via `columns` analyze property
@@ -3442,6 +3457,7 @@ public class IcebergMetadata
                 getStatisticsCollectionMetadata(
                         tableMetadata,
                         analyzeColumnNames,
+                        algorithm,
                         availableColumnNames -> {
                             throw new TrinoException(
                                     INVALID_ANALYZE_PROPERTY,
@@ -3452,6 +3468,7 @@ public class IcebergMetadata
     private TableStatisticsMetadata getStatisticsCollectionMetadata(
             ConnectorTableMetadata tableMetadata,
             Optional<Set<String>> selectedColumnNames,
+            NdvSketchAlgorithm algorithm,
             Consumer<Set<String>> unsatisfiableSelectedColumnsHandler)
     {
         Set<String> allScalarColumnNames = tableMetadata.getColumns().stream()
@@ -3476,10 +3493,18 @@ public class IcebergMetadata
                 .filter(selectedColumnNames
                         .map(columnNames -> (Predicate<ColumnMetadata>) columnMetadata -> columnNames.contains(columnMetadata.getName()))
                         .orElse(_ -> true))
-                .map(column -> new ColumnStatisticMetadata(column.getName(), NUMBER_OF_DISTINCT_VALUES_NAME, NUMBER_OF_DISTINCT_VALUES_FUNCTION))
+                .map(column -> ndvColumnStatisticMetadata(column.getName(), algorithm))
                 .collect(toImmutableSet());
 
         return new TableStatisticsMetadata(columnStatistics, ImmutableSet.of(), ImmutableList.of());
+    }
+
+    private static ColumnStatisticMetadata ndvColumnStatisticMetadata(String columnName, NdvSketchAlgorithm algorithm)
+    {
+        return switch (algorithm) {
+            case THETA -> new ColumnStatisticMetadata(columnName, THETA_NUMBER_OF_DISTINCT_VALUES_NAME, THETA_NUMBER_OF_DISTINCT_VALUES_FUNCTION);
+            case HLL -> new ColumnStatisticMetadata(columnName, HLL_NUMBER_OF_DISTINCT_VALUES_NAME, HLL_NUMBER_OF_DISTINCT_VALUES_FUNCTION);
+        };
     }
 
     @Override
@@ -4766,23 +4791,23 @@ public class IcebergMetadata
         Map<String, Integer> columnNameToId = table.schema().columns().stream()
                 .collect(toImmutableMap(nestedField -> nestedField.name().toLowerCase(ENGLISH), Types.NestedField::fieldId));
 
-        ImmutableMap.Builder<Integer, CompactThetaSketch> ndvSketches = ImmutableMap.builder();
+        ImmutableMap.Builder<Integer, NdvSketch> ndvSketches = ImmutableMap.builder();
         for (ComputedStatistics computedStatistic : computedStatistics) {
             verify(computedStatistic.getGroupingColumns().isEmpty() && computedStatistic.getGroupingValues().isEmpty(), "Unexpected grouping");
             verify(computedStatistic.getTableStatistics().isEmpty(), "Unexpected table statistics");
             for (Entry<ColumnStatisticMetadata, Block> entry : computedStatistic.getColumnStatistics().entrySet()) {
                 ColumnStatisticMetadata statisticMetadata = entry.getKey();
-                if (statisticMetadata.getConnectorAggregationId().equals(NUMBER_OF_DISTINCT_VALUES_NAME)) {
-                    Integer columnId = verifyNotNull(
-                            columnNameToId.get(statisticMetadata.getColumnName()),
-                            "Column not found in table: [%s]",
-                            statisticMetadata.getColumnName());
-                    CompactThetaSketch sketch = DataSketchStateSerializer.deserialize(entry.getValue(), 0);
-                    ndvSketches.put(columnId, sketch);
-                }
-                else {
-                    throw new UnsupportedOperationException("Unsupported statistic: " + statisticMetadata);
-                }
+                Block block = entry.getValue();
+                Integer columnId = verifyNotNull(
+                        columnNameToId.get(statisticMetadata.getColumnName()),
+                        "Column not found in table: [%s]",
+                        statisticMetadata.getColumnName());
+                NdvSketch sketch = switch (statisticMetadata.getConnectorAggregationId()) {
+                    case THETA_NUMBER_OF_DISTINCT_VALUES_NAME -> new NdvSketch.Theta(DataSketchStateSerializer.deserialize(block, 0));
+                    case HLL_NUMBER_OF_DISTINCT_VALUES_NAME -> new NdvSketch.Hll(HllSketchStateSerializer.deserialize(block, 0));
+                    default -> throw new UnsupportedOperationException("Unsupported statistic: " + statisticMetadata);
+                };
+                ndvSketches.put(columnId, sketch);
             }
         }
 

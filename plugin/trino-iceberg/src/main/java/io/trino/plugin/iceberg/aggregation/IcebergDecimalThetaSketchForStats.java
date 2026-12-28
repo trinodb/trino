@@ -25,7 +25,7 @@ import io.trino.spi.type.Int128;
 import io.trino.spi.type.StandardTypes;
 
 import static io.trino.plugin.iceberg.aggregation.IcebergThetaSketchForStats.getOrCreateUpdateSketch;
-import static java.lang.Long.numberOfLeadingZeros;
+import static io.trino.plugin.iceberg.aggregation.SingleValueSerialization.unscaledValueBytes;
 
 /**
  * The decimal variant of {@link IcebergThetaSketchForStats}. It is a separate class, because
@@ -48,18 +48,6 @@ public final class IcebergDecimalThetaSketchForStats
     public static void inputLongDecimal(@AggregationState DataSketchState state, @SqlType("decimal(p,s)") Int128 value)
     {
         getOrCreateUpdateSketch(state).update(value.toBigInteger().toByteArray());
-    }
-
-    // Minimal big-endian two's complement representation, same as BigInteger#toByteArray
-    private static byte[] unscaledValueBytes(long unscaledValue)
-    {
-        int bitLength = Long.SIZE - numberOfLeadingZeros(unscaledValue < 0 ? ~unscaledValue : unscaledValue);
-        byte[] bytes = new byte[bitLength / Byte.SIZE + 1];
-        for (int i = bytes.length - 1; i >= 0; i--) {
-            bytes[i] = (byte) unscaledValue;
-            unscaledValue >>= Byte.SIZE;
-        }
-        return bytes;
     }
 
     @CombineFunction

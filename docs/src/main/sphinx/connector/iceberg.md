@@ -156,6 +156,21 @@ implementation is used:
     equivalent catalog session property is
     `collect_extended_statistics_on_write`.
   - `true`
+* - `iceberg.extended-statistics.ndv-sketch-algorithm`
+  - Sketch algorithm for number of distinct values (NDV) statistics: `THETA`
+    or `HLL` (HyperLogLog). `HLL` sketches are cheaper to update, which can
+    reduce the cost of collecting statistics on write, but `HLL` uses a
+    Trino-specific statistics format, so other engines get no NDV from these
+    statistics and cannot update them. Only use it when Trino is the only
+    engine using the table. The setting applies to tables without extended
+    statistics. Tables with existing extended statistics keep the algorithm
+    they already use. `CREATE OR REPLACE TABLE` uses the configured algorithm.
+    To switch an existing table, set the property, run
+    {ref}`drop_extended_stats <drop-extended-stats>`, and then run `ANALYZE`.
+    Running `ANALYZE` from an older Trino version on a table with `HLL`
+    statistics adds `THETA` statistics, and the next write that collects
+    statistics keeps only `THETA`.
+  - `THETA`
 * - `iceberg.projection-pushdown-enabled`
   - Enable [projection pushdown](/optimizer/pushdown)
   - `true`

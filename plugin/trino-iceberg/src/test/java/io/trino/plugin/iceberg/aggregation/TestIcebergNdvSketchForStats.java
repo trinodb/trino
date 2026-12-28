@@ -18,8 +18,10 @@ import io.airlift.slice.Slices;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.AggregationMetrics;
 import io.trino.operator.aggregation.Aggregator;
+import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.plugin.iceberg.IcebergPlugin;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Int128;
@@ -27,6 +29,8 @@ import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.Type;
 import org.apache.datasketches.common.Family;
+import org.apache.datasketches.hll.HllSketch;
+import org.apache.datasketches.hll.HllUnion;
 import org.apache.datasketches.theta.UpdatableThetaSketch;
 import org.apache.iceberg.types.Conversions;
 import org.junit.jupiter.api.Test;
@@ -35,9 +39,13 @@ import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.iceberg.IcebergTypes.convertTrinoValueToIceberg;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
+import static io.trino.plugin.iceberg.aggregation.IcebergHllSketchForStats.HLL_TYPE;
+import static io.trino.plugin.iceberg.aggregation.IcebergHllSketchForStats.LG_K;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DateType.DATE;
@@ -60,11 +68,14 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
+import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static java.lang.Float.floatToRawIntBits;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.withinPercentage;
 
-final class TestIcebergThetaSketchForStats
+final class TestIcebergNdvSketchForStats
 {
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution(new IcebergPlugin());
 
@@ -223,7 +234,81 @@ final class TestIcebergThetaSketchForStats
                 javaUuidToTrinoUuid(java.util.UUID.fromString("406caec7-68b9-4778-81b2-a12ece70c8b1"))));
     }
 
+    @Test
+    void testDenseSketch()
+    {
+        // The HLL sketch leaves its sparse form at about 385 values
+        assertHashedAsIcebergValue(BIGINT, LongStream.range(0, 5_000).boxed().collect(toImmutableList()));
+    }
+
+    @Test
+    void testHllCombine()
+    {
+        ValueBlock first = createBlock(BIGINT, LongStream.range(0, 3_000).boxed().collect(toImmutableList()));
+        ValueBlock second = createBlock(BIGINT, LongStream.range(2_000, 5_000).boxed().collect(toImmutableList()));
+
+        HllUnion expected = new HllUnion(LG_K);
+        expected.update(referenceHllSketch(BIGINT, first));
+        expected.update(referenceHllSketch(BIGINT, second));
+
+        TestingAggregationFunction function = FUNCTION_RESOLUTION.getAggregateFunction(IcebergHllSketchForStats.NAME, fromTypes(BIGINT));
+        Aggregator finalAggregator = function.createAggregatorFactory(FINAL, ImmutableList.of(0), OptionalInt.empty())
+                .createAggregator(new AggregationMetrics());
+        for (ValueBlock block : ImmutableList.of(first, second)) {
+            Aggregator partialAggregator = function.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty())
+                    .createAggregator(new AggregationMetrics());
+            partialAggregator.processPage(new Page(block));
+            BlockBuilder intermediate = function.getIntermediateType().createBlockBuilder(null, 1);
+            partialAggregator.evaluate(intermediate);
+            finalAggregator.processPage(new Page(intermediate.build()));
+        }
+        BlockBuilder output = VARBINARY.createBlockBuilder(null, 1);
+        finalAggregator.evaluate(output);
+
+        assertThat(VARBINARY.getSlice(output.build(), 0).getBytes()).isEqualTo(expected.getResult(HLL_TYPE).toCompactByteArray());
+    }
+
     private static void assertHashedAsIcebergValue(Type type, List<?> values)
+    {
+        ValueBlock block = createBlock(type, values);
+
+        UpdatableThetaSketch expectedTheta = UpdatableThetaSketch.builder()
+                .setFamily(Family.ALPHA)
+                .build();
+        int expectedDistinctValues = 0;
+        for (ByteBuffer serializedValue : icebergSerializedValues(type, block)) {
+            // the sketch ignores empty values
+            if (serializedValue.hasRemaining()) {
+                expectedDistinctValues++;
+            }
+            expectedTheta.update(serializedValue);
+        }
+        HllSketch expectedHll = referenceHllSketch(type, block);
+        assertEstimate(expectedTheta.getEstimate(), expectedDistinctValues);
+        assertEstimate(expectedHll.getEstimate(), expectedDistinctValues);
+
+        Block thetaOutput = aggregate(IcebergThetaSketchForStats.NAME, type, block);
+        assertThat(DataSketchStateSerializer.deserialize(thetaOutput, 0).toByteArray()).isEqualTo(expectedTheta.compact().toByteArray());
+
+        Block hllOutput = aggregate(IcebergHllSketchForStats.NAME, type, block);
+        // Compare the raw output, since a heapified sketch may serialize its coupons in a different order
+        assertThat(VARBINARY.getSlice(hllOutput, 0).getBytes()).isEqualTo(expectedHll.toCompactByteArray());
+    }
+
+    @SuppressWarnings("NumericCastThatLosesPrecision")
+    private static void assertEstimate(double estimate, int expectedDistinctValues)
+    {
+        // Sketches are exact for small inputs only
+        if (expectedDistinctValues < 1_000) {
+            // Same rounding as NdvSketch#estimate
+            assertThat((long) estimate).isEqualTo(expectedDistinctValues);
+        }
+        else {
+            assertThat(estimate).isCloseTo(expectedDistinctValues, withinPercentage(5));
+        }
+    }
+
+    private static ValueBlock createBlock(Type type, List<?> values)
     {
         BlockBuilder blockBuilder = type.createBlockBuilder(null, values.size() + 1);
         for (Object value : values) {
@@ -231,32 +316,40 @@ final class TestIcebergThetaSketchForStats
         }
         // nulls are not counted
         blockBuilder.appendNull();
-        ValueBlock block = blockBuilder.buildValueBlock();
+        return blockBuilder.buildValueBlock();
+    }
 
-        UpdatableThetaSketch expected = UpdatableThetaSketch.builder()
-                .setFamily(Family.ALPHA)
-                .build();
+    private static List<ByteBuffer> icebergSerializedValues(Type type, Block block)
+    {
         org.apache.iceberg.types.Type icebergType = toIcebergTypeForNewColumn(type, new AtomicInteger(1));
-        int expectedDistinctValues = 0;
-        for (int position = 0; position < values.size(); position++) {
-            Object icebergValue = convertTrinoValueToIceberg(type, readNativeValue(type, block, position));
-            ByteBuffer serializedValue = Conversions.toByteBuffer(icebergType, icebergValue);
-            // the sketch ignores empty values
-            if (serializedValue.hasRemaining()) {
-                expectedDistinctValues++;
+        ImmutableList.Builder<ByteBuffer> serializedValues = ImmutableList.builder();
+        for (int position = 0; position < block.getPositionCount(); position++) {
+            if (!block.isNull(position)) {
+                Object icebergValue = convertTrinoValueToIceberg(type, readNativeValue(type, block, position));
+                serializedValues.add(Conversions.toByteBuffer(icebergType, icebergValue));
             }
-            expected.update(serializedValue);
         }
-        assertThat(expected.getEstimate()).isEqualTo(expectedDistinctValues);
+        return serializedValues.build();
+    }
 
+    private static HllSketch referenceHllSketch(Type type, Block block)
+    {
+        HllSketch sketch = new HllSketch(LG_K, HLL_TYPE);
+        for (ByteBuffer serializedValue : icebergSerializedValues(type, block)) {
+            sketch.update(serializedValue);
+        }
+        return sketch;
+    }
+
+    private static Block aggregate(String functionName, Type type, ValueBlock block)
+    {
         // resolve the function like the engine does, as there is an input function per type
-        Aggregator aggregator = FUNCTION_RESOLUTION.getAggregateFunction(IcebergThetaSketchForStats.NAME, fromTypes(type))
+        Aggregator aggregator = FUNCTION_RESOLUTION.getAggregateFunction(functionName, fromTypes(type))
                 .createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty())
                 .createAggregator(new AggregationMetrics());
         aggregator.processPage(new Page(block));
         BlockBuilder output = VARBINARY.createBlockBuilder(null, 1);
         aggregator.evaluate(output);
-
-        assertThat(DataSketchStateSerializer.deserialize(output.build(), 0).toByteArray()).isEqualTo(expected.compact().toByteArray());
+        return output.build();
     }
 }

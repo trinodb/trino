@@ -77,6 +77,7 @@ public class IcebergConfig
     private Duration dynamicFilteringWaitTimeout = new Duration(1, SECONDS);
     private boolean tableStatisticsEnabled = true;
     private boolean collectExtendedStatisticsOnWrite = true;
+    private NdvSketchAlgorithm ndvSketchAlgorithm = NdvSketchAlgorithm.THETA;
     private boolean projectionPushdownEnabled = true;
     private boolean registerTableProcedureEnabled;
     private boolean addFilesProcedureEnabled;
@@ -280,6 +281,20 @@ public class IcebergConfig
     public IcebergConfig setCollectExtendedStatisticsOnWrite(boolean collectExtendedStatisticsOnWrite)
     {
         this.collectExtendedStatisticsOnWrite = collectExtendedStatisticsOnWrite;
+        return this;
+    }
+
+    @NotNull
+    public NdvSketchAlgorithm getNdvSketchAlgorithm()
+    {
+        return ndvSketchAlgorithm;
+    }
+
+    @Config("iceberg.extended-statistics.ndv-sketch-algorithm")
+    @ConfigDescription("Algorithm for number of distinct values (NDV) statistics sketches")
+    public IcebergConfig setNdvSketchAlgorithm(NdvSketchAlgorithm ndvSketchAlgorithm)
+    {
+        this.ndvSketchAlgorithm = ndvSketchAlgorithm;
         return this;
     }
 
