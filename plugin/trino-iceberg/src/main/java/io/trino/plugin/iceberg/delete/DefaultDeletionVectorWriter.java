@@ -66,6 +66,7 @@ import java.util.function.Function;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_WRITER_DATA_ERROR;
@@ -151,7 +152,7 @@ public class DefaultDeletionVectorWriter
                     Collection<DeleteFile> deleteFiles = existingDeletes.fileScopedDeletes().get(dataFilePath);
                     for (DeleteFile deleteFile : deleteFiles) {
                         try (ConnectorPageSource connectorPageSource = openDeleteFilePageSource(session, deleteFile, fileSystem)) {
-                            PositionDeleteReader.readSingleFilePositionDeletes(connectorPageSource, deletionVector::add);
+                            PositionDeleteReader.readMultiFilePositionDeletes(connectorPageSource, utf8Slice(dataFilePath), deletionVector::add);
                         }
                         catch (IOException e) {
                             throw new TrinoException(ICEBERG_BAD_DATA, "Failed to read position delete file: " + deleteFile.location(), e);

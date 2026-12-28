@@ -121,24 +121,7 @@ public final class PositionDeleteReader
                 (positionUpperBound.isEmpty() || positionUpperBound.orElseThrow() >= startRowPosition.orElseThrow());
     }
 
-    public static void readSingleFilePositionDeletes(ConnectorPageSource pageSource, LongConsumer filePositionConsumer)
-    {
-        while (!pageSource.isFinished()) {
-            getFutureValue(pageSource.isBlocked());
-            SourcePage page = pageSource.getNextSourcePage();
-            if (page == null) {
-                continue;
-            }
-
-            Block block = page.getBlock(0);
-
-            for (int position = 0; position < page.getPositionCount(); position++) {
-                filePositionConsumer.accept(BIGINT.getLong(block, position));
-            }
-        }
-    }
-
-    private static void readMultiFilePositionDeletes(ConnectorPageSource pageSource, Slice targetPath, LongConsumer filePositionConsumer)
+    public static void readMultiFilePositionDeletes(ConnectorPageSource pageSource, Slice targetPath, LongConsumer filePositionConsumer)
     {
         // Use a linear search since we expect most deletion files to only contain
         // entries for a single path. The comparison cost is minimal if the
