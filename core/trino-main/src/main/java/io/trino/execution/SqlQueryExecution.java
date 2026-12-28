@@ -527,10 +527,9 @@ public class SqlQueryExecution
                     return;
                 }
 
-                // if query is not finished, start the scheduler, otherwise cancel it
+                // start even if the query is done so the scheduler reports final query info; it is null once that is set
                 QueryScheduler scheduler = queryScheduler.get();
-
-                if (!stateMachine.isDone()) {
+                if (scheduler != null) {
                     scheduler.start();
                 }
             }
