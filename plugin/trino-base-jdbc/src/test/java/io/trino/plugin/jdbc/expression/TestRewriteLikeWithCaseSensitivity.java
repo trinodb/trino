@@ -28,12 +28,13 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRewriteLikeWithCaseSensitivity
         extends BaseTestRewriteLikeWithCaseSensitivity
 {
-    private final RewriteLikeWithCaseSensitivity rewrite = new RewriteLikeWithCaseSensitivity();
+    private final RewriteLikeWithCaseSensitivity rewrite = new RewriteLikeWithCaseSensitivity(pattern -> pattern.replace("[", "[[]"));
 
     @Override
     protected ConnectorExpressionRule<Call, ParameterizedExpression> getRewrite()
@@ -127,7 +128,7 @@ public class TestRewriteLikeWithCaseSensitivity
         assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE ?");
         assertThat(rewritten.parameters()).isEqualTo(List.of(
                 new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
-                new QueryParameter(VARCHAR, Optional.of(utf8Slice("a[%")))));
+                new QueryParameter(createVarcharType(5), Optional.of(utf8Slice("a[[]%")))));
     }
 
     @Test
@@ -139,6 +140,13 @@ public class TestRewriteLikeWithCaseSensitivity
                 List.of(
                         new Variable("case_sensitive_value", VARCHAR),
                         new Variable("pattern", VARCHAR))));
+
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(null, VARCHAR))));
     }
 
     @Test

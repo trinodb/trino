@@ -14,6 +14,7 @@
 package io.trino.plugin.jdbc.expression;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
@@ -26,7 +27,9 @@ import io.trino.spi.expression.Variable;
 import io.trino.spi.type.VarcharType;
 
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.argument;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.argumentCount;
@@ -38,7 +41,9 @@ import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.variab
 import static io.trino.plugin.jdbc.CaseSensitivity.CASE_INSENSITIVE;
 import static io.trino.spi.expression.StandardFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNull;
 
 /**
  * Pushes {@code LIKE} down for a constant pattern on a column known to be case-sensitive.
@@ -55,6 +60,16 @@ public class RewriteLikeWithCaseSensitivity
             .with(argument(0).matching(variable().with(type().matching(VarcharType.class::isInstance)).capturedAs(LIKE_VALUE)))
             .with(argument(1).matching(constant().with(type().matching(VarcharType.class::isInstance)).capturedAs(LIKE_PATTERN)));
 
+    private final UnaryOperator<String> patternTranslator;
+
+    /**
+     * @param patternTranslator converts a Trino pattern to the remote {@code LIKE} dialect
+     */
+    public RewriteLikeWithCaseSensitivity(UnaryOperator<String> patternTranslator)
+    {
+        this.patternTranslator = requireNonNull(patternTranslator, "patternTranslator is null");
+    }
+
     @Override
     public Pattern<Call> getPattern()
     {
@@ -69,9 +84,13 @@ public class RewriteLikeWithCaseSensitivity
         if (columnHandle.getJdbcTypeHandle().caseSensitivity().orElse(CASE_INSENSITIVE) == CASE_INSENSITIVE) {
             return Optional.empty();
         }
+        if (!(captures.get(LIKE_PATTERN).getValue() instanceof Slice likePattern)) {
+            return Optional.empty();
+        }
 
+        String translatedPattern = patternTranslator.apply(likePattern.toStringUtf8());
         return context.defaultRewrite(likeValue).flatMap(value ->
-                context.defaultRewrite(captures.get(LIKE_PATTERN)).map(pattern ->
+                context.defaultRewrite(new Constant(utf8Slice(translatedPattern), createVarcharType(translatedPattern.length()))).map(pattern ->
                         new ParameterizedExpression(
                                 format("%s LIKE %s", value.expression(), pattern.expression()),
                                 ImmutableList.<QueryParameter>builder()

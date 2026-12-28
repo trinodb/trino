@@ -34,7 +34,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestRewriteLikeEscapeWithCaseSensitivity
         extends BaseTestRewriteLikeWithCaseSensitivity
 {
-    private final RewriteLikeEscapeWithCaseSensitivity rewrite = new RewriteLikeEscapeWithCaseSensitivity();
+    private final RewriteLikeEscapeWithCaseSensitivity rewrite = new RewriteLikeEscapeWithCaseSensitivity((pattern, escape) -> pattern.replace("[", escape + "["));
 
     @Override
     protected ConnectorExpressionRule<Call, ParameterizedExpression> getRewrite()
@@ -136,7 +136,7 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
         assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE ? ESCAPE ?");
         assertThat(rewritten.parameters()).isEqualTo(List.of(
                 new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
-                new QueryParameter(VARCHAR, Optional.of(utf8Slice("a[%"))),
+                new QueryParameter(createVarcharType(4), Optional.of(utf8Slice("a![%"))),
                 new QueryParameter(createVarcharType(1), Optional.of(utf8Slice("!")))));
     }
 
@@ -150,6 +150,14 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
                         new Variable("case_sensitive_value", VARCHAR),
                         new Variable("pattern", VARCHAR),
                         new Constant(utf8Slice("!"), createVarcharType(1)))));
+
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(null, VARCHAR),
+                        new Constant(utf8Slice("!"), createVarcharType(1)))));
     }
 
     @Test
@@ -162,6 +170,14 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
                         new Variable("case_sensitive_value", VARCHAR),
                         new Constant(utf8Slice("a[%"), VARCHAR),
                         new Variable("escape", VARCHAR))));
+
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Constant(null, VARCHAR))));
     }
 
     @Test
