@@ -25,7 +25,9 @@ import io.trino.metadata.TableHandle;
 import io.trino.plugin.tpch.TpchColumnHandle;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.type.BigintType;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.planner.NodeAndMappings;
 import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
@@ -37,6 +39,7 @@ import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
 
@@ -51,6 +54,7 @@ import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.correlatedJoin;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.groupId;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
@@ -59,6 +63,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestUnaliasSymbolReferences
         extends BasePlanTest
@@ -140,6 +145,100 @@ public class TestUnaliasSymbolReferences
                         ImmutableList.of(ImmutableList.of("symbol")),
                         "groupId",
                         project(values("symbol"))));
+    }
+
+    @Test
+    public void testValuesFastPathPreservesNode()
+    {
+        PlanTester planTester = getPlanTester();
+        planTester.inTransaction(session -> {
+            Metadata metadata = planTester.getPlannerContext().getMetadata();
+            PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
+            PlanBuilder p = new PlanBuilder(idAllocator, planTester.getPlannerContext(), session);
+            Symbol a = p.symbol("a", BIGINT);
+            Symbol b = p.symbol("b", BIGINT);
+            ValuesNode valuesNode = p.values(
+                    ImmutableList.of(a, b),
+                    ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L), new Constant(BIGINT, 2L))));
+
+            PlanNode optimized = new UnaliasSymbolReferences().optimize(
+                    valuesNode,
+                    new PlanOptimizer.Context(
+                            session,
+                            emptySymbolAllocator(),
+                            idAllocator,
+                            WarningCollector.NOOP,
+                            createPlanOptimizersStatsCollector(),
+                            new CachingTableStatsProvider(metadata, session, () -> false),
+                            RuntimeInfoProvider.noImplementation()));
+
+            assertThat(optimized).isSameAs(valuesNode);
+            return null;
+        });
+    }
+
+    @Test
+    public void testValuesDeduplicatesDuplicateOutputs()
+    {
+        assertOptimizedPlan(
+                new UnaliasSymbolReferences(),
+                (p, _, _) -> {
+                    Symbol a = p.symbol("a", BIGINT);
+                    return p.values(
+                            ImmutableList.of(a, a),
+                            ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L), new Constant(BIGINT, 1L))));
+                },
+                values(ImmutableList.of("a"), ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L)))));
+    }
+
+    @Test
+    public void testValuesRewritesCorrelatedReferences()
+    {
+        assertOptimizedPlan(
+                new UnaliasSymbolReferences(),
+                (p, _, _) -> {
+                    Symbol x = p.symbol("x", BIGINT);
+                    Symbol alias = p.symbol("alias", BIGINT);
+                    Symbol y = p.symbol("y", BIGINT);
+                    return p.correlatedJoin(
+                            ImmutableList.of(alias),
+                            p.project(
+                                    Assignments.of(alias, x.toSymbolReference()),
+                                    p.values(ImmutableList.of(x), ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L))))),
+                            p.values(
+                                    ImmutableList.of(y),
+                                    ImmutableList.of(ImmutableList.of(alias.toSymbolReference()))));
+                },
+                correlatedJoin(
+                        ImmutableList.of("x"),
+                        project(values(ImmutableList.of("x"), ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L))))),
+                        values(ImmutableList.of("y"), ImmutableList.of(ImmutableList.of(new Symbol(BIGINT, "x").toSymbolReference())))));
+    }
+
+    @Test
+    public void testValuesReallocatesSymbols()
+    {
+        PlanTester planTester = getPlanTester();
+        planTester.inTransaction(session -> {
+            PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
+            PlanBuilder p = new PlanBuilder(idAllocator, planTester.getPlannerContext(), session);
+            Symbol a = p.symbol("a", BIGINT);
+            ValuesNode valuesNode = p.values(
+                    ImmutableList.of(a),
+                    ImmutableList.of(ImmutableList.of(new Constant(BIGINT, 1L))));
+            SymbolAllocator symbolAllocator = new SymbolAllocator(ImmutableList.of(a));
+
+            NodeAndMappings reallocated = new UnaliasSymbolReferences().reallocateSymbols(
+                    valuesNode,
+                    ImmutableList.of(a),
+                    symbolAllocator);
+
+            assertThat(reallocated.getNode()).isNotSameAs(valuesNode);
+            assertThat(reallocated.getFields()).hasSize(1);
+            assertThat(reallocated.getFields().getFirst()).isNotEqualTo(a);
+            assertThat(reallocated.getNode().getOutputSymbols()).isEqualTo(reallocated.getFields());
+            return null;
+        });
     }
 
     private void assertOptimizedPlan(PlanOptimizer optimizer, PlanCreator planCreator, PlanMatchPattern pattern)

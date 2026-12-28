@@ -102,7 +102,7 @@ public class UnwrapDateTruncInComparison
 {
     public UnwrapDateTruncInComparison(PlannerContext plannerContext)
     {
-        super(createRewrite(plannerContext), session -> !isFunctionPreimagesEnabled(session));
+        super(ExpressionRewriter.skipConstants(createRewrite(plannerContext)), session -> !isFunctionPreimagesEnabled(session));
     }
 
     private static ExpressionRewriter createRewrite(PlannerContext plannerContext)

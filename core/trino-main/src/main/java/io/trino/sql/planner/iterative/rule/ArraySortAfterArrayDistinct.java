@@ -45,7 +45,7 @@ public class ArraySortAfterArrayDistinct
 
     public ArraySortAfterArrayDistinct(PlannerContext plannerContext)
     {
-        super((expression, context) -> rewrite(expression, plannerContext.getMetadata(), context.getSession()));
+        super(ExpressionRewriter.skipConstants((expression, context) -> rewrite(expression, plannerContext.getMetadata(), context.getSession())));
     }
 
     @Override

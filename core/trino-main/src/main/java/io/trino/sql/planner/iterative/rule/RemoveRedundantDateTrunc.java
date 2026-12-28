@@ -39,7 +39,7 @@ public class RemoveRedundantDateTrunc
 {
     public RemoveRedundantDateTrunc()
     {
-        super((expression, _) -> rewrite(expression));
+        super(ExpressionRewriter.skipConstants((expression, _) -> rewrite(expression)));
     }
 
     private static Expression rewrite(Expression expression)

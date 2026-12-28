@@ -31,7 +31,8 @@ public final class UnwrapFunctionInComparison
     public UnwrapFunctionInComparison(PlannerContext plannerContext)
     {
         ComparisonPreimages preimages = new ComparisonPreimages(plannerContext);
-        super((expression, context) -> unwrap(plannerContext, preimages, context.getSession(), context.getSymbolAllocator(), expression), session -> isFunctionPreimagesEnabled(session));
+        super(ExpressionRewriter.skipConstants((expression, context) -> unwrap(plannerContext, preimages, context.getSession(), context.getSymbolAllocator(), expression)),
+                session -> isFunctionPreimagesEnabled(session));
     }
 
     public static Expression unwrap(PlannerContext plannerContext, Session session, SymbolAllocator allocator, Expression expression)

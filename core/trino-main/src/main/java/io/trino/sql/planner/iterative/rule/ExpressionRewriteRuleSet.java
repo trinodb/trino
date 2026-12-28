@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.Symbol;
@@ -41,12 +42,13 @@ import io.trino.sql.planner.rowpattern.ScalarValuePointer;
 import io.trino.sql.planner.rowpattern.ValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
 
+import java.util.List;
+import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static io.trino.sql.planner.plan.Patterns.filter;
 import static io.trino.sql.planner.plan.Patterns.join;
@@ -61,6 +63,42 @@ public class ExpressionRewriteRuleSet
     public interface ExpressionRewriter
     {
         Expression rewrite(Expression expression, Rule.Context context);
+
+        default boolean rewritesConstants()
+        {
+            return true;
+        }
+
+        static ExpressionRewriter skipConstants(ExpressionRewriter rewriter)
+        {
+            requireNonNull(rewriter, "rewriter is null");
+            if (!rewriter.rewritesConstants()) {
+                return rewriter;
+            }
+            return new ExpressionRewriter()
+            {
+                @Override
+                public Expression rewrite(Expression expression, Rule.Context context)
+                {
+                    if (expression instanceof Constant) {
+                        return expression;
+                    }
+                    return rewriter.rewrite(expression, context);
+                }
+
+                @Override
+                public boolean rewritesConstants()
+                {
+                    return false;
+                }
+
+                @Override
+                public String toString()
+                {
+                    return rewriter.toString();
+                }
+            };
+        }
     }
 
     private final ExpressionRewriter rewriter;
@@ -145,11 +183,35 @@ public class ExpressionRewriteRuleSet
         @Override
         public Result apply(ProjectNode projectNode, Captures captures, Context context)
         {
-            Assignments assignments = projectNode.getAssignments().rewrite(x -> rewriter.rewrite(x, context));
-            if (projectNode.getAssignments().equals(assignments)) {
-                return Result.empty();
+            Assignments assignments = projectNode.getAssignments();
+            ImmutableMap.Builder<Symbol, Expression> rewrittenAssignments = null;
+            int index = 0;
+            for (Entry<Symbol, Expression> entry : assignments.entrySet()) {
+                Expression original = entry.getValue();
+                Expression rewritten = rewriter.rewrite(original, context);
+                if (rewritten != original && !original.equals(rewritten)) {
+                    if (rewrittenAssignments == null) {
+                        rewrittenAssignments = ImmutableMap.builderWithExpectedSize(assignments.size());
+                        int copied = 0;
+                        for (Entry<Symbol, Expression> previous : assignments.entrySet()) {
+                            if (copied == index) {
+                                break;
+                            }
+                            rewrittenAssignments.put(previous);
+                            copied++;
+                        }
+                    }
+                    rewrittenAssignments.put(entry.getKey(), rewritten);
+                }
+                else if (rewrittenAssignments != null) {
+                    rewrittenAssignments.put(entry);
+                }
+                index++;
             }
-            return Result.ofPlanNode(new ProjectNode(projectNode.getId(), projectNode.getSource(), assignments));
+            if (rewrittenAssignments != null) {
+                return Result.ofPlanNode(new ProjectNode(projectNode.getId(), projectNode.getSource(), new Assignments(rewrittenAssignments.buildOrThrow())));
+            }
+            return Result.empty();
         }
 
         @Override
@@ -186,25 +248,55 @@ public class ExpressionRewriteRuleSet
         @Override
         public Result apply(AggregationNode aggregationNode, Captures captures, Context context)
         {
-            boolean anyRewritten = false;
-            ImmutableMap.Builder<Symbol, Aggregation> aggregations = ImmutableMap.builder();
-            for (Entry<Symbol, Aggregation> entry : aggregationNode.getAggregations().entrySet()) {
+            Map<Symbol, Aggregation> originalAggregations = aggregationNode.getAggregations();
+            ImmutableMap.Builder<Symbol, Aggregation> aggregations = null;
+            int index = 0;
+            for (Entry<Symbol, Aggregation> entry : originalAggregations.entrySet()) {
                 Aggregation aggregation = entry.getValue();
-                Aggregation newAggregation = new Aggregation(
-                        aggregation.getResolvedFunction(),
-                        aggregation.getArguments().stream()
-                                .map(argument -> rewriter.rewrite(argument, context))
-                                .collect(toImmutableList()),
-                        aggregation.isDistinct(),
-                        aggregation.getFilter(),
-                        aggregation.getOrderingScheme(),
-                        aggregation.getMask());
-                aggregations.put(entry.getKey(), newAggregation);
-                if (!aggregation.equals(newAggregation)) {
-                    anyRewritten = true;
+                List<Expression> originalArguments = aggregation.getArguments();
+                ImmutableList.Builder<Expression> rewrittenArguments = null;
+                for (int i = 0; i < originalArguments.size(); i++) {
+                    Expression argument = originalArguments.get(i);
+                    Expression rewrittenArgument = rewriter.rewrite(argument, context);
+                    if (rewrittenArgument != argument && !argument.equals(rewrittenArgument)) {
+                        if (rewrittenArguments == null) {
+                            rewrittenArguments = ImmutableList.builderWithExpectedSize(originalArguments.size());
+                            for (int j = 0; j < i; j++) {
+                                rewrittenArguments.add(originalArguments.get(j));
+                            }
+                        }
+                        rewrittenArguments.add(rewrittenArgument);
+                    }
+                    else if (rewrittenArguments != null) {
+                        rewrittenArguments.add(argument);
+                    }
                 }
+                if (rewrittenArguments != null) {
+                    if (aggregations == null) {
+                        aggregations = ImmutableMap.builderWithExpectedSize(originalAggregations.size());
+                        int copied = 0;
+                        for (Entry<Symbol, Aggregation> previous : originalAggregations.entrySet()) {
+                            if (copied == index) {
+                                break;
+                            }
+                            aggregations.put(previous);
+                            copied++;
+                        }
+                    }
+                    aggregations.put(entry.getKey(), new Aggregation(
+                            aggregation.getResolvedFunction(),
+                            rewrittenArguments.build(),
+                            aggregation.isDistinct(),
+                            aggregation.getFilter(),
+                            aggregation.getOrderingScheme(),
+                            aggregation.getMask()));
+                }
+                else if (aggregations != null) {
+                    aggregations.put(entry);
+                }
+                index++;
             }
-            if (anyRewritten) {
+            if (aggregations != null) {
                 return Result.ofPlanNode(AggregationNode.builderFrom(aggregationNode)
                         .setAggregations(aggregations.buildOrThrow())
                         .build());
@@ -246,8 +338,9 @@ public class ExpressionRewriteRuleSet
         @Override
         public Result apply(FilterNode filterNode, Captures captures, Context context)
         {
-            Expression rewritten = rewriter.rewrite(filterNode.getPredicate(), context);
-            if (filterNode.getPredicate().equals(rewritten)) {
+            Expression original = filterNode.getPredicate();
+            Expression rewritten = rewriter.rewrite(original, context);
+            if (rewritten == original || original.equals(rewritten)) {
                 return Result.empty();
             }
             return Result.ofPlanNode(new FilterNode(filterNode.getId(), filterNode.getSource(), rewritten));
@@ -287,24 +380,28 @@ public class ExpressionRewriteRuleSet
         @Override
         public Result apply(JoinNode joinNode, Captures captures, Context context)
         {
-            Optional<Expression> filter = joinNode.getFilter().map(x -> rewriter.rewrite(x, context));
-            if (!joinNode.getFilter().equals(filter)) {
-                return Result.ofPlanNode(new JoinNode(
-                        joinNode.getId(),
-                        joinNode.getType(),
-                        joinNode.getLeft(),
-                        joinNode.getRight(),
-                        joinNode.getCriteria(),
-                        joinNode.getLeftOutputSymbols(),
-                        joinNode.getRightOutputSymbols(),
-                        joinNode.isMaySkipOutputDuplicates(),
-                        filter,
-                        joinNode.getDistributionType(),
-                        joinNode.isSpillable(),
-                        joinNode.getDynamicFilters(),
-                        joinNode.getReorderJoinStatsAndCost()));
+            if (joinNode.getFilter().isEmpty()) {
+                return Result.empty();
             }
-            return Result.empty();
+            Expression original = joinNode.getFilter().get();
+            Expression rewritten = rewriter.rewrite(original, context);
+            if (rewritten == original || original.equals(rewritten)) {
+                return Result.empty();
+            }
+            return Result.ofPlanNode(new JoinNode(
+                    joinNode.getId(),
+                    joinNode.getType(),
+                    joinNode.getLeft(),
+                    joinNode.getRight(),
+                    joinNode.getCriteria(),
+                    joinNode.getLeftOutputSymbols(),
+                    joinNode.getRightOutputSymbols(),
+                    joinNode.isMaySkipOutputDuplicates(),
+                    Optional.of(rewritten),
+                    joinNode.getDistributionType(),
+                    joinNode.isSpillable(),
+                    joinNode.getDynamicFilters(),
+                    joinNode.getReorderJoinStatsAndCost()));
         }
 
         @Override
@@ -345,28 +442,65 @@ public class ExpressionRewriteRuleSet
                 return Result.empty();
             }
 
-            boolean anyRewritten = false;
-            ImmutableList.Builder<Expression> rows = ImmutableList.builder();
-            for (Expression original : valuesNode.getRows().get()) {
+            if (!rewriter.rewritesConstants() && valuesNode.isAllConstantRows()) {
+                return Result.empty();
+            }
+
+            List<Expression> originalRows = valuesNode.getRows().get();
+            ImmutableList.Builder<Expression> rows = null;
+            for (int rowIndex = 0; rowIndex < originalRows.size(); rowIndex++) {
+                Expression original = originalRows.get(rowIndex);
                 Expression rewritten;
                 if (original instanceof Row row) {
                     // preserve the structure of row
-                    rewritten = new Row(
-                            row.items().stream().map(item -> rewriter.rewrite(item, context)).toList(),
-                            row.type());
+                    rewritten = rewriteRow(row, context);
                 }
                 else {
                     rewritten = rewriter.rewrite(original, context);
                 }
-                if (!original.equals(rewritten)) {
-                    anyRewritten = true;
+                if (rewritten != original && !original.equals(rewritten)) {
+                    if (rows == null) {
+                        rows = ImmutableList.builderWithExpectedSize(originalRows.size());
+                        for (int j = 0; j < rowIndex; j++) {
+                            rows.add(originalRows.get(j));
+                        }
+                    }
+                    rows.add(rewritten);
                 }
-                rows.add(rewritten);
+                else if (rows != null) {
+                    rows.add(original);
+                }
             }
-            if (anyRewritten) {
+            if (rows != null) {
                 return Result.ofPlanNode(new ValuesNode(valuesNode.getId(), valuesNode.getOutputSymbols(), rows.build()));
             }
             return Result.empty();
+        }
+
+        private Row rewriteRow(Row row, Context context)
+        {
+            List<Expression> items = row.items();
+            ImmutableList.Builder<Expression> rewrittenItems = null;
+            for (int i = 0; i < items.size(); i++) {
+                Expression item = items.get(i);
+                Expression rewrittenItem = rewriter.rewrite(item, context);
+                if (rewrittenItem != item && !item.equals(rewrittenItem)) {
+                    if (rewrittenItems == null) {
+                        rewrittenItems = ImmutableList.builderWithExpectedSize(items.size());
+                        for (int j = 0; j < i; j++) {
+                            rewrittenItems.add(items.get(j));
+                        }
+                    }
+                    rewrittenItems.add(rewrittenItem);
+                }
+                else if (rewrittenItems != null) {
+                    rewrittenItems.add(item);
+                }
+            }
+            if (rewrittenItems != null) {
+                return new Row(rewrittenItems.build(), row.type());
+            }
+            return row;
         }
 
         @Override

@@ -34,7 +34,7 @@ public class RemoveDuplicateConditions
 {
     public RemoveDuplicateConditions()
     {
-        super(createRewrite());
+        super(ExpressionRewriter.skipConstants(createRewrite()));
     }
 
     private static ExpressionRewriter createRewrite()
