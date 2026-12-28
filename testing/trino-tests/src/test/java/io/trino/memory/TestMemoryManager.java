@@ -99,9 +99,11 @@ public class TestMemoryManager
                 .buildOrThrow();
 
         try (QueryRunner queryRunner = createQueryRunner(TINY_SESSION, properties)) {
+            // Each node enforces the per-node limit as it allocates, while the coordinator checks the summed reservations against
+            // the distributed limit, so either can fail the query first
             assertThatThrownBy(() -> queryRunner.execute("SELECT COUNT(*), clerk FROM orders GROUP BY clerk"))
                     .isInstanceOf(RuntimeException.class)
-                    .hasMessageStartingWith("Query exceeded per-node memory limit of ");
+                    .hasMessageMatching("Query exceeded (per-node|distributed user) memory limit of 1kB.*");
             Session session = testSessionBuilder()
                     .setCatalog("tpch")
                     .setSchema("tiny")
