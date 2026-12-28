@@ -49,6 +49,62 @@ function download(name: string, type: string, content: string | ArrayBuffer) {
 }
 
 // Memoized, as the panel around it renders on every change of the workbench state
+const cell = { px: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }
+
+interface RowProps {
+    row: unknown[]
+    rowIndex: number
+    // position shown in the first column
+    number: number
+    top: number
+    columnCount: number
+    widths: Record<number, number>
+    selectedColumn: number | undefined
+    onSelect: (selection: { row: number; column: number }) => void
+}
+
+// Memoized, so that scrolling renders only the rows that enter the view, not every cell again.
+const Row = memo(({ row, rowIndex, number, top, columnCount, widths, selectedColumn, onSelect }: RowProps) => (
+    <Box
+        sx={{
+            display: 'flex',
+            position: 'absolute',
+            top,
+            height: ROW_HEIGHT,
+            lineHeight: `${ROW_HEIGHT}px`,
+            width: '100%',
+            borderBottom: 1,
+            borderColor: 'divider',
+            bgcolor: selectedColumn !== undefined ? 'action.hover' : undefined,
+        }}
+    >
+        <Box sx={{ ...cell, width: INDEX_WIDTH, color: 'text.secondary' }}>{number}</Box>
+        {Array.from({ length: columnCount }, (_, column) => {
+            const value = row[column]
+            const isNull = value === null || value === undefined
+            return (
+                <Box
+                    key={column}
+                    onClick={() => onSelect({ row: rowIndex, column })}
+                    sx={{
+                        ...cell,
+                        width: widths[column] ?? COLUMN_WIDTH,
+                        color: isNull ? 'text.disabled' : undefined,
+                        fontStyle: isNull ? 'italic' : undefined,
+                        textAlign: typeof value === 'number' ? 'right' : undefined,
+                        outline: selectedColumn === column ? '2px solid' : undefined,
+                        outlineColor: 'secondary.main',
+                        outlineOffset: -2,
+                    }}
+                >
+                    {cellText(value)}
+                </Box>
+            )
+        })}
+    </Box>
+))
+Row.displayName = 'Row'
+
 export const ResultGrid = memo(({ columns, rows, rowCount, pageSize }: ResultGridProps) => {
     const { showSnackbar } = useSnackbar()
     const viewport = useViewport<HTMLDivElement>()
@@ -62,31 +118,41 @@ export const ResultGrid = memo(({ columns, rows, rowCount, pageSize }: ResultGri
 
     // Indexes into rows after filtering and sorting, or null when rows are shown as they
     // arrived, so that appending pages to a large unfiltered result costs nothing here.
+    // Sorting is kept apart from filtering, so that typing in a filter does not sort again.
+    const sorted = useMemo(() => {
+        if (!sort) {
+            return null
+        }
+        const indexes = Array.from({ length: rowCount }, (_, index) => index)
+        const direction = sort.descending ? -1 : 1
+        return indexes.sort((a, b) => {
+            const left = rows[a][sort.column]
+            const right = rows[b][sort.column]
+            const nullOrder = (left ?? null) === null || (right ?? null) === null
+            // nulls sort last regardless of direction
+            return nullOrder ? compareCells(left, right) : direction * compareCells(left, right)
+        })
+    }, [rows, rowCount, sort])
     const view = useMemo(() => {
         const active = Object.entries(deferredFilters)
             .filter(([, text]) => text)
             .map(([column, text]) => [Number(column), text.toLowerCase()] as const)
-        if (active.length === 0 && !sort) {
-            return null
+        if (active.length === 0) {
+            return sorted
+        }
+        const matches = (i: number) =>
+            active.every(([column, text]) => cellText(rows[i][column]).toLowerCase().includes(text))
+        if (sorted) {
+            return sorted.filter(matches)
         }
         const indexes: number[] = []
         for (let i = 0; i < rowCount; i++) {
-            if (active.every(([column, text]) => cellText(rows[i][column]).toLowerCase().includes(text))) {
+            if (matches(i)) {
                 indexes.push(i)
             }
         }
-        if (sort) {
-            const direction = sort.descending ? -1 : 1
-            indexes.sort((a, b) => {
-                const left = rows[a][sort.column]
-                const right = rows[b][sort.column]
-                const nullOrder = (left ?? null) === null || (right ?? null) === null
-                // nulls sort last regardless of direction
-                return nullOrder ? compareCells(left, right) : direction * compareCells(left, right)
-            })
-        }
         return indexes
-    }, [rows, rowCount, sort, deferredFilters])
+    }, [rows, rowCount, sorted, deferredFilters])
 
     const viewLength = view ? view.length : rowCount
     const rowIndexAt = (position: number) => (view ? view[position] : position)
@@ -151,7 +217,6 @@ export const ResultGrid = memo(({ columns, rows, rowCount, pageSize }: ResultGri
         window.addEventListener('pointermove', move)
         window.addEventListener('pointerup', stop)
     }
-    const cell = { px: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }
 
     return (
         <Box sx={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0 }}>
@@ -278,49 +343,18 @@ export const ResultGrid = memo(({ columns, rows, rowCount, pageSize }: ResultGri
                     <Box sx={{ position: 'relative', height: pageLength * ROW_HEIGHT }}>
                         {visible.map((offset) => {
                             const rowIndex = rowIndexAt(pageStart + offset)
-                            const row = rows[rowIndex]
                             return (
-                                <Box
+                                <Row
                                     key={rowIndex}
-                                    sx={{
-                                        display: 'flex',
-                                        position: 'absolute',
-                                        top: offset * ROW_HEIGHT,
-                                        height: ROW_HEIGHT,
-                                        lineHeight: `${ROW_HEIGHT}px`,
-                                        width: '100%',
-                                        borderBottom: 1,
-                                        borderColor: 'divider',
-                                        bgcolor: selected?.row === rowIndex ? 'action.hover' : undefined,
-                                    }}
-                                >
-                                    <Box sx={{ ...cell, width: INDEX_WIDTH, color: 'text.secondary' }}>
-                                        {pageStart + offset + 1}
-                                    </Box>
-                                    {columns.map((_, column) => {
-                                        const value = row[column]
-                                        const isNull = value === null || value === undefined
-                                        const isSelected = selected?.row === rowIndex && selected.column === column
-                                        return (
-                                            <Box
-                                                key={column}
-                                                onClick={() => setSelected({ row: rowIndex, column })}
-                                                sx={{
-                                                    ...cell,
-                                                    width: widthOf(column),
-                                                    color: isNull ? 'text.disabled' : undefined,
-                                                    fontStyle: isNull ? 'italic' : undefined,
-                                                    textAlign: typeof value === 'number' ? 'right' : undefined,
-                                                    outline: isSelected ? '2px solid' : undefined,
-                                                    outlineColor: 'secondary.main',
-                                                    outlineOffset: -2,
-                                                }}
-                                            >
-                                                {cellText(value)}
-                                            </Box>
-                                        )
-                                    })}
-                                </Box>
+                                    row={rows[rowIndex]}
+                                    rowIndex={rowIndex}
+                                    number={pageStart + offset + 1}
+                                    top={offset * ROW_HEIGHT}
+                                    columnCount={columns.length}
+                                    widths={widths}
+                                    selectedColumn={selected?.row === rowIndex ? selected.column : undefined}
+                                    onSelect={setSelected}
+                                />
                             )
                         })}
                     </Box>
