@@ -110,6 +110,21 @@ public class TestDeltaLakeFileStatistics
     }
 
     @Test
+    void testRetainedSizeCountsStructFieldDecimalBounds()
+    {
+        String decimal = "12345678901234567890.123456789012345678";
+        long topLevelDecimalBoundsSize = retainedSize("{\"d\":%s}".formatted(decimal)) - retainedSize("{\"d\":1}");
+        assertThat(topLevelDecimalBoundsSize).isPositive();
+        assertThat(retainedSize("{\"s\":{\"d\":%s}}".formatted(decimal)) - retainedSize("{\"s\":{\"d\":1}}")).isEqualTo(topLevelDecimalBoundsSize);
+        assertThat(retainedSize("{\"s\":{\"t\":{\"d\":%s}}}".formatted(decimal)) - retainedSize("{\"s\":{\"t\":{\"d\":1}}}")).isEqualTo(topLevelDecimalBoundsSize);
+    }
+
+    private static long retainedSize(String bounds)
+    {
+        return DeltaLakeJsonFileStatistics.create("{\"numRecords\":1,\"minValues\":%s,\"maxValues\":%s}".formatted(bounds, bounds)).getRetainedSizeInBytes();
+    }
+
+    @Test
     void testMissingTightBounds()
             throws Exception
     {

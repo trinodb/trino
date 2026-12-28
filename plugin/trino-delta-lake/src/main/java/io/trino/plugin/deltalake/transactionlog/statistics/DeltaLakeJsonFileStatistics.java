@@ -26,8 +26,14 @@ import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
+import tools.jackson.core.JsonParser;
+import tools.jackson.databind.DeserializationContext;
+import tools.jackson.databind.deser.std.StdDeserializer;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.module.SimpleModule;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.ZonedDateTime;
@@ -40,6 +46,8 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.math.LongMath.divide;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.plugin.base.util.JsonUtils.parseJson;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogAccess.toCanonicalNameKeyedMap;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.JSON_STATISTICS_TIMESTAMP_FORMATTER;
@@ -47,22 +55,32 @@ import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.STAR
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.START_OF_MODERN_ERA_EPOCH_MICROS;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.deserializeColumnValue;
 import static io.trino.spi.type.DateType.DATE;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
+import static io.trino.spi.type.Decimals.MAX_SHORT_PRECISION;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static java.lang.Math.floorDiv;
+import static java.lang.Math.max;
 import static java.math.RoundingMode.UNNECESSARY;
 import static java.time.ZoneOffset.UTC;
 import static java.util.Objects.requireNonNull;
+import static tools.jackson.core.JsonToken.VALUE_NUMBER_FLOAT;
 
 public class DeltaLakeJsonFileStatistics
         implements DeltaLakeFileStatistics
 {
     private static final Logger log = Logger.get(DeltaLakeJsonFileStatistics.class);
     private static final long INSTANCE_SIZE = instanceSize(DeltaLakeJsonFileStatistics.class);
-    private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get();
+    private static final long BIG_DECIMAL_INSTANCE_SIZE = instanceSize(BigDecimal.class);
+    private static final long BIG_INTEGER_INSTANCE_SIZE = instanceSize(BigInteger.class);
+    private static final long STRING_INSTANCE_SIZE = instanceSize(String.class);
+    private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get()
+            .rebuild()
+            .addModule(new SimpleModule().addDeserializer(Number.class, new StatisticsNumberDeserializer()))
+            .build();
 
     private final Optional<Long> numRecords;
     private final Optional<Map<CanonicalColumnName, Object>> minValues;
@@ -232,15 +250,36 @@ public class DeltaLakeJsonFileStatistics
     {
         long totalSize = INSTANCE_SIZE;
         if (minValues.isPresent()) {
-            totalSize += estimatedSizeOf(minValues.get(), CanonicalColumnName::getRetainedSize, _ -> SizeOf.sizeOfObjectArray(1));
+            totalSize += estimatedSizeOf(minValues.get(), CanonicalColumnName::getRetainedSize, DeltaLakeJsonFileStatistics::sizeOfMinMaxStatsEntry);
         }
         if (maxValues.isPresent()) {
-            totalSize += estimatedSizeOf(maxValues.get(), CanonicalColumnName::getRetainedSize, _ -> SizeOf.sizeOfObjectArray(1));
+            totalSize += estimatedSizeOf(maxValues.get(), CanonicalColumnName::getRetainedSize, DeltaLakeJsonFileStatistics::sizeOfMinMaxStatsEntry);
         }
         if (nullCount.isPresent()) {
             totalSize += estimatedSizeOf(nullCount.get(), CanonicalColumnName::getRetainedSize, _ -> SizeOf.sizeOfLongArray(1));
         }
         return totalSize;
+    }
+
+    private static long sizeOfMinMaxStatsEntry(Object value)
+    {
+        if (value instanceof Map<?, ?> fields) {
+            // A struct column keeps the bounds of its fields in a nested map
+            return estimatedSizeOf(fields, key -> estimatedSizeOf((String) key), DeltaLakeJsonFileStatistics::sizeOfMinMaxStatsEntry);
+        }
+        if (!(value instanceof BigDecimal decimal)) {
+            return SizeOf.sizeOfObjectArray(1);
+        }
+
+        int precision = decimal.precision();
+        long size = BIG_DECIMAL_INSTANCE_SIZE;
+        // The JSON parser keeps a BigInteger for a number written with 19 or more digits, counting the zero before the point of a fraction
+        if (max(precision, decimal.scale() + 1) > MAX_SHORT_PRECISION) {
+            size += BIG_INTEGER_INSTANCE_SIZE + sizeOfIntArray((decimal.unscaledValue().bitLength() + Integer.SIZE - 1) / Integer.SIZE);
+        }
+        // String.valueOf caches the string form on the decimal: one byte per digit, plus room for a sign, a point, leading zeros or an exponent
+        size += STRING_INSTANCE_SIZE + sizeOfByteArray(precision + 8);
+        return size;
     }
 
     @Override
@@ -276,5 +315,33 @@ public class DeltaLakeJsonFileStatistics
                 .add("nullCount", nullCount)
                 .add("tightBounds", tightBounds)
                 .toString();
+    }
+
+    // Spark writes decimal statistics as JSON numbers, which lose digits when parsed as double
+    private static class StatisticsNumberDeserializer
+            extends StdDeserializer<Number>
+    {
+        public StatisticsNumberDeserializer()
+        {
+            super(Number.class);
+        }
+
+        @Override
+        public Number deserialize(JsonParser parser, DeserializationContext context)
+        {
+            if (parser.currentToken() != VALUE_NUMBER_FLOAT) {
+                return parser.getNumberValue();
+            }
+            BigDecimal value = parser.getDecimalValue();
+            if (value.scale() > MAX_PRECISION || value.scale() < -MAX_PRECISION) {
+                // No decimal column, whose precision is at most 38, writes a bound with a scale outside ±38, so read it as a double as before
+                return parser.getDoubleValue();
+            }
+            if (value.signum() == 0) {
+                // Keep the sign of a negative zero double or real bound, which BigDecimal cannot represent
+                return parser.getDoubleValue();
+            }
+            return value;
+        }
     }
 }

@@ -69,6 +69,7 @@ import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
 import tools.jackson.databind.node.ArrayNode;
@@ -948,6 +949,74 @@ public class TestDeltaLakeBasic
                 assertThat(schema.getType("add", "stats_parsed", bound, "ts").getLogicalTypeAnnotation())
                         .isEqualTo(LogicalTypeAnnotation.timestampType(true, LogicalTypeAnnotation.TimeUnit.MICROS));
             }
+        }
+    }
+
+    @Test
+    void testDecimalStatisticsAsJsonNumbers()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_decimal_statistics_as_json_numbers", "(d decimal(38, 18), part integer) WITH (partitioned_by = ARRAY['part'], checkpoint_interval = 2)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (12345678901234567890.123456789012345678, 1)", 1);
+
+            // Spark writes decimal statistics as JSON numbers rather than strings
+            Path transactionLog = Path.of(getTableLocation(table.getName()).replace("file://", "")).resolve("_delta_log/00000000000000000001.json");
+            String trinoLog = Files.readString(transactionLog);
+            String sparkLog = trinoLog.replace("\\\"12345678901234567890.123456789012345678\\\"", "12345678901234567890.123456789012345678");
+            assertThat(sparkLog).isNotEqualTo(trinoLog);
+            Files.writeString(transactionLog, sparkLog);
+            // Hadoop's local file system fails the read when the log no longer matches its checksum file
+            Files.delete(transactionLog.resolveSibling(".00000000000000000001.json.crc"));
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+
+            assertThat(query("SELECT d FROM " + table.getName() + " WHERE d = 12345678901234567890.123456789012345678"))
+                    .matches("VALUES 12345678901234567890.123456789012345678");
+            assertThat(query("SELECT data.d.min, data.d.max FROM \"" + table.getName() + "$partitions\""))
+                    .matches("VALUES (12345678901234567890.123456789012345678, 12345678901234567890.123456789012345678)");
+
+            // The checkpoint is written from the edited log and must keep the exact maximum; the second file lowers the minimum
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (0, 1)", 1);
+            assertThat(transactionLog.resolveSibling("00000000000000000002.checkpoint.parquet")).exists();
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+
+            assertThat(query("SELECT d FROM " + table.getName() + " WHERE d = 12345678901234567890.123456789012345678"))
+                    .matches("VALUES 12345678901234567890.123456789012345678");
+            assertThat(query("SELECT data.d.max FROM \"" + table.getName() + "$partitions\""))
+                    .matches("VALUES 12345678901234567890.123456789012345678");
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    void testDecimalStatisticsWithExtremeExponents()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_decimal_statistics_with_extreme_exponents", "(d decimal(38, 18), part integer) WITH (partitioned_by = ARRAY['part'], checkpoint_interval = 2)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1.5, 1)", 1);
+
+            // No decimal column has a bound with these exponents, so they are read as double: the maximum overflows and is ignored, the minimum underflows to zero
+            Path transactionLog = Path.of(getTableLocation(table.getName()).replace("file://", "")).resolve("_delta_log/00000000000000000001.json");
+            String trinoLog = Files.readString(transactionLog);
+            String editedLog = trinoLog
+                    .replace("\\\"minValues\\\":{\\\"d\\\":\\\"1.500000000000000000\\\"}", "\\\"minValues\\\":{\\\"d\\\":1e-100000000}")
+                    .replace("\\\"maxValues\\\":{\\\"d\\\":\\\"1.500000000000000000\\\"}", "\\\"maxValues\\\":{\\\"d\\\":1e100000000}");
+            assertThat(editedLog).contains("1e-100000000}", "1e100000000}");
+            Files.writeString(transactionLog, editedLog);
+            Files.delete(transactionLog.resolveSibling(".00000000000000000001.json.crc"));
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+
+            assertThat(query("SELECT d FROM " + table.getName() + " WHERE d = 1.5"))
+                    .matches("VALUES CAST(1.5 AS decimal(38, 18))");
+            assertThat(query("SELECT data.d.min, data.d.max FROM \"" + table.getName() + "$partitions\""))
+                    .matches("VALUES (CAST(0 AS decimal(38, 18)), CAST(NULL AS decimal(38, 18)))");
+
+            // As before, the checkpoint the second file triggers fails on the overflowed maximum and is not written
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2.5, 1)", 1);
+            assertThat(transactionLog.resolveSibling("00000000000000000002.checkpoint.parquet")).doesNotExist();
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+
+            assertThat(query("SELECT d FROM " + table.getName() + " WHERE d = 1.5"))
+                    .matches("VALUES CAST(1.5 AS decimal(38, 18))");
         }
     }
 
