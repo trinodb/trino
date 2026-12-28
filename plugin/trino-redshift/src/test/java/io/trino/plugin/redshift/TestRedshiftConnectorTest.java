@@ -345,8 +345,12 @@ public class TestRedshiftConnectorTest
             // delete with a predicate that optimizes to false
             assertUpdate("DELETE FROM " + table.getName() + " WHERE nationkey > 5 AND nationkey < 4", 0);
 
+            // delete with a predicate that compares two columns
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE nationkey = regionkey", "SELECT count(*) FROM nation WHERE nationkey = regionkey");
+            assertQuery("SELECT * FROM " + table.getName(), "SELECT * FROM nation WHERE nationkey <> regionkey");
+
             // delete successive parts of the table
-            assertUpdate("DELETE FROM " + table.getName() + " WHERE nationkey <= 5", "SELECT count(*) FROM nation WHERE nationkey <= 5");
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE nationkey <= 5", "SELECT count(*) FROM nation WHERE nationkey <= 5 AND nationkey <> regionkey");
             assertQuery("SELECT * FROM " + table.getName(), "SELECT * FROM nation WHERE nationkey > 5");
 
             assertUpdate("DELETE FROM " + table.getName() + " WHERE nationkey <= 10", "SELECT count(*) FROM nation WHERE nationkey > 5 AND nationkey <= 10");
