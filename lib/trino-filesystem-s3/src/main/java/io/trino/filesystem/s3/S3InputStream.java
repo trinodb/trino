@@ -49,6 +49,7 @@ final class S3InputStream
     private boolean closed;
     private ResponseInputStream<GetObjectResponse> in;
     private long streamPosition;
+    private Long streamEndPosition;
     private long nextReadPosition;
 
     public S3InputStream(Location location, S3Client client, GetObjectRequest request, Long length)
@@ -232,6 +233,10 @@ final class S3InputStream
             }
             in = client.getObject(rangeRequest);
             streamPosition = nextReadPosition;
+            Long contentLength = in.response().contentLength();
+            if (contentLength != null) {
+                streamEndPosition = streamPosition + contentLength;
+            }
         }
         catch (NoSuchKeyException e) {
             var ex = new FileNotFoundException(location.toString());
@@ -253,7 +258,7 @@ final class S3InputStream
             // According to the documentation: Abort will close the underlying connection, dropping all remaining data
             // in the stream, and not leaving the connection open to be used for future requests. This can be more expensive
             // than just reading remaining data.
-            if (length != null && length - streamPosition <= DEFAULT_TCP_BUFFER_SIZE) {
+            if (streamEndPosition != null && streamEndPosition - streamPosition <= DEFAULT_TCP_BUFFER_SIZE) {
                 drainInputStream(in);
             }
             else {
@@ -265,6 +270,7 @@ final class S3InputStream
         }
         finally {
             in = null;
+            streamEndPosition = null;
         }
     }
 
