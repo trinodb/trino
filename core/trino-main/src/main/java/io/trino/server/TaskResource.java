@@ -36,6 +36,7 @@ import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskStatus;
 import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.ExchangeStreamProducer;
+import io.trino.execution.buffer.ExchangeStreamStats;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.metadata.SessionPropertyManager;
 import io.trino.server.security.ResourceSecurity;
@@ -131,6 +132,7 @@ public class TaskResource
     private final Duration idleTimeout;
     private final TimeStat readFromOutputBufferTime = new TimeStat();
     private final TimeStat resultsRequestTime = new TimeStat();
+    private final ExchangeStreamStats exchangeStreamStats = new ExchangeStreamStats();
 
     @Inject
     public TaskResource(
@@ -453,6 +455,7 @@ public class TaskResource
                 clientDone -> injectStreamFailure(taskId, clientDone),
                 keepAliveIntervalMillis,
                 maxPageBytes,
+                exchangeStreamStats,
                 failure -> {
                     // the channel resets the stream when the response completes, and serves no later request
                     servletChannel.abort(failure);
@@ -695,6 +698,13 @@ public class TaskResource
     public TimeStat getResultsRequestTime()
     {
         return resultsRequestTime;
+    }
+
+    @Managed
+    @Nested
+    public ExchangeStreamStats getExchangeStreamStats()
+    {
+        return exchangeStreamStats;
     }
 
     private static boolean shouldSummarize(UriInfo uriInfo)

@@ -13,6 +13,7 @@
  */
 package io.trino.execution.buffer;
 
+import com.google.common.util.concurrent.ForwardingListenableFuture.SimpleForwardingListenableFuture;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.execution.buffer.ExchangeStreamProducer.TaskOutput;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
@@ -21,6 +22,7 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static java.util.Objects.requireNonNull;
@@ -39,6 +41,7 @@ final class TestingTaskOutput
     private final List<Runnable> listeners = new CopyOnWriteArrayList<>();
     private final AtomicBoolean holdNextFailureCheck = new AtomicBoolean();
     private final AtomicBoolean failAfterNextFailureCheck = new AtomicBoolean();
+    private final AtomicBoolean cancelNextReadAfterSecondLook = new AtomicBoolean();
     private final CountDownLatch failureCheckHeld = new CountDownLatch(1);
     private final CountDownLatch failureCheckReleased = new CountDownLatch(1);
 
@@ -51,7 +54,11 @@ final class TestingTaskOutput
     @Override
     public ListenableFuture<BufferResult> readAhead(long readerId, long sequenceId, long maxBytes)
     {
-        return buffer.readAhead(bufferId, readerId, sequenceId, maxBytes);
+        ListenableFuture<BufferResult> read = buffer.readAhead(bufferId, readerId, sequenceId, maxBytes);
+        if (cancelNextReadAfterSecondLook.compareAndSet(true, false)) {
+            return new CancelledAfterSecondLook(read);
+        }
+        return read;
     }
 
     @Override
@@ -116,6 +123,17 @@ final class TestingTaskOutput
         failAfterNextFailureCheck.set(true);
     }
 
+    /**
+     * Cancels the next read right after the stream's second look at its state, as a newer stream
+     * of the client would between two checks of the read; the first look, as the read is issued,
+     * checks whether it is done at once, and the second is the stream's check of the read before
+     * it takes the result.
+     */
+    void cancelNextReadAfterSecondLook()
+    {
+        cancelNextReadAfterSecondLook.set(true);
+    }
+
     void awaitFailureCheckHeld()
             throws InterruptedException
     {
@@ -125,5 +143,37 @@ final class TestingTaskOutput
     void releaseFailureCheck()
     {
         failureCheckReleased.countDown();
+    }
+
+    private static final class CancelledAfterSecondLook
+            extends SimpleForwardingListenableFuture<BufferResult>
+    {
+        private final AtomicInteger looks = new AtomicInteger();
+
+        private CancelledAfterSecondLook(ListenableFuture<BufferResult> read)
+        {
+            super(read);
+        }
+
+        @Override
+        public boolean isDone()
+        {
+            return look(super.isDone());
+        }
+
+        @Override
+        public boolean isCancelled()
+        {
+            return look(super.isCancelled());
+        }
+
+        // the look reports the state from before the cancel
+        private boolean look(boolean state)
+        {
+            if (looks.incrementAndGet() == 2) {
+                cancel(false);
+            }
+            return state;
+        }
     }
 }

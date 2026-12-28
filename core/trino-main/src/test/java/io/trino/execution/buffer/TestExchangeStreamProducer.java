@@ -132,6 +132,7 @@ public class TestExchangeStreamProducer
 
         // without credit, the first page is announced
         assertThat(stream.nextFrame()).isEqualTo(new Notify(0, PAGE_BYTES));
+        assertThat(stream.stats().getActiveStreams()).isEqualTo(1);
 
         // the pages that fit go out as one batch, and the next page is announced
         stream.send(encodeGrant(0, 2L * PAGE_BYTES));
@@ -141,6 +142,9 @@ public class TestExchangeStreamProducer
         // a wake-up, and a grant that acknowledges without adding credit, announce nothing again
         stream.taskOutput.stateChanged();
         stream.send(encodeGrant(2, 2L * PAGE_BYTES));
+        // a grant that adds credit, but too little for the page, announces it again
+        stream.send(encodeGrant(2, 3L * PAGE_BYTES - 1));
+        assertThat(stream.nextFrame()).isEqualTo(new Notify(2, PAGE_BYTES));
         stream.send(encodeGrant(2, 3L * PAGE_BYTES));
         assertThat(stream.nextFrame()).isEqualTo(new PageBatch(2, ImmutableList.of(page(2))));
         assertQueueState(buffer, FIRST, 1, 2);
@@ -162,6 +166,13 @@ public class TestExchangeStreamProducer
         buffer.destroy(FIRST);
         assertQueueClosed(buffer, FIRST, 3);
 
+        assertThat(stream.stats().getActiveStreams()).isZero();
+        assertThat(stream.stats().getPagesSent().getTotalCount()).isEqualTo(3);
+        assertThat(stream.stats().getBytesSent().getTotalCount()).isEqualTo(3L * PAGE_BYTES);
+        // the page announced before the first grant is no credit stall, and each grant that does not cover it is one
+        assertThat(stream.stats().getCreditStalls().getTotalCount()).isEqualTo(2);
+        assertThat(stream.stats().getCompletedStreams().getTotalCount()).isEqualTo(1);
+
         // a close that crossed the COMPLETE on its way lacks pages, and may come from a client that will not delete
         // the buffer, so it destroys the buffer
         PartitionedOutputBuffer crossedBuffer = createPartitionedBuffer();
@@ -177,6 +188,24 @@ public class TestExchangeStreamProducer
         crossed.endInput();
         crossed.awaitEnd();
         assertQueueClosed(crossedBuffer, FIRST, 1);
+        // the close, not the completion, ended the stream
+        assertThat(crossed.stats().getClientClosedStreams().getTotalCount()).isEqualTo(1);
+
+        // a client that ends its frames after the COMPLETE completed the stream, but one whose connection breaks may
+        // not have read the COMPLETE
+        PartitionedOutputBuffer completedBuffer = createPartitionedBuffer();
+        completedBuffer.setNoMorePages();
+        Stream ended = openStream(completedBuffer, 0);
+        assertThat(ended.nextFrame()).isEqualTo(new Complete(0));
+        ended.endInput();
+        ended.awaitEnd();
+        assertThat(ended.stats().getCompletedStreams().getTotalCount()).isEqualTo(1);
+        Stream broken = openStream(completedBuffer, 0);
+        assertThat(broken.nextFrame()).isEqualTo(new Complete(0));
+        broken.input().breakConnection();
+        broken.awaitEnd();
+        assertThat(broken.stats().getCompletedStreams().getTotalCount()).isZero();
+        assertThat(broken.stats().getClientDisconnectedStreams().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -205,6 +234,8 @@ public class TestExchangeStreamProducer
         tooSmall.endInput();
         tooSmall.awaitEnd();
         assertQueueState(buffer, FIRST, 1, 2);
+        // a page the client cannot accept is no credit stall
+        assertThat(tooSmall.stats().getCreditStalls().getTotalCount()).isZero();
 
         // a page larger than a batch, but not than the client accepts, goes out alone
         PartitionedOutputBuffer largePageBuffer = createPartitionedBuffer();
@@ -264,6 +295,7 @@ public class TestExchangeStreamProducer
         stream.endInput();
         stream.awaitEnd();
         assertQueueState(buffer, FIRST, 2, 1);
+        assertThat(stream.stats().getClientDisconnectedStreams().getTotalCount()).isEqualTo(1);
 
         // the new stream acknowledges the pages before the first one the client did not receive, and resends from it
         Stream resumed = openStream(buffer, 2);
@@ -367,6 +399,7 @@ public class TestExchangeStreamProducer
                 .cause()
                 .hasMessage("injected failure");
         assertThat(failed.input().hasLiveReader()).isFalse();
+        assertThat(failed.stats().getFailedStreams().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -432,6 +465,7 @@ public class TestExchangeStreamProducer
                 ResultsInterceptor.NONE,
                 KEEPALIVE_INTERVAL_MILLIS,
                 MAX_PAGE_BYTES,
+                new ExchangeStreamStats(),
                 responseAborter,
                 new Duration(100, MILLISECONDS));
         return streamExecutor.submit(() -> {
@@ -471,6 +505,7 @@ public class TestExchangeStreamProducer
         stream.served().get(10, SECONDS);
         assertThat(stream.input().hasLiveReader()).isFalse();
         assertQueueState(buffer, FIRST, 1, 0);
+        assertThat(stream.stats().getClientTimedOutStreams().getTotalCount()).isEqualTo(1);
 
         // a completed stream writes nothing more, not even a keepalive, and ends the same way
         PartitionedOutputBuffer completedBuffer = createPartitionedBuffer();
@@ -480,6 +515,7 @@ public class TestExchangeStreamProducer
         completed.served().get(10, SECONDS);
         assertThat(completed.input().hasLiveReader()).isFalse();
         assertThat(completed.output().frames).isEmpty();
+        assertThat(completed.stats().getClientTimedOutStreams().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -504,6 +540,7 @@ public class TestExchangeStreamProducer
         ackPastSent.endInput();
         ackPastSent.awaitEnd();
         assertQueueState(buffer, FIRST, 2, 0);
+        assertThat(ackPastSent.stats().getProtocolViolationStreams().getTotalCount()).isEqualTo(1);
 
         // so does a negative credit, or a negative acknowledgement
         Map<Slice, String> negativeFrames = ImmutableMap.of(
@@ -528,6 +565,7 @@ public class TestExchangeStreamProducer
         negativeClose.endInput();
         assertProtocolViolation(negativeClose, "Exchange stream client acknowledged negative sequence id -1");
         assertQueueClosed(closedBuffer, FIRST, 0);
+        assertThat(negativeClose.stats().getProtocolViolationStreams().getTotalCount()).isEqualTo(1);
 
         // a frame after a close fails the stream, which still destroys the client buffer
         Stream frameAfterClose = openStream(buffer, 0);
@@ -537,6 +575,7 @@ public class TestExchangeStreamProducer
         frameAfterClose.endInput();
         assertProtocolViolation(frameAfterClose, "Exchange stream client sent a frame after CLOSE");
         assertQueueClosed(buffer, FIRST, 0);
+        assertThat(frameAfterClose.stats().getProtocolViolationStreams().getTotalCount()).isEqualTo(1);
     }
 
     private static void assertProtocolViolation(Stream stream, String message)
@@ -568,6 +607,7 @@ public class TestExchangeStreamProducer
         assertThat(stream.served()).isNotDone();
         stream.endInput();
         stream.awaitEnd();
+        assertThat(stream.stats().getTaskFailedStreams().getTotalCount()).isEqualTo(1);
 
         // a client that does not end its frames within three keepalive intervals is gone, and the stream fails
         TestingTaskOutput failedTaskOutput = new TestingTaskOutput(createPartitionedBuffer(), FIRST);
@@ -581,6 +621,7 @@ public class TestExchangeStreamProducer
                 .hasMessage("Exchange stream client did not end its frames within 300.00ms");
         assertThat(silent.input().hasLiveReader()).isFalse();
         assertThat(silent.output().frames).isEmpty();
+        assertThat(silent.stats().getFailedStreams().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -595,6 +636,7 @@ public class TestExchangeStreamProducer
         assertThat(stream.nextFrame()).isEqualTo(new StreamFailed(REMOTE_TASK_FAILED.toErrorCode().getCode(), "Task producing the exchange stream failed"));
         stream.endInput();
         stream.awaitEnd();
+        assertThat(stream.stats().getTaskFailedStreams().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -611,6 +653,7 @@ public class TestExchangeStreamProducer
         stream.taskOutput().releaseFailureCheck();
         stream.endInput();
         stream.awaitEnd();
+        assertThat(stream.stats().getClientClosedStreams().getTotalCount()).isEqualTo(1);
 
         // nor a task failure it sees after the close
         PartitionedOutputBuffer failedBuffer = createPartitionedBuffer();
@@ -622,6 +665,8 @@ public class TestExchangeStreamProducer
         failed.taskOutput().releaseFailureCheck();
         failed.endInput();
         failed.awaitEnd();
+        // the close, not the failure, ended the stream
+        assertThat(failed.stats().getClientClosedStreams().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -683,11 +728,19 @@ public class TestExchangeStreamProducer
         Stream stream = openStream(buffer, 0);
         assertThat(stream.nextFrame()).isEqualTo(new Notify(0, PAGE_BYTES));
         replaced.awaitEnd();
+        assertThat(replaced.stats().getReplacedStreams().getTotalCount()).isEqualTo(1);
         stream.send(encodeGrant(0, CREDIT));
         assertThat(stream.nextFrame()).isEqualTo(new PageBatch(0, ImmutableList.of(page(0))));
 
         stream.endInput();
         stream.awaitEnd();
+
+        // a newer stream may cancel the read just as the stream looks at it, which still replaces the stream
+        TestingTaskOutput cancelledTaskOutput = new TestingTaskOutput(createPartitionedBuffer(), FIRST);
+        cancelledTaskOutput.cancelNextReadAfterSecondLook();
+        Stream cancelled = openStream(cancelledTaskOutput, 0, ResultsInterceptor.NONE, KEEPALIVE_INTERVAL_MILLIS, MAX_PAGE_BYTES);
+        cancelled.awaitEnd();
+        assertThat(cancelled.stats().getReplacedStreams().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -738,14 +791,15 @@ public class TestExchangeStreamProducer
 
     private Stream openStream(TestingTaskOutput taskOutput, long resumeSequenceId, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes)
     {
-        ExchangeStreamProducer producer = new ExchangeStreamProducer(taskOutput, resumeSequenceId, true, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, NO_ABORT);
+        ExchangeStreamStats stats = new ExchangeStreamStats();
+        ExchangeStreamProducer producer = new ExchangeStreamProducer(taskOutput, resumeSequenceId, true, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, stats, NO_ABORT);
         TestingClientFrameInput input = new TestingClientFrameInput();
         ProducerOutput output = new ProducerOutput();
         Future<?> served = streamExecutor.submit(() -> {
             producer.serve(input, output);
             return null;
         });
-        return new Stream(taskOutput, input, output, served);
+        return new Stream(taskOutput, input, output, stats, served);
     }
 
     private ArbitraryOutputBuffer createArbitraryBuffer()
@@ -779,7 +833,7 @@ public class TestExchangeStreamProducer
         return serializePage(createPage(value));
     }
 
-    private record Stream(TestingTaskOutput taskOutput, TestingClientFrameInput input, ProducerOutput output, Future<?> served)
+    private record Stream(TestingTaskOutput taskOutput, TestingClientFrameInput input, ProducerOutput output, ExchangeStreamStats stats, Future<?> served)
     {
         void send(Slice frame)
         {
