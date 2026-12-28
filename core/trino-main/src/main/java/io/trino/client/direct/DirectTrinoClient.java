@@ -155,11 +155,19 @@ public class DirectTrinoClient
                 // wakeup on StreamingDirectExchangeBuffer, which can stall the client until the next state change.
                 if (exchangeDataSourceBlocked == null || exchangeDataSourceBlocked.isDone()) {
                     exchangeDataSourceBlocked = exchangeDataSource.isBlocked();
+                    if (exchangeDataSourceBlocked.isDone()) {
+                        continue;
+                    }
                 }
-                ListenableFuture<Object> anyCompleteFuture = whenAnyComplete(ImmutableList.of(
-                        queryManager.getStateChange(queryId, state),
-                        exchangeDataSourceBlocked));
-                getQueryFutureWithHeartbeats(anyCompleteFuture, dispatchQuery);
+                ListenableFuture<QueryState> stateChange = queryManager.getStateChange(queryId, state);
+                try {
+                    ListenableFuture<Object> anyCompleteFuture = whenAnyComplete(ImmutableList.of(stateChange, exchangeDataSourceBlocked));
+                    getQueryFutureWithHeartbeats(anyCompleteFuture, dispatchQuery);
+                }
+                finally {
+                    // The query keeps a listener for each pending future, and a query can produce many pages without changing state
+                    stateChange.cancel(true);
+                }
             }
         }
 

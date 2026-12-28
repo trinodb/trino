@@ -28,6 +28,10 @@ public interface ExchangeDataSource
 
     boolean isFinished();
 
+    /**
+     * An added page may complete only one of the pending futures, so a caller must keep its future
+     * until it is done, instead of asking for another one.
+     */
     ListenableFuture<Void> isBlocked();
 
     void addInput(ExchangeInput input);

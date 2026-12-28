@@ -233,6 +233,8 @@ public class StreamingDirectExchangeBuffer
 
     private synchronized void unblock(int unblock)
     {
+        // TODO: skip canceled waiters, which still take the wake-up for a page. The queued futures
+        //  do not show the cancellation, because isBlocked hides it from them.
         for (int i = 0; i < unblock; i++) {
             SettableFuture<Void> callback = blocked.poll();
             if (callback == null) {

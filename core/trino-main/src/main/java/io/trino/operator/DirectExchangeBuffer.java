@@ -27,6 +27,8 @@ public interface DirectExchangeBuffer
      * This method may be called by multiple independent client concurrently.
      * Implementations must ensure the cancellation of a future by one of the clients
      * doesn't cancel futures obtained by other clients.
+     * An added page may complete only one of the pending futures, so a client must keep its future
+     * until it is done, instead of asking for another one.
      */
     ListenableFuture<Void> isBlocked();
 
