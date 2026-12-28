@@ -32,6 +32,8 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.IntervalField.DAY;
+import static io.trino.spi.type.NumberType.NUMBER;
+import static io.trino.spi.type.NumberType.currentMaxPrecision;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
@@ -177,6 +179,20 @@ public class TestTryFunction
         assertThat(assertions.expression("try(a / DECIMAL '0.1')")
                 .binding("a", "DECIMAL '99999999999999999999999999999999999999'"))
                 .isNull(createDecimalType(38, 6));
+        assertThat(assertions.expression("try(a / NUMBER '1e-300')")
+                .binding("a", "NUMBER '1e16380'"))
+                .isNull(NUMBER);
+        assertThat(assertions.expression("try(a / NUMBER '3') IS NULL")
+                .binding("a", "NUMBER '1e-16383'"))
+                .isEqualTo(true);
+        assertThat(assertions.expression("try(a % NUMBER '15e16384')")
+                .binding("a", "NUMBER '25e16384'"))
+                .isNull(NUMBER);
+
+        // Rounding up to more than the largest NUMBER
+        assertThat(assertions.expression("try(round(a, -16385))")
+                .binding("a", "NUMBER '%se16384'".formatted("9".repeat(currentMaxPrecision()))))
+                .isNull(NUMBER);
 
         // Unlike DOUBLE / DOUBLE, an interval divided by a zero DOUBLE fails
         assertThat(assertions.expression("try(a / 0e0)")

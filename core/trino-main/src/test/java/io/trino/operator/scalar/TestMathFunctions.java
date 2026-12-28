@@ -36,6 +36,7 @@ import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.NumberType.NUMBER;
+import static io.trino.spi.type.NumberType.currentMaxPrecision;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.RowType.anonymousRow;
 import static io.trino.spi.type.SmallintType.SMALLINT;
@@ -2823,8 +2824,27 @@ public class TestMathFunctions
         assertThat(assertions.function("round", "NUMBER '99'", "-3"))
                 .isEqualTo(number("0"));
 
+        assertThat(assertions.function("round", "NUMBER '-499'", "-3"))
+                .isEqualTo(number("0"));
+
+        assertThat(assertions.function("round", "NUMBER '-500'", "-3"))
+                .isEqualTo(number("-1E+3"));
+
+        assertThat(assertions.function("round", "NUMBER '0'", "-3"))
+                .isEqualTo(number("0"));
+
+        assertThat(assertions.function("round", "NUMBER '0.05'", "1"))
+                .isEqualTo(number("0.1"));
+
+        assertThat(assertions.function("round", "NUMBER '0.005'", "1"))
+                .isEqualTo(number("0"));
+
         // NUMBER result out of range
         assertTrinoExceptionThrownBy(assertions.function("round", "NUMBER '95e16384'", "-16385")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
+        assertTrinoExceptionThrownBy(assertions.function("round", "NUMBER '-%se16384'".formatted("9".repeat(currentMaxPrecision())), "-16385")::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
                 .hasMessage("NUMBER value out of range");
 
