@@ -1308,7 +1308,8 @@ public class TestTrinoDatabaseMetaData
                             .map(schemaTableName -> list(COUNTING_CATALOG, schemaTableName.getSchemaName(), schemaTableName.getTableName(), "TABLE"))
                             .collect(toImmutableList()),
                     ImmutableMultiset.<String>builder()
-                            .add("ConnectorMetadata.getRelationTypes")
+                            .add("ConnectorMetadata.listSchemaNames")
+                            .add("ConnectorMetadata.getRelationTypes(schema=test_schema1)")
                             .build());
 
             // Equality predicate on table name - lists matching tables in the connection catalog
@@ -1360,7 +1361,8 @@ public class TestTrinoDatabaseMetaData
                             list("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE")),
                     list(list(COUNTING_CATALOG, "test_schema1", "test_table1", "TABLE")),
                     ImmutableMultiset.<String>builder()
-                            .add("ConnectorMetadata.getRelationTypes")
+                            .add("ConnectorMetadata.listSchemaNames")
+                            .add("ConnectorMetadata.getRelationTypes(schema=test_schema1)")
                             .build());
         }
     }
@@ -1415,7 +1417,8 @@ public class TestTrinoDatabaseMetaData
                         .map(schemaTableName -> list(COUNTING_CATALOG, schemaTableName.getSchemaName(), schemaTableName.getTableName(), "TABLE"))
                         .collect(toImmutableList()),
                 ImmutableMultiset.<String>builder()
-                        .add("ConnectorMetadata.getRelationTypes")
+                        .add("ConnectorMetadata.listSchemaNames")
+                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema1)")
                         .build());
 
         // Equality predicate on table name
@@ -1467,7 +1470,8 @@ public class TestTrinoDatabaseMetaData
                         list("TABLE_CAT", "TABLE_SCHEM", "TABLE_NAME", "TABLE_TYPE")),
                 list(list(COUNTING_CATALOG, "test_schema1", "test_table1", "TABLE")),
                 ImmutableMultiset.<String>builder()
-                        .add("ConnectorMetadata.getRelationTypes")
+                        .add("ConnectorMetadata.listSchemaNames")
+                        .add("ConnectorMetadata.getRelationTypes(schema=test_schema1)")
                         .build());
 
         // catalog does not exist

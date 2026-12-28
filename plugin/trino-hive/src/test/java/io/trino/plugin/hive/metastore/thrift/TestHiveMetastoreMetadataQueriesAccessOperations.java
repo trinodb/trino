@@ -205,7 +205,7 @@ public class TestHiveMetastoreMetadataQueriesAccessOperations
                 "SELECT * FROM system.jdbc.tables WHERE table_schem LIKE 'test%'",
                 ImmutableMultiset.<MetastoreMethod>builder()
                         .add(GET_ALL_DATABASES)
-                        .addCopies(GET_TABLES, TEST_SCHEMAS_COUNT)
+                        .addCopies(GET_TABLES, TEST_SCHEMAS_COUNT - 1) // one of the test schemas is named default
                         .build());
     }
 
@@ -292,7 +292,7 @@ public class TestHiveMetastoreMetadataQueriesAccessOperations
                 "SELECT * FROM system.jdbc.tables WHERE table_type = 'VIEW' AND table_schem LIKE 'test%'",
                 ImmutableMultiset.<MetastoreMethod>builder()
                         .add(GET_ALL_DATABASES)
-                        .addCopies(GET_TABLES, TEST_SCHEMAS_COUNT)
+                        .addCopies(GET_TABLES, TEST_SCHEMAS_COUNT - 1) // one of the test schemas is named default
                         .build());
     }
 
