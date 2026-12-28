@@ -61,6 +61,7 @@ import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
 import static io.trino.metastore.StatisticsUpdateMode.MERGE_INCREMENTAL;
 import static io.trino.metastore.StatisticsUpdateMode.OVERWRITE_ALL;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_METASTORE_ERROR;
+import static io.trino.plugin.hive.HiveMetadata.TRINO_QUERY_ID_NAME;
 import static io.trino.plugin.hive.HiveStorageFormat.ORC;
 import static io.trino.plugin.hive.HiveTestUtils.SESSION;
 import static io.trino.plugin.hive.TableType.EXTERNAL_TABLE;
@@ -175,6 +176,73 @@ final class TestSemiTransactionalHiveMetastore
         assertThatThrownBy(transactionalMetastore::commit).isInstanceOf(TrinoException.class);
         assertThat(storedPartitionStatistics(PARTITION_NAME)).isEqualTo(EXISTING_STATISTICS);
         assertThat(storedPartitionStatistics(SECOND_PARTITION_NAME)).isEqualTo(EXISTING_STATISTICS);
+    }
+
+    @Test
+    void testFailedCommitDoesNotDropPreExistingTableOnCreateTableIfNotExists()
+    {
+        Table existingTable = metastore.getTable(TABLE.getSchemaName(), TABLE.getTableName()).orElseThrow();
+        Table tableWithQueryId = Table.builder(existingTable)
+                .setParameter(TRINO_QUERY_ID_NAME, SESSION.getQueryId())
+                .build();
+
+        transactionalMetastore.createTable(
+                SESSION,
+                tableWithQueryId,
+                NO_PRIVILEGES,
+                Optional.empty(),
+                Optional.empty(),
+                true,
+                STATISTICS_UPDATE,
+                false);
+        transactionalMetastore.finishInsertIntoExistingPartitions(
+                SESSION,
+                PARTITIONED_TABLE.getSchemaName(),
+                PARTITIONED_TABLE.getTableName(),
+                ImmutableList.of(partitionUpdate("1", PARTITION_NAME)),
+                false);
+        metastore.failAfterNextUpdate = true;
+
+        assertThatThrownBy(transactionalMetastore::commit).isInstanceOf(TrinoException.class);
+        assertThat(metastore.getTable(TABLE.getSchemaName(), TABLE.getTableName())).isPresent();
+        assertThat(storedStatistics()).isEqualTo(EXISTING_STATISTICS);
+    }
+
+    @Test
+    void testFailedCommitDropsNewlyCreatedTableOnCreateTableIfNotExists()
+    {
+        Table newTable = Table.builder()
+                .setDatabaseName(TABLE.getSchemaName())
+                .setTableName("new_table")
+                .setTableType(EXTERNAL_TABLE.name())
+                .setOwner(Optional.of("test"))
+                .setDataColumns(dataColumns())
+                .setPartitionColumns(ImmutableList.of())
+                .setParameters(ImmutableMap.of("EXTERNAL", "TRUE", TRINO_QUERY_ID_NAME, SESSION.getQueryId()))
+                .withStorage(storage -> storage
+                        .setStorageFormat(ORC.toStorageFormat())
+                        .setLocation("local:///data/new_table"))
+                .build();
+
+        transactionalMetastore.createTable(
+                SESSION,
+                newTable,
+                NO_PRIVILEGES,
+                Optional.empty(),
+                Optional.empty(),
+                true,
+                STATISTICS_UPDATE,
+                false);
+        transactionalMetastore.finishInsertIntoExistingPartitions(
+                SESSION,
+                PARTITIONED_TABLE.getSchemaName(),
+                PARTITIONED_TABLE.getTableName(),
+                ImmutableList.of(partitionUpdate("1", PARTITION_NAME)),
+                false);
+        metastore.failAfterNextUpdate = true;
+
+        assertThatThrownBy(transactionalMetastore::commit).isInstanceOf(TrinoException.class);
+        assertThat(metastore.getTable(TABLE.getSchemaName(), "new_table")).isEmpty();
     }
 
     @Test

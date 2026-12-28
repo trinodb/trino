@@ -3080,7 +3080,7 @@ public class SemiTransactionalHiveMetastore
                     throw failure;
                 }
             }
-            tableCreated = true;
+            tableCreated = created;
 
             if (created && !isTrinoView(newTable) && !isTrinoMaterializedView(newTable)) {
                 metastore.updateTableStatistics(newTable.getDatabaseName(), newTable.getTableName(), transaction.getOptionalWriteId(), OVERWRITE_ALL, statistics);
