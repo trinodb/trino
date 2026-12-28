@@ -22,6 +22,9 @@ import io.trino.metastore.AcidOperation;
 import io.trino.metastore.Column;
 import io.trino.metastore.Database;
 import io.trino.metastore.HiveBasicStatistics;
+import io.trino.metastore.HiveColumnStatistics;
+import io.trino.metastore.HiveMetastore;
+import io.trino.metastore.MeasuredHiveMetastore;
 import io.trino.metastore.Partition;
 import io.trino.metastore.PartitionStatistics;
 import io.trino.metastore.PartitionWithStatistics;
@@ -44,11 +47,14 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.io.MoreFiles.deleteRecursively;
@@ -60,7 +66,9 @@ import static io.trino.metastore.Partitions.toPartitionValues;
 import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
 import static io.trino.metastore.StatisticsUpdateMode.MERGE_INCREMENTAL;
 import static io.trino.metastore.StatisticsUpdateMode.OVERWRITE_ALL;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_CORRUPTED_COLUMN_STATISTICS;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_METASTORE_ERROR;
+import static io.trino.plugin.hive.HiveMetadata.TRINO_QUERY_ID_NAME;
 import static io.trino.plugin.hive.HiveStorageFormat.ORC;
 import static io.trino.plugin.hive.HiveTestUtils.SESSION;
 import static io.trino.plugin.hive.TableType.EXTERNAL_TABLE;
@@ -91,6 +99,7 @@ final class TestSemiTransactionalHiveMetastore
             ImmutableMap.of("a", createIntegerColumnStatistics(OptionalLong.of(20), OptionalLong.of(30), OptionalLong.of(0), OptionalLong.of(5))));
 
     private Path tempDir;
+    private LocalFileSystemFactory fileSystemFactory;
     private ScheduledExecutorService heartbeatService;
     private PartiallyFailingMetastore metastore;
     private SemiTransactionalHiveMetastore transactionalMetastore;
@@ -104,7 +113,7 @@ final class TestSemiTransactionalHiveMetastore
         Files.createDirectories(tempDir.resolve("data").resolve(PARTITION_NAME));
         Files.createDirectories(tempDir.resolve("data").resolve(SECOND_PARTITION_NAME));
         heartbeatService = newSingleThreadScheduledExecutor();
-        LocalFileSystemFactory fileSystemFactory = new LocalFileSystemFactory(tempDir);
+        fileSystemFactory = new LocalFileSystemFactory(tempDir);
         metastore = new PartiallyFailingMetastore(fileSystemFactory);
         metastore.createDatabase(Database.builder()
                 .setDatabaseName(TABLE.getSchemaName())
@@ -291,6 +300,268 @@ final class TestSemiTransactionalHiveMetastore
         assertThatThrownBy(() -> operation.undo(metastore, NO_ACID_TRANSACTION)).isInstanceOf(TableNotFoundException.class);
     }
 
+    @Test
+    void testAlterPartitionsBatchesMetastorePrefetch()
+            throws IOException
+    {
+        SchemaTableName tableName = new SchemaTableName("test_database", "batch_alter_table");
+        int partitionCount = 20;
+        int maxPartitionBatchSize = 5;
+        createPartitionedTableWithPartitions(tableName, partitionCount);
+
+        CountingMetastore countingMetastore = new CountingMetastore(metastore);
+        SemiTransactionalHiveMetastore batchTransactionalMetastore = createTransactionalMetastore(countingMetastore, maxPartitionBatchSize);
+        for (int i = 0; i < partitionCount; i++) {
+            stageOverwritePartition(batchTransactionalMetastore, tableName, String.valueOf(i), dataColumns());
+        }
+
+        countingMetastore.resetCounts();
+        batchTransactionalMetastore.commit();
+
+        assertThat(countingMetastore.getTableCalls()).isEqualTo(1);
+        assertThat(countingMetastore.getPartitionCalls()).isZero();
+        assertThat(countingMetastore.getPartitionsByNamesCalls()).isEqualTo(4);
+        assertThat(countingMetastore.getPartitionColumnStatisticsCalls()).isEqualTo(4);
+        assertThat(countingMetastore.getAlterPartitionCalls()).isEqualTo(partitionCount);
+
+        for (int i = 0; i < partitionCount; i++) {
+            assertThat(storedPartitionStatistics(tableName, "ds=" + i)).isEqualTo(STATISTICS_UPDATE);
+        }
+    }
+
+    @Test
+    void testAlterPartitionsConcurrentDeletionThrowsConflictBeforeRename()
+            throws IOException
+    {
+        SchemaTableName tableName = new SchemaTableName("test_database", "concurrent_delete_table");
+        createPartitionedTableWithPartitions(tableName, 4);
+        for (int i = 0; i < 4; i++) {
+            Files.writeString(tempDir.resolve("data").resolve(tableName.getTableName()).resolve("ds=" + i).resolve("existing.orc"), "old-" + i);
+        }
+
+        CountingMetastore countingMetastore = new CountingMetastore(metastore);
+        SemiTransactionalHiveMetastore batchTransactionalMetastore = createTransactionalMetastore(countingMetastore, 5);
+        for (int i = 0; i < 4; i++) {
+            stageOverwritePartition(batchTransactionalMetastore, tableName, String.valueOf(i), dataColumns());
+        }
+
+        metastore.dropPartition(tableName.getSchemaName(), tableName.getTableName(), ImmutableList.of("3"), false);
+
+        countingMetastore.resetCounts();
+        assertTrinoExceptionThrownBy(batchTransactionalMetastore::commit)
+                .hasErrorCode(TRANSACTION_CONFLICT);
+
+        assertThat(countingMetastore.getPartitionColumnStatisticsCalls()).isZero();
+        assertThat(countingMetastore.getAlterPartitionCalls()).isZero();
+        for (int i = 0; i < 3; i++) {
+            assertThat(tempDir.resolve("data").resolve(tableName.getTableName()).resolve("ds=" + i).resolve("existing.orc"))
+                    .hasContent("old-" + i);
+        }
+    }
+
+    @Test
+    void testAlterPartitionsConcurrentTableDeletionThrowsConflict()
+            throws IOException
+    {
+        SchemaTableName tableName = new SchemaTableName("test_database", "concurrent_table_delete");
+        createPartitionedTableWithPartitions(tableName, 2);
+
+        CountingMetastore countingMetastore = new CountingMetastore(metastore);
+        SemiTransactionalHiveMetastore batchTransactionalMetastore = createTransactionalMetastore(countingMetastore, 5);
+        stageOverwritePartition(batchTransactionalMetastore, tableName, "0", dataColumns());
+        stageOverwritePartition(batchTransactionalMetastore, tableName, "1", dataColumns());
+
+        metastore.dropTable(tableName.getSchemaName(), tableName.getTableName(), false);
+
+        countingMetastore.resetCounts();
+        assertTrinoExceptionThrownBy(batchTransactionalMetastore::commit)
+                .hasErrorCode(TRANSACTION_CONFLICT);
+        assertThat(countingMetastore.getPartitionsByNamesCalls()).isZero();
+        assertThat(countingMetastore.getPartitionColumnStatisticsCalls()).isZero();
+    }
+
+    @Test
+    void testAlterPartitionsCorruptedStatisticsFallsBackPerPartition()
+            throws IOException
+    {
+        SchemaTableName tableName = new SchemaTableName("test_database", "corrupted_stats_table");
+        createPartitionedTableWithPartitions(tableName, 4);
+
+        CountingMetastore countingMetastore = new CountingMetastore(metastore);
+        countingMetastore.corruptedStatisticsPartition = Optional.of("ds=1");
+
+        SemiTransactionalHiveMetastore batchTransactionalMetastore = createTransactionalMetastore(countingMetastore, 5);
+        for (int i = 0; i < 4; i++) {
+            stageOverwritePartition(batchTransactionalMetastore, tableName, String.valueOf(i), dataColumns());
+        }
+        // Trigger a commit failure after executeAlterPartitionOperations completes so undoAlterPartitionOperations restores all 4 partitions
+        batchTransactionalMetastore.finishChangingExistingTable(
+                AcidOperation.INSERT,
+                SESSION,
+                TABLE.getSchemaName(),
+                TABLE.getTableName(),
+                TABLE_LOCATION,
+                ImmutableList.of(),
+                STATISTICS_UPDATE,
+                false);
+        metastore.failAfterNextUpdate = true;
+
+        countingMetastore.resetCounts();
+        assertTrinoExceptionThrownBy(batchTransactionalMetastore::commit)
+                .hasErrorCode(HIVE_METASTORE_ERROR);
+
+        // 1 failed batch call + 4 per-partition fallback calls
+        assertThat(countingMetastore.getPartitionColumnStatisticsCalls()).isEqualTo(5);
+
+        // Healthy partitions preserve their rollback column statistics
+        assertThat(storedPartitionStatistics(tableName, "ds=0").columnStatistics()).isEqualTo(EXISTING_STATISTICS.columnStatistics());
+        assertThat(storedPartitionStatistics(tableName, "ds=2").columnStatistics()).isEqualTo(EXISTING_STATISTICS.columnStatistics());
+        assertThat(storedPartitionStatistics(tableName, "ds=3").columnStatistics()).isEqualTo(EXISTING_STATISTICS.columnStatistics());
+        // Only the corrupted partition falls back to empty statistics
+        assertThat(storedPartitionStatistics(tableName, "ds=1").columnStatistics()).isEmpty();
+    }
+
+    @Test
+    void testAlterSinglePartitionCorruptedStatisticsDoesNotRetry()
+            throws IOException
+    {
+        SchemaTableName tableName = new SchemaTableName("test_database", "single_corrupted_stats_table");
+        createPartitionedTableWithPartitions(tableName, 1);
+
+        CountingMetastore countingMetastore = new CountingMetastore(metastore);
+        countingMetastore.corruptedStatisticsPartition = Optional.of("ds=0");
+
+        SemiTransactionalHiveMetastore batchTransactionalMetastore = createTransactionalMetastore(countingMetastore, 5);
+        stageOverwritePartition(batchTransactionalMetastore, tableName, "0", dataColumns());
+
+        countingMetastore.resetCounts();
+        batchTransactionalMetastore.commit();
+
+        assertThat(countingMetastore.getPartitionColumnStatisticsCalls()).isEqualTo(1);
+        assertThat(storedPartitionStatistics(tableName, "ds=0")).isEqualTo(STATISTICS_UPDATE);
+    }
+
+    @Test
+    void testAlterPartitionsGroupsColumnStatisticsByColumnSet()
+            throws IOException
+    {
+        SchemaTableName tableName = new SchemaTableName("test_database", "mixed_columns_table");
+        createPartitionedTableWithPartitions(tableName, 2);
+
+        CountingMetastore countingMetastore = new CountingMetastore(metastore);
+        SemiTransactionalHiveMetastore batchTransactionalMetastore = createTransactionalMetastore(countingMetastore, 5);
+        stageOverwritePartition(batchTransactionalMetastore, tableName, "0", dataColumns());
+        stageOverwritePartition(batchTransactionalMetastore, tableName, "1", ImmutableList.of(new Column("a", HIVE_INT, Optional.empty(), Map.of())));
+
+        countingMetastore.resetCounts();
+        batchTransactionalMetastore.commit();
+
+        assertThat(countingMetastore.getPartitionsByNamesCalls()).isEqualTo(1);
+        assertThat(countingMetastore.getPartitionColumnStatisticsCalls()).isEqualTo(2);
+        assertThat(countingMetastore.requestedColumnSets).containsExactlyInAnyOrder(
+                ImmutableSet.of("a", "b"),
+                ImmutableSet.of("a"));
+    }
+
+    @Test
+    void testAlterPartitionsMissingColumnStatisticsThrowsConflict()
+            throws IOException
+    {
+        SchemaTableName tableName = new SchemaTableName("test_database", "missing_stats_table");
+        createPartitionedTableWithPartitions(tableName, 2);
+
+        CountingMetastore countingMetastore = new CountingMetastore(metastore);
+        countingMetastore.omitStatisticsPartition = Optional.of("ds=1");
+
+        SemiTransactionalHiveMetastore batchTransactionalMetastore = createTransactionalMetastore(countingMetastore, 5);
+        stageOverwritePartition(batchTransactionalMetastore, tableName, "0", dataColumns());
+        stageOverwritePartition(batchTransactionalMetastore, tableName, "1", dataColumns());
+
+        assertTrinoExceptionThrownBy(batchTransactionalMetastore::commit)
+                .hasErrorCode(TRANSACTION_CONFLICT);
+    }
+
+    private SemiTransactionalHiveMetastore createTransactionalMetastore(HiveMetastore delegate, int maxPartitionBatchSize)
+    {
+        SemiTransactionalHiveMetastore result = new SemiTransactionalHiveMetastore(
+                TESTING_TYPE_MANAGER,
+                false,
+                fileSystemFactory,
+                delegate,
+                directExecutor(),
+                directExecutor(),
+                directExecutor(),
+                maxPartitionBatchSize,
+                false,
+                false,
+                false,
+                Optional.empty(),
+                heartbeatService,
+                new TableInvalidationCallback() {});
+        result.beginQuery(SESSION);
+        return result;
+    }
+
+    private void createPartitionedTableWithPartitions(SchemaTableName tableName, int partitionCount)
+            throws IOException
+    {
+        Files.createDirectories(tempDir.resolve("data").resolve(tableName.getTableName()));
+        createTable(tableName, ImmutableList.of(new Column("ds", HIVE_INT, Optional.empty(), Map.of())));
+        ImmutableList.Builder<PartitionWithStatistics> partitions = ImmutableList.builder();
+        for (int i = 0; i < partitionCount; i++) {
+            String value = String.valueOf(i);
+            String partitionName = "ds=" + value;
+            Files.createDirectories(tempDir.resolve("data").resolve(tableName.getTableName()).resolve(partitionName));
+            Partition partition = Partition.builder()
+                    .setDatabaseName(tableName.getSchemaName())
+                    .setTableName(tableName.getTableName())
+                    .setValues(ImmutableList.of(value))
+                    .setColumns(dataColumns())
+                    .setParameters(ImmutableMap.of())
+                    .withStorage(storage -> storage
+                            .setStorageFormat(ORC.toStorageFormat())
+                            .setLocation("local:///data/" + tableName.getTableName() + "/" + partitionName))
+                    .build();
+            partitions.add(new PartitionWithStatistics(partition, partitionName, EXISTING_STATISTICS));
+        }
+        metastore.addPartitions(tableName.getSchemaName(), tableName.getTableName(), partitions.build());
+    }
+
+    private void stageOverwritePartition(
+            SemiTransactionalHiveMetastore targetMetastore,
+            SchemaTableName tableName,
+            String value,
+            List<Column> columns)
+            throws IOException
+    {
+        String partitionName = "ds=" + value;
+        Path stagingPath = tempDir.resolve("staging").resolve(tableName.getTableName()).resolve(partitionName);
+        Files.createDirectories(stagingPath);
+        Location stagingLocation = Location.of("local:///staging/" + tableName.getTableName() + "/" + partitionName);
+
+        Partition partition = Partition.builder()
+                .setDatabaseName(tableName.getSchemaName())
+                .setTableName(tableName.getTableName())
+                .setValues(ImmutableList.of(value))
+                .setColumns(columns)
+                .setParameters(ImmutableMap.of(TRINO_QUERY_ID_NAME, SESSION.getQueryId()))
+                .withStorage(storage -> storage
+                        .setStorageFormat(ORC.toStorageFormat())
+                        .setLocation("local:///data/" + tableName.getTableName() + "/" + partitionName))
+                .build();
+
+        targetMetastore.dropPartition(SESSION, tableName.getSchemaName(), tableName.getTableName(), ImmutableList.of(value), true);
+        targetMetastore.addPartition(
+                SESSION,
+                tableName.getSchemaName(),
+                tableName.getTableName(),
+                partition,
+                stagingLocation,
+                Optional.of(ImmutableList.of()),
+                STATISTICS_UPDATE,
+                false);
+    }
+
     private void insertIntoExistingTable()
     {
         transactionalMetastore.finishChangingExistingTable(
@@ -376,11 +647,122 @@ final class TestSemiTransactionalHiveMetastore
 
     private PartitionStatistics storedPartitionStatistics(String partitionName)
     {
-        Table table = metastore.getTable(PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName()).orElseThrow();
+        return storedPartitionStatistics(PARTITIONED_TABLE, partitionName);
+    }
+
+    private PartitionStatistics storedPartitionStatistics(SchemaTableName tableName, String partitionName)
+    {
+        Table table = metastore.getTable(tableName.getSchemaName(), tableName.getTableName()).orElseThrow();
         Partition partition = metastore.getPartition(table, toPartitionValues(partitionName)).orElseThrow();
         return new PartitionStatistics(
                 getHiveBasicStatistics(partition.getParameters()),
-                metastore.getPartitionColumnStatistics(PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName(), ImmutableSet.of(partitionName), ImmutableSet.of("a", "b")).get(partitionName));
+                metastore.getPartitionColumnStatistics(tableName.getSchemaName(), tableName.getTableName(), ImmutableSet.of(partitionName), ImmutableSet.of("a", "b")).get(partitionName));
+    }
+
+    private static class CountingMetastore
+            extends MeasuredHiveMetastore
+    {
+        private final AtomicInteger getTableCalls = new AtomicInteger();
+        private final AtomicInteger getPartitionCalls = new AtomicInteger();
+        private final AtomicInteger getPartitionsByNamesCalls = new AtomicInteger();
+        private final AtomicInteger getPartitionColumnStatisticsCalls = new AtomicInteger();
+        private final AtomicInteger alterPartitionCalls = new AtomicInteger();
+        private final List<Set<String>> requestedColumnSets = new ArrayList<>();
+        private Optional<String> corruptedStatisticsPartition = Optional.empty();
+        private Optional<String> omitStatisticsPartition = Optional.empty();
+
+        CountingMetastore(HiveMetastore delegate)
+        {
+            super(delegate);
+        }
+
+        void resetCounts()
+        {
+            getTableCalls.set(0);
+            getPartitionCalls.set(0);
+            getPartitionsByNamesCalls.set(0);
+            getPartitionColumnStatisticsCalls.set(0);
+            alterPartitionCalls.set(0);
+            requestedColumnSets.clear();
+        }
+
+        int getTableCalls()
+        {
+            return getTableCalls.get();
+        }
+
+        int getPartitionCalls()
+        {
+            return getPartitionCalls.get();
+        }
+
+        int getPartitionsByNamesCalls()
+        {
+            return getPartitionsByNamesCalls.get();
+        }
+
+        int getPartitionColumnStatisticsCalls()
+        {
+            return getPartitionColumnStatisticsCalls.get();
+        }
+
+        int getAlterPartitionCalls()
+        {
+            return alterPartitionCalls.get();
+        }
+
+        @Override
+        public Optional<Table> getTable(String databaseName, String tableName)
+        {
+            getTableCalls.incrementAndGet();
+            return super.getTable(databaseName, tableName);
+        }
+
+        @Override
+        public Optional<Partition> getPartition(Table table, List<String> partitionValues)
+        {
+            getPartitionCalls.incrementAndGet();
+            return super.getPartition(table, partitionValues);
+        }
+
+        @Override
+        public Map<String, Optional<Partition>> getPartitionsByNames(Table table, List<String> partitionNames)
+        {
+            getPartitionsByNamesCalls.incrementAndGet();
+            return super.getPartitionsByNames(table, partitionNames);
+        }
+
+        @Override
+        public Map<String, Map<String, HiveColumnStatistics>> getPartitionColumnStatistics(
+                String databaseName,
+                String tableName,
+                Set<String> partitionNames,
+                Set<String> columnNames)
+        {
+            getPartitionColumnStatisticsCalls.incrementAndGet();
+            requestedColumnSets.add(ImmutableSet.copyOf(columnNames));
+            if (corruptedStatisticsPartition.isPresent() && partitionNames.contains(corruptedStatisticsPartition.get())) {
+                throw new TrinoException(HIVE_CORRUPTED_COLUMN_STATISTICS, "Corrupted column statistics");
+            }
+            Map<String, Map<String, HiveColumnStatistics>> result = super.getPartitionColumnStatistics(databaseName, tableName, partitionNames, columnNames);
+            if (omitStatisticsPartition.isPresent() && result.containsKey(omitStatisticsPartition.get())) {
+                ImmutableMap.Builder<String, Map<String, HiveColumnStatistics>> filtered = ImmutableMap.builder();
+                for (Map.Entry<String, Map<String, HiveColumnStatistics>> entry : result.entrySet()) {
+                    if (!entry.getKey().equals(omitStatisticsPartition.get())) {
+                        filtered.put(entry);
+                    }
+                }
+                return filtered.buildOrThrow();
+            }
+            return result;
+        }
+
+        @Override
+        public void alterPartition(String databaseName, String tableName, PartitionWithStatistics partitionWithStatistics)
+        {
+            alterPartitionCalls.incrementAndGet();
+            super.alterPartition(databaseName, tableName, partitionWithStatistics);
+        }
     }
 
     // applies the update, then reports it as failed, like a metastore response lost after the write

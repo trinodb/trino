@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.ImmutableSet;
@@ -1539,13 +1540,23 @@ public class SemiTransactionalHiveMetastore
             }
             for (Entry<SchemaTableName, Map<List<String>, Action<PartitionAndMore>>> tableEntry : partitionActions.entrySet()) {
                 SchemaTableName schemaTableName = tableEntry.getKey();
+                Map<List<String>, PrefetchedAlterPartition> prefetchedAlterPartitions = committer.prefetchAlterPartitions(schemaTableName, tableEntry.getValue());
                 for (Entry<List<String>, Action<PartitionAndMore>> partitionEntry : tableEntry.getValue().entrySet()) {
                     List<String> partitionValues = partitionEntry.getKey();
                     Action<PartitionAndMore> action = partitionEntry.getValue();
                     switch (action.type()) {
                         case DROP -> committer.prepareDropPartition(schemaTableName, partitionValues, true);
                         case DROP_PRESERVE_DATA -> committer.prepareDropPartition(schemaTableName, partitionValues, false);
-                        case ALTER -> committer.prepareAlterPartition(action.identity(), action.queryId(), action.data());
+                        case ALTER -> {
+                            PrefetchedAlterPartition prefetched = requireNonNull(prefetchedAlterPartitions.get(partitionValues), "prefetchedAlterPartition is null");
+                            committer.prepareAlterPartition(
+                                    action.identity(),
+                                    action.queryId(),
+                                    action.data(),
+                                    prefetched.partitionName(),
+                                    prefetched.oldPartition(),
+                                    prefetched.oldPartitionStatistics());
+                        }
                         case ADD -> committer.prepareAddPartition(action.identity(), action.queryId(), action.data());
                         case INSERT_EXISTING, MERGE -> committer.prepareInsertExistingPartition(action.identity(), action.queryId(), action.data());
                     }
@@ -1862,19 +1873,150 @@ public class SemiTransactionalHiveMetastore
                     }));
         }
 
-        private void prepareAlterPartition(ConnectorIdentity identity, String queryId, PartitionAndMore partitionAndMore)
+        private Map<List<String>, PrefetchedAlterPartition> prefetchAlterPartitions(
+                SchemaTableName schemaTableName,
+                Map<List<String>, Action<PartitionAndMore>> tablePartitionActions)
+        {
+            List<Partition> alterPartitions = tablePartitionActions.values().stream()
+                    .filter(action -> action.type() == ActionType.ALTER)
+                    .map(action -> action.data().partition())
+                    .collect(toImmutableList());
+            if (alterPartitions.isEmpty()) {
+                return ImmutableMap.of();
+            }
+
+            partitionsToInvalidate.addAll(alterPartitions);
+
+            Optional<Table> optionalTable = delegate.getTable(schemaTableName.getSchemaName(), schemaTableName.getTableName());
+            if (optionalTable.isEmpty()) {
+                Partition partition = alterPartitions.getFirst();
+                throw new TrinoException(
+                        TRANSACTION_CONFLICT,
+                        format("The partition that this transaction modified was deleted in another transaction. %s %s", partition.getTableName(), partition.getValues()));
+            }
+            Table table = optionalTable.get();
+
+            Map<List<String>, String> partitionNamesByValues = new HashMap<>();
+            Map<List<String>, Partition> oldPartitionsByValues = new HashMap<>();
+            for (List<Partition> batch : Lists.partition(alterPartitions, maxPartitionBatchSize)) {
+                List<String> batchPartitionNames = new ArrayList<>(batch.size());
+                for (Partition partition : batch) {
+                    String partitionName = getPartitionName(table, partition.getValues());
+                    partitionNamesByValues.put(partition.getValues(), partitionName);
+                    batchPartitionNames.add(partitionName);
+                }
+                Map<String, Optional<Partition>> fetchedPartitions = delegate.getPartitionsByNames(table, batchPartitionNames);
+                for (int i = 0; i < batch.size(); i++) {
+                    Partition partition = batch.get(i);
+                    String partitionName = batchPartitionNames.get(i);
+                    Partition oldPartition = fetchedPartitions.getOrDefault(partitionName, Optional.empty())
+                            .orElseThrow(() -> new TrinoException(
+                                    TRANSACTION_CONFLICT,
+                                    format("The partition that this transaction modified was deleted in another transaction. %s %s", partition.getTableName(), partition.getValues())));
+                    oldPartitionsByValues.put(partition.getValues(), oldPartition);
+                }
+            }
+
+            Map<List<String>, PartitionStatistics> oldStatisticsByValues = new HashMap<>();
+            ImmutableListMultimap<Set<String>, Partition> partitionsByColumnNames = alterPartitions.stream()
+                    .collect(toImmutableListMultimap(
+                            partition -> partition.getColumns().stream()
+                                    .map(Column::getName)
+                                    .collect(toImmutableSet()),
+                            identity()));
+            for (Set<String> columnNames : partitionsByColumnNames.keySet()) {
+                ImmutableList<Partition> groupPartitions = partitionsByColumnNames.get(columnNames);
+                if (columnNames.isEmpty()) {
+                    for (Partition partition : groupPartitions) {
+                        oldStatisticsByValues.put(
+                                partition.getValues(),
+                                new PartitionStatistics(getHiveBasicStatistics(partition.getParameters()), ImmutableMap.of()));
+                    }
+                    continue;
+                }
+                for (List<Partition> batch : Lists.partition(groupPartitions, maxPartitionBatchSize)) {
+                    fetchBatchPartitionStatistics(schemaTableName, batch, partitionNamesByValues, columnNames, oldStatisticsByValues);
+                }
+            }
+
+            ImmutableMap.Builder<List<String>, PrefetchedAlterPartition> result = ImmutableMap.builderWithExpectedSize(alterPartitions.size());
+            for (Partition partition : alterPartitions) {
+                List<String> values = partition.getValues();
+                result.put(values, new PrefetchedAlterPartition(
+                        requireNonNull(partitionNamesByValues.get(values), "partitionName is null"),
+                        requireNonNull(oldPartitionsByValues.get(values), "oldPartition is null"),
+                        requireNonNull(oldStatisticsByValues.get(values), "oldPartitionStatistics is null")));
+            }
+            return result.buildOrThrow();
+        }
+
+        private void fetchBatchPartitionStatistics(
+                SchemaTableName schemaTableName,
+                List<Partition> batch,
+                Map<List<String>, String> partitionNamesByValues,
+                Set<String> columnNames,
+                Map<List<String>, PartitionStatistics> oldStatisticsByValues)
+        {
+            Set<String> batchPartitionNames = batch.stream()
+                    .map(partition -> requireNonNull(partitionNamesByValues.get(partition.getValues()), "partitionName is null"))
+                    .collect(toImmutableSet());
+            Map<String, Map<String, HiveColumnStatistics>> batchColumnStatistics;
+            try {
+                batchColumnStatistics = delegate.getPartitionColumnStatistics(
+                        schemaTableName.getSchemaName(),
+                        schemaTableName.getTableName(),
+                        batchPartitionNames,
+                        columnNames);
+            }
+            catch (TrinoException e) {
+                if (e.getErrorCode().equals(HIVE_CORRUPTED_COLUMN_STATISTICS.toErrorCode())) {
+                    if (batch.size() == 1) {
+                        Partition partition = getOnlyElement(batch);
+                        log.warn(
+                                e,
+                                "Corrupted statistics found when altering partition. Table: %s.%s. Partition: %s",
+                                partition.getDatabaseName(),
+                                partition.getTableName(),
+                                partition.getValues());
+                        oldStatisticsByValues.put(partition.getValues(), PartitionStatistics.empty());
+                        return;
+                    }
+                    for (Partition partition : batch) {
+                        String partitionName = requireNonNull(partitionNamesByValues.get(partition.getValues()), "partitionName is null");
+                        oldStatisticsByValues.put(partition.getValues(), getExistingPartitionStatistics(partition, partitionName));
+                    }
+                    return;
+                }
+                throw e;
+            }
+
+            for (Partition partition : batch) {
+                String partitionName = requireNonNull(partitionNamesByValues.get(partition.getValues()), "partitionName is null");
+                Map<String, HiveColumnStatistics> columnStatistics = batchColumnStatistics.get(partitionName);
+                if (columnStatistics == null) {
+                    throw new TrinoException(
+                            TRANSACTION_CONFLICT,
+                            format("The partition that this transaction modified was deleted in another transaction. %s %s", partition.getTableName(), partition.getValues()));
+                }
+                oldStatisticsByValues.put(
+                        partition.getValues(),
+                        new PartitionStatistics(getHiveBasicStatistics(partition.getParameters()), columnStatistics));
+            }
+        }
+
+        private void prepareAlterPartition(
+                ConnectorIdentity identity,
+                String queryId,
+                PartitionAndMore partitionAndMore,
+                String partitionName,
+                Partition oldPartition,
+                PartitionStatistics oldPartitionStatistics)
         {
             deleteOnly = false;
 
             Partition partition = partitionAndMore.partition();
             partitionsToInvalidate.add(partition);
             String targetLocation = partition.getStorage().getLocation();
-            Partition oldPartition = getOptionalPartition(delegate, partition.getSchemaTableName(), partition.getValues())
-                    .orElseThrow(() -> new TrinoException(
-                            TRANSACTION_CONFLICT,
-                            format("The partition that this transaction modified was deleted in another transaction. %s %s", partition.getTableName(), partition.getValues())));
-            String partitionName = getPartitionName(partition.getDatabaseName(), partition.getTableName(), partition.getValues());
-            PartitionStatistics oldPartitionStatistics = getExistingPartitionStatistics(partition, partitionName);
             String oldPartitionLocation = oldPartition.getStorage().getLocation();
             Location oldPartitionPath = asFileLocation(Location.of(oldPartitionLocation));
 
@@ -3465,6 +3607,8 @@ public class SemiTransactionalHiveMetastore
             return partitionsFailedToRollback;
         }
     }
+
+    private record PrefetchedAlterPartition(String partitionName, Partition oldPartition, PartitionStatistics oldPartitionStatistics) {}
 
     private record RecursiveDeleteResult(boolean directoryNoLongerExists, List<String> notDeletedEligibleItems) {}
 

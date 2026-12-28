@@ -137,7 +137,8 @@ public class TestHiveMetastoreAccessOperations
         assertMetastoreInvocations(insertOverwriteSession(), "INSERT INTO test_insert_overwrite_partition SELECT 2 AS data, 10 AS part",
                 ImmutableMultiset.<MetastoreMethod>builder()
                         .add(GET_TABLE)
-                        .addCopies(GET_PARTITION, 2)
+                        .add(GET_PARTITION)
+                        .add(GET_PARTITIONS_BY_NAMES)
                         .add(GET_PARTITION_COLUMN_STATISTICS)
                         .add(ALTER_PARTITION)
                         .build());
