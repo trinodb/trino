@@ -395,10 +395,45 @@ public class EqualityInference
                 if (replacement != null && (compared || equalValuesAreIndistinguishable(node.type()))) {
                     return replacement;
                 }
-                // a coalesce returns one of its operands, so they are compared when it is
-                return treeRewriter.defaultRewrite(node, dependsOnlyOnComparedValue(node) || (compared && node instanceof Coalesce));
+                return treeRewriter.defaultRewrite(node, operandsCompared(node, compared));
             }
         }, expression, false);
+    }
+
+    /**
+     * Returns the symbols the expression reads in a way that can tell equal values apart, as
+     * {@code 1 / x} tells {@code 0.0} and {@code -0.0} apart. Symbols read only by a comparison or
+     * another expression that depends only on the compared value, such as {@code IN} or
+     * {@code IS NULL}, are not included.
+     */
+    public static Set<Symbol> extractDistinguishingSymbols(Expression expression)
+    {
+        ImmutableSet.Builder<Symbol> symbols = ImmutableSet.builder();
+        addDistinguishingSymbols(expression, false, symbols);
+        return symbols.build();
+    }
+
+    private static void addDistinguishingSymbols(Expression expression, boolean compared, ImmutableSet.Builder<Symbol> symbols)
+    {
+        if (expression instanceof Reference reference) {
+            if (!compared && !equalValuesAreIndistinguishable(reference.type())) {
+                symbols.add(Symbol.from(reference));
+            }
+            return;
+        }
+        boolean operandsCompared = operandsCompared(expression, compared);
+        for (Expression child : expression.children()) {
+            addDistinguishingSymbols(child, operandsCompared, symbols);
+        }
+    }
+
+    /**
+     * Whether the operands of the expression are only compared, given whether the expression itself is.
+     */
+    private static boolean operandsCompared(Expression expression, boolean compared)
+    {
+        // a coalesce returns one of its operands, so they are compared when it is
+        return dependsOnlyOnComparedValue(expression) || (compared && expression instanceof Coalesce);
     }
 
     /**
