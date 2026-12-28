@@ -21,9 +21,9 @@ import com.google.common.collect.ImmutableSet;
 import io.trino.metadata.TableFunctionHandle;
 import io.trino.sql.planner.OrderingScheme;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.plan.TableFunctionNode.PassThroughColumn;
 import io.trino.sql.planner.plan.TableFunctionNode.PassThroughSpecification;
 
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -68,6 +68,7 @@ public class TableFunctionProcessorNode
     private final int preSorted;
 
     private final TableFunctionHandle handle;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public TableFunctionProcessorNode(
@@ -111,6 +112,15 @@ public class TableFunctionProcessorNode
                 "the number of pre-sorted symbols cannot be greater than the number of all ordering symbols");
         checkArgument(preSorted == 0 || partitionBy.equals(prePartitioned), "to specify pre-sorted symbols, it is required that all partitioning symbols are pre-partitioned");
         this.handle = requireNonNull(handle, "handle is null");
+
+        ImmutableList.Builder<Symbol> outputSymbolsBuilder = ImmutableList.builder();
+        outputSymbolsBuilder.addAll(this.properOutputs);
+        for (PassThroughSpecification passThroughSpecification : this.passThroughSpecifications) {
+            for (PassThroughColumn column : passThroughSpecification.columns()) {
+                outputSymbolsBuilder.add(column.symbol());
+            }
+        }
+        this.outputSymbols = outputSymbolsBuilder.build();
     }
 
     @JsonProperty
@@ -189,17 +199,7 @@ public class TableFunctionProcessorNode
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        ImmutableList.Builder<Symbol> symbols = ImmutableList.builder();
-
-        symbols.addAll(properOutputs);
-
-        passThroughSpecifications.stream()
-                .map(PassThroughSpecification::columns)
-                .flatMap(Collection::stream)
-                .map(TableFunctionNode.PassThroughColumn::symbol)
-                .forEach(symbols::add);
-
-        return symbols.build();
+        return outputSymbols;
     }
 
     @Override

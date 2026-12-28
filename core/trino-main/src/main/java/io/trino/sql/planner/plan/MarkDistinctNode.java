@@ -33,6 +33,7 @@ public class MarkDistinctNode
     private final Symbol markerSymbol;
 
     private final List<Symbol> distinctSymbols;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public MarkDistinctNode(
@@ -47,15 +48,17 @@ public class MarkDistinctNode
         requireNonNull(distinctSymbols, "distinctSymbols is null");
         checkArgument(!distinctSymbols.isEmpty(), "distinctSymbols cannot be empty");
         this.distinctSymbols = ImmutableList.copyOf(distinctSymbols);
+        List<Symbol> sourceOutputSymbols = source.getOutputSymbols();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(sourceOutputSymbols.size() + 1)
+                .addAll(sourceOutputSymbols)
+                .add(markerSymbol)
+                .build();
     }
 
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.<Symbol>builder()
-                .addAll(source.getOutputSymbols())
-                .add(markerSymbol)
-                .build();
+        return outputSymbols;
     }
 
     @Override

@@ -24,7 +24,6 @@ import io.trino.sql.planner.Symbol;
 import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.Iterables.concat;
 import static java.util.Objects.requireNonNull;
 
 @Immutable
@@ -44,6 +43,7 @@ public final class TopNRankingNode
     private final Symbol rankingSymbol;
     private final int maxRankingPerPartition;
     private final boolean partial;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public TopNRankingNode(
@@ -70,6 +70,16 @@ public final class TopNRankingNode
         this.rankingSymbol = rankingSymbol;
         this.maxRankingPerPartition = maxRankingPerPartition;
         this.partial = partial;
+        List<Symbol> sourceOutputSymbols = source.getOutputSymbols();
+        if (partial) {
+            this.outputSymbols = ImmutableList.copyOf(sourceOutputSymbols);
+        }
+        else {
+            this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(sourceOutputSymbols.size() + 1)
+                    .addAll(sourceOutputSymbols)
+                    .add(rankingSymbol)
+                    .build();
+        }
     }
 
     @Override
@@ -81,10 +91,7 @@ public final class TopNRankingNode
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        if (!partial) {
-            return ImmutableList.copyOf(concat(source.getOutputSymbols(), ImmutableList.of(rankingSymbol)));
-        }
-        return ImmutableList.copyOf(source.getOutputSymbols());
+        return outputSymbols;
     }
 
     @JsonProperty

@@ -70,6 +70,7 @@ public class PatternRecognitionNode
     private final boolean initial;
     private final IrRowPattern pattern;
     private final Map<IrLabel, ExpressionAndValuePointers> variableDefinitions;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public PatternRecognitionNode(
@@ -122,6 +123,13 @@ public class PatternRecognitionNode
         this.initial = initial;
         this.pattern = pattern;
         this.variableDefinitions = ImmutableMap.copyOf(variableDefinitions);
+
+        List<Symbol> inputSymbols = rowsPerMatch == ONE ? specification.partitionBy() : source.getOutputSymbols();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(inputSymbols.size() + this.measures.size() + this.windowFunctions.size())
+                .addAll(inputSymbols)
+                .addAll(this.measures.keySet())
+                .addAll(this.windowFunctions.keySet())
+                .build();
     }
 
     @Override
@@ -134,17 +142,7 @@ public class PatternRecognitionNode
     // The order of symbols in the returned list might be different than expected layout of the node
     public List<Symbol> getOutputSymbols()
     {
-        ImmutableList.Builder<Symbol> outputSymbols = ImmutableList.builder();
-        if (rowsPerMatch == ONE) {
-            outputSymbols.addAll(getPartitionBy());
-        }
-        else {
-            outputSymbols.addAll(source.getOutputSymbols());
-        }
-        outputSymbols.addAll(measures.keySet());
-        outputSymbols.addAll(windowFunctions.keySet());
-
-        return outputSymbols.build();
+        return outputSymbols;
     }
 
     public Set<Symbol> getCreatedSymbols()
