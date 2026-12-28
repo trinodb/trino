@@ -132,8 +132,32 @@ public class Memo
         group.membership = node;
         decrementReferenceCounts(old, groupId);
         evictStatisticsAndCost(group);
+        markUnexplored(group);
 
         return node;
+    }
+
+    public boolean isExplored(int group)
+    {
+        return getGroup(group).explored;
+    }
+
+    public void markExplored(int group)
+    {
+        getGroup(group).explored = true;
+    }
+
+    private void markUnexplored(Group group)
+    {
+        if (!group.explored) {
+            return;
+        }
+        group.explored = false;
+        for (int parentGroup : group.incomingReferences.elementSet()) {
+            if (parentGroup != ROOT_GROUP_REF) {
+                markUnexplored(getGroup(parentGroup));
+            }
+        }
     }
 
     private void evictStatisticsAndCost(Group group)
@@ -256,6 +280,7 @@ public class Memo
 
         private PlanNode membership;
         private final Multiset<Integer> incomingReferences = HashMultiset.create();
+        private boolean explored;
         @Nullable
         private PlanNodeStatsEstimate stats;
         @Nullable

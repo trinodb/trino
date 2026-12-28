@@ -253,6 +253,68 @@ public class TestMemo
         assertThat(memo.getCost(xGroup)).isEqualTo(Optional.empty());
     }
 
+    @Test
+    public void testMarkUnexploredOnReplace()
+    {
+        PlanNode z = node();
+        PlanNode y = node(z);
+        PlanNode w = node();
+        PlanNode x = node(y, w);
+
+        Memo memo = new Memo(idAllocator, x);
+        int xGroup = memo.getRootGroup();
+        int yGroup = ((GroupReference) memo.getNode(xGroup).getSources().get(0)).getGroupId();
+        int wGroup = ((GroupReference) memo.getNode(xGroup).getSources().get(1)).getGroupId();
+        GroupReference zRef = (GroupReference) getOnlyElement(memo.getNode(yGroup).getSources());
+        GroupReference wRef = (GroupReference) memo.getNode(xGroup).getSources().get(1);
+
+        // Create shared references: X -> [Y1 -> Z, Y2 -> Z, W]
+        PlanNode y1 = node(zRef);
+        PlanNode y2 = node(zRef);
+        memo.replace(xGroup, node(y1, y2, wRef), "rule");
+
+        int y1Group = ((GroupReference) memo.getNode(xGroup).getSources().get(0)).getGroupId();
+        int y2Group = ((GroupReference) memo.getNode(xGroup).getSources().get(1)).getGroupId();
+        int zGroup = zRef.getGroupId();
+
+        memo.markExplored(zGroup);
+        memo.markExplored(y1Group);
+        memo.markExplored(y2Group);
+        memo.markExplored(wGroup);
+        memo.markExplored(xGroup);
+
+        assertThat(memo.isExplored(zGroup)).isTrue();
+        assertThat(memo.isExplored(y1Group)).isTrue();
+        assertThat(memo.isExplored(y2Group)).isTrue();
+        assertThat(memo.isExplored(wGroup)).isTrue();
+        assertThat(memo.isExplored(xGroup)).isTrue();
+
+        // Replacing Z marks Z and all ancestors (Y1, Y2, X) unexplored, while W stays explored
+        memo.replace(zGroup, node(), "rule");
+
+        assertThat(memo.isExplored(zGroup)).isFalse();
+        assertThat(memo.isExplored(y1Group)).isFalse();
+        assertThat(memo.isExplored(y2Group)).isFalse();
+        assertThat(memo.isExplored(xGroup)).isFalse();
+        assertThat(memo.isExplored(wGroup)).isTrue();
+
+        // Re-mark explored, then replace Y1 with a node containing a brand-new child N
+        memo.markExplored(zGroup);
+        memo.markExplored(y1Group);
+        memo.markExplored(y2Group);
+        memo.markExplored(xGroup);
+
+        memo.replace(y1Group, node(node()), "rule");
+        int newChildGroup = getChildGroup(memo, y1Group);
+
+        assertThat(memo.isExplored(newChildGroup)).isFalse();
+        assertThat(memo.isExplored(y1Group)).isFalse();
+        assertThat(memo.isExplored(xGroup)).isFalse();
+        assertThat(memo.isExplored(y2Group)).isTrue();
+        assertThat(memo.isExplored(zGroup)).isTrue();
+        assertThat(memo.isExplored(wGroup)).isTrue();
+    }
+
     private static void assertMatchesStructure(PlanNode actual, PlanNode expected)
     {
         assertThat(actual.getClass()).isEqualTo(expected.getClass());
