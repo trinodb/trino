@@ -1896,8 +1896,17 @@ public class TestResourceGroups
         assertThat(teamB.getDirtySubGroupsCount()).isEqualTo(1);
 
         qA1.setMemoryUsage(DataSize.ofBytes(100));
+        qA1.consumeCpuTimeMillis(10);
+        qA1.consumePhysicalInputDataBytes(1000);
+
         qA2.setMemoryUsage(DataSize.ofBytes(200));
+        qA2.consumeCpuTimeMillis(20);
+        qA2.consumePhysicalInputDataBytes(2000);
+
         qB1.setMemoryUsage(DataSize.ofBytes(300));
+        qB1.consumeCpuTimeMillis(30);
+        qB1.consumePhysicalInputDataBytes(3000);
+
         root.updateGroupsAndProcessQueuedQueries();
 
         // Fail qA1 while sibling qA2 and qB1 remain running
@@ -1927,6 +1936,14 @@ public class TestResourceGroups
         assertThat(org.getDirtySubGroupsCount()).isEqualTo(0);
         assertThat(root.getDirtySubGroupsCount()).isEqualTo(0);
         allGroups.forEach(group -> assertThat(group.getMemoryUsageBytes()).isEqualTo(0));
+
+        // Regenerate quotas and verify subGroupsWithQuotaUsage is cleaned up across all levels
+        root.generateQuotas(1);
+        allGroups.forEach(group -> {
+            assertThat(group.getCpuUsageMillis()).isEqualTo(0);
+            assertThat(group.getPhysicalInputDataUsageBytes()).isEqualTo(0);
+            assertThat(group.getSubGroupsWithQuotaUsageCount()).isEqualTo(0);
+        });
     }
 
     @Test
@@ -1999,8 +2016,66 @@ public class TestResourceGroups
         childQuery.setMemoryUsage(DataSize.ofBytes(200));
         root.updateGroupsAndProcessQueuedQueries();
         assertThat(root.getMemoryUsageBytes()).isEqualTo(300);
+        // Memory-only usage must not register groups for quota regeneration
+        assertThat(root.getSubGroupsWithQuotaUsageCount()).isEqualTo(0);
+        assertThat(mid.getSubGroupsWithQuotaUsageCount()).isEqualTo(0);
 
         return new DisabledChildFixture(root, mid, midQuery, childQuery);
+    }
+
+    @Test
+    @Timeout(10)
+    public void testQuotaRegenerationWithDifferentRatesAcrossHierarchy()
+    {
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup mid = root.getOrCreateSubGroup("mid");
+        InternalResourceGroup leaf = mid.getOrCreateSubGroup("leaf");
+        Stream.of(root, mid, leaf).forEach(group -> {
+            group.setHardConcurrencyLimit(10);
+            group.setMaxQueuedQueries(10);
+        });
+
+        // root regenerates immediately (default Long.MAX_VALUE), mid at 10/s, leaf at 1/s
+        mid.setCpuQuotaGenerationMillisPerSecond(10);
+        mid.setPhysicalDataScanQuotaGenerationBytesPerSecond(10);
+        leaf.setCpuQuotaGenerationMillisPerSecond(1);
+        leaf.setPhysicalDataScanQuotaGenerationBytesPerSecond(1);
+
+        MockManagedQueryExecution query = new MockManagedQueryExecutionBuilder().build();
+        leaf.run(query);
+        query.consumeCpuTimeMillis(50);
+        query.consumePhysicalInputDataBytes(50);
+        query.complete();
+
+        assertThat(root.getSubGroupsWithQuotaUsageCount()).isEqualTo(1);
+        assertThat(mid.getSubGroupsWithQuotaUsageCount()).isEqualTo(1);
+
+        // After 1 second: root reaches 0, mid drops to 40, leaf drops to 49
+        root.generateQuotas(1);
+        assertThat(root.getCpuUsageMillis()).isEqualTo(0);
+        assertThat(root.getPhysicalInputDataUsageBytes()).isEqualTo(0);
+        assertThat(mid.getCpuUsageMillis()).isEqualTo(40);
+        assertThat(mid.getPhysicalInputDataUsageBytes()).isEqualTo(40);
+        assertThat(leaf.getCpuUsageMillis()).isEqualTo(49);
+        assertThat(leaf.getPhysicalInputDataUsageBytes()).isEqualTo(49);
+        assertThat(root.getSubGroupsWithQuotaUsageCount()).isEqualTo(1);
+        assertThat(mid.getSubGroupsWithQuotaUsageCount()).isEqualTo(1);
+
+        // After 4 more seconds: mid also reaches 0, but leaf still has 45 and must remain tracked
+        root.generateQuotas(4);
+        assertThat(mid.getCpuUsageMillis()).isEqualTo(0);
+        assertThat(mid.getPhysicalInputDataUsageBytes()).isEqualTo(0);
+        assertThat(leaf.getCpuUsageMillis()).isEqualTo(45);
+        assertThat(leaf.getPhysicalInputDataUsageBytes()).isEqualTo(45);
+        assertThat(root.getSubGroupsWithQuotaUsageCount()).isEqualTo(1);
+        assertThat(mid.getSubGroupsWithQuotaUsageCount()).isEqualTo(1);
+
+        // After 45 more seconds: leaf reaches 0 and tracking sets are pruned up to root
+        root.generateQuotas(45);
+        assertThat(leaf.getCpuUsageMillis()).isEqualTo(0);
+        assertThat(leaf.getPhysicalInputDataUsageBytes()).isEqualTo(0);
+        assertThat(mid.getSubGroupsWithQuotaUsageCount()).isEqualTo(0);
+        assertThat(root.getSubGroupsWithQuotaUsageCount()).isEqualTo(0);
     }
 
     private record DisabledChildFixture(
