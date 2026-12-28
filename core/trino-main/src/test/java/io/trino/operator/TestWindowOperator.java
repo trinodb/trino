@@ -75,6 +75,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
+import static io.trino.ExceededMemoryLimitException.exceededLocalUserMemoryLimit;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
@@ -568,6 +569,38 @@ public class TestWindowOperator
         })
                 .isInstanceOf(ExceededMemoryLimitException.class)
                 .hasMessageMatching("Query exceeded per-node memory limit of 10B.*");
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSpillExceedsMemoryLimit(boolean flatSortBufferEnabled)
+            throws Exception
+    {
+        // the spiller's buffers are charged to the query's memory, so a spill can exceed the memory limit
+        ExceededMemoryLimitException spillFailure = exceededLocalUserMemoryLimit(DataSize.ofBytes(8), "spill");
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, DOUBLE),
+                Ints.asList(1),
+                ROW_NUMBER,
+                Ints.asList(0),
+                Ints.asList(1),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                new DummySpillerFactory().failSpill(spillFailure),
+                true,
+                flatSortBufferEnabled);
+        assertSortPath(operatorFactory, flatSortBufferEnabled);
+
+        try (Operator operator = operatorFactory.createOperator(createDriverContext(8))) {
+            operator.addInput(rowPagesBuilder(BIGINT, DOUBLE).row(1L, 0.1).buildPage());
+            // the memory pool cannot hold the rows as user memory when the input ends, so the operator spills them itself;
+            // pulling output, as the driver does, completes the spill
+            operator.finish();
+            assertThatThrownBy(() -> {
+                for (int calls = 0; calls < 1_000 && !operator.isFinished(); calls++) {
+                    operator.getOutput();
+                }
+            }).isSameAs(spillFailure);
+        }
     }
 
     @ParameterizedTest

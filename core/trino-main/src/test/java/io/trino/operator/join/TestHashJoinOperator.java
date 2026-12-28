@@ -22,6 +22,7 @@ import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.ExceededMemoryLimitException;
+import io.trino.ExceededSpillLimitException;
 import io.trino.RowPagesBuilder;
 import io.trino.connector.CatalogServiceProvider;
 import io.trino.execution.StageId;
@@ -82,6 +83,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.ExceededSpillLimitException.exceededPerQueryLocalLimit;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SequencePageBuilder.createSequencePage;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -1370,6 +1372,45 @@ public class TestHashJoinOperator
             try (LookupSource lookupSource = lookupSourceFuture.get().get()) {
                 assertThat(lookupSource.getJoinPositionCount()).isEqualTo(100);
             }
+        }
+        finally {
+            operatorContext.destroy();
+        }
+    }
+
+    @Test
+    public void testHashBuilderReportsInputSpillFailure()
+    {
+        OperatorContext operatorContext = createDriverTestContext().operatorContext;
+        ImmutableList<Type> types = ImmutableList.of(BIGINT);
+        PartitionedLookupSourceFactory lookupSourceFactory = new PartitionedLookupSourceFactory(types, types, ImmutableList.of(BIGINT), 2, false, HASH_COMPILER);
+        DummySpillerFactory spillerFactory = new DummySpillerFactory();
+        ExceededSpillLimitException spillFailure = exceededPerQueryLocalLimit(DataSize.ofBytes(1));
+
+        try (HashBuilderOperator operator = new HashBuilderOperator(
+                operatorContext,
+                lookupSourceFactory,
+                0,
+                ImmutableList.of(0),
+                ImmutableList.of(0),
+                Optional.empty(),
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                10_000,
+                new PagesIndex.TestingFactory(false),
+                true,
+                spillerFactory,
+                defaultHashArraySizeSupplier(),
+                DEFAULT_GRANULARITY)) {
+            operator.addInput(createSequencePage(types, 10));
+            // spilling the index succeeds, so later input is spilled page by page, and the first of those spills fails
+            revokeMemory(operator);
+            spillerFactory.failSpill(spillFailure);
+            operator.addInput(createSequencePage(types, 10));
+            assertThatThrownBy(() -> operator.addInput(createSequencePage(types, 10)))
+                    .isSameAs(spillFailure);
+            assertThatThrownBy(operator::finish)
+                    .isSameAs(spillFailure);
         }
         finally {
             operatorContext.destroy();

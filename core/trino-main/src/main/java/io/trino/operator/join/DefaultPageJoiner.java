@@ -48,7 +48,6 @@ import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
-import static io.airlift.concurrent.MoreFutures.checkSuccess;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.trino.operator.WorkProcessor.TransformationState.blocked;
 import static io.trino.operator.WorkProcessor.TransformationState.finished;
@@ -165,7 +164,7 @@ public class DefaultPageJoiner
                 return blocked(asVoid(spillInProgress));
             }
             else {
-                checkSuccess(spillInProgress, "spilling failed");
+                getDone(spillInProgress);
                 close();
                 return finished();
             }
@@ -191,7 +190,7 @@ public class DefaultPageJoiner
                 // block on previous spill
                 return blocked(asVoid(spillInProgress));
             }
-            checkSuccess(spillInProgress, "spilling failed");
+            getDone(spillInProgress);
 
             // flush any remaining output page for current probe
             if (!pageBuilder.isEmpty()) {
@@ -366,7 +365,7 @@ public class DefaultPageJoiner
 
     private Page spillAndMaskSpilledPositions(Page page, SpillInfoSnapshot spillInfoSnapshot)
     {
-        checkSuccess(spillInProgress, "spilling failed");
+        getDone(spillInProgress);
 
         if (spiller.isEmpty()) {
             checkState(partitioningSpillerFactory.isPresent(), "Spiller factory is not present");

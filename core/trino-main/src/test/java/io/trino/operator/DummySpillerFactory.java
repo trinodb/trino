@@ -27,12 +27,21 @@ import java.util.Iterator;
 import java.util.List;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static java.util.Objects.requireNonNull;
 
 public class DummySpillerFactory
         implements SpillerFactory
 {
     private long spillsCount;
+    private RuntimeException spillFailure;
+
+    public DummySpillerFactory failSpill(RuntimeException spillFailure)
+    {
+        this.spillFailure = requireNonNull(spillFailure, "spillFailure is null");
+        return this;
+    }
 
     @Override
     public Spiller create(List<Type> types, SpillContext spillContext, AggregatedMemoryContext memoryContext)
@@ -45,6 +54,9 @@ public class DummySpillerFactory
             public ListenableFuture<DataSize> spill(Iterator<Page> pageIterator)
             {
                 spillsCount++;
+                if (spillFailure != null) {
+                    return immediateFailedFuture(spillFailure);
+                }
                 spills.add(ImmutableList.copyOf(pageIterator));
                 return immediateFuture(DataSize.ofBytes(0));
             }
