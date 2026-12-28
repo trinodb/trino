@@ -248,11 +248,12 @@ const Graph = ({
     useEffect(() => {
         flow?.fitView({ nodes: selected ? [{ id: selected }] : costly, minZoom: 0.5, maxZoom: 1, duration: 300 })
     }, [flow, selected, costly])
+    // the layout does not depend on the selection, so selecting a node does not compute it again
+    const placed = useMemo(() => layout(profile), [profile])
     const { nodes, edges } = useMemo(() => {
         const operators = profile.stages.flatMap((stage) => stage.operators)
         const byKey = new Map(operators.map((operator) => [operator.key, operator]))
         const hottest = Math.max(1, ...operators.map(cost))
-        const placed = layout(profile)
         return {
             nodes: operators.map((operator): Node<OperatorNodeData> => ({
                 id: operator.key,
@@ -277,7 +278,7 @@ const Graph = ({
                 }
             }),
         }
-    }, [profile, selected])
+    }, [profile, placed, selected])
     return (
         <Box sx={{ flex: 1, minHeight: 240, minWidth: 0 }} aria-label="Execution plan graph">
             <ReactFlow
