@@ -16,6 +16,7 @@ package io.trino.spi.block;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
+import io.trino.spi.Unstable;
 import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
@@ -39,6 +40,7 @@ import static io.trino.spi.block.BlockUtil.checkValidArrayGrowth;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.checkIndex;
 
 public class VariableWidthBlockBuilder
@@ -338,6 +340,76 @@ public class VariableWidthBlockBuilder
 
         if (blockBuilderStatus != null) {
             blockBuilderStatus.addBytes(length * SIZE_IN_BYTES_PER_POSITION + totalSize);
+        }
+    }
+
+    @Unstable
+    @Override
+    public void appendPositions(ValueBlock[] blocks, int[] blockIndexes, int[] positions, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, blockIndexes.length);
+        checkFromIndexSize(offset, length, positions.length);
+        if (length == 0) {
+            return;
+        }
+        if (length == 1) {
+            append(blocks[blockIndexes[offset]], positions[offset]);
+            return;
+        }
+
+        ensureCapacity(positionCount + length);
+
+        // update the offsets and nulls, and compute the total size
+        int initialOffset = offsets[positionCount];
+        long totalSize = 0;
+        int nullCount = 0;
+        for (int i = 0; i < length; i++) {
+            VariableWidthBlock variableWidthBlock = (VariableWidthBlock) blocks[blockIndexes[offset + i]];
+            int position = positions[offset + i];
+            if (variableWidthBlock.isNull(position)) {
+                if (nullCount == 0) {
+                    initializeValidityForFirstNull();
+                    setBits(valueIsValid, 0, positionCount, length);
+                }
+                clear(valueIsValid, 0, positionCount + i);
+                nullCount++;
+            }
+            else {
+                int[] rawOffsets = variableWidthBlock.getRawOffsets();
+                int rawPosition = variableWidthBlock.getRawArrayBase() + position;
+                totalSize += rawOffsets[rawPosition + 1] - rawOffsets[rawPosition];
+            }
+            offsets[positionCount + i + 1] = (int) (initialOffset + totalSize);
+        }
+        if (totalSize > 0) {
+            // grow the buffer for the new data, which fails when the size does not fit in an array
+            ensureFreeSpace((int) min(totalSize, Integer.MAX_VALUE));
+
+            // copy values to buffer
+            for (int i = 0; i < length; i++) {
+                int targetStart = offsets[positionCount + i];
+                int valueLength = offsets[positionCount + i + 1] - targetStart;
+                // a null has no bytes
+                if (valueLength > 0) {
+                    VariableWidthBlock variableWidthBlock = (VariableWidthBlock) blocks[blockIndexes[offset + i]];
+                    int sourceStart = variableWidthBlock.getRawOffsets()[variableWidthBlock.getRawArrayBase() + positions[offset + i]];
+                    Slice rawSlice = variableWidthBlock.getRawSlice();
+                    System.arraycopy(rawSlice.byteArray(), rawSlice.byteArrayOffset() + sourceStart, bytes, targetStart, valueLength);
+                }
+            }
+        }
+
+        if (nullCount == 0 && valueIsValid != null) {
+            setBits(valueIsValid, 0, positionCount, length);
+        }
+        hasNullValue |= nullCount > 0;
+        hasNonNullValue |= nullCount < length;
+        positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            // two calls, because the sum can exceed the range of an int
+            blockBuilderStatus.addBytes(length * SIZE_IN_BYTES_PER_POSITION);
+            blockBuilderStatus.addBytes((int) totalSize);
         }
     }
 

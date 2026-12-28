@@ -13,6 +13,7 @@
  */
 package io.trino.spi.block;
 
+import io.trino.spi.Unstable;
 import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
@@ -28,6 +29,7 @@ import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.BlockUtil.calculateNewArraySize;
 import static java.lang.Math.max;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.checkIndex;
 
 public class LongArrayBlockBuilder
@@ -207,6 +209,50 @@ public class LongArrayBlockBuilder
             hasNullValue = true;
             hasNonNullValue |= hasSetBit(rawValueIsValid, rawOffset, positions, offset, length);
         }
+        positionCount += length;
+
+        if (blockBuilderStatus != null) {
+            blockBuilderStatus.addBytes(length * LongArrayBlock.SIZE_IN_BYTES_PER_POSITION);
+        }
+    }
+
+    @Unstable
+    @Override
+    public void appendPositions(ValueBlock[] blocks, int[] blockIndexes, int[] positions, int offset, int length)
+    {
+        checkFromIndexSize(offset, length, blockIndexes.length);
+        checkFromIndexSize(offset, length, positions.length);
+        if (length == 0) {
+            return;
+        }
+        if (length == 1) {
+            append(blocks[blockIndexes[offset]], positions[offset]);
+            return;
+        }
+
+        ensureCapacity(positionCount + length);
+
+        int nullCount = 0;
+        for (int i = 0; i < length; i++) {
+            LongArrayBlock longArrayBlock = (LongArrayBlock) blocks[blockIndexes[offset + i]];
+            int position = positions[offset + i];
+            if (longArrayBlock.isNull(position)) {
+                if (nullCount == 0) {
+                    initializeValidityForFirstNull();
+                    setBits(valueIsValid, 0, positionCount, length);
+                }
+                clear(valueIsValid, 0, positionCount + i);
+                nullCount++;
+            }
+            else {
+                values[positionCount + i] = longArrayBlock.getRawValues()[longArrayBlock.getRawValuesOffset() + position];
+            }
+        }
+        if (nullCount == 0 && valueIsValid != null) {
+            setBits(valueIsValid, 0, positionCount, length);
+        }
+        hasNullValue |= nullCount > 0;
+        hasNonNullValue |= nullCount < length;
         positionCount += length;
 
         if (blockBuilderStatus != null) {
