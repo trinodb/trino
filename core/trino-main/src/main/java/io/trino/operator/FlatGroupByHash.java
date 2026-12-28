@@ -326,10 +326,17 @@ public class FlatGroupByHash
         return true;
     }
 
+    /**
+     * Returns the group id of a dictionary entry, or -1 if the entry is not in the look-back and the memory to add its key is not
+     * available.
+     */
     private int registerGroupId(Block[] dictionaries, int positionInDictionary)
     {
         if (dictionaryLookBack.isProcessed(positionInDictionary)) {
             return dictionaryLookBack.getGroupId(positionInDictionary);
+        }
+        if (!flatHash.ensureAvailableCapacity(1)) {
+            return -1;
         }
 
         int groupId = putIfAbsent(dictionaries, positionInDictionary);
@@ -412,12 +419,11 @@ public class FlatGroupByHash
             int positionCount = dictionaryBlock.getPositionCount();
             checkState(lastPosition <= positionCount, "position count out of bound");
 
-            while (lastPosition < positionCount && flatHash.ensureAvailableCapacity(1)) {
-                registerGroupId(dictionaries, dictionaryBlock.getId(lastPosition));
+            while (lastPosition < positionCount) {
+                if (registerGroupId(dictionaries, dictionaryBlock.getId(lastPosition)) < 0) {
+                    return false;
+                }
                 lastPosition++;
-            }
-            if (lastPosition < positionCount) {
-                return false;
             }
             finished = true;
             releaseInput();
@@ -617,12 +623,14 @@ public class FlatGroupByHash
                 }
                 groupIds[position] = groupId;
             }
+            nextPosition = groupIds.length;
             return true;
         }
 
         @Override
         public int[] getResult()
         {
+            checkState(nextPosition == groupIds.length, "process has not yet finished");
             checkState(!finished, "result has produced");
             finished = true;
             releaseInput();
@@ -660,11 +668,15 @@ public class FlatGroupByHash
             checkState(lastPosition <= groupIds.length, "position count out of bound");
             checkState(!finished);
 
-            while (lastPosition < groupIds.length && flatHash.ensureAvailableCapacity(1)) {
-                groupIds[lastPosition] = registerGroupId(dictionaries, dictionaryBlock.getId(lastPosition));
+            while (lastPosition < groupIds.length) {
+                int groupId = registerGroupId(dictionaries, dictionaryBlock.getId(lastPosition));
+                if (groupId < 0) {
+                    return false;
+                }
+                groupIds[lastPosition] = groupId;
                 lastPosition++;
             }
-            return lastPosition == groupIds.length;
+            return true;
         }
 
         @Override
