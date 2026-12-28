@@ -13,20 +13,29 @@
  */
 package io.trino.spiller;
 
+import com.google.common.collect.AbstractIterator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Iterators;
+import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.slice.Slice;
+import io.airlift.slice.SliceInput;
+import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
+import io.trino.ExceededMemoryLimitException;
 import io.trino.execution.buffer.CompressionCodec;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PageSerializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.buffer.PagesSerdeUtil;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -36,29 +45,39 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.io.File;
 import java.io.InputStream;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.MoreFiles.listFiles;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
+import static io.trino.ExceededMemoryLimitException.exceededLocalUserMemoryLimit;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
-import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.PageAssertions.assertPagesEqual;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static java.lang.Math.max;
 import static java.nio.file.Files.newInputStream;
 import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newCachedThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -142,6 +161,161 @@ public class TestFileSingleStreamSpiller
         assertMultiFileSpill(spiller -> getFutureValue(spiller.getAllSpilledPages()), true);
     }
 
+    @Test
+    public void testCloseDuringSpill()
+            throws Exception
+    {
+        Path spillPath = Files.createTempDirectory("tmp");
+        CountDownLatch firstPageWritten = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        PeakMemoryReservationHandler reservationHandler = new PeakMemoryReservationHandler();
+        FileSingleStreamSpiller spiller = createSpiller(createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, NONE), ImmutableList.of(spillPath), reservationHandler);
+
+        // the page iterator pauses the write after the first page until the test resumes it
+        ListenableFuture<DataSize> spill = spiller.spill(new AbstractIterator<>()
+        {
+            private int pageCount;
+
+            @Override
+            protected Page computeNext()
+            {
+                return switch (pageCount++) {
+                    case 0 -> buildPage();
+                    case 1 -> {
+                        firstPageWritten.countDown();
+                        assertThat(awaitUninterruptibly(resume, 10, SECONDS)).isTrue();
+                        // a larger page grows the serializer after close
+                        yield buildPage(42, 1000);
+                    }
+                    default -> endOfData();
+                };
+            }
+        });
+        try {
+            assertThat(firstPageWritten.await(10, SECONDS)).isTrue();
+            // the serializer is counted while the write is running
+            assertThat(reservationHandler.getReservedBytes()).isGreaterThan(SpillFile.BUFFER_SIZE);
+            spiller.close();
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(0);
+            reservationHandler.resetPeak();
+
+            // the write continues after close and fails on the deleted file, without reserving memory again
+            resume.countDown();
+            assertThatThrownBy(() -> spill.get(10, SECONDS)).hasRootCauseMessage("File already deleted");
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(0);
+            assertThat(reservationHandler.getPeakReservedBytes()).isEqualTo(0);
+        }
+        finally {
+            resume.countDown();
+            spiller.close();
+            awaitCompletion(spill);
+            deleteRecursively(spillPath, ALLOW_INSECURE);
+        }
+    }
+
+    @Test
+    public void testCloseDuringGetAllSpilledPages()
+            throws Exception
+    {
+        Path spillPath1 = Files.createTempDirectory("tmp1");
+        Path spillPath2 = Files.createTempDirectory("tmp2");
+        CountDownLatch firstPagesRead = new CountDownLatch(2);
+        CountDownLatch resume = new CountDownLatch(1);
+        PeakMemoryReservationHandler reservationHandler = new PeakMemoryReservationHandler();
+        FileSingleStreamSpiller spiller = createSpiller(
+                createSpillingPagesSerdeFactory(new PausingBlockEncodingSerde(TESTING_BLOCK_ENCODING_SERDE, firstPagesRead, resume), LZ4),
+                ImmutableList.of(spillPath1, spillPath2),
+                reservationHandler);
+        // the larger second page of each file grows its deserializer after close
+        spiller.spill(Iterators.forArray(buildPage(0), buildPage(1), buildPage(2, 1000), buildPage(3, 1000))).get(10, SECONDS);
+
+        // the read task of each file pauses before the second page of the file until the test resumes it
+        ListenableFuture<List<Page>> read = spiller.getAllSpilledPages();
+        try {
+            assertThat(firstPagesRead.await(10, SECONDS)).isTrue();
+            // the deserializers of both files are counted together
+            PagesSerdeFactory serdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, LZ4);
+            PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
+            deserializer.deserialize(serdeFactory.createSerializer(Optional.empty()).serialize(buildPage(0)));
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(2 * (SpillFile.BUFFER_SIZE + deserializer.getRetainedSizeInBytes()));
+            spiller.close();
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(0);
+            reservationHandler.resetPeak();
+
+            // the reads continue after close, and may fail on the deleted files, without reserving memory again
+            resume.countDown();
+            awaitCompletion(read);
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(0);
+            assertThat(reservationHandler.getPeakReservedBytes()).isEqualTo(0);
+        }
+        finally {
+            resume.countDown();
+            spiller.close();
+            awaitCompletion(read);
+            deleteRecursively(spillPath1, ALLOW_INSECURE);
+            deleteRecursively(spillPath2, ALLOW_INSECURE);
+        }
+    }
+
+    @Test
+    public void testSpillExceedingMemoryLimit()
+            throws Exception
+    {
+        Path spillPath = Files.createTempDirectory("tmp");
+        try {
+            PagesSerdeFactory serdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, NONE);
+            PeakMemoryReservationHandler reservationHandler = new PeakMemoryReservationHandler();
+            FileSingleStreamSpiller spiller = createSpiller(serdeFactory, ImmutableList.of(spillPath), reservationHandler);
+
+            // the serializer of the first page fits the limit, and the larger second page grows it past the limit
+            PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
+            serializer.serialize(buildPage());
+            long limit = SpillFile.BUFFER_SIZE + serializer.getRetainedSizeInBytes();
+            reservationHandler.setLimit(limit);
+
+            ListenableFuture<DataSize> spill = spiller.spill(Iterators.forArray(buildPage(), buildPage(42, 1000)));
+            assertThatThrownBy(() -> spill.get(10, SECONDS)).hasRootCauseInstanceOf(ExceededMemoryLimitException.class);
+            assertThat(reservationHandler.getPeakReservedBytes()).isEqualTo(limit);
+            // the serializer is released, leaving the file buffer
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
+            spiller.close();
+        }
+        finally {
+            deleteRecursively(spillPath, ALLOW_INSECURE);
+        }
+    }
+
+    @Test
+    public void testGetAllSpilledPagesExceedingMemoryLimit()
+            throws Exception
+    {
+        Path spillPath = Files.createTempDirectory("tmp");
+        try {
+            // the deserializer keeps buffers between pages only for compressed or encrypted spills
+            PagesSerdeFactory serdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, LZ4);
+            PeakMemoryReservationHandler reservationHandler = new PeakMemoryReservationHandler();
+            FileSingleStreamSpiller spiller = createSpiller(serdeFactory, ImmutableList.of(spillPath), reservationHandler);
+            spiller.spill(Iterators.forArray(buildPage(), buildPage(42, 1000))).get(10, SECONDS);
+
+            // the deserializer of the first page fits the limit, and the larger second page grows it past the limit
+            PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
+            deserializer.deserialize(serdeFactory.createSerializer(Optional.empty()).serialize(buildPage()));
+            long limit = SpillFile.BUFFER_SIZE + deserializer.getRetainedSizeInBytes();
+            reservationHandler.setLimit(limit);
+            reservationHandler.resetPeak();
+
+            ListenableFuture<List<Page>> read = spiller.getAllSpilledPages();
+            assertThatThrownBy(() -> read.get(10, SECONDS)).hasRootCauseInstanceOf(ExceededMemoryLimitException.class);
+            assertThat(reservationHandler.getPeakReservedBytes()).isEqualTo(limit);
+            // the deserializer is released, leaving the file buffer
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
+            spiller.close();
+        }
+        finally {
+            deleteRecursively(spillPath, ALLOW_INSECURE);
+        }
+    }
+
     private void assertSpill(CompressionCodec compressionCodec, boolean encryption)
             throws Exception
     {
@@ -156,7 +330,8 @@ public class TestFileSingleStreamSpiller
                     1.0,
                     compressionCodec,
                     encryption);
-            LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
+            PeakMemoryReservationHandler reservationHandler = new PeakMemoryReservationHandler();
+            LocalMemoryContext memoryContext = newRootAggregatedMemoryContext(reservationHandler, 0).newLocalMemoryContext("test");
             SingleStreamSpiller singleStreamSpiller = spillerFactory.create(TYPES, _ -> {}, memoryContext);
             assertThat(singleStreamSpiller).isInstanceOf(FileSingleStreamSpiller.class);
             FileSingleStreamSpiller spiller = (FileSingleStreamSpiller) singleStreamSpiller;
@@ -168,6 +343,9 @@ public class TestFileSingleStreamSpiller
             spiller.spill(page).get();
             spiller.spill(Iterators.forArray(page, page, page)).get();
             assertThat(listFiles(spillPath.toPath())).hasSize(1);
+            // the serializer is counted while writing, and released when the spill completes
+            assertThat(reservationHandler.getPeakReservedBytes()).isGreaterThan(SpillFile.BUFFER_SIZE);
+            assertThat(memoryContext.getBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
 
             // The spillers release their memory reservations when they are closed, therefore at this point
             // they will have non-zero memory reservation.
@@ -197,6 +375,17 @@ public class TestFileSingleStreamSpiller
             spiller.close();
             assertThat(listFiles(spillPath.toPath())).isEmpty();
             assertThat(memoryContext.getBytes()).isEqualTo(0);
+
+            // getAllSpilledPages() counts its deserializer on the spill executor
+            LocalMemoryContext asyncMemoryContext = newRootAggregatedMemoryContext(reservationHandler, 0).newLocalMemoryContext("test");
+            SingleStreamSpiller asyncSpiller = spillerFactory.create(TYPES, _ -> {}, asyncMemoryContext);
+            asyncSpiller.spill(Iterators.forArray(page, page, page, page)).get();
+            reservationHandler.resetPeak();
+            assertPagesEqual(TYPES, asyncSpiller.getAllSpilledPages().get(), nCopies(4, page));
+            assertThat(reservationHandler.getPeakReservedBytes()).isGreaterThan(SpillFile.BUFFER_SIZE);
+            assertThat(asyncMemoryContext.getBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
+            asyncSpiller.close();
+            assertThat(asyncMemoryContext.getBytes()).isEqualTo(0);
         }
         finally {
             deleteRecursively(spillPath.toPath(), ALLOW_INSECURE);
@@ -213,20 +402,23 @@ public class TestFileSingleStreamSpiller
             // Set up serializer and memory tracking objects
             SpillerStats stats = new SpillerStats();
             PagesSerdeFactory serdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, NONE);
-            LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
+            PeakMemoryReservationHandler reservationHandler = new PeakMemoryReservationHandler();
+            LocalMemoryContext memoryContext = newRootAggregatedMemoryContext(reservationHandler, 0).newLocalMemoryContext("test");
             PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
             PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
 
             // Rotate between the two files using round-robin distribution
+            List<Path> spillPaths = ImmutableList.of(spillPath1.toPath(), spillPath2.toPath());
             FileSingleStreamSpiller spiller = new FileSingleStreamSpiller(
                     serdeFactory,
                     Optional.empty(),
                     executor,
-                    ImmutableList.of(spillPath1.toPath(), spillPath2.toPath()),
+                    spillPaths,
                     stats,
                     _ -> {},
                     memoryContext,
                     () -> {});
+            long fileBufferBytes = spillPaths.size() * (long) SpillFile.BUFFER_SIZE;
 
             // Build a sequence of pages with distinct numbers
             Page p0 = buildPage(0);
@@ -252,10 +444,17 @@ public class TestFileSingleStreamSpiller
             }
             assertThat(spilled.toBytes()).isEqualTo(expectedRawBytes);
             assertThat(stats.getTotalSpilledBytes()).isEqualTo(expectedSerializedBytes);
+            // the serializer is counted while writing, and released when the spill completes
+            assertThat(reservationHandler.getPeakReservedBytes()).isGreaterThan(fileBufferBytes);
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(fileBufferBytes);
 
             // Read pages using the provided function and verify order
+            reservationHandler.resetPeak();
             List<Page> pages = readPages.apply(spiller);
             assertThat(pages).hasSize(4);
+            // deserializer memory is counted while reading, and released when the read completes
+            assertThat(reservationHandler.getPeakReservedBytes()).isGreaterThan(fileBufferBytes);
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(fileBufferBytes);
             for (int i = 0; i < pages.size(); i++) {
                 assertThat(BIGINT.getLong(pages.get(i).getBlock(0), 0)).isEqualTo(i);
             }
@@ -287,11 +486,36 @@ public class TestFileSingleStreamSpiller
 
             // Close spiller to release resources
             spiller.close();
+            assertThat(reservationHandler.getReservedBytes()).isEqualTo(0);
         }
         finally {
             // Clean up temporary directories
             deleteRecursively(spillPath1.toPath(), ALLOW_INSECURE);
             deleteRecursively(spillPath2.toPath(), ALLOW_INSECURE);
+        }
+    }
+
+    private FileSingleStreamSpiller createSpiller(PagesSerdeFactory serdeFactory, List<Path> spillPaths, MemoryReservationHandler reservationHandler)
+    {
+        return new FileSingleStreamSpiller(
+                serdeFactory,
+                Optional.empty(),
+                executor,
+                spillPaths,
+                new SpillerStats(),
+                _ -> {},
+                newRootAggregatedMemoryContext(reservationHandler, 0).newLocalMemoryContext("test"),
+                () -> {});
+    }
+
+    private static void awaitCompletion(Future<?> future)
+            throws InterruptedException, TimeoutException
+    {
+        try {
+            future.get(10, SECONDS);
+        }
+        catch (ExecutionException _) {
+            // the callers assert the failures they expect
         }
     }
 
@@ -302,14 +526,123 @@ public class TestFileSingleStreamSpiller
 
     private Page buildPage(int pageNumber)
     {
-        BlockBuilder col1 = BIGINT.createFixedSizeBlockBuilder(1);
-        BlockBuilder col2 = DOUBLE.createFixedSizeBlockBuilder(1);
-        BlockBuilder col3 = VARBINARY.createBlockBuilder(null, 1);
+        return buildPage(pageNumber, 1);
+    }
 
-        BIGINT.writeLong(col1, pageNumber);
-        DOUBLE.writeDouble(col2, pageNumber + 0.5);
-        VARBINARY.writeSlice(col3, Slices.allocate(16).getOutput().appendInt(pageNumber).appendLong(1).slice());
+    private Page buildPage(int pageNumber, int positionCount)
+    {
+        BlockBuilder col1 = BIGINT.createFixedSizeBlockBuilder(positionCount);
+        BlockBuilder col2 = DOUBLE.createFixedSizeBlockBuilder(positionCount);
+        BlockBuilder col3 = VARBINARY.createBlockBuilder(null, positionCount);
+
+        for (int position = 0; position < positionCount; position++) {
+            BIGINT.writeLong(col1, pageNumber);
+            DOUBLE.writeDouble(col2, pageNumber + 0.5);
+            VARBINARY.writeSlice(col3, Slices.allocate(16).getOutput().appendInt(pageNumber).appendLong(1).slice());
+        }
 
         return new Page(col1.build(), col2.build(), col3.build());
+    }
+
+    private static class PeakMemoryReservationHandler
+            implements MemoryReservationHandler
+    {
+        @GuardedBy("this")
+        private long reservedBytes;
+        @GuardedBy("this")
+        private long peakReservedBytes;
+        @GuardedBy("this")
+        private long limit = Long.MAX_VALUE;
+
+        @Override
+        public synchronized ListenableFuture<Void> reserveMemory(String allocationTag, long delta)
+        {
+            if (delta > 0 && reservedBytes + delta > limit) {
+                throw exceededLocalUserMemoryLimit(DataSize.ofBytes(limit), allocationTag);
+            }
+            reservedBytes += delta;
+            peakReservedBytes = max(peakReservedBytes, reservedBytes);
+            return immediateVoidFuture();
+        }
+
+        @Override
+        public boolean tryReserveMemory(String allocationTag, long delta)
+        {
+            reserveMemory(allocationTag, delta);
+            return true;
+        }
+
+        public synchronized void setLimit(long limit)
+        {
+            this.limit = limit;
+        }
+
+        public synchronized void resetPeak()
+        {
+            peakReservedBytes = reservedBytes;
+        }
+
+        public synchronized long getReservedBytes()
+        {
+            return reservedBytes;
+        }
+
+        public synchronized long getPeakReservedBytes()
+        {
+            return peakReservedBytes;
+        }
+    }
+
+    // pauses each reading thread before the first block of its second page until the test resumes it
+    private static class PausingBlockEncodingSerde
+            implements BlockEncodingSerde
+    {
+        private final BlockEncodingSerde delegate;
+        private final CountDownLatch firstPagesRead;
+        private final CountDownLatch resume;
+        private final ThreadLocal<Integer> blocksRead = ThreadLocal.withInitial(() -> 0);
+
+        public PausingBlockEncodingSerde(BlockEncodingSerde delegate, CountDownLatch firstPagesRead, CountDownLatch resume)
+        {
+            this.delegate = delegate;
+            this.firstPagesRead = firstPagesRead;
+            this.resume = resume;
+        }
+
+        @Override
+        public Block readBlock(SliceInput input)
+        {
+            int blocks = blocksRead.get();
+            blocksRead.set(blocks + 1);
+            if (blocks == TYPES.size()) {
+                firstPagesRead.countDown();
+                assertThat(awaitUninterruptibly(resume, 10, SECONDS)).isTrue();
+            }
+            return delegate.readBlock(input);
+        }
+
+        @Override
+        public void writeBlock(SliceOutput output, Block block)
+        {
+            delegate.writeBlock(output, block);
+        }
+
+        @Override
+        public long estimatedWriteSize(Block block)
+        {
+            return delegate.estimatedWriteSize(block);
+        }
+
+        @Override
+        public Type readType(SliceInput sliceInput)
+        {
+            return delegate.readType(sliceInput);
+        }
+
+        @Override
+        public void writeType(SliceOutput sliceOutput, Type type)
+        {
+            delegate.writeType(sliceOutput, type);
+        }
     }
 }
