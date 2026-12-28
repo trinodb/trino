@@ -14,6 +14,7 @@
 package io.trino.execution;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.inject.Inject;
@@ -400,10 +401,13 @@ public class QueryManager
      */
     private void enforceMemoryLimits()
     {
-        List<QueryExecution> runningQueries = queryTracker.getAllQueries().stream()
-                .filter(query -> query.getState() == RUNNING)
-                .collect(toImmutableList());
-        memoryManager.process(runningQueries, this::getQueries);
+        ImmutableList.Builder<QueryExecution> runningQueries = ImmutableList.builder();
+        for (QueryExecution query : queryTracker.getAllQueries()) {
+            if (query.getState() == RUNNING) {
+                runningQueries.add(query);
+            }
+        }
+        memoryManager.process(runningQueries.build(), queryTracker::tryGetQuery);
     }
 
     /**
