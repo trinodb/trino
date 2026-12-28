@@ -106,9 +106,9 @@ public final class TileProgramCompiler
 {
     /// The largest number of nodes in an expression that is evaluated in tiles.
     ///
-    /// Every operand of a `COALESCE`, `AND` or `OR` can take memory for each page, and adds to the compile time and the depth of
-    /// the recursion in this class. A tile also evaluates each operand that any of its rows reaches, while the row-wise code stops
-    /// at the first one that decides the result.
+    /// Every operand of a `COALESCE` can take memory for each page, and adds to the compile time and the depth of the recursion in
+    /// this class. A tile also evaluates each operand that any of its rows reaches, while the row-wise code stops at the first one
+    /// that is not null.
     @VisibleForTesting
     public static final int MAX_EXPRESSION_SIZE = 128;
 
@@ -117,6 +117,13 @@ public final class TileProgramCompiler
     /// Every clause adds a comparison, a guard and a selection for each row of a tile, while the row-wise code stops at the first
     /// clause that is true.
     private static final int MAX_WHEN_CLAUSES = 1;
+
+    /// The largest number of `AND` and `OR` terms in an expression that is evaluated in tiles, at every level together. An
+    /// `AND` inside of an `OR` is therefore always over the limit.
+    ///
+    /// A tile evaluates each term that any of its rows reaches, while the row-wise code stops at the first one that decides the
+    /// result.
+    private static final int MAX_LOGICAL_TERMS = 2;
 
     /// The smallest number of rows for which tiles are likely to be faster for `CASE`, `AND` and `OR`, which is a full tile.
     ///
@@ -198,11 +205,18 @@ public final class TileProgramCompiler
         Deque<Expression> remaining = new ArrayDeque<>();
         remaining.push(expression);
         int whenClauses = 0;
+        int logicalTerms = 0;
         for (int size = 0; size < MAX_EXPRESSION_SIZE; size++) {
             Expression next = remaining.pop();
             if (next instanceof Case caseExpression) {
                 whenClauses += caseExpression.whenClauses().size();
                 if (whenClauses > MAX_WHEN_CLAUSES) {
+                    return true;
+                }
+            }
+            else if (next instanceof Logical logical) {
+                logicalTerms += logical.terms().size();
+                if (logicalTerms > MAX_LOGICAL_TERMS) {
                     return true;
                 }
             }
@@ -298,7 +312,7 @@ public final class TileProgramCompiler
             case Cast cast -> findNeededForEveryRow(cast.expression());
             case Coalesce coalesce -> findNeededForEveryRow(firstOperand(coalesce));
             case IsNull isNull -> findNeededForEveryRow(isNull.value());
-            case Logical logical -> findNeededForEveryRow(firstTerm(logical));
+            case Logical logical -> findNeededForEveryRow(logical.terms().getFirst());
             case Case caseExpression -> findNeededForEveryRow(caseExpression.whenClauses().getFirst().operand());
             default -> {}
         }
@@ -566,25 +580,18 @@ public final class TileProgramCompiler
         return new Coalesce(operands.subList(0, operands.size() - 1));
     }
 
-    /// Three terms are evaluated as `(a AND b) AND c`, and so on.
     private Optional<Operation> compileLogical(Logical logical, int guard)
     {
         conditional = true;
         minRows = MIN_CONDITION_ROWS;
+        if (logical.terms().size() != 2) {
+            return Optional.empty();
+        }
         TileKernel kernel = switch (logical.operator()) {
             case AND -> new AndKernel();
             case OR -> new OrKernel();
         };
-        return compileBinary(kernel, firstTerm(logical), logical.terms().getLast(), guard);
-    }
-
-    private static Expression firstTerm(Logical logical)
-    {
-        List<Expression> terms = logical.terms();
-        if (terms.size() == 2) {
-            return terms.getFirst();
-        }
-        return new Logical(logical.operator(), terms.subList(0, terms.size() - 1));
+        return compileBinary(kernel, logical.terms().getFirst(), logical.terms().getLast(), guard);
     }
 
     private Optional<Operation> compileCase(Case expression, int guard)

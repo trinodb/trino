@@ -465,17 +465,16 @@ final class TestTilePageProjection
         // Every combination of false, true and null in each tile
         Input p = booleanInput(P, position -> position % 3);
         Input q = booleanInput(Q, position -> position / 3 % 3);
-        Input r = booleanInput(R, position -> position / 9 % 3);
-        // One value for each tile, so that some tiles do not need the later terms
+        // One value for each tile, so that some tiles do not need the second term
         Input tiles = booleanInput(P, position -> position / 1024);
         for (Logical.Operator operator : Logical.Operator.values()) {
-            Expression logical = new Logical(operator, ImmutableList.of(P, Q, R));
-            TILES.assertEquivalent(logical, p, q, r);
-            TILES.assertEquivalent(logical, tiles, q, r);
-            TILES.assertEquivalent(not(logical), p, q, r);
-            TILES.assertEquivalent(new IsNull(logical), p, q, r);
+            Expression logical = new Logical(operator, ImmutableList.of(P, Q));
+            TILES.assertEquivalent(logical, p, q);
+            TILES.assertEquivalent(logical, tiles, q);
+            TILES.assertEquivalent(not(logical), p, q);
+            TILES.assertEquivalent(new IsNull(logical), p, q);
             // A condition is true only if the whole expression is, and not if it is null
-            TILES.assertEquivalent(caseWhen(logical, integer(1), integer(0)), p, q, r);
+            TILES.assertEquivalent(caseWhen(logical, integer(1), integer(0)), p, q);
             // Only one of the terms can be null
             TILES.assertEquivalent(new Logical(operator, ImmutableList.of(new IsNull(P), Q)), p, q);
             TILES.assertEquivalent(new Logical(operator, ImmutableList.of(Q, new IsNull(P))), q, p);
@@ -689,15 +688,15 @@ final class TestTilePageProjection
         assertProjection(new Coalesce(A, caseWhen(TILES.operator(LESS_THAN, B, X), B, X)), noNulls, noNulls, null, null);
         // A null condition does not take the branch
         assertProjection(caseWhen(isNegative, B, X), noNulls, allNull, null, noNulls);
-        // The first term decides the result of the others
+        // The first term decides the result
         assertProjection(new Logical(AND, ImmutableList.of(isNegative, Q)), RunLengthEncodedBlock.create(BOOLEAN, false, POSITIONS), noNulls, null);
         assertProjection(new Logical(OR, ImmutableList.of(not(isNegative), Q)), RunLengthEncodedBlock.create(BOOLEAN, true, POSITIONS), noNulls, null);
-        // No row reaches the inner terms
-        Expression inner = new Logical(AND, ImmutableList.of(TILES.operator(LESS_THAN, A, integer(100)), Q));
-        assertProjection(new Logical(OR, ImmutableList.of(not(isNegative), inner)), RunLengthEncodedBlock.create(BOOLEAN, true, POSITIONS), noNulls, null);
-        // Only the rows that reach the inner terms have a first term that is false
+        // No row reaches the terms
+        Expression terms = new Logical(AND, ImmutableList.of(TILES.operator(LESS_THAN, A, integer(100)), Q));
+        assertProjection(caseWhen(not(isNegative), new Constant(BOOLEAN, true), terms), RunLengthEncodedBlock.create(BOOLEAN, true, POSITIONS), noNulls, null);
+        // Only the rows that reach the terms have a first term that is false
         assertProjection(
-                new Logical(OR, ImmutableList.of(new IsNull(A), new Logical(AND, ImmutableList.of(isNegative, Q)))),
+                caseWhen(new IsNull(A), new Constant(BOOLEAN, true), new Logical(AND, ImmutableList.of(isNegative, Q))),
                 block(BOOLEAN, POSITIONS, NO_NULLS, position -> isNull.test(position) ? 1 : 0),
                 withNulls,
                 null);
@@ -1694,7 +1693,7 @@ final class TestTilePageProjection
         // The rows that overflow meet the condition before the sum too, but do not reach it
         Expression isLargeSum = new Logical(AND, ImmutableList.of(TILES.operator(LESS_THAN_OR_EQUAL, integer(0), A), TILES.operator(LESS_THAN, integer(1000), sum)));
         assertProjection(
-                new Logical(OR, ImmutableList.of(overflows, isLargeSum)),
+                caseWhen(overflows, new Constant(BOOLEAN, true), isLargeSum),
                 block(BOOLEAN, POSITIONS, NO_NULLS, position -> position % 3 == 1 || position >= 1000 ? 1 : 0),
                 values);
 
@@ -1711,9 +1710,9 @@ final class TestTilePageProjection
                 caseWhen(TILES.operator(EQUAL, B, integer(0)), integer(0), TILES.operator(ADD, A, B)),
                 new Input("a", INTEGER, values),
                 input(B, NO_NULLS, position -> position % 3 == 1 && position != 2101 ? 0 : 1));
-        // A null does not stop AND, so the third term fails
+        // A null does not stop AND, so the second term fails
         TILES.assertSameFailure(
-                new Logical(AND, ImmutableList.of(TILES.operator(EQUAL, B, integer(0)), overflows, TILES.operator(EQUAL, sum, integer(0)))),
+                new Logical(AND, ImmutableList.of(TILES.operator(EQUAL, B, integer(0)), TILES.operator(EQUAL, sum, integer(0)))),
                 new Input("a", INTEGER, values),
                 input(B, position -> position == 2101, _ -> 1));
     }
@@ -1856,7 +1855,7 @@ final class TestTilePageProjection
         TILES.assertGenerated(TILES.operator(DIVIDE, digit, smallest), decimalInput(digit, ZERO), decimalInput(smallest, ONE));
     }
 
-    /// Both limits count every level of the expression.
+    /// The limits count every level of the expression.
     @Test
     void testExpressionLimits()
     {
@@ -1869,6 +1868,12 @@ final class TestTilePageProjection
         TILES.assertGenerated(new Case(nCopies(2, new WhenClause(isNegative, integer(0))), A), a);
         TILES.assertGenerated(caseWhen(isNegative, integer(0), oneClause), a);
         TILES.assertGenerated(TILES.operator(ADD, oneClause, oneClause), a);
+
+        Expression twoTerms = new Logical(OR, ImmutableList.of(isNegative, new IsNull(A)));
+        TILES.assertEquivalent(twoTerms, a);
+        TILES.assertGenerated(new Logical(OR, nCopies(3, isNegative)), a);
+        TILES.assertGenerated(new Logical(AND, ImmutableList.of(twoTerms, isNegative)), a);
+        TILES.assertGenerated(new Coalesce(twoTerms, twoTerms), a);
     }
 
     private static Expression coalesceOfSize(int size)
