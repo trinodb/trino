@@ -277,6 +277,17 @@ final class TestCDataConnector
                 .matches("VALUES (VARCHAR 'open', BIGINT '2'), (VARCHAR 'solved', BIGINT '1'), (VARCHAR 'OPEN', BIGINT '1'), (NULL, BIGINT '1')");
         assertThat(lastSql()).doesNotContain("GROUP BY").doesNotContain("count");
 
+        // only a count of all rows is pushed down, also together with a filter that the driver applies exactly
+        assertThat(query("SELECT count(*) FROM tickets")).matches("VALUES BIGINT '5'");
+        assertThat(lastSql()).contains("count(*)");
+        assertThat(query("SELECT count(*) FROM tickets WHERE id > 2")).matches("VALUES BIGINT '3'");
+        assertThat(lastSql()).contains("count(*)").contains("WHERE");
+        // a filter on text is checked again by Trino, so the rows are needed
+        assertThat(query("SELECT count(*) FROM tickets WHERE status = 'open'")).matches("VALUES BIGINT '2'");
+        assertThat(lastSql()).doesNotContain("count");
+        assertThat(query("SELECT count(status), max(id) FROM tickets")).matches("VALUES (BIGINT '4', BIGINT '5')");
+        assertThat(lastSql()).doesNotContain("count").doesNotContain("max");
+
         assertThat(query("SELECT id FROM tickets ORDER BY id DESC LIMIT 2")).ordered().matches("VALUES BIGINT '5', BIGINT '4'");
         assertThat(lastSql()).doesNotContain("ORDER BY").doesNotContain("LIMIT");
 

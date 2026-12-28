@@ -13,19 +13,28 @@
  */
 package io.trino.plugin.cdata;
 
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
+import io.trino.plugin.base.aggregation.AggregateFunctionRewriter;
 import io.trino.plugin.base.mapping.IdentifierMapping;
 import io.trino.plugin.jdbc.BaseJdbcClient;
 import io.trino.plugin.jdbc.BaseJdbcConfig;
 import io.trino.plugin.jdbc.ColumnMapping;
 import io.trino.plugin.jdbc.ConnectionFactory;
+import io.trino.plugin.jdbc.JdbcExpression;
+import io.trino.plugin.jdbc.JdbcTableHandle;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.LongReadFunction;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.StandardColumnMappings;
 import io.trino.plugin.jdbc.WriteMapping;
+import io.trino.plugin.jdbc.aggregation.ImplementCountAll;
+import io.trino.plugin.jdbc.expression.JdbcConnectorExpressionRewriterBuilder;
+import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.AggregateFunction;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.Type;
 
@@ -33,6 +42,8 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.BiFunction;
 
@@ -73,6 +84,7 @@ public class CDataClient
     private final boolean limitPushdownEnabled;
     private final Optional<Integer> fetchSize;
     private final Optional<Integer> queryTimeoutSeconds;
+    private final AggregateFunctionRewriter<JdbcExpression, ParameterizedExpression> aggregateFunctionRewriter;
 
     @Inject
     public CDataClient(
@@ -88,6 +100,9 @@ public class CDataClient
         this.limitPushdownEnabled = config.isLimitPushdownEnabled();
         this.fetchSize = config.getFetchSize();
         this.queryTimeoutSeconds = config.getQueryTimeout().map(timeout -> toIntExact(timeout.roundTo(SECONDS)));
+        this.aggregateFunctionRewriter = new AggregateFunctionRewriter<>(
+                JdbcConnectorExpressionRewriterBuilder.newBuilder().addStandardRules(this::quoted).build(),
+                ImmutableSet.of(new ImplementCountAll(new JdbcTypeHandle(Types.BIGINT, Optional.of("bigint"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()))));
     }
 
     /// CData documents square brackets as the identifier quote. There is no documented way to
@@ -190,6 +205,22 @@ public class CDataClient
             return Optional.empty();
         }
         return Optional.of((sql, limit) -> sql + " LIMIT " + limit);
+    }
+
+    /// Only `count(*)` is pushed down. A driver can answer it from the API of the source without
+    /// reading the rows (Zendesk tickets: one request instead of one per page). Other aggregate
+    /// functions are computed by the driver from all rows, which is not faster than in Trino.
+    @Override
+    public Optional<JdbcExpression> implementAggregation(ConnectorSession session, AggregateFunction aggregate, Map<String, ColumnHandle> assignments)
+    {
+        return aggregateFunctionRewriter.rewrite(session, aggregate, assignments);
+    }
+
+    @Override
+    public boolean supportsAggregationPushdown(ConnectorSession session, JdbcTableHandle table, List<AggregateFunction> aggregates, Map<String, ColumnHandle> assignments, List<List<ColumnHandle>> groupingSets)
+    {
+        // Grouping is left to Trino: the driver groups on its side, and whether it compares strings like Trino is not documented
+        return groupingSets.stream().allMatch(List::isEmpty);
     }
 
     @Override
