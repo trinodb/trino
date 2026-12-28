@@ -175,6 +175,15 @@ public class TestIrExpressions
         assertThat(mayFailWithConstant(DIVIDE, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("3"))))).isTrue();
         assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("9e16383"))))).isFalse();
         assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("1e16384"))))).isTrue();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("-9e16383"))))).isFalse();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("-1e16384"))))).isTrue();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("0.5"))))).isFalse();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(BigDecimal.ZERO)))).isTrue();
+        assertThat(mayFailWithConstant(DIVIDE, NUMBER, new Constant(NUMBER, TrinoNumber.from(BigDecimal.ZERO)))).isTrue();
+        assertThat(mayFailWithConstant(DIVIDE, NUMBER, constantNull(NUMBER))).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, NUMBER, new Constant(NUMBER, TrinoNumber.from(new TrinoNumber.Infinity(false))))).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, NUMBER, new Constant(NUMBER, TrinoNumber.from(new TrinoNumber.Infinity(true))))).isFalse();
+        assertThat(mayFailWithConstant(DIVIDE, NUMBER, new Constant(NUMBER, TrinoNumber.from(new TrinoNumber.NotANumber())))).isFalse();
 
         // Floating point division by zero returns NaN or infinity, but an interval cannot be divided by a zero double
         assertThat(mayFailWithConstant(DIVIDE, DOUBLE, new Constant(DOUBLE, 0.0))).isFalse();
