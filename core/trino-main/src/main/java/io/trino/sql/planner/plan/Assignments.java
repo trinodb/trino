@@ -16,7 +16,6 @@ package io.trino.sql.planner.plan;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
@@ -86,7 +85,7 @@ public record Assignments(@JsonProperty("assignments") Map<Symbol, Expression> a
 
     public Set<Symbol> outputs()
     {
-        return ImmutableSet.copyOf(assignments.keySet());
+        return assignments.keySet();
     }
 
     public Assignments rewrite(Function<Expression, Expression> rewrite)

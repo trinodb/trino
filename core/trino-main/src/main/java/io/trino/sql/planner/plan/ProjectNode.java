@@ -30,6 +30,8 @@ public class ProjectNode
 {
     private final PlanNode source;
     private final Assignments assignments;
+    // cached copy of assignments.outputs(), which is asked for often enough that rebuilding it every time shows up in planning profiles
+    private final List<Symbol> outputs;
 
     // TODO: pass in the "assignments" and the "outputs" separately (i.e., get rid if the symbol := symbol idiom)
     @JsonCreator
@@ -40,17 +42,15 @@ public class ProjectNode
     {
         super(id);
 
-        requireNonNull(source, "source is null");
-        requireNonNull(assignments, "assignments is null");
-
-        this.source = source;
-        this.assignments = assignments;
+        this.source = requireNonNull(source, "source is null");
+        this.assignments = requireNonNull(assignments, "assignments is null");
+        this.outputs = ImmutableList.copyOf(assignments.outputs());
     }
 
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.copyOf(assignments.outputs());
+        return outputs;
     }
 
     @JsonProperty
