@@ -371,12 +371,13 @@ public class SemiTransactionalHiveMetastore
 
         Map<String, Partition> existingPartitions = getExistingPartitions(databaseName, tableName, partitionNamesToQuery);
         if (delegate.useSparkTableStatistics()) {
+            Map<String, HiveType> columnTypes = columns.stream()
+                    .map(table.get()::getColumn)
+                    .flatMap(Optional::stream)
+                    .collect(toImmutableMap(Column::getName, Column::getType));
             Map<String, Partition> unprocessedPartitions = new HashMap<>();
             existingPartitions.forEach((partitionName, partition) -> {
-                Optional<PartitionStatistics> sparkPartitionStatistics = getSparkTableStatistics(partition.getParameters(), columns.stream()
-                        .map(table.get()::getColumn)
-                        .flatMap(Optional::stream)
-                        .collect(toImmutableMap(Column::getName, Column::getType)));
+                Optional<PartitionStatistics> sparkPartitionStatistics = getSparkTableStatistics(partition.getParameters(), columnTypes);
                 sparkPartitionStatistics.ifPresentOrElse(
                         statistics -> resultBuilder.put(partitionName, statistics),
                         () -> unprocessedPartitions.put(partitionName, partition));
