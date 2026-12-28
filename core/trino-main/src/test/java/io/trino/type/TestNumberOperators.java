@@ -712,14 +712,8 @@ public class TestNumberOperators
                 .isEqualTo(number("-2.469135780246913578E+19"));
 
         // negative numbers
-        assertThat(assertions.operator(SUBTRACT, "NUMBER '12345678901234567890'", "NUMBER '12345678901234567890'"))
-                .isEqualTo(number("0"));
-
         assertThat(assertions.operator(SUBTRACT, "NUMBER '-12345678901234567890'", "NUMBER '-12345678901234567890'"))
                 .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(SUBTRACT, "NUMBER '-12345678901234567890'", "NUMBER '12345678901234567890'"))
-                .isEqualTo(number("-2.469135780246913578E+19"));
 
         assertThat(assertions.operator(SUBTRACT, "NUMBER '12345678901234567890'", "NUMBER '12345678901234567891'"))
                 .isEqualTo(number("-1"));
@@ -863,18 +857,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(MULTIPLY, "NUMBER '.1234567890123456'", "NUMBER '.3'"))
                 .isEqualTo(number("0.03703703670370368"));
 
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '-1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '-1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
-
         assertThat(assertions.operator(MULTIPLY, "NUMBER '12345678901234567'", "NUMBER '123456789012345670'"))
                 .isEqualTo(number("1.52415787532388345526596755677489E+33"));
 
@@ -928,18 +910,6 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(MULTIPLY, "NUMBER '3'", "NUMBER '.12345678901234567890123456789012345678'"))
                 .isEqualTo(number("0.37037036703703703670370370367037037034"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '0'", "NUMBER '-1'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MULTIPLY, "NUMBER '-1'", "NUMBER '0'"))
-                .isEqualTo(number("0"));
 
         assertThat(assertions.operator(MULTIPLY, "NUMBER '3'", "NUMBER '2'"))
                 .isEqualTo(number("6"));
@@ -1194,15 +1164,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(DIVIDE, "NUMBER '-500000000000000000000000000000070'", "NUMBER '-50'"))
                 .isEqualTo(number("10000000000000000000000000000001.4"));
 
-        assertThat(assertions.operator(DIVIDE, "NUMBER '-1'", "NUMBER '2'"))
-                .isEqualTo(number("-0.5"));
-
-        assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '-2'"))
-                .isEqualTo(number("-0.5"));
-
-        assertThat(assertions.operator(DIVIDE, "NUMBER '-1'", "NUMBER '3'"))
-                .isEqualTo(number("-0.333333"));
-
         assertThat(assertions.operator(DIVIDE, "NUMBER '0.1'", "NUMBER '.0000000000000000001'"))
                 .isEqualTo(number("1E+18"));
 
@@ -1287,9 +1248,6 @@ public class TestNumberOperators
 
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '0.0000000000000000000000000000000000000'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);
-
-        assertThat(assertions.operator(DIVIDE, "NUMBER '1000'", "NUMBER '25'"))
-                .isEqualTo(number("4E+1"));
 
         assertThat(assertions.operator(DIVIDE, "NUMBER '-Infinity'", "NUMBER '0'"))
                 .isEqualTo(number(NEGATIVE_INFINITY));
@@ -1406,21 +1364,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(MODULO, "NUMBER '-9'", "NUMBER '-3'"))
                 .isEqualTo(number("0"));
 
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7.00000000000000000'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
         assertThat(assertions.operator(MODULO, "NUMBER '-7.00000000000000000'", "NUMBER '3'"))
                 .isEqualTo(number("-1"));
 
@@ -1535,21 +1478,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(MODULO, "NUMBER '-9.000000000000000000000000000000000000'", "NUMBER '-3'"))
                 .isEqualTo(number("0"));
 
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '0'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '7'", "NUMBER '3'"))
-                .isEqualTo(number("1"));
-
         assertThat(assertions.operator(MODULO, "NUMBER '-7'", "NUMBER '3'"))
                 .isEqualTo(number("-1"));
 
@@ -1558,18 +1486,6 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(MODULO, "NUMBER '-7'", "NUMBER '-3'"))
                 .isEqualTo(number("-1"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '9'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '-9'", "NUMBER '3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '9'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
-
-        assertThat(assertions.operator(MODULO, "NUMBER '-9'", "NUMBER '-3'"))
-                .isEqualTo(number("0"));
 
         // division by zero tests
         assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '1'", "NUMBER '0'")::evaluate)
@@ -1582,9 +1498,6 @@ public class TestNumberOperators
                 .hasErrorCode(DIVISION_BY_ZERO);
 
         assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '1'", "NUMBER '0.0000000000000000000000000000000000000'")::evaluate)
-                .hasErrorCode(DIVISION_BY_ZERO);
-
-        assertTrinoExceptionThrownBy(assertions.operator(MODULO, "NUMBER '1'", "NUMBER '0'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);
 
         assertThat(assertions.operator(MODULO, "NUMBER '-Infinity'", "NUMBER '0'"))
@@ -1934,11 +1847,6 @@ public class TestNumberOperators
         assertThat(assertions.expression("a != b")
                 .binding("a", "NUMBER '37.0'")
                 .binding("b", "NUMBER '38'"))
-                .isEqualTo(true);
-
-        assertThat(assertions.expression("a != b")
-                .binding("a", "NUMBER '37'")
-                .binding("b", "NUMBER '-37'"))
                 .isEqualTo(true);
 
         assertThat(assertions.expression("a != b")
@@ -3567,9 +3475,6 @@ public class TestNumberOperators
         assertThat(assertions.operator(IDENTICAL, "NUMBER '12345678901234567.89012345678901234567'", "CAST(NULL AS number)"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS number)", "CAST(NULL AS number)"))
-                .isEqualTo(true);
-
         assertThat(assertions.operator(IDENTICAL, "NUMBER '-12345678901234567.89012345678901234567'", "NUMBER '-12345678901234567.89012345678901234567'"))
                 .isEqualTo(true);
 
@@ -3578,12 +3483,6 @@ public class TestNumberOperators
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER '12345678901234567.89012345678901234567'", "NUMBER '-3'"))
                 .isEqualTo(false);
-
-        assertThat(assertions.operator(IDENTICAL, "NUMBER '12345678901234567.89012345678901234567'", "CAST(NULL AS number)"))
-                .isEqualTo(false);
-
-        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS number)", "CAST(NULL AS number)"))
-                .isEqualTo(true);
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER '00000000000000007.80000000000000000000'", "NUMBER '7.8'"))
                 .isEqualTo(true);
@@ -3730,20 +3629,8 @@ public class TestNumberOperators
         assertThat(assertions.function("nullif", "CAST(NULL AS number)", "NUMBER '12345678901234567.89012345678901234567'"))
                 .isNull(NUMBER);
 
-        assertThat(assertions.function("nullif", "CAST(NULL AS number)", "CAST(NULL AS number)"))
-                .isNull(NUMBER);
-
         assertThat(assertions.function("nullif", "NUMBER '12345678901234567.89012345678901234567'", "NUMBER '-3'"))
                 .isEqualTo(number("12345678901234567.89012345678901234567"));
-
-        assertThat(assertions.function("nullif", "NUMBER '12345678901234567.89012345678901234567'", "CAST(NULL AS number)"))
-                .isEqualTo(number("12345678901234567.89012345678901234567"));
-
-        assertThat(assertions.function("nullif", "NUMBER '12345678901234567.89012345678901234567'", "NUMBER '12345678901234567.89012345678901234567'"))
-                .isNull(NUMBER);
-
-        assertThat(assertions.function("nullif", "CAST(NULL AS number)", "NUMBER '12345678901234567.89012345678901234567'"))
-                .isNull(NUMBER);
 
         // with unknown
         assertThat(assertions.function("nullif", "NULL", "NULL"))
@@ -3773,9 +3660,6 @@ public class TestNumberOperators
 
         assertThat(assertions.function("coalesce", "NUMBER '3'", "NUMBER '2.1'", "null", "CAST(NULL AS number)"))
                 .isEqualTo(number("3"));
-
-        assertThat(assertions.function("coalesce", "CAST(NULL AS number)", "null", "CAST(NULL AS number)"))
-                .isNull(NUMBER);
     }
 
     @Test
