@@ -22,14 +22,18 @@ import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputFile;
 import tools.jackson.core.JacksonException;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.io.EOFException;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -66,9 +70,14 @@ public final class AcidTables
         return isTransactionalTable(parameters) && !isInsertOnlyTable(parameters);
     }
 
+    public static String bucketFileName(int bucket)
+    {
+        return "bucket_%05d".formatted(bucket);
+    }
+
     public static Location bucketFileName(Location subdir, int bucket)
     {
-        return subdir.appendPath("bucket_%05d".formatted(bucket));
+        return subdir.appendPath(bucketFileName(bucket));
     }
 
     public static String deltaSubdir(long writeId, int statementId)
@@ -92,15 +101,34 @@ public final class AcidTables
             throws IOException
     {
         TrinoInputFile file = fileSystem.newInputFile(versionFilePath(deltaOrBaseDir));
-        if (!file.exists()) {
-            return 0;
-        }
         // Hive only reads one byte from the file
         try (var in = file.newStream()) {
             byte[] bytes = in.readNBytes(1);
             if (bytes.length == 1) {
                 return parseInt(new String(bytes, UTF_8));
             }
+            return 0;
+        }
+        catch (FileNotFoundException _) {
+            return 0;
+        }
+    }
+
+    public static int readAcidVersionFile(TrinoFileSystem fileSystem, FileEntry acidVersionFile)
+            throws IOException
+    {
+        requireNonNull(acidVersionFile, "acidVersionFile is null");
+        if (acidVersionFile.length() == 0) {
+            return 0;
+        }
+        // Hive only reads one byte from the file
+        TrinoInputFile file = fileSystem.newInputFile(acidVersionFile.location(), acidVersionFile.length());
+        try (TrinoInput input = file.newInput()) {
+            byte[] bytes = new byte[1];
+            input.readFully(0, bytes, 0, 1);
+            return parseInt(new String(bytes, UTF_8));
+        }
+        catch (FileNotFoundException | EOFException _) {
             return 0;
         }
     }
@@ -121,14 +149,36 @@ public final class AcidTables
 
         ListMultimap<String, FileEntry> groupedFiles = ArrayListMultimap.create();
         List<FileEntry> originalFiles = new ArrayList<>();
+        Map<String, FileEntry> metadataAcidFiles = new HashMap<>();
+        Map<String, FileEntry> acidVersionFiles = new HashMap<>();
 
-        for (FileEntry file : listFiles(fileSystem, directory)) {
+        FileIterator iterator = fileSystem.listFiles(directory);
+        while (iterator.hasNext()) {
+            FileEntry file = iterator.next();
             String suffix = listingSuffix(directory.toString(), file.location().toString());
 
             int slash = suffix.indexOf('/');
             String name = (slash == -1) ? "" : suffix.substring(0, slash);
+            boolean isAcidDir = name.startsWith("base_") || name.startsWith("delta_") || name.startsWith("delete_delta_");
 
-            if (name.startsWith("base_") || name.startsWith("delta_") || name.startsWith("delete_delta_")) {
+            if (isAcidDir && (suffix.indexOf('/', slash + 1) == -1)) {
+                String fileName = suffix.substring(slash + 1);
+                if (name.startsWith("base_") && fileName.equals("_metadata_acid")) {
+                    metadataAcidFiles.put(name, file);
+                    continue;
+                }
+                if (fileName.equals("_orc_acid_version")) {
+                    acidVersionFiles.put(name, file);
+                    continue;
+                }
+            }
+
+            String path = file.location().path();
+            if (path.contains("/_") || path.contains("/.")) {
+                continue;
+            }
+
+            if (isAcidDir) {
                 if (suffix.indexOf('/', slash + 1) != -1) {
                     // Ignore nested delta directories
                     continue;
@@ -143,6 +193,7 @@ public final class AcidTables
         List<ParsedDelta> workingDeltas = new ArrayList<>();
         String oldestBase = null;
         long oldestBaseWriteId = Long.MAX_VALUE;
+        String bestBaseName = null;
         String bestBasePath = null;
         long bestBaseWriteId = 0;
         List<FileEntry> bestBaseFiles = ImmutableList.of();
@@ -160,7 +211,8 @@ public final class AcidTables
                     oldestBaseWriteId = writeId;
                 }
                 if (((bestBasePath == null) || (bestBaseWriteId < writeId)) &&
-                        isValidBase(base, writeIdList, fileSystem, baseDir)) {
+                        isValidBase(base, writeIdList, fileSystem, Optional.ofNullable(metadataAcidFiles.get(name)))) {
+                    bestBaseName = name;
                     bestBasePath = baseDir;
                     bestBaseWriteId = writeId;
                     bestBaseFiles = files;
@@ -216,36 +268,43 @@ public final class AcidTables
         }
 
         Optional<Location> baseDirectory = Optional.ofNullable(bestBasePath).map(Location::of);
+        Optional<String> baseOrDeltaName = Optional.ofNullable(bestBaseName)
+                .or(() -> deltas.stream().findFirst().map(delta -> listingSuffix(directory.toString(), delta.path())));
+        Optional<FileEntry> acidVersionFile = baseOrDeltaName.map(acidVersionFiles::get);
 
-        return new AcidState(baseDirectory, bestBaseFiles, deltas, originalFiles);
+        return new AcidState(baseDirectory, bestBaseFiles, deltas, originalFiles, acidVersionFile);
     }
 
-    private static boolean isValidBase(ParsedBase base, ValidWriteIdList writeIdList, TrinoFileSystem fileSystem, String baseDir)
+    private static boolean isValidBase(ParsedBase base, ValidWriteIdList writeIdList, TrinoFileSystem fileSystem, Optional<FileEntry> metadataAcidFile)
             throws IOException
     {
         if (base.writeId() == Long.MIN_VALUE) {
             return true;
         }
 
-        if ((base.visibilityId() > 0) || isCompacted(fileSystem, baseDir)) {
+        if ((base.visibilityId() > 0) || isCompacted(fileSystem, metadataAcidFile)) {
             return writeIdList.isValidBase(base.writeId());
         }
 
         return writeIdList.isWriteIdValid(base.writeId());
     }
 
-    private static boolean isCompacted(TrinoFileSystem fileSystem, String baseDir)
+    private static boolean isCompacted(TrinoFileSystem fileSystem, Optional<FileEntry> metadataAcidFile)
             throws IOException
     {
-        Location location = Location.of(baseDir).appendPath("_metadata_acid");
-        TrinoInputFile file = fileSystem.newInputFile(location);
-        if (!file.exists()) {
+        if (metadataAcidFile.isEmpty()) {
             return false;
         }
+
+        FileEntry entry = metadataAcidFile.get();
+        TrinoInputFile file = fileSystem.newInputFile(entry.location(), entry.length());
 
         Map<String, String> metadata;
         try (var in = file.newStream()) {
             metadata = new JsonMapper().readValue(in, new TypeReference<>() {});
+        }
+        catch (FileNotFoundException _) {
+            return false;
         }
         catch (IOException | JacksonException e) {
             throw new IOException("Failed to read %s: %s".formatted(file.location(), e.getMessage()), e);
@@ -306,21 +365,6 @@ public final class AcidTables
                 parseLong(name.substring(index + 2)));
     }
 
-    private static List<FileEntry> listFiles(TrinoFileSystem fileSystem, Location directory)
-            throws IOException
-    {
-        List<FileEntry> files = new ArrayList<>();
-        FileIterator iterator = fileSystem.listFiles(directory);
-        while (iterator.hasNext()) {
-            FileEntry file = iterator.next();
-            String path = file.location().path();
-            if (!path.contains("/_") && !path.contains("/.")) {
-                files.add(file);
-            }
-        }
-        return files;
-    }
-
     private static String listingSuffix(String directory, String file)
     {
         checkArgument(file.startsWith(directory), "file '%s' does not start with directory '%s'", file, directory);
@@ -334,7 +378,8 @@ public final class AcidTables
             Optional<Location> baseDirectory,
             List<FileEntry> baseFiles,
             List<ParsedDelta> deltas,
-            List<FileEntry> originalFiles)
+            List<FileEntry> originalFiles,
+            Optional<FileEntry> acidVersionFile)
     {
         public AcidState
         {
@@ -342,6 +387,7 @@ public final class AcidTables
             baseFiles = ImmutableList.copyOf(requireNonNull(baseFiles, "baseFiles is null"));
             deltas = ImmutableList.copyOf(requireNonNull(deltas, "deltas is null"));
             originalFiles = ImmutableList.copyOf(requireNonNull(originalFiles, "originalFiles is null"));
+            requireNonNull(acidVersionFile, "acidVersionFile is null");
         }
     }
 

@@ -26,10 +26,13 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.FileIterator;
+import io.trino.filesystem.ForwardingTrinoFileSystem;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
+import io.trino.filesystem.TrinoInputStream;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.cache.NoopSplitAffinityProvider;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
@@ -84,6 +87,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.base.Throwables.throwIfUnchecked;
@@ -103,6 +109,7 @@ import static io.trino.plugin.hive.BackgroundHiveSplitLoader.hasAttemptId;
 import static io.trino.plugin.hive.DynamicFilterState.completedState;
 import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
 import static io.trino.plugin.hive.HiveColumnHandle.pathColumnHandle;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_INVALID_BUCKET_FILES;
 import static io.trino.plugin.hive.HiveStorageFormat.AVRO;
 import static io.trino.plugin.hive.HiveStorageFormat.CSV;
@@ -818,6 +825,317 @@ public class TestBackgroundHiveSplitLoader
     }
 
     @Test
+    public void testDeleteDeltaPruningUnbucketedTable()
+            throws Exception
+    {
+        MemoryFileSystemFactory delegateFactory = new MemoryFileSystemFactory();
+        AtomicInteger existsCount = new AtomicInteger();
+        TrinoFileSystemFactory fileSystemFactory = countingExistsFileSystemFactory(delegateFactory, existsCount);
+        TrinoFileSystem fileSystem = delegateFactory.create(ConnectorIdentity.ofUser("test"));
+        Location tableLocation = Location.of("memory:///my_table");
+
+        Table table = table(
+                tableLocation.toString(),
+                List.of(),
+                Optional.empty(),
+                Map.of(TRANSACTIONAL, "true"));
+
+        List<Location> fileLocations = List.of(
+                tableLocation.appendPath("base_0000001/_orc_acid_version"),
+                tableLocation.appendPath("base_0000001/bucket_00000"),
+                tableLocation.appendPath("base_0000001/bucket_00001"),
+                tableLocation.appendPath("base_0000001/bucket_00002"),
+                tableLocation.appendPath("delta_0000002_0000002_0000/bucket_00000"),
+                tableLocation.appendPath("delete_delta_0000003_0000003_0000/bucket_00000"),
+                tableLocation.appendPath("delete_delta_0000004_0000004_0000/bucket_00000"),
+                tableLocation.appendPath("delete_delta_0000004_0000004_0000/bucket_00001"),
+                tableLocation.appendPath("delete_delta_0000005_0000005_0000/bucket_00003"));
+        for (Location fileLocation : fileLocations) {
+            createOrcAcidFile(fileSystem, fileLocation, 2);
+        }
+
+        ValidWriteIdList validWriteIdsList = new ValidWriteIdList(format("10$%s.%s:10:9223372036854775807::", table.getDatabaseName(), table.getTableName()));
+        BackgroundHiveSplitLoader backgroundHiveSplitLoader = backgroundHiveSplitLoader(
+                fileSystemFactory,
+                TupleDomain.all(),
+                Optional.empty(),
+                table,
+                Optional.empty(),
+                Optional.of(validWriteIdsList));
+
+        HiveSplitSource hiveSplitSource = hiveSplitSource(backgroundHiveSplitLoader);
+        backgroundHiveSplitLoader.start(hiveSplitSource);
+        Map<String, HiveSplit> splitsByPath = drainSplits(hiveSplitSource).stream()
+                .collect(Collectors.toMap(HiveSplit::getPath, Function.identity()));
+
+        assertThat(splitsByPath).containsOnlyKeys(
+                tableLocation.appendPath("base_0000001/bucket_00000").toString(),
+                tableLocation.appendPath("base_0000001/bucket_00001").toString(),
+                tableLocation.appendPath("base_0000001/bucket_00002").toString(),
+                tableLocation.appendPath("delta_0000002_0000002_0000/bucket_00000").toString());
+
+        AcidInfo bucket0BaseAcidInfo = splitsByPath.get(tableLocation.appendPath("base_0000001/bucket_00000").toString()).getAcidInfo().orElseThrow();
+        assertThat(bucket0BaseAcidInfo.deleteDeltaDirectories())
+                .containsExactly("delete_delta_0000003_0000003_0000", "delete_delta_0000004_0000004_0000");
+        assertThat(bucket0BaseAcidInfo.orcAcidVersionValidated()).isTrue();
+
+        AcidInfo bucket0DeltaAcidInfo = splitsByPath.get(tableLocation.appendPath("delta_0000002_0000002_0000/bucket_00000").toString()).getAcidInfo().orElseThrow();
+        assertThat(bucket0DeltaAcidInfo).isSameAs(bucket0BaseAcidInfo);
+
+        AcidInfo bucket1AcidInfo = splitsByPath.get(tableLocation.appendPath("base_0000001/bucket_00001").toString()).getAcidInfo().orElseThrow();
+        assertThat(bucket1AcidInfo.deleteDeltaDirectories()).containsExactly("delete_delta_0000004_0000004_0000");
+        assertThat(bucket1AcidInfo.orcAcidVersionValidated()).isTrue();
+
+        assertThat(splitsByPath.get(tableLocation.appendPath("base_0000001/bucket_00002").toString()).getAcidInfo()).isEmpty();
+        assertThat(existsCount.get()).isZero();
+    }
+
+    @Test
+    public void testDeleteDeltaPruningBucketedTable()
+            throws Exception
+    {
+        MemoryFileSystemFactory delegateFactory = new MemoryFileSystemFactory();
+        AtomicInteger existsCount = new AtomicInteger();
+        TrinoFileSystemFactory fileSystemFactory = countingExistsFileSystemFactory(delegateFactory, existsCount);
+        TrinoFileSystem fileSystem = delegateFactory.create(ConnectorIdentity.ofUser("test"));
+        Location tableLocation = Location.of("memory:///my_bucketed_table");
+        int bucketCount = 3;
+
+        Table table = table(
+                tableLocation.toString(),
+                List.of(),
+                Optional.of(new HiveBucketProperty(List.of("col1"), bucketCount, List.of())),
+                Map.of(TRANSACTIONAL, "true"));
+
+        List<Location> fileLocations = List.of(
+                tableLocation.appendPath("base_0000001/_orc_acid_version"),
+                tableLocation.appendPath("base_0000001/bucket_00000"),
+                tableLocation.appendPath("base_0000001/bucket_00001"),
+                tableLocation.appendPath("base_0000001/bucket_00002"),
+                tableLocation.appendPath("delete_delta_0000002_0000002_0000/bucket_00000"),
+                tableLocation.appendPath("delete_delta_0000003_0000003_0000/bucket_00001"));
+        for (Location fileLocation : fileLocations) {
+            createOrcAcidFile(fileSystem, fileLocation, 2);
+        }
+
+        ValidWriteIdList validWriteIdsList = new ValidWriteIdList(format("10$%s.%s:10:9223372036854775807::", table.getDatabaseName(), table.getTableName()));
+        BackgroundHiveSplitLoader backgroundHiveSplitLoader = backgroundHiveSplitLoader(
+                fileSystemFactory,
+                TupleDomain.all(),
+                Optional.empty(),
+                table,
+                Optional.of(new HiveTablePartitioning(true, BUCKETING_V1, bucketCount, BUCKET_COLUMN_HANDLES, false, List.of(), true)),
+                Optional.of(validWriteIdsList));
+
+        HiveSplitSource hiveSplitSource = hiveSplitSource(backgroundHiveSplitLoader);
+        backgroundHiveSplitLoader.start(hiveSplitSource);
+        Map<String, HiveSplit> splitsByPath = drainSplits(hiveSplitSource).stream()
+                .collect(Collectors.toMap(HiveSplit::getPath, Function.identity()));
+
+        assertThat(splitsByPath.get(tableLocation.appendPath("base_0000001/bucket_00000").toString()).getAcidInfo())
+                .isPresent()
+                .get()
+                .extracting(AcidInfo::deleteDeltaDirectories)
+                .isEqualTo(List.of("delete_delta_0000002_0000002_0000"));
+        assertThat(splitsByPath.get(tableLocation.appendPath("base_0000001/bucket_00001").toString()).getAcidInfo())
+                .isPresent()
+                .get()
+                .extracting(AcidInfo::deleteDeltaDirectories)
+                .isEqualTo(List.of("delete_delta_0000003_0000003_0000"));
+        assertThat(splitsByPath.get(tableLocation.appendPath("base_0000001/bucket_00002").toString()).getAcidInfo())
+                .isEmpty();
+        assertThat(existsCount.get()).isZero();
+    }
+
+    @Test
+    public void testDeleteDeltaPruningWithAttemptId()
+            throws Exception
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        TrinoFileSystem fileSystem = fileSystemFactory.create(ConnectorIdentity.ofUser("test"));
+        Location tableLocation = Location.of("memory:///my_attempt_table");
+
+        Table table = table(
+                tableLocation.toString(),
+                List.of(),
+                Optional.empty(),
+                Map.of(TRANSACTIONAL, "true"));
+
+        List<Location> fileLocations = List.of(
+                tableLocation.appendPath("delta_0000001_0000001_0000/_orc_acid_version"),
+                tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00000_0"),
+                tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00001_0"),
+                tableLocation.appendPath("delete_delta_0000002_0000002_0000/bucket_00000"));
+        for (Location fileLocation : fileLocations) {
+            createOrcAcidFile(fileSystem, fileLocation, 2);
+        }
+
+        ValidWriteIdList validWriteIdsList = new ValidWriteIdList(format("10$%s.%s:10:9223372036854775807::", table.getDatabaseName(), table.getTableName()));
+        BackgroundHiveSplitLoader backgroundHiveSplitLoader = backgroundHiveSplitLoader(
+                fileSystemFactory,
+                TupleDomain.all(),
+                Optional.empty(),
+                table,
+                Optional.empty(),
+                Optional.of(validWriteIdsList));
+
+        HiveSplitSource hiveSplitSource = hiveSplitSource(backgroundHiveSplitLoader);
+        backgroundHiveSplitLoader.start(hiveSplitSource);
+        Map<String, HiveSplit> splitsByPath = drainSplits(hiveSplitSource).stream()
+                .collect(Collectors.toMap(HiveSplit::getPath, Function.identity()));
+
+        assertThat(splitsByPath.get(tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00000_0").toString()).getAcidInfo())
+                .isPresent()
+                .get()
+                .extracting(AcidInfo::deleteDeltaDirectories)
+                .isEqualTo(List.of("delete_delta_0000002_0000002_0000"));
+        assertThat(splitsByPath.get(tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00001_0").toString()).getAcidInfo())
+                .isEmpty();
+    }
+
+    @Test
+    public void testDeleteDeltaPruningOriginalFilesRetainAcidInfo()
+            throws Exception
+    {
+        for (boolean bucketed : List.of(false, true)) {
+            TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+            TrinoFileSystem fileSystem = fileSystemFactory.create(ConnectorIdentity.ofUser("test"));
+            Location tableLocation = Location.of("memory:///my_original_table_" + bucketed);
+
+            Table table = table(
+                    tableLocation.toString(),
+                    List.of(),
+                    bucketed ? Optional.of(new HiveBucketProperty(List.of("col1"), BUCKET_COUNT, List.of())) : Optional.empty(),
+                    Map.of(TRANSACTIONAL, "true"));
+
+            List<Location> fileLocations = List.of(
+                    tableLocation.appendPath("000000_0"),
+                    tableLocation.appendPath("000000_0_copy_1"),
+                    tableLocation.appendPath("000001_0"),
+                    tableLocation.appendPath("delete_delta_0000002_0000002_0000/_orc_acid_version"),
+                    tableLocation.appendPath("delete_delta_0000002_0000002_0000/bucket_00000"));
+            for (Location fileLocation : fileLocations) {
+                createOrcAcidFile(fileSystem, fileLocation, 2);
+            }
+
+            ValidWriteIdList validWriteIdsList = new ValidWriteIdList(format("10$%s.%s:10:9223372036854775807::", table.getDatabaseName(), table.getTableName()));
+            Optional<HiveTablePartitioning> partitioning = bucketed
+                    ? Optional.of(new HiveTablePartitioning(true, BUCKETING_V1, BUCKET_COUNT, BUCKET_COLUMN_HANDLES, false, List.of(), true))
+                    : Optional.empty();
+            BackgroundHiveSplitLoader backgroundHiveSplitLoader = backgroundHiveSplitLoader(
+                    fileSystemFactory,
+                    TupleDomain.all(),
+                    Optional.empty(),
+                    table,
+                    partitioning,
+                    Optional.of(validWriteIdsList));
+
+            HiveSplitSource hiveSplitSource = hiveSplitSource(backgroundHiveSplitLoader);
+            backgroundHiveSplitLoader.start(hiveSplitSource);
+            Map<String, HiveSplit> splitsByPath = drainSplits(hiveSplitSource).stream()
+                    .collect(Collectors.toMap(HiveSplit::getPath, Function.identity()));
+
+            AcidInfo bucket0First = splitsByPath.get(tableLocation.appendPath("000000_0").toString()).getAcidInfo().orElseThrow();
+            AcidInfo bucket0Copy = splitsByPath.get(tableLocation.appendPath("000000_0_copy_1").toString()).getAcidInfo().orElseThrow();
+            assertThat(bucket0Copy).isSameAs(bucket0First);
+            assertThat(bucket0First.bucketId()).isEqualTo(0);
+            assertThat(bucket0First.deleteDeltaDirectories()).containsExactly("delete_delta_0000002_0000002_0000");
+            assertThat(bucket0First.originalFiles()).extracting(AcidInfo.OriginalFileInfo::name)
+                    .containsExactly("000000_0", "000000_0_copy_1");
+            assertThat(bucket0First.orcAcidVersionValidated()).isTrue();
+
+            // Bucket 1 has no matching delete deltas, but MUST retain AcidInfo with originalFiles
+            AcidInfo bucket1 = splitsByPath.get(tableLocation.appendPath("000001_0").toString()).getAcidInfo().orElseThrow();
+            assertThat(bucket1.bucketId()).isEqualTo(1);
+            assertThat(bucket1.deleteDeltaDirectories()).isEmpty();
+            assertThat(bucket1.originalFiles()).extracting(AcidInfo.OriginalFileInfo::name)
+                    .containsExactly("000001_0");
+            assertThat(bucket1.orcAcidVersionValidated()).isTrue();
+        }
+    }
+
+    @Test
+    public void testDeleteDeltaPruningRetainsAcidInfoWhenVersionNotValidated()
+            throws Exception
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        TrinoFileSystem fileSystem = fileSystemFactory.create(ConnectorIdentity.ofUser("test"));
+        Location tableLocation = Location.of("memory:///my_unvalidated_table");
+
+        Table table = table(
+                tableLocation.toString(),
+                List.of(),
+                Optional.empty(),
+                Map.of(TRANSACTIONAL, "true"));
+
+        List<Location> fileLocations = List.of(
+                tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00000"),
+                tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00001"),
+                tableLocation.appendPath("delete_delta_0000002_0000002_0000/bucket_00000"));
+        for (Location fileLocation : fileLocations) {
+            createOrcAcidFile(fileSystem, fileLocation);
+        }
+
+        ValidWriteIdList validWriteIdsList = new ValidWriteIdList(format("10$%s.%s:10:9223372036854775807::", table.getDatabaseName(), table.getTableName()));
+        BackgroundHiveSplitLoader backgroundHiveSplitLoader = backgroundHiveSplitLoader(
+                fileSystemFactory,
+                TupleDomain.all(),
+                Optional.empty(),
+                table,
+                Optional.empty(),
+                Optional.of(validWriteIdsList));
+
+        HiveSplitSource hiveSplitSource = hiveSplitSource(backgroundHiveSplitLoader);
+        backgroundHiveSplitLoader.start(hiveSplitSource);
+        Map<String, HiveSplit> splitsByPath = drainSplits(hiveSplitSource).stream()
+                .collect(Collectors.toMap(HiveSplit::getPath, Function.identity()));
+
+        AcidInfo bucket0 = splitsByPath.get(tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00000").toString()).getAcidInfo().orElseThrow();
+        assertThat(bucket0.orcAcidVersionValidated()).isFalse();
+        assertThat(bucket0.deleteDeltaDirectories()).containsExactly("delete_delta_0000002_0000002_0000");
+
+        // Bucket 1 has no matching delete deltas, but MUST retain AcidInfo because orcAcidVersionValidated is false
+        AcidInfo bucket1 = splitsByPath.get(tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00001").toString()).getAcidInfo().orElseThrow();
+        assertThat(bucket1.orcAcidVersionValidated()).isFalse();
+        assertThat(bucket1.deleteDeltaDirectories()).isEmpty();
+    }
+
+    @Test
+    public void testInsertOnlyTableRejectsUnmatchedDeleteDelta()
+            throws Exception
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        TrinoFileSystem fileSystem = fileSystemFactory.create(ConnectorIdentity.ofUser("test"));
+        Location tableLocation = Location.of("memory:///my_insert_only_table");
+
+        Table table = table(
+                tableLocation.toString(),
+                List.of(),
+                Optional.empty(),
+                Map.of(
+                        TRANSACTIONAL, "true",
+                        "transactional_properties", "insert_only"));
+
+        createOrcAcidFile(fileSystem, tableLocation.appendPath("delta_0000001_0000001_0000/bucket_00000"));
+        createOrcAcidFile(fileSystem, tableLocation.appendPath("delete_delta_0000002_0000002_0000/bucket_00001"));
+
+        ValidWriteIdList validWriteIdsList = new ValidWriteIdList(format("10$%s.%s:10:9223372036854775807::", table.getDatabaseName(), table.getTableName()));
+        BackgroundHiveSplitLoader backgroundHiveSplitLoader = backgroundHiveSplitLoader(
+                fileSystemFactory,
+                TupleDomain.all(),
+                Optional.empty(),
+                table,
+                Optional.empty(),
+                Optional.of(validWriteIdsList));
+
+        HiveSplitSource hiveSplitSource = hiveSplitSource(backgroundHiveSplitLoader);
+        backgroundHiveSplitLoader.start(hiveSplitSource);
+        assertTrinoExceptionThrownBy(() -> drainSplits(hiveSplitSource))
+                .hasErrorCode(HIVE_BAD_DATA)
+                .hasMessageContaining("Unexpected delete delta for a non full ACID table");
+    }
+
+    @Test
     public void testValidateFileBuckets()
     {
         ListMultimap<Integer, TrinoFileStatus> bucketFiles = ArrayListMultimap.create();
@@ -1442,6 +1760,78 @@ public class TestBackgroundHiveSplitLoader
                 .setParameters(tableParameters)
                 .setPartitionColumns(partitionColumns)
                 .build();
+    }
+
+    private static TrinoFileSystemFactory countingExistsFileSystemFactory(TrinoFileSystemFactory delegateFactory, AtomicInteger existsCount)
+    {
+        return identity -> new ForwardingTrinoFileSystem(delegateFactory.create(identity))
+        {
+            @Override
+            public TrinoInputFile newInputFile(Location location)
+            {
+                return wrap(super.newInputFile(location));
+            }
+
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length)
+            {
+                return wrap(super.newInputFile(location, length));
+            }
+
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length, Instant lastModified)
+            {
+                return wrap(super.newInputFile(location, length, lastModified));
+            }
+
+            private TrinoInputFile wrap(TrinoInputFile delegate)
+            {
+                return new TrinoInputFile()
+                {
+                    @Override
+                    public TrinoInput newInput()
+                            throws IOException
+                    {
+                        return delegate.newInput();
+                    }
+
+                    @Override
+                    public TrinoInputStream newStream()
+                            throws IOException
+                    {
+                        return delegate.newStream();
+                    }
+
+                    @Override
+                    public long length()
+                            throws IOException
+                    {
+                        return delegate.length();
+                    }
+
+                    @Override
+                    public Instant lastModified()
+                            throws IOException
+                    {
+                        return delegate.lastModified();
+                    }
+
+                    @Override
+                    public boolean exists()
+                            throws IOException
+                    {
+                        existsCount.incrementAndGet();
+                        return delegate.exists();
+                    }
+
+                    @Override
+                    public Location location()
+                    {
+                        return delegate.location();
+                    }
+                };
+            }
+        };
     }
 
     private record ListSingleFileFileSystemFactory(FileEntry fileEntry)
