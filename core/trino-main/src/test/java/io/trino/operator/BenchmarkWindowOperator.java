@@ -151,51 +151,36 @@ public class BenchmarkWindowOperator
             pages = generateTestData();
             List<WindowFunctionDefinition> windowFunctions = createWindowFunctions();
 
+            List<Integer> preGroupedChannels;
+            int preSortedChannelPrefix;
             if (numberOfPreGroupedColumns == 0) {
                 // Ungrouped
-                operatorFactory = createFactoryUnbounded(
-                        ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT),
-                        Ints.asList(0, 1, 2, 3),
-                        windowFunctions,
-                        PARTITION_CHANNELS,
-                        Ints.asList(),
-                        Ints.asList(3),
-                        ImmutableList.of(SortOrder.ASC_NULLS_LAST),
-                        0,
-                        new DummySpillerFactory(),
-                        false,
-                        flatSortBufferEnabled);
+                preGroupedChannels = Ints.asList();
+                preSortedChannelPrefix = 0;
             }
             else if (numberOfPreGroupedColumns < NUMBER_OF_GROUP_COLUMNS) {
                 // Partially grouped
-                operatorFactory = createFactoryUnbounded(
-                        ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT),
-                        Ints.asList(0, 1, 2, 3),
-                        windowFunctions,
-                        PARTITION_CHANNELS,
-                        Ints.asList(1),
-                        Ints.asList(3),
-                        ImmutableList.of(SortOrder.ASC_NULLS_LAST),
-                        0,
-                        new DummySpillerFactory(),
-                        false,
-                        flatSortBufferEnabled);
+                preGroupedChannels = Ints.asList(1);
+                preSortedChannelPrefix = 0;
             }
             else {
                 // Fully grouped and (potentially) sorted
-                operatorFactory = createFactoryUnbounded(
-                        ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT),
-                        Ints.asList(0, 1, 2, 3),
-                        windowFunctions,
-                        PARTITION_CHANNELS,
-                        Ints.asList(0, 1),
-                        Ints.asList(3),
-                        ImmutableList.of(SortOrder.ASC_NULLS_LAST),
-                        (numberOfPreGroupedColumns - NUMBER_OF_GROUP_COLUMNS),
-                        new DummySpillerFactory(),
-                        false,
-                        flatSortBufferEnabled);
+                preGroupedChannels = PARTITION_CHANNELS;
+                preSortedChannelPrefix = numberOfPreGroupedColumns - NUMBER_OF_GROUP_COLUMNS;
             }
+
+            operatorFactory = createFactoryUnbounded(
+                    ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT),
+                    Ints.asList(0, 1, 2, 3),
+                    windowFunctions,
+                    PARTITION_CHANNELS,
+                    preGroupedChannels,
+                    Ints.asList(3),
+                    ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                    preSortedChannelPrefix,
+                    new DummySpillerFactory(),
+                    false,
+                    flatSortBufferEnabled);
         }
 
         private List<WindowFunctionDefinition> createWindowFunctions()
