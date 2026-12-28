@@ -175,6 +175,111 @@ public class TestReusableConnectionFactory
         }
     }
 
+    @Test
+    public void testUnusedLazyConnectionDoesNotOpenOrCacheConnection()
+            throws Exception
+    {
+        try (MockConnectionFactory mockConnectionFactory = new MockConnectionFactory();
+                LazyConnectionFactory lazyConnectionFactory = new LazyConnectionFactory(mockConnectionFactory);
+                ReusableConnectionFactory connectionFactory = new ReusableConnectionFactory(lazyConnectionFactory, FOREVER, HUGE_SIZE)) {
+            Connection connection1 = connectionFactory.openConnection(ALICE);
+            Connection delegate1 = ((ReusableConnectionFactory.CachedConnection) connection1).delegate();
+            connection1.close();
+
+            assertThat(connection1.isClosed()).isTrue();
+            assertThat(delegate1.isClosed()).isTrue();
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(0);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+
+            Connection connection2 = connectionFactory.openConnection(ALICE);
+            Connection delegate2 = ((ReusableConnectionFactory.CachedConnection) connection2).delegate();
+            assertThat(delegate2).isNotSameAs(delegate1);
+            assertThat(connection2.isClosed()).isFalse();
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(0);
+
+            connection2.close();
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(0);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+        }
+    }
+
+    @Test
+    public void testUsedLazyConnectionIsReused()
+            throws Exception
+    {
+        try (MockConnectionFactory mockConnectionFactory = new MockConnectionFactory();
+                LazyConnectionFactory lazyConnectionFactory = new LazyConnectionFactory(mockConnectionFactory);
+                ReusableConnectionFactory connectionFactory = new ReusableConnectionFactory(lazyConnectionFactory, FOREVER, HUGE_SIZE)) {
+            try (Connection connection = connectionFactory.openConnection(ALICE)) {
+                assertThat(connection.getAutoCommit()).isTrue();
+            }
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+
+            try (Connection connection = connectionFactory.openConnection(ALICE)) {
+                assertThat(connection.getAutoCommit()).isTrue();
+            }
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+        }
+    }
+
+    @Test
+    public void testUnusedLazyConnectionDoesNotEvictWarmConnectionForSameQuery()
+            throws Exception
+    {
+        try (MockConnectionFactory mockConnectionFactory = new MockConnectionFactory();
+                LazyConnectionFactory lazyConnectionFactory = new LazyConnectionFactory(mockConnectionFactory);
+                ReusableConnectionFactory connectionFactory = new ReusableConnectionFactory(lazyConnectionFactory, FOREVER, HUGE_SIZE)) {
+            Connection connection1 = connectionFactory.openConnection(ALICE);
+            assertThat(connection1.getAutoCommit()).isTrue();
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+
+            Connection connection2 = connectionFactory.openConnection(ALICE);
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+
+            // Closing the warm connection caches it; closing the unused lazy connection second must not replace or evict it
+            connection1.close();
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+
+            connection2.close();
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+
+            try (Connection connection3 = connectionFactory.openConnection(ALICE)) {
+                assertThat(connection3.getAutoCommit()).isTrue();
+            }
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+        }
+    }
+
+    @Test
+    public void testUnusedLazyConnectionDoesNotEvictWarmConnectionForAnotherQuery()
+            throws Exception
+    {
+        try (MockConnectionFactory mockConnectionFactory = new MockConnectionFactory();
+                LazyConnectionFactory lazyConnectionFactory = new LazyConnectionFactory(mockConnectionFactory);
+                ReusableConnectionFactory connectionFactory = new ReusableConnectionFactory(lazyConnectionFactory, FOREVER, 1)) {
+            try (Connection bobConnection = connectionFactory.openConnection(BOB)) {
+                assertThat(bobConnection.getAutoCommit()).isTrue();
+            }
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+
+            // Opening and closing an unused lazy connection for another query must not consume the cache slot
+            connectionFactory.openConnection(ALICE).close();
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+
+            try (Connection bobConnection = connectionFactory.openConnection(BOB)) {
+                assertThat(bobConnection.getAutoCommit()).isTrue();
+            }
+            assertThat(mockConnectionFactory.openedConnections).isEqualTo(1);
+            assertThat(mockConnectionFactory.closedConnections).isEqualTo(0);
+        }
+    }
+
     private static final class MockConnectionFactory
             implements ConnectionFactory
     {
@@ -216,6 +321,13 @@ public class TestReusableConnectionFactory
         public boolean isClosed()
         {
             return closed;
+        }
+
+        @Override
+        public boolean getAutoCommit()
+        {
+            checkState(!closed, "Connection is already closed");
+            return true;
         }
 
         @Override

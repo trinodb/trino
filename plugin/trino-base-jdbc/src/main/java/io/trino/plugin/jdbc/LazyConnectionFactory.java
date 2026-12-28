@@ -50,7 +50,7 @@ public final class LazyConnectionFactory
         delegate.close();
     }
 
-    private static final class LazyConnection
+    static final class LazyConnection
             extends ForwardingConnection
     {
         private final SqlSupplier<Connection> connectionSupplier;
@@ -60,9 +60,14 @@ public final class LazyConnectionFactory
         @GuardedBy("this")
         private boolean closed;
 
-        public LazyConnection(SqlSupplier<Connection> connectionSupplier)
+        private LazyConnection(SqlSupplier<Connection> connectionSupplier)
         {
             this.connectionSupplier = requireNonNull(connectionSupplier, "connectionSupplier is null");
+        }
+
+        synchronized boolean isInitialized()
+        {
+            return connection != null;
         }
 
         @Override
@@ -77,6 +82,19 @@ public final class LazyConnectionFactory
                 connection = requireNonNull(connectionSupplier.get(), "connectionSupplier.get() is null");
             }
             return connection;
+        }
+
+        @Override
+        public synchronized boolean isClosed()
+                throws SQLException
+        {
+            if (closed) {
+                return true;
+            }
+            if (connection == null) {
+                return false;
+            }
+            return connection.isClosed();
         }
 
         @Override

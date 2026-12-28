@@ -19,6 +19,7 @@ import com.google.common.cache.RemovalNotification;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
+import io.trino.plugin.jdbc.LazyConnectionFactory.LazyConnection;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import org.gaul.modernizer_maven_annotations.SuppressModernizer;
@@ -183,7 +184,7 @@ public final class ReusableConnectionFactory
                 return;
             }
             closed = true;
-            if (dirty) {
+            if (dirty || (delegate instanceof LazyConnection lazyConnection && !lazyConnection.isInitialized())) {
                 delegate.close();
             }
             else if (!delegate.isClosed()) {
