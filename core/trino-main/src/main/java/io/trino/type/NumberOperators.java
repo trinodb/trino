@@ -195,7 +195,7 @@ public final class NumberOperators
         };
     }
 
-    private static TrinoNumber toTrinoNumber(BigDecimal value)
+    public static TrinoNumber toTrinoNumber(BigDecimal value)
     {
         try {
             return TrinoNumber.from(value);

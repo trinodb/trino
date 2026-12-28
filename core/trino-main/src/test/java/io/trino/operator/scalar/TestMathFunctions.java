@@ -2738,6 +2738,28 @@ public class TestMathFunctions
         assertThat(assertions.function("round", "NUMBER '12345678901234567890.123456789'", "-5"))
                 .isEqualTo(number("123456789012346E+5"));
 
+        // NUMBER with decimals far outside the digits of the value
+        assertThat(assertions.function("round", "NUMBER '123.456'", "2147483647"))
+                .isEqualTo(number("123.456"));
+
+        assertThat(assertions.function("round", "NUMBER '123.456'", "INTEGER '-2147483648'"))
+                .isEqualTo(number("0"));
+
+        // NUMBER with decimals just above the leading digit
+        assertThat(assertions.function("round", "NUMBER '499'", "-3"))
+                .isEqualTo(number("0"));
+
+        assertThat(assertions.function("round", "NUMBER '500'", "-3"))
+                .isEqualTo(number("1E+3"));
+
+        assertThat(assertions.function("round", "NUMBER '99'", "-3"))
+                .isEqualTo(number("0"));
+
+        // NUMBER result out of range
+        assertTrinoExceptionThrownBy(assertions.function("round", "NUMBER '95e16384'", "-16385")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
+
         // NUMBER with NaN and Infinity
         assertThat(assertions.function("round", "NUMBER 'NaN'", "0"))
                 .isEqualTo(number(Double.NaN));
