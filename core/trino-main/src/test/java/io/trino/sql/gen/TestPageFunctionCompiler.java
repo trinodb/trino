@@ -673,17 +673,10 @@ public class TestPageFunctionCompiler
     {
         HiddenFunctions hiddenFunctions = createHiddenFunctions();
         Type hiddenType = hiddenFunctions.type();
-
-        TransactionManager transactionManager = createTestTransactionManager();
-        PlannerContext plannerContext = plannerContextBuilder()
-                .withTransactionManager(transactionManager)
-                .addType(hiddenType)
-                .addFunctions(InternalFunctionBundle.builder()
-                        .function(new HiddenFunction("test_hidden_constructor", hiddenType, hiddenFunctions.constructor(), ImmutableList.of()))
-                        .function(new HiddenFunction("test_hidden_identity", hiddenType, hiddenFunctions.identity(), ImmutableList.of(hiddenType)))
-                        .build())
-                .build();
-        TestingFunctionResolution functionResolution = new TestingFunctionResolution(transactionManager, plannerContext);
+        TestingFunctionResolution functionResolution = createFunctionResolution(
+                hiddenType,
+                new HiddenFunction("test_hidden_constructor", hiddenType, hiddenFunctions.constructor(), ImmutableList.of()),
+                new HiddenFunction("test_hidden_identity", hiddenType, hiddenFunctions.identity(), ImmutableList.of(hiddenType)));
 
         ResolvedFunction constructor = functionResolution.resolveFunction("test_hidden_constructor", fromTypes());
         ResolvedFunction identity = functionResolution.resolveFunction("test_hidden_identity", fromTypes(hiddenType));
