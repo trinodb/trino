@@ -582,21 +582,21 @@ public class TestIcebergSnowflakeCatalogConnectorSmokeTest
     public void testAddColumn()
     {
         assertThatThrownBy(() -> assertUpdate("ALTER TABLE " + TpchTable.REGION.getTableName() + " ADD COLUMN zip varchar"))
-                .hasMessageMatching("Failed to add column: Snowflake managed Iceberg tables do not support modifications");
+                .hasMessageMatching("Snowflake managed Iceberg tables do not support modifications");
     }
 
     @Test
     public void testDropColumn()
     {
         assertThatThrownBy(() -> assertUpdate("ALTER TABLE " + TpchTable.REGION.getTableName() + " DROP COLUMN name"))
-                .hasMessageMatching("Failed to drop column: Snowflake managed Iceberg tables do not support modifications");
+                .hasMessageMatching("Snowflake managed Iceberg tables do not support modifications");
     }
 
     @Test
     public void testRenameColumn()
     {
         assertThatThrownBy(() -> assertUpdate("ALTER TABLE " + TpchTable.REGION.getTableName() + " RENAME COLUMN name TO new_name"))
-                .hasMessageMatching("Failed to rename column: Snowflake managed Iceberg tables do not support modifications");
+                .hasMessageMatching("Snowflake managed Iceberg tables do not support modifications");
     }
 
     @Test
