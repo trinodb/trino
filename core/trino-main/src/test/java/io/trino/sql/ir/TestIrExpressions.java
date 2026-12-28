@@ -20,6 +20,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.IrExpressions.Between;
 import io.trino.sql.ir.IrExpressions.Comparison;
@@ -28,6 +29,7 @@ import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.math.BigInteger;
 
 import static io.airlift.slice.Slices.utf8Slice;
@@ -41,6 +43,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -162,6 +165,11 @@ public class TestIrExpressions
         // The integer quotient of a decimal modulo must fit in 128 bits, which hold any 38 digits but not 40
         assertThat(mayFailWithConstant(MODULO, createDecimalType(38, 0), new Constant(createDecimalType(2, 2), 1L))).isTrue();
         assertThat(mayFailWithConstant(MODULO, createDecimalType(12, 2), new Constant(createDecimalType(2, 0), 10L))).isFalse();
+
+        // A NUMBER quotient can be out of range, but a remainder only when the divisor is at least 10^16384
+        assertThat(mayFailWithConstant(DIVIDE, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("3"))))).isTrue();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("9e16383"))))).isFalse();
+        assertThat(mayFailWithConstant(MODULO, NUMBER, new Constant(NUMBER, TrinoNumber.from(new BigDecimal("1e16384"))))).isTrue();
 
         // Floating point division by zero returns NaN or infinity, but an interval cannot be divided by a zero double
         assertThat(mayFailWithConstant(DIVIDE, DOUBLE, new Constant(DOUBLE, 0.0))).isFalse();

@@ -70,6 +70,9 @@ import static java.math.RoundingMode.HALF_UP;
 
 public final class IrExpressions
 {
+    // The scale of a NUMBER is at least -16384
+    private static final int MAX_NUMBER_EXPONENT = 16384;
+
     private IrExpressions() {}
 
     /// Creates a cast that coerces `expression` to `type`, classifying its [Cast.Kind]:
@@ -585,6 +588,11 @@ public final class IrExpressions
                 yield maxQuotient.precision() > resultType.getPrecision() ||
                         resultType.getScale() - dividendType.getScale() + divisorType.getScale() >= MAX_PRECISION;
             }
+            case NumberType _ -> switch (((TrinoNumber) value).toBigDecimal()) {
+                // The remainder is smaller than the divisor, so it always fits when the divisor is below 10^16384
+                case TrinoNumber.BigDecimalValue(BigDecimal number) -> !modulo || number.precision() - number.scale() > MAX_NUMBER_EXPONENT;
+                case TrinoNumber.Infinity _, TrinoNumber.NotANumber _ -> false;
+            };
             default -> false;
         };
     }
