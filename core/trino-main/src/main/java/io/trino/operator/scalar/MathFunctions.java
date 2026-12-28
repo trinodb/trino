@@ -70,6 +70,7 @@ import static io.trino.spi.type.Int128Math.rescale;
 import static io.trino.spi.type.Int128Math.rescaleTruncate;
 import static io.trino.spi.type.Int128Math.subtract;
 import static io.trino.type.DecimalOperators.moduloScalarFunction;
+import static io.trino.type.NumberOperators.toTrinoNumber;
 import static io.trino.util.Failures.checkCondition;
 import static java.lang.Character.MAX_RADIX;
 import static java.lang.Character.MIN_RADIX;
@@ -974,13 +975,22 @@ public final class MathFunctions
     }
 
     @Description("Round to given number of decimal places")
-    @ScalarFunction(neverFails = true)
+    @ScalarFunction
     @SqlType(StandardTypes.NUMBER)
     public static TrinoNumber round(@SqlType(StandardTypes.NUMBER) TrinoNumber num, @SqlType(StandardTypes.INTEGER) long decimals)
     {
         return switch (num.toBigDecimal()) {
             case NotANumber(), Infinity(_) -> num;
-            case BigDecimalValue(BigDecimal value) -> TrinoNumber.from(value.setScale(toIntExact(decimals), RoundingMode.HALF_UP));
+            case BigDecimalValue(BigDecimal value) -> {
+                // Avoid computing a huge power of ten when the result is the input or zero
+                if (decimals >= value.scale()) {
+                    yield num;
+                }
+                if (value.precision() - value.scale() < -decimals) {
+                    yield TrinoNumber.from(BigDecimal.ZERO);
+                }
+                yield toTrinoNumber(value.setScale(toIntExact(decimals), RoundingMode.HALF_UP));
+            }
         };
     }
 
