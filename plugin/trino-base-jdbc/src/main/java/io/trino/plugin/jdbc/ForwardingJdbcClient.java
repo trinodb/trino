@@ -363,6 +363,12 @@ public abstract class ForwardingJdbcClient
     }
 
     @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+    {
+        return delegate().getTableStatistics(session, handle, columnsSupplier);
+    }
+
+    @Override
     public boolean supportsTopN(ConnectorSession session, JdbcTableHandle handle, List<JdbcSortItem> sortOrder)
     {
         return delegate().supportsTopN(session, handle, sortOrder);

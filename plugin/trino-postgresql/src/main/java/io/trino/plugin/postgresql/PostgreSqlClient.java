@@ -155,6 +155,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.function.BiFunction;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -1252,6 +1253,12 @@ public class PostgreSqlClient
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
     {
+        return getTableStatistics(session, handle, () -> JdbcMetadata.getColumns(session, this, handle));
+    }
+
+    @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+    {
         if (!statisticsEnabled) {
             return TableStatistics.empty();
         }
@@ -1259,7 +1266,7 @@ public class PostgreSqlClient
             return TableStatistics.empty();
         }
         try {
-            return readTableStatistics(session, handle);
+            return readTableStatistics(session, handle, columnsSupplier);
         }
         catch (SQLException | RuntimeException e) {
             throwIfInstanceOf(e, TrinoException.class);
@@ -1267,7 +1274,7 @@ public class PostgreSqlClient
         }
     }
 
-    private TableStatistics readTableStatistics(ConnectorSession session, JdbcTableHandle table)
+    private TableStatistics readTableStatistics(ConnectorSession session, JdbcTableHandle table, Supplier<List<JdbcColumnHandle>> columnsSupplier)
             throws SQLException
     {
         checkArgument(table.isNamedRelation(), "Relation is not a table: %s", table);
@@ -1297,7 +1304,7 @@ public class PostgreSqlClient
             Map<String, ColumnStatisticsResult> columnStatistics = statisticsDao.getColumnStatistics(remoteTableName.getSchemaName().orElse(null), remoteTableName.getTableName()).stream()
                     .collect(toImmutableMap(ColumnStatisticsResult::columnName, identity()));
 
-            for (JdbcColumnHandle column : JdbcMetadata.getColumns(session, this, table)) {
+            for (JdbcColumnHandle column : columnsSupplier.get()) {
                 ColumnStatisticsResult result = columnStatistics.get(column.getColumnName());
                 if (result == null) {
                     continue;

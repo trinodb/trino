@@ -131,6 +131,7 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -818,6 +819,12 @@ public class SqlServerClient
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
     {
+        return getTableStatistics(session, handle, () -> JdbcMetadata.getColumns(session, this, handle));
+    }
+
+    @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+    {
         if (!statisticsEnabled) {
             return TableStatistics.empty();
         }
@@ -825,7 +832,7 @@ public class SqlServerClient
             return TableStatistics.empty();
         }
         try {
-            return readTableStatistics(session, handle);
+            return readTableStatistics(session, handle, columnsSupplier);
         }
         catch (SQLException | RuntimeException e) {
             throwIfInstanceOf(e, TrinoException.class);
@@ -856,7 +863,7 @@ public class SqlServerClient
         }
     }
 
-    private TableStatistics readTableStatistics(ConnectorSession session, JdbcTableHandle table)
+    private TableStatistics readTableStatistics(ConnectorSession session, JdbcTableHandle table, Supplier<List<JdbcColumnHandle>> columnsSupplier)
             throws SQLException
     {
         checkArgument(table.isNamedRelation(), "Relation is not a table: %s", table);
@@ -890,7 +897,7 @@ public class SqlServerClient
 
             Map<String, String> columnNameToStatisticsName = getColumnNameToStatisticsName(table, statisticsDao, tableObjectId);
 
-            for (JdbcColumnHandle column : JdbcMetadata.getColumns(session, this, table)) {
+            for (JdbcColumnHandle column : columnsSupplier.get()) {
                 String statisticName = columnNameToStatisticsName.get(column.getColumnName());
                 if (statisticName == null) {
                     // No statistic for column
