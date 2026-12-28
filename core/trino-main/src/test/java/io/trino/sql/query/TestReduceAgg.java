@@ -13,11 +13,20 @@
  */
 package io.trino.sql.query;
 
+import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
+import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.testing.QueryRunner;
+import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import static io.trino.SystemSessionProperties.ENABLE_INTERMEDIATE_AGGREGATIONS;
+import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -26,7 +35,21 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 @Execution(CONCURRENT)
 public class TestReduceAgg
 {
-    private final QueryAssertions assertions = new QueryAssertions();
+    private final QueryAssertions assertions;
+
+    public TestReduceAgg()
+    {
+        Session session = testSessionBuilder()
+                .setCatalog(TEST_CATALOG_NAME)
+                .setSchema(TINY_SCHEMA_NAME)
+                .build();
+
+        QueryRunner runner = new StandaloneQueryRunner(session);
+        runner.installPlugin(new TpchPlugin());
+        runner.createCatalog(TEST_CATALOG_NAME, "tpch", ImmutableMap.of());
+
+        assertions = new QueryAssertions(runner);
+    }
 
     @AfterAll
     public void teardown()
@@ -46,5 +69,18 @@ public class TestReduceAgg
                 "SELECT k, reduce_agg(value, 0, (a, b) -> a + b, (a, b) -> a + b) OVER (PARTITION BY k) " +
                         "FROM (VALUES ('a', 1), ('a', 2), ('b', 3), ('b', 4)) t(k, value)"))
                 .matches("VALUES ('a', 3), ('a', 3), ('b', 7), ('b', 7)");
+    }
+
+    @Test
+    public void testWithIntermediateAggregations()
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(ENABLE_INTERMEDIATE_AGGREGATIONS, "true")
+                .build();
+
+        assertThat(assertions.query(
+                session,
+                "SELECT reduce_agg(nationkey, 0, (a, b) -> a + b, (a, b) -> a + b) FROM nation"))
+                .matches("VALUES BIGINT '300'");
     }
 }

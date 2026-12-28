@@ -19,6 +19,8 @@ import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.Lambda;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanNodeIdAllocator;
@@ -37,6 +39,7 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.matching.Pattern.empty;
@@ -166,6 +169,7 @@ public class AddIntermediateAggregations
      * Example:
      * 'a' := sum('b') => 'a' := sum('a')
      * 'a' := count(*) => 'a' := count('a')
+     * 'a' := reduce_agg('b', 'c', f, g) => 'a' := reduce_agg('a', f, g)
      */
     private static Map<Symbol, AggregationNode.Aggregation> outputsAsInputs(Map<Symbol, AggregationNode.Aggregation> assignments)
     {
@@ -178,7 +182,12 @@ public class AddIntermediateAggregations
                     output,
                     new AggregationNode.Aggregation(
                             aggregation.getResolvedFunction(),
-                            ImmutableList.of(output.toSymbolReference()),
+                            ImmutableList.<Expression>builder()
+                                    .add(output.toSymbolReference())
+                                    .addAll(aggregation.getArguments().stream()
+                                            .filter(Lambda.class::isInstance)
+                                            .collect(toImmutableList()))
+                                    .build(),
                             false,
                             Optional.empty(),
                             Optional.empty(),
