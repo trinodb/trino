@@ -30,6 +30,7 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.function.LiteralParameters;
+import io.trino.spi.function.OperatorType;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SelectedPositions;
 import io.trino.spi.function.SqlType;
@@ -55,6 +56,7 @@ import java.util.function.IntPredicate;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockSerdeUtil.writeBlock;
+import static io.trino.metadata.OperatorNameUtil.mangleOperatorName;
 import static io.trino.operator.scalar.BlockSet.MAX_FUNCTION_MEMORY;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_FUNCTION_CALL;
 import static io.trino.spi.StandardErrorCode.EXCEEDED_FUNCTION_MEMORY_LIMIT;
@@ -5568,6 +5570,15 @@ public class TestArrayOperators
         assertThat(assertions.function("repeat", "array[1]", "0"))
                 .hasType(new ArrayType(new ArrayType(INTEGER)))
                 .isEqualTo(ImmutableList.of());
+
+        // a repeated array hashes like the same array written out
+        for (OperatorType hashOperator : ImmutableList.of(HASH_CODE, XX_HASH_64)) {
+            String hash = mangleOperatorName(hashOperator);
+            assertThat(assertions.expression("a = b")
+                    .binding("a", "\"%s\"(repeat(1, 3))".formatted(hash))
+                    .binding("b", "\"%s\"(ARRAY[1, 1, 1])".formatted(hash)))
+                    .isEqualTo(true);
+        }
 
         // illegal inputs
         assertTrinoExceptionThrownBy(assertions.function("repeat", "2", "-1")::evaluate)
