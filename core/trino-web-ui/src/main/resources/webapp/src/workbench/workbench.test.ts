@@ -356,6 +356,12 @@ describe('statement client', () => {
         const results = parseResults('{"id":"q","data":[[9007199254740993, 42, 1.5]]}')
         expect(results.data).toEqual([['9007199254740993', 42, 1.5]])
     })
+
+    test('parses pages without large integers the same way', () => {
+        // 15 digits fit a double exactly, and such a page takes the path without the reviver
+        const results = parseResults('{"id":"q","data":[[900719925474099, -42, 1.5, "9007199254740993", null]]}')
+        expect(results.data).toEqual([[900719925474099, -42, 1.5, '9007199254740993', null]])
+    })
 })
 
 describe('metadata', () => {

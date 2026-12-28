@@ -187,7 +187,11 @@ export function parseResults(text: string): QueryResults {
         typeof value === 'number' && !Number.isSafeInteger(value) && context?.source && /^-?\d+$/.test(context.source)
             ? context.source
             : value
-    return JSON.parse(text, reviver as (key: string, value: unknown) => unknown)
+    // The reviver is called for every value, which makes parsing about 15 times slower. An integer
+    // beyond the double precision range has at least 16 digits, so most pages do not need it.
+    return /\d{16}/.test(text)
+        ? JSON.parse(text, reviver as (key: string, value: unknown) => unknown)
+        : JSON.parse(text)
 }
 
 /** The server returns absolute URIs; keep only the path so requests stay same-origin behind proxies. */
