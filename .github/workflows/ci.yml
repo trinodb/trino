@@ -408,7 +408,7 @@ jobs:
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -pl '!:trino-docs,!:trino-server,!:trino-server-core'
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -am -pl :trino-test-jdbc-compatibility-old-driver,:trino-test-jdbc-compatibility-old-server
       - name: Test old JDBC vs current server
         id: tests-old
         run: |
