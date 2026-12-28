@@ -759,12 +759,16 @@ public class SemiTransactionalHiveMetastore
                     schemaTableName,
                     new Action<>(
                             ActionType.MERGE,
-                            new TableAndMergeResults(
+                            new TableAndMore(
                                     table,
                                     Optional.of(principalPrivileges),
                                     Optional.of(currentLocation),
+                                    Optional.empty(),
+                                    false,
+                                    PartitionStatistics.empty(),
                                     currentStatistics,
-                                    partitionUpdateAndMergeResults),
+                                    PartitionStatistics.empty(),
+                                    false), // retries are not supported for transactional tables
                             session.getIdentity(),
                             session.getQueryId()));
             return;
@@ -2872,34 +2876,6 @@ public class SemiTransactionalHiveMetastore
                     .add("statisticsBeforeUpdate", statisticsBeforeUpdate)
                     .add("statisticsUpdate", statisticsUpdate)
                     .add("cleanExtraOutputFilesOnCommit", cleanExtraOutputFilesOnCommit)
-                    .toString();
-        }
-    }
-
-    private static class TableAndMergeResults
-            extends TableAndMore
-    {
-        private final List<PartitionUpdateAndMergeResults> partitionMergeResults;
-
-        public TableAndMergeResults(
-                Table table,
-                Optional<PrincipalPrivileges> principalPrivileges,
-                Optional<Location> currentLocation,
-                PartitionStatistics statisticsBeforeUpdate,
-                List<PartitionUpdateAndMergeResults> partitionMergeResults)
-        {
-            super(table, principalPrivileges, currentLocation, Optional.empty(), false, PartitionStatistics.empty(), statisticsBeforeUpdate, PartitionStatistics.empty(), false); // retries are not supported for transactional tables
-            this.partitionMergeResults = requireNonNull(partitionMergeResults, "partitionMergeResults is null");
-        }
-
-        @Override
-        public String toString()
-        {
-            return toStringHelper(this)
-                    .add("table", getTable())
-                    .add("partitionMergeResults", partitionMergeResults)
-                    .add("principalPrivileges", getPrincipalPrivileges())
-                    .add("currentLocation", getCurrentLocation())
                     .toString();
         }
     }
