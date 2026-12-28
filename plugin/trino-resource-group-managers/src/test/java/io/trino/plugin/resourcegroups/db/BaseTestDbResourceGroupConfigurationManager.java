@@ -205,6 +205,26 @@ public abstract class BaseTestDbResourceGroupConfigurationManager
     }
 
     @Test
+    public void testReconfigLeavingQueryPriority()
+    {
+        testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "query_priority", null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.insertResourceGroup(2, "sub", "2MB", 4, 3, 3, "query_priority", null, null, null, null, null, 1L, ENVIRONMENT);
+        testingDao.insertSelector(2, 1, null, null, null, null, null, null, null, null, null);
+        DbResourceGroupConfigurationManager manager = createManagerAndLoad();
+        InternalResourceGroup global = new InternalResourceGroup("global", (_, _) -> {}, directExecutor());
+        manager.configure(global, new SelectionContext<>(global.getId(), new ResourceGroupIdTemplate("global")));
+        InternalResourceGroup globalSub = global.getOrCreateSubGroup("sub");
+        manager.configure(globalSub, new SelectionContext<>(globalSub.getId(), new ResourceGroupIdTemplate("global.sub")));
+
+        // The sub group can only leave query priority scheduling after its parent, which may come later in iteration order
+        testingDao.updateResourceGroup(1, "global", "1MB", 1000, 100, 100, "fair", null, null, null, null, null, null, ENVIRONMENT);
+        testingDao.updateResourceGroup(2, "sub", "2MB", 4, 3, 3, "fair", null, null, null, null, null, 1L, ENVIRONMENT);
+        manager.load();
+        assertThat(global.getSchedulingPolicy()).isEqualTo(FAIR);
+        assertThat(globalSub.getSchedulingPolicy()).isEqualTo(FAIR);
+    }
+
+    @Test
     public void testExactMatchSelector()
     {
         testingDao.insertResourceGroup(1, "global", "1MB", 1000, 100, 100, "weighted", null, true, "1h", "1d", null, null, ENVIRONMENT);

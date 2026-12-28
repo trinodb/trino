@@ -63,6 +63,7 @@ import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.units.Duration.succinctNanos;
 import static io.trino.spi.StandardErrorCode.CONFIGURATION_INVALID;
 import static io.trino.spi.StandardErrorCode.CONFIGURATION_UNAVAILABLE;
+import static java.util.Comparator.comparingInt;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 
@@ -408,7 +409,11 @@ public class DbResourceGroupConfigurationManager
 
     private synchronized void configureChangedGroups(Map<ResourceGroup, ResourceGroupSpec> changedGroups)
     {
-        for (Entry<ResourceGroup, ResourceGroupSpec> entry : changedGroups.entrySet()) {
+        // Parents first: a sub group cannot leave query priority scheduling while its parent uses it
+        List<Entry<ResourceGroup, ResourceGroupSpec>> parentsFirst = changedGroups.entrySet().stream()
+                .sorted(comparingInt(entry -> entry.getKey().getId().getSegments().size()))
+                .toList();
+        for (Entry<ResourceGroup, ResourceGroupSpec> entry : parentsFirst) {
             ResourceGroup group = entry.getKey();
             ResourceGroupSpec groupSpec = entry.getValue();
             synchronized (getRootGroup(group.getId())) {
