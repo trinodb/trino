@@ -204,6 +204,26 @@ public class TestIcebergOrcMetricsCollection
         datafile.getLowerBounds().getFields().stream().filter(Objects::nonNull)
                 .forEach(v -> assertThat(v.toString().length()).isEqualTo(10));
 
+        // truncate(10) cannot round up a c1 max of only U+10FFFF code points, so c1 has no upper bound while c2 keeps both
+        assertUpdate("create table c1_metrics_truncate_no_upper_bound (c1 varchar, c2 varchar)");
+        table = IcebergUtil.loadIcebergTable(
+                trinoCatalog,
+                tableOperationsProvider,
+                IcebergTestUtils.SESSION,
+                new SchemaTableName("test_schema", "c1_metrics_truncate_no_upper_bound"));
+        table.updateProperties()
+                .set("write.metadata.metrics.column.c1", "truncate(10)")
+                .commit();
+
+        assertUpdate("insert into c1_metrics_truncate_no_upper_bound values (rpad('', 11, chr(1114111)), 'a')", 1);
+        materializedRows = computeActual("select * from \"c1_metrics_truncate_no_upper_bound$files\"").getMaterializedRows();
+        datafile = toDataFileRecord(materializedRows.get(0));
+        assertThat(datafile.getRecordCount()).isEqualTo(1);
+        assertThat(datafile.getLowerBounds().getField(0)).isEqualTo(Character.toString(0x10FFFF).repeat(10));
+        assertThat(datafile.getLowerBounds().getField(1)).isEqualTo("a");
+        assertThat(datafile.getUpperBounds().getField(0)).isNull();
+        assertThat(datafile.getUpperBounds().getField(1)).isEqualTo("a");
+
         // keep both c1 and c2 metrics
         assertUpdate("create table c_metrics (c1 varchar, c2 varchar)");
         table = IcebergUtil.loadIcebergTable(

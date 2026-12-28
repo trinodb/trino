@@ -35,6 +35,7 @@ import io.trino.orc.metadata.statistics.StringStatistics;
 import io.trino.orc.metadata.statistics.TimestampStatistics;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.iceberg.TrinoOrcDataSource;
+import jakarta.annotation.Nullable;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.MetricsConfig;
 import org.apache.iceberg.MetricsModes;
@@ -185,7 +186,9 @@ public final class OrcMetrics
             if (!metricsMode.equals(MetricsModes.Counts.get())) {
                 toIcebergMinMax(orcColumnStats, icebergField.type(), metricsMode, subMicrosecondTimestamps).ifPresent(minMax -> {
                     lowerBoundsBuilder.put(icebergId, minMax.getMin());
-                    upperBoundsBuilder.put(icebergId, minMax.getMax());
+                    if (minMax.getMax() != null) {
+                        upperBoundsBuilder.put(icebergId, minMax.getMax());
+                    }
                 });
             }
         }
@@ -348,6 +351,8 @@ public final class OrcMetrics
     private static class IcebergMinMax
     {
         private final ByteBuffer min;
+        // null when the truncated max cannot be rounded up
+        @Nullable
         private final ByteBuffer max;
 
         private IcebergMinMax(Type type, Object min, Object max, MetricsModes.MetricsMode metricsMode)
@@ -361,11 +366,13 @@ public final class OrcMetrics
                 switch (type.typeId()) {
                     case STRING -> {
                         this.min = UnicodeUtil.truncateStringMin(Literal.of((CharSequence) min), truncateLength).toByteBuffer();
-                        this.max = UnicodeUtil.truncateStringMax(Literal.of((CharSequence) max), truncateLength).toByteBuffer();
+                        Literal<CharSequence> truncatedMax = UnicodeUtil.truncateStringMax(Literal.of((CharSequence) max), truncateLength);
+                        this.max = truncatedMax == null ? null : truncatedMax.toByteBuffer();
                     }
                     case FIXED, BINARY -> {
                         this.min = BinaryUtil.truncateBinaryMin(Literal.of((ByteBuffer) min), truncateLength).toByteBuffer();
-                        this.max = BinaryUtil.truncateBinaryMax(Literal.of((ByteBuffer) max), truncateLength).toByteBuffer();
+                        Literal<ByteBuffer> truncatedMax = BinaryUtil.truncateBinaryMax(Literal.of((ByteBuffer) max), truncateLength);
+                        this.max = truncatedMax == null ? null : truncatedMax.toByteBuffer();
                     }
                     default -> {
                         this.min = Conversions.toByteBuffer(type, min);
@@ -383,6 +390,7 @@ public final class OrcMetrics
             return min;
         }
 
+        @Nullable
         public ByteBuffer getMax()
         {
             return max;
