@@ -458,6 +458,9 @@ final class TestInt128Math
         assertDivideAllSigns("10000000000000000000000000000000000000", 37, "30000000000000000000000000000000000000", 37);
         assertDivideAllSigns("20000000000000000000000000000000000000", 37, "30000000000000000000000000000000000000", 37);
 
+        // remainder in [2^127, 2^128) overflows signed Int128
+        assertDivideAllSigns("20000000000000000000000000000000000000", 1, "30000000000000000000000000000000000000", 1);
+
         assertThatThrownBy(() -> divideRoundUp(0, 1, 0, 0, 0, 1))
                 .isInstanceOf(ArithmeticException.class)
                 .hasMessage("Division by zero");
