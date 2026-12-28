@@ -20,7 +20,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.Arrays;
-import java.util.Random;
+import java.util.SplittableRandom;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
@@ -39,7 +39,7 @@ public class TestBitUnpackers
     {
         for (int i = 0; i < 500; i++) {
             long seed = (long) i * length;
-            Random random = new Random(seed);
+            SplittableRandom random = new SplittableRandom(seed);
             for (int bitWidth = 0; bitWidth <= 32; bitWidth++) {
                 ApacheParquetIntUnpacker parquetUnpacker = new ApacheParquetIntUnpacker(bitWidth);
                 IntBitUnpacker optimizedUnpacker = family.create(bitWidth);
@@ -63,8 +63,9 @@ public class TestBitUnpackers
                 SimpleSliceInputStream optimizedUnpackerInput = asSliceStream(buffer, padding, dataSize);
                 optimizedUnpacker.unpack(optimizedUnpackerOutput, outputOffset, optimizedUnpackerInput, length);
 
+                int width = bitWidth;
                 assertThat(optimizedUnpackerOutput)
-                        .as("Error at bit width %d, random seed %d, buffer %s", bitWidth, seed, Arrays.toString(buffer))
+                        .as(() -> "Error at bit width %d, random seed %d, buffer %s".formatted(width, seed, Arrays.toString(buffer)))
                         .isEqualTo(parquetUnpackerOutput);
                 assertThat(optimizedUnpackerInput.getByteArrayOffset())
                         .as("Bytes read at bit width %d", bitWidth)
@@ -81,7 +82,7 @@ public class TestBitUnpackers
         int length = 64;
         for (int bitWidth = 1; bitWidth <= 32; bitWidth++) {
             byte[] buffer = new byte[bitWidth * length / Byte.SIZE + 64];
-            new Random(bitWidth).nextBytes(buffer);
+            new SplittableRandom(bitWidth).nextBytes(buffer);
             int truncatedSize = bitWidth * length / Byte.SIZE - 1;
 
             assertThat(unpackTruncated(getVector128IntBitUnpacker(bitWidth), buffer, truncatedSize, length))
@@ -99,7 +100,7 @@ public class TestBitUnpackers
                 int size = bitWidth * length / Byte.SIZE;
                 for (int slack = 0; slack < 16; slack++) {
                     byte[] buffer = new byte[size + slack];
-                    new Random(bitWidth).nextBytes(buffer);
+                    new SplittableRandom(bitWidth).nextBytes(buffer);
                     int[] expected = new int[length];
                     getIntBitUnpacker(bitWidth).unpack(expected, 0, asSliceStream(buffer, 0, size), length);
                     int[] actual = new int[length];
@@ -117,7 +118,7 @@ public class TestBitUnpackers
     public void testIntDeltaUnpack(int length)
     {
         for (int bitWidth = 0; bitWidth <= 32; bitWidth++) {
-            Random random = new Random(123L * length * bitWidth);
+            SplittableRandom random = new SplittableRandom(123L * length * bitWidth);
             byte[] buffer = new byte[(bitWidth * length) / Byte.SIZE + 1];
             random.nextBytes(buffer);
 
@@ -145,7 +146,7 @@ public class TestBitUnpackers
     public void testLongDeltaUnpack(int length)
     {
         for (int bitWidth = 0; bitWidth <= 64; bitWidth++) {
-            Random random = new Random(123L * length * bitWidth);
+            SplittableRandom random = new SplittableRandom(123L * length * bitWidth);
             byte[] buffer = new byte[(bitWidth * length) / Byte.SIZE + 1];
             random.nextBytes(buffer);
 
