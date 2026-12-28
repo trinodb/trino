@@ -185,6 +185,7 @@ import static io.trino.metastore.PrincipalPrivileges.fromHivePrivilegeInfos;
 import static io.trino.metastore.StatisticsUpdateMode.MERGE_INCREMENTAL;
 import static io.trino.metastore.StatisticsUpdateMode.OVERWRITE_ALL;
 import static io.trino.metastore.StorageFormat.VIEW_STORAGE_FORMAT;
+import static io.trino.metastore.TableInfo.ExtendedRelationType.TRINO_VIEW;
 import static io.trino.metastore.type.Category.PRIMITIVE;
 import static io.trino.parquet.writer.ParquetWriter.SUPPORTED_BLOOM_FILTER_TYPES;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.extractSupportedProjectedColumns;
@@ -2928,8 +2929,15 @@ public class HiveMetadata
     @Override
     public Map<SchemaTableName, ConnectorViewDefinition> getViews(ConnectorSession session, Optional<String> schemaName)
     {
+        List<SchemaTableName> viewNames = streamTables(session, schemaName)
+                .filter(tableInfo -> translateHiveViews
+                        ? tableInfo.extendedRelationType().toRelationType() == RelationType.VIEW
+                        : tableInfo.extendedRelationType() == TRINO_VIEW)
+                .map(TableInfo::tableName)
+                .collect(toImmutableList());
+
         ImmutableMap.Builder<SchemaTableName, ConnectorViewDefinition> views = ImmutableMap.builder();
-        for (SchemaTableName name : listViews(session, schemaName)) {
+        for (SchemaTableName name : viewNames) {
             try {
                 getView(session, name).ifPresent(view -> views.put(name, view));
             }
