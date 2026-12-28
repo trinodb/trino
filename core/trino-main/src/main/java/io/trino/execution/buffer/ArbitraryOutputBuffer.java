@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -65,7 +66,7 @@ public class ArbitraryOutputBuffer
 
     private final MasterBuffer masterBuffer;
 
-    // Replaced under the lock when a buffer is created, buffers are never removed
+    // Replaced under the lock when buffers are added, buffers are never removed
     private volatile ImmutableMap<OutputBufferId, ClientBuffer> buffers = ImmutableMap.of();
 
     //  The index of the first client buffer that should be polled
@@ -211,12 +212,22 @@ public class ArbitraryOutputBuffer
 
             // verify this is valid state change
             outputBuffers.checkValidTransition(newOutputBuffers);
-            outputBuffers = (PipelinedOutputBuffers) newOutputBuffers;
+            PipelinedOutputBuffers nextOutputBuffers = (PipelinedOutputBuffers) newOutputBuffers;
 
             // add the new buffers
-            for (OutputBufferId outputBufferId : outputBuffers.getBuffers().keySet()) {
-                getBuffer(outputBufferId);
+            Set<OutputBufferId> newBufferIds = Sets.difference(nextOutputBuffers.getBuffers().keySet(), buffers.keySet());
+            if (!newBufferIds.isEmpty()) {
+                ImmutableMap.Builder<OutputBufferId, ClientBuffer> newBuffers = ImmutableMap.builderWithExpectedSize(buffers.size() + newBufferIds.size());
+                newBuffers.putAll(buffers);
+                for (OutputBufferId bufferId : newBufferIds) {
+                    newBuffers.put(bufferId, createUnpublishedBuffer(bufferId));
+                }
+                // publish the buffers only after they are fully set up, since readers do not take the lock
+                buffers = newBuffers.buildOrThrow();
             }
+
+            outputBuffers = nextOutputBuffers;
+
             // Reset resume from position
             nextClientBufferIndex.set(0);
 
@@ -411,34 +422,45 @@ public class ArbitraryOutputBuffer
         if (buffer != null) {
             return buffer;
         }
-        return createBuffer(id);
+        return getOrCreateBuffer(id);
     }
 
-    private synchronized ClientBuffer createBuffer(OutputBufferId id)
+    private synchronized ClientBuffer getOrCreateBuffer(OutputBufferId id)
     {
         ClientBuffer buffer = buffers.get(id);
         if (buffer != null) {
             return buffer;
         }
 
+        buffer = createUnpublishedBuffer(id);
+
+        // publish the buffer only after it is fully set up, since readers do not take the lock
+        buffers = ImmutableMap.<OutputBufferId, ClientBuffer>builderWithExpectedSize(buffers.size() + 1)
+                .putAll(buffers)
+                .put(id, buffer)
+                .buildOrThrow();
+        return buffer;
+    }
+
+    @GuardedBy("this")
+    private ClientBuffer createUnpublishedBuffer(OutputBufferId id)
+    {
         // NOTE: buffers are allowed to be created in the FINISHED state because destroy() can move to the finished state
         // without a clean "no-more-buffers" message from the scheduler.  This happens with limit queries and is ok because
         // the buffer will be immediately destroyed.
         BufferState state = stateMachine.getState();
-        // buffer may become aborted while the final output buffers are being set
+        // allow lookup of an undeclared buffer after the final output buffers are set and the buffer is aborted
         checkState(state == ABORTED || state.canAddBuffers() || !outputBuffers.isNoMoreBufferIds(), "No more buffers already set");
 
         // NOTE: buffers are allowed to be created before they are explicitly declared by setOutputBuffers
         // When no-more-buffers is set, we verify that all created buffers have been declared
-        buffer = new ClientBuffer(taskInstanceId, id, onPagesReleased);
+        ClientBuffer buffer = new ClientBuffer(taskInstanceId, id, onPagesReleased);
 
         // buffer may have finished immediately before calling this method
         if (stateMachine.getState() == FINISHED) {
             buffer.destroy();
         }
 
-        // publish the buffer only after it is fully set up, since readers do not take the lock
-        buffers = ImmutableMap.<OutputBufferId, ClientBuffer>builder().putAll(buffers).put(id, buffer).buildOrThrow();
         return buffer;
     }
 

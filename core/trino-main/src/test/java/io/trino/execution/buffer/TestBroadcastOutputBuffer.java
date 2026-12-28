@@ -14,6 +14,7 @@
 package io.trino.execution.buffer;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
@@ -54,6 +55,7 @@ import static io.trino.execution.buffer.BufferState.ABORTED;
 import static io.trino.execution.buffer.BufferState.FINISHED;
 import static io.trino.execution.buffer.BufferState.FLUSHING;
 import static io.trino.execution.buffer.BufferState.NO_MORE_BUFFERS;
+import static io.trino.execution.buffer.BufferState.NO_MORE_PAGES;
 import static io.trino.execution.buffer.BufferState.OPEN;
 import static io.trino.execution.buffer.BufferTestUtils.MAX_WAIT;
 import static io.trino.execution.buffer.BufferTestUtils.NO_WAIT;
@@ -1248,8 +1250,12 @@ public class TestBroadcastOutputBuffer
                 Future<?> declarer = executor.submit(() -> {
                     start.await();
                     PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(BROADCAST);
-                    for (OutputBufferId bufferId : bufferIds) {
-                        outputBuffers = outputBuffers.withBuffer(bufferId, BROADCAST_PARTITION_ID);
+                    for (List<OutputBufferId> wave : Lists.partition(bufferIds, 2)) {
+                        ImmutableMap.Builder<OutputBufferId, Integer> waveMap = ImmutableMap.builderWithExpectedSize(wave.size());
+                        for (OutputBufferId bufferId : wave) {
+                            waveMap.put(bufferId, BROADCAST_PARTITION_ID);
+                        }
+                        outputBuffers = outputBuffers.withBuffers(waveMap.buildOrThrow());
                         buffer.setOutputBuffers(outputBuffers);
                     }
                     buffer.setOutputBuffers(outputBuffers.withNoMoreBufferIds());
@@ -1284,6 +1290,39 @@ public class TestBroadcastOutputBuffer
         finally {
             executor.shutdownNow();
         }
+    }
+
+    @Test
+    public void testFinishBeforeNoMoreBuffers()
+    {
+        BroadcastOutputBuffer buffer = createBroadcastBuffer(PipelinedOutputBuffers.createInitial(BROADCAST), sizeOfPages(10));
+
+        // fill the buffer before any output buffers are declared
+        for (int i = 0; i < 3; i++) {
+            addPage(buffer, createPage(i));
+        }
+        buffer.setNoMorePages();
+        assertThat(buffer.getState()).isEqualTo(NO_MORE_PAGES);
+
+        // declare both buffers in one update and finalize buffer IDs (releasing retained initial pages)
+        buffer.setOutputBuffers(PipelinedOutputBuffers.createInitial(BROADCAST)
+                .withBuffers(ImmutableMap.of(FIRST, BROADCAST_PARTITION_ID, SECOND, BROADCAST_PARTITION_ID))
+                .withNoMoreBufferIds());
+        assertThat(buffer.getState()).isEqualTo(FLUSHING);
+
+        // both buffers get every page and then complete
+        for (OutputBufferId bufferId : ImmutableList.of(FIRST, SECOND)) {
+            assertBufferResultEquals(TYPES, getBufferResult(buffer, bufferId, 0, sizeOfPages(10), NO_WAIT), bufferResult(0, createPage(0), createPage(1), createPage(2)));
+            assertBufferResultEquals(TYPES, getBufferResult(buffer, bufferId, 3, sizeOfPages(10), NO_WAIT), emptyResults(TASK_INSTANCE_ID, 3, true));
+        }
+
+        // all page references are released once both buffers acknowledge all pages
+        assertThat(buffer.getMemoryManager().getBufferedBytes()).isZero();
+
+        buffer.destroy(FIRST);
+        assertThat(buffer.getState()).isEqualTo(FLUSHING);
+        buffer.destroy(SECOND);
+        assertFinished(buffer);
     }
 
     @Test
