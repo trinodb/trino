@@ -19,7 +19,7 @@ import java.nio.ByteOrder;
 import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static java.lang.Integer.toUnsignedLong;
-import static java.lang.Math.abs;
+import static java.lang.Math.multiplyHigh;
 import static java.lang.Math.unsignedMultiplyHigh;
 import static java.lang.System.arraycopy;
 import static java.util.Arrays.fill;
@@ -348,21 +348,7 @@ public final class Int128Math
 
     public static Int128 multiply(long left, long right)
     {
-        boolean rightNegative = right < 0;
-        boolean leftNegative = left < 0;
-        left = abs(left);
-        right = abs(right);
-
-        long resultLow = left * right;
-        long resultHigh = Math.multiplyHigh(left, right);
-
-        if (leftNegative != rightNegative) {
-            return Int128.valueOf(
-                    negateHighExact(resultHigh, resultLow),
-                    negateLowExact(resultHigh, resultLow));
-        }
-
-        return Int128.valueOf(resultHigh, resultLow);
+        return Int128.valueOf(multiplyHigh(left, right), left * right);
     }
 
     /**
