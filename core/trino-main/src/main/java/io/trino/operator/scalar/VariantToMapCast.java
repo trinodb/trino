@@ -91,6 +91,10 @@ public class VariantToMapCast
     @UsedByGeneratedCode
     public static SqlMap toMap(MapType mapType, BlockBuilderAppender mapAppender, ConnectorSession connectorSession, Variant variant)
     {
+        if (variant.isNull()) {
+            return null;
+        }
+
         BlockBuilder blockBuilder = mapType.createBlockBuilder(null, 1);
         mapAppender.append(variant, blockBuilder);
         Block block = blockBuilder.build();
