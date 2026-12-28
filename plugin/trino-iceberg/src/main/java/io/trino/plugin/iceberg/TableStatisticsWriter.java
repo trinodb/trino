@@ -208,7 +208,7 @@ public class TableStatisticsWriter
         if (updateMode == INCREMENTAL_UPDATE) {
             Snapshot snapshot = table.snapshot(snapshotId);
             checkState(snapshot != null, "No snapshot information for snapshotId %s in table %s", snapshotId, table);
-            if (snapshot.parentId() == null || !maySnapshotHaveData(table, snapshot.parentId(), fileIO)) {
+            if (snapshot.parentId() == null || !maySnapshotHaveData(table.snapshot(snapshot.parentId()), fileIO)) {
                 // No previous snapshot, or previous snapshot empty
                 updateMode = REPLACE;
             }
@@ -295,11 +295,15 @@ public class TableStatisticsWriter
         }
     }
 
-    static boolean maySnapshotHaveData(Table table, long snapshotId, FileIO fileIo)
+    static boolean maySnapshotHaveData(Snapshot snapshot, FileIO fileIo)
     {
-        Snapshot snapshot = table.snapshot(snapshotId);
-        if (snapshot.summary().containsKey(TOTAL_RECORDS_PROP)) {
-            return Long.parseLong(snapshot.summary().get(TOTAL_RECORDS_PROP)) != 0;
+        requireNonNull(snapshot, "snapshot is null");
+        Map<String, String> summary = snapshot.summary();
+        if (summary != null) {
+            String totalRecords = summary.get(TOTAL_RECORDS_PROP);
+            if (totalRecords != null) {
+                return Long.parseLong(totalRecords) != 0;
+            }
         }
 
         for (ManifestFile dataManifest : snapshot.dataManifests(fileIo)) {

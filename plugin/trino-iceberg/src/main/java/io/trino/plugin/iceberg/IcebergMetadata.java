@@ -2989,7 +2989,7 @@ public class IcebergMetadata
         Map<String, String> summary = ImmutableMap.of();
         if (icebergTableHandle.getSnapshotId().isPresent()) {
             Table table = catalog.loadTable(session, icebergTableHandle.getSchemaTableName());
-            summary = table.snapshot(icebergTableHandle.getSnapshotId().orElseThrow()).summary();
+            summary = requireNonNullElse(table.snapshot(icebergTableHandle.getSnapshotId().orElseThrow()).summary(), ImmutableMap.of());
         }
         Optional<String> totalRecords = Optional.ofNullable(summary.get(TOTAL_RECORDS_PROP));
         Optional<String> deletedRecords = Optional.ofNullable(summary.get(DELETED_RECORDS_PROP));
@@ -3579,10 +3579,13 @@ public class IcebergMetadata
                 .collect(toImmutableSet());
         // Statistics files of ancestor snapshots may still exist, so keep their algorithm even if the table has no data
         NdvSketchAlgorithm algorithm = resolveNdvSketchAlgorithm(latestStatisticsFile, columnIds, ndvSketchAlgorithm);
-        String totalRecords = snapshot.summary().get(TOTAL_RECORDS_PROP);
-        if (totalRecords != null && Long.parseLong(totalRecords) == 0) {
-            // Table has no data (empty, or wiped out). Collect NDV stats on all columns
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), algorithm, _ -> {});
+        Map<String, String> summary = snapshot.summary();
+        if (summary != null) {
+            String totalRecords = summary.get(TOTAL_RECORDS_PROP);
+            if (totalRecords != null && Long.parseLong(totalRecords) == 0) {
+                // Table has no data (empty, or wiped out). Collect NDV stats on all columns
+                return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), algorithm, _ -> {});
+            }
         }
 
         Set<Integer> columnIdsWithSketch = columnsWithNdvSketch(latestStatisticsFile, columnIds, algorithm);
