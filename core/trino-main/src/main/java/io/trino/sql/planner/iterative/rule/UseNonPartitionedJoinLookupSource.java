@@ -89,7 +89,7 @@ public class UseNonPartitionedJoinLookupSource
             return Result.empty();
         }
 
-        double buildSideRowCount = getSourceTablesRowCount(build, context);
+        double buildSideRowCount = getSourceTablesRowCount(build, context.getLookup(), context.getStatsProvider());
         if (Double.isNaN(buildSideRowCount)) {
             // buildSideRowCount = NaN means stats are not available or build side contains join
             return Result.empty();
@@ -147,11 +147,6 @@ public class UseNonPartitionedJoinLookupSource
     {
         return exchangeNode.getType() == GATHER
                 && exchangeNode.getPartitioningScheme().getPartitioning().getHandle() == SINGLE_DISTRIBUTION;
-    }
-
-    private static double getSourceTablesRowCount(PlanNode node, Context context)
-    {
-        return getSourceTablesRowCount(node, context.getLookup(), context.getStatsProvider());
     }
 
     @VisibleForTesting
