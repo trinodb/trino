@@ -46,7 +46,6 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.ManifestEvaluator;
 import org.apache.iceberg.io.CloseableIterable;
-import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Types;
 
 import java.io.IOException;
@@ -62,6 +61,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
+import java.util.stream.Stream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verifyNotNull;
@@ -76,12 +76,15 @@ import static io.trino.plugin.base.util.ExecutorUtil.processWithAdditionalThread
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
+import static io.trino.plugin.iceberg.NdvSketchAlgorithm.HLL;
+import static io.trino.plugin.iceberg.NdvSketchAlgorithm.THETA;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Long.parseLong;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
+import static java.util.stream.Collectors.groupingBy;
 import static java.util.stream.Collectors.toUnmodifiableMap;
 import static org.apache.iceberg.IcebergManifestUtils.liveEntries;
 
@@ -89,7 +92,7 @@ public final class TableStatisticsReader
 {
     private static final Logger log = Logger.get(TableStatisticsReader.class);
 
-    public static final String APACHE_DATASKETCHES_THETA_V1_NDV_PROPERTY = "ndv";
+    public static final String NDV_PROPERTY = "ndv";
 
     @VisibleForTesting
     static final int INLINE_MANIFEST_DECODE_THRESHOLD = 4;
@@ -297,28 +300,76 @@ public final class TableStatisticsReader
     {
         ImmutableMap.Builder<Integer, Long> ndvByColumnId = ImmutableMap.builder();
 
-        getLatestStatisticsFile(icebergTable, snapshotId).ifPresent(statisticsFile -> {
-            Map<Integer, BlobMetadata> thetaBlobsByFieldId = statisticsFile.blobMetadata().stream()
-                    .filter(blobMetadata -> blobMetadata.type().equals(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1))
-                    .filter(blobMetadata -> blobMetadata.fields().size() == 1)
-                    .filter(blobMetadata -> columnIds.contains(getOnlyElement(blobMetadata.fields())))
-                    // Fail loud upon duplicates (there must be none)
-                    .collect(toImmutableMap(blobMetadata -> getOnlyElement(blobMetadata.fields()), identity()));
+        Map<Integer, List<BlobMetadata>> ndvBlobsByFieldId = ndvBlobs(getLatestStatisticsFile(icebergTable, snapshotId), columnIds)
+                .collect(groupingBy(blobMetadata -> getOnlyElement(blobMetadata.fields())));
 
-            for (Entry<Integer, BlobMetadata> entry : thetaBlobsByFieldId.entrySet()) {
-                int fieldId = entry.getKey();
-                BlobMetadata blobMetadata = entry.getValue();
-                String ndv = blobMetadata.properties().get(APACHE_DATASKETCHES_THETA_V1_NDV_PROPERTY);
-                if (ndv == null) {
-                    log.debug("Blob %s is missing %s property", blobMetadata.type(), APACHE_DATASKETCHES_THETA_V1_NDV_PROPERTY);
-                }
-                else {
-                    ndvByColumnId.put(fieldId, parseLong(ndv));
-                }
+        for (Entry<Integer, List<BlobMetadata>> entry : ndvBlobsByFieldId.entrySet()) {
+            int fieldId = entry.getKey();
+            BlobMetadata blobMetadata = preferredNdvBlob(icebergTable, fieldId, entry.getValue());
+            String ndv = blobMetadata.properties().get(NDV_PROPERTY);
+            if (ndv == null) {
+                log.debug("Blob %s is missing %s property", blobMetadata.type(), NDV_PROPERTY);
             }
-        });
+            else {
+                ndvByColumnId.put(fieldId, parseLong(ndv));
+            }
+        }
 
         return ndvByColumnId.buildOrThrow();
+    }
+
+    /**
+     * Returns the algorithm of the NDV sketches of {@code columnIds} in {@code statisticsFile}, or {@code configured}
+     * if it holds none. Older versions copy unknown blobs forward, so a file can hold both algorithms; THETA takes precedence.
+     */
+    public static NdvSketchAlgorithm resolveNdvSketchAlgorithm(Optional<StatisticsFile> statisticsFile, Set<Integer> columnIds, NdvSketchAlgorithm configured)
+    {
+        Set<NdvSketchAlgorithm> algorithms = ndvBlobs(statisticsFile, columnIds)
+                .map(blobMetadata -> NdvSketchAlgorithm.fromBlobType(blobMetadata.type()).orElseThrow())
+                .collect(toImmutableSet());
+        return preferredAlgorithm(algorithms).orElse(configured);
+    }
+
+    public static Set<Integer> columnsWithNdvSketch(Optional<StatisticsFile> statisticsFile, Set<Integer> columnIds, NdvSketchAlgorithm algorithm)
+    {
+        return ndvBlobs(statisticsFile, columnIds)
+                .filter(blobMetadata -> blobMetadata.type().equals(algorithm.blobType()))
+                .map(blobMetadata -> getOnlyElement(blobMetadata.fields()))
+                .collect(toImmutableSet());
+    }
+
+    private static Stream<BlobMetadata> ndvBlobs(Optional<StatisticsFile> statisticsFile, Set<Integer> columnIds)
+    {
+        return statisticsFile.stream()
+                .flatMap(file -> file.blobMetadata().stream())
+                .filter(blobMetadata -> NdvSketchAlgorithm.fromBlobType(blobMetadata.type()).isPresent())
+                .filter(blobMetadata -> blobMetadata.fields().size() == 1)
+                .filter(blobMetadata -> columnIds.contains(getOnlyElement(blobMetadata.fields())));
+    }
+
+    private static BlobMetadata preferredNdvBlob(Table icebergTable, int fieldId, List<BlobMetadata> blobs)
+    {
+        Map<NdvSketchAlgorithm, BlobMetadata> blobsByAlgorithm = blobs.stream()
+                .collect(toImmutableMap(
+                        blobMetadata -> NdvSketchAlgorithm.fromBlobType(blobMetadata.type()).orElseThrow(),
+                        identity(),
+                        (blob1, _) -> {
+                            throw new TrinoException(
+                                    ICEBERG_INVALID_METADATA,
+                                    "Table '%s' has duplicate %s blobs for field ID %s".formatted(icebergTable, blob1.type(), fieldId));
+                        }));
+        return blobsByAlgorithm.get(preferredAlgorithm(blobsByAlgorithm.keySet()).orElseThrow());
+    }
+
+    private static Optional<NdvSketchAlgorithm> preferredAlgorithm(Set<NdvSketchAlgorithm> algorithms)
+    {
+        if (algorithms.contains(THETA)) {
+            return Optional.of(THETA);
+        }
+        if (algorithms.contains(HLL)) {
+            return Optional.of(HLL);
+        }
+        return Optional.empty();
     }
 
     /**

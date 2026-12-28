@@ -20,8 +20,6 @@ import com.google.common.graph.Traverser;
 import com.google.inject.Inject;
 import io.trino.spi.NodeVersion;
 import io.trino.spi.connector.ConnectorSession;
-import org.apache.datasketches.theta.CompactThetaSketch;
-import org.apache.datasketches.theta.ThetaSetOperation;
 import org.apache.iceberg.GenericBlobMetadata;
 import org.apache.iceberg.GenericStatisticsFile;
 import org.apache.iceberg.HasTableOperations;
@@ -39,14 +37,12 @@ import org.apache.iceberg.puffin.Puffin;
 import org.apache.iceberg.puffin.PuffinCompressionCodec;
 import org.apache.iceberg.puffin.PuffinReader;
 import org.apache.iceberg.puffin.PuffinWriter;
-import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.util.Pair;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.lang.foreign.MemorySegment;
 import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
@@ -59,7 +55,7 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Streams.stream;
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
-import static io.trino.plugin.iceberg.TableStatisticsReader.APACHE_DATASKETCHES_THETA_V1_NDV_PROPERTY;
+import static io.trino.plugin.iceberg.TableStatisticsReader.NDV_PROPERTY;
 import static io.trino.plugin.iceberg.TableStatisticsReader.getLatestStatisticsFile;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.INCREMENTAL_UPDATE;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.REPLACE;
@@ -69,7 +65,6 @@ import static java.util.Objects.requireNonNull;
 import static java.util.UUID.randomUUID;
 import static org.apache.iceberg.SnapshotSummary.TOTAL_RECORDS_PROP;
 import static org.apache.iceberg.puffin.PuffinCompressionCodec.ZSTD;
-import static org.apache.iceberg.puffin.StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1;
 
 public class TableStatisticsWriter
 {
@@ -99,15 +94,19 @@ public class TableStatisticsWriter
     {
         TableOperations operations = ((HasTableOperations) table).operations();
         FileIO fileIO = operations.io();
+        Optional<StatisticsFile> latestStatisticsFile = getLatestStatisticsFile(table, snapshotId);
+        // Taken before the merge, because an incremental merge with nothing to merge returns empty statistics
+        Optional<NdvSketchAlgorithm> algorithm = collectedStatistics.ndvSketchAlgorithm();
         collectedStatistics = mergeStatisticsIfNecessary(
                 table,
                 snapshotId,
                 fileIO,
                 updateMode,
-                collectedStatistics);
-        Map<Integer, CompactThetaSketch> ndvSketches = collectedStatistics.ndvSketches();
+                collectedStatistics,
+                algorithm,
+                latestStatisticsFile);
 
-        return writeStatisticsFile(session, table, fileIO, snapshotId, ndvSketches);
+        return writeStatisticsFile(session, table, fileIO, snapshotId, collectedStatistics.ndvSketches(), algorithm, latestStatisticsFile);
     }
 
     public Optional<StatisticsFile> rewriteStatisticsFile(ConnectorSession session, Table table, long snapshotId)
@@ -119,16 +118,17 @@ public class TableStatisticsWriter
         TableOperations operations = ((HasTableOperations) table).operations();
         FileIO fileIO = operations.io();
         // This will rewrite old statistics file as ndvSketches map is empty
-        return Optional.of(writeStatisticsFile(session, table, fileIO, snapshotId, Map.of(), latestStatisticsFile));
+        return Optional.of(writeStatisticsFile(session, table, fileIO, snapshotId, Map.of(), Optional.empty(), latestStatisticsFile));
     }
 
-    private StatisticsFile writeStatisticsFile(ConnectorSession session, Table table, FileIO fileIO, long snapshotId, Map<Integer, CompactThetaSketch> ndvSketches)
-    {
-        Optional<StatisticsFile> latestStatisticsFile = getLatestStatisticsFile(table, snapshotId);
-        return writeStatisticsFile(session, table, fileIO, snapshotId, ndvSketches, latestStatisticsFile);
-    }
-
-    private StatisticsFile writeStatisticsFile(ConnectorSession session, Table table, FileIO fileIO, long snapshotId, Map<Integer, CompactThetaSketch> ndvSketches, Optional<StatisticsFile> latestStatisticsFile)
+    private StatisticsFile writeStatisticsFile(
+            ConnectorSession session,
+            Table table,
+            FileIO fileIO,
+            long snapshotId,
+            Map<Integer, NdvSketch> ndvSketches,
+            Optional<NdvSketchAlgorithm> algorithm,
+            Optional<StatisticsFile> latestStatisticsFile)
     {
         Snapshot snapshot = table.snapshot(snapshotId);
         long snapshotSequenceNumber = snapshot.sequenceNumber();
@@ -159,23 +159,21 @@ public class TableStatisticsWriter
                     .createdBy("Trino version " + trinoVersion)
                     .build()) {
                 latestStatisticsFile
-                        .ifPresent(previousStatisticsFile -> copyRetainedStatistics(fileIO, previousStatisticsFile, validFieldIds, ndvSketches.keySet(), writer));
+                        .ifPresent(previousStatisticsFile -> copyRetainedStatistics(fileIO, previousStatisticsFile, validFieldIds, ndvSketches.keySet(), algorithm, writer));
 
                 ndvSketches.entrySet().stream()
                         .sorted(comparingByKey())
                         .forEachOrdered(entry -> {
                             Integer fieldId = entry.getKey();
-                            CompactThetaSketch sketch = entry.getValue();
-                            @SuppressWarnings("NumericCastThatLosesPrecision")
-                            long ndvEstimate = (long) sketch.getEstimate();
+                            NdvSketch sketch = entry.getValue();
                             writer.add(new Blob(
-                                    APACHE_DATASKETCHES_THETA_V1,
+                                    sketch.algorithm().blobType(),
                                     ImmutableList.of(fieldId),
                                     snapshotId,
                                     snapshotSequenceNumber,
-                                    ByteBuffer.wrap(sketch.toByteArray()),
+                                    sketch.serialize(),
                                     ZSTD,
-                                    ImmutableMap.of(APACHE_DATASKETCHES_THETA_V1_NDV_PROPERTY, Long.toString(ndvEstimate))));
+                                    ImmutableMap.of(NDV_PROPERTY, Long.toString(sketch.estimate()))));
                         });
 
                 writer.finish();
@@ -203,7 +201,9 @@ public class TableStatisticsWriter
             long snapshotId,
             FileIO fileIO,
             StatsUpdateMode updateMode,
-            CollectedStatistics collectedStatistics)
+            CollectedStatistics collectedStatistics,
+            Optional<NdvSketchAlgorithm> algorithm,
+            Optional<StatisticsFile> latestStatisticsFile)
     {
         if (updateMode == INCREMENTAL_UPDATE) {
             Snapshot snapshot = table.snapshot(snapshotId);
@@ -217,14 +217,14 @@ public class TableStatisticsWriter
         return switch (updateMode) {
             case REPLACE -> collectedStatistics;
             case INCREMENTAL_UPDATE -> {
-                Optional<StatisticsFile> latestStatisticsFile = getLatestStatisticsFile(table, snapshotId);
-                ImmutableMap.Builder<Integer, CompactThetaSketch> ndvSketches = ImmutableMap.builder();
-                if (latestStatisticsFile.isPresent()) {
-                    Map<Integer, CompactThetaSketch> collectedNdvSketches = collectedStatistics.ndvSketches();
+                ImmutableMap.Builder<Integer, NdvSketch> ndvSketches = ImmutableMap.builder();
+                if (latestStatisticsFile.isPresent() && algorithm.isPresent()) {
+                    String blobType = algorithm.get().blobType();
+                    Map<Integer, NdvSketch> collectedNdvSketches = collectedStatistics.ndvSketches();
                     Set<Integer> columnsWithRecentlyComputedStats = collectedNdvSketches.keySet();
                     StatisticsFile statisticsFile = latestStatisticsFile.get();
                     boolean hasUsefulData = statisticsFile.blobMetadata().stream()
-                            .filter(blobMetadata -> blobMetadata.type().equals(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1))
+                            .filter(blobMetadata -> blobMetadata.type().equals(blobType))
                             .filter(blobMetadata -> blobMetadata.fields().size() == 1)
                             .anyMatch(blobMetadata -> columnsWithRecentlyComputedStats.contains(getOnlyElement(blobMetadata.fields())));
 
@@ -234,15 +234,15 @@ public class TableStatisticsWriter
                                 .withFooterSize(statisticsFile.fileFooterSizeInBytes())
                                 .build()) {
                             List<BlobMetadata> toRead = reader.fileMetadata().blobs().stream()
-                                    .filter(blobMetadata -> blobMetadata.type().equals(APACHE_DATASKETCHES_THETA_V1))
+                                    .filter(blobMetadata -> blobMetadata.type().equals(blobType))
                                     .filter(blobMetadata -> blobMetadata.inputFields().size() == 1)
                                     .filter(blobMetadata -> columnsWithRecentlyComputedStats.contains(getOnlyElement(blobMetadata.inputFields())))
                                     .collect(toImmutableList());
                             for (Pair<BlobMetadata, ByteBuffer> read : reader.readAll(toRead)) {
                                 Integer fieldId = getOnlyElement(read.first().inputFields());
-                                CompactThetaSketch previousSketch = CompactThetaSketch.wrap(MemorySegment.ofBuffer(read.second()));
-                                CompactThetaSketch newSketch = requireNonNull(collectedNdvSketches.get(fieldId), "ndvSketches.get(fieldId) is null");
-                                ndvSketches.put(fieldId, ThetaSetOperation.builder().buildUnion().union(previousSketch, newSketch));
+                                NdvSketch previousSketch = NdvSketch.deserialize(algorithm.get(), read.second());
+                                NdvSketch newSketch = requireNonNull(collectedNdvSketches.get(fieldId), "ndvSketches.get(fieldId) is null");
+                                ndvSketches.put(fieldId, previousSketch.mergeWith(newSketch));
                             }
                         }
                         catch (IOException exception) {
@@ -255,15 +255,16 @@ public class TableStatisticsWriter
         };
     }
 
-    private void copyRetainedStatistics(
+    private static void copyRetainedStatistics(
             FileIO fileIO,
             StatisticsFile previousStatisticsFile,
             Set<Integer> validFieldIds,
             Set<Integer> columnsWithNewNdvSketches,
+            Optional<NdvSketchAlgorithm> algorithm,
             PuffinWriter writer)
     {
         boolean anythingRetained = previousStatisticsFile.blobMetadata().stream()
-                .anyMatch(blobMetadata -> isBlobRetained(blobMetadata.type(), blobMetadata.fields(), validFieldIds, columnsWithNewNdvSketches));
+                .anyMatch(blobMetadata -> isBlobRetained(blobMetadata.type(), blobMetadata.fields(), validFieldIds, columnsWithNewNdvSketches, algorithm));
 
         if (anythingRetained) {
             try (PuffinReader reader = Puffin.read(fileIO.newInputFile(previousStatisticsFile.path()))
@@ -271,7 +272,7 @@ public class TableStatisticsWriter
                     .withFooterSize(previousStatisticsFile.fileFooterSizeInBytes())
                     .build()) {
                 List<BlobMetadata> retained = reader.fileMetadata().blobs().stream()
-                        .filter(blobMetadata -> isBlobRetained(blobMetadata.type(), blobMetadata.inputFields(), validFieldIds, columnsWithNewNdvSketches))
+                        .filter(blobMetadata -> isBlobRetained(blobMetadata.type(), blobMetadata.inputFields(), validFieldIds, columnsWithNewNdvSketches, algorithm))
                         .collect(toImmutableList());
                 for (Pair<BlobMetadata, ByteBuffer> read : reader.readAll(retained)) {
                     String compressionCodec = read.first().compressionCodec();
@@ -321,14 +322,21 @@ public class TableStatisticsWriter
         }
     }
 
-    private boolean isBlobRetained(
+    private static boolean isBlobRetained(
             String blobType,
             List<Integer> fields,
             Set<Integer> validFieldIds,
-            Set<Integer> columnsWithNewNdvSketches)
+            Set<Integer> columnsWithNewNdvSketches,
+            Optional<NdvSketchAlgorithm> algorithm)
     {
-        if (!blobType.equals(APACHE_DATASKETCHES_THETA_V1)) {
+        Optional<NdvSketchAlgorithm> blobAlgorithm = NdvSketchAlgorithm.fromBlobType(blobType);
+        if (blobAlgorithm.isEmpty()) {
             return true;
+        }
+        // Older versions copy unknown blobs forward, so a file may hold sketches of both algorithms
+        // When collecting sketches, drop all NDV blobs of the other algorithm, including columns not collected now
+        if (algorithm.isPresent() && !blobAlgorithm.equals(algorithm)) {
+            return false;
         }
         if (fields.size() != 1) {
             return true;

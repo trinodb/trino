@@ -14,16 +14,30 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableMap;
-import org.apache.datasketches.theta.CompactThetaSketch;
 
 import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
 
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.util.Objects.requireNonNull;
 
-public record CollectedStatistics(Map<Integer, CompactThetaSketch> ndvSketches)
+public record CollectedStatistics(Map<Integer, NdvSketch> ndvSketches)
 {
     public CollectedStatistics
     {
         ndvSketches = ImmutableMap.copyOf(requireNonNull(ndvSketches, "ndvSketches is null"));
+        Set<NdvSketchAlgorithm> algorithms = ndvSketches.values().stream()
+                .map(NdvSketch::algorithm)
+                .collect(toImmutableSet());
+        checkArgument(algorithms.size() <= 1, "NDV sketches must use a single algorithm: %s", algorithms);
+    }
+
+    public Optional<NdvSketchAlgorithm> ndvSketchAlgorithm()
+    {
+        return ndvSketches.values().stream()
+                .map(NdvSketch::algorithm)
+                .findFirst();
     }
 }
