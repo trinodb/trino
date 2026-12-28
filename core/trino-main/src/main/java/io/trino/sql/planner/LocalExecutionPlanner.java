@@ -28,6 +28,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.SetMultimap;
 import com.google.common.primitives.Ints;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
@@ -252,6 +253,7 @@ import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SimpleTableExecuteNode;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.SpatialJoinNode;
+import io.trino.sql.planner.plan.StatisticAggregations;
 import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
 import io.trino.sql.planner.plan.StatisticsWriterNode;
 import io.trino.sql.planner.plan.TableDeleteNode;
@@ -287,7 +289,6 @@ import io.trino.util.SpatialJoinUtils.SpatialRelationship;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -310,6 +311,7 @@ import static com.google.common.base.Functions.forMap;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.DiscreteDomain.integers;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -1595,30 +1597,30 @@ public class LocalExecutionPlanner
                     "Expected %s to be AGGREGATE function, but got %s",
                     resolvedFunction.functionId(),
                     resolvedFunction.functionKind());
-            return uncheckedCacheGet(aggregationWindowFunctionSupplierCache, new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()), () -> {
-                AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction);
-                return new AggregationWindowFunctionSupplier(
-                        resolvedFunction.signature(),
-                        aggregationImplementation,
-                        resolvedFunction.functionNullability());
-            });
+            try {
+                return uncheckedCacheGet(aggregationWindowFunctionSupplierCache, new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()), () -> {
+                    AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction);
+                    return new AggregationWindowFunctionSupplier(
+                            resolvedFunction.signature(),
+                            aggregationImplementation,
+                            resolvedFunction.functionNullability());
+                });
+            }
+            catch (UncheckedExecutionException e) {
+                throwIfUnchecked(e.getCause());
+                throw new RuntimeException(e.getCause());
+            }
         }
 
         private Supplier<PageProjection> prepareProjection(ExpressionAndValuePointers expressionAndValuePointers)
         {
-            Expression rewritten = expressionAndValuePointers.getExpression();
-
-            // prepare input layout for compilation
-            ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
-
-            List<ExpressionAndValuePointers.Assignment> assignments = expressionAndValuePointers.getAssignments();
-            for (int i = 0; i < assignments.size(); i++) {
-                ExpressionAndValuePointers.Assignment assignment = assignments.get(i);
-                inputLayout.put(assignment.symbol(), i);
-            }
-
-            // compile expression using input layout
-            return pageFunctionCompiler.compileProjection(rewritten, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
+            List<Symbol> inputSymbols = mappedCopy(expressionAndValuePointers.getAssignments(), ExpressionAndValuePointers.Assignment::symbol);
+            return pageFunctionCompiler.compileProjection(
+                    expressionAndValuePointers.getExpression(),
+                    makeLayoutFromOutputSymbols(inputSymbols),
+                    getCharVarcharCoercion(session),
+                    Optional.empty(),
+                    isColumnarProjectionEnabled(session));
         }
 
         private ValueAccessors preparePhysicalValuePointers(
@@ -1661,7 +1663,7 @@ public class LocalExecutionPlanner
                         boolean classifierInvolved = false;
 
                         ResolvedFunction resolvedFunction = pointer.getFunction();
-                        AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(pointer.getFunction());
+                        AggregationWindowFunctionSupplier aggregationWindowFunctionSupplier = getAggregationWindowFunctionSupplier(resolvedFunction);
 
                         ImmutableList.Builder<Entry<Expression, Type>> builder = ImmutableList.builder();
                         List<Type> signatureTypes = resolvedFunction.signature().getArgumentTypes();
@@ -1683,7 +1685,7 @@ public class LocalExecutionPlanner
                                 .collect(toImmutableList());
 
                         // TODO when we support lambda arguments: lambda cannot have runtime-evaluated symbols -- add check in the Analyzer
-                        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
+                        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, aggregationWindowFunctionSupplier.getLambdaInterfaces(), functionTypes);
 
                         // handle non-lambda arguments
                         List<Integer> valueChannels = new ArrayList<>();
@@ -1728,13 +1730,6 @@ public class LocalExecutionPlanner
                             }
                         }
 
-                        AggregationWindowFunctionSupplier aggregationWindowFunctionSupplier = uncheckedCacheGet(
-                                aggregationWindowFunctionSupplierCache,
-                                new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
-                                () -> new AggregationWindowFunctionSupplier(
-                                        resolvedFunction.signature(),
-                                        aggregationImplementation,
-                                        resolvedFunction.functionNullability()));
                         matchAggregations.add(new MatchAggregationInstantiator(
                                 resolvedFunction.signature(),
                                 aggregationWindowFunctionSupplier,
@@ -1757,14 +1752,12 @@ public class LocalExecutionPlanner
 
         private Supplier<PageProjection> prepareArgumentProjection(Expression argument, List<Symbol> inputSymbols)
         {
-            // prepare input layout for compilation
-            ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
-            for (int i = 0; i < inputSymbols.size(); i++) {
-                inputLayout.put(inputSymbols.get(i), i);
-            }
-
-            // compile expression using input layout
-            return pageFunctionCompiler.compileProjection(argument, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
+            return pageFunctionCompiler.compileProjection(
+                    argument,
+                    makeLayoutFromOutputSymbols(inputSymbols),
+                    getCharVarcharCoercion(session),
+                    Optional.empty(),
+                    isColumnarProjectionEnabled(session));
         }
 
         @Override
@@ -1851,21 +1844,7 @@ public class LocalExecutionPlanner
                     10_000,
                     pagesIndexFactory);
 
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            for (int i = 0; i < node.getProperOutputs().size(); i++) {
-                outputMappings.put(node.getProperOutputs().get(i), i);
-            }
-            List<Symbol> passThroughSymbols = node.getPassThroughSpecifications().stream()
-                    .map(PassThroughSpecification::columns)
-                    .flatMap(Collection::stream)
-                    .map(PassThroughColumn::symbol)
-                    .collect(toImmutableList());
-            int outputChannel = properChannelsCount;
-            for (Symbol passThroughSymbol : passThroughSymbols) {
-                outputMappings.put(passThroughSymbol, outputChannel++);
-            }
-
-            return new PhysicalOperation(operator, outputMappings.buildOrThrow(), source);
+            return new PhysicalOperation(operator, makeLayout(node), source);
         }
 
         @Override
@@ -2147,13 +2126,7 @@ public class LocalExecutionPlanner
                 sourceLayout = source.getLayout();
             }
 
-            // build output mapping
-            ImmutableMap.Builder<Symbol, Integer> outputMappingsBuilder = ImmutableMap.builder();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappingsBuilder.put(symbol, i);
-            }
-            Map<Symbol, Integer> outputMappings = outputMappingsBuilder.buildOrThrow();
+            Map<Symbol, Integer> outputMappings = makeLayoutFromOutputSymbols(outputSymbols);
 
             Optional<Expression> staticFilters = filterExpression.flatMap(this::getStaticFilter);
             DynamicFilter dynamicFilter = filterExpression
@@ -2356,25 +2329,6 @@ public class LocalExecutionPlanner
             List<Integer> replicateChannels = getChannelsForSymbols(node.getReplicateSymbols(), source.getLayout());
             List<Integer> unnestChannels = getChannelsForSymbols(unnestSymbols, source.getLayout());
 
-            // Source channels are always laid out first, followed by the unnested symbols
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            int channel = 0;
-            for (Symbol symbol : node.getReplicateSymbols()) {
-                outputMappings.put(symbol, channel);
-                channel++;
-            }
-
-            for (UnnestNode.Mapping mapping : node.getMappings()) {
-                for (Symbol unnestedSymbol : mapping.getOutputs()) {
-                    outputMappings.put(unnestedSymbol, channel);
-                    channel++;
-                }
-            }
-
-            if (ordinalitySymbol.isPresent()) {
-                outputMappings.put(ordinalitySymbol.get(), channel);
-                channel++;
-            }
             boolean outer = node.getJoinType() == LEFT || node.getJoinType() == FULL;
             OperatorFactory operatorFactory = new UnnestOperator.UnnestOperatorFactory(
                     context.getNextOperatorId(),
@@ -2385,7 +2339,7 @@ public class LocalExecutionPlanner
                     unnestTypes.build(),
                     ordinalityType.isPresent(),
                     outer);
-            return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), source);
+            return new PhysicalOperation(operatorFactory, makeLayout(node), source);
         }
 
         private Map<Symbol, Integer> makeLayout(PlanNode node)
@@ -2690,14 +2644,6 @@ public class LocalExecutionPlanner
                     new PhysicalOperation(nestedLoopBuildOperatorFactory, ImmutableMap.of(), buildSource),
                     buildContext);
 
-            // build output mapping
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            List<Symbol> outputSymbols = node.getOutputSymbols();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappings.put(symbol, i);
-            }
-
             List<Integer> probeChannels = getChannelsForSymbols(node.getLeftOutputSymbols(), probeSource.getLayout());
             List<Integer> buildChannels = getChannelsForSymbols(node.getRightOutputSymbols(), buildSource.getLayout());
 
@@ -2711,7 +2657,7 @@ public class LocalExecutionPlanner
                     // Wait for build side to be collected before local dynamic filters are consumed by table scan.
                     // Without the short-circuit, there is no benefit from reading the probe early.
                     !localDynamicFilters.isEmpty() || !isJoinShortCircuitEnabled(session));
-            return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), probeSource);
+            return new PhysicalOperation(operatorFactory, makeLayout(node), probeSource);
         }
 
         private PhysicalOperation createSpatialLookupJoin(
@@ -2742,15 +2688,7 @@ public class LocalExecutionPlanner
                     context);
 
             OperatorFactory operator = createSpatialLookupJoin(node, probeNode, probeSource, probeSymbol, pagesSpatialIndexFactory, context);
-
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            List<Symbol> outputSymbols = node.getOutputSymbols();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappings.put(symbol, i);
-            }
-
-            return new PhysicalOperation(operator, outputMappings.buildOrThrow(), probeSource);
+            return new PhysicalOperation(operator, makeLayout(node), probeSource);
         }
 
         private OperatorFactory createSpatialLookupJoin(
@@ -3051,14 +2989,7 @@ public class LocalExecutionPlanner
                         hashCompiler);
             }
 
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            List<Symbol> outputSymbols = node.getOutputSymbols();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappings.put(symbol, i);
-            }
-
-            return new PhysicalOperation(operator, outputMappings.buildOrThrow(), probeSource);
+            return new PhysicalOperation(operator, makeLayout(node), probeSource);
         }
 
         @Override
@@ -3327,41 +3258,14 @@ public class LocalExecutionPlanner
             outputMapping.put(node.getOutputSymbols().get(0), ROW_COUNT_CHANNEL);
             outputMapping.put(node.getOutputSymbols().get(1), FRAGMENT_CHANNEL);
 
-            OperatorFactory statisticsAggregation = node.getStatisticsAggregation().map(aggregation -> {
-                List<Symbol> groupingSymbols = aggregation.getGroupingSymbols();
-                if (groupingSymbols.isEmpty()) {
-                    return createAggregationOperatorFactory(
-                            node.getId(),
-                            aggregation.getAggregations(),
-                            PARTIAL,
-                            STATS_START_CHANNEL,
-                            outputMapping,
-                            source,
-                            context);
-                }
-                return createHashAggregationOperatorFactory(
-                        node.getId(),
-                        aggregation.getAggregations(),
-                        ImmutableSet.of(),
-                        groupingSymbols,
-                        PARTIAL,
-                        Optional.empty(),
-                        source,
-                        false,
-                        false,
-                        false,
-                        DataSize.ofBytes(0),
-                        context,
-                        STATS_START_CHANNEL,
-                        outputMapping,
-                        200,
-                        // This aggregation must behave as INTERMEDIATE.
-                        // Using INTERMEDIATE aggregation directly
-                        // is not possible, as it doesn't accept raw input data.
-                        // Disabling partial pre-aggregation memory limit effectively
-                        // turns PARTIAL aggregation into INTERMEDIATE.
-                        Optional.empty());
-            }).orElseGet(() -> new DevNullOperatorFactory(context.getNextOperatorId(), node.getId()));
+            OperatorFactory statisticsAggregation = createStatisticsAggregationOperatorFactory(
+                    node.getId(),
+                    node.getStatisticsAggregation(),
+                    PARTIAL,
+                    STATS_START_CHANNEL,
+                    outputMapping,
+                    source,
+                    context);
 
             List<Integer> inputChannels = node.getColumns().stream()
                     .map(source::symbolToChannel)
@@ -3404,37 +3308,14 @@ public class LocalExecutionPlanner
 
             ImmutableMap.Builder<Symbol, Integer> outputMapping = ImmutableMap.builder();
 
-            OperatorFactory statisticsAggregation = node.getStatisticsAggregation().map(aggregation -> {
-                List<Symbol> groupingSymbols = aggregation.getGroupingSymbols();
-                if (groupingSymbols.isEmpty()) {
-                    return createAggregationOperatorFactory(
-                            node.getId(),
-                            aggregation.getAggregations(),
-                            FINAL,
-                            0,
-                            outputMapping,
-                            source,
-                            context);
-                }
-                return createHashAggregationOperatorFactory(
-                        node.getId(),
-                        aggregation.getAggregations(),
-                        ImmutableSet.of(),
-                        groupingSymbols,
-                        FINAL,
-                        Optional.empty(),
-                        source,
-                        false,
-                        false,
-                        false,
-                        DataSize.ofBytes(0),
-                        context,
-                        0,
-                        outputMapping,
-                        200,
-                        // final aggregation ignores partial pre-aggregation memory limit
-                        Optional.empty());
-            }).orElseGet(() -> new DevNullOperatorFactory(context.getNextOperatorId(), node.getId()));
+            OperatorFactory statisticsAggregation = createStatisticsAggregationOperatorFactory(
+                    node.getId(),
+                    node.getStatisticsAggregation(),
+                    FINAL,
+                    0,
+                    outputMapping,
+                    source,
+                    context);
 
             Map<Symbol, Integer> aggregationOutput = outputMapping.buildOrThrow();
             StatisticAggregationsDescriptor<Integer> descriptor = node.getStatisticsAggregationDescriptor()
@@ -3450,9 +3331,51 @@ public class LocalExecutionPlanner
                     tableExecuteContextManager,
                     shouldOutputRowCount(node),
                     session);
-            Map<Symbol, Integer> layout = makeLayoutFromOutputSymbols(node.getOutputSymbols());
 
-            return new PhysicalOperation(operatorFactory, layout, source);
+            return new PhysicalOperation(operatorFactory, makeLayout(node), source);
+        }
+
+        private OperatorFactory createStatisticsAggregationOperatorFactory(
+                PlanNodeId planNodeId,
+                Optional<StatisticAggregations> statisticAggregations,
+                Step step,
+                int startOutputChannel,
+                ImmutableMap.Builder<Symbol, Integer> outputMapping,
+                PhysicalOperation source,
+                LocalExecutionPlanContext context)
+        {
+            return statisticAggregations.map(aggregation -> {
+                List<Symbol> groupingSymbols = aggregation.getGroupingSymbols();
+                if (groupingSymbols.isEmpty()) {
+                    return createAggregationOperatorFactory(
+                            planNodeId,
+                            aggregation.getAggregations(),
+                            step,
+                            startOutputChannel,
+                            outputMapping,
+                            source,
+                            context);
+                }
+                return createHashAggregationOperatorFactory(
+                        planNodeId,
+                        aggregation.getAggregations(),
+                        ImmutableSet.of(),
+                        groupingSymbols,
+                        step,
+                        Optional.empty(),
+                        source,
+                        false,
+                        false,
+                        false,
+                        DataSize.ofBytes(0),
+                        context,
+                        startOutputChannel,
+                        outputMapping,
+                        200,
+                        // Avoid memory-triggered partial flushes, because rebuilding the statistics aggregators is expensive for wide tables.
+                        // FINAL ignores this limit.
+                        Optional.empty());
+            }).orElseGet(() -> new DevNullOperatorFactory(context.getNextOperatorId(), planNodeId));
         }
 
         @Override

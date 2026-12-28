@@ -245,4 +245,21 @@ public class TestLocalExecutionPlanner
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
                 .hasMessageStartingWith("There must be two or more concatenation arguments");
     }
+
+    @Test
+    public void testAggregationWindowFunctionSpecializationFailure()
+    {
+        assertTrinoExceptionThrownBy(() -> runner.execute("SELECT make_set_digest(1.0e0) OVER ()"))
+                .hasMessageStartingWith("Unsupported type parameters");
+        assertTrinoExceptionThrownBy(() -> runner.execute(
+                """
+                SELECT * FROM (VALUES 1.0e0) t(x)
+                MATCH_RECOGNIZE (
+                    MEASURES make_set_digest(x) AS m
+                    PATTERN (A)
+                    DEFINE A AS true
+                )
+                """))
+                .hasMessageStartingWith("Unsupported type parameters");
+    }
 }
