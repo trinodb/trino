@@ -59,8 +59,7 @@ public class GcsInputFile
     public TrinoInput newInput()
             throws IOException
     {
-        // Note: Only pass predeclared length, to keep the contract of TrinoFileSystem.newInputFile
-        return new GcsInput(location, storage, predeclaredLength, key);
+        return new GcsInput(location, storage, predeclaredLength.isPresent() ? predeclaredLength : length, key);
     }
 
     @Override
