@@ -49,6 +49,7 @@ import io.trino.spi.predicate.TupleDomain;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -230,16 +231,27 @@ public class InformationSchemaMetadata
             return ImmutableSet.of();
         }
 
-        Optional<Set<String>> catalogs = filterString(constraint.getSummary(), CATALOG_COLUMN_HANDLE);
-        if (catalogs.isPresent() && !catalogs.get().contains(table.catalogName())) {
+        Domain catalogDomain = constraint.getSummary().getDomains().orElseThrow().get(CATALOG_COLUMN_HANDLE);
+        if (catalogDomain != null && !catalogDomain.includesNullableValue(utf8Slice(table.catalogName()))) {
             return ImmutableSet.of();
         }
 
         ConnectorExpressionEvaluator.Prepared prepared = evaluator.prepare(
                 session, constraint.getExpression());
+        Set<ColumnHandle> referencedColumns = prepared.getArguments().stream()
+                .map(constraint.getAssignments()::get)
+                .filter(Objects::nonNull)
+                .collect(toImmutableSet());
+        if (!Constant.TRUE.equals(constraint.getExpression())
+                && (prepared.getArguments().isEmpty() || referencedColumns.contains(CATALOG_COLUMN_HANDLE))
+                && prepared.tryEvaluate(catalogAsFixedValues(table.catalogName(), constraint.getAssignments())) instanceof EvaluationResult.Value(var value)
+                && !Boolean.TRUE.equals(value)) {
+            return ImmutableSet.of();
+        }
+
         InformationSchemaTable informationSchemaTable = table.table();
-        Set<QualifiedTablePrefix> schemaPrefixes = calculatePrefixesWithSchemaName(session, constraint, prepared);
-        Set<QualifiedTablePrefix> tablePrefixes = calculatePrefixesWithTableName(informationSchemaTable, session, schemaPrefixes, constraint, prepared);
+        Set<QualifiedTablePrefix> schemaPrefixes = calculatePrefixesWithSchemaName(session, constraint, prepared, referencedColumns);
+        Set<QualifiedTablePrefix> tablePrefixes = calculatePrefixesWithTableName(informationSchemaTable, session, schemaPrefixes, constraint, prepared, referencedColumns);
         verify(tablePrefixes.size() <= maxPrefetchedInformationSchemaPrefixes, "calculatePrefixesWithTableName returned too many prefixes: %s", tablePrefixes.size());
         return tablePrefixes;
     }
@@ -252,13 +264,14 @@ public class InformationSchemaMetadata
     private Set<QualifiedTablePrefix> calculatePrefixesWithSchemaName(
             ConnectorSession connectorSession,
             Constraint constraint,
-            ConnectorExpressionEvaluator.Prepared prepared)
+            ConnectorExpressionEvaluator.Prepared prepared,
+            Set<ColumnHandle> referencedColumns)
     {
         Optional<Set<String>> schemas = filterString(constraint.getSummary(), SCHEMA_COLUMN_HANDLE);
         if (schemas.isPresent()) {
             Set<QualifiedTablePrefix> schemasFromPredicate = schemas.get().stream()
                     .filter(this::isLowerCase)
-                    .filter(schema -> switch (prepared.tryEvaluate(schemaAsFixedValues(schema, constraint.getAssignments()))) {
+                    .filter(schema -> switch (prepared.tryEvaluate(schemaAsFixedValues(catalogName, schema, constraint.getAssignments()))) {
                         case EvaluationResult.Value(var value) -> Boolean.TRUE.equals(value);
                         case EvaluationResult.NoResult _ -> true;
                     })
@@ -270,13 +283,15 @@ public class InformationSchemaMetadata
             return schemasFromPredicate;
         }
 
-        if (Constant.TRUE.equals(constraint.getExpression()) || !containsEngineExpression(constraint.getExpression())) {
+        if (Constant.TRUE.equals(constraint.getExpression())
+                || !containsEngineExpression(constraint.getExpression())
+                || !referencedColumns.contains(SCHEMA_COLUMN_HANDLE)) {
             return ImmutableSet.of(new QualifiedTablePrefix(catalogName));
         }
 
         Session session = ((FullConnectorSession) connectorSession).getSession();
         Set<QualifiedTablePrefix> schemaPrefixes = listSchemaNames(session)
-                .filter(prefix -> switch (prepared.tryEvaluate(schemaAsFixedValues(prefix.getSchemaName().get(), constraint.getAssignments()))) {
+                .filter(prefix -> switch (prepared.tryEvaluate(schemaAsFixedValues(catalogName, prefix.getSchemaName().orElseThrow(), constraint.getAssignments()))) {
                     case EvaluationResult.Value(var value) -> Boolean.TRUE.equals(value);
                     case EvaluationResult.NoResult _ -> true;
                 })
@@ -294,7 +309,8 @@ public class InformationSchemaMetadata
             ConnectorSession connectorSession,
             Set<QualifiedTablePrefix> prefixes,
             Constraint constraint,
-            ConnectorExpressionEvaluator.Prepared prepared)
+            ConnectorExpressionEvaluator.Prepared prepared,
+            Set<ColumnHandle> referencedColumns)
     {
         Session session = ((FullConnectorSession) connectorSession).getSession();
 
@@ -320,12 +336,14 @@ public class InformationSchemaMetadata
             if (tablePrefixes.size() > maxPrefetchedInformationSchemaPrefixes) {
                 // in case of high number of prefixes it is better to populate all data and then filter
                 // TODO this may cause re-running the above filtering upon next applyFilter
-                return defaultPrefixes(catalogName);
+                return prefixes;
             }
             return tablePrefixes;
         }
 
-        if (!isColumnsEnumeratingTable(informationSchemaTable) || !containsEngineExpression(constraint.getExpression())) {
+        if (!isColumnsEnumeratingTable(informationSchemaTable)
+                || !containsEngineExpression(constraint.getExpression())
+                || !referencedColumns.contains(TABLE_NAME_COLUMN_HANDLE)) {
             return prefixes;
         }
 
@@ -342,7 +360,7 @@ public class InformationSchemaMetadata
         if (tablePrefixes.size() > maxPrefetchedInformationSchemaPrefixes) {
             // in case of high number of prefixes it is better to populate all data and then filter
             // TODO this may cause re-running the above filtering upon next applyFilter
-            return defaultPrefixes(catalogName);
+            return prefixes;
         }
         return tablePrefixes;
     }
@@ -393,13 +411,29 @@ public class InformationSchemaMetadata
         return Optional.empty();
     }
 
-    private static Map<String, NullableValue> schemaAsFixedValues(String schema, Map<String, ColumnHandle> assignments)
+    private static Map<String, NullableValue> catalogAsFixedValues(String catalogName, Map<String, ColumnHandle> assignments)
     {
-        return assignments.entrySet().stream()
-                .filter(assignment -> SCHEMA_COLUMN_HANDLE.equals(assignment.getValue()))
-                .findFirst()
-                .map(columnHandleEntry -> ImmutableMap.of(columnHandleEntry.getKey(), new NullableValue(createUnboundedVarcharType(), utf8Slice(schema))))
-                .orElse(ImmutableMap.of());
+        ImmutableMap.Builder<String, NullableValue> builder = ImmutableMap.builder();
+        for (Map.Entry<String, ColumnHandle> entry : assignments.entrySet()) {
+            if (CATALOG_COLUMN_HANDLE.equals(entry.getValue())) {
+                builder.put(entry.getKey(), new NullableValue(createUnboundedVarcharType(), utf8Slice(catalogName)));
+            }
+        }
+        return builder.buildOrThrow();
+    }
+
+    private static Map<String, NullableValue> schemaAsFixedValues(String catalogName, String schema, Map<String, ColumnHandle> assignments)
+    {
+        ImmutableMap.Builder<String, NullableValue> builder = ImmutableMap.builder();
+        for (Map.Entry<String, ColumnHandle> entry : assignments.entrySet()) {
+            if (CATALOG_COLUMN_HANDLE.equals(entry.getValue())) {
+                builder.put(entry.getKey(), new NullableValue(createUnboundedVarcharType(), utf8Slice(catalogName)));
+            }
+            else if (SCHEMA_COLUMN_HANDLE.equals(entry.getValue())) {
+                builder.put(entry.getKey(), new NullableValue(createUnboundedVarcharType(), utf8Slice(schema)));
+            }
+        }
+        return builder.buildOrThrow();
     }
 
     private static Map<String, NullableValue> asFixedValues(QualifiedObjectName objectName, Map<String, ColumnHandle> assignments)
