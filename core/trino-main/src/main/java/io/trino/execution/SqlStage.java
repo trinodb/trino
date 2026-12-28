@@ -255,6 +255,33 @@ public final class SqlStage
         return new Duration(millis, TimeUnit.MILLISECONDS);
     }
 
+    public long getPhysicalInputDataSize()
+    {
+        long bytes = 0;
+        for (RemoteTask task : tasks.values()) {
+            bytes += task.getTaskInfo().stats().physicalInputDataSize().toBytes();
+        }
+        return bytes;
+    }
+
+    public long getPhysicalWrittenDataSize()
+    {
+        long bytes = 0;
+        for (RemoteTask task : tasks.values()) {
+            bytes += task.getTaskInfo().stats().physicalWrittenDataSize().toBytes();
+        }
+        return bytes;
+    }
+
+    public long getOutputDataSize()
+    {
+        long bytes = 0;
+        for (RemoteTask task : tasks.values()) {
+            bytes += task.getTaskInfo().stats().outputDataSize().toBytes();
+        }
+        return bytes;
+    }
+
     public BasicStageStats getBasicStageStats()
     {
         return stateMachine.getBasicStageStats(this::getAllTaskInfo);

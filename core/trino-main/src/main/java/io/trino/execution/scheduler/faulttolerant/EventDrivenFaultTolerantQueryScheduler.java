@@ -453,8 +453,27 @@ public class EventDrivenFaultTolerantQueryScheduler
         return stageRegistry.getTotalCpuTime();
     }
 
+    @Override
+    public long getPhysicalInputDataSize()
+    {
+        return stageRegistry.getPhysicalInputDataSize();
+    }
+
+    @Override
+    public long getPhysicalWrittenDataSize()
+    {
+        return stageRegistry.getPhysicalWrittenDataSize();
+    }
+
+    @Override
+    public long getOutputDataSize()
+    {
+        return stageRegistry.getOutputDataSize();
+    }
+
+    @VisibleForTesting
     @ThreadSafe
-    private static class StageRegistry
+    static class StageRegistry
     {
         private final QueryStateMachine queryStateMachine;
         private final Metadata metadata;
@@ -593,6 +612,33 @@ public class EventDrivenFaultTolerantQueryScheduler
                     .mapToLong(stage -> stage.getTotalCpuTime().toMillis())
                     .sum();
             return new Duration(millis, MILLISECONDS);
+        }
+
+        public long getPhysicalInputDataSize()
+        {
+            long bytes = 0;
+            for (SqlStage stage : stages.values()) {
+                bytes += stage.getPhysicalInputDataSize();
+            }
+            return bytes;
+        }
+
+        public long getPhysicalWrittenDataSize()
+        {
+            long bytes = 0;
+            for (SqlStage stage : stages.values()) {
+                bytes += stage.getPhysicalWrittenDataSize();
+            }
+            return bytes;
+        }
+
+        public long getOutputDataSize()
+        {
+            SqlStage rootStage = stages.get(StageId.create(queryStateMachine.getQueryId(), plan.get().getFragment().getId()));
+            if (rootStage == null) {
+                return 0;
+            }
+            return rootStage.getOutputDataSize();
         }
 
         public void failTaskRemotely(TaskId taskId, Throwable failureCause)

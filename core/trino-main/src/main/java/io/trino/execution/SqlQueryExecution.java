@@ -388,6 +388,57 @@ public class SqlQueryExecution
     }
 
     @Override
+    public DataSize getPhysicalInputDataSize()
+    {
+        // acquire reference to scheduler before checking finalQueryInfo, because
+        // state change listener sets finalQueryInfo and then clears scheduler when
+        // the query finishes.
+        QueryScheduler scheduler = queryScheduler.get();
+        Optional<QueryInfo> finalQueryInfo = stateMachine.getFinalQueryInfo();
+        if (finalQueryInfo.isPresent()) {
+            return finalQueryInfo.get().getQueryStats().getPhysicalInputDataSize();
+        }
+        if (scheduler == null) {
+            return DataSize.ofBytes(0);
+        }
+        return succinctBytes(scheduler.getPhysicalInputDataSize());
+    }
+
+    @Override
+    public DataSize getPhysicalWrittenDataSize()
+    {
+        // acquire reference to scheduler before checking finalQueryInfo, because
+        // state change listener sets finalQueryInfo and then clears scheduler when
+        // the query finishes.
+        QueryScheduler scheduler = queryScheduler.get();
+        Optional<QueryInfo> finalQueryInfo = stateMachine.getFinalQueryInfo();
+        if (finalQueryInfo.isPresent()) {
+            return finalQueryInfo.get().getQueryStats().getPhysicalWrittenDataSize();
+        }
+        if (scheduler == null) {
+            return DataSize.ofBytes(0);
+        }
+        return succinctBytes(scheduler.getPhysicalWrittenDataSize());
+    }
+
+    @Override
+    public DataSize getOutputDataSize()
+    {
+        // acquire reference to scheduler before checking finalQueryInfo, because
+        // state change listener sets finalQueryInfo and then clears scheduler when
+        // the query finishes.
+        QueryScheduler scheduler = queryScheduler.get();
+        Optional<QueryInfo> finalQueryInfo = stateMachine.getFinalQueryInfo();
+        if (finalQueryInfo.isPresent()) {
+            return finalQueryInfo.get().getQueryStats().getOutputDataSize();
+        }
+        if (scheduler == null) {
+            return DataSize.ofBytes(0);
+        }
+        return succinctBytes(scheduler.getOutputDataSize());
+    }
+
+    @Override
     public BasicQueryInfo getBasicQueryInfo()
     {
         return stateMachine.getFinalQueryInfo()

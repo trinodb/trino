@@ -53,11 +53,14 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.units.DataSize.Unit.BYTE;
+import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
 import static io.trino.util.Failures.toFailures;
 import static java.util.Objects.requireNonNull;
@@ -68,7 +71,67 @@ public class TestingRemoteTaskFactory
 {
     private static final long TASK_INSTANCE_ID = 0x1337;
 
+    private final Function<TaskId, TaskStats> taskStatsProvider;
     private final Map<TaskId, TestingRemoteTask> tasks = new HashMap<>();
+
+    public TestingRemoteTaskFactory()
+    {
+        this(_ -> new TaskStats(Instant.now(), null));
+    }
+
+    public TestingRemoteTaskFactory(Function<TaskId, TaskStats> taskStatsProvider)
+    {
+        this.taskStatsProvider = requireNonNull(taskStatsProvider, "taskStatsProvider is null");
+    }
+
+    public static TaskStats taskStats(long physicalInputBytes, long physicalWrittenBytes, long outputBytes)
+    {
+        return new TaskStats(
+                Instant.now(),
+                null,
+                null,
+                null,
+                null,
+                null,
+                succinctDuration(0, MILLISECONDS),
+                succinctDuration(0, MILLISECONDS),
+                0,
+                0,
+                0,
+                0L,
+                0,
+                0,
+                0L,
+                0,
+                0,
+                0.0,
+                DataSize.ofBytes(0),
+                DataSize.ofBytes(0),
+                DataSize.ofBytes(0),
+                DataSize.ofBytes(0),
+                succinctDuration(0, MILLISECONDS),
+                succinctDuration(0, MILLISECONDS),
+                succinctDuration(0, MILLISECONDS),
+                false,
+                ImmutableSet.of(),
+                DataSize.ofBytes(physicalInputBytes),
+                0,
+                succinctDuration(0, MILLISECONDS),
+                DataSize.ofBytes(0),
+                0,
+                DataSize.ofBytes(0),
+                0,
+                succinctDuration(0, MILLISECONDS),
+                DataSize.ofBytes(outputBytes),
+                0,
+                succinctDuration(0, MILLISECONDS),
+                DataSize.ofBytes(0),
+                DataSize.ofBytes(physicalWrittenBytes),
+                OptionalInt.empty(),
+                0,
+                succinctDuration(0, MILLISECONDS),
+                ImmutableList.of());
+    }
 
     @Override
     public synchronized RemoteTask createRemoteTask(
@@ -86,7 +149,7 @@ public class TestingRemoteTaskFactory
             Optional<DataSize> estimatedMemory,
             boolean summarizeTaskInfo)
     {
-        TestingRemoteTask task = new TestingRemoteTask(taskId, node.getNodeIdentifier(), fragment);
+        TestingRemoteTask task = new TestingRemoteTask(taskId, node.getNodeIdentifier(), fragment, () -> taskStatsProvider.apply(taskId));
         task.addSplits(initialSplits);
         task.setOutputBuffers(outputBuffers);
         checkState(tasks.put(taskId, task) == null, "task already exist: %s", taskId);
@@ -105,6 +168,7 @@ public class TestingRemoteTaskFactory
         private final String nodeId;
         private final URI location;
         private final PlanFragment fragment;
+        private final Supplier<TaskStats> taskStatsSupplier;
 
         private final AtomicLong nextTaskStatusVersion = new AtomicLong(TaskStatus.STARTING_VERSION);
 
@@ -117,10 +181,16 @@ public class TestingRemoteTaskFactory
 
         public TestingRemoteTask(TaskId taskId, String nodeId, PlanFragment fragment)
         {
+            this(taskId, nodeId, fragment, () -> new TaskStats(Instant.now(), null));
+        }
+
+        public TestingRemoteTask(TaskId taskId, String nodeId, PlanFragment fragment, Supplier<TaskStats> taskStatsSupplier)
+        {
             this.taskStateMachine = new TaskStateMachine(taskId, directExecutor());
             this.nodeId = requireNonNull(nodeId, "nodeId is null");
             this.location = URI.create("fake://task/" + taskId + "/node/" + nodeId);
             this.fragment = requireNonNull(fragment, "fragment is null");
+            this.taskStatsSupplier = requireNonNull(taskStatsSupplier, "taskStatsSupplier is null");
         }
 
         public PlanFragment getFragment()
@@ -166,7 +236,7 @@ public class TestingRemoteTaskFactory
                             Optional.empty(),
                             Optional.empty()),
                     ImmutableSet.copyOf(noMoreSplits),
-                    new TaskStats(Instant.now(), null),
+                    taskStatsSupplier.get(),
                     Optional.empty(),
                     false);
         }
