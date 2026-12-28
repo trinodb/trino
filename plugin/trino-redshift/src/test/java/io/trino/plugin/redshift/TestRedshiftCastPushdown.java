@@ -25,6 +25,8 @@ import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
 
 import java.util.List;
 
@@ -286,15 +288,29 @@ final class TestRedshiftCastPushdown
         assertThat(query("SELECT l.id FROM %s l FULL JOIN %s r ON CAST(l.%s AS %s) = r.%s".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
                 .joinIsNotFullyPushedDown();
 
+        // Redshift ignores trailing spaces when it compares varchar values, so varchar joins are not pushed down
         testCase = new CastTestCase("c_varchar_10", "varchar(200)", "c_varchar_50");
         assertThat(query("SELECT l.id FROM %s l LEFT JOIN %s r ON CAST(l.%3$s AS %4$s) = CAST(r.%5$s AS %4$s)".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
-                .isFullyPushedDown();
+                .joinIsNotFullyPushedDown();
         assertThat(query("SELECT l.id FROM %s l RIGHT JOIN %s r ON CAST(l.%3$s AS %4$s) = CAST(r.%5$s AS %4$s)".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
-                .isFullyPushedDown();
+                .joinIsNotFullyPushedDown();
         assertThat(query("SELECT l.id FROM %s l INNER JOIN %s r ON CAST(l.%3$s AS %4$s) = CAST(r.%5$s AS %4$s)".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
-                .isFullyPushedDown();
+                .joinIsNotFullyPushedDown();
         // Full Join pushdown is not supported
         assertThat(query("SELECT l.id FROM %s l FULL JOIN %s r ON CAST(l.%3$s AS %4$s) = CAST(r.%5$s AS %4$s)".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
+                .joinIsNotFullyPushedDown();
+    }
+
+    @ParameterizedTest
+    @MethodSource("supportedCastTypePushdown")
+    @Override
+    public void testJoinWithSupportedCastPushdown(CastTestCase testCase)
+    {
+        if (!testCase.castType().startsWith("varchar")) {
+            super.testJoinWithSupportedCastPushdown(testCase);
+            return;
+        }
+        assertThat(query("SELECT l.id FROM %s l JOIN %s r ON CAST(l.%s AS %s) = r.%s".formatted(leftTable(), rightTable(), testCase.sourceColumn(), testCase.castType(), testCase.targetColumn())))
                 .joinIsNotFullyPushedDown();
     }
 

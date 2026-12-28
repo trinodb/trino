@@ -139,7 +139,7 @@ final class TestRedshiftUnload
     {
         assertQueryStats(
                 getSession(),
-                "SELECT * FROM nation WHERE name = 'INVALID'",
+                "SELECT * FROM nation WHERE nationkey = -1",
                 queryStats -> {
                     OperatorInfo operatorInfo = queryStats.getOperatorSummaries()
                             .stream()
