@@ -44,7 +44,7 @@ import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
-import static io.trino.sql.gen.tile.TilePageProjection.evaluate;
+import static io.trino.sql.gen.tile.TileEvaluator.evaluate;
 import static io.trino.sql.gen.tile.TileProgram.MAX_SMALL_PAGES;
 import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
 import static io.trino.sql.ir.IrUtils.preOrder;
