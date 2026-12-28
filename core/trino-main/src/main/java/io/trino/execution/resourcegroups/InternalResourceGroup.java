@@ -124,7 +124,7 @@ public class InternalResourceGroup
     // That is, they must return true when internalStartNext() is called on them
     @GuardedBy("root")
     private Queue<InternalResourceGroup> eligibleSubGroups = new FifoQueue<>();
-    // Sub groups whose memory usage may be out of date. Most likely because they have a running query.
+    // Sub groups with running queries, directly or in descendants
     private final Set<InternalResourceGroup> dirtySubGroups = ConcurrentHashMap.newKeySet();
     @GuardedBy("root")
     private UpdateablePriorityQueue<ManagedQueryExecution> queuedQueries = new FifoQueue<>();
@@ -870,7 +870,7 @@ public class InternalResourceGroup
                     InternalResourceGroup parent = group.parent.orElse(null);
                     if (parent != null) {
                         parent.descendantRunningQueries--;
-                        if (parent.descendantRunningQueries == 0) {
+                        if (group.getRunningQueries() == 0) {
                             parent.dirtySubGroups.remove(group);
                         }
                     }
@@ -1109,6 +1109,12 @@ public class InternalResourceGroup
         synchronized (root) {
             return cachedResourceUsage;
         }
+    }
+
+    @VisibleForTesting
+    int getDirtySubGroupsCount()
+    {
+        return dirtySubGroups.size();
     }
 
     @Override
