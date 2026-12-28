@@ -1079,11 +1079,6 @@ public class IcebergPageSourceProvider
 
             ImmutableMap.Builder<Integer, Map<String, Integer>> mapping = ImmutableMap.builder();
             for (IcebergColumnHandle column : columns) {
-                if (column.isMergeRowIdColumn()) {
-                    // The merge $row_id column contains fields which should not be accounted for in the mapping.
-                    continue;
-                }
-
                 // Recursively compute subfield name to id mapping for every column
                 populateMapping(column.getColumnIdentity(), mapping);
             }
