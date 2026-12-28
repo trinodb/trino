@@ -50,9 +50,12 @@ def run(url, sql, session=None):
     started = time.perf_counter()
     page = request(f"{url}/v1/statement", "POST", sql.encode(), headers)
     rows = []
+    first_row_millis = None
     while True:
         if "error" in page:
             raise RuntimeError(page["error"]["message"])
+        if first_row_millis is None and page.get("data"):
+            first_row_millis = (time.perf_counter() - started) * 1000
         rows.extend(page.get("data", []))
         if "nextUri" not in page:
             break
@@ -66,6 +69,10 @@ def run(url, sql, session=None):
     return {
         "queryId": page["id"],
         "clientMillis": client_millis,
+        "firstRowMillis": first_row_millis if first_row_millis is not None else client_millis,
+        "queuedMillis": millis(stats["queuedTime"]),
+        "blockedMillis": millis(stats["totalBlockedTime"]),
+        "scheduledMillis": millis(stats["totalScheduledTime"]),
         "elapsedMillis": millis(stats["elapsedTime"]),
         "planningMillis": millis(stats["planningTime"]) + millis(stats["analysisTime"]),
         "executionMillis": millis(stats["executionTime"]),
@@ -104,6 +111,8 @@ def summarize(name, cold, warm):
         "cpuMillis": percentile([item["cpuMillis"] for item in warm], 0.5),
         "peakMemoryBytes": max(item["peakMemoryBytes"] for item in warm),
         "sourceReadMillis": percentile([item["sourceReadMillis"] for item in warm], 0.5),
+        "p99Millis": percentile([item["elapsedMillis"] for item in warm], 0.99),
+        **{key: percentile([item[key] for item in warm], 0.5) for key in ("clientMillis", "firstRowMillis", "queuedMillis", "blockedMillis", "executionMillis")},
         **{key: last[key] for key in ("sourceRows", "sourceBytes", "physicalBytes", "exchangeBytes", "remoteQueries", "resultRows", "checksum", "queryId")},
         # a result that changes between runs of the same query cannot be compared across builds
         "stable": len({item["checksum"] for item in warm}) == 1,
@@ -112,7 +121,7 @@ def summarize(name, cold, warm):
 
 
 def benchmark(arguments):
-    queries = [query for query in json.loads((HERE / "queries.json").read_text()) if not arguments.only or any(query["name"].startswith(prefix) for prefix in arguments.only.split(","))]
+    queries = [query for query in json.loads(Path(arguments.queries).read_text()) if not arguments.only or any(query["name"].startswith(prefix) for prefix in arguments.only.split(","))]
     session = dict(item.split("=", 1) for item in arguments.session)
     results = []
     for query in queries:
@@ -197,6 +206,7 @@ def main():
     parser.add_argument("--out", required=True)
     parser.add_argument("--runs", type=int, default=5, help="warm runs per query (per client when concurrent)")
     parser.add_argument("--concurrency", type=int, default=1, help="clients running the same query at once")
+    parser.add_argument("--queries", default=str(HERE / "queries.json"), help="file with the queries to run")
     parser.add_argument("--only", help="comma separated prefixes of query names")
     parser.add_argument("--session", action="append", default=[], help="session property as name=value, repeatable")
     benchmark(parser.parse_args())
