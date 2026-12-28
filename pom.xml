@@ -149,6 +149,11 @@
         <project.build.targetJdk>25</project.build.targetJdk>
         <!-- for reproducible build support, updated by release plugin -->
         <project.build.outputTimestamp>2026-10-15T23:29:08Z</project.build.outputTimestamp>
+        <!-- Use timestamp-based incremental compilation instead of maven-compiler-plugin's
+             default full-module recompilation (MCOMPILER-209). Override with
+             -Dmaven.compiler.useIncrementalCompilation=true or run `clean` after deleting/renaming
+             classes or changing public signatures / compile-time constants. -->
+        <maven.compiler.useIncrementalCompilation>false</maven.compiler.useIncrementalCompilation>
         <!-- TODO remove this property when no module overrides it -->
         <trino.error-prone.guarded-by>ERROR</trino.error-prone.guarded-by>
 
