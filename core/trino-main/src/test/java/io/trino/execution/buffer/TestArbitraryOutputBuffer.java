@@ -14,7 +14,10 @@
 package io.trino.execution.buffer;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.StageId;
@@ -39,7 +42,9 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
 import static io.trino.execution.buffer.BufferState.ABORTED;
@@ -65,6 +70,7 @@ import static io.trino.execution.buffer.PipelinedOutputBuffers.BROADCAST_PARTITI
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -1018,6 +1024,92 @@ public class TestArbitraryOutputBuffer
         }
         finally {
             executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testConcurrentEnqueueWhileAddingBuffers()
+            throws Exception
+    {
+        List<Slice> pages = IntStream.range(0, 120)
+                .mapToObj(i -> serializePage(createPage(i)))
+                .collect(toImmutableList());
+        List<List<Slice>> producerPages = Lists.partition(pages, 60);
+        List<OutputBufferId> bufferIds = IntStream.range(0, 32)
+                .mapToObj(OutputBufferId::new)
+                .collect(toImmutableList());
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-concurrent-%s"));
+        try {
+            for (int iteration = 0; iteration < 20; iteration++) {
+                ArbitraryOutputBuffer buffer = createArbitraryBuffer(PipelinedOutputBuffers.createInitial(ARBITRARY), sizeOfPages(pages.size()));
+                CyclicBarrier start = new CyclicBarrier(producerPages.size() + 1 + bufferIds.size());
+
+                List<Future<?>> producers = new ArrayList<>();
+                for (List<Slice> partition : producerPages) {
+                    producers.add(executor.submit(() -> {
+                        start.await();
+                        for (Slice page : partition) {
+                            buffer.enqueue(ImmutableList.of(page));
+                        }
+                        return null;
+                    }));
+                }
+                Future<?> declarer = executor.submit(() -> {
+                    start.await();
+                    PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(ARBITRARY);
+                    for (List<OutputBufferId> wave : Lists.partition(bufferIds, 8)) {
+                        ImmutableMap.Builder<OutputBufferId, Integer> waveMap = ImmutableMap.builderWithExpectedSize(wave.size());
+                        for (OutputBufferId bufferId : wave) {
+                            waveMap.put(bufferId, BROADCAST_PARTITION_ID);
+                        }
+                        outputBuffers = outputBuffers.withBuffers(waveMap.buildOrThrow());
+                        buffer.setOutputBuffers(outputBuffers);
+                    }
+                    buffer.setOutputBuffers(outputBuffers.withNoMoreBufferIds());
+                    return null;
+                });
+                List<Future<List<Slice>>> consumers = new ArrayList<>();
+                for (OutputBufferId bufferId : bufferIds) {
+                    consumers.add(executor.submit(() -> {
+                        start.await();
+                        return readAllPages(buffer, bufferId);
+                    }));
+                }
+
+                for (Future<?> producer : producers) {
+                    producer.get(10, SECONDS);
+                }
+                buffer.setNoMorePages();
+                declarer.get(10, SECONDS);
+
+                List<Slice> received = new ArrayList<>();
+                for (Future<List<Slice>> consumer : consumers) {
+                    received.addAll(consumer.get(30, SECONDS));
+                }
+                assertEqualsIgnoreOrder(received, pages);
+                assertThat(buffer.getMemoryManager().getBufferedBytes()).isZero();
+
+                bufferIds.forEach(buffer::destroy);
+                assertThat(buffer.getState()).isEqualTo(FINISHED);
+            }
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static List<Slice> readAllPages(ArbitraryOutputBuffer buffer, OutputBufferId bufferId)
+    {
+        ImmutableList.Builder<Slice> pages = ImmutableList.builder();
+        long token = 0;
+        while (true) {
+            BufferResult result = getBufferResult(buffer, bufferId, token, sizeOfPages(3), new Duration(10, SECONDS));
+            if (result.bufferComplete()) {
+                return pages.build();
+            }
+            pages.addAll(result.serializedPages());
+            token = result.nextToken();
+            buffer.acknowledge(bufferId, token);
         }
     }
 
