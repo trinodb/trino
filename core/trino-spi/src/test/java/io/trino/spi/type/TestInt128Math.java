@@ -279,6 +279,8 @@ final class TestInt128Math
     public void testShiftRight()
     {
         assertShiftRight(Int128.valueOf(0), 0, true, Int128.valueOf(0));
+        assertShiftRight(Int128.valueOf(42), 0, false, Int128.valueOf(42));
+        assertShiftRight(Int128.MAX_VALUE, 0, true, Int128.MAX_VALUE);
         assertShiftRight(Int128.valueOf(0), 33, true, Int128.valueOf(0));
 
         assertShiftRight(Int128.valueOf(1), 1, true, Int128.valueOf(1));
@@ -292,6 +294,20 @@ final class TestInt128Math
         assertShiftRight(Int128.valueOf(3L << 33), 34, true, Int128.valueOf(2));
         assertShiftRight(Int128.valueOf(3L << 33), 34, false, Int128.valueOf(1));
         assertShiftRight(Int128.valueOf(BigInteger.valueOf(0x7FFFFFFFFFFFFFFFL).setBit(63).setBit(64)), 1, true, Int128.valueOf(BigInteger.ONE.shiftLeft(64)));
+
+        // shift == 64 rounds based on bit 63 of low
+        assertShiftRight(Int128.valueOf(0, Long.MIN_VALUE), 64, true, Int128.valueOf(1));
+        assertShiftRight(Int128.valueOf(1, Long.MIN_VALUE), 64, true, Int128.valueOf(2));
+        assertShiftRight(Int128.MAX_VALUE, 64, true, Int128.valueOf(0, Long.MIN_VALUE));
+        BigInteger maxDecimalWithBit63 = MAX_DECIMAL.toBigInteger().setBit(63);
+        assertShiftRight(Int128.valueOf(maxDecimalWithBit63), 64, true, Int128.valueOf(maxDecimalWithBit63.shiftRight(64).add(BigInteger.ONE)));
+
+        assertShiftRight(Int128.valueOf(1, 0), 65, true, Int128.valueOf(1));
+        assertShiftRight(Int128.valueOf(1, 0), 65, false, Int128.valueOf(0));
+        assertShiftRight(Int128.MAX_VALUE, 127, true, Int128.valueOf(1));
+        assertShiftRight(Int128.MAX_VALUE, 127, false, Int128.valueOf(0));
+        assertShiftRight(Int128.MAX_VALUE, 128, true, Int128.valueOf(0));
+        assertShiftRight(Int128.MAX_VALUE, 129, false, Int128.valueOf(0));
 
         assertShiftRight(MAX_DECIMAL, 1, true, Int128.valueOf(MAX_DECIMAL.toBigInteger().shiftRight(1).add(BigInteger.ONE)));
         assertShiftRight(MAX_DECIMAL, 66, true, Int128.valueOf(MAX_DECIMAL.toBigInteger().shiftRight(66).add(BigInteger.ONE)));
@@ -733,9 +749,13 @@ final class TestInt128Math
 
     private static void assertShiftRight(Int128 decimal, int rightShifts, boolean roundUp, Int128 expectedResult)
     {
-        long[] result = new long[2];
+        long[] result = new long[] {-1, -1};
         shiftRight(decimal.getHigh(), decimal.getLow(), rightShifts, roundUp, result, 0);
         assertThat(Int128.valueOf(result)).isEqualTo(expectedResult);
+
+        long[] offsetResult = new long[] {-1, -1, -1};
+        shiftRight(decimal.getHigh(), decimal.getLow(), rightShifts, roundUp, offsetResult, 1);
+        assertThat(offsetResult).containsExactly(-1, expectedResult.getHigh(), expectedResult.getLow());
     }
 
     private static void assertDivideAllSigns(int[] dividend, int[] divisor)
