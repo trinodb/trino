@@ -341,8 +341,8 @@ public class SqlServerClient
                 .addStandardRules(this::quoted)
                 .add(new RewriteSqlServerIn())
                 .add(new RewriteSqlServerNullIf())
-                .add(new RewriteLikeWithCaseSensitivity())
-                .add(new RewriteLikeEscapeWithCaseSensitivity())
+                .add(new RewriteLikeWithCaseSensitivity(SqlServerClient::translateLikePattern))
+                .add(new RewriteLikeEscapeWithCaseSensitivity(SqlServerClient::translateLikePattern))
                 .withTypeClass("integer_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint"))
                 .withTypeClass("numeric_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint", "decimal", "real", "double"))
                 .map("$equal(left: numeric_type, right: numeric_type)").to("left = right")
@@ -602,6 +602,22 @@ public class SqlServerClient
     public Optional<ParameterizedExpression> convertPredicate(ConnectorSession session, ConnectorExpression expression, Map<String, ColumnHandle> assignments)
     {
         return connectorExpressionRewriter.rewrite(session, expression, assignments);
+    }
+
+    private static String translateLikePattern(String pattern)
+    {
+        // SQL Server reads [ as the start of a character class
+        return pattern.replace("[", "[[]");
+    }
+
+    private static String translateLikePattern(String pattern, String escape)
+    {
+        if (escape.equals("[")) {
+            // every [ in the pattern already belongs to an escape sequence
+            return pattern;
+        }
+        // the escape character works for any escape, while [[] breaks when ] is the escape character
+        return pattern.replace("[", escape + "[");
     }
 
     @Override

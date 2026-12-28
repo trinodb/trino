@@ -14,6 +14,7 @@
 package io.trino.plugin.jdbc.expression;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
@@ -26,7 +27,9 @@ import io.trino.spi.expression.Variable;
 import io.trino.spi.type.VarcharType;
 
 import java.util.Optional;
+import java.util.function.BinaryOperator;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.argument;
 import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.argumentCount;
@@ -38,7 +41,9 @@ import static io.trino.plugin.base.expression.ConnectorExpressionPatterns.variab
 import static io.trino.plugin.jdbc.CaseSensitivity.CASE_INSENSITIVE;
 import static io.trino.spi.expression.StandardFunctions.LIKE_FUNCTION_NAME;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNull;
 
 /**
  * Pushes {@code LIKE ... ESCAPE} down for a constant pattern and escape character on a column known to be case-sensitive.
@@ -57,6 +62,16 @@ public class RewriteLikeEscapeWithCaseSensitivity
             .with(argument(1).matching(constant().with(type().matching(VarcharType.class::isInstance)).capturedAs(LIKE_PATTERN)))
             .with(argument(2).matching(constant().with(type().matching(VarcharType.class::isInstance)).capturedAs(LIKE_ESCAPE)));
 
+    private final BinaryOperator<String> patternTranslator;
+
+    /**
+     * @param patternTranslator converts a Trino pattern, given with its escape character, to the remote {@code LIKE} dialect with the same escape character
+     */
+    public RewriteLikeEscapeWithCaseSensitivity(BinaryOperator<String> patternTranslator)
+    {
+        this.patternTranslator = requireNonNull(patternTranslator, "patternTranslator is null");
+    }
+
     @Override
     public Pattern<Call> getPattern()
     {
@@ -71,10 +86,15 @@ public class RewriteLikeEscapeWithCaseSensitivity
         if (columnHandle.getJdbcTypeHandle().caseSensitivity().orElse(CASE_INSENSITIVE) == CASE_INSENSITIVE) {
             return Optional.empty();
         }
+        Constant likeEscape = captures.get(LIKE_ESCAPE);
+        if (!(captures.get(LIKE_PATTERN).getValue() instanceof Slice likePattern && likeEscape.getValue() instanceof Slice escapeCharacter)) {
+            return Optional.empty();
+        }
 
+        String translatedPattern = patternTranslator.apply(likePattern.toStringUtf8(), escapeCharacter.toStringUtf8());
         return context.defaultRewrite(likeValue).flatMap(value ->
-                context.defaultRewrite(captures.get(LIKE_PATTERN)).flatMap(pattern ->
-                        context.defaultRewrite(captures.get(LIKE_ESCAPE)).map(escape ->
+                context.defaultRewrite(new Constant(utf8Slice(translatedPattern), createVarcharType(translatedPattern.length()))).flatMap(pattern ->
+                        context.defaultRewrite(likeEscape).map(escape ->
                                 new ParameterizedExpression(
                                         format("%s LIKE %s ESCAPE %s", value.expression(), pattern.expression(), escape.expression()),
                                         ImmutableList.<QueryParameter>builder()

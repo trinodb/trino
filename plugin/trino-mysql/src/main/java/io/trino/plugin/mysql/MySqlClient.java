@@ -124,6 +124,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -317,8 +318,8 @@ public class MySqlClient
                 .map("$less_than_or_equal(left: numeric_type, right: numeric_type)").to("left <= right")
                 .map("$greater_than(left: numeric_type, right: numeric_type)").to("left > right")
                 .map("$greater_than_or_equal(left: numeric_type, right: numeric_type)").to("left >= right")
-                .add(new RewriteLikeWithCaseSensitivity())
-                .add(new RewriteLikeEscapeWithCaseSensitivity())
+                .add(new RewriteLikeWithCaseSensitivity(UnaryOperator.identity()))
+                .add(new RewriteLikeEscapeWithCaseSensitivity((pattern, _) -> pattern))
                 .build();
 
         JdbcTypeHandle bigintTypeHandle = new JdbcTypeHandle(Types.BIGINT, Optional.of("bigint"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
