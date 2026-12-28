@@ -47,7 +47,6 @@ import static com.google.common.base.Preconditions.checkElementIndex;
 import static com.google.common.base.Preconditions.checkState;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
-import static java.lang.Math.multiplyExact;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Collections.unmodifiableList;
 import static java.util.Collections.unmodifiableMap;
@@ -70,6 +69,7 @@ public final class Variant
     private static final VarHandle INT_HANDLE = MethodHandles.byteArrayViewVarHandle(int[].class, LITTLE_ENDIAN);
     private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
     private static final long MICROS_PER_SECOND = 1_000_000L;
+    private static final long MICROS_PER_DAY = 86_400L * MICROS_PER_SECOND;
     private static final long NANOS_PER_SECOND = 1_000_000_000L;
 
     private final Metadata metadata;
@@ -218,13 +218,14 @@ public final class Variant
     public long getTimeMicros()
     {
         verifyValueType(ValueType.TIME_NTZ_MICROS);
-        return readLong(valueBytes, valueOffset + 1);
+        long micros = readLong(valueBytes, valueOffset + 1);
+        checkArgument(micros >= 0 && micros < MICROS_PER_DAY, "Invalid TIME micros: %s", micros);
+        return micros;
     }
 
     public LocalTime getLocalTime()
     {
-        long nanoOfDay = multiplyExact(getTimeMicros(), 1_000L);
-        return LocalTime.ofNanoOfDay(nanoOfDay);
+        return LocalTime.ofNanoOfDay(getTimeMicros() * 1_000L);
     }
 
     public long getTimestampMicros()

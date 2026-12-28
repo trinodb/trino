@@ -195,8 +195,8 @@ abstract class AbstractTrinoResultSet
                         }
                         return result;
                     })
-                    .add("variant", EncodedVariant.class, Object.class, value -> decodeVariant(value).toObject())
-                    .add("variant", EncodedVariant.class, String.class, value -> decodeVariant(value).toJson())
+                    .add("variant", EncodedVariant.class, Object.class, value -> variantToObject(decodeVariant(value)))
+                    .add("variant", EncodedVariant.class, String.class, value -> variantToJson(decodeVariant(value)))
                     .add("variant", EncodedVariant.class, Variant.class, AbstractTrinoResultSet::decodeVariant)
                     .add("variant", EncodedVariant.class, Map.class, value -> variantToMap(decodeVariant(value)))
                     .add("variant", EncodedVariant.class, List.class, value -> variantToList(decodeVariant(value)))
@@ -749,8 +749,36 @@ abstract class AbstractTrinoResultSet
     }
 
     private static Variant decodeVariant(EncodedVariant value)
+            throws SQLException
     {
-        return Variant.fromBytes(value.getMetadataBytes(), value.getValueBytes());
+        try {
+            return Variant.fromBytes(value.getMetadataBytes(), value.getValueBytes());
+        }
+        catch (IllegalArgumentException e) {
+            throw new SQLException("Invalid VARIANT value from server", e);
+        }
+    }
+
+    private static Object variantToObject(Variant variant)
+            throws SQLException
+    {
+        try {
+            return variant.toObject();
+        }
+        catch (IllegalArgumentException e) {
+            throw new SQLException("Invalid VARIANT value from server", e);
+        }
+    }
+
+    private static String variantToJson(Variant variant)
+            throws SQLException
+    {
+        try {
+            return variant.toJson();
+        }
+        catch (IllegalArgumentException e) {
+            throw new SQLException("Invalid VARIANT value from server", e);
+        }
     }
 
     private static Map<?, ?> variantToMap(Variant variant)
@@ -759,7 +787,7 @@ abstract class AbstractTrinoResultSet
         if (variant.valueType() != Variant.ValueType.OBJECT) {
             throw new SQLException("VARIANT is not an object");
         }
-        return (Map<?, ?>) variant.toObject();
+        return (Map<?, ?>) variantToObject(variant);
     }
 
     private static List<?> variantToList(Variant variant)
@@ -768,7 +796,7 @@ abstract class AbstractTrinoResultSet
         if (variant.valueType() != Variant.ValueType.ARRAY) {
             throw new SQLException("VARIANT is not an array");
         }
-        return (List<?>) variant.toObject();
+        return (List<?>) variantToObject(variant);
     }
 
     private static TrinoIntervalDayTime parseIntervalDayTime(String value)

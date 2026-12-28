@@ -305,6 +305,19 @@ public class TestVariant
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid STRING length: -1");
 
+        // TIME micros -1 and 86400000000 (24:00), both outside the day
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x44, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF}).toObject())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid TIME micros: -1");
+        assertThatThrownBy(() -> Variant.fromBytes(new byte[0], new byte[] {0x44, 0x00, 0x60, (byte) 0xD7, 0x1D, 0x14, 0x00, 0x00, 0x00}).toJson())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Invalid TIME micros: 86400000000");
+
+        // TIME micros 86399999999, the last microsecond of the day
+        Variant lastTime = Variant.fromBytes(new byte[0], new byte[] {0x44, (byte) 0xFF, 0x5F, (byte) 0xD7, 0x1D, 0x14, 0x00, 0x00, 0x00});
+        assertThat(lastTime.getLocalTime()).isEqualTo(LocalTime.of(23, 59, 59, 999_999_000));
+        assertThat(lastTime.toJson()).isEqualTo("\"23:59:59.999999\"");
+
         // dictionary size 0x7FFFFFFF with 4-byte offsets
         assertThatThrownBy(() -> Variant.fromBytes(new byte[] {(byte) 0xC1, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x7F, 0, 0, 0, 0}, new byte[] {0x00}))
                 .isInstanceOf(IllegalArgumentException.class)
