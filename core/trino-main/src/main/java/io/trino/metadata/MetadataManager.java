@@ -761,7 +761,10 @@ public final class MetadataManager
                 ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
                 metadata.streamRelationColumns(connectorSession, schemaName, relationFilter)
                         .forEachRemaining(relationColumnsMetadata -> {
-                            if (!isExternalInformationSchema(catalogHandle, relationColumnsMetadata.name().getSchemaName())) {
+                            String relationSchema = relationColumnsMetadata.name().getSchemaName();
+                            // connectors are allowed to ignore the requested schema
+                            boolean schemaMatches = schemaName.isEmpty() || schemaName.get().equals(relationSchema);
+                            if (schemaMatches && !isExternalInformationSchema(catalogHandle, relationSchema)) {
                                 // putIfAbsent to resolve any potential conflicts between system tables and regular tables
                                 tableColumns.putIfAbsent(relationColumnsMetadata.name(), tableColumnsMetadata(catalogName, relationColumnsMetadata));
                             }

@@ -15,6 +15,7 @@ package io.trino.connector.system.jdbc;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.inject.Inject;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.FullConnectorSession;
 import io.trino.Session;
@@ -53,7 +54,6 @@ import io.trino.spi.type.VarcharType;
 import java.sql.DatabaseMetaData;
 import java.sql.Types;
 import java.time.ZoneId;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -201,10 +201,11 @@ public class ColumnJdbcTable
                 })
                 .collect(toImmutableList());
 
+        // With a table predicate, avoid listing tables for every combination of catalog and requested schema.
+        Optional<List<String>> discreteSchemas = !hasTablePredicate || catalogDomain.isSingleValue() ? tryGetDiscreteSchemas(schemaDomain) : Optional.empty();
         List<CatalogSchemaName> schemas = catalogs.stream()
                 .flatMap(catalogName ->
-                        listSchemas(session, metadata, accessControl, catalogName, schemaFilter).stream()
-                                .filter(schemaName -> schemaDomain.isAll() || schemaDomain.includesNullableValue(utf8Slice(schemaName)))
+                        listCandidateSchemas(session, catalogName, schemaDomain, schemaFilter, discreteSchemas).stream()
                                 .filter(schemaName -> {
                                     if (!hasSchemaPredicate || schemaVariable == null) {
                                         return true;
@@ -298,41 +299,65 @@ public class ColumnJdbcTable
 
         Optional<String> schemaFilter = tryGetSingleVarcharValue(schemaDomain);
         Optional<String> tableFilter = tryGetSingleVarcharValue(tableDomain);
+        Optional<List<String>> discreteSchemas = catalogDomain.isSingleValue() ? tryGetDiscreteSchemas(schemaDomain) : Optional.empty();
+        // Table names are never null, so IS NOT NULL does not restrict them
+        boolean allTables = tableDomain.getValues().isAll();
 
         for (String catalog : listCatalogNames(session, metadata, accessControl, catalogDomain)) {
             if (!catalogDomain.includesNullableValue(utf8Slice(catalog))) {
                 continue;
             }
 
-            if ((schemaDomain.isAll() && tableDomain.isAll()) || schemaFilter.isPresent()) {
+            if ((schemaDomain.isAll() && allTables) || schemaFilter.isPresent()) {
                 QualifiedTablePrefix tablePrefix = tablePrefix(catalog, schemaFilter, tableFilter);
                 Map<SchemaTableName, List<ColumnMetadata>> tableColumns = listTableColumns(session, metadata, accessControl, tablePrefix);
                 addColumnsRow(table, catalog, tableColumns);
             }
             else {
-                Collection<String> schemas = listSchemas(session, metadata, accessControl, catalog, schemaFilter);
-                for (String schema : schemas) {
-                    if (!schemaDomain.includesNullableValue(utf8Slice(schema))) {
-                        continue;
-                    }
-
-                    QualifiedTablePrefix tablePrefix = tableFilter.isPresent()
-                            ? new QualifiedTablePrefix(catalog, schema, tableFilter.get())
-                            : new QualifiedTablePrefix(catalog, schema);
-                    Set<SchemaTableName> tables = listTables(session, metadata, accessControl, tablePrefix);
-                    for (SchemaTableName schemaTableName : tables) {
-                        String tableName = schemaTableName.getTableName();
-                        if (!tableDomain.includesNullableValue(utf8Slice(tableName))) {
-                            continue;
-                        }
-
-                        Map<SchemaTableName, List<ColumnMetadata>> tableColumns = listTableColumns(session, metadata, accessControl, new QualifiedTablePrefix(catalog, schema, tableName));
+                for (String schema : listCandidateSchemas(session, catalog, schemaDomain, schemaFilter, discreteSchemas)) {
+                    if (allTables || tableFilter.isPresent()) {
+                        QualifiedTablePrefix tablePrefix = tablePrefix(catalog, Optional.of(schema), tableFilter);
+                        Map<SchemaTableName, List<ColumnMetadata>> tableColumns = listTableColumns(session, metadata, accessControl, tablePrefix);
                         addColumnsRow(table, catalog, tableColumns);
+                    }
+                    else {
+                        Set<SchemaTableName> tables = listTables(session, metadata, accessControl, new QualifiedTablePrefix(catalog, schema));
+                        for (SchemaTableName schemaTableName : tables) {
+                            String tableName = schemaTableName.getTableName();
+                            if (!tableDomain.includesNullableValue(utf8Slice(tableName))) {
+                                continue;
+                            }
+
+                            Map<SchemaTableName, List<ColumnMetadata>> tableColumns = listTableColumns(session, metadata, accessControl, new QualifiedTablePrefix(catalog, schema, tableName));
+                            addColumnsRow(table, catalog, tableColumns);
+                        }
                     }
                 }
             }
         }
         return table.build().cursor();
+    }
+
+    private List<String> listCandidateSchemas(Session session, String catalog, Domain schemaDomain, Optional<String> schemaFilter, Optional<List<String>> discreteSchemas)
+    {
+        return discreteSchemas.orElseGet(() -> listSchemas(session, metadata, accessControl, catalog, schemaFilter).stream()
+                .filter(schema -> schemaDomain.isAll() || schemaDomain.includesNullableValue(utf8Slice(schema)))
+                .collect(toImmutableList()));
+    }
+
+    private static Optional<List<String>> tryGetDiscreteSchemas(Domain schemaDomain)
+    {
+        if (!schemaDomain.isNullableDiscreteSet()) {
+            return Optional.empty();
+        }
+        List<Object> values = schemaDomain.getNullableDiscreteSet().getNonNullValues();
+        if (values.size() > MAX_DOMAIN_SIZE) {
+            return Optional.empty();
+        }
+        return Optional.of(values.stream()
+                .map(value -> ((Slice) value).toStringUtf8())
+                .filter(schema -> !isImpossibleObjectName(schema))
+                .collect(toImmutableList()));
     }
 
     private static void addColumnsRow(Builder builder, String catalog, Map<SchemaTableName, List<ColumnMetadata>> columns)
