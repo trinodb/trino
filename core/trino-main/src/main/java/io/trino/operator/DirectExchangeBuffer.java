@@ -32,7 +32,10 @@ public interface DirectExchangeBuffer
 
     Slice pollPage();
 
-    void addTask(TaskId taskId);
+    /**
+     * @return true if adding the task dropped buffered pages, changing the retained size
+     */
+    boolean addTask(TaskId taskId);
 
     void addPages(TaskId taskId, List<Slice> pages);
 

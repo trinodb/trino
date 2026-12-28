@@ -188,10 +188,10 @@ public class DeduplicatingDirectExchangeBuffer
     }
 
     @Override
-    public synchronized void addTask(TaskId taskId)
+    public synchronized boolean addTask(TaskId taskId)
     {
         if (closed) {
-            return;
+            return false;
         }
 
         checkState(!noMoreTasks, "no more tasks expected");
@@ -200,9 +200,11 @@ public class DeduplicatingDirectExchangeBuffer
         if (taskId.attemptId() > maxAttemptId) {
             maxAttemptId = taskId.attemptId();
 
-            pageBuffer.removePagesForPreviousAttempts(maxAttemptId);
+            boolean pagesRemoved = pageBuffer.removePagesForPreviousAttempts(maxAttemptId);
             updateMaxRetainedSize();
+            return pagesRemoved;
         }
+        return false;
     }
 
     @Override
@@ -638,12 +640,12 @@ public class DeduplicatingDirectExchangeBuffer
             }
         }
 
-        public synchronized void removePagesForPreviousAttempts(int currentAttemptId)
+        public synchronized boolean removePagesForPreviousAttempts(int currentAttemptId)
         {
             checkState(!inputFinished, "input is finished");
 
             if (closed) {
-                return;
+                return false;
             }
 
             long removedPagesRetainedSizeInBytes = 0;
@@ -662,6 +664,7 @@ public class DeduplicatingDirectExchangeBuffer
             }
             pageBufferRetainedSizeInBytes -= removedPagesRetainedSizeInBytes;
             bufferedPageCount -= removedPagesCount;
+            return removedPagesCount > 0;
         }
 
         public synchronized OutputSource createOutputSource(Set<TaskId> selectedTasks)

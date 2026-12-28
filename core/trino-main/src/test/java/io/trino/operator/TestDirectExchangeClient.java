@@ -632,6 +632,62 @@ public class TestDirectExchangeClient
     }
 
     @Test
+    public void testDeduplicationReleasesMemoryOfPreviousAttempt()
+    {
+        DataSize maxResponseSize = DataSize.of(10, Unit.MEGABYTE);
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+
+        TaskId taskP0A0 = new TaskId(new StageId("query", 1), 0, 0);
+        TaskId taskP0A1 = new TaskId(new StageId("query", 1), 0, 1);
+        TaskId taskP0A2 = new TaskId(new StageId("query", 1), 0, 2);
+        URI locationP0A0 = URI.create("http://localhost:8080/1");
+        URI locationP0A1 = URI.create("http://localhost:8080/2");
+        URI locationP0A2 = URI.create("http://localhost:8080/3");
+        processor.addPage(locationP0A0, createSerializedPage(1));
+
+        DeduplicatingDirectExchangeBuffer buffer = new DeduplicatingDirectExchangeBuffer(
+                scheduler,
+                DataSize.of(1, Unit.KILOBYTE),
+                RetryPolicy.QUERY,
+                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                Optional.empty(),
+                new QueryId("query"),
+                Span.getInvalid(),
+                createRandomExchangeId());
+        LocalMemoryContext memoryContext = new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test");
+
+        try (DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                buffer,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, SECONDS),
+                true,
+                new TestingHttpClient(processor, scheduler),
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {})) {
+            exchangeClient.addLocation(taskP0A0, locationP0A0, "node-instance");
+            assertEventually(() -> assertThat(memoryContext.getBytes())
+                    .isPositive()
+                    .isEqualTo(buffer.getRetainedSizeInBytes()));
+
+            // a task of the next attempt makes the buffer drop the page of the first attempt
+            exchangeClient.addLocation(taskP0A1, locationP0A1, "node-instance");
+            assertThat(buffer.getRetainedSizeInBytes()).isZero();
+            assertThat(memoryContext.getBytes()).isZero();
+
+            // a location added after close must not touch the released memory context
+            exchangeClient.close();
+            memoryContext.close();
+            exchangeClient.addLocation(taskP0A2, locationP0A2, "node-instance");
+        }
+    }
+
+    @Test
     public void testTaskFailure()
             throws Exception
     {

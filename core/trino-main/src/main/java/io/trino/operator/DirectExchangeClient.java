@@ -197,7 +197,16 @@ public class DirectExchangeClient
         return pageBufferClientStatusBuilder.build();
     }
 
-    public synchronized void addLocation(TaskId taskId, URI location, String nodeInstanceId)
+    public void addLocation(TaskId taskId, URI location, String nodeInstanceId)
+    {
+        // a task of a new attempt makes the buffer drop the pages of earlier attempts
+        if (addTaskLocation(taskId, location, nodeInstanceId)) {
+            // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
+            updateRetainedMemory();
+        }
+    }
+
+    private synchronized boolean addTaskLocation(TaskId taskId, URI location, String nodeInstanceId)
     {
         requireNonNull(location, "location is null");
         requireNonNull(nodeInstanceId, "nodeInstanceId is null");
@@ -205,13 +214,13 @@ public class DirectExchangeClient
         // Ignore new locations after close
         // NOTE: this MUST happen before checking no more locations is checked
         if (closed) {
-            return;
+            return false;
         }
 
         checkArgument(!allClients.containsKey(location), "location already exist: %s", location);
 
         checkState(!noMoreLocations, "No more locations already set");
-        buffer.addTask(taskId);
+        boolean pagesDropped = buffer.addTask(taskId);
         PageBufferClient client;
         if (localTaskManager.isPresent() && localNodeInstanceId.equals(nodeInstanceId)) {
             client = new LocalPageBufferClient(
@@ -245,6 +254,7 @@ public class DirectExchangeClient
         queuedClients.add(client);
 
         scheduleRequestIfNecessary();
+        return pagesDropped;
     }
 
     public synchronized void noMoreLocations()
