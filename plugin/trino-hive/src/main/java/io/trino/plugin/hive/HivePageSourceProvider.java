@@ -122,10 +122,6 @@ public class HivePageSourceProvider
                 .map(HiveColumnHandle.class::cast)
                 .collect(toList());
 
-        boolean originalFile = hiveSplit.getAcidInfo()
-                .map(acidInfo -> !acidInfo.originalFiles().isEmpty())
-                .orElse(false);
-
         List<ColumnMapping> columnMappings = ColumnMapping.buildColumnMappings(
                 hiveSplit.getPartitionName(),
                 hiveSplit.getPartitionKeys(),
@@ -160,7 +156,6 @@ public class HivePageSourceProvider
                 hiveSplit.getBucketConversion(),
                 hiveSplit.getBucketValidation(),
                 hiveSplit.getAcidInfo(),
-                originalFile,
                 hiveTable.getTransaction(),
                 columnMappings,
                 memoryContext);
@@ -191,7 +186,6 @@ public class HivePageSourceProvider
             Optional<BucketConversion> bucketConversion,
             Optional<BucketValidation> bucketValidation,
             Optional<AcidInfo> acidInfo,
-            boolean originalFile,
             AcidTransaction transaction,
             List<ColumnMapping> columnMappings,
             MemoryContext memoryContext)
@@ -222,7 +216,6 @@ public class HivePageSourceProvider
                     effectivePredicate,
                     acidInfo,
                     tableBucketNumber,
-                    originalFile,
                     transaction,
                     memoryContext);
 

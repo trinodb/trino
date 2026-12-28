@@ -86,7 +86,6 @@ public abstract class LinePageSourceFactory
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction)
     {
         if (!lineReaderFactory.getHiveInputFormatClassNames().contains(schema.serdeProperties().get(FILE_INPUT_FORMAT)) ||

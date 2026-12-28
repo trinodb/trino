@@ -88,7 +88,6 @@ public class AvroPageSourceFactory
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction,
             MemoryContext memoryContext)
     {

@@ -186,7 +186,6 @@ public class OrcPageSourceFactory
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction,
             MemoryContext memoryContext)
     {
@@ -209,7 +208,6 @@ public class OrcPageSourceFactory
                 withSessionOrcReaderOptions(orcReaderOptions, session),
                 acidInfo,
                 bucketNumber,
-                originalFile,
                 transaction,
                 stats,
                 memoryContext));
@@ -230,7 +228,6 @@ public class OrcPageSourceFactory
             OrcReaderOptions options,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction,
             FileFormatDataSourceStats stats,
             MemoryContext memoryContext)
@@ -263,7 +260,8 @@ public class OrcPageSourceFactory
                 return new EmptyPageSource();
             }
             OrcReader reader = optionalOrcReader.get();
-            if (!originalFile && acidInfo.isPresent() && !acidInfo.get().orcAcidVersionValidated()) {
+            boolean originalFilesPresent = acidInfo.isPresent() && acidInfo.get().hasOriginalFiles();
+            if (!originalFilesPresent && acidInfo.isPresent() && !acidInfo.get().orcAcidVersionValidated()) {
                 validateOrcAcidVersion(path, reader);
             }
 
@@ -272,7 +270,6 @@ public class OrcPageSourceFactory
             List<Type> fileReadTypes = new ArrayList<>();
             List<OrcReader.ProjectedLayout> fileReadLayouts = new ArrayList<>();
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
-            boolean originalFilesPresent = acidInfo.isPresent() && hasOriginalFiles(acidInfo.get());
             if (isFullAcid && !originalFilesPresent) {
                 verifyAcidSchema(reader, path);
                 Map<String, OrcColumn> acidColumnsByName = uniqueIndex(fileColumns, orcColumn -> orcColumn.getColumnName().toLowerCase(ENGLISH));
@@ -404,7 +401,7 @@ public class OrcPageSourceFactory
             }
 
             Optional<Long> originalFileRowId = acidInfo
-                    .filter(OrcPageSourceFactory::hasOriginalFiles)
+                    .filter(AcidInfo::hasOriginalFiles)
                     // TODO reduce number of file footer accesses. Currently this is quadratic to the number of original files.
                     .map(_ -> OriginalFilesUtils.getPrecedingRowCount(
                             acidInfo.get().originalFiles(),
@@ -416,7 +413,7 @@ public class OrcPageSourceFactory
 
             boolean appendRowNumberColumn = false;
             if (transaction.isMerge()) {
-                if (originalFile) {
+                if (originalFilesPresent) {
                     transforms.transform(new MergedRowAdaptationWithOriginalFiles(originalFileRowId.orElse(0L), bucketNumber.orElse(0)));
                     appendRowNumberColumn = true;
                 }
@@ -548,11 +545,6 @@ public class OrcPageSourceFactory
             builder.add(column);
         }
         return builder.build();
-    }
-
-    private static boolean hasOriginalFiles(AcidInfo acidInfo)
-    {
-        return !acidInfo.originalFiles().isEmpty();
     }
 
     private static void verifyFileHasColumnNames(List<OrcColumn> columns, Location path)

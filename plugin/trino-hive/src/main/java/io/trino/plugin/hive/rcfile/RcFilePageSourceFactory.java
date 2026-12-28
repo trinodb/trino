@@ -91,7 +91,6 @@ public class RcFilePageSourceFactory
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction)
     {
         ColumnEncodingFactory columnEncodingFactory;

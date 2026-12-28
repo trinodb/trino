@@ -198,7 +198,6 @@ class TestOrcPredicates
                         Optional.empty(),
                         Optional.empty(),
                         Optional.empty(),
-                        false,
                         NO_ACID_TRANSACTION,
                         columnMappings,
                         MemoryContext.NO_LIMIT)

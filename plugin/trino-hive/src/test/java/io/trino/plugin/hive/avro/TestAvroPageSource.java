@@ -85,7 +85,6 @@ final class TestAvroPageSource
                         TupleDomain.all(),
                         Optional.empty(),
                         OptionalInt.empty(),
-                        false,
                         NO_ACID_TRANSACTION,
                         reportedBytes::set)
                 .orElseThrow();

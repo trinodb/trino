@@ -72,7 +72,6 @@ public class EsriPageSourceFactory
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
             OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction)
     {
         EsriDeserializer.Format format;
