@@ -4547,7 +4547,9 @@ public class IcebergMetadata
                 // and there are no other foreign sources
                 && !hasForeignSourceTables
                 // and the source table's fromSnapshot is available in the MV snapshot summary
-                && dependencies.isPresent() && !dependencies.get().equals(UNKNOWN_SNAPSHOT_TOKEN);
+                && dependencies.isPresent()
+                && !dependencies.get().isEmpty()
+                && !dependencies.get().equals(UNKNOWN_SNAPSHOT_TOKEN);
 
         if (shouldUseIncremental) {
             Map<String, String> sourceTableToSnapshot = MAP_SPLITTER.split(dependencies.get());
@@ -4557,7 +4559,10 @@ public class IcebergMetadata
             IcebergTableHandle handle = (IcebergTableHandle) getOnlyElement(sourceTableHandles);
             SchemaTableName sourceSchemaTable = new SchemaTableName(schemaTable[0], schemaTable[1]);
             checkState(sourceSchemaTable.equals(handle.getSchemaTableName()), "Source table name %s doesn't match handle table name %s", sourceSchemaTable, handle.getSchemaTableName());
-            fromSnapshotForRefresh = OptionalLong.of(Long.parseLong(sourceTable.getValue()));
+            // An empty recorded snapshot ID or a base table with no current snapshot forces a full refresh
+            if (!sourceTable.getValue().isEmpty() && handle.getSnapshotId().isPresent()) {
+                fromSnapshotForRefresh = OptionalLong.of(Long.parseLong(sourceTable.getValue()));
+            }
         }
 
         return newWritableTableHandle(table.getSchemaTableName(), icebergTable);
@@ -4917,6 +4922,10 @@ public class IcebergMetadata
                     .orElse(new UnknownTableChange());
         }
 
+        if (currentSnapshot == null) {
+            // Base table had a snapshot at refresh time and has since lost it
+            return new UnknownTableChange();
+        }
         if (snapshotAtRefresh.orElseThrow() == currentSnapshot.snapshotId()) {
             return new NoTableChange();
         }
