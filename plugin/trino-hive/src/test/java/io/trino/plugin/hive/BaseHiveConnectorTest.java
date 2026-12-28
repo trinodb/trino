@@ -171,6 +171,7 @@ import static io.trino.plugin.hive.HiveTableProperties.BUCKET_COUNT_PROPERTY;
 import static io.trino.plugin.hive.HiveTableProperties.PARTITIONED_BY_PROPERTY;
 import static io.trino.plugin.hive.HiveTableProperties.STORAGE_FORMAT_PROPERTY;
 import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
+import static io.trino.plugin.hive.TestingHiveUtils.writeFile;
 import static io.trino.plugin.hive.ViewReaderUtil.PRESTO_VIEW_FLAG;
 import static io.trino.plugin.hive.util.HiveTypeTranslator.toHiveType;
 import static io.trino.plugin.hive.util.HiveTypeUtil.getTypeDescriptor;
@@ -8022,23 +8023,7 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_create_avro_table_with_schema_url" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
-        String schema =
-                """
-                {
-                    "namespace": "io.trino.test",
-                    "name": "camelCase",
-                    "type": "record",
-                    "fields": [
-                       { "name":"stringCol", "type":"string" },
-                       { "name":"a", "type":"int" }
-                    ]
-                }\
-                """;
-        Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        Location schemaFile = writeCamelCaseAvroSchema(fileSystem, tempDir);
 
         String createTableSql = getAvroCreateTableSql(tableName, schemaFile);
         String expectedShowCreateTable = getAvroCreateTableSql(tableName, schemaFile);
@@ -8062,23 +8047,7 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_create_avro_table_with_camelcase_schema_url_" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
-        String schema =
-                """
-                {
-                    "namespace": "io.trino.test",
-                    "name": "camelCase",
-                    "type": "record",
-                    "fields": [
-                       { "name":"stringCol", "type":"string" },
-                       { "name":"a", "type":"int" }
-                    ]
-                }\
-                """;
-        Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        Location schemaFile = writeCamelCaseAvroSchema(fileSystem, tempDir);
 
         String createTableSql = format(
                 """
@@ -8107,6 +8076,26 @@ public abstract class BaseHiveConnectorTest
         }
     }
 
+    private static Location writeCamelCaseAvroSchema(TrinoFileSystem fileSystem, Location tempDir)
+            throws IOException
+    {
+        String schema =
+                """
+                {
+                    "namespace": "io.trino.test",
+                    "name": "camelCase",
+                    "type": "record",
+                    "fields": [
+                       { "name":"stringCol", "type":"string" },
+                       { "name":"a", "type":"int" }
+                    ]
+                }\
+                """;
+        Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
+        writeFile(fileSystem, schemaFile, schema);
+        return schemaFile;
+    }
+
     @Test
     public void testCreateAvroTableWithNestedCamelCaseFieldSchema()
             throws Exception
@@ -8114,7 +8103,6 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_create_avro_table_with_nested_camelcase_schema_url_" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
         String schema =
                 """
                 {
@@ -8138,9 +8126,7 @@ public abstract class BaseHiveConnectorTest
                 }
                 """;
         Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        writeFile(fileSystem, schemaFile, schema);
 
         String createTableSql = format(
                 """
@@ -8181,7 +8167,6 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_alter_avro_table_with_schema_url" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
         String schema =
                 """
                 {
@@ -8194,9 +8179,7 @@ public abstract class BaseHiveConnectorTest
                 }\
                 """;
         Location schemaFile = tempDir.appendPath("avro_single_column.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        writeFile(fileSystem, schemaFile, schema);
 
         assertUpdate(getAvroCreateTableSql(tableName, schemaFile));
 
@@ -8352,47 +8335,29 @@ public abstract class BaseHiveConnectorTest
     public void testCreateTableWithCompressionCodec()
     {
         for (HiveCompressionCodec compressionCodec : HiveCompressionCodec.values()) {
-            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithCompressionCodec(session, hiveStorageFormat, compressionCodec));
+            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithCompressionCodec(session, hiveStorageFormat, compressionCodec, false));
         }
-    }
-
-    private void testCreateTableWithCompressionCodec(Session baseSession, HiveStorageFormat storageFormat, HiveCompressionCodec compressionCodec)
-    {
-        Session session = Session.builder(baseSession)
-                .setCatalogSessionProperty(baseSession.getCatalog().orElseThrow(), "compression_codec", compressionCodec.name())
-                .build();
-        String tableName = "test_table_with_compression_" + compressionCodec + randomNameSuffix();
-        String createTableSql = format("CREATE TABLE %s WITH (format = '%s') AS TABLE tpch.tiny.nation", tableName, storageFormat);
-        // TODO (https://github.com/trinodb/trino/issues/9142) Support LZ4 compression with native Parquet writer
-        boolean unsupported = (storageFormat == HiveStorageFormat.PARQUET || storageFormat == HiveStorageFormat.AVRO) && compressionCodec == HiveCompressionCodec.LZ4;
-        if (unsupported) {
-            assertQueryFails(session, createTableSql, "Compression codec " + compressionCodec + " not supported for " + storageFormat.humanName());
-            return;
-        }
-        assertUpdate(session, createTableSql, 25);
-        assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation");
-        assertQuery("SELECT count(*) FROM " + tableName, "VALUES 25");
-        assertUpdate("DROP TABLE " + tableName);
     }
 
     /**
-     * Like {@link #testCreateTableWithCompressionCodec}, but for table with empty buckets. Empty buckets have separate write code path.
+     * Like {@link #testCreateTableWithCompressionCodec()}, but for bucketed writes with each codec.
      */
     @Test
     public void testCreateTableWithEmptyBucketsAndCompressionCodec()
     {
         for (HiveCompressionCodec compressionCodec : HiveCompressionCodec.values()) {
-            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithEmptyBucketsAndCompressionCodec(session, hiveStorageFormat, compressionCodec));
+            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithCompressionCodec(session, hiveStorageFormat, compressionCodec, true));
         }
     }
 
-    private void testCreateTableWithEmptyBucketsAndCompressionCodec(Session baseSession, HiveStorageFormat storageFormat, HiveCompressionCodec compressionCodec)
+    private void testCreateTableWithCompressionCodec(Session baseSession, HiveStorageFormat storageFormat, HiveCompressionCodec compressionCodec, boolean bucketed)
     {
         Session session = Session.builder(baseSession)
                 .setCatalogSessionProperty(baseSession.getCatalog().orElseThrow(), "compression_codec", compressionCodec.name())
                 .build();
-        String tableName = "test_table_bucket_with_compression_" + compressionCodec + randomNameSuffix();
-        String createTableSql = format("CREATE TABLE %s WITH (format = '%s', bucketed_by = ARRAY['regionkey'], bucket_count = 7) AS TABLE tpch.tiny.nation", tableName, storageFormat);
+        String tableName = (bucketed ? "test_table_bucket_with_compression_" : "test_table_with_compression_") + compressionCodec + randomNameSuffix();
+        String bucketProperties = bucketed ? ", bucketed_by = ARRAY['regionkey'], bucket_count = 7" : "";
+        String createTableSql = format("CREATE TABLE %s WITH (format = '%s'%s) AS TABLE tpch.tiny.nation", tableName, storageFormat, bucketProperties);
         // TODO (https://github.com/trinodb/trino/issues/9142) Support LZ4 compression with native Parquet writer
         boolean unsupported = (storageFormat == HiveStorageFormat.PARQUET || storageFormat == HiveStorageFormat.AVRO) && compressionCodec == HiveCompressionCodec.LZ4;
         if (unsupported) {
