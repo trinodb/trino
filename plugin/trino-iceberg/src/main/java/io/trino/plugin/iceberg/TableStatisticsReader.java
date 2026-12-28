@@ -64,7 +64,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Throwables.throwIfUnchecked;
-import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
@@ -258,7 +257,7 @@ public final class TableStatisticsReader
                 double nonNullCount = recordCount - requireNonNullElse(nullCount, 0L);
                 columnBuilder.setDataSize(Estimate.of(fixedType.length() * nonNullCount));
             }
-            else if (summary.columnSizes() != null) {
+            else {
                 Long columnSize = summary.columnSizes().get(fieldId);
                 if (columnSize != null) {
                     // columnSize is the size on disk and Trino column stats is size in memory.
@@ -417,11 +416,8 @@ public final class TableStatisticsReader
                     // Snapshot referenced by `previous` is expired from table history
                     return null;
                 }
-                if (snapshot.parentId() == null) {
-                    // Snapshot referenced by `previous` had no parent.
-                    return null;
-                }
-                return verifyNotNull(snapshot.parentId(), "snapshot.parentId()");
+                // Returns null when the snapshot has no parent
+                return snapshot.parentId();
             }
         };
     }
