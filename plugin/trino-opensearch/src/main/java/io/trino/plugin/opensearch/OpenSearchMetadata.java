@@ -13,12 +13,15 @@
  */
 package io.trino.plugin.opensearch;
 
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
+import io.trino.cache.NonEvictableCache;
 import io.trino.plugin.base.expression.ConnectorExpressions;
 import io.trino.plugin.base.projection.ApplyProjectionUtil;
 import io.trino.plugin.opensearch.client.IndexMetadata;
@@ -56,10 +59,12 @@ import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.ProjectionApplicationResult;
+import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.TableColumnsMetadata;
 import io.trino.spi.connector.TableFunctionApplicationResult;
+import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
@@ -83,7 +88,6 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
-import org.opensearch.client.ResponseException;
 
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -94,18 +98,21 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
-import static com.google.common.collect.Iterators.singletonIterator;
 import static io.airlift.slice.SliceUtf8.getCodePointAt;
 import static io.airlift.slice.SliceUtf8.lengthOfCodePoint;
+import static io.trino.cache.CacheUtils.uncheckedCacheGet;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.extractSupportedProjectedColumns;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.replaceWithNewVariables;
 import static io.trino.plugin.opensearch.OpenSearchErrorCode.OPENSEARCH_INVALID_METADATA;
@@ -135,8 +142,10 @@ public class OpenSearchMetadata
 {
     private static final Logger log = Logger.get(OpenSearchMetadata.class);
 
+    private static final int INDEX_METADATA_CACHE_MAX_SIZE = 1_000;
+
     private static final String PASSTHROUGH_QUERY_RESULT_COLUMN_NAME = "result";
-    private static final ColumnMetadata PASSTHROUGH_QUERY_RESULT_COLUMN_METADATA = ColumnMetadata.builder()
+    public static final ColumnMetadata PASSTHROUGH_QUERY_RESULT_COLUMN_METADATA = ColumnMetadata.builder()
             .setName(PASSTHROUGH_QUERY_RESULT_COLUMN_NAME)
             .setType(VARCHAR)
             .setNullable(true)
@@ -159,6 +168,8 @@ public class OpenSearchMetadata
     private final Type ipAddressType;
     private final OpenSearchClient client;
     private final String schemaName;
+    private final NonEvictableCache<String, Optional<IndexMetadata>> indexMetadataCache = buildNonEvictableCache(
+            CacheBuilder.newBuilder().maximumSize(INDEX_METADATA_CACHE_MAX_SIZE));
 
     @Inject
     public OpenSearchMetadata(TypeManager typeManager, OpenSearchClient client, OpenSearchConfig config)
@@ -184,7 +195,8 @@ public class OpenSearchMetadata
         requireNonNull(tableName, "tableName is null");
 
         if (tableName.getSchemaName().equals(schemaName)) {
-            if (client.indexExists(tableName.getTableName()) && !client.getIndexMetadata(tableName.getTableName()).schema().fields().isEmpty()) {
+            Optional<IndexMetadata> metadata = getIndexMetadata(tableName.getTableName());
+            if (metadata.isPresent() && !metadata.get().schema().fields().isEmpty()) {
                 return new OpenSearchTableHandle(OpenSearchTableHandle.Type.SCAN, schemaName, tableName.getTableName(), Optional.empty());
             }
         }
@@ -207,21 +219,35 @@ public class OpenSearchMetadata
 
     private ConnectorTableMetadata getTableMetadata(String schemaName, String tableName)
     {
-        InternalTableMetadata internalTableMetadata = makeInternalTableMetadata(schemaName, tableName);
+        InternalTableMetadata internalTableMetadata = makeInternalTableMetadata(schemaName, tableName)
+                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(schemaName, tableName)));
         return new ConnectorTableMetadata(new SchemaTableName(schemaName, tableName), internalTableMetadata.columnMetadata());
     }
 
     private InternalTableMetadata makeInternalTableMetadata(ConnectorTableHandle table)
     {
         OpenSearchTableHandle handle = (OpenSearchTableHandle) table;
-        return makeInternalTableMetadata(handle.schema(), handle.index());
+        return makeInternalTableMetadata(handle.schema(), handle.index())
+                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(handle.schema(), handle.index())));
     }
 
-    private InternalTableMetadata makeInternalTableMetadata(String schema, String tableName)
+    private Optional<InternalTableMetadata> makeInternalTableMetadata(String schema, String tableName)
     {
-        IndexMetadata metadata = client.getIndexMetadata(tableName);
-        List<IndexMetadata.Field> fields = getColumnFields(metadata);
-        return new InternalTableMetadata(new SchemaTableName(schema, tableName), makeColumnMetadata(fields), makeColumnHandles(fields));
+        return getIndexMetadata(tableName).map(metadata -> {
+            List<IndexMetadata.Field> fields = getColumnFields(metadata);
+            return new InternalTableMetadata(new SchemaTableName(schema, tableName), makeColumnMetadata(fields), makeColumnHandles(fields));
+        });
+    }
+
+    private Optional<IndexMetadata> getIndexMetadata(String tableName)
+    {
+        try {
+            return uncheckedCacheGet(indexMetadataCache, tableName, () -> client.getIndexMetadataIfExists(tableName));
+        }
+        catch (UncheckedExecutionException e) {
+            throwIfUnchecked(e.getCause());
+            throw e;
+        }
     }
 
     private List<IndexMetadata.Field> getColumnFields(IndexMetadata metadata)
@@ -419,36 +445,38 @@ public class OpenSearchMetadata
     @Override
     public Map<SchemaTableName, List<ColumnMetadata>> listTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
     {
-        throw new UnsupportedOperationException("The deprecated listTableColumns is not supported because streamTableColumns is implemented instead");
+        throw new UnsupportedOperationException("The deprecated listTableColumns is not supported because streamRelationColumns is implemented instead");
     }
 
-    @SuppressWarnings("deprecation") // TODO Implement streamRelationColumns method
+    @SuppressWarnings("deprecation")
     @Override
     public Iterator<TableColumnsMetadata> streamTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
     {
-        if (prefix.getSchema().isPresent() && !prefix.getSchema().get().equals(schemaName)) {
+        throw new UnsupportedOperationException("The deprecated streamTableColumns is not supported because streamRelationColumns is implemented instead");
+    }
+
+    @Override
+    public Iterator<RelationColumnsMetadata> streamRelationColumns(
+            ConnectorSession session,
+            Optional<String> schemaName,
+            UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        if (schemaName.isPresent() && !schemaName.get().equals(this.schemaName)) {
             return emptyIterator();
         }
 
-        if (prefix.getSchema().isPresent() && prefix.getTable().isPresent()) {
-            ConnectorTableMetadata metadata = getTableMetadata(prefix.getSchema().get(), prefix.getTable().get());
-            return singletonIterator(TableColumnsMetadata.forTable(metadata.getTable(), metadata.getColumns()));
-        }
-
-        return listTables(session, prefix.getSchema()).stream()
+        Set<SchemaTableName> tables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        return tables.stream()
                 .flatMap(name -> {
                     try {
-                        ConnectorTableMetadata tableMetadata = getTableMetadata(name.getSchemaName(), name.getTableName());
-                        return Stream.of(TableColumnsMetadata.forTable(tableMetadata.getTable(), tableMetadata.getColumns()));
+                        return makeInternalTableMetadata(name.getSchemaName(), name.getTableName())
+                                .map(tableMetadata -> RelationColumnsMetadata.forTable(tableMetadata.tableName(), tableMetadata.columnMetadata()))
+                                .stream();
                     }
                     catch (TrinoException e) {
-                        // this may happen when table is being deleted concurrently
-                        if (e.getCause() instanceof ResponseException cause && cause.getResponse().getStatusLine().getStatusCode() == 404) {
-                            return Stream.empty();
-                        }
                         // this may happen when table contains unsupported types
                         if (e.getErrorCode().equals(OPENSEARCH_INVALID_METADATA.toErrorCode())) {
-                            log.warn(e, "Failed to parse metadata of table %s during streaming table columns for %s", name, prefix);
+                            log.warn(e, "Failed to parse metadata of table %s during streaming relation columns", name);
                             return Stream.empty();
                         }
                         throw e;
@@ -543,14 +571,14 @@ public class OpenSearchMetadata
                         escape = Optional.of((Slice) ((Constant) arguments.get(2)).getValue());
                     }
 
-                    if (!newRegexes.containsKey(columnName) && pattern instanceof Slice slice) {
-                        IndexMetadata metadata = client.getIndexMetadata(handle.index());
-                        if (metadata.schema()
-                                .fields().stream()
-                                .anyMatch(field -> columnName.equals(field.name()) && field.type() instanceof PrimitiveType && "keyword".equals(((PrimitiveType) field.type()).name()))) {
-                            newRegexes.put(columnName, likeToRegexp(slice, escape));
-                            continue;
-                        }
+                    if (!newRegexes.containsKey(columnName)
+                            && pattern instanceof Slice slice
+                            && column.path().size() == 1
+                            && column.supportsPredicates()
+                            && column.opensearchType() instanceof PrimitiveType primitiveType
+                            && "keyword".equals(primitiveType.name())) {
+                        newRegexes.put(columnName, likeToRegexp(slice, escape));
+                        continue;
                     }
                 }
             }

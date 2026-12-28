@@ -35,7 +35,7 @@ public class OpenSearchConnectorModule
     protected void setup(Binder binder)
     {
         binder.bind(OpenSearchConnector.class).in(Scopes.SINGLETON);
-        binder.bind(OpenSearchMetadata.class).in(Scopes.SINGLETON);
+        binder.bind(OpenSearchMetadata.class);
         binder.bind(OpenSearchSplitManager.class).in(Scopes.SINGLETON);
         binder.bind(OpenSearchPageSourceProvider.class).in(Scopes.SINGLETON);
         binder.bind(OpenSearchClient.class).in(Scopes.SINGLETON);

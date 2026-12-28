@@ -15,18 +15,14 @@ package io.trino.plugin.opensearch.ptf;
 
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import com.google.inject.Provider;
 import io.airlift.slice.Slice;
-import io.trino.plugin.opensearch.OpenSearchColumnHandle;
-import io.trino.plugin.opensearch.OpenSearchMetadata;
 import io.trino.plugin.opensearch.OpenSearchTableHandle;
-import io.trino.spi.connector.ColumnHandle;
-import io.trino.spi.connector.ColumnSchema;
 import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableHandle;
-import io.trino.spi.connector.ConnectorTableSchema;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.function.table.AbstractConnectorTableFunction;
 import io.trino.spi.function.table.Argument;
@@ -41,11 +37,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.plugin.opensearch.OpenSearchMetadata.PASSTHROUGH_QUERY_RESULT_COLUMN_METADATA;
 import static io.trino.spi.function.table.ReturnTypeSpecification.GenericTable.GENERIC_TABLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Objects.requireNonNull;
-import static java.util.stream.Collectors.toList;
 
 public class RawQuery
         implements Provider<ConnectorTableFunction>
@@ -53,26 +48,19 @@ public class RawQuery
     public static final String SCHEMA_NAME = "system";
     public static final String NAME = "raw_query";
 
-    private final OpenSearchMetadata metadata;
-
     @Inject
-    public RawQuery(OpenSearchMetadata metadata)
-    {
-        this.metadata = requireNonNull(metadata, "metadata is null");
-    }
+    public RawQuery() {}
 
     @Override
     public ConnectorTableFunction get()
     {
-        return new RawQueryFunction(metadata);
+        return new RawQueryFunction();
     }
 
     public static class RawQueryFunction
             extends AbstractConnectorTableFunction
     {
-        private final OpenSearchMetadata metadata;
-
-        public RawQueryFunction(OpenSearchMetadata metadata)
+        public RawQueryFunction()
         {
             super(SCHEMA_NAME,
                     NAME,
@@ -91,7 +79,6 @@ public class RawQuery
                                     .build()),
                     GENERIC_TABLE,
                     "");
-            this.metadata = requireNonNull(metadata, "metadata is null");
         }
 
         @Override
@@ -106,17 +93,9 @@ public class RawQuery
             String query = ((Slice) ((ScalarArgument) arguments.get("QUERY")).getValue()).toStringUtf8();
 
             OpenSearchTableHandle tableHandle = new OpenSearchTableHandle(OpenSearchTableHandle.Type.QUERY, schema, index, Optional.of(query));
-            ConnectorTableSchema tableSchema = metadata.getTableSchema(session, tableHandle);
-            Map<String, ColumnHandle> columnsByName = metadata.getColumnHandles(session, tableHandle);
-            List<ColumnHandle> columns = tableSchema.getColumns().stream()
-                    .map(ColumnSchema::getName)
-                    .map(columnsByName::get)
-                    .collect(toImmutableList());
-
-            Descriptor returnedType = new Descriptor(columns.stream()
-                    .map(OpenSearchColumnHandle.class::cast)
-                    .map(column -> new Descriptor.Field(column.name(), Optional.of(column.type())))
-                    .collect(toList()));
+            Descriptor returnedType = new Descriptor(ImmutableList.of(new Descriptor.Field(
+                    PASSTHROUGH_QUERY_RESULT_COLUMN_METADATA.getName(),
+                    Optional.of(PASSTHROUGH_QUERY_RESULT_COLUMN_METADATA.getType()))));
 
             RawQueryFunctionHandle handle = new RawQueryFunctionHandle(tableHandle);
 

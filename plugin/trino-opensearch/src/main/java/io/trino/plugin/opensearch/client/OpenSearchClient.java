@@ -79,6 +79,7 @@ import java.net.URISyntaxException;
 import java.security.GeneralSecurityException;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -381,27 +382,6 @@ public class OpenSearchClient
         return left.isPrimary() ? 1 : -1;
     }
 
-    public boolean indexExists(String index)
-    {
-        String path = format("/%s/_mappings", index);
-
-        try {
-            Response response = client.getLowLevelClient()
-                    .performRequest("GET", path);
-
-            return response.getStatusLine().getStatusCode() == 200;
-        }
-        catch (ResponseException e) {
-            if (e.getResponse().getStatusLine().getStatusCode() == 404) {
-                return false;
-            }
-            throw new TrinoException(OPENSEARCH_CONNECTION_ERROR, e);
-        }
-        catch (IOException e) {
-            throw new TrinoException(OPENSEARCH_CONNECTION_ERROR, e);
-        }
-    }
-
     public List<String> getIndexes()
     {
         return doRequest("/_cat/indices?h=index,docs.count,docs.deleted&format=json&s=index:asc", body -> {
@@ -416,15 +396,14 @@ public class OpenSearchClient
                     if (docsCount == 0 && deletedDocsCount == 0) {
                         try {
                             // without documents, the index won't have any dynamic mappings, but maybe there are some explicit ones
-                            if (getIndexMetadata(index).schema().fields().isEmpty()) {
+                            if (getIndexMetadataIfExists(index)
+                                    .map(metadata -> metadata.schema().fields().isEmpty())
+                                    .orElse(true)) {
                                 continue;
                             }
                         }
                         catch (TrinoException e) {
                             if (e.getErrorCode().equals(OPENSEARCH_INVALID_METADATA.toErrorCode())) {
-                                continue;
-                            }
-                            if (e.getCause() instanceof ResponseException cause && cause.getResponse().getStatusLine().getStatusCode() == 404) {
                                 continue;
                             }
                             throw e;
@@ -462,46 +441,69 @@ public class OpenSearchClient
         });
     }
 
-    public IndexMetadata getIndexMetadata(String index)
+    public Optional<IndexMetadata> getIndexMetadataIfExists(String index)
     {
         String path = format("/%s/_mappings", index);
 
-        return doRequest(path, body -> {
-            try {
-                JsonNode mappings = JSON_MAPPER.readTree(body)
-                        .iterator()
-                        .next()
-                        .get("mappings");
+        Response response;
+        try {
+            response = client.getLowLevelClient()
+                    .performRequest("GET", path);
+        }
+        catch (ResponseException e) {
+            if (e.getResponse().getStatusLine().getStatusCode() == 404) {
+                return Optional.empty();
+            }
+            throw new TrinoException(OPENSEARCH_CONNECTION_ERROR, e);
+        }
+        catch (IOException e) {
+            throw new TrinoException(OPENSEARCH_CONNECTION_ERROR, e);
+        }
 
-                if (!mappings.iterator().hasNext()) {
-                    return new IndexMetadata(new IndexMetadata.ObjectType(ImmutableList.of()));
-                }
+        if (response.getStatusLine().getStatusCode() == 404) {
+            return Optional.empty();
+        }
+
+        HttpEntity entity = response.getEntity();
+        if (entity == null) {
+            return Optional.empty();
+        }
+
+        try (InputStream body = entity.getContent()) {
+            Iterator<JsonNode> rootIterator = JSON_MAPPER.readTree(body).iterator();
+            if (!rootIterator.hasNext()) {
+                return Optional.empty();
+            }
+
+            JsonNode mappings = rootIterator.next().get("mappings");
+            if (mappings == null || !mappings.iterator().hasNext()) {
+                return Optional.of(new IndexMetadata(new IndexMetadata.ObjectType(ImmutableList.of())));
+            }
+            if (!mappings.has("properties")) {
+                // Older versions of OpenSearch supported multiple "type" mappings
+                // for a given index. Newer versions support only one and don't
+                // expose it in the document. Here we skip it if it's present.
+                mappings = mappings.iterator().next();
+
                 if (!mappings.has("properties")) {
-                    // Older versions of OpenSearch supported multiple "type" mappings
-                    // for a given index. Newer versions support only one and don't
-                    // expose it in the document. Here we skip it if it's present.
-                    mappings = mappings.iterator().next();
-
-                    if (!mappings.has("properties")) {
-                        return new IndexMetadata(new IndexMetadata.ObjectType(ImmutableList.of()));
-                    }
+                    return Optional.of(new IndexMetadata(new IndexMetadata.ObjectType(ImmutableList.of())));
                 }
-
-                JsonNode metaNode = nullSafeNode(mappings, "_meta");
-
-                JsonNode metaProperties = nullSafeNode(metaNode, "trino");
-
-                // stay backwards compatible with _meta.presto namespace for meta properties for some releases
-                if (metaProperties.isNull()) {
-                    metaProperties = nullSafeNode(metaNode, "presto");
-                }
-
-                return new IndexMetadata(parseType(mappings.get("properties"), metaProperties));
             }
-            catch (JacksonException e) {
-                throw new TrinoException(OPENSEARCH_INVALID_RESPONSE, e);
+
+            JsonNode metaNode = nullSafeNode(mappings, "_meta");
+
+            JsonNode metaProperties = nullSafeNode(metaNode, "trino");
+
+            // stay backwards compatible with _meta.presto namespace for meta properties for some releases
+            if (metaProperties.isNull()) {
+                metaProperties = nullSafeNode(metaNode, "presto");
             }
-        });
+
+            return Optional.of(new IndexMetadata(parseType(mappings.get("properties"), metaProperties)));
+        }
+        catch (IOException | JacksonException e) {
+            throw new TrinoException(OPENSEARCH_INVALID_RESPONSE, e);
+        }
     }
 
     private IndexMetadata.ObjectType parseType(JsonNode properties, JsonNode metaProperties)
