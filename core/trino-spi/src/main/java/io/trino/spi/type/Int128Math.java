@@ -788,6 +788,14 @@ public final class Int128Math
         }
 
         if (shift == 0) {
+            result[offset] = high;
+            result[offset + 1] = low;
+            return;
+        }
+
+        if (shift >= 128) {
+            result[offset] = 0;
+            result[offset + 1] = 0;
             return;
         }
 
@@ -797,6 +805,12 @@ public final class Int128Math
 
             low = (high << 1 << (63 - shift)) | (low >>> shift);
             high = high >> shift;
+        }
+        else if (shift == 64) {
+            needsRounding = roundUp && low < 0;
+
+            low = high;
+            high = 0;
         }
         else {
             needsRounding = roundUp && (high & (1L << (shift - 64 - 1))) != 0;
