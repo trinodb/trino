@@ -29,6 +29,7 @@ import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
+import io.trino.filesystem.TrinoInputStream;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.encryption.EncryptionEnforcingFileSystem;
 import io.trino.filesystem.encryption.EncryptionKey;
@@ -274,6 +275,119 @@ public abstract class AbstractTestGcsFileSystem
             assertThatThrownBy(() -> input.readTail(buffer, 0, 1))
                     .isInstanceOf(FileNotFoundException.class);
         }
+    }
+
+    @Test
+    void testInputStreamReadsSendOneRequest()
+            throws IOException
+    {
+        Location location = getRootLocation().appendPath("stream-reads");
+        getFileSystem().newOutputFile(location).createOrOverwrite("0123456789".getBytes(UTF_8));
+
+        requests.set(0);
+        try (TrinoInputStream stream = getFileSystem().newInputFile(location).newStream()) {
+            assertThat(stream.skip(0)).isEqualTo(0);
+            assertThat(requests.get()).isEqualTo(0);
+            assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("0123456789");
+            stream.seek(10);
+            assertThat(stream.skip(10)).isEqualTo(0);
+        }
+        assertThat(requests.get()).isEqualTo(1);
+
+        requests.set(0);
+        try (TrinoInputStream stream = getFileSystem().newInputFile(location, 10).newStream()) {
+            assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("0123456789");
+        }
+        assertThat(requests.get()).isEqualTo(1);
+
+        requests.set(0);
+        try (TrinoInputStream stream = getFileSystem().newInputFile(location, 4).newStream()) {
+            assertThat(stream.read(new byte[4], 0, 0)).isEqualTo(0);
+            assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("0123");
+        }
+        assertThat(requests.get()).isEqualTo(1);
+
+        requests.set(0);
+        try (TrinoInputStream stream = getFileSystem().newInputFile(location, 10).newStream()) {
+            stream.seek(4);
+            assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("456789");
+            assertThatThrownBy(() -> stream.seek(11))
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining(location.toString());
+        }
+        assertThat(requests.get()).isEqualTo(1);
+
+        requests.set(0);
+        try (TrinoInputStream stream = getFileSystem().newInputFile(location).newStream()) {
+            stream.seek(0);
+            assertThat(stream.skip(0)).isEqualTo(0);
+            assertThat(requests.get()).isEqualTo(0);
+            stream.seek(4);
+            assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("456789");
+        }
+        assertThat(requests.get()).isEqualTo(2);
+
+        requests.set(0);
+        try (TrinoInputStream stream = getFileSystem().newInputFile(location).newStream()) {
+            assertThat(stream.skip(4)).isEqualTo(4);
+            assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("456789");
+        }
+        assertThat(requests.get()).isEqualTo(2);
+
+        requests.set(0);
+        try (TrinoInputStream stream = getFileSystem().newInputFile(location).newStream()) {
+            stream.skipNBytes(4);
+            assertThat(new String(stream.readAllBytes(), UTF_8)).isEqualTo("456789");
+        }
+        assertThat(requests.get()).isEqualTo(2);
+
+        Location emptyLocation = getRootLocation().appendPath("empty-stream-reads");
+        getFileSystem().newOutputFile(emptyLocation).createOrOverwrite(new byte[0]);
+        try {
+            requests.set(0);
+            try (TrinoInputStream stream = getFileSystem().newInputFile(emptyLocation, 0).newStream()) {
+                assertThat(stream.read(new byte[1], 0, 0)).isEqualTo(0);
+                assertThat(stream.read()).isEqualTo(-1);
+                assertThat(stream.readAllBytes()).isEmpty();
+            }
+            assertThat(requests.get()).isEqualTo(1);
+
+            requests.set(0);
+            try (TrinoInputStream stream = getFileSystem().newInputFile(emptyLocation).newStream()) {
+                assertThat(stream.read()).isEqualTo(-1);
+            }
+            assertThat(requests.get()).isEqualTo(1);
+        }
+        finally {
+            getFileSystem().deleteFile(emptyLocation);
+        }
+
+        getFileSystem().deleteFile(location);
+        assertThatThrownBy(() -> {
+            try (TrinoInputStream stream = getFileSystem().newInputFile(location).newStream()) {
+                stream.read();
+            }
+        })
+                .isInstanceOf(FileNotFoundException.class)
+                .hasMessageContaining(location.toString());
+        assertThatThrownBy(() -> {
+            try (TrinoInputStream stream = getFileSystem().newInputFile(location, 10).newStream()) {
+                stream.read();
+            }
+        })
+                .isInstanceOf(FileNotFoundException.class)
+                .hasMessageContaining(location.toString());
+        assertThatThrownBy(() -> {
+            try (TrinoInputStream stream = getFileSystem().newInputFile(location, 10).newStream()) {
+                stream.seek(10);
+                stream.read();
+            }
+        })
+                .isInstanceOf(FileNotFoundException.class)
+                .hasMessageContaining(location.toString());
+        assertThatThrownBy(getFileSystem().newInputFile(location, 0)::newStream)
+                .isInstanceOf(FileNotFoundException.class)
+                .hasMessageContaining(location.toString());
     }
 
     private static final class RequestCountingTransportOptions
