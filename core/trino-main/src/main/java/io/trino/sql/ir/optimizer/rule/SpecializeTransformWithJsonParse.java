@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.spi.type.ArrayType;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
@@ -31,11 +32,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JsonStringArrayExtractScalar.JSON_STRING_ARRAY_EXTRACT_SCALAR_NAME;
 import static io.trino.operator.scalar.JsonStringToArrayCast.JSON_STRING_TO_ARRAY_NAME;
+import static io.trino.type.JsonType.JSON;
 
 /**
  * Optimize case of transformation with cast and json_extract_scalars E.g,
@@ -47,6 +50,8 @@ import static io.trino.operator.scalar.JsonStringToArrayCast.JSON_STRING_TO_ARRA
 public class SpecializeTransformWithJsonParse
         implements IrOptimizerRule
 {
+    private static final ArrayType JSON_ARRAY = new ArrayType(JSON);
+
     private final Metadata metadata;
 
     public SpecializeTransformWithJsonParse(PlannerContext context)
@@ -58,7 +63,9 @@ public class SpecializeTransformWithJsonParse
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {
         if (expression instanceof Call(ResolvedFunction function, List<Expression> arguments)
-                && function.name().functionName().equals(ARRAY_TRANSFORM_NAME)) {
+                && function.name().equals(builtinFunctionName(ARRAY_TRANSFORM_NAME))
+                // The fused function reads each element as JSON, so the elements must not be cast to another type
+                && arguments.getFirst().type().equals(JSON_ARRAY)) {
             Expression jsonData;
             if (arguments.getFirst() instanceof Cast(Call(ResolvedFunction innerFunction, List<Expression> innerArguments), _, _)
                     && innerFunction.name().equals(builtinFunctionName("json_parse"))) {
@@ -74,8 +81,9 @@ public class SpecializeTransformWithJsonParse
 
             if (arguments.getLast() instanceof Lambda transform
                     && transform.body() instanceof Call(ResolvedFunction innerTransformFunction, List<Expression> innerTransformArguments)
-                    && innerTransformFunction.name().equals(builtinFunctionName("json_extract_scalar"))) {
-                Constant jsonPath = (Constant) innerTransformArguments.getLast();
+                    && innerTransformFunction.name().equals(builtinFunctionName("json_extract_scalar"))
+                    && innerTransformArguments.getFirst().equals(getOnlyElement(transform.arguments()).toSymbolReference())
+                    && innerTransformArguments.getLast() instanceof Constant jsonPath) {
                 Call newCall = new Call(
                         metadata.resolveBuiltinFunction(
                                 getCharVarcharCoercion(session),

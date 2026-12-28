@@ -43,14 +43,17 @@ import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.TestingSession.testSession;
+import static io.trino.type.JsonType.JSON;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestSpecializeTransformWithJsonParse
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction JSON_PARSE = FUNCTIONS.resolveFunction("json_parse", fromTypes(VARCHAR));
-    private static final ResolvedFunction TRANSFORM = FUNCTIONS.resolveFunction(ARRAY_TRANSFORM_NAME, fromTypes(new ArrayType(VARCHAR), new FunctionType(List.of(VARCHAR), VARCHAR)));
-    private static final ResolvedFunction JSON_EXTRACT_SCALAR = FUNCTIONS.resolveFunction("json_extract_scalar", fromTypes(VARCHAR, JsonPathType.JSON_PATH));
+    private static final ResolvedFunction TRANSFORM = FUNCTIONS.resolveFunction(ARRAY_TRANSFORM_NAME, fromTypes(new ArrayType(JSON), new FunctionType(List.of(JSON), VARCHAR)));
+    private static final ResolvedFunction JSON_EXTRACT_SCALAR = FUNCTIONS.resolveFunction("json_extract_scalar", fromTypes(JSON, JsonPathType.JSON_PATH));
+    private static final ResolvedFunction VARCHAR_TRANSFORM = FUNCTIONS.resolveFunction(ARRAY_TRANSFORM_NAME, fromTypes(new ArrayType(VARCHAR), new FunctionType(List.of(VARCHAR), VARCHAR)));
+    private static final ResolvedFunction VARCHAR_JSON_EXTRACT_SCALAR = FUNCTIONS.resolveFunction("json_extract_scalar", fromTypes(VARCHAR, JsonPathType.JSON_PATH));
 
     @Test
     void testArray()
@@ -58,11 +61,11 @@ public class TestSpecializeTransformWithJsonParse
         JsonPath jsonPath = new JsonPath("$");
         Expression expression = new Call(TRANSFORM,
                 ImmutableList.of(
-                        new Cast(new Call(JSON_PARSE, ImmutableList.of(new Reference(VARCHAR, "json_string"))), new ArrayType(VARCHAR)),
+                        new Cast(new Call(JSON_PARSE, ImmutableList.of(new Reference(VARCHAR, "json_string"))), new ArrayType(JSON)),
                         new Lambda(
-                                ImmutableList.of(new Symbol(VARCHAR, "json_array")),
+                                ImmutableList.of(new Symbol(JSON, "json_array")),
                                 new Call(JSON_EXTRACT_SCALAR, ImmutableList.of(
-                                        new Reference(VARCHAR, "json_array"),
+                                        new Reference(JSON, "json_array"),
                                         new Constant(JsonPathType.JSON_PATH, jsonPath))))));
         Optional<Expression> expected = Optional.of(
                 new Call(
@@ -74,6 +77,35 @@ public class TestSpecializeTransformWithJsonParse
         assertThat(IrExpressionOptimizer.newOptimizer(PLANNER_CONTEXT)
                 .process(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of()))
                 .isEqualTo(expected);
+    }
+
+    @Test
+    void testNotRewritten()
+    {
+        Constant path = new Constant(JsonPathType.JSON_PATH, new JsonPath("$.a"));
+
+        // A cast to array(varchar) unwraps JSON strings, which json_extract_scalar then parses as JSON text
+        assertThat(optimize(new Call(VARCHAR_TRANSFORM, ImmutableList.of(
+                new Cast(new Call(JSON_PARSE, ImmutableList.of(new Reference(VARCHAR, "json_string"))), new ArrayType(VARCHAR)),
+                new Lambda(
+                        ImmutableList.of(new Symbol(VARCHAR, "element")),
+                        new Call(VARCHAR_JSON_EXTRACT_SCALAR, ImmutableList.of(new Reference(VARCHAR, "element"), path)))))))
+                .isEmpty();
+
+        // The extraction reads something other than the element
+        assertThat(optimize(transform(new Call(JSON_EXTRACT_SCALAR, ImmutableList.of(new Reference(JSON, "other"), path)))))
+                .isEmpty();
+
+        // The path is not a constant
+        assertThat(optimize(transform(new Call(JSON_EXTRACT_SCALAR, ImmutableList.of(new Reference(JSON, "element"), new Reference(JsonPathType.JSON_PATH, "path"))))))
+                .isEmpty();
+    }
+
+    private static Expression transform(Expression body)
+    {
+        return new Call(TRANSFORM, ImmutableList.of(
+                new Cast(new Call(JSON_PARSE, ImmutableList.of(new Reference(VARCHAR, "json_string"))), new ArrayType(JSON)),
+                new Lambda(ImmutableList.of(new Symbol(JSON, "element")), body)));
     }
 
     private Optional<Expression> optimize(Expression expression)
