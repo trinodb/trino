@@ -46,6 +46,11 @@ import static java.util.Objects.requireNonNull;
  *
  * <code>CAST(ROW(x, y) AS row(f1 type1, f2 type2))[1]</code> to <code>CAST(x AS type1)</code>
  *
+ * and
+ *
+ * <code>TRY_CAST(ROW(x, y) AS row(f1 type1, f2 type2))[1]</code> to <code>TRY_CAST(x AS type1)</code>
+ * only when the casts of the other fields never fail
+ *
  */
 public class UnwrapRowSubscript
         extends ExpressionRewriteRuleSet
@@ -85,6 +90,10 @@ public class UnwrapRowSubscript
                 else if (base instanceof Call call && call.function().name().equals(builtinFunctionName(TRY_CAST_FUNCTION_NAME))) {
                     safe = true;
                     expression = call.arguments().getFirst();
+                    // the cast yields null when any field fails, so the other fields must not be able to fail
+                    if (!otherFieldCastsNeverFail(expression.type(), rowType, node.field())) {
+                        break;
+                    }
                 }
                 else {
                     break;
@@ -117,6 +126,24 @@ public class UnwrapRowSubscript
             //    1. CAST(row_producing_function() AS row(bigint, integer))[1] => CAST(row_producing_function()[1] AS bigint)
             //    2. CAST(array_producing_function() AS array(bigint))[1] => CAST(array_producing_function()[1]) AS bigint)
             return treeRewriter.defaultRewrite(node, context);
+        }
+
+        private boolean otherFieldCastsNeverFail(Type sourceType, RowType targetType, int field)
+        {
+            if (!(sourceType instanceof RowType sourceRowType)) {
+                return false;
+            }
+            for (int i = 0; i < targetType.getFields().size(); i++) {
+                if (i == field) {
+                    continue;
+                }
+                Type fromType = sourceRowType.getFields().get(i).getType();
+                Type toType = targetType.getFields().get(i).getType();
+                if (!metadata.getCoercion(getCharVarcharCoercion(session), fromType, toType).neverFails()) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
 
