@@ -89,7 +89,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.metastore.TableInfo.ExtendedRelationType.OTHER_VIEW;
 import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
@@ -136,8 +135,7 @@ public class TestTrinoRestCatalog
         catalog.createNamespace(
                 SESSION,
                 namespace,
-                properties.entrySet().stream()
-                        .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)),
+                ImmutableMap.copyOf(properties),
                 new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
     }
 
@@ -645,27 +643,59 @@ public class TestTrinoRestCatalog
         }
     }
 
+    private enum CachedListingType
+    {
+        TABLE,
+        VIEW,
+    }
+
+    private record CachedRestCatalog(
+            Catalog backend,
+            TrinoRestCatalog catalog,
+            Cache<NamespaceListingKey, List<TableIdentifier>> listingCache,
+            AtomicInteger backendCallCount) {}
+
+    private CachedRestCatalog createCachedRestCatalog(CachedListingType listingType, SessionType sessionType)
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger callCount = new AtomicInteger();
+        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
+
+        String countedMethod = switch (listingType) {
+            case TABLE -> "listTables";
+            case VIEW -> "listViews";
+        };
+        Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> tableListingCache = switch (listingType) {
+            case TABLE -> Optional.of(listingCache);
+            case VIEW -> Optional.empty();
+        };
+        Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> viewListingCache = switch (listingType) {
+            case TABLE -> Optional.empty();
+            case VIEW -> Optional.of(listingCache);
+        };
+
+        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, countedMethod, callCount))
+                .build();
+        restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, sessionType, tableListingCache, viewListingCache);
+        return new CachedRestCatalog(backend, catalog, listingCache, callCount);
+    }
+
     @Test
     public void testCaseInsensitiveNamespaceListingCacheReusesListing()
             throws IOException
     {
         // Case-insensitive resolutions in one namespace share a single listTables call.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listTablesCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listTables", listTablesCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.of(listingCache), Optional.empty());
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.TABLE, NONE);
+        Catalog backend = fixture.backend();
+        AtomicInteger listTablesCount = fixture.backendCallCount();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String schema = "ns_cache_test_" + randomNameSuffix();
         List<String> tableNames = List.of("table_a", "table_b", "table_c");
@@ -703,22 +733,10 @@ public class TestTrinoRestCatalog
             throws IOException
     {
         // A table created out-of-band, for example by Spark, must not stay hidden for the TTL.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listTablesCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listTables", listTablesCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.of(listingCache), Optional.empty());
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.TABLE, NONE);
+        Catalog backend = fixture.backend();
+        AtomicInteger listTablesCount = fixture.backendCallCount();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String schema = "ns_cache_refresh_test_" + randomNameSuffix();
         catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
@@ -758,20 +776,10 @@ public class TestTrinoRestCatalog
     {
         // Entries are keyed by the remote namespace, which keeps the REST server's casing, while DDL
         // arrives with the lowercased Trino name.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(backend)
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.of(listingCache), Optional.empty());
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.TABLE, NONE);
+        Catalog backend = fixture.backend();
+        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = fixture.listingCache();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String remoteSchema = "MixedCaseNs" + randomNameSuffix();
         String trinoSchema = remoteSchema.toLowerCase(ENGLISH);
@@ -800,22 +808,10 @@ public class TestTrinoRestCatalog
             throws IOException
     {
         // Case-insensitive resolutions in one namespace share a single listViews call.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listViewsCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listViews", listViewsCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.empty(), Optional.of(viewListingCache));
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.VIEW, NONE);
+        AtomicInteger listViewsCount = fixture.backendCallCount();
+        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = fixture.listingCache();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String schema = "ns_view_cache_test_" + randomNameSuffix();
         List<String> viewNames = List.of("view_a", "view_b", "view_c");
@@ -859,22 +855,10 @@ public class TestTrinoRestCatalog
     {
         // Uses the view path because loadTable caches BaseTable per SchemaTableName with no user in the key,
         // which would mask the difference.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listViewsCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listViews", listViewsCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, USER, Optional.empty(), Optional.of(viewListingCache));
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.VIEW, USER);
+        AtomicInteger listViewsCount = fixture.backendCallCount();
+        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = fixture.listingCache();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         ConnectorSession alice = sessionForUser("alice", ImmutableMap.of());
         ConnectorSession bob = sessionForUser("bob", ImmutableMap.of());
