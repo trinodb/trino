@@ -179,6 +179,9 @@ public class BenchmarkPlanner
                 IntStream.rangeClosed(1, 501)
                         .mapToObj(Integer::toString)
                         .collect(joining(",")))),
+        WIDE_UNION_ALL(() -> ImmutableList.of(IntStream.range(0, 20)
+                .mapToObj(_ -> "SELECT * FROM mock.default.t")
+                .collect(joining(" UNION ALL ")))),
         /**/;
 
         private final Supplier<List<String>> queries;

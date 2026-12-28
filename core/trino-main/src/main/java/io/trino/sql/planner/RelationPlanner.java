@@ -2095,7 +2095,7 @@ class RelationPlanner
                 // apply required coercion and prune invisible fields from child outputs
                 planAndMappings = coerce(plannerContext.getTypeManager(), getCharVarcharCoercion(session), plan, types, symbolAllocator, idAllocator);
             }
-            for (int i = 0; i < outputFields.getAllFields().size(); i++) {
+            for (int i = 0; i < outputs.size(); i++) {
                 symbolMapping.put(outputs.get(i), planAndMappings.getFields().get(i));
             }
 

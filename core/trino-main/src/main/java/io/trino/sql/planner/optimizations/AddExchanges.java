@@ -1311,10 +1311,11 @@ public class AddExchanges
                 Partitioning desiredParentPartitioning = selectUnionPartitioning(node, parentPartitioningPreference);
 
                 ImmutableList.Builder<PlanNode> partitionedSources = ImmutableList.builder();
-                ImmutableListMultimap.Builder<Symbol, Symbol> outputToSourcesMapping = ImmutableListMultimap.builder();
+                ImmutableListMultimap.Builder<Symbol, Symbol> outputToSourcesMappingBuilder = ImmutableListMultimap.builder();
 
                 for (int sourceIndex = 0; sourceIndex < node.getSources().size(); sourceIndex++) {
-                    Partitioning childPartitioning = desiredParentPartitioning.translate(createDirectTranslator(createMapping(node.getOutputSymbols(), node.sourceOutputLayout(sourceIndex))));
+                    List<Symbol> sourceOutputLayout = node.sourceOutputLayout(sourceIndex);
+                    Partitioning childPartitioning = desiredParentPartitioning.translate(createDirectTranslator(createMapping(node.getOutputSymbols(), sourceOutputLayout)));
 
                     PreferredProperties childPreferred = PreferredProperties.builder()
                             .global(PreferredProperties.Global.distributed(PreferredProperties.PartitioningProperties.partitioned(childPartitioning)
@@ -1340,14 +1341,15 @@ public class AddExchanges
                     partitionedSources.add(source.getNode());
 
                     for (int column = 0; column < node.getOutputSymbols().size(); column++) {
-                        outputToSourcesMapping.put(node.getOutputSymbols().get(column), node.sourceOutputLayout(sourceIndex).get(column));
+                        outputToSourcesMappingBuilder.put(node.getOutputSymbols().get(column), sourceOutputLayout.get(column));
                     }
                 }
+                ImmutableListMultimap<Symbol, Symbol> outputToSourcesMapping = outputToSourcesMappingBuilder.build();
                 UnionNode newNode = new UnionNode(
                         node.getId(),
                         partitionedSources.build(),
-                        outputToSourcesMapping.build(),
-                        ImmutableList.copyOf(outputToSourcesMapping.build().keySet()));
+                        outputToSourcesMapping,
+                        ImmutableList.copyOf(outputToSourcesMapping.keySet()));
 
                 return new PlanWithProperties(
                         newNode,
