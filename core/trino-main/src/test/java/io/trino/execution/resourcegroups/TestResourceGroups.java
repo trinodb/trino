@@ -1863,6 +1863,152 @@ public class TestResourceGroups
         assertThat(rootB.getQueuedQueries()).isEqualTo(0);
     }
 
+    @Test
+    @Timeout(10)
+    public void testDirtySubGroupsMultiLevelHierarchy()
+    {
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup org = root.getOrCreateSubGroup("org");
+        InternalResourceGroup teamA = org.getOrCreateSubGroup("teamA");
+        InternalResourceGroup teamB = org.getOrCreateSubGroup("teamB");
+        InternalResourceGroup userA1 = teamA.getOrCreateSubGroup("userA1");
+        InternalResourceGroup userA2 = teamA.getOrCreateSubGroup("userA2");
+        InternalResourceGroup userB1 = teamB.getOrCreateSubGroup("userB1");
+
+        List<InternalResourceGroup> allGroups = List.of(root, org, teamA, teamB, userA1, userA2, userB1);
+        allGroups.forEach(group -> {
+            group.setSoftMemoryLimitBytes(DataSize.of(100, MEGABYTE).toBytes());
+            group.setHardConcurrencyLimit(100);
+            group.setMaxQueuedQueries(100);
+        });
+
+        MockManagedQueryExecution qA1 = new MockManagedQueryExecutionBuilder().build();
+        MockManagedQueryExecution qA2 = new MockManagedQueryExecutionBuilder().build();
+        MockManagedQueryExecution qB1 = new MockManagedQueryExecutionBuilder().build();
+
+        userA1.run(qA1);
+        userA2.run(qA2);
+        userB1.run(qB1);
+
+        assertThat(root.getDirtySubGroupsCount()).isEqualTo(1);
+        assertThat(org.getDirtySubGroupsCount()).isEqualTo(2);
+        assertThat(teamA.getDirtySubGroupsCount()).isEqualTo(2);
+        assertThat(teamB.getDirtySubGroupsCount()).isEqualTo(1);
+
+        qA1.setMemoryUsage(DataSize.ofBytes(100));
+        qA2.setMemoryUsage(DataSize.ofBytes(200));
+        qB1.setMemoryUsage(DataSize.ofBytes(300));
+        root.updateGroupsAndProcessQueuedQueries();
+
+        // Fail qA1 while sibling qA2 and qB1 remain running
+        qA1.fail(new RuntimeException("aborted"));
+
+        // userA1 removed from teamA.dirtySubGroups; teamA stays in org.dirtySubGroups because userA2 is running
+        assertThat(teamA.getDirtySubGroupsCount()).isEqualTo(1);
+        assertThat(org.getDirtySubGroupsCount()).isEqualTo(2);
+        assertThat(root.getDirtySubGroupsCount()).isEqualTo(1);
+
+        // Finish qA2 -> teamA becomes completely idle and must propagate removal up to org.dirtySubGroups
+        qA2.complete();
+
+        assertThat(teamA.getDirtySubGroupsCount()).isEqualTo(0);
+        assertThat(org.getDirtySubGroupsCount()).isEqualTo(1);
+        assertThat(root.getDirtySubGroupsCount()).isEqualTo(1);
+
+        // Update remaining active query qB1 to verify it is still tracked cleanly
+        qB1.setMemoryUsage(DataSize.ofBytes(450));
+        root.updateGroupsAndProcessQueuedQueries();
+        assertThat(teamB.getMemoryUsageBytes()).isEqualTo(450);
+        assertThat(root.getMemoryUsageBytes()).isEqualTo(450);
+
+        // Finish qB1 -> entire tree becomes clean
+        qB1.complete();
+        assertThat(teamB.getDirtySubGroupsCount()).isEqualTo(0);
+        assertThat(org.getDirtySubGroupsCount()).isEqualTo(0);
+        assertThat(root.getDirtySubGroupsCount()).isEqualTo(0);
+        allGroups.forEach(group -> assertThat(group.getMemoryUsageBytes()).isEqualTo(0));
+    }
+
+    @Test
+    @Timeout(10)
+    public void testDirtySubGroupsWithDisabledChildAndParentRunningQueries()
+    {
+        // Case A: parent's own query finishes while disabled child still has a running query
+        {
+            DisabledChildFixture fixture = createDisabledChildFixture();
+
+            fixture.midQuery().complete();
+            // mid still has a descendant running query in child, so mid must stay in root.dirtySubGroups
+            assertThat(fixture.root().getDirtySubGroupsCount()).isEqualTo(1);
+            assertThat(fixture.mid().getDirtySubGroupsCount()).isEqualTo(1);
+            assertThat(fixture.root().getMemoryUsageBytes()).isEqualTo(200);
+
+            // Subsequent resource usage changes in child must still propagate to mid and root
+            fixture.childQuery().setMemoryUsage(DataSize.ofBytes(350));
+            fixture.root().updateGroupsAndProcessQueuedQueries();
+            assertThat(fixture.mid().getMemoryUsageBytes()).isEqualTo(350);
+            assertThat(fixture.root().getMemoryUsageBytes()).isEqualTo(350);
+
+            fixture.childQuery().complete();
+            assertThat(fixture.mid().getDirtySubGroupsCount()).isEqualTo(0);
+            assertThat(fixture.root().getDirtySubGroupsCount()).isEqualTo(0);
+            assertThat(fixture.mid().getMemoryUsageBytes()).isEqualTo(0);
+            assertThat(fixture.root().getMemoryUsageBytes()).isEqualTo(0);
+        }
+
+        // Case B: disabled child's query finishes while parent still has a direct running query
+        {
+            DisabledChildFixture fixture = createDisabledChildFixture();
+
+            fixture.childQuery().complete();
+            // child is now idle, but mid still has its own running query so mid must stay in root.dirtySubGroups
+            assertThat(fixture.mid().getDirtySubGroupsCount()).isEqualTo(0);
+            assertThat(fixture.root().getDirtySubGroupsCount()).isEqualTo(1);
+            assertThat(fixture.root().getMemoryUsageBytes()).isEqualTo(100);
+
+            // Subsequent resource usage changes in mid must still propagate to root
+            fixture.midQuery().setMemoryUsage(DataSize.ofBytes(250));
+            fixture.root().updateGroupsAndProcessQueuedQueries();
+            assertThat(fixture.mid().getMemoryUsageBytes()).isEqualTo(250);
+            assertThat(fixture.root().getMemoryUsageBytes()).isEqualTo(250);
+
+            fixture.midQuery().complete();
+            assertThat(fixture.root().getDirtySubGroupsCount()).isEqualTo(0);
+            assertThat(fixture.mid().getMemoryUsageBytes()).isEqualTo(0);
+            assertThat(fixture.root().getMemoryUsageBytes()).isEqualTo(0);
+        }
+    }
+
+    private static DisabledChildFixture createDisabledChildFixture()
+    {
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor());
+        InternalResourceGroup mid = root.getOrCreateSubGroup("mid");
+        InternalResourceGroup child = mid.getOrCreateSubGroup("child");
+        Stream.of(root, mid, child).forEach(group -> {
+            group.setHardConcurrencyLimit(10);
+            group.setMaxQueuedQueries(10);
+        });
+
+        MockManagedQueryExecution childQuery = new MockManagedQueryExecutionBuilder().build();
+        child.run(childQuery);
+        child.setDisabled(true);
+
+        MockManagedQueryExecution midQuery = new MockManagedQueryExecutionBuilder().build();
+        mid.run(midQuery);
+        midQuery.setMemoryUsage(DataSize.ofBytes(100));
+        childQuery.setMemoryUsage(DataSize.ofBytes(200));
+        root.updateGroupsAndProcessQueuedQueries();
+        assertThat(root.getMemoryUsageBytes()).isEqualTo(300);
+
+        return new DisabledChildFixture(root, mid, midQuery, childQuery);
+    }
+
+    private record DisabledChildFixture(
+            InternalResourceGroup root,
+            InternalResourceGroup mid,
+            MockManagedQueryExecution midQuery,
+            MockManagedQueryExecution childQuery) {}
+
     private static int completeGroupQueries(Set<MockManagedQueryExecution> groupQueries)
     {
         int groupRan = 0;
