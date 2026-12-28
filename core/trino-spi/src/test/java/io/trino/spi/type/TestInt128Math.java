@@ -472,6 +472,17 @@ final class TestInt128Math
         // maximum SQL decimal scale factor (38) where quotient is ~250 bits
         assertDivideAllSigns("10000000000000000000000000000000000000", 38, "3", 0);
         assertDivideAllSigns(MAX_DECIMAL, 38, Int128.ONE, 0);
+        // rounding with equal dividend and divisor scale factors
+        assertDivideAllSigns("2", 1, "5", 1);
+        assertDivideAllSigns("3", 1, "5", 1);
+
+        // multi-precision rounding edge cases:
+        // short dividend (< divisor word length) with carry from low word, exactly 0.5 -> rounds to 1
+        assertDivideAllSigns("2147483648", "4294967296");
+        // unsigned last-word comparison (2^31 * 2 vs 0x80000000 in word 0, 1 in word 1 -> rounds to 0)
+        assertDivideAllSigns("2147483648", "6442450944");
+        // one-word divisor with unsigned remainder 2^31 -> rounds to 2
+        assertDivideAllSigns("6442450943", "4294967295");
 
         assertThatThrownBy(() -> divideRoundUp(0, 1, 0, 0, 0, 1))
                 .isInstanceOf(ArithmeticException.class)
