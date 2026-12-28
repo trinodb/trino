@@ -86,11 +86,13 @@ import static io.trino.spi.expression.StandardFunctions.MULTIPLY_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NEGATE_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NOT_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NULLIF_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.SUBSCRIPT_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.SUBTRACT_FUNCTION_NAME;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
+import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -106,6 +108,7 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.analyzer.RegexLibrary.REGULATOR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
@@ -152,6 +155,7 @@ public class TestConnectorExpressionTranslator
             .put(new Symbol(VARCHAR_TYPE, "varchar_symbol_1"), VARCHAR_TYPE)
             .put(new Symbol(createCharType(5), "char_symbol_1"), createCharType(5))
             .put(new Symbol(BOOLEAN, "boolean_symbol_1"), BOOLEAN)
+            .put(new Symbol(VARIANT, "variant_symbol_1"), VARIANT)
             .buildOrThrow();
 
     private static final Map<String, Symbol> variableMappings = symbols.entrySet().stream()
@@ -303,6 +307,28 @@ public class TestConnectorExpressionTranslator
         assertTranslationRoundTrips(
                 new Call(NEGATION_DOUBLE, ImmutableList.of(new Reference(DOUBLE, "double_symbol_1"))),
                 new io.trino.spi.expression.Call(DOUBLE, NEGATE_FUNCTION_NAME, List.of(new Variable("double_symbol_1", DOUBLE))));
+    }
+
+    @Test
+    public void testTranslateSubscript()
+    {
+        assertTranslationRoundTrips(
+                new Call(
+                        FUNCTIONS.resolveOperator(SUBSCRIPT, ImmutableList.of(BIGINT_ARRAY_TYPE, BIGINT)),
+                        ImmutableList.of(new Reference(BIGINT_ARRAY_TYPE, "array_bigint_symbol"), new Constant(BIGINT, 1L))),
+                new io.trino.spi.expression.Call(
+                        BIGINT,
+                        SUBSCRIPT_FUNCTION_NAME,
+                        List.of(new Variable("array_bigint_symbol", BIGINT_ARRAY_TYPE), new io.trino.spi.expression.Constant(1L, BIGINT))));
+
+        assertTranslationRoundTrips(
+                new Call(
+                        FUNCTIONS.resolveOperator(SUBSCRIPT, ImmutableList.of(VARIANT, VARCHAR)),
+                        ImmutableList.of(new Reference(VARIANT, "variant_symbol_1"), new Constant(VARCHAR, utf8Slice("a")))),
+                new io.trino.spi.expression.Call(
+                        VARIANT,
+                        SUBSCRIPT_FUNCTION_NAME,
+                        List.of(new Variable("variant_symbol_1", VARIANT), new io.trino.spi.expression.Constant(utf8Slice("a"), VARCHAR))));
     }
 
     @Test

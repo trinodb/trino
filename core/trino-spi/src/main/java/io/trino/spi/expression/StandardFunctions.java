@@ -109,6 +109,12 @@ public final class StandardFunctions
      */
     public static final FunctionName NEGATE_FUNCTION_NAME = new FunctionName("$negate");
 
+    /**
+     * {@code $subscript(base, key)} is equivalent to the SQL {@code base[key]}. The base is an array, a map, or a variant.
+     * It fails where the SQL operator fails, such as for a missing map key, or for a variant that is not an object.
+     */
+    public static final FunctionName SUBSCRIPT_FUNCTION_NAME = new FunctionName("$subscript");
+
     public static final FunctionName LIKE_FUNCTION_NAME = new FunctionName("$like");
 
     /**
