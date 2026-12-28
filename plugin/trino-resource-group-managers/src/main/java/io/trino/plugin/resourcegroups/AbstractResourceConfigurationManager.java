@@ -49,6 +49,8 @@ public abstract class AbstractResourceConfigurationManager
     private final Map<ResourceGroup, Double> memoryPoolFraction = new HashMap<>();
     @GuardedBy("memoryPoolFraction")
     private long memoryPoolBytes;
+    @GuardedBy("memoryPoolFraction")
+    private boolean reapplyMemoryLimits;
 
     protected abstract Optional<Duration> getCpuQuotaPeriod();
 
@@ -143,17 +145,25 @@ public abstract class AbstractResourceConfigurationManager
     protected AbstractResourceConfigurationManager(ClusterMemoryPoolManager memoryPoolManager)
     {
         memoryPoolManager.addChangeListener(poolInfo -> {
-            Map<ResourceGroup, DataSize> memoryLimits = new HashMap<>();
+            long maxBytes = poolInfo.getMaxBytes();
+            Map<ResourceGroup, Long> memoryLimits;
             synchronized (memoryPoolFraction) {
-                for (Entry<ResourceGroup, Double> entry : memoryPoolFraction.entrySet()) {
-                    long bytes = Math.round(poolInfo.getMaxBytes() * entry.getValue());
-                    // setSoftMemoryLimit() acquires a lock on the root group of its tree, which could cause a deadlock if done while holding the "memoryPoolFraction" lock
-                    memoryLimits.put(entry.getKey(), DataSize.ofBytes(bytes));
+                if (maxBytes == memoryPoolBytes && !reapplyMemoryLimits) {
+                    return;
                 }
-                memoryPoolBytes = poolInfo.getMaxBytes();
+                memoryPoolBytes = maxBytes;
+                reapplyMemoryLimits = false;
+                if (memoryPoolFraction.isEmpty()) {
+                    return;
+                }
+                memoryLimits = HashMap.newHashMap(memoryPoolFraction.size());
+                for (Entry<ResourceGroup, Double> entry : memoryPoolFraction.entrySet()) {
+                    long bytes = Math.round(maxBytes * entry.getValue());
+                    // setSoftMemoryLimitBytes() acquires a lock on the root group of its tree, which could cause a deadlock if done while holding the "memoryPoolFraction" lock
+                    memoryLimits.put(entry.getKey(), bytes);
+                }
             }
-            memoryLimits.forEach((group, limit) ->
-                    group.setSoftMemoryLimitBytes(limit.toBytes()));
+            memoryLimits.forEach(ResourceGroup::setSoftMemoryLimitBytes);
         });
     }
 
@@ -208,8 +218,11 @@ public abstract class AbstractResourceConfigurationManager
         else {
             synchronized (memoryPoolFraction) {
                 double fraction = match.getSoftMemoryLimitFraction().orElseThrow();
-                memoryPoolFraction.put(group, fraction);
-                group.setSoftMemoryLimitBytes((long) (memoryPoolBytes * fraction));
+                Double previousFraction = memoryPoolFraction.put(group, fraction);
+                if (previousFraction != null && !previousFraction.equals(fraction)) {
+                    reapplyMemoryLimits = true;
+                }
+                group.setSoftMemoryLimitBytes(Math.round(memoryPoolBytes * fraction));
             }
         }
         group.setMaxQueuedQueries(match.getMaxQueued());
