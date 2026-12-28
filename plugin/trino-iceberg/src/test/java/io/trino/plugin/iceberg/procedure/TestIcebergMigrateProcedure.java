@@ -230,54 +230,38 @@ public class TestIcebergMigrateProcedure
     @MethodSource("fileFormats")
     public void testMigrateTableWithTinyintType(IcebergFileFormat fileFormat)
     {
-        String tableName = "test_migrate_tinyint" + randomNameSuffix();
-        String hiveTableName = "hive.tpch." + tableName;
-        String icebergTableName = "iceberg.tpch." + tableName;
-
-        String createTable = "CREATE TABLE " + hiveTableName + "(col TINYINT) WITH (format = '" + fileFormat + "')";
-        if (fileFormat == AVRO) {
-            assertQueryFails(createTable, "Column 'col' is tinyint, which is not supported by Avro. Use integer instead.");
-            return;
-        }
-
-        assertUpdate(createTable);
-        assertUpdate("INSERT INTO " + hiveTableName + " VALUES NULL, -128, 127", 3);
-
-        assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "')");
-
-        assertThat(getColumnType(tableName, "col")).isEqualTo("integer");
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-128), (127)");
-
-        assertUpdate("INSERT INTO " + icebergTableName + " VALUES -2147483648, 2147483647", 2);
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-2147483648), (-128), (127), (2147483647)");
-
-        assertUpdate("DROP TABLE " + tableName);
+        testMigrateTableWithWidenedIntegerType(fileFormat, "tinyint", -128, 127);
     }
 
     @ParameterizedTest
     @MethodSource("fileFormats")
     public void testMigrateTableWithSmallintType(IcebergFileFormat fileFormat)
     {
-        String tableName = "test_migrate_smallint" + randomNameSuffix();
+        testMigrateTableWithWidenedIntegerType(fileFormat, "smallint", -32768, 32767);
+    }
+
+    private void testMigrateTableWithWidenedIntegerType(IcebergFileFormat fileFormat, String sourceType, int minValue, int maxValue)
+    {
+        String tableName = "test_migrate_" + sourceType + "_" + randomNameSuffix();
         String hiveTableName = "hive.tpch." + tableName;
         String icebergTableName = "iceberg.tpch." + tableName;
 
-        String createTable = "CREATE TABLE " + hiveTableName + "(col SMALLINT) WITH (format = '" + fileFormat + "')";
+        String createTable = "CREATE TABLE " + hiveTableName + "(col " + sourceType + ") WITH (format = '" + fileFormat + "')";
         if (fileFormat == AVRO) {
-            assertQueryFails(createTable, "Column 'col' is smallint, which is not supported by Avro. Use integer instead.");
+            assertQueryFails(createTable, "Column 'col' is " + sourceType + ", which is not supported by Avro. Use integer instead.");
             return;
         }
 
         assertUpdate(createTable);
-        assertUpdate("INSERT INTO " + hiveTableName + " VALUES NULL, -32768, 32767", 3);
+        assertUpdate("INSERT INTO " + hiveTableName + " VALUES NULL, " + minValue + ", " + maxValue, 3);
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "')");
 
         assertThat(getColumnType(tableName, "col")).isEqualTo("integer");
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-32768), (32767)");
+        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (" + minValue + "), (" + maxValue + ")");
 
         assertUpdate("INSERT INTO " + icebergTableName + " VALUES -2147483648, 2147483647", 2);
-        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-2147483648), (-32768), (32767), (2147483647)");
+        assertQuery("SELECT * FROM " + icebergTableName, "VALUES (NULL), (-2147483648), (" + minValue + "), (" + maxValue + "), (2147483647)");
 
         assertUpdate("DROP TABLE " + tableName);
     }
