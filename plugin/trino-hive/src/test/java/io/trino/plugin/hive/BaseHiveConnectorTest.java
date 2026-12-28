@@ -6234,6 +6234,163 @@ public abstract class BaseHiveConnectorTest
     }
 
     @Test
+    public void testParquetPredicateOnCoercedPartitionColumn()
+            throws Exception
+    {
+        // Dropping and re-adding a column changes its type for the table only, so the existing partition keeps the old type,
+        // as ALTER TABLE ... CHANGE COLUMN does in Hive
+        String tableName = "test_parquet_coerced_partition_" + randomNameSuffix();
+        String sourceTable = "test_parquet_coerced_partition_source_" + randomNameSuffix();
+        try {
+            // 'foo' reads as null for an integer table, so the statistics of the varchar partition say nothing about the nulls
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c varchar, p bigint) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'foo', 1)", 1);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c integer");
+            assertQuery("SELECT dummy FROM " + tableName + " WHERE c IS NULL", "VALUES 1");
+            assertUpdate("DROP TABLE " + tableName);
+
+            // a top-level column named "r#x" has the name of the projected field r.x, whose type did not change
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, r row(x integer), \"r#x\" varchar, p bigint) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, ROW(1), 'foo', 1), (2, ROW(2), '5', 1)", 2);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN \"r#x\"");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN \"r#x\" integer");
+            assertQuery("SELECT r.x, \"r#x\" FROM " + tableName + " WHERE \"r#x\" IS NULL", "VALUES (1, NULL)");
+            assertQuery("SELECT \"r#x\", r.x FROM " + tableName + " WHERE \"r#x\" IS NULL", "VALUES (NULL, 1)");
+            assertQuery("SELECT r.x FROM " + tableName + " WHERE \"r#x\" = 5", "VALUES 2");
+            assertUpdate("DROP TABLE " + tableName);
+
+            // a subfield whose row changed type is coerced with the row, so 'foo' reads as a null field
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, r row(x varchar), p bigint) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, ROW('foo'), 1)", 1);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN r");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN r row(x integer)");
+            assertQuery("SELECT dummy, r.x FROM " + tableName + " WHERE r.x IS NULL", "VALUES (1, NULL)");
+            assertThat(query("SELECT r FROM " + tableName + " WHERE r.x IS NULL")).matches("SELECT CAST(ROW(NULL) AS row(x integer))");
+            assertUpdate("DROP TABLE " + tableName);
+
+            // a bigint that does not fit decimal(12, 1) reads as null, which the statistics of the partition do not hold, while
+            // its bounds overflow the decimal, so they do not rule out the values that fit
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c bigint, p bigint) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 1, 1), (2, 1000000000000000, 1)", 2);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c decimal(12, 1)");
+            assertQuery("SELECT dummy FROM " + tableName + " WHERE c IS NULL", "VALUES 2");
+            assertQuery("SELECT dummy FROM " + tableName + " WHERE c = 1", "VALUES 1");
+            assertUpdate("DROP TABLE " + tableName);
+
+            // 'apple' reads as 'app' for a varchar(3) table, below the minimum of the varchar(10) partition
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c varchar(10), p bigint) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 'apple', 1)", 1);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c varchar(3)");
+            assertQuery("SELECT dummy FROM " + tableName + " WHERE c = 'app'", "VALUES 1");
+            assertUpdate("DROP TABLE " + tableName);
+
+            // A float file under a varchar partition of a double table is read as the text '0.1' and then as the double 0.1,
+            // which the float statistics do not hold
+            assertUpdate("CREATE TABLE " + sourceTable + " (c real) WITH (format = 'PARQUET')");
+            assertUpdate("INSERT INTO " + sourceTable + " VALUES REAL '0.1'", 1);
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c varchar, p varchar) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (0, 'zero', '0')", 1);
+            moveFileIntoPartition(sourceTable, tableName);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c double");
+            assertQuery("SELECT c FROM " + tableName + " WHERE c = 0.1", "VALUES 0.1");
+            assertUpdate("DROP TABLE " + tableName);
+            assertUpdate("DROP TABLE " + sourceTable);
+
+            // widening an integer, or into a decimal that keeps every digit of an integer or of a narrower decimal, keeps every
+            // value and its order, so the statistics of the partition still prune
+            assertParquetPartitionWideningPrunes(tableName, "integer", "bigint", ImmutableList.of("1", "2"), "2", "99");
+            assertParquetPartitionWideningPrunes(tableName, "integer", "decimal(12, 0)", ImmutableList.of("1", "2"), "2", "99");
+            assertParquetPartitionWideningPrunes(tableName, "integer", "decimal(12, 1)", ImmutableList.of("1", "2"), "2", "99");
+            // a bigint that fits decimal(12, 1) is read exactly, and one that does not reads as null, which c = 99.0 never matches
+            assertParquetPartitionWideningPrunes(tableName, "bigint", "decimal(12, 1)", ImmutableList.of("1", "2", "3"), "2", "99.0");
+            assertParquetPartitionWideningPrunes(tableName, "decimal(10, 2)", "decimal(12, 4)", ImmutableList.of("1.25", "2.50"), "2.5", "9.75");
+
+            // A decimal(8, 1) file under a decimal(10, 2) partition is read exactly, as are its statistics at the scale of the
+            // decimal(12, 4) table, so they still prune
+            assertUpdate("CREATE TABLE " + sourceTable + " (c decimal(8, 1)) WITH (format = 'PARQUET')");
+            assertUpdate("INSERT INTO " + sourceTable + " VALUES 1.2", 1);
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c decimal(10, 2), p varchar) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (0, 0, '0')", 1);
+            moveFileIntoPartition(sourceTable, tableName);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c decimal(12, 4)");
+            assertThat(query("SELECT c FROM " + tableName + " WHERE c = 1.2")).matches("VALUES CAST(1.2 AS decimal(12, 4))");
+            assertQueryStats(
+                    getSession(),
+                    "SELECT dummy FROM " + tableName + " WHERE c = 9.75",
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(0),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+            assertQueryStats(
+                    ignoreParquetStatisticsSession(),
+                    "SELECT dummy FROM " + tableName + " WHERE c = 9.75",
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(2),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+            assertUpdate("DROP TABLE " + tableName);
+            assertUpdate("DROP TABLE " + sourceTable);
+
+            // A decimal(10, 3) file under a decimal(10, 2) partition is read rounded to 1.23, while its statistics hold 1.234,
+            // so they say nothing about the values of the decimal(12, 4) table
+            assertUpdate("CREATE TABLE " + sourceTable + " (c decimal(10, 3)) WITH (format = 'PARQUET')");
+            assertUpdate("INSERT INTO " + sourceTable + " VALUES 1.234", 1);
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c decimal(10, 2), p varchar) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (0, 0, '0')", 1);
+            moveFileIntoPartition(sourceTable, tableName);
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c decimal(12, 4)");
+            assertQuery("SELECT count(*) FROM " + tableName + " WHERE c = 1.23", "VALUES 1");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+        }
+    }
+
+    private void assertParquetPartitionWideningPrunes(String tableName, String partitionType, String tableType, List<String> values, String presentValue, String absentValue)
+    {
+        assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c " + partitionType + ", p bigint) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+        assertUpdate(format("INSERT INTO %s SELECT 0, c, 1 FROM (VALUES %s) t(c)", tableName, String.join(", ", values)), values.size());
+        assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+        assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c " + tableType);
+        assertThat(query("SELECT c FROM " + tableName + " WHERE c = " + presentValue))
+                .matches(format("VALUES CAST(%s AS %s)", presentValue, tableType));
+        assertQueryStats(
+                getSession(),
+                "SELECT dummy FROM " + tableName + " WHERE c = " + absentValue,
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(0),
+                results -> assertThat(results.getRowCount()).isEqualTo(0));
+        assertQueryStats(
+                ignoreParquetStatisticsSession(),
+                "SELECT dummy FROM " + tableName + " WHERE c = " + absentValue,
+                queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(values.size()),
+                results -> assertThat(results.getRowCount()).isEqualTo(0));
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    /**
+     * Moves the only file of the source table into partition p=1 of the table and registers the partition, as Hive puts a
+     * file written for another type there with LOAD DATA.
+     */
+    private void moveFileIntoPartition(String sourceTable, String tableName)
+            throws IOException
+    {
+        Location file = Location.of((String) computeScalar("SELECT \"$path\" FROM " + sourceTable));
+        Location partitionLocation = Location.of(getTableLocation(tableName)).parentDirectory().appendPath("p=1");
+        getTrinoFileSystem().renameFile(file, partitionLocation.appendPath(file.fileName()));
+        assertUpdate(format("CALL system.register_partition('%s', '%s', ARRAY['p'], ARRAY['1'])", TPCH_SCHEMA, tableName));
+    }
+
+    private Session ignoreParquetStatisticsSession()
+    {
+        return Session.builder(getSession())
+                .setCatalogSessionProperty(catalog, "parquet_ignore_statistics", "true")
+                .build();
+    }
+
+    @Test
     public void testParquetWithMissingColumns()
     {
         Session sessionUsingColumnIndex = Session.builder(getSession())
