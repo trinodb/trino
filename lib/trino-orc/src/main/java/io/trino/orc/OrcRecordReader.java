@@ -97,7 +97,6 @@ public class OrcRecordReader
     private long maxCombinedBytesPerRow;
 
     private final long totalRowCount;
-    private final long splitLength;
     private final long totalDataLength;
     private final long maxBlockBytes;
     private final ColumnMetadata<OrcType> orcTypes;
@@ -246,7 +245,6 @@ public class OrcRecordReader
         this.orcDataSource = orcDataSource;
         this.orcDataSourceMemoryUsage = memoryUsage.newLocalMemoryContext(OrcDataSource.class.getSimpleName());
         this.orcDataSourceMemoryUsage.setBytes(orcDataSource.getRetainedSize());
-        this.splitLength = splitLength;
 
         this.fileRowCount = stripeInfos.stream()
                 .map(StripeInfo::getStripe)
@@ -356,11 +354,6 @@ public class OrcRecordReader
     public long getReaderRowCount()
     {
         return totalRowCount;
-    }
-
-    public long getSplitLength()
-    {
-        return splitLength;
     }
 
     public long getTotalDataLength()
