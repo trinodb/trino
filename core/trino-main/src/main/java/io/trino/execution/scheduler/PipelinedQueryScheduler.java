@@ -278,11 +278,8 @@ public class PipelinedQueryScheduler
         }
         started = true;
 
-        if (queryStateMachine.isDone()) {
-            return;
-        }
-
         // when query is done or any time a stage completes, attempt to transition query to "final query info ready"
+        // registered before the done check so a query that fails while starting still gets final query info
         queryStateMachine.addStateChangeListener(state -> {
             if (!state.isDone()) {
                 return;
@@ -312,6 +309,10 @@ public class PipelinedQueryScheduler
 
             queryStateMachine.updateQueryInfo(Optional.of(getStagesInfo()));
         });
+
+        if (queryStateMachine.isDone()) {
+            return;
+        }
 
         Optional<DistributedStagesScheduler> distributedStagesScheduler = createDistributedStagesScheduler(currentAttempt.get());
 
