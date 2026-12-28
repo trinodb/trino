@@ -102,7 +102,7 @@ public final class CacheInputFile
         if (key.isEmpty()) {
             return Optional.empty();
         }
-        return cache.get(key.orElseThrow(), new TrinoInputFileBlobSource(delegate));
+        return cache.get(key.orElseThrow(), new TrinoInputFileBlobSource(delegate, keyProvider.canRememberLength(delegate)));
     }
 
     private Optional<CacheKey> cacheKey()

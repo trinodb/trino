@@ -25,6 +25,12 @@ public class TestingCacheKeyProvider
         implements CacheKeyProvider
 {
     private final AtomicInteger cacheVersion = new AtomicInteger(0);
+    private final boolean canRememberLength;
+
+    public TestingCacheKeyProvider(boolean canRememberLength)
+    {
+        this.canRememberLength = canRememberLength;
+    }
 
     @Override
     public Optional<CacheKey> getCacheKey(TrinoInputFile inputFile)
@@ -32,9 +38,16 @@ public class TestingCacheKeyProvider
         return Optional.of(testingCacheKeyForLocation(inputFile.location(), cacheVersion.get()));
     }
 
+    @Override
+    public boolean canRememberLength(TrinoInputFile inputFile)
+    {
+        return canRememberLength;
+    }
+
     public static CacheKey testingCacheKeyForLocation(Location location, int generation)
     {
-        return CacheKey.of(location.toString(), "v" + generation);
+        // Keyed like production keys, so a directory's key is a prefix of its files' keys
+        return CacheKeyProvider.locationKey(location).append("v" + generation);
     }
 
     public void increaseCacheVersion()

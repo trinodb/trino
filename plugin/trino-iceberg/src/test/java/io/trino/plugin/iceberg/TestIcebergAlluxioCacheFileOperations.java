@@ -102,7 +102,6 @@ public class TestIcebergAlluxioCacheFileOperations
                         .add(new CacheOperation("Alluxio.readCached", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.writeCache", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Input.readFully", MANIFEST), 2)
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 2)
                         .addCopies(new CacheOperation("Alluxio.writeCache", MANIFEST), 2)
@@ -113,9 +112,7 @@ public class TestIcebergAlluxioCacheFileOperations
                 ImmutableMultiset.<CacheOperation>builder()
                         .addCopies(new CacheOperation("Alluxio.readCached", DATA), 2)
                         .add(new CacheOperation("Alluxio.readCached", METADATA_JSON))
-                        .add(new CacheOperation("InputFile.length", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 2)
                         .build());
 
@@ -134,7 +131,6 @@ public class TestIcebergAlluxioCacheFileOperations
                         .addCopies(new CacheOperation("Alluxio.readCached", METADATA_JSON), 2)
                         .add(new CacheOperation("Alluxio.writeCache", METADATA_JSON))
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Input.readFully", MANIFEST), 3)
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 5)
                         .addCopies(new CacheOperation("Alluxio.writeCache", MANIFEST), 3)
@@ -146,8 +142,6 @@ public class TestIcebergAlluxioCacheFileOperations
                         .addCopies(new CacheOperation("Alluxio.readCached", METADATA_JSON), 2)
                         .add(new CacheOperation("Alluxio.readCached", SNAPSHOT))
                         .addCopies(new CacheOperation("Alluxio.readCached", MANIFEST), 5)
-                        .add(new CacheOperation("InputFile.length", METADATA_JSON))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .build());
     }
 

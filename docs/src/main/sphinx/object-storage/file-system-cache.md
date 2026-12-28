@@ -174,6 +174,11 @@ configuration.
     smaller values are less efficient since they result in more individual downloads.
 :::
 
+The `alluxio` cache manager serves files that the Iceberg and Delta Lake
+connectors treat as immutable from the cache, including their length, until
+`fs.cache.ttl` expires, even if they are deleted or overwritten outside Trino.
+Delta Lake transaction log files are always checked in storage when opened.
+
 :::{list-table} Memory cache manager properties
 :widths: 25, 75
 :header-rows: 1

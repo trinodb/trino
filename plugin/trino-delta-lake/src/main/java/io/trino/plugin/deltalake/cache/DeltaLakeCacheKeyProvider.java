@@ -64,4 +64,14 @@ public class DeltaLakeCacheKeyProvider
         // directory containing it, letting a directory's entries be invalidated on drop or rename
         return Optional.of(CacheKeyProvider.locationKey(inputFile.location()));
     }
+
+    @Override
+    public boolean canRememberLength(TrinoInputFile inputFile)
+    {
+        // Log retention deletes transaction log files outside Trino, and readers of the log rely
+        // on opening a deleted file to fail, so their lengths are asked for on every open. The
+        // files outside the log are immutable and uniquely named. A location's path has no
+        // leading slash, so the log of a table at the root of a bucket starts the path.
+        return !("/" + inputFile.location().path()).contains("/" + TRANSACTION_LOG_DIRECTORY + "/");
+    }
 }
