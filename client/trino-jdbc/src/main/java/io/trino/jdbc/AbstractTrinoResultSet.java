@@ -1318,11 +1318,8 @@ abstract class AbstractTrinoResultSet
     public Statement getStatement()
             throws SQLException
     {
-        if (statement.isPresent()) {
-            return statement.get();
-        }
-
-        throw new SQLException("Statement not available");
+        checkOpen();
+        return statement.orElse(null);
     }
 
     @Override
