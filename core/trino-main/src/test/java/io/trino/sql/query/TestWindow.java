@@ -435,8 +435,32 @@ public class TestWindow
     @Test
     public void testBigintSumInSlidingFrame()
     {
-        // Frames at least three rows wide are advanced by removing values from the accumulator,
-        // so the running sum leaves the bigint range on the way out of the frame as well.
+        // Two rows leave the frame of the last row. Without the first of them the sum is out of range,
+        // although it is in range for every frame.
+        assertThat(assertions.query(
+                """
+                SELECT b, sum(a) OVER w, sum(DISTINCT a) OVER w
+                FROM (VALUES
+                    (BIGINT '-9223372036854775807', 0),
+                    (BIGINT '9223372036854775806', 1),
+                    (BIGINT '9223372036854775807', 2),
+                    (BIGINT '0', 3),
+                    (BIGINT '-1', 4),
+                    (BIGINT '-2', 6)) t(a, b)
+                WINDOW w AS (ORDER BY b RANGE BETWEEN 4 PRECEDING AND CURRENT ROW)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (0, BIGINT '-9223372036854775807', BIGINT '-9223372036854775807'),
+                            (1, BIGINT '-1', BIGINT '-1'),
+                            (2, BIGINT '9223372036854775806', BIGINT '9223372036854775806'),
+                            (3, BIGINT '9223372036854775806', BIGINT '9223372036854775806'),
+                            (4, BIGINT '9223372036854775805', BIGINT '9223372036854775805'),
+                            (6, BIGINT '9223372036854775804', BIGINT '9223372036854775804')
+                        """);
+
+        // the running sum of the last frame is out of range in either direction, just as for sum(a) over the same rows
         assertThat(assertions.query(
                 """
                 SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
@@ -446,19 +470,17 @@ public class TestWindow
                     (BIGINT '-2', 3),
                     (BIGINT '5', 4)) t(a, b)
                 """))
-                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint subtraction overflow: -2 - 9223372036854775807");
-
-        // DISTINCT removes values in the same way
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint addition overflow: -9223372036854775807 + -2");
         assertThat(assertions.query(
                 """
-                SELECT sum(DISTINCT a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
+                SELECT sum(a) OVER (ORDER BY b ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)
                 FROM (VALUES
-                    (BIGINT '9223372036854775807', 1),
-                    (BIGINT '-9223372036854775807', 2),
-                    (BIGINT '-2', 3),
-                    (BIGINT '5', 4)) t(a, b)
+                    (BIGINT '-9223372036854775808', 1),
+                    (BIGINT '9223372036854775807', 2),
+                    (BIGINT '1', 3),
+                    (BIGINT '-5', 4)) t(a, b)
                 """))
-                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint subtraction overflow: -2 - 9223372036854775807");
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("bigint addition overflow: 9223372036854775807 + 1");
 
         // the smallest bigint is removed from the frame
         assertThat(assertions.query(

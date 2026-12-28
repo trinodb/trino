@@ -102,7 +102,13 @@ public final class BigintSumAggregation
         {
             for (int i = startPosition; i <= endPosition; i++) {
                 if (!index.isNull(0, i)) {
-                    sum = BigintOperators.subtract(sum, index.getLong(0, i));
+                    long value = index.getLong(0, i);
+                    long newSum = sum - value;
+                    if (((sum ^ value) & (sum ^ newSum)) < 0) {
+                        // Removing one value at a time can overflow, even if the sum of the remaining values is in range
+                        return false;
+                    }
+                    sum = newSum;
                     count--;
                 }
             }
