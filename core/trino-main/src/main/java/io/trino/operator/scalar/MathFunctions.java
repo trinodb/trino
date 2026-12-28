@@ -1610,11 +1610,13 @@ public final class MathFunctions
         double bin;
 
         while (lower < upper) {
+            checkCondition(!bins.isNull(lower) && !bins.isNull(upper - 1), INVALID_FUNCTION_ARGUMENT, "Bin value cannot be NULL");
             if (DOUBLE.getDouble(bins, lower) > DOUBLE.getDouble(bins, upper - 1)) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Bin values are not sorted in ascending order");
             }
 
             index = (lower + upper) / 2;
+            checkCondition(!bins.isNull(index), INVALID_FUNCTION_ARGUMENT, "Bin value cannot be NULL");
             bin = DOUBLE.getDouble(bins, index);
 
             if (!isFinite(bin)) {
