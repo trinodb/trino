@@ -518,6 +518,7 @@ public class IcebergMetadata
 {
     private static final Logger log = Logger.get(IcebergMetadata.class);
     private static final int TIMESTAMP_NANOS_SUPPORTED_MIN_VERSION = 3;
+    private static final int ADD_FILES_MAX_SUPPORTED_TABLE_VERSION = 2;
     private static final int OPTIMIZE_MAX_SUPPORTED_TABLE_VERSION = 3;
     private static final int CLEANING_UP_PROCEDURES_MAX_SUPPORTED_TABLE_VERSION = 3;
     private static final String RETENTION_THRESHOLD = "retention_threshold";
@@ -2363,7 +2364,7 @@ public class IcebergMetadata
 
         Table icebergTable = catalog.loadTable(session, tableHandle.getSchemaTableName());
 
-        verifyTableVersionForExecute(ADD_FILES, 2, icebergTable);
+        verifyTableVersionForExecute(ADD_FILES, ADD_FILES_MAX_SUPPORTED_TABLE_VERSION, icebergTable);
 
         return Optional.of(new IcebergTableExecuteHandle(
                 tableHandle.getSchemaTableName(),
@@ -2383,10 +2384,6 @@ public class IcebergMetadata
                     icebergTable.name(),
                     tableFormatVersion));
         }
-        if ((icebergTableProcedureId == ADD_FILES || icebergTableProcedureId == ADD_FILES_FROM_TABLE) && tableFormatVersion > 2) {
-            throw new TrinoException(NOT_SUPPORTED, "%s is not supported for Iceberg table format version > 2. Table %s format version is %s."
-                    .formatted(icebergTableProcedureId, icebergTable.name(), tableFormatVersion));
-        }
     }
 
     private Optional<ConnectorTableExecuteHandle> getTableHandleForAddFilesFromTable(ConnectorSession session, ConnectorAccessControl accessControl, IcebergTableHandle tableHandle, Map<String, Object> executeProperties)
@@ -2400,7 +2397,7 @@ public class IcebergMetadata
         RecursiveDirectory recursiveDirectory = (RecursiveDirectory) executeProperties.getOrDefault("recursive_directory", "fail");
 
         Table icebergTable = catalog.loadTable(session, tableHandle.getSchemaTableName());
-        verifyTableVersionForExecute(ADD_FILES_FROM_TABLE, OPTIMIZE_MAX_SUPPORTED_TABLE_VERSION, icebergTable);
+        verifyTableVersionForExecute(ADD_FILES_FROM_TABLE, ADD_FILES_MAX_SUPPORTED_TABLE_VERSION, icebergTable);
 
         HiveMetastore metastore = metastoreFactory.orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "This catalog does not support add_files_from_table procedure"))
                 .createMetastore(Optional.of(session.getIdentity()));
