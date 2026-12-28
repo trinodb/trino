@@ -129,6 +129,7 @@ public class TrinoJdbcCatalogFactory
                 typeManager,
                 tableOperationsProvider,
                 jdbcCatalog,
+                clientPool,
                 jdbcClient,
                 fileSystemFactory,
                 fileIoFactory,

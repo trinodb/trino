@@ -16,11 +16,14 @@ package io.trino.plugin.iceberg.catalog.jdbc;
 import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.airlift.log.Logger;
 import io.trino.cache.EvictableCacheBuilder;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.TableInfo;
+import io.trino.metastore.TableInfo.ExtendedRelationType;
 import io.trino.plugin.iceberg.IcebergUtil;
 import io.trino.plugin.iceberg.IcebergViewProperties;
 import io.trino.plugin.iceberg.catalog.AbstractTrinoCatalog;
@@ -42,6 +45,7 @@ import io.trino.spi.connector.ViewNotFoundException;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.type.TypeManager;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.ClientPool;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
@@ -49,12 +53,10 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
-import org.apache.iceberg.exceptions.NoSuchNamespaceException;
 import org.apache.iceberg.exceptions.NoSuchViewException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.jdbc.JdbcCatalog;
-import org.apache.iceberg.jdbc.UncheckedInterruptedException;
-import org.apache.iceberg.jdbc.UncheckedSQLException;
+import org.apache.iceberg.jdbc.JdbcClientPool;
 import org.apache.iceberg.util.LocationUtil;
 import org.apache.iceberg.view.ReplaceViewVersion;
 import org.apache.iceberg.view.SQLViewRepresentation;
@@ -66,7 +68,13 @@ import org.apache.iceberg.view.ViewMetadataParser;
 import org.apache.iceberg.view.ViewRepresentation;
 import org.apache.iceberg.view.ViewVersion;
 
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -78,7 +86,6 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.regex.Pattern;
 
@@ -112,12 +119,17 @@ public class TrinoJdbcCatalog
     private static final Pattern METADATA_SUFFIX_PATTERN = Pattern.compile("/metadata/[^/]*$");
 
     private static final int PER_QUERY_CACHE_SIZE = 1000;
+    private static final int NAMESPACE_BATCH_SIZE = 500;
+    private static final String TABLE_RECORD_TYPE = "TABLE";
+    private static final String VIEW_RECORD_TYPE = "VIEW";
 
     private final JdbcCatalog jdbcCatalog;
+    private final JdbcClientPool clientPool;
     private final IcebergJdbcClient jdbcClient;
     private final String defaultWarehouseDir;
     private final SchemaVersion schemaVersion;
     private final Executor metadataFetchingExecutor;
+    private volatile SchemaVersion effectiveSchemaVersion;
 
     private final Cache<SchemaTableName, TableMetadata> tableMetadataCache = EvictableCacheBuilder.newBuilder()
             .maximumSize(PER_QUERY_CACHE_SIZE)
@@ -128,6 +140,7 @@ public class TrinoJdbcCatalog
             TypeManager typeManager,
             IcebergTableOperationsProvider tableOperationsProvider,
             JdbcCatalog jdbcCatalog,
+            JdbcClientPool clientPool,
             IcebergJdbcClient jdbcClient,
             TrinoFileSystemFactory fileSystemFactory,
             ForwardingFileIoFactory fileIoFactory,
@@ -138,10 +151,14 @@ public class TrinoJdbcCatalog
     {
         super(catalogName, useUniqueTableLocation, typeManager, tableOperationsProvider, fileSystemFactory, fileIoFactory);
         this.jdbcCatalog = requireNonNull(jdbcCatalog, "jdbcCatalog is null");
+        this.clientPool = requireNonNull(clientPool, "clientPool is null");
         this.jdbcClient = requireNonNull(jdbcClient, "jdbcClient is null");
         this.defaultWarehouseDir = requireNonNull(defaultWarehouseDir, "defaultWarehouseDir is null");
         this.schemaVersion = requireNonNull(schemaVersion, "schemaVersion is null");
         this.metadataFetchingExecutor = requireNonNull(metadataFetchingExecutor, "metadataFetchingExecutor is null");
+        if (schemaVersion == SchemaVersion.V1) {
+            this.effectiveSchemaVersion = SchemaVersion.V1;
+        }
     }
 
     @Override
@@ -204,74 +221,148 @@ public class TrinoJdbcCatalog
     @Override
     public List<TableInfo> listTables(ConnectorSession session, Optional<String> namespace)
     {
-        List<String> namespaces = listNamespaces(session, namespace);
-
-        // Build as a map and convert to list for removing duplicate entries due to case difference
-        Map<SchemaTableName, TableInfo> tablesListBuilder = new HashMap<>();
-        for (String schemaName : namespaces) {
-            try {
-                listTableIdentifiers(schemaName, () -> jdbcCatalog.listTables(Namespace.of(schemaName))).stream()
-                        .map(tableId -> SchemaTableName.schemaTableName(schemaName, tableId.name()))
-                        .forEach(schemaTableName -> tablesListBuilder.put(schemaTableName, new TableInfo(schemaTableName, TableInfo.ExtendedRelationType.TABLE)));
-                listTableIdentifiers(schemaName, () -> jdbcCatalog.listViews(Namespace.of(schemaName))).stream()
-                        .map(tableId -> SchemaTableName.schemaTableName(schemaName, tableId.name()))
-                        .forEach(schemaTableName -> tablesListBuilder.put(schemaTableName, new TableInfo(schemaTableName, TableInfo.ExtendedRelationType.OTHER_VIEW)));
-            }
-            catch (NoSuchNamespaceException e) {
-                // Namespace may have been deleted
-            }
+        boolean hasIcebergTypeColumn = effectiveSchemaVersion() == SchemaVersion.V1;
+        String sql;
+        if (hasIcebergTypeColumn) {
+            sql = namespace.isPresent()
+                    ? "SELECT table_namespace, table_name, iceberg_type FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ?"
+                    : "SELECT table_namespace, table_name, iceberg_type FROM iceberg_tables WHERE catalog_name = ?";
         }
-        return ImmutableList.copyOf(tablesListBuilder.values());
+        else {
+            sql = namespace.isPresent()
+                    ? "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ?"
+                    : "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = ?";
+        }
+
+        String errorMessage = namespace.map(ns -> "Failed to list tables from namespace: " + ns).orElse("Failed to list tables");
+        return runQuery(errorMessage, connection -> {
+            // Build as a map and convert to list for removing duplicate entries due to case difference
+            Map<SchemaTableName, TableInfo> tables = new HashMap<>();
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, jdbcCatalog.name());
+                if (namespace.isPresent()) {
+                    statement.setString(2, namespace.get());
+                }
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        String tableNamespace = resultSet.getString(1);
+                        if (namespace.isEmpty() && !isTopLevelNamespace(tableNamespace)) {
+                            continue;
+                        }
+                        String tableName = resultSet.getString(2);
+                        ExtendedRelationType relationType;
+                        if (hasIcebergTypeColumn) {
+                            String icebergType = resultSet.getString(3);
+                            if (icebergType == null || TABLE_RECORD_TYPE.equals(icebergType)) {
+                                relationType = ExtendedRelationType.TABLE;
+                            }
+                            else if (VIEW_RECORD_TYPE.equals(icebergType)) {
+                                relationType = ExtendedRelationType.OTHER_VIEW;
+                            }
+                            else {
+                                continue;
+                            }
+                        }
+                        else {
+                            relationType = ExtendedRelationType.TABLE;
+                        }
+                        SchemaTableName schemaTableName = SchemaTableName.schemaTableName(tableNamespace, tableName);
+                        if (relationType == ExtendedRelationType.OTHER_VIEW || !tables.containsKey(schemaTableName)) {
+                            tables.put(schemaTableName, new TableInfo(schemaTableName, relationType));
+                        }
+                    }
+                }
+            }
+            return ImmutableList.copyOf(tables.values());
+        });
     }
 
     @Override
     public List<SchemaTableName> listIcebergTables(ConnectorSession session, List<String> filter)
     {
-        List<String> namespaces = filter.isEmpty()
-                ? listNamespaces(session)
-                : filter.stream().filter(namespace -> namespaceExists(session, namespace)).collect(toImmutableList());
+        boolean hasIcebergTypeColumn = effectiveSchemaVersion() == SchemaVersion.V1;
+        String typePredicate = hasIcebergTypeColumn ? " AND (iceberg_type = 'TABLE' OR iceberg_type IS NULL)" : "";
 
-        // Build as a set and convert to list for removing duplicate entries due to case difference
-        Set<SchemaTableName> tablesListBuilder = new HashSet<>();
-        for (String schemaName : namespaces) {
-            try {
-                listTableIdentifiers(schemaName, () -> jdbcCatalog.listTables(Namespace.of(schemaName))).stream()
-                        .map(tableId -> SchemaTableName.schemaTableName(schemaName, tableId.name()))
-                        .forEach(tablesListBuilder::add);
-            }
-            catch (NoSuchNamespaceException e) {
-                // Namespace may have been deleted
-            }
+        if (filter.isEmpty()) {
+            String sql = "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = ?" + typePredicate;
+            return runQuery("Failed to list tables", connection -> {
+                // Build as a set and convert to list for removing duplicate entries due to case difference
+                Set<SchemaTableName> tables = new HashSet<>();
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, jdbcCatalog.name());
+                    try (ResultSet resultSet = statement.executeQuery()) {
+                        while (resultSet.next()) {
+                            String tableNamespace = resultSet.getString(1);
+                            if (!isTopLevelNamespace(tableNamespace)) {
+                                continue;
+                            }
+                            tables.add(SchemaTableName.schemaTableName(tableNamespace, resultSet.getString(2)));
+                        }
+                    }
+                }
+                return ImmutableList.copyOf(tables);
+            });
         }
-        return ImmutableList.copyOf(tablesListBuilder);
+
+        List<String> distinctNamespaces = ImmutableList.copyOf(ImmutableSet.copyOf(filter));
+        return runQuery("Failed to list tables", connection -> {
+            // Build as a set and convert to list for removing duplicate entries due to case difference
+            Set<SchemaTableName> tables = new HashSet<>();
+            for (List<String> batch : Lists.partition(distinctNamespaces, NAMESPACE_BATCH_SIZE)) {
+                String sql;
+                if (batch.size() == 1) {
+                    sql = "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ?" + typePredicate;
+                }
+                else {
+                    String placeholders = String.join(", ", Collections.nCopies(batch.size(), "?"));
+                    sql = "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = ? AND table_namespace IN (" + placeholders + ")" + typePredicate;
+                }
+                try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                    statement.setString(1, jdbcCatalog.name());
+                    for (int i = 0; i < batch.size(); i++) {
+                        statement.setString(i + 2, batch.get(i));
+                    }
+                    try (ResultSet resultSet = statement.executeQuery()) {
+                        while (resultSet.next()) {
+                            tables.add(SchemaTableName.schemaTableName(resultSet.getString(1), resultSet.getString(2)));
+                        }
+                    }
+                }
+            }
+            return ImmutableList.copyOf(tables);
+        });
     }
 
     @Override
     public List<SchemaTableName> listViews(ConnectorSession session, Optional<String> namespace)
     {
-        List<String> namespaces = listNamespaces(session, namespace);
+        if (effectiveSchemaVersion() == SchemaVersion.V0) {
+            return ImmutableList.of();
+        }
 
-        ImmutableList.Builder<SchemaTableName> viewNames = ImmutableList.builder();
-        for (String ns : namespaces) {
-            listTableIdentifiers(ns, () -> jdbcCatalog.listViews(Namespace.of(ns))).stream()
-                    .map(id -> SchemaTableName.schemaTableName(id.namespace().toString(), id.name()))
-                    .forEach(viewNames::add);
-        }
-        return viewNames.build();
-    }
-
-    private static List<TableIdentifier> listTableIdentifiers(String namespace, Supplier<List<TableIdentifier>> tableIdentifiersProvider)
-    {
-        try {
-            return tableIdentifiersProvider.get();
-        }
-        catch (NoSuchNamespaceException e) {
-            // Namespace may have been deleted during listing
-        }
-        catch (UncheckedSQLException | UncheckedInterruptedException e) {
-            throw new TrinoException(ICEBERG_CATALOG_ERROR, "Failed to list tables from namespace: " + namespace, e);
-        }
-        return ImmutableList.of();
+        String sql = namespace.isPresent()
+                ? "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ? AND iceberg_type = 'VIEW'"
+                : "SELECT table_namespace, table_name FROM iceberg_tables WHERE catalog_name = ? AND iceberg_type = 'VIEW'";
+        String errorMessage = namespace.map(ns -> "Failed to list views from namespace: " + ns).orElse("Failed to list views");
+        return runQuery(errorMessage, connection -> {
+            Set<SchemaTableName> views = new HashSet<>();
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, jdbcCatalog.name());
+                if (namespace.isPresent()) {
+                    statement.setString(2, namespace.get());
+                }
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        String tableNamespace = resultSet.getString(1);
+                        if (namespace.isEmpty() && !isTopLevelNamespace(tableNamespace)) {
+                            continue;
+                        }
+                        views.add(SchemaTableName.schemaTableName(tableNamespace, resultSet.getString(2)));
+                    }
+                }
+            }
+            return ImmutableList.copyOf(views);
+        });
     }
 
     @Override
@@ -294,15 +385,45 @@ public class TrinoJdbcCatalog
         return Optional.empty();
     }
 
-    private List<String> listNamespaces(ConnectorSession session, Optional<String> namespace)
+    private SchemaVersion effectiveSchemaVersion()
     {
-        if (namespace.isPresent()) {
-            if (!namespaceExists(session, namespace.get())) {
-                return ImmutableList.of();
-            }
-            return ImmutableList.of(namespace.get());
+        SchemaVersion resolved = effectiveSchemaVersion;
+        if (resolved != null) {
+            return resolved;
         }
-        return listNamespaces(session);
+
+        boolean hasIcebergTypeColumn = runQuery(
+                "Failed to inspect iceberg_tables schema",
+                connection -> {
+                    DatabaseMetaData metaData = connection.getMetaData();
+                    String tableName = metaData.storesUpperCaseIdentifiers() ? "ICEBERG_TABLES" : "iceberg_tables";
+                    String columnName = metaData.storesUpperCaseIdentifiers() ? "ICEBERG_TYPE" : "iceberg_type";
+                    try (ResultSet columns = metaData.getColumns(null, null, tableName, columnName)) {
+                        return columns.next();
+                    }
+                });
+        resolved = hasIcebergTypeColumn ? SchemaVersion.V1 : SchemaVersion.V0;
+        effectiveSchemaVersion = resolved;
+        return resolved;
+    }
+
+    private <T> T runQuery(String errorMessage, ClientPool.Action<T, Connection, SQLException> action)
+    {
+        try {
+            return clientPool.run(action);
+        }
+        catch (SQLException e) {
+            throw new TrinoException(ICEBERG_CATALOG_ERROR, errorMessage, e);
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new TrinoException(ICEBERG_CATALOG_ERROR, errorMessage, e);
+        }
+    }
+
+    private static boolean isTopLevelNamespace(String tableNamespace)
+    {
+        return tableNamespace != null && !tableNamespace.isEmpty() && !tableNamespace.contains(".");
     }
 
     @Override
@@ -500,13 +621,18 @@ public class TrinoJdbcCatalog
         definition.getOwner().ifPresent(owner -> properties.put(ICEBERG_VIEW_RUN_AS_OWNER, owner));
         definition.getComment().ifPresent(comment -> properties.put(COMMENT, comment));
         Schema schema = IcebergUtil.schemaFromViewColumns(typeManager, definition.getColumns());
-        Optional<String> locationProperty = IcebergViewProperties.getLocation(viewProperties);
-        String viewLocation = locationProperty.map(LocationUtil::stripTrailingSlash).orElse(defaultTableLocation(session, schemaViewName));
-        ViewBuilder viewBuilder = jdbcCatalog.buildView(toIdentifier(schemaViewName));
-        if (replace && jdbcCatalog.viewExists(toIdentifier(schemaViewName))) {
+        TableIdentifier viewIdentifier = toIdentifier(schemaViewName);
+        String viewLocation;
+        if (replace && jdbcCatalog.viewExists(viewIdentifier)) {
             viewLocation = loadIcebergView(schemaViewName).location();
         }
-        viewBuilder = viewBuilder.withSchema(schema)
+        else {
+            viewLocation = IcebergViewProperties.getLocation(viewProperties)
+                    .map(LocationUtil::stripTrailingSlash)
+                    .orElseGet(() -> defaultTableLocation(session, schemaViewName));
+        }
+        ViewBuilder viewBuilder = jdbcCatalog.buildView(viewIdentifier)
+                .withSchema(schema)
                 .withQuery("trino", definition.getOriginalSql())
                 .withDefaultNamespace(Namespace.of(schemaViewName.getSchemaName()))
                 .withDefaultCatalog(definition.getCatalog().orElse(null))
@@ -547,24 +673,52 @@ public class TrinoJdbcCatalog
             return ImmutableMap.of();
         }
 
-        List<Callable<Optional<Map.Entry<SchemaTableName, ConnectorViewDefinition>>>> tasks = new ArrayList<>();
-        for (String ns : listNamespaces(session, namespace)) {
-            jdbcClient.getViewMetadataLocations(ns).forEach((viewName, metadataLocation) -> {
-                SchemaTableName schemaTableName = SchemaTableName.schemaTableName(ns, viewName);
-                tasks.add(() -> {
-                    try {
-                        return loadViewDefinition(session, schemaTableName, metadataLocation).map(definition -> Map.entry(schemaTableName, definition));
-                    }
-                    catch (TrinoException e) {
-                        if (e.getErrorCode().equals(ICEBERG_UNSUPPORTED_VIEW_DIALECT.toErrorCode())) {
-                            LOG.debug(e, "Skip unsupported view dialect: %s", schemaTableName);
-                            return Optional.empty();
+        String sql = namespace.isPresent()
+                ? "SELECT table_namespace, table_name, metadata_location FROM iceberg_tables WHERE catalog_name = ? AND table_namespace = ? AND iceberg_type = 'VIEW'"
+                : "SELECT table_namespace, table_name, metadata_location FROM iceberg_tables WHERE catalog_name = ? AND iceberg_type = 'VIEW'";
+        String errorMessage = namespace.map(ns -> "Failed to list views from namespace: " + ns).orElse("Failed to list views");
+        Map<SchemaTableName, String> viewMetadataLocations = runQuery(errorMessage, connection -> {
+            Map<SchemaTableName, String> locations = new HashMap<>();
+            try (PreparedStatement statement = connection.prepareStatement(sql)) {
+                statement.setString(1, jdbcCatalog.name());
+                if (namespace.isPresent()) {
+                    statement.setString(2, namespace.get());
+                }
+                try (ResultSet resultSet = statement.executeQuery()) {
+                    while (resultSet.next()) {
+                        String tableNamespace = resultSet.getString(1);
+                        if (namespace.isEmpty() && !isTopLevelNamespace(tableNamespace)) {
+                            continue;
                         }
-                        throw e;
+                        String tableName = resultSet.getString(2);
+                        String metadataLocation = resultSet.getString(3);
+                        if (metadataLocation == null) {
+                            continue;
+                        }
+                        locations.put(SchemaTableName.schemaTableName(tableNamespace, tableName), metadataLocation);
                     }
-                });
-            });
+                }
+            }
+            return ImmutableMap.copyOf(locations);
+        });
+
+        if (viewMetadataLocations.isEmpty()) {
+            return ImmutableMap.of();
         }
+
+        List<Callable<Optional<Map.Entry<SchemaTableName, ConnectorViewDefinition>>>> tasks = new ArrayList<>(viewMetadataLocations.size());
+        viewMetadataLocations.forEach((schemaTableName, metadataLocation) -> tasks.add(() -> {
+            try {
+                return loadViewDefinition(session, schemaTableName, metadataLocation).map(definition -> Map.entry(schemaTableName, definition));
+            }
+            catch (TrinoException e) {
+                if (e.getErrorCode().equals(ICEBERG_UNSUPPORTED_VIEW_DIALECT.toErrorCode())) {
+                    LOG.debug(e, "Skip unsupported view dialect: %s", schemaTableName);
+                    return Optional.empty();
+                }
+                throw e;
+            }
+        }));
 
         ImmutableMap.Builder<SchemaTableName, ConnectorViewDefinition> views = ImmutableMap.builder();
         try {
