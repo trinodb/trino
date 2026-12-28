@@ -23,7 +23,6 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Multiset;
-import com.google.errorprone.annotations.FormatMethod;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import dev.failsafe.Failsafe;
 import dev.failsafe.FailsafeException;
@@ -1387,7 +1386,7 @@ public class SemiTransactionalHiveMetastore
             // We start the transaction immediately, and allocate the write lock and the writeId,
             // because we need the writeId to write the delta files.
             HiveTransaction hiveTransaction = makeHiveTransaction(session, transactionId -> {
-                acquireTableWriteLock(
+                delegate.acquireTableWriteLock(
                         new AcidTransactionOwner(session.getUser()),
                         queryId,
                         transactionId,
@@ -1395,7 +1394,7 @@ public class SemiTransactionalHiveMetastore
                         table.getTableName(),
                         operation,
                         !table.getPartitionColumns().isEmpty());
-                long writeId = allocateWriteId(table.getDatabaseName(), table.getTableName(), transactionId);
+                long writeId = delegate.allocateWriteId(table.getDatabaseName(), table.getTableName(), transactionId);
                 return new AcidTransaction(operation, transactionId, writeId);
             });
             hiveTransactionSupplier = Optional.of(() -> hiveTransaction);
@@ -1825,7 +1824,7 @@ public class SemiTransactionalHiveMetastore
 
             if (isAcidTransactionRunning()) {
                 AcidTransaction transaction = getRequiredAcidTransaction();
-                updateTableWriteId(table.getDatabaseName(), table.getTableName(), transaction.getAcidTransactionId(), transaction.getWriteId(), OptionalLong.empty());
+                delegate.updateTableWriteId(table.getDatabaseName(), table.getTableName(), transaction.getAcidTransactionId(), transaction.getWriteId(), OptionalLong.empty());
             }
         }
 
@@ -1850,7 +1849,7 @@ public class SemiTransactionalHiveMetastore
                     tableAndMore.getStatisticsUpdate(),
                     MERGE_INCREMENTAL));
 
-            updateTableWriteId(table.getDatabaseName(), table.getTableName(), transaction.getAcidTransactionId(), transaction.getWriteId(), OptionalLong.empty());
+            delegate.updateTableWriteId(table.getDatabaseName(), table.getTableName(), transaction.getAcidTransactionId(), transaction.getWriteId(), OptionalLong.empty());
         }
 
         private void prepareDropPartition(SchemaTableName schemaTableName, List<String> partitionValues, boolean deleteData)
@@ -2066,7 +2065,7 @@ public class SemiTransactionalHiveMetastore
                     fileSystem.deleteDirectory(deletionTask.location());
                 }
                 catch (IOException e) {
-                    logCleanupFailure(e, "Error deleting directory: %s", deletionTask.location());
+                    log.warn(e, "Error deleting directory: %s", deletionTask.location());
                 }
             }
         }
@@ -2083,7 +2082,7 @@ public class SemiTransactionalHiveMetastore
                     }
                 }
                 catch (Throwable throwable) {
-                    logCleanupFailure(throwable, "failed to undo rename of partition directory: %s to %s", directoryRenameTask.renameFrom(), directoryRenameTask.renameTo());
+                    log.warn(throwable, "failed to undo rename of partition directory: %s to %s", directoryRenameTask.renameFrom(), directoryRenameTask.renameTo());
                 }
             }
         }
@@ -2201,7 +2200,7 @@ public class SemiTransactionalHiveMetastore
             for (PartitionAdder partitionAdder : partitionAdders.values()) {
                 List<List<String>> partitionsFailedToRollback = partitionAdder.rollback();
                 if (!partitionsFailedToRollback.isEmpty()) {
-                    logCleanupFailure(
+                    log.warn(
                             "Failed to rollback: add_partition for partitions %s.%s %s",
                             partitionAdder.getSchemaName(),
                             partitionAdder.getTableName(),
@@ -2217,7 +2216,7 @@ public class SemiTransactionalHiveMetastore
                     addTableOperation.undo(delegate);
                 }
                 catch (Throwable throwable) {
-                    logCleanupFailure(throwable, "failed to rollback: %s", addTableOperation.getDescription());
+                    log.warn(throwable, "failed to rollback: %s", addTableOperation.getDescription());
                 }
             }
         }
@@ -2229,7 +2228,7 @@ public class SemiTransactionalHiveMetastore
                     alterTableOperation.undo(delegate, transaction);
                 }
                 catch (Throwable throwable) {
-                    logCleanupFailure(throwable, "failed to rollback: %s", alterTableOperation.getDescription());
+                    log.warn(throwable, "failed to rollback: %s", alterTableOperation.getDescription());
                 }
             }
         }
@@ -2241,7 +2240,7 @@ public class SemiTransactionalHiveMetastore
                     alterPartitionOperation.undo(delegate);
                 }
                 catch (Throwable throwable) {
-                    logCleanupFailure(throwable, "failed to rollback: %s", alterPartitionOperation.getDescription());
+                    log.warn(throwable, "failed to rollback: %s", alterPartitionOperation.getDescription());
                 }
             }
         }
@@ -2255,7 +2254,7 @@ public class SemiTransactionalHiveMetastore
                         batch.undo(delegate, transaction);
                     }
                     catch (Throwable throwable) {
-                        logCleanupFailure(throwable, "failed to rollback: %s", batch.getDescription());
+                        log.warn(throwable, "failed to rollback: %s", batch.getDescription());
                     }
                 }, updateExecutor));
             }
@@ -2376,7 +2375,7 @@ public class SemiTransactionalHiveMetastore
                         }
                     }
                     else {
-                        logCleanupFailure(
+                        log.warn(
                                 "Error rolling back write to table %s.%s. Data directory may contain temporary data. Table was dropped in another transaction.",
                                 schemaTableName.getSchemaName(),
                                 schemaTableName.getTableName());
@@ -2441,18 +2440,6 @@ public class SemiTransactionalHiveMetastore
         }
     }
 
-    @FormatMethod
-    private static void logCleanupFailure(String format, Object... args)
-    {
-        log.warn(format, args);
-    }
-
-    @FormatMethod
-    private static void logCleanupFailure(Throwable t, String format, Object... args)
-    {
-        log.warn(t, format, args);
-    }
-
     private static void addSuppressedExceptions(List<Throwable> suppressedExceptions, Throwable t, List<String> descriptions, String description)
     {
         descriptions.add(description);
@@ -2496,14 +2483,14 @@ public class SemiTransactionalHiveMetastore
                 queryIds,
                 deleteEmptyDirectories);
         if (!recursiveDeleteResult.notDeletedEligibleItems().isEmpty()) {
-            logCleanupFailure(
+            log.warn(
                     "Error deleting directory %s for %s. Some eligible items cannot be deleted: %s.",
                     directory.toString(),
                     reason,
                     recursiveDeleteResult.notDeletedEligibleItems());
         }
         else if (deleteEmptyDirectories && !recursiveDeleteResult.directoryNoLongerExists()) {
-            logCleanupFailure(
+            log.warn(
                     "Error deleting directory %s for %s. Cannot delete the directory.",
                     directory.toString(),
                     reason);
@@ -3450,28 +3437,6 @@ public class SemiTransactionalHiveMetastore
     private interface ExclusiveOperation
     {
         void execute(HiveMetastore delegate);
-    }
-
-    private long allocateWriteId(String dbName, String tableName, long transactionId)
-    {
-        return delegate.allocateWriteId(dbName, tableName, transactionId);
-    }
-
-    private void acquireTableWriteLock(
-            AcidTransactionOwner transactionOwner,
-            String queryId,
-            long transactionId,
-            String dbName,
-            String tableName,
-            AcidOperation operation,
-            boolean isPartitioned)
-    {
-        delegate.acquireTableWriteLock(transactionOwner, queryId, transactionId, dbName, tableName, operation, isPartitioned);
-    }
-
-    private void updateTableWriteId(String dbName, String tableName, long transactionId, long writeId, OptionalLong rowCountChange)
-    {
-        delegate.updateTableWriteId(dbName, tableName, transactionId, writeId, rowCountChange);
     }
 
     public void addDynamicPartitions(String dbName, String tableName, List<String> partitionNames, long transactionId, long writeId, AcidOperation operation)
