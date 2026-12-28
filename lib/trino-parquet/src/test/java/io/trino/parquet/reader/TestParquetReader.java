@@ -312,6 +312,59 @@ public class TestParquetReader
     }
 
     @Test
+    public void testTrySelectPositionsRejectedAfterAcceptedRetainedSizeAccounting()
+            throws IOException
+    {
+        int rowCount = 4_096;
+        List<String> columnNames = ImmutableList.of("column");
+        List<Type> types = ImmutableList.of(BIGINT);
+        BlockBuilder values = BIGINT.createFixedSizeBlockBuilder(rowCount);
+        for (int position = 0; position < rowCount; position++) {
+            BIGINT.writeLong(values, position);
+        }
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder()
+                                .setMaxPageValueCount(rowCount)
+                                .build(),
+                        types,
+                        columnNames,
+                        ImmutableList.of(new Page(values.build()))),
+                ParquetReaderOptions.defaultOptions());
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        try (ParquetReader reader = createParquetReader(dataSource, parquetMetadata, newSimpleAggregatedMemoryContext(), types, columnNames)) {
+            long firstRow = 0;
+            SourcePage page = reader.nextPage();
+            while (page.getPositionCount() < 1_024) {
+                firstRow += page.getPositionCount();
+                page = reader.nextPage();
+            }
+
+            int[] firstSelection = IntStream.range(400, 440).toArray();
+            assertThat(page.trySelectPositions(firstSelection, 0, firstSelection.length)).isTrue();
+            assertRetainedSizeAccounting(page);
+
+            // Second selection is not strictly ascending, so trySelectPositions returns false and clears cached read modes
+            int[] rejectedSelection = {2, 1};
+            assertThat(page.trySelectPositions(rejectedSelection, 0, rejectedSelection.length)).isFalse();
+            assertThat(page.getPositionCount()).isEqualTo(firstSelection.length);
+            assertRetainedSizeAccounting(page);
+
+            long pageFirstRow = firstRow;
+            assertThat(blockValues(page.getBlock(0))).containsExactlyElementsOf(
+                    IntStream.range(400, 440).mapToLong(position -> pageFirstRow + position).boxed().toList());
+            assertRetainedSizeAccounting(page);
+        }
+    }
+
+    private static void assertRetainedSizeAccounting(SourcePage page)
+    {
+        long[] retainedBytes = {0};
+        page.retainedBytesForEachPart((_, bytes) -> retainedBytes[0] += bytes);
+        assertThat(retainedBytes[0]).isEqualTo(page.getRetainedSizeInBytes());
+    }
+
+    @Test
     public void testColumnReaderMemoryUsage()
             throws IOException
     {
@@ -1066,9 +1119,7 @@ public class TestParquetReader
             assertThat(page.trySelectPositions(offeredSelection, 1, 2)).isTrue();
             Arrays.fill(offeredSelection, 0);
 
-            long[] retainedBytes = {0};
-            page.retainedBytesForEachPart((_, bytes) -> retainedBytes[0] += bytes);
-            assertThat(retainedBytes[0]).isEqualTo(page.getRetainedSizeInBytes());
+            assertRetainedSizeAccounting(page);
 
             assertThat(blockValues(page.getBlock(0))).containsExactly(firstRow + 1, firstRow + 3);
         }
