@@ -40,7 +40,6 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.BigintType;
-import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
@@ -83,6 +82,8 @@ import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntr
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.PROTOCOL;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.REMOVE;
 import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterator.EntryType.TRANSACTION;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
@@ -92,7 +93,6 @@ import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.util.DateTimeUtils.parseDate;
-import static java.math.RoundingMode.HALF_UP;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -1166,11 +1166,9 @@ public class TestCheckpointWriter
                 }
                 comparableStats.put(key, stringValue);
             }
-            else if (type instanceof DecimalType decimalType && statsValue instanceof Double doubleValue) {
-                // Convert Decimals to a String representation for comparison
-                comparableStats.put(key, BigDecimal.valueOf(doubleValue)
-                        .setScale(decimalType.getScale(), HALF_UP)
-                        .toPlainString());
+            else if ((type == REAL || type == DOUBLE) && statsValue instanceof BigDecimal decimal) {
+                // JSON statistics read fractional numbers as BigDecimal, while the checkpoint holds float and double values
+                comparableStats.put(key, type == REAL ? Float.toString(decimal.floatValue()) : Double.toString(decimal.doubleValue()));
             }
             else {
                 comparableStats.put(key, statsValue.toString());

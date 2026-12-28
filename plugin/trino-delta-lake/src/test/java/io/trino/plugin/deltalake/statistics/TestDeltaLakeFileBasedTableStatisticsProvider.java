@@ -70,6 +70,7 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.POSITIVE_INFINITY;
+import static java.lang.Double.doubleToRawLongBits;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestDeltaLakeFileBasedTableStatisticsProvider
@@ -179,8 +180,8 @@ public class TestDeltaLakeFileBasedTableStatisticsProvider
         DeltaLakeTableHandle tableHandle = registerTable("negative_zero");
         TableStatistics stats = getTableStatistics(SESSION, tableHandle);
         ColumnStatistics columnStatistics = stats.getColumnStatistics().get(COLUMN_HANDLE);
-        assertThat(columnStatistics.getRange().get().getMin()).isEqualTo(-0.0d);
-        assertThat(columnStatistics.getRange().get().getMax()).isEqualTo(-0.0d);
+        assertThat(doubleToRawLongBits(columnStatistics.getRange().get().getMin())).isEqualTo(doubleToRawLongBits(-0.0d));
+        assertThat(doubleToRawLongBits(columnStatistics.getRange().get().getMax())).isEqualTo(doubleToRawLongBits(-0.0d));
     }
 
     @Test
