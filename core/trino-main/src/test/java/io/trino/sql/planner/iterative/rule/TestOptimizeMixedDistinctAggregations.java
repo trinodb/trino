@@ -24,8 +24,12 @@ import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.ValuesNode;
 import org.junit.jupiter.api.Test;
+
+import java.util.List;
 
 import static io.trino.SystemSessionProperties.DISTINCT_AGGREGATIONS_STRATEGY;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
@@ -52,185 +56,7 @@ public class TestOptimizeMixedDistinctAggregations
     @Test
     public void testGlobalWithNonDistinct()
     {
-        // 0 distinct aggregations
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .globalGrouping()
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT)))))
-                .doesNotFire();
-
-        // 1 distinct aggregation
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .globalGrouping()
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT)))))
-                .matches(aggregation(
-                        globalAggregation(),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
-                                aggregation(
-                                        singleGroupingSet("b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("a-non-distinct"),
-                                                        ImmutableList.of("b")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b"))))));
-
-        // 2 distinct aggregations
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .globalGrouping()
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT)))))
-                .matches(aggregation(
-                        globalAggregation(),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("a-non-distinct"),
-                                                        ImmutableList.of("b"),
-                                                        ImmutableList.of("c")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c"))))));
-
-        // 3 distinct aggregations, 2 on the same input
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .globalGrouping()
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct3", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT)))))
-                .matches(aggregation(
-                        globalAggregation(),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2"),
-                                "distinct3-final", aggregationFunction("sum", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("a-non-distinct"),
-                                                        ImmutableList.of("b"),
-                                                        ImmutableList.of("c")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c"))))));
-
-        // 2 distinct aggregations, 2 non-distinct
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .globalGrouping()
-                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "d"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("d", BIGINT)))))
-                .matches(aggregation(
-                        globalAggregation(),
-                        ImmutableMap.of(
-                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
-                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("b", "c", "group_id"),
-                                        ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("a-non-distinct", "d-non-distinct"),
-                                                        ImmutableList.of("b"),
-                                                        ImmutableList.of("c")),
-                                                ImmutableMap.of("a-non-distinct", "a", "d-non-distinct", "d"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "d"))))));
-
-        // 2 distinct aggregations, 2 non-distinct on the same input
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .globalGrouping()
-                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT)))))
-                .matches(aggregation(
-                        globalAggregation(),
-                        ImmutableMap.of(
-                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
-                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("b", "c", "group_id"),
-                                        ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("a-non-distinct"),
-                                                        ImmutableList.of("b"),
-                                                        ImmutableList.of("c")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c"))))));
+        assertMixedDistinctAggregationsWithNonDistinct(ImmutableList.of());
     }
 
     @Test
@@ -512,185 +338,7 @@ public class TestOptimizeMixedDistinctAggregations
     @Test
     public void testGroupByOneColumnWithNonDistinct()
     {
-        // 0 distinct aggregations
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("groupingKey", BIGINT)))))
-                .doesNotFire();
-
-        // 1 distinct aggregation
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("groupingKey", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey"),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey", "b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "groupingKey"))))));
-
-        // 2 distinct aggregations
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("groupingKey", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey"),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey"),
-                                                        ImmutableList.of("c", "groupingKey")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "groupingKey"))))));
-
-        // 3 distinct aggregations, 2 on the same input
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct3", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("groupingKey", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey"),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2"),
-                                "distinct3-final", aggregationFunction("sum", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey"),
-                                                        ImmutableList.of("c", "groupingKey")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "groupingKey"))))));
-
-        // 2 distinct aggregations, 2 non-distinct
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey", BIGINT))
-                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "d"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("d", BIGINT), p.symbol("groupingKey", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey"),
-                        ImmutableMap.of(
-                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
-                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey", "b", "c", "group_id"),
-                                        ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey", "a-non-distinct", "d-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey"),
-                                                        ImmutableList.of("c", "groupingKey")),
-                                                ImmutableMap.of("a-non-distinct", "a", "d-non-distinct", "d"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "d", "groupingKey"))))));
-
-        // 2 distinct aggregations, 2 non-distinct on the same input
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey", BIGINT))
-                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("groupingKey", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey"),
-                        ImmutableMap.of(
-                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
-                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey", "b", "c", "group_id"),
-                                        ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey"),
-                                                        ImmutableList.of("c", "groupingKey")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "groupingKey"))))));
+        assertMixedDistinctAggregationsWithNonDistinct(ImmutableList.of("groupingKey"));
     }
 
     @Test
@@ -763,185 +411,7 @@ public class TestOptimizeMixedDistinctAggregations
     @Test
     public void testGroupByMultipleColumnWithNonDistinct()
     {
-        // 0 distinct aggregations
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
-                .doesNotFire();
-
-        // 1 distinct aggregation
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey1", "groupingKey2"),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey1", "groupingKey2", "b", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey1", "groupingKey2")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "groupingKey1", "groupingKey2"))))));
-
-        // 2 distinct aggregations
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey1", "groupingKey2"),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey1", "groupingKey2"),
-                                                        ImmutableList.of("c", "groupingKey1", "groupingKey2")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "groupingKey1", "groupingKey2"))))));
-
-        // 3 distinct aggregations, 2 on the same input
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT))
-                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct3", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey1", "groupingKey2"),
-                        ImmutableMap.of(
-                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2"),
-                                "distinct3-final", aggregationFunction("sum", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
-                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey1", "groupingKey2"),
-                                                        ImmutableList.of("c", "groupingKey1", "groupingKey2")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "groupingKey1", "groupingKey2"))))));
-
-        // 2 distinct aggregations, 2 non-distinct
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2"))
-                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "d"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("d", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey1", "groupingKey2"),
-                        ImmutableMap.of(
-                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
-                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
-                                        ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct", "d-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey1", "groupingKey2"),
-                                                        ImmutableList.of("c", "groupingKey1", "groupingKey2")),
-                                                ImmutableMap.of("a-non-distinct", "a", "d-non-distinct", "d"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "d", "groupingKey1", "groupingKey2"))))));
-
-        // 2 distinct aggregations, 2 non-distinct on the same input
-        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
-                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
-                .on(p -> p.aggregation(builder -> builder
-                        .singleGroupingSet(p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT))
-                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("c", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
-                .matches(aggregation(
-                        singleGroupingSet("groupingKey1", "groupingKey2"),
-                        ImmutableMap.of(
-                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
-                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
-                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
-                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
-                        project(
-                                ImmutableMap.of(
-                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
-                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
-                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
-                                aggregation(
-                                        singleGroupingSet("groupingKey1", "groupingKey2", "b", "c", "group_id"),
-                                        ImmutableMap.of(
-                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
-                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a-non-distinct"))),
-                                        groupId(
-                                                ImmutableList.of(
-                                                        ImmutableList.of("groupingKey1", "groupingKey2", "a-non-distinct"),
-                                                        ImmutableList.of("b", "groupingKey1", "groupingKey2"),
-                                                        ImmutableList.of("c", "groupingKey1", "groupingKey2")),
-                                                ImmutableMap.of("a-non-distinct", "a"),
-                                                ImmutableList.of(),
-                                                "group_id",
-                                                values("a", "b", "c", "groupingKey1", "groupingKey2"))))));
+        assertMixedDistinctAggregationsWithNonDistinct(ImmutableList.of("groupingKey1", "groupingKey2"));
     }
 
     @Test
@@ -1176,5 +646,223 @@ public class TestOptimizeMixedDistinctAggregations
                                 p.symbol("groupingKey2", BIGINT),
                                 p.symbol("groupingKey3", BIGINT)))))
                 .doesNotFire();
+    }
+
+    private void assertMixedDistinctAggregationsWithNonDistinct(List<String> groupingKeys)
+    {
+        // 0 distinct aggregations
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(groupingKeySymbols(p, groupingKeys))
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .source(valuesWithGroupingKeys(p, groupingKeys, "a"))))
+                .doesNotFire();
+
+        // 1 distinct aggregation
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(groupingKeySymbols(p, groupingKeys))
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .source(valuesWithGroupingKeys(p, groupingKeys, "a", "b"))))
+                .matches(aggregation(
+                        singleGroupingSet(groupingKeys),
+                        ImmutableMap.of(
+                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
+                                "distinct-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1")),
+                        project(
+                                ImmutableMap.of(
+                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
+                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L)))),
+                                aggregation(
+                                        singleGroupingSet(concat(groupingKeys, "b", "group_id")),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        concat(groupingKeys, "a-non-distinct"),
+                                                        concat(ImmutableList.of("b"), groupingKeys)),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
+                                                "group_id",
+                                                values(concat(ImmutableList.of("a", "b"), groupingKeys)))))));
+
+        // 2 distinct aggregations
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(groupingKeySymbols(p, groupingKeys))
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
+                        .source(valuesWithGroupingKeys(p, groupingKeys, "a", "b", "c"))))
+                .matches(aggregation(
+                        singleGroupingSet(groupingKeys),
+                        ImmutableMap.of(
+                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
+                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
+                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
+                        project(
+                                ImmutableMap.of(
+                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
+                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
+                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
+                                aggregation(
+                                        singleGroupingSet(concat(groupingKeys, "b", "c", "group_id")),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        concat(groupingKeys, "a-non-distinct"),
+                                                        concat(ImmutableList.of("b"), groupingKeys),
+                                                        concat(ImmutableList.of("c"), groupingKeys)),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
+                                                "group_id",
+                                                values(concat(ImmutableList.of("a", "b", "c"), groupingKeys)))))));
+
+        // 3 distinct aggregations, 2 on the same input
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(groupingKeySymbols(p, groupingKeys))
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct3", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
+                        .source(valuesWithGroupingKeys(p, groupingKeys, "a", "b", "c"))))
+                .matches(aggregation(
+                        singleGroupingSet(groupingKeys),
+                        ImmutableMap.of(
+                                "non-distinct-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct")), "gid-filter-0"),
+                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
+                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2"),
+                                "distinct3-final", aggregationFunction("sum", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
+                        project(
+                                ImmutableMap.of(
+                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
+                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
+                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
+                                aggregation(
+                                        singleGroupingSet(concat(groupingKeys, "b", "c", "group_id")),
+                                        ImmutableMap.of("non-distinct", aggregationFunction("sum", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        concat(groupingKeys, "a-non-distinct"),
+                                                        concat(ImmutableList.of("b"), groupingKeys),
+                                                        concat(ImmutableList.of("c"), groupingKeys)),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
+                                                "group_id",
+                                                values(concat(ImmutableList.of("a", "b", "c"), groupingKeys)))))));
+
+        // 2 distinct aggregations, 2 non-distinct
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(groupingKeySymbols(p, groupingKeys))
+                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "d"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
+                        .source(valuesWithGroupingKeys(p, groupingKeys, "a", "b", "c", "d"))))
+                .matches(aggregation(
+                        singleGroupingSet(groupingKeys),
+                        ImmutableMap.of(
+                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
+                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
+                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
+                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
+                        project(
+                                ImmutableMap.of(
+                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
+                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
+                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
+                                aggregation(
+                                        singleGroupingSet(concat(groupingKeys, "b", "c", "group_id")),
+                                        ImmutableMap.of(
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("d-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        concat(groupingKeys, "a-non-distinct", "d-non-distinct"),
+                                                        concat(ImmutableList.of("b"), groupingKeys),
+                                                        concat(ImmutableList.of("c"), groupingKeys)),
+                                                ImmutableMap.of("a-non-distinct", "a", "d-non-distinct", "d"),
+                                                ImmutableList.of(),
+                                                "group_id",
+                                                values(concat(ImmutableList.of("a", "b", "c", "d"), groupingKeys)))))));
+
+        // 2 distinct aggregations, 2 non-distinct on the same input
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "pre_aggregate")
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(groupingKeySymbols(p, groupingKeys))
+                        .addAggregation(p.symbol("non-distinct1", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("non-distinct2", BIGINT), aggregation("avg", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct1", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct2", BIGINT), aggregation("count", true, ImmutableList.of(new Reference(BIGINT, "c"))), ImmutableList.of(BIGINT))
+                        .source(valuesWithGroupingKeys(p, groupingKeys, "a", "b", "c"))))
+                .matches(aggregation(
+                        singleGroupingSet(groupingKeys),
+                        ImmutableMap.of(
+                                "non-distinct1-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct1")), "gid-filter-0"),
+                                "non-distinct2-final", aggregationFunction("any_value", false, ImmutableList.of(symbol("non-distinct2")), "gid-filter-0"),
+                                "distinct1-final", aggregationFunction("sum", false, ImmutableList.of(symbol("b")), "gid-filter-1"),
+                                "distinct2-final", aggregationFunction("count", false, ImmutableList.of(symbol("c")), "gid-filter-2")),
+                        project(
+                                ImmutableMap.of(
+                                        "gid-filter-0", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 0L))),
+                                        "gid-filter-1", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 1L))),
+                                        "gid-filter-2", expression(comparison(EQUAL, new Reference(BIGINT, "group_id"), new Constant(BIGINT, 2L)))),
+                                aggregation(
+                                        singleGroupingSet(concat(groupingKeys, "b", "c", "group_id")),
+                                        ImmutableMap.of(
+                                                "non-distinct1", aggregationFunction("sum", ImmutableList.of("a-non-distinct")),
+                                                "non-distinct2", aggregationFunction("avg", ImmutableList.of("a-non-distinct"))),
+                                        groupId(
+                                                ImmutableList.of(
+                                                        concat(groupingKeys, "a-non-distinct"),
+                                                        concat(ImmutableList.of("b"), groupingKeys),
+                                                        concat(ImmutableList.of("c"), groupingKeys)),
+                                                ImmutableMap.of("a-non-distinct", "a"),
+                                                ImmutableList.of(),
+                                                "group_id",
+                                                values(concat(ImmutableList.of("a", "b", "c"), groupingKeys)))))));
+    }
+
+    private static Symbol[] groupingKeySymbols(PlanBuilder p, List<String> groupingKeys)
+    {
+        return groupingKeys.stream()
+                .map(key -> p.symbol(key, BIGINT))
+                .toArray(Symbol[]::new);
+    }
+
+    private static ValuesNode valuesWithGroupingKeys(PlanBuilder p, List<String> groupingKeys, String... baseColumns)
+    {
+        ImmutableList.Builder<Symbol> columns = ImmutableList.builder();
+        for (String column : baseColumns) {
+            columns.add(p.symbol(column, BIGINT));
+        }
+        for (String groupingKey : groupingKeys) {
+            columns.add(p.symbol(groupingKey, BIGINT));
+        }
+        return p.values(columns.build(), ImmutableList.of());
+    }
+
+    private static List<String> concat(List<String> first, String... rest)
+    {
+        return ImmutableList.<String>builder()
+                .addAll(first)
+                .add(rest)
+                .build();
+    }
+
+    private static List<String> concat(List<String> first, List<String> second)
+    {
+        return ImmutableList.<String>builder()
+                .addAll(first)
+                .addAll(second)
+                .build();
     }
 }
