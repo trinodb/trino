@@ -682,11 +682,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaOperations()
     {
-        Session session = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session session = adminSession();
 
         assertUpdate(session, "CREATE SCHEMA new_schema");
 
@@ -712,11 +708,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaAuthorizationForUser()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(admin, "CREATE SCHEMA test_schema_authorization_user");
 
@@ -760,11 +752,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(admin, "CREATE SCHEMA test_schema_authorization_role");
 
@@ -819,11 +807,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testCreateSchemaWithAuthorizationForUser()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -856,11 +840,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testCreateSchemaWithAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -911,11 +891,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaAuthorization()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -956,15 +932,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testTableAuthorization()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         assertUpdate(admin, "CREATE SCHEMA test_table_authorization");
         assertUpdate(admin, "CREATE TABLE test_table_authorization.foo (col int)");
@@ -988,15 +957,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testTableAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         assertUpdate(admin, "CREATE SCHEMA test_table_authorization_role");
         assertUpdate(admin, "CREATE TABLE test_table_authorization_role.foo (col int)");
@@ -1024,15 +986,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorization()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1057,15 +1012,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorizationSecurityDefiner()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1097,15 +1045,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorizationSecurityInvoker()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1137,15 +1078,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1170,15 +1104,26 @@ public abstract class BaseHiveConnectorTest
         assertUpdate(admin, "DROP SCHEMA " + schema);
     }
 
+    private Session adminSession()
+    {
+        return Session.builder(getSession())
+                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
+                .build();
+    }
+
+    private Session userSession(String user)
+    {
+        return testSessionBuilder()
+                .setCatalog(getSession().getCatalog())
+                .setIdentity(Identity.forUser(user).build())
+                .build();
+    }
+
     @Test
     @Override
     public void testShowCreateSchema()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -1488,11 +1433,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testIoExplainNoFilter()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(
                 admin,
@@ -1535,11 +1476,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testIoExplainFilterOnAgg()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(
                 admin,
