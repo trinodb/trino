@@ -1158,7 +1158,7 @@ public abstract class BaseJdbcClient
         LongWriteFunction pageSinkIdWriter = (LongWriteFunction) toWriteMapping(session, TRINO_PAGE_SINK_ID_COLUMN_TYPE).getWriteFunction();
 
         execute(session, connection, pageSinkTableSql);
-        closer.register(() -> dropTable(session, pageSinkTable, true));
+        closer.register(() -> dropTemporaryTableQuietly(session, pageSinkTable));
 
         try (PreparedStatement statement = connection.prepareStatement(pageSinkInsertSql)) {
             int batchSize = 0;
@@ -1197,7 +1197,7 @@ public abstract class BaseJdbcClient
         // We conditionally create more than the one table, so keep a list of the tables that need to be dropped.
         try (Closer closer = Closer.create();
                 Connection connection = getConnection(session, handle)) {
-            closer.register(() -> dropTable(session, temporaryTable, true));
+            closer.register(() -> dropTemporaryTableQuietly(session, temporaryTable));
             verify(connection.getAutoCommit());
             String columns = handle.getColumnNames().stream()
                     .map(this::quoted)
@@ -1470,6 +1470,21 @@ public abstract class BaseJdbcClient
     {
         String sql = "DROP TABLE " + quoted(remoteTableName);
         execute(session, sql);
+    }
+
+    /**
+     * Drops a temporary table used to finish a write, logging instead of failing when the drop fails.
+     * The changes to the target table may already be committed, and a failure here would make a
+     * retried finish apply them again.
+     */
+    protected void dropTemporaryTableQuietly(ConnectorSession session, RemoteTableName temporaryTable)
+    {
+        try {
+            dropTable(session, temporaryTable, true);
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Failed to drop temporary table: %s", temporaryTable);
+        }
     }
 
     @Override

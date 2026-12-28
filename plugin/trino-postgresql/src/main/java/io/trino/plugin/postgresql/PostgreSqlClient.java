@@ -1056,7 +1056,7 @@ public class PostgreSqlClient
         String pageSinkIdName = handle.getPageSinkIdColumnName().orElseThrow();
 
         // We conditionally create more than the one table, so keep a list of the tables that need to be dropped.
-        closer.register(() -> dropTable(session, temporaryTable, true));
+        closer.register(() -> dropTemporaryTableQuietly(session, temporaryTable));
 
         String columns = handle.getColumnNames().stream()
                 .map(this::quoted)
@@ -1094,7 +1094,7 @@ public class PostgreSqlClient
                 handle.getTemporaryTableName().orElseThrow());
 
         // We conditionally create more than the one table, so keep a list of the tables that need to be dropped.
-        closer.register(() -> dropTable(session, temporaryTable, true));
+        closer.register(() -> dropTemporaryTableQuietly(session, temporaryTable));
 
         String targetTableName = quoted(handle.getRemoteTableName());
         String sourceTableName = quoted(temporaryTable);
@@ -1153,7 +1153,7 @@ public class PostgreSqlClient
                 handle.getTemporaryTableName().orElseThrow());
 
         // We conditionally create more than the one table, so keep a list of the tables that need to be dropped.
-        closer.register(() -> dropTable(session, temporaryTable, true));
+        closer.register(() -> dropTemporaryTableQuietly(session, temporaryTable));
 
         String targetTableName = quoted(handle.getRemoteTableName());
         String sourceTableName = quoted(temporaryTable);
