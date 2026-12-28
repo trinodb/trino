@@ -246,45 +246,20 @@ public final class PatternRecognitionPartition
     // the output for unmatched row refers to no pattern match and empty frame.
     private void outputUnmatchedRow(PageBuilder pageBuilder)
     {
-        // copy output channels
-        pageBuilder.declarePosition();
-        int channel = 0;
-        while (channel < outputChannels.length) {
-            pagesIndex.appendTo(outputChannels[channel], currentPosition, pageBuilder.getBlockBuilder(channel));
-            channel++;
-        }
+        int channel = copyOutputChannels(pageBuilder, currentPosition);
         // measures are all null for no match
         for (int i = 0; i < measures.size(); i++) {
             pageBuilder.getBlockBuilder(channel).appendNull();
             channel++;
         }
         // window functions have empty frame
-        for (WindowFunction function : windowFunctions) {
-            Range range = new Range(-1, -1);
-            function.processRow(
-                    pageBuilder.getBlockBuilder(channel),
-                    peerGroupStart - partitionStart,
-                    peerGroupEnd - partitionStart - 1,
-                    range.getStart(),
-                    range.getEnd(),
-                    // pattern recognition does not allow frame exclusion
-                    0,
-                    -1,
-                    -1);
-            channel++;
-        }
+        processWindowFunctions(pageBuilder, channel, -1, -1);
     }
 
     // the output for empty match refers to empty pattern match and empty frame.
     private void outputEmptyMatch(PageBuilder pageBuilder)
     {
-        // copy output channels
-        pageBuilder.declarePosition();
-        int channel = 0;
-        while (channel < outputChannels.length) {
-            pagesIndex.appendTo(outputChannels[channel], currentPosition, pageBuilder.getBlockBuilder(channel));
-            channel++;
-        }
+        int channel = copyOutputChannels(pageBuilder, currentPosition);
         // compute measures
         for (MeasureComputation measureComputation : measures) {
             Block result = measureComputation.computeEmpty(matchNumber);
@@ -292,31 +267,12 @@ public final class PatternRecognitionPartition
             channel++;
         }
         // window functions have empty frame
-        for (WindowFunction function : windowFunctions) {
-            Range range = new Range(-1, -1);
-            function.processRow(
-                    pageBuilder.getBlockBuilder(channel),
-                    peerGroupStart - partitionStart,
-                    peerGroupEnd - partitionStart - 1,
-                    range.getStart(),
-                    range.getEnd(),
-                    // pattern recognition does not allow frame exclusion
-                    0,
-                    -1,
-                    -1);
-            channel++;
-        }
+        processWindowFunctions(pageBuilder, channel, -1, -1);
     }
 
     private void outputOneRowPerMatch(PageBuilder pageBuilder, MatchResult matchResult, int patternStart, int searchStart, int searchEnd)
     {
-        // copy output channels
-        pageBuilder.declarePosition();
-        int channel = 0;
-        while (channel < outputChannels.length) {
-            pagesIndex.appendTo(outputChannels[channel], currentPosition, pageBuilder.getBlockBuilder(channel));
-            channel++;
-        }
+        int channel = copyOutputChannels(pageBuilder, currentPosition);
         // compute measures from the position of the last row of the match
         ArrayView labels = matchResult.getLabels();
         for (MeasureComputation measureComputation : measures) {
@@ -325,19 +281,7 @@ public final class PatternRecognitionPartition
             channel++;
         }
         // window functions have frame consisting of all rows of the match
-        for (WindowFunction function : windowFunctions) {
-            function.processRow(
-                    pageBuilder.getBlockBuilder(channel),
-                    peerGroupStart - partitionStart,
-                    peerGroupEnd - partitionStart - 1,
-                    patternStart - partitionStart,
-                    patternStart + labels.length() - 1 - partitionStart,
-                    // pattern recognition does not allow frame exclusion
-                    0,
-                    -1,
-                    -1);
-            channel++;
-        }
+        processWindowFunctions(pageBuilder, channel, patternStart - partitionStart, patternStart + labels.length() - 1 - partitionStart);
     }
 
     private void outputAllRowsPerMatch(PageBuilder pageBuilder, MatchResult matchResult, int searchStart, int searchEnd)
@@ -366,17 +310,34 @@ public final class PatternRecognitionPartition
 
     private void outputRow(PageBuilder pageBuilder, ArrayView labels, int position, int searchStart, int searchEnd)
     {
-        // copy output channels
-        pageBuilder.declarePosition();
-        int channel = 0;
-        while (channel < outputChannels.length) {
-            pagesIndex.appendTo(outputChannels[channel], position, pageBuilder.getBlockBuilder(channel));
-            channel++;
-        }
+        int channel = copyOutputChannels(pageBuilder, position);
         // compute measures from the current position (the position from which measures are computed matters in RUNNING semantics)
         for (MeasureComputation measureComputation : measures) {
             Block result = measureComputation.compute(position, labels, partitionStart, searchStart, searchEnd, currentPosition, matchNumber, measureComputationsIndex);
             pageBuilder.getBlockBuilder(channel).append(result.getUnderlyingValueBlock(), result.getUnderlyingValuePosition(0));
+            channel++;
+        }
+    }
+
+    private int copyOutputChannels(PageBuilder pageBuilder, int position)
+    {
+        pagesIndex.appendRows(outputChannels, position, 1, pageBuilder);
+        return outputChannels.length;
+    }
+
+    private void processWindowFunctions(PageBuilder pageBuilder, int channel, int frameStart, int frameEnd)
+    {
+        for (WindowFunction function : windowFunctions) {
+            function.processRow(
+                    pageBuilder.getBlockBuilder(channel),
+                    peerGroupStart - partitionStart,
+                    peerGroupEnd - partitionStart - 1,
+                    frameStart,
+                    frameEnd,
+                    // pattern recognition does not allow frame exclusion
+                    0,
+                    -1,
+                    -1);
             channel++;
         }
     }
