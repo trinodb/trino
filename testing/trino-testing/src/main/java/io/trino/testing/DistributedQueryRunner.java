@@ -63,13 +63,10 @@ import io.trino.testing.containers.OpenTracingCollector;
 import io.trino.transaction.TransactionManager;
 import io.trino.util.Ciphers;
 import okhttp3.OkHttpClient;
-import org.eclipse.jetty.server.Connector;
-import org.eclipse.jetty.server.Server;
 import org.intellij.lang.annotations.Language;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.lang.reflect.Field;
 import java.net.URI;
 import java.nio.file.Path;
 import java.util.Base64;
@@ -93,7 +90,6 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Throwables.throwIfUnchecked;
-import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.util.Modules.EMPTY_MODULE;
 import static io.airlift.log.Level.DEBUG;
 import static io.airlift.log.Level.ERROR;
@@ -104,7 +100,6 @@ import static io.trino.client.StatementClientFactory.newStatementClient;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static java.lang.Boolean.parseBoolean;
 import static java.lang.System.getenv;
-import static java.util.Arrays.asList;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
 import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
@@ -430,10 +425,7 @@ public final class DistributedQueryRunner
         checkState(servers.remove(server), "Server not found: %s", server);
         HttpServer workerHttpServer = server.getInstance(Key.get(HttpServer.class));
         // Prevent any HTTP communication with the worker, as if the worker process was killed.
-        Field serverField = HttpServer.class.getDeclaredField("server");
-        serverField.setAccessible(true);
-        Connector httpConnector = getOnlyElement(asList(((Server) serverField.get(workerHttpServer)).getConnectors()));
-        httpConnector.stop();
+        workerHttpServer.stop();
         server.close();
         refreshNodes();
 

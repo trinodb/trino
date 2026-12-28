@@ -17,6 +17,7 @@ import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
+import io.airlift.jaxrs.netty.NonBlocking;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.Session;
@@ -130,6 +131,7 @@ public class ExecutingStatementResource
     @GET
     @Path("{queryId}/{slug}/{token}")
     @Produces(MediaType.APPLICATION_JSON)
+    @NonBlocking
     public void getQueryResults(
             @PathParam("queryId") QueryId queryId,
             @PathParam("slug") String slug,
@@ -144,6 +146,7 @@ public class ExecutingStatementResource
     @HEAD
     @Path("{queryId}/{slug}/{token}")
     @Produces(MediaType.APPLICATION_JSON)
+    @NonBlocking
     public Response heartbeat(@PathParam("queryId") QueryId queryId, @PathParam("slug") String slug, @PathParam("token") long token)
     {
         Query query = queries.get(queryId);

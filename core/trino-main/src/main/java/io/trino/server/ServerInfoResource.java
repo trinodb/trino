@@ -14,6 +14,7 @@
 package io.trino.server;
 
 import com.google.inject.Inject;
+import io.airlift.jaxrs.netty.NonBlocking;
 import io.airlift.log.Logger;
 import io.airlift.node.NodeInfo;
 import io.trino.execution.QueryIdGenerator;
@@ -76,6 +77,7 @@ public class ServerInfoResource
     @ResourceSecurity(PUBLIC)
     @GET
     @Produces(APPLICATION_JSON)
+    @NonBlocking
     public ServerInfo getInfo()
     {
         boolean starting = !startupStatus.isStartupComplete();
@@ -113,6 +115,7 @@ public class ServerInfoResource
     @GET
     @Path("state")
     @Produces(APPLICATION_JSON)
+    @NonBlocking
     public NodeState getServerState()
     {
         return nodeStateManager.getServerState();
@@ -122,6 +125,7 @@ public class ServerInfoResource
     @GET
     @Path("coordinator")
     @Produces(TEXT_PLAIN)
+    @NonBlocking
     public Response getServerCoordinator()
     {
         if (coordinator) {
