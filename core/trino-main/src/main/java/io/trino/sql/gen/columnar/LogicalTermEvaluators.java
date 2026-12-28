@@ -57,7 +57,7 @@ final class LogicalTermEvaluators
     {
         List<TermRun> runs = new ArrayList<>();
         for (Expression term : terms) {
-            Optional<Supplier<FilterEvaluator>> evaluator = FilterEvaluator.createColumnarFilterEvaluator(charVarcharCoercion, term, layout, compiler, pageFilterCompiler, filterReorderingEnabled, dynamicFilter);
+            Optional<Supplier<FilterEvaluator>> evaluator = ColumnarFilterEvaluators.createColumnarFilterEvaluator(charVarcharCoercion, term, layout, compiler, pageFilterCompiler, filterReorderingEnabled, dynamicFilter);
             if (evaluator.isEmpty() && pageFilterCompiler.isEmpty()) {
                 return Optional.empty();
             }
