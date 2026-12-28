@@ -25,6 +25,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -116,5 +117,28 @@ public class TestSession
         assertThat(viewSession.getClientInfo()).isEqualTo(clientInfo);
         assertThat(viewSession.getTraceToken()).isEqualTo(traceToken);
         assertThat(viewSession.getStart()).isEqualTo(start);
+    }
+
+    @Test
+    public void testTaskSessionRepresentationOmitsPreparedStatements()
+    {
+        Session session = Session.builder(testSessionBuilder().build())
+                .setCatalog("test_catalog")
+                .setSchema("test_schema")
+                .setSystemProperty(QUERY_MAX_MEMORY, "1GB")
+                .setCatalogSessionProperty("some_catalog", "first_property", "some_value")
+                .setCatalogSessionProperty("some_catalog", "second_property", "another_value")
+                .addPreparedStatement("stmt", "SELECT 1")
+                .build();
+
+        SessionRepresentation fullRepresentation = session.toSessionRepresentation();
+        SessionRepresentation taskRepresentation = session.toTaskSessionRepresentation();
+
+        assertThat(fullRepresentation.getPreparedStatements()).isEqualTo(Map.of("stmt", "SELECT 1"));
+        assertThat(taskRepresentation.getPreparedStatements()).isEmpty();
+        assertThat(taskRepresentation)
+                .usingRecursiveComparison()
+                .ignoringFields("preparedStatements")
+                .isEqualTo(fullRepresentation);
     }
 }

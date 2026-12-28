@@ -40,6 +40,7 @@ import io.opentelemetry.api.trace.SpanBuilder;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
 import io.trino.Session;
+import io.trino.SessionRepresentation;
 import io.trino.execution.DynamicFiltersCollector;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.ExecutionFailureInfo;
@@ -149,6 +150,7 @@ public final class HttpRemoteTask
     private final TaskId taskId;
 
     private final Session session;
+    private final SessionRepresentation sessionRepresentation;
     private final Span stageSpan;
     private final String nodeId;
     private final RemoteTaskNodeInstance nodeInstance;
@@ -275,6 +277,8 @@ public final class HttpRemoteTask
         try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
             this.taskId = taskId;
             this.session = session;
+            // workers don't read prepared statements
+            this.sessionRepresentation = session.toTaskSessionRepresentation();
             this.stageSpan = stageSpan;
             this.nodeId = node.getNodeIdentifier();
             this.nodeInstance = new RemoteTaskNodeInstance(taskId, node.getInstanceId());
@@ -807,7 +811,7 @@ public final class HttpRemoteTask
 
         Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
         TaskUpdateRequest updateRequest = new TaskUpdateRequest(
-                session.toSessionRepresentation(),
+                sessionRepresentation,
                 session.getIdentity().getExtraCredentials(),
                 stageSpan,
                 fragment,

@@ -133,6 +133,7 @@ import static io.airlift.json.JsonBinder.jsonBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_ADAPTIVE_UPDATE_REQUEST_SIZE_ENABLED;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_GUARANTEED_SPLITS_PER_REQUEST;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_MAX_REQUEST_SIZE;
@@ -1183,6 +1184,53 @@ public class TestHttpRemoteTask
         assertThat(((HttpRemoteTask) remoteTask).splitBatchSize.get()).isGreaterThan(250);
     }
 
+    @Test
+    @Timeout(30)
+    public void testPreparedStatementsOmittedFromTaskUpdate()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+
+        Session session = testSessionBuilder()
+                .setCatalog("tpch")
+                .setSchema(TINY_SCHEMA_NAME)
+                .setSystemProperty(QUERY_MAX_MEMORY, "1GB")
+                .setCatalogSessionProperty("catalog_a", "prop_one", "value_one")
+                .setCatalogSessionProperty("catalog_a", "prop_two", "value_two")
+                .setCatalogSessionProperty("catalog_b", "prop_three", "value_three")
+                .addPreparedStatement("stmt", "SELECT 1")
+                .build();
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session);
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            remoteTask.start();
+            poll(testingTaskResource::isPlanReceived);
+
+            addSplit(remoteTask, testingTaskResource, 1);
+            addSplit(remoteTask, testingTaskResource, 2);
+
+            remoteTask.cancel();
+            poll(() -> remoteTask.getTaskStatus().state().isDone());
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state().isDone());
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+
+        List<TaskUpdateRequest> receivedRequests = testingTaskResource.getTaskUpdateRequests();
+        assertThat(receivedRequests)
+                .extracting(request -> request.fragment().isPresent())
+                .containsExactly(true, false, false);
+        for (TaskUpdateRequest request : receivedRequests) {
+            assertThat(request.session().getPreparedStatements()).isEmpty();
+            assertThat(request.session().getCatalogProperties()).isEqualTo(session.getCatalogProperties());
+            assertThat(request.session().getSystemProperties()).isEqualTo(session.getSystemProperties());
+            assertThat(request.session().getUser()).isEqualTo(session.getUser());
+        }
+    }
+
     private void runTest(FailureScenario failureScenario)
             throws Exception
     {
@@ -1474,6 +1522,7 @@ public class TestHttpRemoteTask
         private boolean planReceived;
         private final List<String> deletedNodeInstanceIds = new ArrayList<>();
         private final List<Boolean> attemptedDeleteAborts = new ArrayList<>();
+        private final List<TaskUpdateRequest> taskUpdateRequests = new ArrayList<>();
 
         private long statusFetchCounter;
         private long statusRequestCounter;
@@ -1524,6 +1573,7 @@ public class TestHttpRemoteTask
                 @Context UriInfo uriInfo)
         {
             checkNodeInstance(expectedNodeInstanceId);
+            taskUpdateRequests.add(taskUpdateRequest);
             if (taskUpdateRequest.fragment().isPresent()) {
                 planReceived = true;
             }
@@ -1624,6 +1674,11 @@ public class TestHttpRemoteTask
         public synchronized List<String> getDeletedNodeInstanceIds()
         {
             return ImmutableList.copyOf(deletedNodeInstanceIds);
+        }
+
+        public synchronized List<TaskUpdateRequest> getTaskUpdateRequests()
+        {
+            return ImmutableList.copyOf(taskUpdateRequests);
         }
 
         public synchronized boolean takeTaskUpdateResponseLost()
@@ -1852,7 +1907,7 @@ public class TestHttpRemoteTask
                     initialTaskInfo.noMoreSplits(),
                     initialTaskInfo.stats(),
                     initialTaskInfo.estimatedMemory(),
-                    initialTaskInfo.needsPlan());
+                    initialTaskInfo.needsPlan() && !planReceived);
         }
 
         private TaskStatus buildTaskStatus()
