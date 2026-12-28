@@ -14,6 +14,7 @@
 package io.trino.plugin.deltalake.functions.tablechanges;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -24,6 +25,8 @@ import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
 import io.trino.plugin.deltalake.DeltaLakePageSourceProvider;
 import io.trino.plugin.deltalake.DeltaLakeTableCredentials;
+import io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode;
+import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.parquet.ParquetPageSourceFactory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -44,10 +47,11 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.deltalake.DeltaLakeCdfPageSink.CHANGE_TYPE_COLUMN_NAME;
 import static io.trino.plugin.deltalake.DeltaLakeColumnType.REGULAR;
+import static io.trino.plugin.deltalake.DeltaLakePageSourceProvider.loadParquetIdAndNameMapping;
+import static io.trino.plugin.deltalake.DeltaLakePageSourceProvider.toHiveColumnHandle;
 import static io.trino.plugin.deltalake.DeltaLakePageSourceProvider.withSessionParquetReaderOptions;
 import static io.trino.plugin.deltalake.functions.tablechanges.TableChangesFileType.CDF_FILE;
 import static io.trino.spi.function.table.TableFunctionProcessorState.Finished.FINISHED;
@@ -183,25 +187,42 @@ public class TableChangesFunctionProcessor
 
         parquetReaderOptions = withSessionParquetReaderOptions(parquetReaderOptions, session);
 
+        DeltaLakeColumnHandle changeTypeColumn = new DeltaLakeColumnHandle(
+                CHANGE_TYPE_COLUMN_NAME,
+                VARCHAR,
+                OptionalInt.empty(),
+                CHANGE_TYPE_COLUMN_NAME,
+                VARCHAR,
+                REGULAR,
+                Optional.empty());
         List<DeltaLakeColumnHandle> splitColumns = switch (split.fileType()) {
             case CDF_FILE -> ImmutableList.<DeltaLakeColumnHandle>builder().addAll(handle.columns())
-                    .add(new DeltaLakeColumnHandle(
-                            CHANGE_TYPE_COLUMN_NAME,
-                            VARCHAR,
-                            OptionalInt.empty(),
-                            CHANGE_TYPE_COLUMN_NAME,
-                            VARCHAR,
-                            REGULAR,
-                            Optional.empty()))
+                    .add(changeTypeColumn)
                     .build();
             case DATA_FILE -> handle.columns();
         };
+
+        // With id column mapping, match the file's columns by field id, as the table scan does
+        Map<Integer, String> parquetFieldIdToName = handle.columnMappingMode() == ColumnMappingMode.ID ? loadParquetIdAndNameMapping(inputFile, parquetReaderOptions, fileFormatDataSourceStats) : ImmutableMap.of();
+        ImmutableSet.Builder<String> missingColumnNamesBuilder = ImmutableSet.builder();
+        ImmutableList.Builder<HiveColumnHandle> hiveColumnHandlesBuilder = ImmutableList.builder();
+        for (DeltaLakeColumnHandle column : handle.columns()) {
+            if (column.columnType() == REGULAR) {
+                toHiveColumnHandle(column, handle.columnMappingMode(), parquetFieldIdToName).ifPresentOrElse(
+                        hiveColumnHandlesBuilder::add,
+                        () -> missingColumnNamesBuilder.add(column.baseColumnName()));
+            }
+        }
+        if (split.fileType() == CDF_FILE) {
+            // the change type column is not part of the table schema, so it has no field id and is read by name
+            hiveColumnHandlesBuilder.add(changeTypeColumn.toHiveColumnHandle());
+        }
 
         ConnectorPageSource pageSource = ParquetPageSourceFactory.createPageSource(
                 inputFile,
                 0,
                 split.fileSize(),
-                splitColumns.stream().filter(column -> column.columnType() == REGULAR).map(DeltaLakeColumnHandle::toHiveColumnHandle).collect(toImmutableList()),
+                hiveColumnHandlesBuilder.build(),
                 ImmutableList.of(TupleDomain.all()), // TODO add predicate pushdown https://github.com/trinodb/trino/issues/16990
                 true,
                 parquetDateTimeZone,
@@ -215,7 +236,7 @@ public class TableChangesFunctionProcessor
 
         return DeltaLakePageSourceProvider.projectColumns(
                 splitColumns,
-                ImmutableSet.of(),
+                missingColumnNamesBuilder.build(),
                 partitionKeys,
                 Optional.empty(),
                 pageSource,

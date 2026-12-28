@@ -15,6 +15,7 @@ package io.trino.plugin.deltalake;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.concurrent.MoreFutures;
 import io.airlift.json.JsonCodec;
 import io.airlift.slice.Slice;
@@ -31,7 +32,9 @@ import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.deltalake.delete.RoaringBitmapArray;
 import io.trino.plugin.deltalake.transactionlog.DeletionVectorEntry;
+import io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeJsonFileStatistics;
+import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.RollbackAction;
 import io.trino.plugin.hive.parquet.ParquetFileWriter;
 import io.trino.plugin.hive.parquet.ParquetPageSourceFactory;
@@ -61,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
@@ -77,6 +81,9 @@ import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_BAD_WRITE;
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_FILESYSTEM_ERROR;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.relativePath;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.toUriFormat;
+import static io.trino.plugin.deltalake.DeltaLakePageSourceProvider.loadParquetIdAndNameMapping;
+import static io.trino.plugin.deltalake.DeltaLakePageSourceProvider.projectColumns;
+import static io.trino.plugin.deltalake.DeltaLakePageSourceProvider.toHiveColumnHandle;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getCompressionCodec;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getParquetWriterOptions;
 import static io.trino.plugin.deltalake.DeltaLakeWriter.readStatistics;
@@ -117,6 +124,7 @@ public class DeltaLakeMergeSink
     private final ConnectorPageSink insertPageSink;
     private final List<String> originalPartitionColumns;
     private final List<DeltaLakeColumnHandle> dataColumns;
+    private final ColumnMappingMode columnMappingMode;
     private final List<DeltaLakeColumnHandle> nonSynthesizedColumns;
     private final int tableColumnCount;
     private final int domainCompactionThreshold;
@@ -152,6 +160,7 @@ public class DeltaLakeMergeSink
             Optional<DeltaLakeTableCredentials> tableCredentials,
             ConnectorPageSink insertPageSink,
             List<DeltaLakeColumnHandle> tableColumns,
+            ColumnMappingMode columnMappingMode,
             List<String> originalPartitionColumns,
             int domainCompactionThreshold,
             Supplier<DeltaLakeCdfPageSink> cdfPageSinkSupplier,
@@ -182,6 +191,7 @@ public class DeltaLakeMergeSink
         this.dataColumns = tableColumns.stream()
                 .filter(column -> column.columnType() == REGULAR)
                 .collect(toImmutableList());
+        this.columnMappingMode = requireNonNull(columnMappingMode, "columnMappingMode is null");
         this.domainCompactionThreshold = domainCompactionThreshold;
         this.nonSynthesizedColumns = tableColumns.stream()
                 .filter(column -> column.columnType() != SYNTHESIZED)
@@ -715,13 +725,23 @@ public class DeltaLakeMergeSink
     {
         TrinoInputFile inputFile = fileSystem.newInputFile(path);
         long fileSize = inputFile.length();
-        return ParquetPageSourceFactory.createPageSource(
+
+        // With id column mapping, match the file's columns by field id, as the table scan does
+        Map<Integer, String> parquetFieldIdToName = columnMappingMode == ColumnMappingMode.ID ? loadParquetIdAndNameMapping(inputFile, parquetReaderOptions, fileFormatDataSourceStats) : ImmutableMap.of();
+        ImmutableSet.Builder<String> missingColumnNamesBuilder = ImmutableSet.builder();
+        ImmutableList.Builder<HiveColumnHandle> hiveColumnHandlesBuilder = ImmutableList.builder();
+        for (DeltaLakeColumnHandle column : dataColumns) {
+            toHiveColumnHandle(column, columnMappingMode, parquetFieldIdToName).ifPresentOrElse(
+                    hiveColumnHandlesBuilder::add,
+                    () -> missingColumnNamesBuilder.add(column.baseColumnName()));
+        }
+        Set<String> missingColumnNames = missingColumnNamesBuilder.build();
+
+        ConnectorPageSource pageSource = ParquetPageSourceFactory.createPageSource(
                 inputFile,
                 0,
                 fileSize,
-                dataColumns.stream()
-                        .map(DeltaLakeColumnHandle::toHiveColumnHandle)
-                        .collect(toImmutableList()),
+                hiveColumnHandlesBuilder.build(),
                 ImmutableList.of(TupleDomain.all()),
                 true,
                 parquetDateTimeZone,
@@ -732,6 +752,10 @@ public class DeltaLakeMergeSink
                 domainCompactionThreshold,
                 OptionalLong.of(fileSize),
                 memoryContext);
+        if (missingColumnNames.isEmpty()) {
+            return pageSource;
+        }
+        return projectColumns(dataColumns, missingColumnNames, ImmutableMap.of(), Optional.empty(), pageSource, path.toString(), fileSize, 0);
     }
 
     private String getReferencedPath(String basePath, String sourcePath)

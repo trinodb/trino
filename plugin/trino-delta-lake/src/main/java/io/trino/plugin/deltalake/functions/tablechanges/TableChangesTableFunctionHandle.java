@@ -16,6 +16,7 @@ package io.trino.plugin.deltalake.functions.tablechanges;
 import com.google.common.collect.ImmutableList;
 import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.metastore.VendedCredentialsHandle;
+import io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ColumnMappingMode;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.function.table.ConnectorTableFunctionHandle;
 
@@ -29,7 +30,8 @@ public record TableChangesTableFunctionHandle(
         long tableReadVersion,
         String tableLocation,
         VendedCredentialsHandle credentialsHandle,
-        List<DeltaLakeColumnHandle> columns)
+        List<DeltaLakeColumnHandle> columns,
+        ColumnMappingMode columnMappingMode)
         implements ConnectorTableFunctionHandle
 {
     public TableChangesTableFunctionHandle
@@ -38,5 +40,6 @@ public record TableChangesTableFunctionHandle(
         requireNonNull(tableLocation, "tableLocation is null");
         requireNonNull(credentialsHandle, "credentialsHandle is null");
         columns = ImmutableList.copyOf(columns);
+        requireNonNull(columnMappingMode, "columnMappingMode is null");
     }
 }

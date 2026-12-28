@@ -56,6 +56,7 @@ import static io.trino.plugin.deltalake.DeltaLakePageSourceProvider.withSessionP
 import static io.trino.plugin.deltalake.DeltaLakeParquetSchemas.createParquetSchemaMapping;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.changeDataFeedEnabled;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnMappingMode;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getRandomPrefixLength;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.isDeletionVectorEnabled;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.isRandomizeFilePrefixesEnabled;
@@ -227,6 +228,7 @@ public class DeltaLakePageSinkProvider
                 deltaTableCredentials,
                 pageSink,
                 tableHandle.inputColumns(),
+                getColumnMappingMode(tableHandle.metadataEntry(), tableHandle.protocolEntry()),
                 tableHandle.metadataEntry().getOriginalPartitionColumns(),
                 domainCompactionThreshold,
                 () -> createCdfPageSink(merge, session, deltaTableCredentials),

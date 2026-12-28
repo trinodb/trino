@@ -24,6 +24,7 @@ import io.airlift.json.JsonCodecFactory;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInputFile;
+import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.FileMetadata;
@@ -67,7 +68,6 @@ import org.apache.parquet.schema.Type;
 import org.joda.time.DateTimeZone;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -106,6 +106,8 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ex
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnMappingMode;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.deserializePartitionValue;
 import static io.trino.plugin.deltalake.util.DeltaLakeDomains.partitionMatchesPredicate;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_CANNOT_OPEN_SPLIT;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.PARQUET_ROW_INDEX_COLUMN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
@@ -229,7 +231,7 @@ public class DeltaLakePageSourceProvider
         TrinoInputFile inputFile = fileSystem.newInputFile(location, split.fileSize());
         ParquetReaderOptions options = withSessionParquetReaderOptions(parquetReaderOptions, session);
 
-        Map<Integer, String> parquetFieldIdToName = columnMappingMode == ColumnMappingMode.ID ? loadParquetIdAndNameMapping(inputFile, options) : ImmutableMap.of();
+        Map<Integer, String> parquetFieldIdToName = columnMappingMode == ColumnMappingMode.ID ? loadParquetIdAndNameMapping(inputFile, options, fileFormatDataSourceStats) : ImmutableMap.of();
 
         ImmutableSet.Builder<String> missingColumnNamesBuilder = ImmutableSet.builder();
         ImmutableList.Builder<HiveColumnHandle> hiveColumnHandlesBuilder = ImmutableList.builder();
@@ -363,7 +365,7 @@ public class DeltaLakePageSourceProvider
         }
     }
 
-    private Map<Integer, String> loadParquetIdAndNameMapping(TrinoInputFile inputFile, ParquetReaderOptions options)
+    public static Map<Integer, String> loadParquetIdAndNameMapping(TrinoInputFile inputFile, ParquetReaderOptions options, FileFormatDataSourceStats fileFormatDataSourceStats)
     {
         try (ParquetDataSource dataSource = new TrinoParquetDataSource(inputFile, options, fileFormatDataSourceStats)) {
             ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
@@ -374,8 +376,12 @@ public class DeltaLakePageSourceProvider
                     .filter(field -> field.getId() != null) // field id returns null if undefined
                     .collect(toImmutableMap(field -> field.getId().intValue(), Type::getName));
         }
+        catch (ParquetCorruptionException e) {
+            throw new TrinoException(HIVE_BAD_DATA, e);
+        }
         catch (IOException e) {
-            throw new UncheckedIOException(e);
+            // Report the failure the way the Parquet reader does when it opens the file
+            throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, "Error opening Hive split %s: %s".formatted(inputFile.location(), e.getMessage()), e);
         }
     }
 

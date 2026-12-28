@@ -1586,6 +1586,48 @@ public class TestDeltaLakeBasic
         }
     }
 
+    @Test
+    void testDeleteWithColumnMappingIdReadsColumnsByFieldId()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_delete_column_mapping_id", "(x int, y varchar) WITH (column_mapping_mode = 'id', deletion_vectors_enabled = false, change_data_feed_enabled = true)")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 'keep'), (2, 'delete')", 2);
+
+            // Give the columns new physical names in the log, so the data file's column names no longer match and only field ids connect them
+            List<JsonNode> fields = ImmutableList.copyOf(JSON_MAPPER.readTree(loadMetadataEntry(0, tableLocation).getSchemaString()).get("fields").iterator());
+            for (String logFile : List.of("00000000000000000000.json", "00000000000000000001.json")) {
+                Path logPath = tableLocation.resolve("_delta_log").resolve(logFile);
+                String log = Files.readString(logPath);
+                for (JsonNode field : fields) {
+                    String physicalName = field.get("metadata").get("delta.columnMapping.physicalName").asString();
+                    log = log.replace(physicalName, "renamed-" + physicalName);
+                }
+                Files.writeString(logPath, log);
+                // Hadoop's local file system fails the read when the log no longer matches its checksum file
+                Files.delete(logPath.resolveSibling("." + logFile + ".crc"));
+            }
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            // Add a column the data file lacks, so reads of the file fill it with NULL
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN z int");
+            assertThat(query("TABLE " + table.getName()))
+                    .matches("VALUES (1, VARCHAR 'keep', CAST(NULL AS integer)), (2, VARCHAR 'delete', NULL)");
+
+            // The delete rewrites the file, and the rewrite and its change data must read the rows by field id as well
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE x = 2", 1);
+            assertThat(query("TABLE " + table.getName()))
+                    .matches("VALUES (1, VARCHAR 'keep', CAST(NULL AS integer))");
+            assertThat(query("SELECT x, y, z, _change_type, _commit_version FROM TABLE(system.table_changes(CURRENT_SCHEMA, '" + table.getName() + "'))"))
+                    .matches(
+                            """
+                            VALUES
+                                (1, VARCHAR 'keep', CAST(NULL AS integer), VARCHAR 'insert', BIGINT '1'),
+                                (2, VARCHAR 'delete', NULL, VARCHAR 'insert', BIGINT '1'),
+                                (2, VARCHAR 'delete', NULL, VARCHAR 'delete', BIGINT '3')
+                            """);
+        }
+    }
+
     /**
      * @see deltalake.column_mapping_mode_id
      * @see deltalake.column_mapping_mode_name
