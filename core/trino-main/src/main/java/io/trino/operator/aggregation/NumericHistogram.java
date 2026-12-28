@@ -169,7 +169,8 @@ public class NumericHistogram
 
         Map<Double, Double> result = new LinkedHashMap<>();
         for (int i = 0; i < nextIndex; i++) {
-            result.put(values[i], weights[i]);
+            // merging buckets can produce another NaN bucket
+            result.merge(values[i], weights[i], NumericHistogram::addWeights);
         }
         return result;
     }
@@ -221,12 +222,26 @@ public class NumericHistogram
 
             // merge "current" with "right"
             double newWeight = addWeights(current.getWeight(), right.getWeight());
-            double newValue = (current.getValue() * current.getWeight() + right.getValue() * right.getWeight()) / newWeight;
-            if (!Double.isFinite(newValue)) {
-                // the weighted sum overflowed
-                newValue = current.getValue() * (current.getWeight() / newWeight) + right.getValue() * (right.getWeight() / newWeight);
-                // rounding can move the result outside the merged values, and past the double range
-                newValue = Math.max(current.getValue(), Math.min(newValue, right.getValue()));
+            double newValue;
+            if (current.getWeight() == 0 && right.getWeight() == 0) {
+                // buckets of no weight have no weighted mean
+                newValue = current.getValue() / 2 + right.getValue() / 2;
+            }
+            else if (current.getWeight() == 0) {
+                // a weightless bucket does not move the other one, even when its value is infinite
+                newValue = right.getValue();
+            }
+            else if (right.getWeight() == 0) {
+                newValue = current.getValue();
+            }
+            else {
+                newValue = (current.getValue() * current.getWeight() + right.getValue() * right.getWeight()) / newWeight;
+                if (!Double.isFinite(newValue)) {
+                    // the weighted sum overflowed
+                    newValue = current.getValue() * (current.getWeight() / newWeight) + right.getValue() * (right.getWeight() / newWeight);
+                    // rounding can move the result outside the merged values, and past the double range
+                    newValue = Math.max(current.getValue(), Math.min(newValue, right.getValue()));
+                }
             }
 
             // mark "right" as invalid so we can skip it if it shows up as we poll from the head of the queue
@@ -286,7 +301,7 @@ public class NumericHistogram
 
         int current = 0;
         for (int i = 1; i < nextIndex; i++) {
-            if (values[current] == values[i]) {
+            if (values[current] == values[i] || (Double.isNaN(values[current]) && Double.isNaN(values[i]))) {
                 weights[current] = addWeights(weights[current], weights[i]);
             }
             else {
@@ -413,8 +428,17 @@ public class NumericHistogram
 
             if (right != null) {
                 right.left = this;
-                penalty = computePenalty(value, weight, right.value, right.weight);
-                penaltyLogarithm = penalty == Double.POSITIVE_INFINITY ? computePenaltyLogarithm(value, weight, right.value, right.weight) : 0;
+                double mergePenalty = computePenalty(value, weight, right.value, right.weight);
+                if (Double.isNaN(mergePenalty)) {
+                    // a NaN penalty (NaN values or zero weights) would sort after the last bucket,
+                    // so rank it with the infinite penalties, where the id keeps the last bucket last
+                    penalty = Double.POSITIVE_INFINITY;
+                    penaltyLogarithm = Double.POSITIVE_INFINITY;
+                }
+                else {
+                    penalty = mergePenalty;
+                    penaltyLogarithm = penalty == Double.POSITIVE_INFINITY ? computePenaltyLogarithm(value, weight, right.value, right.weight) : 0;
+                }
             }
             else {
                 penalty = Double.POSITIVE_INFINITY;
