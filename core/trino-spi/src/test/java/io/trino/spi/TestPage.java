@@ -268,6 +268,41 @@ final class TestPage
     }
 
     @Test
+    public void testCompactSparseRelatedDictionaryBlocks()
+    {
+        int dictionarySize = 4096;
+        DictionaryId commonSourceId = randomDictionaryId();
+        int[] baseIds = {10, 3500, 0, 4095, 3500, 123, 0, 123, 4095, 20};
+
+        long[] values1 = new long[dictionarySize];
+        long[] values2 = new long[dictionarySize];
+        for (int i = 0; i < dictionarySize; i++) {
+            values1[i] = i;
+            values2[i] = i * 100L;
+        }
+
+        Block block1 = createProjectedDictionaryBlock(baseIds.length, createLongsBlock(values1), baseIds, commonSourceId).getRegion(1, 8);
+        Block block2 = createProjectedDictionaryBlock(baseIds.length, createLongsBlock(values2), baseIds, commonSourceId).getRegion(1, 8);
+
+        Page page = new Page(block1, block2);
+        long retainedBefore = page.getRetainedSizeInBytes();
+        page.compact();
+
+        DictionaryBlock compact1 = (DictionaryBlock) page.getBlock(0);
+        DictionaryBlock compact2 = (DictionaryBlock) page.getBlock(1);
+        assertThat(compact1.isCompact()).isTrue();
+        assertThat(compact2.isCompact()).isTrue();
+        assertThat(compact1.getDictionary().getPositionCount()).isEqualTo(4);
+        assertThat(compact2.getDictionary().getPositionCount()).isEqualTo(4);
+        assertThat(compact1.getDictionarySourceId()).isEqualTo(compact2.getDictionarySourceId());
+        assertThat(compact1.getDictionarySourceId()).isNotEqualTo(commonSourceId);
+        assertThat(compact1.getRawIds()).isSameAs(compact2.getRawIds());
+        assertThat(page.getRetainedSizeInBytes()).isLessThan(retainedBefore / 10);
+        assertBigintValues(compact1, block1);
+        assertBigintValues(compact2, block2);
+    }
+
+    @Test
     public void testGetPositions()
     {
         int entries = 10;
