@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<cache xmlns="http://maven.apache.org/BUILD-CACHE-CONFIG/1.4.0"
+       xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+       xsi:schemaLocation="http://maven.apache.org/BUILD-CACHE-CONFIG/1.4.0 https://maven.apache.org/xsd/build-cache-config-1.4.0.xsd">
+    <configuration>
+        <enabled>true</enabled>
+        <hashAlgorithm>XX</hashAlgorithm>
+        <validateXml>true</validateXml>
+        <remote enabled="false"/>
+        <local>
+            <maxBuildsCached>5</maxBuildsCached>
+        </local>
+        <projectVersioning adjustMetaInf="false"/>
+        <attachedOutputs>
+            <dirNames>
+                <dirName>classes</dirName>
+                <dirName>test-classes</dirName>
+                <dirName>generated-sources</dirName>
+            </dirNames>
+        </attachedOutputs>
+        <multiModule>
+            <discovery>
+                <scanProfiles>
+                    <scanProfile>ci</scanProfile>
+                </scanProfiles>
+            </discovery>
+        </multiModule>
+    </configuration>
+    <input>
+        <global>
+            <glob>{*.java,*.g4,*.xml,*.properties,*.sql,*.json,*.yaml,*.yml,*.thrift,*.proto,*.ts,*.tsx,*.js,*.css}</glob>
+            <excludes>
+                <exclude>target</exclude>
+                <exclude>.git</exclude>
+                <exclude>.bun</exclude>
+            </excludes>
+        </global>
+    </input>
+    <executionControl>
+        <runAlways>
+            <plugins>
+                <plugin groupId="org.codehaus.mojo" artifactId="build-helper-maven-plugin"/>
+                <plugin groupId="org.apache.maven.plugins" artifactId="maven-surefire-plugin"/>
+                <plugin groupId="org.apache.maven.plugins" artifactId="maven-failsafe-plugin"/>
+                <plugin groupId="org.codehaus.mojo" artifactId="exec-maven-plugin"/>
+            </plugins>
+        </runAlways>
+        <reconcile>
+            <plugins>
+                <plugin groupId="org.apache.maven.plugins" artifactId="maven-compiler-plugin" goal="compile">
+                    <reconciles>
+                        <reconcile propertyName="source" skipValue="true"/>
+                        <reconcile propertyName="target" skipValue="true"/>
+                        <reconcile propertyName="release" skipValue="true"/>
+                        <reconcile propertyName="proc" skipValue="none"/>
+                    </reconciles>
+                </plugin>
+                <plugin groupId="org.apache.maven.plugins" artifactId="maven-compiler-plugin" goal="testCompile">
+                    <reconciles>
+                        <reconcile propertyName="source" skipValue="true"/>
+                        <reconcile propertyName="target" skipValue="true"/>
+                        <reconcile propertyName="release" skipValue="true"/>
+                        <reconcile propertyName="proc" skipValue="none"/>
+                    </reconciles>
+                </plugin>
+            </plugins>
+        </reconcile>
+    </executionControl>
+</cache>
