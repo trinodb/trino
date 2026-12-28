@@ -16,6 +16,9 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.spi.connector.ColumnMetadata;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.TypeUtil;
@@ -23,11 +26,15 @@ import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
+import static io.trino.plugin.iceberg.IcebergTestUtils.SESSION;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnMetadatas;
+import static io.trino.plugin.iceberg.IcebergUtil.getLatestMetadataLocation;
 import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumnNames;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.parseVersion;
@@ -35,6 +42,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabl
 import static io.trino.plugin.iceberg.IcebergUtil.schemaFromHandles;
 import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -77,6 +85,47 @@ public class TestIcebergUtil
                 .hasMessageMatching("Invalid metadata file name:.*");
         assertThatThrownBy(() -> parseVersion("v-10.metadata.json"))
                 .hasMessageMatching("Invalid metadata file name:.*");
+    }
+
+    @Test
+    public void testGetLatestMetadataLocationWithCompressedMetadataFiles()
+            throws IOException
+    {
+        TrinoFileSystem fileSystem = new MemoryFileSystemFactory().create(SESSION);
+
+        String standardDir = "memory:///standard/metadata";
+        createEmptyFile(fileSystem, standardDir + "/00001-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json");
+        createEmptyFile(fileSystem, standardDir + "/00002-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json.gz");
+        createEmptyFile(fileSystem, standardDir + "/00009-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json.bak");
+        createEmptyFile(fileSystem, standardDir + "/00009-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json.tmp");
+        createEmptyFile(fileSystem, standardDir + "/snap-12345.avro");
+        createEmptyFile(fileSystem, standardDir + "/.00009-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json.crc");
+        assertThat(getLatestMetadataLocation(fileSystem, standardDir))
+                .isEqualTo(standardDir + "/00002-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json.gz");
+
+        createEmptyFile(fileSystem, standardDir + "/00003-409702ba-4735-4645-8f14-09537cc0b2c8.gz.metadata.json");
+        assertThat(getLatestMetadataLocation(fileSystem, standardDir))
+                .isEqualTo(standardDir + "/00003-409702ba-4735-4645-8f14-09537cc0b2c8.gz.metadata.json");
+
+        String hadoopDir = "memory:///hadoop/metadata";
+        createEmptyFile(fileSystem, hadoopDir + "/v1.metadata.json");
+        createEmptyFile(fileSystem, hadoopDir + "/v2.metadata.json.gz");
+        createEmptyFile(fileSystem, hadoopDir + "/v9.metadata.json.bak");
+        createEmptyFile(fileSystem, hadoopDir + "/version-hint.text");
+        assertThat(getLatestMetadataLocation(fileSystem, hadoopDir))
+                .isEqualTo(hadoopDir + "/v2.metadata.json.gz");
+
+        createEmptyFile(fileSystem, hadoopDir + "/v2.metadata.json");
+        assertTrinoExceptionThrownBy(() -> getLatestMetadataLocation(fileSystem, hadoopDir))
+                .hasErrorCode(ICEBERG_INVALID_METADATA)
+                .hasMessageContaining("More than one latest metadata file found");
+
+        String invalidDir = "memory:///invalid/metadata";
+        createEmptyFile(fileSystem, invalidDir + "/00001-409702ba-4735-4645-8f14-09537cc0b2c8.metadata.json");
+        createEmptyFile(fileSystem, invalidDir + "/not-a-version.metadata.json");
+        assertTrinoExceptionThrownBy(() -> getLatestMetadataLocation(fileSystem, invalidDir))
+                .hasErrorCode(ICEBERG_INVALID_METADATA)
+                .hasMessageContaining("Invalid metadata file name: not-a-version.metadata.json");
     }
 
     @Test
@@ -198,5 +247,11 @@ public class TestIcebergUtil
     private static Set<String> disabledColumns(Schema schema, Map<String, String> properties)
     {
         return resolveParquetDictionaryDisabledColumns(schema, convert(schema, "table"), getParquetDictionaryDisabledColumnNames(properties));
+    }
+
+    private static void createEmptyFile(TrinoFileSystem fileSystem, String location)
+            throws IOException
+    {
+        fileSystem.newOutputFile(Location.of(location)).create().close();
     }
 }
