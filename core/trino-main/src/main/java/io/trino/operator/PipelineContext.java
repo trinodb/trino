@@ -83,6 +83,7 @@ public class PipelineContext
 
     private final AtomicInteger totalSplits = new AtomicInteger();
     private final AtomicLong totalSplitsWeight = new AtomicLong();
+    private final AtomicInteger startedDrivers = new AtomicInteger();
     private final AtomicInteger completedDrivers = new AtomicInteger();
     private final AtomicLong completedSplitsWeight = new AtomicLong();
 
@@ -403,6 +404,12 @@ public class PipelineContext
         lastExecutionStartTime.set(now);
 
         taskContext.start();
+
+        // Report when no split of this pipeline is left queued, so the coordinator can send more splits
+        // without waiting for its next status poll.
+        if (partitioned && startedDrivers.incrementAndGet() == totalSplits.get()) {
+            taskContext.partitionedSplitQueueDrained();
+        }
     }
 
     public void driverFailed(Throwable cause)
