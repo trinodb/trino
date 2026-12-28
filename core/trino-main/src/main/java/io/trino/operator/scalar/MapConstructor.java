@@ -18,7 +18,6 @@ import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
-import io.trino.spi.block.BufferedMapValueBuilder;
 import io.trino.spi.block.ColumnarArray;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.DuplicateMapKeyException;
@@ -61,7 +60,6 @@ import static io.trino.spi.type.TypeTemplates.mapType;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
 import static io.trino.util.Failures.checkCondition;
 import static io.trino.util.Failures.internalError;
-import static io.trino.util.Reflection.constructorMethodHandle;
 import static io.trino.util.Reflection.methodHandle;
 import static java.lang.Math.addExact;
 
@@ -75,7 +73,6 @@ public final class MapConstructor
             "createMap",
             MapType.class,
             MethodHandle.class,
-            State.class,
             ConnectorSession.class,
             Block.class,
             Block.class);
@@ -115,15 +112,13 @@ public final class MapConstructor
                 INDETERMINATE,
                 ImmutableList.of(mapType.getKeyType()),
                 simpleConvention(FAIL_ON_NULL, BLOCK_POSITION)).getMethodHandle();
-        MethodHandle instanceFactory = constructorMethodHandle(State.class, MapType.class).bindTo(mapType);
 
         MethodHandle methodHandle = METHOD_HANDLE.bindTo(mapType).bindTo(keyIndeterminate);
         return new ChoicesSpecializedSqlScalarFunction(
                 boundSignature,
                 FAIL_ON_NULL,
                 ImmutableList.of(NEVER_NULL, NEVER_NULL),
-                methodHandle,
-                Optional.of(instanceFactory));
+                methodHandle);
     }
 
     @Override
@@ -255,7 +250,6 @@ public final class MapConstructor
     public static SqlMap createMap(
             MapType mapType,
             MethodHandle keyIndeterminate,
-            State state,
             ConnectorSession session,
             Block keyBlock,
             Block valueBlock)
@@ -280,21 +274,6 @@ public final class MapConstructor
         }
         catch (DuplicateMapKeyException e) {
             throw e.withDetailedMessage(mapType.getKeyType(), session);
-        }
-    }
-
-    public static final class State
-    {
-        private final BufferedMapValueBuilder mapValueBuilder;
-
-        public State(MapType mapType)
-        {
-            mapValueBuilder = BufferedMapValueBuilder.createBufferedStrict(mapType);
-        }
-
-        public BufferedMapValueBuilder getMapValueBuilder()
-        {
-            return mapValueBuilder;
         }
     }
 }
