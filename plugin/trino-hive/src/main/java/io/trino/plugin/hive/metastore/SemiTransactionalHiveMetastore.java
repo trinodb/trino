@@ -1878,7 +1878,7 @@ public class SemiTransactionalHiveMetastore
                             TRANSACTION_CONFLICT,
                             format("The partition that this transaction modified was deleted in another transaction. %s %s", partition.getTableName(), partition.getValues())));
             String partitionName = getPartitionName(partition.getDatabaseName(), partition.getTableName(), partition.getValues());
-            PartitionStatistics oldPartitionStatistics = getExistingPartitionStatistics(partition, partitionName);
+            PartitionStatistics oldPartitionStatistics = getExistingPartitionStatistics(oldPartition, partitionName);
             String oldPartitionLocation = oldPartition.getStorage().getLocation();
             Location oldPartitionPath = asFileLocation(Location.of(oldPartitionLocation));
 

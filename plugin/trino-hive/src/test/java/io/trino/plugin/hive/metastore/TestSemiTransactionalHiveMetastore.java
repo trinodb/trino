@@ -270,6 +270,45 @@ final class TestSemiTransactionalHiveMetastore
     }
 
     @Test
+    void testFailedCommitRestoresOldPartitionStatisticsOnAlterPartition()
+            throws IOException
+    {
+        Files.createDirectories(tempDir.resolve("data").resolve("ds=1_new"));
+        Location newPartitionLocation = Location.of("local:///data/ds=1_new");
+        Partition replacementPartition = Partition.builder()
+                .setDatabaseName(PARTITIONED_TABLE.getSchemaName())
+                .setTableName(PARTITIONED_TABLE.getTableName())
+                .setValues(ImmutableList.of("1"))
+                .setColumns(dataColumns())
+                .setParameters(ImmutableMap.of(TRINO_QUERY_ID_NAME, SESSION.getQueryId()))
+                .withStorage(storage -> storage
+                        .setStorageFormat(ORC.toStorageFormat())
+                        .setLocation(newPartitionLocation.toString()))
+                .build();
+
+        transactionalMetastore.dropPartition(SESSION, PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName(), ImmutableList.of("1"), true);
+        transactionalMetastore.addPartition(
+                SESSION,
+                PARTITIONED_TABLE.getSchemaName(),
+                PARTITIONED_TABLE.getTableName(),
+                replacementPartition,
+                newPartitionLocation,
+                Optional.of(ImmutableList.of()),
+                STATISTICS_UPDATE,
+                false);
+        transactionalMetastore.finishInsertIntoExistingPartitions(
+                SESSION,
+                PARTITIONED_TABLE.getSchemaName(),
+                PARTITIONED_TABLE.getTableName(),
+                ImmutableList.of(partitionUpdate("2", SECOND_PARTITION_NAME)),
+                false);
+        metastore.failAfterNextUpdate = true;
+
+        assertThatThrownBy(transactionalMetastore::commit).isInstanceOf(TrinoException.class);
+        assertThat(storedPartitionStatistics(PARTITION_NAME)).isEqualTo(EXISTING_STATISTICS);
+    }
+
+    @Test
     void testCommitRejectsConcurrentColumnChange()
     {
         Table table = metastore.getTable(TABLE.getSchemaName(), TABLE.getTableName()).orElseThrow();
