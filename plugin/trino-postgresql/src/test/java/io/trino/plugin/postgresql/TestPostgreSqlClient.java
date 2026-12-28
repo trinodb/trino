@@ -28,15 +28,24 @@ import io.trino.plugin.jdbc.JdbcMetadataSessionProperties;
 import io.trino.plugin.jdbc.JdbcStatisticsConfig;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.QueryParameter;
+import io.trino.plugin.jdbc.RemoteTableName;
+import io.trino.plugin.jdbc.TypeHandlingJdbcConfig;
+import io.trino.plugin.jdbc.TypeHandlingJdbcSessionProperties;
 import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
+import io.trino.plugin.postgresql.PostgreSqlConfig.ArrayMapping;
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.TimeZoneKey;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
@@ -50,16 +59,29 @@ import io.trino.sql.planner.ConnectorExpressionTranslator;
 import io.trino.testing.TestingConnectorSession;
 import io.trino.type.CharVarcharCoercion;
 import org.junit.jupiter.api.Test;
+import org.postgresql.core.BaseConnection;
+import org.postgresql.core.TypeInfo;
 
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.reflect.Reflection.newProxy;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.plugin.postgresql.PostgreSqlConfig.ArrayMapping.AS_ARRAY;
+import static io.trino.plugin.postgresql.PostgreSqlConfig.ArrayMapping.AS_JSON;
+import static io.trino.plugin.postgresql.PostgreSqlSessionProperties.ARRAY_MAPPING;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
@@ -68,6 +90,8 @@ import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.StandardTypes.JSON;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.ir.IrExpressions.between;
@@ -76,7 +100,10 @@ import static io.trino.sql.ir.IrExpressions.nullIf;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static java.lang.String.format;
+import static java.sql.DatabaseMetaData.columnNoNulls;
+import static java.sql.DatabaseMetaData.columnNullable;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestPostgreSqlClient
 {
@@ -496,6 +523,347 @@ public class TestPostgreSqlClient
                 .orElseThrow();
         assertThat(converted.expression()).isEqualTo("COALESCE(\"c_bigint\",\"c_bigint2\",?)");
         assertThat(converted.parameters()).isEqualTo(List.of(new QueryParameter(BIGINT, Optional.of(123L))));
+    }
+
+    @Test
+    public void testGetColumnsSkipsArrayDimensionsQueryForNonArrayTable()
+    {
+        List<ColumnRow> rows = List.of(
+                new ColumnRow("id", Types.INTEGER, "int4", Optional.of(10), Optional.of(0), columnNoNulls, Optional.of("primary key")),
+                new ColumnRow("name", Types.VARCHAR, "varchar", Optional.of(20), Optional.empty(), columnNullable, Optional.empty()),
+                new ColumnRow("created_at", Types.TIMESTAMP, "timestamptz", Optional.of(35), Optional.of(6), columnNullable, Optional.empty()));
+        RecordingMetadataConnection recording = new RecordingMetadataConnection(rows, ImmutableMap.of());
+        PostgreSqlClient client = createClient(recording);
+
+        List<JdbcColumnHandle> columns = client.getColumns(
+                sessionWithArrayMapping(AS_ARRAY),
+                new SchemaTableName("public", "non_array_table"),
+                new RemoteTableName(Optional.empty(), Optional.of("public"), "non_array_table"));
+
+        assertThat(columns).containsExactly(
+                JdbcColumnHandle.builder()
+                        .setColumnName("id")
+                        .setJdbcTypeHandle(new JdbcTypeHandle(Types.INTEGER, Optional.of("int4"), Optional.of(10), Optional.of(0), Optional.empty(), Optional.empty()))
+                        .setColumnType(INTEGER)
+                        .setNullable(false)
+                        .setComment(Optional.of("primary key"))
+                        .build(),
+                JdbcColumnHandle.builder()
+                        .setColumnName("name")
+                        .setJdbcTypeHandle(new JdbcTypeHandle(Types.VARCHAR, Optional.of("varchar"), Optional.of(20), Optional.empty(), Optional.empty(), Optional.empty()))
+                        .setColumnType(createVarcharType(20))
+                        .setNullable(true)
+                        .setComment(Optional.empty())
+                        .build(),
+                JdbcColumnHandle.builder()
+                        .setColumnName("created_at")
+                        .setJdbcTypeHandle(new JdbcTypeHandle(Types.TIMESTAMP, Optional.of("timestamptz"), Optional.of(35), Optional.of(6), Optional.empty(), Optional.empty()))
+                        .setColumnType(TimestampWithTimeZoneType.createTimestampWithTimeZoneType(6))
+                        .setTimeZone(Optional.of(TimeZoneKey.UTC_KEY))
+                        .setNullable(true)
+                        .setComment(Optional.empty())
+                        .build());
+        assertThat(recording.metadataGetColumnsCalls()).isEqualTo(1);
+        assertThat(recording.arrayDimensionQueries()).isEqualTo(0);
+        assertThat(recording.totalQueries()).isEqualTo(1);
+    }
+
+    @Test
+    public void testGetColumnsSkipsArrayDimensionsQueryForEmptyTable()
+    {
+        RecordingMetadataConnection recording = new RecordingMetadataConnection(List.of(), ImmutableMap.of());
+        PostgreSqlClient client = createClient(recording);
+
+        assertThatThrownBy(() -> client.getColumns(
+                sessionWithArrayMapping(AS_ARRAY),
+                new SchemaTableName("public", "empty_table"),
+                new RemoteTableName(Optional.empty(), Optional.of("public"), "empty_table")))
+                .isInstanceOf(TableNotFoundException.class)
+                .hasMessage("Table 'public.empty_table' has no supported columns (all 0 columns are not supported)");
+        assertThat(recording.metadataGetColumnsCalls()).isEqualTo(1);
+        assertThat(recording.arrayDimensionQueries()).isEqualTo(0);
+        assertThat(recording.totalQueries()).isEqualTo(1);
+    }
+
+    @Test
+    public void testGetColumnsFetchesArrayDimensionsWhenArrayColumnPresent()
+    {
+        List<ColumnRow> rows = List.of(
+                new ColumnRow("id", Types.INTEGER, "int4", Optional.of(10), Optional.of(0), columnNoNulls, Optional.empty()),
+                new ColumnRow("matrix", Types.ARRAY, "_int4", Optional.of(10), Optional.of(0), columnNullable, Optional.of("2d int array")));
+        RecordingMetadataConnection recording = new RecordingMetadataConnection(rows, ImmutableMap.of("matrix", 2));
+        PostgreSqlClient client = createClient(recording);
+
+        List<JdbcColumnHandle> columns = client.getColumns(
+                sessionWithArrayMapping(AS_ARRAY),
+                new SchemaTableName("public", "array_table"),
+                new RemoteTableName(Optional.empty(), Optional.of("public"), "array_table"));
+
+        assertThat(columns).containsExactly(
+                JdbcColumnHandle.builder()
+                        .setColumnName("id")
+                        .setJdbcTypeHandle(new JdbcTypeHandle(Types.INTEGER, Optional.of("int4"), Optional.of(10), Optional.of(0), Optional.empty(), Optional.empty()))
+                        .setColumnType(INTEGER)
+                        .setNullable(false)
+                        .build(),
+                JdbcColumnHandle.builder()
+                        .setColumnName("matrix")
+                        .setJdbcTypeHandle(new JdbcTypeHandle(Types.ARRAY, Optional.of("_int4"), Optional.of(10), Optional.of(0), Optional.of(2), Optional.empty()))
+                        .setColumnType(new ArrayType(new ArrayType(INTEGER)))
+                        .setNullable(true)
+                        .setComment(Optional.of("2d int array"))
+                        .build());
+        assertThat(recording.metadataGetColumnsCalls()).isEqualTo(1);
+        assertThat(recording.arrayDimensionQueries()).isEqualTo(1);
+        assertThat(recording.totalQueries()).isEqualTo(2);
+        assertThat(recording.arrayDimensionsQueriedAfterColumnsResultSetClosed()).isTrue();
+        assertThat(recording.boundParameters()).containsExactly("public", "array_table");
+    }
+
+    @Test
+    public void testGetColumnsSkipsArrayDimensionsQueryWhenArrayMappingAsJson()
+    {
+        List<ColumnRow> rows = List.of(
+                new ColumnRow("matrix", Types.ARRAY, "_int4", Optional.of(10), Optional.of(0), columnNullable, Optional.empty()));
+        RecordingMetadataConnection recording = new RecordingMetadataConnection(rows, ImmutableMap.of("matrix", 2));
+        PostgreSqlClient client = createClient(recording);
+
+        List<JdbcColumnHandle> columns = client.getColumns(
+                sessionWithArrayMapping(AS_JSON),
+                new SchemaTableName("public", "array_table"),
+                new RemoteTableName(Optional.empty(), Optional.of("public"), "array_table"));
+
+        assertThat(columns).hasSize(1);
+        assertThat(columns.getFirst().getColumnName()).isEqualTo("matrix");
+        assertThat(columns.getFirst().getColumnType().getBaseName()).isEqualTo(JSON);
+        assertThat(columns.getFirst().getJdbcTypeHandle().arrayDimensions()).isEmpty();
+        assertThat(recording.metadataGetColumnsCalls()).isEqualTo(1);
+        assertThat(recording.arrayDimensionQueries()).isEqualTo(0);
+        assertThat(recording.totalQueries()).isEqualTo(1);
+    }
+
+    private static PostgreSqlClient createClient(RecordingMetadataConnection recording)
+    {
+        return new PostgreSqlClient(
+                new BaseJdbcConfig(),
+                new PostgreSqlConfig(),
+                new JdbcStatisticsConfig(),
+                _ -> recording.connection(),
+                new CollationAwareQueryBuilder(RemoteQueryModifier.NONE),
+                new TestingPostgreSqlConnectorContext().getTypeManager(),
+                new DefaultIdentifierMapping(),
+                RemoteQueryModifier.NONE);
+    }
+
+    private static ConnectorSession sessionWithArrayMapping(ArrayMapping arrayMapping)
+    {
+        return TestingConnectorSession.builder()
+                .setPropertyMetadata(ImmutableList.<PropertyMetadata<?>>builder()
+                        .addAll(new JdbcMetadataSessionProperties(new JdbcMetadataConfig(), Optional.empty()).getSessionProperties())
+                        .addAll(new TypeHandlingJdbcSessionProperties(new TypeHandlingJdbcConfig()).getSessionProperties())
+                        .addAll(new PostgreSqlSessionProperties(new PostgreSqlConfig()).getSessionProperties())
+                        .build())
+                .setPropertyValues(ImmutableMap.of(ARRAY_MAPPING, arrayMapping.name()))
+                .build();
+    }
+
+    private record ColumnRow(
+            String columnName,
+            int dataType,
+            String typeName,
+            Optional<Integer> columnSize,
+            Optional<Integer> decimalDigits,
+            int nullable,
+            Optional<String> remarks) {}
+
+    private static final class RecordingMetadataConnection
+    {
+        private static final int INT4_OID = 23;
+        private static final int INT4_ARRAY_OID = 1007;
+
+        private final List<ColumnRow> columns;
+        private final Map<String, Integer> arrayDimensions;
+        private final AtomicInteger metadataGetColumnsCalls = new AtomicInteger();
+        private final AtomicInteger arrayDimensionQueries = new AtomicInteger();
+        private final AtomicBoolean columnsResultSetClosed = new AtomicBoolean();
+        private final AtomicBoolean arrayDimensionsQueriedAfterColumnsResultSetClosed = new AtomicBoolean();
+        private final List<String> boundParameters = new ArrayList<>();
+
+        private RecordingMetadataConnection(List<ColumnRow> columns, Map<String, Integer> arrayDimensions)
+        {
+            this.columns = List.copyOf(columns);
+            this.arrayDimensions = ImmutableMap.copyOf(arrayDimensions);
+        }
+
+        Connection connection()
+        {
+            TypeInfo typeInfo = newProxy(TypeInfo.class, (_, method, args) -> switch (method.getName()) {
+                case "getPGType" -> {
+                    if (args[0] instanceof String typeName) {
+                        if ("_int4".equals(typeName)) {
+                            yield INT4_ARRAY_OID;
+                        }
+                        throw new AssertionError("Unexpected PG type name: " + typeName);
+                    }
+                    int oid = (Integer) args[0];
+                    if (oid == INT4_OID) {
+                        yield "int4";
+                    }
+                    throw new AssertionError("Unexpected PG type oid: " + oid);
+                }
+                case "getPGArrayElement" -> {
+                    int oid = (Integer) args[0];
+                    if (oid == INT4_ARRAY_OID) {
+                        yield INT4_OID;
+                    }
+                    throw new AssertionError("Unexpected PG array oid: " + oid);
+                }
+                case "getSQLType" -> {
+                    int oid = (Integer) args[0];
+                    if (oid == INT4_OID) {
+                        yield Types.INTEGER;
+                    }
+                    throw new AssertionError("Unexpected SQL type oid: " + oid);
+                }
+                default -> throw new AssertionError("Unexpected TypeInfo method: " + method.getName());
+            });
+
+            BaseConnection pgConnection = newProxy(BaseConnection.class, (_, method, _) -> switch (method.getName()) {
+                case "getTypeInfo" -> typeInfo;
+                default -> throw new AssertionError("Unexpected BaseConnection method: " + method.getName());
+            });
+
+            DatabaseMetaData metaData = newProxy(DatabaseMetaData.class, (_, method, _) -> switch (method.getName()) {
+                case "getSearchStringEscape" -> "\\";
+                case "getColumns" -> {
+                    metadataGetColumnsCalls.incrementAndGet();
+                    columnsResultSetClosed.set(false);
+                    yield createColumnsResultSet(columns, columnsResultSetClosed);
+                }
+                default -> throw new AssertionError("Unexpected DatabaseMetaData method: " + method.getName());
+            });
+
+            return newProxy(Connection.class, (_, method, args) -> switch (method.getName()) {
+                case "getMetaData" -> metaData;
+                case "prepareStatement" -> {
+                    String sql = (String) args[0];
+                    assertThat(sql).contains("FROM pg_attribute");
+                    arrayDimensionsQueriedAfterColumnsResultSetClosed.set(columnsResultSetClosed.get());
+                    yield createArrayDimensionsStatement();
+                }
+                case "unwrap" -> {
+                    assertThat(args[0]).isEqualTo(BaseConnection.class);
+                    assertThat(columnsResultSetClosed.get()).isTrue();
+                    yield pgConnection;
+                }
+                case "close" -> null;
+                default -> throw new AssertionError("Unexpected Connection method: " + method.getName());
+            });
+        }
+
+        private PreparedStatement createArrayDimensionsStatement()
+        {
+            return newProxy(PreparedStatement.class, (_, method, args) -> switch (method.getName()) {
+                case "setString" -> {
+                    boundParameters.add((String) args[1]);
+                    yield null;
+                }
+                case "executeQuery" -> {
+                    arrayDimensionQueries.incrementAndGet();
+                    yield createArrayDimensionsResultSet(arrayDimensions);
+                }
+                case "close" -> null;
+                default -> throw new AssertionError("Unexpected PreparedStatement method: " + method.getName());
+            });
+        }
+
+        private static ResultSet createColumnsResultSet(List<ColumnRow> rows, AtomicBoolean closed)
+        {
+            int[] index = {-1};
+            boolean[] lastWasNull = {false};
+            return newProxy(ResultSet.class, (_, method, args) -> switch (method.getName()) {
+                case "next" -> {
+                    index[0]++;
+                    yield index[0] < rows.size();
+                }
+                case "getString" -> {
+                    ColumnRow row = rows.get(index[0]);
+                    String value = switch ((String) args[0]) {
+                        case "COLUMN_NAME" -> row.columnName();
+                        case "TYPE_NAME" -> row.typeName();
+                        case "REMARKS" -> row.remarks().orElse(null);
+                        default -> throw new AssertionError("Unexpected getString column: " + args[0]);
+                    };
+                    lastWasNull[0] = (value == null);
+                    yield value;
+                }
+                case "getInt" -> {
+                    ColumnRow row = rows.get(index[0]);
+                    Optional<Integer> value = switch ((String) args[0]) {
+                        case "DATA_TYPE" -> Optional.of(row.dataType());
+                        case "COLUMN_SIZE" -> row.columnSize();
+                        case "DECIMAL_DIGITS" -> row.decimalDigits();
+                        case "NULLABLE" -> Optional.of(row.nullable());
+                        default -> throw new AssertionError("Unexpected getInt column: " + args[0]);
+                    };
+                    lastWasNull[0] = value.isEmpty();
+                    yield value.orElse(0);
+                }
+                case "wasNull" -> lastWasNull[0];
+                case "close" -> {
+                    closed.set(true);
+                    yield null;
+                }
+                default -> throw new AssertionError("Unexpected ResultSet method: " + method.getName());
+            });
+        }
+
+        private static ResultSet createArrayDimensionsResultSet(Map<String, Integer> dimensions)
+        {
+            List<Map.Entry<String, Integer>> entries = List.copyOf(dimensions.entrySet());
+            int[] index = {-1};
+            return newProxy(ResultSet.class, (_, method, args) -> switch (method.getName()) {
+                case "next" -> {
+                    index[0]++;
+                    yield index[0] < entries.size();
+                }
+                case "getString" -> {
+                    assertThat(args[0]).isEqualTo("attname");
+                    yield entries.get(index[0]).getKey();
+                }
+                case "getInt" -> {
+                    assertThat(args[0]).isEqualTo("attndims");
+                    yield entries.get(index[0]).getValue();
+                }
+                case "close" -> null;
+                default -> throw new AssertionError("Unexpected ResultSet method: " + method.getName());
+            });
+        }
+
+        int metadataGetColumnsCalls()
+        {
+            return metadataGetColumnsCalls.get();
+        }
+
+        int arrayDimensionQueries()
+        {
+            return arrayDimensionQueries.get();
+        }
+
+        int totalQueries()
+        {
+            return metadataGetColumnsCalls.get() + arrayDimensionQueries.get();
+        }
+
+        boolean arrayDimensionsQueriedAfterColumnsResultSetClosed()
+        {
+            return arrayDimensionsQueriedAfterColumnsResultSetClosed.get();
+        }
+
+        List<String> boundParameters()
+        {
+            return List.copyOf(boundParameters);
+        }
     }
 
     private ConnectorExpression translateToConnectorExpression(Expression expression)

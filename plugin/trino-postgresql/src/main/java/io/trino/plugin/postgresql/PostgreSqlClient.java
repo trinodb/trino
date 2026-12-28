@@ -121,9 +121,9 @@ import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 import org.locationtech.jts.geom.Geometry;
 import org.locationtech.jts.geom.Point;
+import org.postgresql.core.BaseConnection;
 import org.postgresql.core.TypeInfo;
 import org.postgresql.geometric.PGpoint;
-import org.postgresql.jdbc.PgConnection;
 
 import java.io.IOException;
 import java.sql.Array;
@@ -502,54 +502,69 @@ public class PostgreSqlClient
     public List<JdbcColumnHandle> getColumns(ConnectorSession session, SchemaTableName schemaTableName, RemoteTableName remoteTableName)
     {
         try (Connection connection = connectionFactory.openConnection(session)) {
-            Map<String, Integer> arrayColumnDimensions = ImmutableMap.of();
-            if (getArrayMapping(session) == AS_ARRAY) {
-                arrayColumnDimensions = getArrayColumnDimensions(connection, remoteTableName);
-            }
+            List<ColumnDescriptor> columnDescriptors = new ArrayList<>();
+            boolean hasArrayColumn = false;
             try (ResultSet resultSet = getColumns(remoteTableName, connection.getMetaData())) {
-                int allColumns = 0;
-                List<JdbcColumnHandle> columns = new ArrayList<>();
                 while (resultSet.next()) {
-                    allColumns++;
-                    String columnName = resultSet.getString("COLUMN_NAME");
-                    JdbcTypeHandle typeHandle = new JdbcTypeHandle(
-                            getInteger(resultSet, "DATA_TYPE").orElseThrow(() -> new IllegalStateException("DATA_TYPE is null")),
-                            Optional.of(resultSet.getString("TYPE_NAME")),
+                    int dataType = getInteger(resultSet, "DATA_TYPE").orElseThrow(() -> new IllegalStateException("DATA_TYPE is null"));
+                    if (dataType == Types.ARRAY) {
+                        hasArrayColumn = true;
+                    }
+                    columnDescriptors.add(new ColumnDescriptor(
+                            resultSet.getString("COLUMN_NAME"),
+                            dataType,
+                            resultSet.getString("TYPE_NAME"),
                             getInteger(resultSet, "COLUMN_SIZE"),
                             getInteger(resultSet, "DECIMAL_DIGITS"),
-                            Optional.ofNullable(arrayColumnDimensions.get(columnName)),
-                            Optional.empty());
-                    Optional<ColumnMapping> columnMapping = toColumnMapping(session, connection, typeHandle);
-                    log.debug("Mapping data type of '%s' column '%s': %s mapped to %s", schemaTableName, columnName, typeHandle, columnMapping);
-                    // skip unsupported column types
-                    if (columnMapping.isPresent()) {
-                        boolean nullable = (resultSet.getInt("NULLABLE") != columnNoNulls);
-                        Optional<String> comment = Optional.ofNullable(resultSet.getString("REMARKS"));
-                        columns.add(JdbcColumnHandle.builder()
-                                .setColumnName(columnName)
-                                .setJdbcTypeHandle(typeHandle)
-                                .setColumnType(columnMapping.get().getType())
-                                .setTimeZone(containsTimestampWithTimeZone(columnMapping.get().getType()) ? Optional.of(UTC_KEY) : Optional.empty())
-                                .setNullable(nullable)
-                                .setComment(comment)
-                                .build());
-                    }
-                    if (columnMapping.isEmpty()) {
-                        UnsupportedTypeHandling unsupportedTypeHandling = getUnsupportedTypeHandling(session);
-                        verify(unsupportedTypeHandling == IGNORE,
-                                "Unsupported type handling is set to %s, but toColumnMapping() returned empty for %s",
-                                unsupportedTypeHandling,
-                                typeHandle);
-                    }
+                            resultSet.getInt("NULLABLE") != columnNoNulls,
+                            Optional.ofNullable(resultSet.getString("REMARKS"))));
                 }
-                if (columns.isEmpty()) {
-                    // A table may have no supported columns. In rare cases a table might have no columns at all.
-                    throw new TableNotFoundException(
-                            schemaTableName,
-                            format("Table '%s' has no supported columns (all %s columns are not supported)", schemaTableName, allColumns));
-                }
-                return ImmutableList.copyOf(columns);
             }
+
+            Map<String, Integer> arrayColumnDimensions = ImmutableMap.of();
+            if (hasArrayColumn && getArrayMapping(session) == AS_ARRAY) {
+                arrayColumnDimensions = getArrayColumnDimensions(connection, remoteTableName);
+            }
+
+            ImmutableList.Builder<JdbcColumnHandle> columns = ImmutableList.builderWithExpectedSize(columnDescriptors.size());
+            for (ColumnDescriptor column : columnDescriptors) {
+                JdbcTypeHandle typeHandle = new JdbcTypeHandle(
+                        column.dataType(),
+                        Optional.of(column.typeName()),
+                        column.columnSize(),
+                        column.decimalDigits(),
+                        Optional.ofNullable(arrayColumnDimensions.get(column.columnName())),
+                        Optional.empty());
+                Optional<ColumnMapping> columnMapping = toColumnMapping(session, connection, typeHandle);
+                log.debug("Mapping data type of '%s' column '%s': %s mapped to %s", schemaTableName, column.columnName(), typeHandle, columnMapping);
+                // skip unsupported column types
+                if (columnMapping.isPresent()) {
+                    columns.add(JdbcColumnHandle.builder()
+                            .setColumnName(column.columnName())
+                            .setJdbcTypeHandle(typeHandle)
+                            .setColumnType(columnMapping.get().getType())
+                            .setTimeZone(containsTimestampWithTimeZone(columnMapping.get().getType()) ? Optional.of(UTC_KEY) : Optional.empty())
+                            .setNullable(column.nullable())
+                            .setComment(column.comment())
+                            .build());
+                }
+                else {
+                    UnsupportedTypeHandling unsupportedTypeHandling = getUnsupportedTypeHandling(session);
+                    verify(unsupportedTypeHandling == IGNORE,
+                            "Unsupported type handling is set to %s, but toColumnMapping() returned empty for %s",
+                            unsupportedTypeHandling,
+                            typeHandle);
+                }
+            }
+
+            List<JdbcColumnHandle> result = columns.build();
+            if (result.isEmpty()) {
+                // A table may have no supported columns. In rare cases a table might have no columns at all.
+                throw new TableNotFoundException(
+                        schemaTableName,
+                        format("Table '%s' has no supported columns (all %s columns are not supported)", schemaTableName, columnDescriptors.size()));
+            }
+            return result;
         }
         catch (SQLException e) {
             throw new TrinoException(JDBC_ERROR, e);
@@ -1789,7 +1804,7 @@ public class PostgreSqlClient
         String jdbcTypeName = arrayTypeHandle.jdbcTypeName()
                 .orElseThrow(() -> new TrinoException(JDBC_ERROR, "Type name is missing: " + arrayTypeHandle));
         try {
-            TypeInfo typeInfo = connection.unwrap(PgConnection.class).getTypeInfo();
+            TypeInfo typeInfo = connection.unwrap(BaseConnection.class).getTypeInfo();
             int pgElementOid = typeInfo.getPGArrayElement(typeInfo.getPGType(jdbcTypeName));
             verify(arrayTypeHandle.caseSensitivity().isEmpty(), "Case sensitivity not supported");
             return new JdbcTypeHandle(
@@ -2121,6 +2136,25 @@ public class PostgreSqlClient
                     .mapTo(Boolean.class)
                     .findOne()
                     .orElse(false);
+        }
+    }
+
+    private record ColumnDescriptor(
+            String columnName,
+            int dataType,
+            String typeName,
+            Optional<Integer> columnSize,
+            Optional<Integer> decimalDigits,
+            boolean nullable,
+            Optional<String> comment)
+    {
+        private ColumnDescriptor
+        {
+            requireNonNull(columnName, "columnName is null");
+            requireNonNull(typeName, "typeName is null");
+            requireNonNull(columnSize, "columnSize is null");
+            requireNonNull(decimalDigits, "decimalDigits is null");
+            requireNonNull(comment, "comment is null");
         }
     }
 
