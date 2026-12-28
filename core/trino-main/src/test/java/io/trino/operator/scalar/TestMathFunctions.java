@@ -3986,6 +3986,13 @@ public class TestMathFunctions
         assertTrinoExceptionThrownBy(assertions.function("width_bucket", "3.14E0", "array[0.0E0, infinity()]")::evaluate)
                 .hasMessage("Bin value must be finite, got Infinity");
 
+        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "0.5E0", "array[0.0E0, null, 10.0E0]")::evaluate)
+                .hasMessage("Bin value cannot be NULL");
+        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "1.0E0", "array[null, 1.0E0]")::evaluate)
+                .hasMessage("Bin value cannot be NULL");
+        assertTrinoExceptionThrownBy(assertions.function("width_bucket", "-2.0E0", "array[-1.0E0, 0.0E0, null]")::evaluate)
+                .hasMessage("Bin value cannot be NULL");
+
         // fail if we aren't sorted
         assertTrinoExceptionThrownBy(assertions.function("width_bucket", "3.145E0", "array[1.0E0, 0.0E0]")::evaluate)
                 .hasMessage("Bin values are not sorted in ascending order");
