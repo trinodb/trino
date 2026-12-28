@@ -694,6 +694,17 @@ public class TestMapOperators
                 .hasMessage("Cannot cast to map(varchar, map(varchar, bigint)). Expected a json object, but got ARRAY\n{\"1\":{\"a\":1},\"2\":[]}")
                 .hasErrorCode(INVALID_CAST_ARGUMENT);
 
+        // A bounded varchar key longer than its length is rejected
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as MAP(VARCHAR(2), BIGINT))")
+                .binding("a", "JSON '{\"abc\": 1}'").evaluate())
+                .hasMessage("Cannot cast to map(varchar(2), bigint). Cannot cast 'abc' to varchar(2)\n{\"abc\":1}")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as MAP(VARCHAR(2), BIGINT))")
+                .binding("a", "unchecked_to_json('{\"abc\": 1}')").evaluate())
+                .hasMessage("Cannot cast to map(varchar(2), bigint). Cannot cast 'abc' to varchar(2)\n{\"abc\": 1}")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
+
         // Malformed raw text exercises the streaming cast path.
         assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as MAP(VARCHAR, BIGINT))")
                 .binding("a", "unchecked_to_json('\"a\": 1, \"b\": 2')").evaluate())

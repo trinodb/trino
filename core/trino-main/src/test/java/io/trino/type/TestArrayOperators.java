@@ -1302,6 +1302,38 @@ public class TestArrayOperators
         assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as ARRAY(VARCHAR))")
                 .binding("a", "JSON '{\"a\": \"test\"}'").evaluate())
                 .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        // bounded varchar limits each element to its length in code points
+        assertThat(assertions.expression("cast(a as ARRAY(VARCHAR(2)))")
+                .binding("a", "JSON '[\"ab\", \"äö\", 12, null]'"))
+                .hasType(new ArrayType(createVarcharType(2)))
+                .matches("CAST(ARRAY['ab', 'äö', '12', null] AS ARRAY(VARCHAR(2)))");
+
+        assertThat(assertions.expression("try_cast(a as ARRAY(VARCHAR(2)))")
+                .binding("a", "JSON '[\"abc\"]'"))
+                .isNull(new ArrayType(createVarcharType(2)));
+
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as ARRAY(VARCHAR(2)))")
+                .binding("a", "JSON '[\"abc\"]'").evaluate())
+                .hasMessage("Cannot cast to array(varchar(2)). Cannot cast 'abc' to varchar(2)\n[\"abc\"]")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        // Raw text exercises the streaming cast path.
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as ARRAY(VARCHAR(2)))")
+                .binding("a", "unchecked_to_json('[\"abc\"]')").evaluate())
+                .hasMessage("Cannot cast to array(varchar(2)). Cannot cast 'abc' to varchar(2)\n[\"abc\"]")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as ARRAY(VARCHAR(2)))")
+                .binding("a", "unchecked_to_json('[123]')").evaluate())
+                .hasMessage("Cannot cast to array(varchar(2)). Cannot cast '123' to varchar(2)\n[123]")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
+
+        // a token with no streaming fast path falls back to the value model
+        assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as ARRAY(VARCHAR(3)))")
+                .binding("a", "unchecked_to_json('[true]')").evaluate())
+                .hasMessage("Cannot cast to array(varchar(3)). Cannot cast 'true' to varchar(3)\n[true]")
+                .hasErrorCode(INVALID_CAST_ARGUMENT);
     }
 
     @Test

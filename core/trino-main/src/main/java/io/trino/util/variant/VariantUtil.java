@@ -90,6 +90,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.airlift.slice.SliceUtf8.trim;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.base.util.JsonUtils.jsonFactoryBuilder;
@@ -137,6 +138,7 @@ import static io.trino.type.DateTimes.rescale;
 import static io.trino.type.DateTimes.scaleFactor;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.util.JsonUtil.createJsonGenerator;
+import static io.trino.util.JsonUtil.truncateIfNecessaryForErrorMessage;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
@@ -1030,8 +1032,11 @@ public final class VariantUtil
 
                 return new LongDecimalBlockBuilderAppender(decimalType);
             }
-            if (type instanceof VarcharType) {
-                return new VarcharBlockBuilderAppender(type);
+            if (type instanceof VarcharType varcharType) {
+                if (varcharType.isUnbounded()) {
+                    return new VarcharBlockBuilderAppender(type);
+                }
+                return new BoundedVarcharBlockBuilderAppender(varcharType);
             }
             if (type instanceof VarbinaryType) {
                 return new VarbinaryBlockBuilderAppender(type);
@@ -1071,7 +1076,12 @@ public final class VariantUtil
                         mapType.getKeyType() instanceof VarcharType,
                         "Only maps with VARCHAR keys are supported for cast from VARIANT, but got: %s",
                         mapType);
-                return new MapBlockBuilderAppender(createBlockBuilderAppender(mapType.getValueType()));
+                VarcharType keyType = (VarcharType) mapType.getKeyType();
+                MapBlockBuilderAppender mapAppender = new MapBlockBuilderAppender(createBlockBuilderAppender(mapType.getValueType()));
+                if (keyType.isUnbounded()) {
+                    return mapAppender;
+                }
+                return new BoundedKeyMapBlockBuilderAppender(mapAppender, keyType);
             }
             if (type instanceof RowType rowType) {
                 List<Field> rowFields = rowType.getFields();
@@ -1339,6 +1349,41 @@ public final class VariantUtil
         }
     }
 
+    /// [VarcharBlockBuilderAppender] for a bounded varchar, rejecting a value longer than the bound.
+    private record BoundedVarcharBlockBuilderAppender(VarcharType type)
+            implements BlockBuilderAppender
+    {
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            byte header = data.getByte(offset);
+            if (Header.getBasicType(header) == Header.BasicType.SHORT_STRING || header == STRING_HEADER) {
+                int stringOffset = VariantDecoder.getStringOffset(data, offset);
+                int stringLength = VariantDecoder.getStringLength(data, offset);
+                checkVarcharLength(data, stringOffset, stringLength, type);
+                type.writeSlice(blockBuilder, data, stringOffset, stringLength);
+                return;
+            }
+            Slice result = asVarchar(data, offset);
+            if (result == null) {
+                blockBuilder.appendNull();
+            }
+            else {
+                checkVarcharLength(result, 0, result.length(), type);
+                type.writeSlice(blockBuilder, result);
+            }
+        }
+    }
+
+    private static void checkVarcharLength(Slice data, int offset, int length, VarcharType type)
+    {
+        int boundedLength = type.getBoundedLength();
+        // a UTF-8 string has at least one byte per code point
+        if (length > boundedLength && countCodePoints(data, offset, length) > boundedLength) {
+            throw new VariantCastException(format("Cannot cast '%s' to %s", truncateIfNecessaryForErrorMessage(data.slice(offset, length)), type));
+        }
+    }
+
     private record VarbinaryBlockBuilderAppender(Type type)
             implements BlockBuilderAppender
     {
@@ -1548,6 +1593,27 @@ public final class VariantUtil
                     valueAppender.append(metadata, data, object.valueOffset(i), valueBuilder);
                 }
             });
+        }
+    }
+
+    /// [MapBlockBuilderAppender] for bounded varchar keys, rejecting a key longer than the bound.
+    private record BoundedKeyMapBlockBuilderAppender(MapBlockBuilderAppender mapAppender, VarcharType keyType)
+            implements BlockBuilderAppender
+    {
+        @Override
+        public void append(Metadata metadata, Slice data, int offset, BlockBuilder blockBuilder)
+        {
+            if (Header.getBasicType(data.getByte(offset)) == Header.BasicType.OBJECT) {
+                ObjectHeader object = VariantDecoder.decodeObjectHeader(data, offset);
+                Slice metadataSlice = metadata.toSlice();
+                int count = object.count();
+                for (int i = 0; i < count; i++) {
+                    int fieldId = object.fieldId(i);
+                    int nameStart = metadata.getFieldNameOffset(fieldId);
+                    checkVarcharLength(metadataSlice, nameStart, metadata.getFieldNameEndOffset(fieldId) - nameStart, keyType);
+                }
+            }
+            mapAppender.append(metadata, data, offset, blockBuilder);
         }
     }
 
