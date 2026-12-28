@@ -681,6 +681,7 @@ public class TestIcebergV2
             assertThat(icebergTable.currentSnapshot().summary()).containsEntry("total-equality-deletes", "0");
             List<String> initialActiveFiles = getActiveFiles(tableName);
             writeEqualityDeleteToNationTable(icebergTable, Optional.of(icebergTable.spec()), Optional.of(new PartitionData(new Long[] {1L})));
+            assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
             assertUpdate("ALTER TABLE " + tableName + " EXECUTE OPTIMIZE WHERE regionkey != 1");
             assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
             // nationkey is before the equality delete column in the table schema, comment is after
@@ -1242,34 +1243,6 @@ public class TestIcebergV2
             assertThat(loadTable(tableName).currentSnapshot().summary()).containsEntry("total-equality-deletes", "0");
             List<String> updatedFiles = getActiveFiles(tableName);
             assertThat(updatedFiles).doesNotContain(initialActiveFiles.toArray(new String[0]));
-        }
-    }
-
-    @Test
-    public void testOptimizingPartitionsOfV2TableWithGlobalEqualityDeleteFile()
-            throws Exception
-    {
-        try (TestTable table = newTrinoTable("test_optimize_partitioned_table_with_global_equality_delete_file_", "(LIKE nation) WITH (partitioning = ARRAY['regionkey'])")) {
-            String tableName = table.getName();
-            // Create multiple files per partition
-            for (int nationKey = 0; nationKey < 25; nationKey++) {
-                assertUpdate("INSERT INTO " + tableName + " SELECT * FROM tpch.tiny.nation WHERE nationkey = " + nationKey, 1);
-            }
-            Table icebergTable = loadTable(tableName);
-            assertThat(icebergTable.currentSnapshot().summary()).containsEntry("total-equality-deletes", "0");
-            writeEqualityDeleteToNationTable(icebergTable, Optional.of(icebergTable.spec()), Optional.of(new PartitionData(new Long[] {1L})));
-            List<String> initialActiveFiles = getActiveFiles(tableName);
-            assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
-            assertUpdate("ALTER TABLE " + tableName + " EXECUTE OPTIMIZE WHERE regionkey != 1");
-            assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
-            // nationkey is before the equality delete column in the table schema, comment is after
-            assertQuery("SELECT nationkey, comment FROM " + tableName, "SELECT nationkey, comment FROM nation WHERE regionkey != 1");
-            assertThat(loadTable(tableName).currentSnapshot().summary()).containsEntry("total-equality-deletes", "1");
-            List<String> updatedFiles = getActiveFiles(tableName);
-            assertThat(updatedFiles)
-                    .doesNotContain(initialActiveFiles.stream()
-                            .filter(path -> !path.contains("regionkey=1"))
-                            .toArray(String[]::new));
         }
     }
 
