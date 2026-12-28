@@ -37,7 +37,7 @@ import io.trino.metadata.FunctionManager;
 import io.trino.metadata.Metadata;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.join.JoinUtils;
-import io.trino.server.DynamicFilterWaitClassifier.BenefitParameters;
+import io.trino.server.DynamicFilterBenefitEstimator.BenefitParameters;
 import io.trino.server.DynamicFilterWaitClassifier.Classification;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;

@@ -23,9 +23,9 @@ import io.trino.cost.StatsAndCosts;
 import io.trino.cost.SymbolStatsEstimate;
 import io.trino.execution.DynamicFilterConfig;
 import io.trino.metadata.TestingFunctionResolution;
-import io.trino.server.DynamicFilterWaitClassifier.Benefit;
-import io.trino.server.DynamicFilterWaitClassifier.BenefitParameters;
-import io.trino.server.DynamicFilterWaitClassifier.FilterEstimate;
+import io.trino.server.DynamicFilterBenefitEstimator.Benefit;
+import io.trino.server.DynamicFilterBenefitEstimator.BenefitParameters;
+import io.trino.server.DynamicFilterBenefitEstimator.FilterEstimate;
 import io.trino.server.DynamicFilterWaitClassifier.PathClass;
 import io.trino.server.DynamicFilterWaitClassifier.ScanPath;
 import io.trino.split.DynamicFilterWaitTier;
@@ -647,7 +647,7 @@ public class TestDynamicFilterWaitClassifier
         estimates.put(consumer, nodeStatistics(probeRows, probeDistinctValues));
         StatsAndCosts statistics = statistics(estimates);
         return new StreamingWait(
-                DynamicFilterWaitClassifier.isHavingOnBuildKey(root, ImmutableSet.of(FILTER), statistics),
+                BuildKeyHavingDetector.isHavingOnBuildKey(root, ImmutableSet.of(FILTER), statistics),
                 scanPath(root, statistics, probe).tier());
     }
 
@@ -661,7 +661,7 @@ public class TestDynamicFilterWaitClassifier
         ScanPath path = onlyPath(plan, PARAMETERS);
         assertThat(path.benefit().orElseThrow().kept()).isGreaterThan(0.5);
         PlanNode producer = searchFrom(plan.getRoot()).where(node -> node.getId().equals(path.producer())).findOnlyElement();
-        return new StreamingWait(DynamicFilterWaitClassifier.isHavingOnBuildKey(producer, path.dynamicFilters(), plan.getStatsAndCosts()), path.tier());
+        return new StreamingWait(BuildKeyHavingDetector.isHavingOnBuildKey(producer, path.dynamicFilters(), plan.getStatsAndCosts()), path.tier());
     }
 
     private record StreamingWait(boolean havingOnBuildKey, DynamicFilterWaitTier tier) {}
