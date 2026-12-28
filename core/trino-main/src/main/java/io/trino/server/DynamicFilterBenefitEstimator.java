@@ -1,0 +1,648 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.server;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.units.DataSize;
+import io.trino.cost.PlanNodeStatsEstimate;
+import io.trino.cost.StatsAndCosts;
+import io.trino.spi.type.FixedWidthType;
+import io.trino.sql.DynamicFilters;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.plan.DynamicFilterId;
+import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.SemiJoinNode;
+import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.UnionNode;
+
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Set;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.cost.PlanNodeStatsEstimate.DEFAULT_DATA_SIZE_PER_COLUMN;
+import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
+import static io.trino.server.DynamicFilterService.getDynamicFilterSymbolsProducedInPlanNode;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
+import static java.util.Objects.requireNonNull;
+import static java.util.function.Function.identity;
+
+/**
+ * Estimates from the plan statistics what the dynamic filters of a join save a table scan that consumes them: the
+ * fraction of the probe rows each filter keeps, the work of the build, and the work of the probe. An estimator serves a
+ * single analysis of a plan.
+ */
+final class DynamicFilterBenefitEstimator
+{
+    private final StatsAndCosts statsAndCosts;
+    private final OutputSymbols outputSymbols;
+    private final Set<DynamicFilterId> singleTaskDynamicFilters;
+    private final BenefitParameters parameters;
+    private final Map<PlanNode, Integer> sourceIndexes;
+
+    /**
+     * @param singleTaskDynamicFilters the dynamic filters produced in a stage that runs in a single task
+     * @param sourceIndexes the index of each node of the plan among the sources of its parent
+     */
+    DynamicFilterBenefitEstimator(
+            StatsAndCosts statsAndCosts,
+            OutputSymbols outputSymbols,
+            Set<DynamicFilterId> singleTaskDynamicFilters,
+            BenefitParameters parameters,
+            Map<PlanNode, Integer> sourceIndexes)
+    {
+        this.statsAndCosts = requireNonNull(statsAndCosts, "statsAndCosts is null");
+        this.outputSymbols = requireNonNull(outputSymbols, "outputSymbols is null");
+        this.singleTaskDynamicFilters = requireNonNull(singleTaskDynamicFilters, "singleTaskDynamicFilters is null");
+        this.parameters = requireNonNull(parameters, "parameters is null");
+        this.sourceIndexes = requireNonNull(sourceIndexes, "sourceIndexes is null");
+    }
+
+    /**
+     * @param path the nodes from the scan up to the probe input of the producer
+     */
+    List<FilterEstimate> filterEstimates(
+            FilterNode consumer,
+            PlanNode producer,
+            Map<DynamicFilterId, List<DynamicFilters.Descriptor>> filters,
+            List<PlanNode> path)
+    {
+        boolean singleTask = singleTaskDynamicFilters.containsAll(filters.keySet());
+        double distinctValuesLimit = distinctValuesLimit(producer, singleTask);
+        PlanNodeStatsEstimate buildStats = stats(statsAndCosts, buildSource(producer));
+        PlanNodeStatsEstimate consumerStats = stats(statsAndCosts, consumer);
+
+        ImmutableList.Builder<FilterEstimate> estimates = ImmutableList.builder();
+        filters.forEach((filterId, descriptors) -> {
+            Symbol buildSymbol = buildSymbol(producer, filterId);
+            double buildDistinctValues = buildStats.getSymbolStatistics(buildSymbol).getDistinctValuesCount();
+            // A range keeps an unknown fraction of rows, and an equality that matches nulls, as for IS NOT DISTINCT FROM,
+            // keeps the rows with nulls, which distinct values do not count, so neither has an estimate.
+            Map<Symbol, Double> probeDistinctValues = descriptors.stream()
+                    .filter(descriptor -> descriptor.getOperator() == EQUAL && !descriptor.isNullAllowed())
+                    .map(descriptor -> Symbol.from(descriptor.getInput()))
+                    .distinct()
+                    .collect(toImmutableMap(identity(), scanSymbol -> probeDistinctValues(producer, buildSymbol, scanSymbol, path, consumerStats)));
+            double sizeLimit = (double) parameters.maxSizePerFilterBytes() / bytesPerValue(buildSymbol, buildStats);
+            estimates.add(new FilterEstimate(buildDistinctValues, probeDistinctValues, min(distinctValuesLimit, sizeLimit)));
+        });
+        return estimates.build();
+    }
+
+    /**
+     * The most distinct values the build collects for a dynamic filter, from the limit per driver that
+     * collects it. Each task of a partitioned build collects its own values, while a replicated build and a
+     * build in a stage with a single task collect them in one task. A join collects with every driver of the
+     * task, and a semi join with a single driver.
+     */
+    private double distinctValuesLimit(PlanNode producer, boolean singleTask)
+    {
+        boolean replicated = isBuildSideReplicated(producer);
+        long limitPerDriver = replicated ? parameters.maxDistinctValuesPerDriver() : parameters.partitionedMaxDistinctValuesPerDriver();
+        int tasks = replicated || singleTask ? 1 : parameters.estimatedTasks();
+        int drivers = producer instanceof SemiJoinNode ? 1 : parameters.taskConcurrency();
+        // a double product, so that large settings cannot overflow into a negative limit
+        return (double) tasks * drivers * limitPerDriver;
+    }
+
+    static boolean isUnion(PlanNode node)
+    {
+        return node instanceof UnionNode || (node instanceof ExchangeNode exchange && exchange.getSources().size() > 1);
+    }
+
+    static PlanNode buildSource(PlanNode producer)
+    {
+        return switch (producer) {
+            case JoinNode join -> join.getRight();
+            case SemiJoinNode semiJoin -> semiJoin.getFilteringSource();
+            default -> throw new IllegalArgumentException("Unexpected dynamic filter producer: " + producer);
+        };
+    }
+
+    static Symbol buildSymbol(PlanNode producer, DynamicFilterId filterId)
+    {
+        return requireNonNull(getDynamicFilterSymbolsProducedInPlanNode(producer).get(filterId), () -> "Dynamic filter %s is not produced by %s".formatted(filterId, producer));
+    }
+
+    static PlanNodeStatsEstimate stats(StatsAndCosts statsAndCosts, PlanNode node)
+    {
+        return statsAndCosts.getStats().getOrDefault(node.getId(), PlanNodeStatsEstimate.unknown());
+    }
+
+    /**
+     * The distinct values of the probe symbol the join compares with the build symbol for the scan symbol. They
+     * come from the statistics of the scan's branch of any union or join on the path, and from the statistics of the
+     * scan's filter when the join names no probe symbol, as for a dynamic filter from a join filter clause.
+     *
+     * @param path the nodes from the scan up to the probe input of the join
+     */
+    private double probeDistinctValues(
+            PlanNode producer,
+            Symbol buildSymbol,
+            Symbol scanSymbol,
+            List<PlanNode> path,
+            PlanNodeStatsEstimate consumerStats)
+    {
+        Optional<Symbol> probeSymbol = probeSymbol(producer, buildSymbol, scanSymbol);
+        if (probeSymbol.isPresent()) {
+            Optional<NodeSymbol> branchSymbol = branchSymbol(probeSymbol.get(), path);
+            if (branchSymbol.isEmpty()) {
+                // the probe symbol does not map to the scan's branch, so its distinct values in the branch are unknown
+                return Double.NaN;
+            }
+            double distinctValues = stats(statsAndCosts, branchSymbol.get().node()).getSymbolStatistics(branchSymbol.get().symbol()).getDistinctValuesCount();
+            if (Double.isFinite(distinctValues)) {
+                return distinctValues;
+            }
+        }
+        return consumerStats.getSymbolStatistics(scanSymbol).getDistinctValuesCount();
+    }
+
+    /**
+     * The probe symbol the join compares with the build symbol for the scan symbol. When the join compares the build
+     * symbol with several probe symbols, as in {@code a.x = c.k AND b.y = c.k}, the filter reaches the scans of each
+     * of them, so the probe symbol is the scan symbol, and empty when the scan feeds it through a projection, so the
+     * caller falls back to the scan symbol.
+     */
+    private static Optional<Symbol> probeSymbol(PlanNode producer, Symbol buildSymbol, Symbol scanSymbol)
+    {
+        return switch (producer) {
+            case JoinNode join -> {
+                List<Symbol> probeSymbols = join.getCriteria().stream()
+                        .filter(clause -> clause.getRight().equals(buildSymbol))
+                        .map(JoinNode.EquiJoinClause::getLeft)
+                        .collect(toImmutableList());
+                if (probeSymbols.size() == 1) {
+                    yield Optional.of(probeSymbols.getFirst());
+                }
+                yield probeSymbols.contains(scanSymbol) ? Optional.of(scanSymbol) : Optional.empty();
+            }
+            case SemiJoinNode semiJoin -> Optional.of(semiJoin.getSourceJoinSymbol());
+            default -> Optional.empty();
+        };
+    }
+
+    /**
+     * The symbol of the scan's branch that the probe symbol carries, with the node whose statistics describe it.
+     * Above a node that merges the scan's rows with rows or columns from elsewhere, a union or a join, the probe
+     * symbol can carry values that do not come from the scan, so it maps down to the input symbol of the scan's
+     * branch: through the symbol mapping of a union or exchange, through a projection that passes it through, and
+     * through the equi-join criteria of a join whose other source produces it. Empty when it does not map, or when an
+     * operator above such a node computes it.
+     *
+     * @param path the nodes from the scan up to the probe input of the join
+     */
+    private Optional<NodeSymbol> branchSymbol(Symbol probeSymbol, List<PlanNode> path)
+    {
+        // the lowest node of the path with several sources, which can merge rows or columns from elsewhere
+        int lowestMerging = 1;
+        while (lowestMerging < path.size() && path.get(lowestMerging).getSources().size() <= 1) {
+            lowestMerging++;
+        }
+        // Below the lowest such node or union, the symbol of each node is an output of the node below it, and only
+        // a union or a join changes the branch symbol, so the rest of the path cannot change the result.
+        int lowestMapping = lowestMerging;
+        for (int index = 1; index < lowestMerging; index++) {
+            if (path.get(index) instanceof UnionNode) {
+                lowestMapping = index;
+                break;
+            }
+        }
+        NodeSymbol branchSymbol = new NodeSymbol(path.getLast(), probeSymbol);
+        Symbol symbol = probeSymbol;
+        for (int index = path.size() - 1; index >= lowestMapping; index--) {
+            PlanNode node = path.get(index);
+            PlanNode source = path.get(index - 1);
+            if (node instanceof UnionNode union) {
+                List<Symbol> inputs = union.getSymbolMapping().get(symbol);
+                if (inputs.isEmpty()) {
+                    return Optional.empty();
+                }
+                symbol = inputs.get(sourceIndex(union, source));
+                branchSymbol = new NodeSymbol(source, symbol);
+            }
+            else if (node instanceof ExchangeNode exchange) {
+                int position = outputSymbols.position(exchange, symbol);
+                if (position < 0) {
+                    return Optional.empty();
+                }
+                symbol = exchange.getInputs().get(sourceIndex(exchange, source)).get(position);
+                if (isUnion(exchange)) {
+                    branchSymbol = new NodeSymbol(source, symbol);
+                }
+            }
+            else if (node instanceof ProjectNode project && project.getAssignments().get(symbol) instanceof Reference reference) {
+                // the projection passes the symbol through, possibly under another name
+                symbol = Symbol.from(reference);
+            }
+            else if (!outputSymbols.contains(source, symbol)) {
+                if (node instanceof JoinNode join) {
+                    Optional<Symbol> sourceSymbol = equatedSymbol(join, source, symbol);
+                    if (sourceSymbol.isEmpty()) {
+                        return Optional.empty();
+                    }
+                    symbol = sourceSymbol.get();
+                    branchSymbol = new NodeSymbol(source, symbol);
+                }
+                else if (index >= lowestMerging) {
+                    // the node takes the symbol from another source, or computes it from inputs that may not come from the scan
+                    return Optional.empty();
+                }
+                else {
+                    // the node computes the symbol from the scan's rows alone
+                    return Optional.of(branchSymbol);
+                }
+            }
+        }
+        return Optional.of(branchSymbol);
+    }
+
+    /**
+     * The symbol of the join source that the equi-join criteria equate with the symbol from the other source. Empty
+     * when they equate it with several symbols of the source, as in {@code a.x = b.y1 AND a.x = b.y2}, since the
+     * distinct values of the one the scan's filter applies to are then unknown.
+     */
+    private static Optional<Symbol> equatedSymbol(JoinNode join, PlanNode source, Symbol symbol)
+    {
+        List<Symbol> sourceSymbols = equatedSymbols(join, source, symbol);
+        return sourceSymbols.size() == 1 ? Optional.of(sourceSymbols.getFirst()) : Optional.empty();
+    }
+
+    /**
+     * The distinct symbols of the join source that the equi-join criteria equate with the symbol from the other source.
+     */
+    static List<Symbol> equatedSymbols(JoinNode join, PlanNode source, Symbol symbol)
+    {
+        boolean fromRight = source == join.getRight();
+        return join.getCriteria().stream()
+                .filter(clause -> (fromRight ? clause.getLeft() : clause.getRight()).equals(symbol))
+                .map(clause -> fromRight ? clause.getRight() : clause.getLeft())
+                .distinct()
+                .collect(toImmutableList());
+    }
+
+    /**
+     * The index of the source among the sources of the node.
+     */
+    private int sourceIndex(PlanNode node, PlanNode source)
+    {
+        Integer sourceIndex = sourceIndexes.get(source);
+        checkArgument(sourceIndex != null, "%s is not a source of %s", source, node);
+        return sourceIndex;
+    }
+
+    /**
+     * Estimates the retained size of one value of a collected dynamic filter. The coordinator keeps the
+     * filter as a sorted range set, which stores each value as a range with two bounds, each one a block
+     * position with a null flag, and an inclusive flag per bound.
+     */
+    private static double bytesPerValue(Symbol buildSymbol, PlanNodeStatsEstimate buildStats)
+    {
+        double boundSize;
+        if (buildSymbol.type() instanceof FixedWidthType fixedWidthType) {
+            boundSize = fixedWidthType.getFixedSize() + Byte.BYTES;
+        }
+        else {
+            double averageSize = buildStats.getSymbolStatistics(buildSymbol).getAverageRowSize();
+            if (!Double.isFinite(averageSize)) {
+                averageSize = DEFAULT_DATA_SIZE_PER_COLUMN;
+            }
+            // value bytes, offset and null flag
+            boundSize = averageSize + Integer.BYTES + Byte.BYTES;
+        }
+        return 2 * boundSize + 2;
+    }
+
+    /**
+     * The settings of the benefit rule. The coordinator uses {@link #MIN_BENEFIT}, {@link #COST_RATIO},
+     * {@link #STREAMING_MIN_PROBE_WORK_BYTES} and {@link #STREAMING_MIN_PROBE_BUILD_RATIO} for the thresholds.
+     *
+     * @param minBenefit the smallest estimated fraction of probe rows the filters must remove
+     * @param costRatio the largest ratio of the work the wait costs to the probe work the filters save
+     * @param streamingMinProbeWorkBytes the smallest estimated probe work of a streaming path, as
+     *         {@link Benefit#probeWork()} counts it, for the scan to wait beyond the connector's wait
+     * @param streamingMinProbeBuildRatio the smallest ratio of the estimated probe work of a streaming path to the
+     *         build work for the scan to wait beyond the connector's wait when a filter on an aggregate that the
+     *         statistics cannot estimate restricts the build keys
+     * @param estimatedTasks the estimated number of tasks of a hash partitioned stage
+     * @param taskConcurrency the number of drivers per task that collect a dynamic filter of a join
+     */
+    record BenefitParameters(
+            double minBenefit,
+            double costRatio,
+            long streamingMinProbeWorkBytes,
+            double streamingMinProbeBuildRatio,
+            int estimatedTasks,
+            int taskConcurrency,
+            long maxDistinctValuesPerDriver,
+            long partitionedMaxDistinctValuesPerDriver,
+            long maxSizePerFilterBytes)
+    {
+        static final double MIN_BENEFIT = 0.5;
+        static final double COST_RATIO = 0.25;
+        static final long STREAMING_MIN_PROBE_WORK_BYTES = DataSize.of(100, MEGABYTE).toBytes();
+        static final double STREAMING_MIN_PROBE_BUILD_RATIO = 0.05;
+
+        BenefitParameters
+        {
+            checkArgument(minBenefit >= 0 && minBenefit <= 1, "minBenefit must be in [0, 1]");
+            checkArgument(Double.isFinite(costRatio) && costRatio >= 0, "costRatio must be finite and non-negative");
+            checkArgument(streamingMinProbeWorkBytes >= 0, "streamingMinProbeWorkBytes is negative");
+            checkArgument(Double.isFinite(streamingMinProbeBuildRatio) && streamingMinProbeBuildRatio >= 0, "streamingMinProbeBuildRatio must be finite and non-negative");
+            checkArgument(estimatedTasks > 0, "estimatedTasks must be positive");
+            checkArgument(taskConcurrency > 0, "taskConcurrency must be positive");
+            checkArgument(maxDistinctValuesPerDriver >= 0, "maxDistinctValuesPerDriver is negative");
+            checkArgument(partitionedMaxDistinctValuesPerDriver >= 0, "partitionedMaxDistinctValuesPerDriver is negative");
+            checkArgument(maxSizePerFilterBytes >= 0, "maxSizePerFilterBytes is negative");
+        }
+
+        /**
+         * The settings with the thresholds the coordinator uses.
+         */
+        static BenefitParameters withDefaultThresholds(
+                int estimatedTasks,
+                int taskConcurrency,
+                long maxDistinctValuesPerDriver,
+                long partitionedMaxDistinctValuesPerDriver,
+                long maxSizePerFilterBytes)
+        {
+            return new BenefitParameters(
+                    MIN_BENEFIT,
+                    COST_RATIO,
+                    STREAMING_MIN_PROBE_WORK_BYTES,
+                    STREAMING_MIN_PROBE_BUILD_RATIO,
+                    estimatedTasks,
+                    taskConcurrency,
+                    maxDistinctValuesPerDriver,
+                    partitionedMaxDistinctValuesPerDriver,
+                    maxSizePerFilterBytes);
+        }
+    }
+
+    /**
+     * The statistics estimate of what the dynamic filters from a join save a scan. Work is the estimated
+     * size of the operator outputs, the measure the statistics give for every node, including partial
+     * aggregations. It is unknown when a table scan in it has no row count. The pair is beneficial when
+     * every estimate is known, the probe work is positive, and, with {@code kept} the fraction of probe rows the
+     * filters keep among the rows the scan's other filters keep, as {@link #kept(Map)} estimates,
+     * <ul>
+     * <li>the filters remove at least {@code minBenefit} of the probe rows, {@code 1 - kept >= minBenefit},</li>
+     * <li>and the wait costs little next to the probe work saved, {@code waitWork <= costRatio * (1 - kept) * probeWork},
+     * with {@code waitWork = max(0, buildWork + kept * probeWork - max(buildWork, probeWork))}.</li>
+     * </ul>
+     * Waiting runs the filtered probe after the build instead of beside it, and the join waits for its
+     * build either way. A build no smaller than the probe therefore costs only the probe work the filters keep.
+     *
+     * @param buildWork the work of the build input of the join
+     * @param probeWork the work of the scan and the operators on the path up to the join, counting for an operator
+     *         above a union only the share of its work that comes from the scan's branch; unknown when the scan has no
+     *         estimate, or when an operator lies above a union whose branch share is unknown, while any other operator
+     *         with no estimate adds nothing to a blocking path and, other than a partial aggregation, makes the work of
+     *         a streaming path unknown
+     */
+    record Benefit(List<FilterEstimate> filters, double buildWork, double probeWork)
+    {
+        Benefit
+        {
+            filters = ImmutableList.copyOf(filters);
+        }
+
+        /**
+         * The estimated fraction of probe rows the filters keep. The filters apply together, so the
+         * fraction is at most the smallest fraction any one filter keeps. Unknown when no filter has an
+         * estimate.
+         */
+        double kept()
+        {
+            return kept(ImmutableMap.of());
+        }
+
+        /**
+         * The estimated fraction of probe rows the filters keep among the rows the scan's other filters keep. A
+         * predicate on a scan column keeps the fraction of all rows it keeps divided by the fraction the other filters
+         * on the column keep, at most all of them, while predicates on different columns are independent. The filters
+         * apply together, so the fraction is at most the smallest fraction any one predicate keeps. Unknown when no
+         * predicate has an estimate.
+         *
+         * @param otherKept the fraction of the probe rows the other filters keep, for each scan column they filter
+         */
+        double kept(Map<Symbol, Double> otherKept)
+        {
+            return filters.stream()
+                    .flatMapToDouble(filter -> filter.probeDistinctValues().keySet().stream()
+                            .mapToDouble(column -> {
+                                double kept = filter.kept(column);
+                                double columnKept = otherKept.getOrDefault(column, 1.0);
+                                if (columnKept <= 0 && !Double.isNaN(kept)) {
+                                    // the other filters keep no rows, so this one has none left to remove
+                                    return 1;
+                                }
+                                return min(1, kept / columnKept);
+                            }))
+                    .filter(kept -> !Double.isNaN(kept))
+                    .min()
+                    .orElse(Double.NaN);
+        }
+
+        /**
+         * @param otherKept the fraction of the probe rows the scan's other filters keep, for each scan column they filter
+         */
+        boolean isBeneficial(Map<Symbol, Double> otherKept, double minBenefit, double costRatio)
+        {
+            double kept = kept(otherKept);
+            if (!Double.isFinite(kept) || !Double.isFinite(buildWork) || !Double.isFinite(probeWork) || probeWork <= 0) {
+                return false;
+            }
+            double removed = 1 - kept;
+            if (removed < minBenefit) {
+                return false;
+            }
+            if (buildWork >= probeWork) {
+                // waitWork is kept * probeWork; comparing fractions keeps a build much larger than the probe from rounding it away
+                return kept <= costRatio * removed;
+            }
+            return max(0, buildWork - removed * probeWork) <= costRatio * removed * probeWork;
+        }
+    }
+
+    /**
+     * The estimate for one dynamic filter.
+     *
+     * @param buildDistinctValues the distinct values of the join's build symbol
+     * @param probeDistinctValues for each scan column the filter compares with an equality that does not match nulls,
+     *         the distinct values of the probe symbol the join compares with the build symbol, or of the scan column when
+     *         the join names no probe symbol; empty when the filter has no such equality, as for a range filter such as
+     *         {@code a < b}, which keeps an unknown fraction of rows
+     * @param distinctValuesLimit the most distinct values the filter can collect before it degrades to a range
+     */
+    record FilterEstimate(double buildDistinctValues, Map<Symbol, Double> probeDistinctValues, double distinctValuesLimit)
+    {
+        FilterEstimate
+        {
+            probeDistinctValues = ImmutableMap.copyOf(probeDistinctValues);
+        }
+
+        /**
+         * The estimated fraction of probe rows the predicate of the filter on the scan column keeps, or NaN when unknown.
+         */
+        double kept(Symbol column)
+        {
+            double probeColumnDistinctValues = probeDistinctValues.getOrDefault(column, Double.NaN);
+            if (Double.isNaN(buildDistinctValues) || !Double.isFinite(probeColumnDistinctValues)) {
+                return Double.NaN;
+            }
+            if (probeColumnDistinctValues == 0) {
+                // the probe column holds only nulls, which an equality that does not match nulls removes, as does the
+                // range a filter over too many distinct values degrades to
+                return 0;
+            }
+            if (buildDistinctValues > distinctValuesLimit) {
+                // the collected filter degrades to a range, which keeps an unknown fraction of rows
+                return 1;
+            }
+            return min(1, buildDistinctValues / probeColumnDistinctValues);
+        }
+    }
+
+    static final class WorkEstimator
+    {
+        private final StatsAndCosts statsAndCosts;
+        private final Map<PlanNode, Double> nodeWork = new IdentityHashMap<>();
+        private final Map<PlanNode, Double> subtreeWork = new IdentityHashMap<>();
+
+        WorkEstimator(StatsAndCosts statsAndCosts)
+        {
+            this.statsAndCosts = requireNonNull(statsAndCosts, "statsAndCosts is null");
+        }
+
+        public boolean isUnknown(PlanNode node)
+        {
+            return stats(statsAndCosts, node).isOutputRowCountUnknown();
+        }
+
+        /**
+         * The fraction of the rows of the union that come from the branch: zero for an empty branch, at most one, and
+         * unknown when either row count is otherwise unknown or the union has no rows.
+         */
+        public double branchShare(PlanNode union, PlanNode branch)
+        {
+            double branchRows = stats(statsAndCosts, branch).getOutputRowCount();
+            if (branchRows == 0) {
+                return 0;
+            }
+            double unionRows = stats(statsAndCosts, union).getOutputRowCount();
+            if (Double.isNaN(unionRows) || unionRows <= 0) {
+                return Double.NaN;
+            }
+            // estimates of the branch and the union need not agree
+            return min(1, branchRows / unionRows);
+        }
+
+        /**
+         * The estimated output size of the node, computed once for each node. A table scan with no row count makes the
+         * work unknown; any other node with no row count adds nothing, as its input scans carry the work.
+         */
+        public double nodeWork(PlanNode node)
+        {
+            return nodeWork.computeIfAbsent(node, this::computeNodeWork);
+        }
+
+        private double computeNodeWork(PlanNode node)
+        {
+            PlanNodeStatsEstimate stats = stats(statsAndCosts, node);
+            if (stats.isOutputRowCountUnknown()) {
+                // the size of a node with no output symbols, such as a scan for count(*), is zero even when its row count is unknown
+                return node instanceof TableScanNode ? Double.NaN : 0;
+            }
+            return stats.getOutputSizeInBytes(node.getOutputSymbols());
+        }
+
+        /**
+         * The work of the node and every node below it, computed once for each node.
+         */
+        public double subtreeWork(PlanNode node)
+        {
+            Double work = subtreeWork.get(node);
+            if (work == null) {
+                work = nodeWork(node);
+                for (PlanNode source : node.getSources()) {
+                    work += subtreeWork(source);
+                }
+                subtreeWork.put(node, work);
+            }
+            return work;
+        }
+    }
+
+    /**
+     * The position of each output symbol of the plan nodes, computed once for each node, as some nodes, such as
+     * projections, copy their output symbols on each call.
+     */
+    static final class OutputSymbols
+    {
+        private final Map<PlanNode, Map<Symbol, Integer>> positions = new IdentityHashMap<>();
+
+        /**
+         * The position of the first output of the node that is the symbol, or -1 when the node does not output it.
+         */
+        public int position(PlanNode node, Symbol symbol)
+        {
+            return positions(node).getOrDefault(symbol, -1);
+        }
+
+        public boolean contains(PlanNode node, Symbol symbol)
+        {
+            return positions(node).containsKey(symbol);
+        }
+
+        private Map<Symbol, Integer> positions(PlanNode node)
+        {
+            return positions.computeIfAbsent(node, _ -> {
+                List<Symbol> symbols = node.getOutputSymbols();
+                Map<Symbol, Integer> nodePositions = new HashMap<>();
+                for (int position = 0; position < symbols.size(); position++) {
+                    nodePositions.putIfAbsent(symbols.get(position), position);
+                }
+                return nodePositions;
+            });
+        }
+    }
+
+    /**
+     * A node and one of its output symbols, such as the symbol that carries a build key or a probe symbol of the scan's
+     * branch.
+     */
+    record NodeSymbol(PlanNode node, Symbol symbol)
+    {
+        NodeSymbol
+        {
+            requireNonNull(node, "node is null");
+            requireNonNull(symbol, "symbol is null");
+        }
+    }
+}
