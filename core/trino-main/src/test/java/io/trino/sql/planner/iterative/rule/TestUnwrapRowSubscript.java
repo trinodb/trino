@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Map;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -35,6 +36,7 @@ import static io.trino.spi.type.RowType.anonymousRow;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
@@ -85,6 +87,16 @@ public class TestUnwrapRowSubscript
                 tryCast(new Cast(new Constant(INTEGER, 2L), SMALLINT), BIGINT));
     }
 
+    @Test
+    public void testTryCastWithFallibleOtherField()
+    {
+        // a field that can fail to cast before the one being read
+        testDoesNotFire(new FieldReference(tryCast(new Row(ImmutableList.of(new Constant(VARCHAR, utf8Slice("bad")), new Constant(INTEGER, 1L))), rowType(field("a", INTEGER), field("b", BIGINT))), 1));
+
+        // an outer cast that cannot fail over an inner one that can
+        testDoesNotFire(new FieldReference(tryCast(tryCast(new Row(ImmutableList.of(new Constant(VARCHAR, utf8Slice("bad")), new Constant(INTEGER, 1L))), anonymousRow(INTEGER, INTEGER)), anonymousRow(BIGINT, BIGINT)), 1));
+    }
+
     private Call tryCast(Expression expression, Type type)
     {
         return new Call(
@@ -107,5 +119,16 @@ public class TestUnwrapRowSubscript
                 .matches(
                         project(Map.of("output", PlanMatchPattern.expression(unwrapped)),
                                 values()));
+    }
+
+    private void testDoesNotFire(Expression original)
+    {
+        tester().assertThat(new UnwrapRowSubscript(PLANNER_CONTEXT).projectExpressionRewrite())
+                .on(p -> p.project(
+                        Assignments.builder()
+                                .put(p.symbol("output", original.type()), original)
+                                .build(),
+                        p.values()))
+                .doesNotFire();
     }
 }

@@ -367,4 +367,14 @@ public class TestExpressions
                 """))
                 .matches("VALUES (true, true, true, true, true, true)");
     }
+
+    @Test
+    public void testTryCastRowFieldWithFailingSiblingField()
+    {
+        // TRY_CAST of a row is null when any field fails, even one whose cast looks infallible, such as JSON to varchar
+        assertThat(assertions.query("SELECT try_cast(ROW(x, y) AS ROW(a integer, b integer)).a FROM (VALUES ('1', 'bad'), ('2', '3'), ('bad', '4')) t(x, y)"))
+                .matches("VALUES NULL, 2, NULL");
+        assertThat(assertions.query("SELECT try_cast(ROW(x, y) AS ROW(a integer, b varchar)).a FROM (VALUES (1, JSON '[1, 2]'), (2, JSON '\"3\"')) t(x, y)"))
+                .matches("VALUES NULL, 2");
+    }
 }
