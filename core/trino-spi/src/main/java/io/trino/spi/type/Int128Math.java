@@ -908,23 +908,34 @@ public final class Int128Math
             divisorHigh = tmpHigh;
         }
 
-        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, remainder);
-
-        long truncatedQuotientHigh = quotient[0];
-
-        // if (2 * remainder >= divisor) - increment quotient by one
-        shiftLeft(remainder, 1);
-        long remainderLow = remainder[1];
-        long remainderHigh = remainder[0];
-
-        if (compareUnsigned(remainderHigh, remainderLow, divisorHigh, divisorLow) >= 0) {
-            incrementUnsafe(quotient, 0);
+        if (dividendScaleFactor > 0 && divisorScaleFactor > 0) {
+            int commonScaleFactor = Math.min(dividendScaleFactor, divisorScaleFactor);
+            dividendScaleFactor -= commonScaleFactor;
+            divisorScaleFactor -= commonScaleFactor;
         }
 
-        // The quotient is unsigned, so a set high bit means it does not fit in a signed value.
-        // Rounding can clear the high bit by wrapping to zero, so the quotient before rounding is checked, too.
-        if ((truncatedQuotientHigh | quotient[0]) < 0) {
-            throw overflowException();
+        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, 0, quotient, remainder);
+
+        if (divisorScaleFactor > 0) {
+            // dividendScaleFactor == 0 so quotient <= dividend < 2^127.
+            // Since 10^divisorScaleFactor / 2 is an integer, rounding the truncated quotient
+            // by 10^divisorScaleFactor gives the same result as rounding the exact division.
+            scaleDownRoundUp(quotient[0], quotient[1], divisorScaleFactor, quotient, 0);
+        }
+        else {
+            long truncatedQuotientHigh = quotient[0];
+
+            // if (2 * remainder >= divisor) - increment quotient by one
+            shiftLeft(remainder, 1);
+            if (compareUnsigned(remainder[0], remainder[1], divisorHigh, divisorLow) >= 0) {
+                incrementUnsafe(quotient, 0);
+            }
+
+            // The quotient is unsigned, so a set high bit means it does not fit in a signed value.
+            // Rounding can clear the high bit by wrapping to zero, so the quotient before rounding is checked, too.
+            if ((truncatedQuotientHigh | quotient[0]) < 0) {
+                throw overflowException();
+            }
         }
 
         if (quotientIsNegative) {

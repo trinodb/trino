@@ -430,6 +430,37 @@ final class TestInt128Math
         // Int128.MAX_VALUE quotient and remainder do not overflow
         assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.ONE, 0);
         assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.MAX_VALUE, 0);
+
+        // divisorScaleFactor > 0 rounding boundaries
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.MAX_VALUE, 1);
+        assertDivideAllSigns("1", 0, "1", 1);
+        assertDivideAllSigns("4", 0, "1", 1);
+        assertDivideAllSigns("5", 0, "1", 1);
+        assertDivideAllSigns("14", 0, "1", 1);
+        assertDivideAllSigns("15", 0, "1", 1);
+        assertDivideAllSigns("499", 0, "1", 3);
+        assertDivideAllSigns("500", 0, "1", 3);
+        assertDivideAllSigns("1234", 0, "10", 2);
+        assertDivideAllSigns("1500", 0, "10", 2);
+        assertDivideAllSigns("1", 10, "3", 11);
+        assertDivideAllSigns("15", 10, "3", 11);
+        // scaledDivisor in [2^127, 2^128)
+        assertDivideAllSigns("170141183460469231731687303715884105724", 0, "34028236692093846346337460743176821145", 1);
+        assertDivideAllSigns("170141183460469231731687303715884105725", 0, "34028236692093846346337460743176821145", 1);
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.valueOf("34028236692093846346337460743176821145"), 1);
+        // scaledDivisor >= 2^128
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.valueOf("34028236692093846346337460743176821146"), 1);
+        assertDivideAllSigns(MAX_DECIMAL, 0, MAX_DECIMAL, 37);
+
+        // divideRoundUp with large common scale factors (raw remainder overflows 128 bits, quotient fits)
+        assertDivideAllSigns("40000000000000000000000000000000000000", 10, "99999999999999999999999999999999999999", 10);
+        assertDivideAllSigns("50000000000000000000000000000000000000", 10, "99999999999999999999999999999999999999", 10);
+        assertDivideAllSigns("10000000000000000000000000000000000000", 37, "30000000000000000000000000000000000000", 37);
+        assertDivideAllSigns("20000000000000000000000000000000000000", 37, "30000000000000000000000000000000000000", 37);
+
+        assertThatThrownBy(() -> divideRoundUp(0, 1, 0, 0, 0, 1))
+                .isInstanceOf(ArithmeticException.class)
+                .hasMessage("Division by zero");
     }
 
     @Test
