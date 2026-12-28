@@ -81,14 +81,9 @@ public final class IntervalDayToSecondAverageAggregation
     @CombineFunction
     public static void combine(@AggregationState LongDecimalWithOverflowAndLongState state, @AggregationState LongDecimalWithOverflowAndLongState otherState)
     {
-        if (state.getLong() > 0) {
-            long overflow = state.addToDecimal(otherState.getDecimalHigh(), otherState.getDecimalLow());
-            state.addOverflow(Math.addExact(overflow, otherState.getOverflow()));
-        }
-        else {
-            state.setDecimal(otherState.getDecimalHigh(), otherState.getDecimalLow());
-            state.setOverflow(otherState.getOverflow());
-        }
+        // An empty state is zero, so adding to it needs no branch on whether the group has a value
+        long overflow = state.addToDecimal(otherState.getDecimalHigh(), otherState.getDecimalLow());
+        state.addOverflow(Math.addExact(overflow, otherState.getOverflow()));
         state.addLong(otherState.getLong());
     }
 

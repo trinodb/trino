@@ -18,6 +18,8 @@ import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongStateFactory;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.function.GroupedAccumulatorState;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.LongInterval;
@@ -110,6 +112,45 @@ public class TestIntervalDayToSecondAverageAggregation
                     .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
                     .hasMessage("Interval day to second average overflow");
         }
+    }
+
+    @Test
+    public void testCombineIntoEmptyState()
+    {
+        for (long micros : new long[] {Long.MIN_VALUE, Long.MAX_VALUE}) {
+            LongDecimalWithOverflowAndLongState otherState = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
+            IntervalDayToSecondAverageAggregation.averageShort(otherState, micros);
+            // Overflowing the 128-bit sum takes 2^45 of the largest intervals, so double the state instead of adding each one
+            for (int i = 0; i < 45; i++) {
+                LongDecimalWithOverflowAndLongState doubled = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
+                IntervalDayToSecondAverageAggregation.combine(doubled, otherState);
+                IntervalDayToSecondAverageAggregation.combine(doubled, otherState);
+                otherState = doubled;
+            }
+            assertThat(otherState.getLong()).isEqualTo(1L << 45);
+            assertThat(otherState.getOverflow()).isEqualTo(micros < 0 ? -1 : 1);
+
+            LongDecimalWithOverflowAndLongState groupedState = new LongDecimalWithOverflowAndLongStateFactory().createGroupedState();
+            ((GroupedAccumulatorState) groupedState).ensureCapacity(2);
+            ((GroupedAccumulatorState) groupedState).setGroupId(1);
+
+            for (LongDecimalWithOverflowAndLongState state : ImmutableList.of(new LongDecimalWithOverflowAndLongStateFactory().createSingleState(), groupedState)) {
+                IntervalDayToSecondAverageAggregation.combine(state, otherState);
+                assertThat(state.getLong()).isEqualTo(otherState.getLong());
+                assertThat(state.getOverflow()).isEqualTo(otherState.getOverflow());
+                assertThat(getDecimal(state)).isEqualTo(getDecimal(otherState));
+
+                IntervalDayTimeType type = createIntervalDayTimeType(DAY, SECOND, 9, 6);
+                BlockBuilder builder = type.createBlockBuilder(null, 1);
+                IntervalDayToSecondAverageAggregation.output(6, state, builder);
+                assertThat(type.getObjectValue(builder.build(), 0)).isEqualTo(new SqlIntervalDayTime(micros));
+            }
+        }
+    }
+
+    private static Int128 getDecimal(LongDecimalWithOverflowAndLongState state)
+    {
+        return Int128.valueOf(state.getDecimalHigh(), state.getDecimalLow());
     }
 
     private static void assertAverage(int precision, long basePicos, long incrementPicos, int incrementCount, int count, long expectedPicos)

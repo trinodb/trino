@@ -18,6 +18,7 @@ import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongStateFactory;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.Int128ArrayBlock;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
@@ -177,6 +178,30 @@ public class TestDecimalAverageAggregation
                 .divide(BigInteger.valueOf(4));
 
         assertAverageEquals(state, expectedAverage);
+    }
+
+    @Test
+    public void testCombineIntoEmptyState()
+    {
+        for (BigInteger value : ImmutableList.of(Decimals.MAX_UNSCALED_DECIMAL.toBigInteger(), Decimals.MIN_UNSCALED_DECIMAL.toBigInteger())) {
+            LongDecimalWithOverflowAndLongState otherState = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
+            addToState(otherState, value);
+            addToState(otherState, value);
+            addToState(otherState, value);
+            assertThat(otherState.getOverflow()).isNotZero();
+
+            LongDecimalWithOverflowAndLongState groupedState = new LongDecimalWithOverflowAndLongStateFactory().createGroupedState();
+            ((GroupedAccumulatorState) groupedState).ensureCapacity(2);
+            ((GroupedAccumulatorState) groupedState).setGroupId(1);
+
+            for (LongDecimalWithOverflowAndLongState state : ImmutableList.of(new LongDecimalWithOverflowAndLongStateFactory().createSingleState(), groupedState)) {
+                DecimalAverageAggregation.combine(state, otherState);
+                assertThat(state.getLong()).isEqualTo(otherState.getLong());
+                assertThat(state.getOverflow()).isEqualTo(otherState.getOverflow());
+                assertThat(getDecimal(state)).isEqualTo(getDecimal(otherState));
+                assertAverageEquals(state, value);
+            }
+        }
     }
 
     @ParameterizedTest
