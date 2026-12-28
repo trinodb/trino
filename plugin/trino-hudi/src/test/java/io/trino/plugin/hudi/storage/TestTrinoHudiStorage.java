@@ -14,9 +14,14 @@
 package io.trino.plugin.hudi.storage;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.filesystem.FileIterator;
+import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoInputFile;
+import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.local.LocalFileSystemFactory;
 import io.trino.filesystem.memory.MemoryFileSystem;
+import io.trino.spi.metrics.Metrics;
 import io.trino.testing.connector.TestingConnectorSession;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.io.storage.TestHoodieStorageBase;
@@ -34,10 +39,14 @@ import java.io.OutputStream;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.nio.file.Path;
+import java.time.Instant;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static java.util.Objects.requireNonNull;
 import static org.apache.hudi.storage.HoodieInstantWriter.convertByteArrayToWriter;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -358,12 +367,282 @@ final class TestTrinoHudiStorage
                 .hasMessageContaining("does not exist");
     }
 
+    @Test
+    void testListDirectEntriesRpcCountsOnLocalFileSystem()
+            throws IOException
+    {
+        CountingFileSystem countingFileSystem = new CountingFileSystem(fileSystem);
+        try (HoodieStorage storage = new TrinoHudiStorage(countingFileSystem, new TrinoStorageConfiguration())) {
+            String baseDir = getTempDir() + "/rpc_counts_local";
+            StoragePath nonEmptyDir = new StoragePath(baseDir, "x");
+            storage.create(new StoragePath(baseDir, "x/1.file")).close();
+            storage.create(new StoragePath(baseDir, "x/2.file")).close();
+            storage.create(new StoragePath(baseDir, "x/y/1.file")).close();
+            storage.create(new StoragePath(baseDir, "x/y/2.file")).close();
+
+            // Non-empty directory with nested files under same subdir: listFiles=1, directoryExists=0, deduplicated
+            countingFileSystem.resetCounts();
+            List<StoragePathInfo> entries = storage.listDirectEntries(nonEmptyDir);
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isZero();
+            assertThat(entries)
+                    .extracting(StoragePathInfo::getPath)
+                    .containsExactlyInAnyOrder(
+                            new StoragePath(baseDir, "x/1.file"),
+                            new StoragePath(baseDir, "x/2.file"),
+                            new StoragePath(baseDir, "x/y"));
+
+            // Filtered overload deduplicates synthesized direct subdirectories and avoids directoryExists
+            countingFileSystem.resetCounts();
+            List<StoragePathInfo> filteredSubdir = storage.listDirectEntries(nonEmptyDir, path -> path.getName().equals("y"));
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isZero();
+            assertThat(filteredSubdir)
+                    .extracting(StoragePathInfo::getPath)
+                    .containsExactly(new StoragePath(baseDir, "x/y"));
+
+            // Filter rejects all entries in a non-empty directory: returns empty list without directoryExists RPC
+            countingFileSystem.resetCounts();
+            assertThat(storage.listDirectEntries(nonEmptyDir, _ -> false)).isEmpty();
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isZero();
+
+            // Empty directory on hierarchical filesystem returns empty list after directoryExists confirms it exists
+            StoragePath emptyDir = new StoragePath(baseDir, "empty");
+            assertThat(storage.createDirectory(emptyDir)).isTrue();
+            countingFileSystem.resetCounts();
+            assertThat(storage.listDirectEntries(emptyDir)).isEmpty();
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+
+            countingFileSystem.resetCounts();
+            assertThat(storage.listDirectEntries(emptyDir, _ -> true)).isEmpty();
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+
+            // Non-existent directory throws FileNotFoundException after directoryExists returns false
+            StoragePath missingDir = new StoragePath(baseDir, "missing");
+            countingFileSystem.resetCounts();
+            assertThatThrownBy(() -> storage.listDirectEntries(missingDir))
+                    .isInstanceOf(FileNotFoundException.class)
+                    .hasMessageContaining("does not exist");
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+
+            countingFileSystem.resetCounts();
+            assertThatThrownBy(() -> storage.listDirectEntries(missingDir, _ -> true))
+                    .isInstanceOf(FileNotFoundException.class)
+                    .hasMessageContaining("does not exist");
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void testListDirectEntriesRpcCountsOnMemoryFileSystem()
+            throws IOException
+    {
+        CountingFileSystem countingFileSystem = new CountingFileSystem(new MemoryFileSystem());
+        try (HoodieStorage storage = new TrinoHudiStorage(countingFileSystem, new TrinoStorageConfiguration())) {
+            String baseDir = "memory:///rpc_counts_memory";
+            StoragePath nonEmptyDir = new StoragePath(baseDir, "x");
+            storage.create(new StoragePath(baseDir, "x/1.file")).close();
+            storage.create(new StoragePath(baseDir, "x/2.file")).close();
+            storage.create(new StoragePath(baseDir, "x/y/1.file")).close();
+            storage.create(new StoragePath(baseDir, "x/y/2.file")).close();
+
+            // Non-empty directory with nested files under same subdir: listFiles=1, directoryExists=0, deduplicated
+            countingFileSystem.resetCounts();
+            List<StoragePathInfo> entries = storage.listDirectEntries(nonEmptyDir);
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isZero();
+            assertThat(entries)
+                    .extracting(StoragePathInfo::getPath)
+                    .containsExactlyInAnyOrder(
+                            new StoragePath(baseDir, "x/1.file"),
+                            new StoragePath(baseDir, "x/2.file"),
+                            new StoragePath(baseDir, "x/y"));
+
+            // Filtered overload deduplicates synthesized direct subdirectories and avoids directoryExists
+            countingFileSystem.resetCounts();
+            List<StoragePathInfo> filteredSubdir = storage.listDirectEntries(nonEmptyDir, path -> path.getName().equals("y"));
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isZero();
+            assertThat(filteredSubdir)
+                    .extracting(StoragePathInfo::getPath)
+                    .containsExactly(new StoragePath(baseDir, "x/y"));
+
+            // Filter rejects all entries in a non-empty directory: returns empty list without directoryExists RPC
+            countingFileSystem.resetCounts();
+            assertThat(storage.listDirectEntries(nonEmptyDir, _ -> false)).isEmpty();
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isZero();
+
+            // Empty directory on non-hierarchical filesystem does not exist -> throws FileNotFoundException
+            StoragePath emptyDir = new StoragePath(baseDir, "empty");
+            storage.createDirectory(emptyDir);
+            countingFileSystem.resetCounts();
+            assertThatThrownBy(() -> storage.listDirectEntries(emptyDir))
+                    .isInstanceOf(FileNotFoundException.class)
+                    .hasMessageContaining("does not exist");
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+
+            countingFileSystem.resetCounts();
+            assertThatThrownBy(() -> storage.listDirectEntries(emptyDir, _ -> true))
+                    .isInstanceOf(FileNotFoundException.class)
+                    .hasMessageContaining("does not exist");
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+
+            // Non-existent directory throws FileNotFoundException
+            StoragePath missingDir = new StoragePath(baseDir, "missing");
+            countingFileSystem.resetCounts();
+            assertThatThrownBy(() -> storage.listDirectEntries(missingDir))
+                    .isInstanceOf(FileNotFoundException.class)
+                    .hasMessageContaining("does not exist");
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+
+            countingFileSystem.resetCounts();
+            assertThatThrownBy(() -> storage.listDirectEntries(missingDir, _ -> true))
+                    .isInstanceOf(FileNotFoundException.class)
+                    .hasMessageContaining("does not exist");
+            assertThat(countingFileSystem.listFilesCount()).isEqualTo(1);
+            assertThat(countingFileSystem.directoryExistsCount()).isEqualTo(1);
+        }
+    }
+
     private void prepareFilesOnStorage(HoodieStorage storage)
             throws IOException
     {
         String directory = getTempDir();
         for (String relativePath : RELATIVE_FILE_PATHS) {
             storage.create(new StoragePath(directory, relativePath)).close();
+        }
+    }
+
+    private static final class CountingFileSystem
+            implements TrinoFileSystem
+    {
+        private final TrinoFileSystem delegate;
+        private int listFilesCount;
+        private int directoryExistsCount;
+
+        CountingFileSystem(TrinoFileSystem delegate)
+        {
+            this.delegate = requireNonNull(delegate, "delegate is null");
+        }
+
+        int listFilesCount()
+        {
+            return listFilesCount;
+        }
+
+        int directoryExistsCount()
+        {
+            return directoryExistsCount;
+        }
+
+        void resetCounts()
+        {
+            listFilesCount = 0;
+            directoryExistsCount = 0;
+        }
+
+        @Override
+        public TrinoInputFile newInputFile(Location location)
+        {
+            return delegate.newInputFile(location);
+        }
+
+        @Override
+        public TrinoInputFile newInputFile(Location location, long length)
+        {
+            return delegate.newInputFile(location, length);
+        }
+
+        @Override
+        public TrinoInputFile newInputFile(Location location, long length, Instant lastModified)
+        {
+            return delegate.newInputFile(location, length, lastModified);
+        }
+
+        @Override
+        public TrinoOutputFile newOutputFile(Location location)
+        {
+            return delegate.newOutputFile(location);
+        }
+
+        @Override
+        public void deleteFile(Location location)
+                throws IOException
+        {
+            delegate.deleteFile(location);
+        }
+
+        @Override
+        public void deleteDirectory(Location location)
+                throws IOException
+        {
+            delegate.deleteDirectory(location);
+        }
+
+        @Override
+        public void renameFile(Location source, Location target)
+                throws IOException
+        {
+            delegate.renameFile(source, target);
+        }
+
+        @Override
+        public FileIterator listFiles(Location location)
+                throws IOException
+        {
+            listFilesCount++;
+            return delegate.listFiles(location);
+        }
+
+        @Override
+        public Optional<Boolean> directoryExists(Location location)
+                throws IOException
+        {
+            directoryExistsCount++;
+            return delegate.directoryExists(location);
+        }
+
+        @Override
+        public void createDirectory(Location location)
+                throws IOException
+        {
+            delegate.createDirectory(location);
+        }
+
+        @Override
+        public void renameDirectory(Location source, Location target)
+                throws IOException
+        {
+            delegate.renameDirectory(source, target);
+        }
+
+        @Override
+        public Set<Location> listDirectories(Location location)
+                throws IOException
+        {
+            return delegate.listDirectories(location);
+        }
+
+        @Override
+        public Optional<Location> createTemporaryDirectory(Location targetPath, String temporaryPrefix, String relativePrefix)
+                throws IOException
+        {
+            return delegate.createTemporaryDirectory(targetPath, temporaryPrefix, relativePrefix);
+        }
+
+        @Override
+        public Metrics getMetrics()
+        {
+            return delegate.getMetrics();
         }
     }
 }
