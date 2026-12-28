@@ -77,7 +77,6 @@ import io.trino.spi.type.TypeManager;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.util.AbstractMap;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
@@ -423,10 +422,9 @@ public class SemiTransactionalHiveMetastore
             return partitionStatistics;
         }
         return partitionStatistics.entrySet().stream()
-                .map(entry -> new AbstractMap.SimpleEntry<>(
-                        entry.getKey(),
-                        entry.getValue().withBasicStatistics(entry.getValue().basicStatistics().withEmptyRowCount())))
-                .collect(toImmutableMap(AbstractMap.SimpleEntry::getKey, AbstractMap.SimpleEntry::getValue));
+                .collect(toImmutableMap(
+                        Entry::getKey,
+                        entry -> entry.getValue().withBasicStatistics(entry.getValue().basicStatistics().withEmptyRowCount())));
     }
 
     /**
@@ -1612,9 +1610,6 @@ public class SemiTransactionalHiveMetastore
             // If control flow reached this point, this commit is considered successful no matter
             // what happens later. The only operations that haven't been carried out yet
             // are cleanup operations.
-
-            // The program control flow will go to finally next. And cleanup will run because
-            // moveForwardInFinally has been set to false.
         }
         finally {
             // In this method, all operations are best-effort cleanup operations.
@@ -1636,7 +1631,7 @@ public class SemiTransactionalHiveMetastore
 
         // File system
         // For file system changes, only operations outside the writing paths (as specified in declared intentions to write)
-        // need to MOVE_BACKWARD tasks scheduled. Files in writing paths are handled by rollbackShared().
+        // need abort tasks scheduled. Files in writing paths are handled by rollbackShared().
         private final List<DirectoryDeletionTask> deletionTasksForFinish = new ArrayList<>();
         private final List<DirectoryRenameTask> renameTasksForAbort = new ArrayList<>();
         private final Queue<DirectoryCleanUpTask> cleanUpTasksForAbort = new ConcurrentLinkedQueue<>();
