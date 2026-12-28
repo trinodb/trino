@@ -842,7 +842,7 @@ public final class Int128Math
 
         if (dividendIsNegative) {
             long tmpLow = negateLow(dividendHigh, dividendLow);
-            long tmpHigh = negateHighExact(dividendHigh, dividendLow);
+            long tmpHigh = negateHigh(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
             dividendHigh = tmpHigh;
@@ -850,7 +850,7 @@ public final class Int128Math
 
         if (divisorIsNegative) {
             long tmpLow = negateLow(divisorHigh, divisorLow);
-            long tmpHigh = negateHighExact(divisorHigh, divisorLow);
+            long tmpHigh = negateHigh(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
             divisorHigh = tmpHigh;
@@ -858,11 +858,13 @@ public final class Int128Math
 
         dividePositives(dividendHigh, dividendLow, 0, divisorHigh, divisorLow, 0, quotient, remainder);
 
+        checkUnsignedMagnitudeFitsSigned(quotient[0], quotient[1], quotientIsNegative);
+
         if (quotientIsNegative) {
-            // negateExact not needed since all positive values can be negated without overflow
             negate(quotient, 0);
 
-            if ((remainder[0] != 0 || remainder[1] != 0)) {
+            // Remainder is non-zero only when |divisor| >= 2, so quotient <= 2^126 and decrement cannot overflow
+            if (remainder[0] != 0 || remainder[1] != 0) {
                 decrementUnsafe(quotient, 0);
             }
         }
@@ -888,7 +890,7 @@ public final class Int128Math
 
         if (dividendIsNegative) {
             long tmpLow = negateLow(dividendHigh, dividendLow);
-            long tmpHigh = negateHighExact(dividendHigh, dividendLow);
+            long tmpHigh = negateHigh(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
             dividendHigh = tmpHigh;
@@ -896,7 +898,7 @@ public final class Int128Math
 
         if (divisorIsNegative) {
             long tmpLow = negateLow(divisorHigh, divisorLow);
-            long tmpHigh = negateHighExact(divisorHigh, divisorLow);
+            long tmpHigh = negateHigh(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
             divisorHigh = tmpHigh;
@@ -907,16 +909,15 @@ public final class Int128Math
         long truncatedQuotientHigh = quotient[0];
         if (shouldRoundUp) {
             incrementUnsafe(quotient, 0);
+            // Rounding 2^128 - 1 up wraps the unsigned quotient to 0, clearing the high bit
+            if (truncatedQuotientHigh < 0 && quotient[0] == 0) {
+                throw overflowException();
+            }
         }
 
-        // The quotient is unsigned, so a set high bit means it does not fit in a signed value.
-        // Rounding can clear the high bit by wrapping to zero, so the quotient before rounding is checked, too.
-        if ((truncatedQuotientHigh | quotient[0]) < 0) {
-            throw overflowException();
-        }
+        checkUnsignedMagnitudeFitsSigned(quotient[0], quotient[1], quotientIsNegative);
 
         if (quotientIsNegative) {
-            // negateExact not needed since all positive values can be negated without overflow
             negate(quotient, 0);
         }
 
@@ -951,7 +952,7 @@ public final class Int128Math
 
         if (dividendIsNegative) {
             long tmpLow = negateLow(dividendHigh, dividendLow);
-            long tmpHigh = negateHighExact(dividendHigh, dividendLow);
+            long tmpHigh = negateHigh(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
             dividendHigh = tmpHigh;
@@ -959,7 +960,7 @@ public final class Int128Math
 
         if (divisorIsNegative) {
             long tmpLow = negateLow(divisorHigh, divisorLow);
-            long tmpHigh = negateHighExact(divisorHigh, divisorLow);
+            long tmpHigh = negateHigh(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
             divisorHigh = tmpHigh;

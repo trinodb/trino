@@ -25,6 +25,7 @@ import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
 import static io.trino.spi.type.Int128Math.add;
 import static io.trino.spi.type.Int128Math.compareAbsolute;
 import static io.trino.spi.type.Int128Math.divideRoundUp;
+import static io.trino.spi.type.Int128Math.floorDiv;
 import static io.trino.spi.type.Int128Math.multiply;
 import static io.trino.spi.type.Int128Math.multiply256Destructive;
 import static io.trino.spi.type.Int128Math.negate;
@@ -484,9 +485,70 @@ final class TestInt128Math
         // one-word divisor with unsigned remainder 2^31 -> rounds to 2
         assertDivideAllSigns("6442450943", "4294967295");
 
+        // quotient boundary around ±2^127:
+        // 2^127 + 2/6 truncates to 2^127 without rounding up (fits when negative, overflows when positive)
+        assertDivideAllSigns("102084710076281539039012382229530463437", 1, "6", 0);
+        // 2^127 + 6/8 truncates to 2^127 and rounds up to 2^127 + 1 (overflows for both signs)
+        assertDivideAllSigns("136112946768375385385349842972707284583", 1, "8", 0);
+
+        // Int128.MIN_VALUE dividend and divisor
+        Int128 twoTo126Minus1 = Int128.valueOf(TWO.pow(126).subtract(BigInteger.ONE));
+        Int128 largeDivisor = Int128.valueOf("10000000000000000000000000000000000000");
+
+        assertDivide(Int128.MIN_VALUE, 0, Int128.ONE, 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-1), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(2), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-2), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(3), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-3), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.MIN_VALUE, 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.MAX_VALUE, 0);
+
+        assertDivide(Int128.ZERO, 0, Int128.MIN_VALUE, 0);
+        assertDivide(Int128.MAX_VALUE, 0, Int128.MIN_VALUE, 0);
+        assertDivide(negate(Int128.MAX_VALUE), 0, Int128.MIN_VALUE, 0);
+        assertDivide(twoTo126, 0, Int128.MIN_VALUE, 0);
+        assertDivide(negate(twoTo126), 0, Int128.MIN_VALUE, 0);
+        assertDivide(twoTo126Minus1, 0, Int128.MIN_VALUE, 0);
+        assertDivide(negate(twoTo126Minus1), 0, Int128.MIN_VALUE, 0);
+
+        // Int128.MIN_VALUE with scale factors
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(10), 0);
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(-10), 0);
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(20), 0);
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(-20), 0);
+        assertDivide(Int128.MIN_VALUE, 38, Int128.valueOf(3), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.ONE, 1);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-1), 1);
+        assertDivide(Int128.MIN_VALUE, 0, largeDivisor, 2);
+        assertDivide(twoTo126, 5, Int128.MIN_VALUE, 5);
+        assertDivide(twoTo126Minus1, 5, Int128.MIN_VALUE, 5);
+
         assertThatThrownBy(() -> divideRoundUp(0, 1, 0, 0, 0, 1))
                 .isInstanceOf(ArithmeticException.class)
                 .hasMessage("Division by zero");
+    }
+
+    @Test
+    void testFloorDiv()
+    {
+        Int128 twoTo126 = Int128.valueOf(TWO.pow(126));
+        Int128 negativeTwoTo126 = Int128.valueOf(TWO.pow(126).negate());
+
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.ONE)).isEqualTo(Int128.MIN_VALUE);
+        assertThatThrownBy(() -> floorDiv(Int128.MIN_VALUE, Int128.valueOf(-1)))
+                .isInstanceOf(ArithmeticException.class)
+                .hasMessage("Overflow");
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(2))).isEqualTo(negativeTwoTo126);
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(-2))).isEqualTo(twoTo126);
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(3))).isEqualTo(Int128.valueOf("-56713727820156410577229101238628035243"));
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(-3))).isEqualTo(Int128.valueOf("56713727820156410577229101238628035242"));
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.MIN_VALUE)).isEqualTo(Int128.ONE);
+        assertThat(floorDiv(Int128.MAX_VALUE, Int128.MIN_VALUE)).isEqualTo(Int128.valueOf(-1));
+        assertThat(floorDiv(negate(Int128.MAX_VALUE), Int128.MIN_VALUE)).isEqualTo(Int128.ZERO);
+        assertThat(floorDiv(Int128.ONE, Int128.MIN_VALUE)).isEqualTo(Int128.valueOf(-1));
+        assertThat(floorDiv(Int128.valueOf(-1), Int128.MIN_VALUE)).isEqualTo(Int128.ZERO);
+        assertThat(floorDiv(Int128.ZERO, Int128.MIN_VALUE)).isEqualTo(Int128.ZERO);
     }
 
     @Test
@@ -867,7 +929,7 @@ final class TestInt128Math
 
         boolean quotientOverflowIsExpected = dividendRescaleFactor >= MAX_PRECISION
                 || divisorRescaleFactor >= MAX_PRECISION
-                || expectedQuotient.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) > 0;
+                || !fitsInInt128(expectedQuotient);
         boolean remainderOverflowIsExpected = !fitsInInt128(expectedRemainder);
 
         String expression = "%s / %s ([%s * 10^%d] / [%s * 10^%d])".formatted(
