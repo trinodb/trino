@@ -701,13 +701,8 @@ public class PagesIndex
 
     public PagesHashStrategy createPagesHashStrategy(List<Integer> joinChannels)
     {
-        return createPagesHashStrategy(joinChannels, Optional.empty());
-    }
-
-    private PagesHashStrategy createPagesHashStrategy(List<Integer> joinChannels, Optional<List<Integer>> outputChannels)
-    {
         try {
-            return joinCompiler.compilePagesHashStrategyFactory(types, joinChannels, outputChannels)
+            return joinCompiler.compilePagesHashStrategyFactory(types, joinChannels)
                     .createPagesHashStrategy(ImmutableList.copyOf(channels));
         }
         catch (Exception e) {
@@ -717,7 +712,7 @@ public class PagesIndex
         // if compilation fails, use interpreter
         return new SimplePagesHashStrategy(
                 types,
-                outputChannels.orElseGet(() -> rangeList(types.size())),
+                rangeList(types.size()),
                 ImmutableList.copyOf(channels),
                 joinChannels,
                 Optional.empty(),
