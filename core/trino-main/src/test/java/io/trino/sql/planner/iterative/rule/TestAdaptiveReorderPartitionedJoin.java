@@ -32,6 +32,7 @@ import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
 import java.util.Optional;
 import java.util.function.BiFunction;
 
@@ -108,7 +109,7 @@ public class TestAdaptiveReorderPartitionedJoin
     @Test
     public void testReorderPartitionedJoinWithMultipleSources()
     {
-        assertWithPartialAggAndMultipleSources(20_000_000_000L, 10_000_000_000L)
+        assertReorderPartitionedJoinWithMultipleSources(true, false)
                 .matches(
                         join(INNER, builder -> builder
                                 .equiCriteria("buildSymbol", "probeSymbol")
@@ -156,7 +157,7 @@ public class TestAdaptiveReorderPartitionedJoin
                                                 REPARTITION)))));
 
         // The second source of each exchange has its columns in another order
-        assertWithoutPartialAggAndMultipleSources(20_000_000_000L, 10_000_000_000L)
+        assertReorderPartitionedJoinWithMultipleSources(false, true)
                 .matches(
                         join(INNER, builder -> builder
                                 .equiCriteria("buildSymbol", "probeSymbol")
@@ -414,229 +415,17 @@ public class TestAdaptiveReorderPartitionedJoin
 
     private RuleAssert assertWithPartialAgg(double buildRowCount, double probeRowCount)
     {
-        RuleTester ruleTester = tester();
-        String buildRemoteSourceId = "buildRemoteSourceId";
-        String probeRemoteSourceId = "probeRemoteSourceId";
-        return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
-                .setSystemProperty(RETRY_POLICY, TASK.name())
-                .overrideStats("buildRemoteSourceId", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(buildRowCount)
-                        .build())
-                .overrideStats("probeRemoteSourceId", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(probeRowCount)
-                        .build())
-                .on(p -> {
-                    Symbol buildSymbol = p.symbol("buildSymbol", BIGINT);
-                    Symbol symbol1 = p.symbol("symbol1", BIGINT);
-                    Symbol probeSymbol = p.symbol("probeSymbol", BIGINT);
-                    Symbol symbol2 = p.symbol("symbol2", BIGINT);
-                    return p.join(
-                            INNER,
-                            PARTITIONED,
-                            p.remoteSource(
-                                    new PlanNodeId(probeRemoteSourceId),
-                                    ImmutableList.of(new PlanFragmentId("1")),
-                                    ImmutableList.of(probeSymbol, symbol2),
-                                    Optional.empty(),
-                                    REPARTITION,
-                                    TASK),
-                            p.aggregation(ab -> ab
-                                    .step(PARTIAL)
-                                    .singleGroupingSet(buildSymbol, symbol1)
-                                    .source(p.exchange(builder -> builder
-                                            .addInputsSet(buildSymbol, symbol1)
-                                            .addSource(p.remoteSource(
-                                                    new PlanNodeId(buildRemoteSourceId),
-                                                    ImmutableList.of(new PlanFragmentId("2")),
-                                                    ImmutableList.of(buildSymbol, symbol1),
-                                                    Optional.empty(),
-                                                    REPARTITION,
-                                                    TASK))
-                                            .fixedHashDistributionPartitioningScheme(
-                                                    ImmutableList.of(buildSymbol, symbol1),
-                                                    ImmutableList.of(buildSymbol))
-                                            .type(REPARTITION)
-                                            .scope(LOCAL)))),
-                            new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
-                });
-    }
-
-    private RuleAssert assertWithPartialAggAndMultipleSources(double buildRowCount, double probeRowCount)
-    {
-        RuleTester ruleTester = tester();
-        String buildRemoteSourceA = "buildRemoteSourceA";
-        String buildRemoteSourceB = "buildRemoteSourceB";
-        String probeRemoteSourceA = "probeRemoteSourceA";
-        String probeRemoteSourceB = "probeRemoteSourceB";
-        return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
-                .setSystemProperty(RETRY_POLICY, TASK.name())
-                .overrideStats("buildRemoteSourceA", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(buildRowCount)
-                        .build())
-                .overrideStats("buildRemoteSourceB", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(buildRowCount)
-                        .build())
-                .overrideStats("probeRemoteSourceA", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(probeRowCount)
-                        .build())
-                .overrideStats("probeRemoteSourceB", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(probeRowCount)
-                        .build())
-                .on(p -> {
-                    Symbol buildSymbol = p.symbol("buildSymbol", BIGINT);
-                    Symbol symbol1 = p.symbol("symbol1", BIGINT);
-                    Symbol buildSymbol1 = p.symbol("buildSymbol1", BIGINT);
-                    Symbol symbol11 = p.symbol("symbol11", BIGINT);
-                    Symbol buildSymbol2 = p.symbol("buildSymbol2", BIGINT);
-                    Symbol symbol12 = p.symbol("symbol12", BIGINT);
-
-                    Symbol probeSymbol = p.symbol("probeSymbol", BIGINT);
-                    Symbol symbol2 = p.symbol("symbol2", BIGINT);
-                    Symbol probeSymbol1 = p.symbol("probeSymbol1", BIGINT);
-                    Symbol symbol21 = p.symbol("symbol21", BIGINT);
-                    Symbol probeSymbol2 = p.symbol("probeSymbol2", BIGINT);
-                    Symbol symbol22 = p.symbol("symbol22", BIGINT);
-                    return p.join(
-                            INNER,
-                            PARTITIONED,
-                            p.exchange(builder -> builder
-                                    .addSource(p.remoteSource(
-                                            new PlanNodeId(probeRemoteSourceA),
-                                            ImmutableList.of(new PlanFragmentId("1")),
-                                            ImmutableList.of(probeSymbol1, symbol21),
-                                            Optional.empty(),
-                                            REPARTITION,
-                                            TASK))
-                                    .addInputsSet(ImmutableList.of(probeSymbol1, symbol21))
-                                    .addSource(p.remoteSource(
-                                            new PlanNodeId(probeRemoteSourceB),
-                                            ImmutableList.of(new PlanFragmentId("2")),
-                                            ImmutableList.of(probeSymbol2, symbol22),
-                                            Optional.empty(),
-                                            REPARTITION,
-                                            TASK))
-                                    .addInputsSet(ImmutableList.of(probeSymbol2, symbol22))
-                                    .fixedArbitraryDistributionPartitioningScheme(ImmutableList.of(probeSymbol, symbol2), 2)
-                                    .type(REPARTITION)
-                                    .scope(LOCAL)),
-                            p.aggregation(ab -> ab
-                                    .step(PARTIAL)
-                                    .singleGroupingSet(buildSymbol, symbol1)
-                                    .source(p.exchange(builder -> builder
-                                            .addSource(p.remoteSource(
-                                                    new PlanNodeId(buildRemoteSourceA),
-                                                    ImmutableList.of(new PlanFragmentId("3")),
-                                                    ImmutableList.of(buildSymbol1, symbol11),
-                                                    Optional.empty(),
-                                                    REPARTITION,
-                                                    TASK))
-                                            .addInputsSet(ImmutableList.of(buildSymbol1, symbol11))
-                                            .addSource(p.remoteSource(
-                                                    new PlanNodeId(buildRemoteSourceB),
-                                                    ImmutableList.of(new PlanFragmentId("4")),
-                                                    ImmutableList.of(buildSymbol2, symbol12),
-                                                    Optional.empty(),
-                                                    REPARTITION,
-                                                    TASK))
-                                            .addInputsSet(ImmutableList.of(buildSymbol2, symbol12))
-                                            .fixedHashDistributionPartitioningScheme(
-                                                    ImmutableList.of(buildSymbol, symbol1),
-                                                    ImmutableList.of(buildSymbol))
-                                            .type(REPARTITION)
-                                            .scope(LOCAL)))),
-                            new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
-                });
-    }
-
-    private RuleAssert assertWithoutPartialAggAndMultipleSources(double buildRowCount, double probeRowCount)
-    {
-        RuleTester ruleTester = tester();
-        String buildRemoteSourceA = "buildRemoteSourceA";
-        String buildRemoteSourceB = "buildRemoteSourceB";
-        String probeRemoteSourceA = "probeRemoteSourceA";
-        String probeRemoteSourceB = "probeRemoteSourceB";
-        return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
-                .setSystemProperty(RETRY_POLICY, TASK.name())
-                .overrideStats("buildRemoteSourceA", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(buildRowCount)
-                        .build())
-                .overrideStats("buildRemoteSourceB", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(buildRowCount)
-                        .build())
-                .overrideStats("probeRemoteSourceA", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(probeRowCount)
-                        .build())
-                .overrideStats("probeRemoteSourceB", PlanNodeStatsEstimate.builder()
-                        .setOutputRowCount(probeRowCount)
-                        .build())
-                .on(p -> {
-                    Symbol buildSymbol = p.symbol("buildSymbol", BIGINT);
-                    Symbol symbol1 = p.symbol("symbol1", BIGINT);
-                    Symbol buildSymbol1 = p.symbol("buildSymbol1", BIGINT);
-                    Symbol symbol11 = p.symbol("symbol11", BIGINT);
-                    Symbol buildSymbol2 = p.symbol("buildSymbol2", BIGINT);
-                    Symbol symbol12 = p.symbol("symbol12", BIGINT);
-
-                    Symbol probeSymbol = p.symbol("probeSymbol", BIGINT);
-                    Symbol symbol2 = p.symbol("symbol2", BIGINT);
-                    Symbol probeSymbol1 = p.symbol("probeSymbol1", BIGINT);
-                    Symbol symbol21 = p.symbol("symbol21", BIGINT);
-                    Symbol probeSymbol2 = p.symbol("probeSymbol2", BIGINT);
-                    Symbol symbol22 = p.symbol("symbol22", BIGINT);
-                    return p.join(
-                            INNER,
-                            PARTITIONED,
-                            p.exchange(builder -> builder
-                                    .addSource(p.remoteSource(
-                                            new PlanNodeId(probeRemoteSourceA),
-                                            ImmutableList.of(new PlanFragmentId("1")),
-                                            ImmutableList.of(probeSymbol1, symbol21),
-                                            Optional.empty(),
-                                            REPARTITION,
-                                            TASK))
-                                    .addInputsSet(ImmutableList.of(probeSymbol1, symbol21))
-                                    .addSource(p.remoteSource(
-                                            new PlanNodeId(probeRemoteSourceB),
-                                            ImmutableList.of(new PlanFragmentId("2")),
-                                            ImmutableList.of(symbol22, probeSymbol2),
-                                            Optional.empty(),
-                                            REPARTITION,
-                                            TASK))
-                                    .addInputsSet(ImmutableList.of(probeSymbol2, symbol22))
-                                    .fixedArbitraryDistributionPartitioningScheme(ImmutableList.of(probeSymbol, symbol2), 2)
-                                    .type(REPARTITION)
-                                    .scope(LOCAL)),
-                            p.exchange(builder -> builder
-                                    .addSource(p.remoteSource(
-                                            new PlanNodeId(buildRemoteSourceA),
-                                            ImmutableList.of(new PlanFragmentId("3")),
-                                            ImmutableList.of(buildSymbol1, symbol11),
-                                            Optional.empty(),
-                                            REPARTITION,
-                                            TASK))
-                                    .addInputsSet(ImmutableList.of(buildSymbol1, symbol11))
-                                    .addSource(p.remoteSource(
-                                            new PlanNodeId(buildRemoteSourceB),
-                                            ImmutableList.of(new PlanFragmentId("4")),
-                                            ImmutableList.of(symbol12, buildSymbol2),
-                                            Optional.empty(),
-                                            REPARTITION,
-                                            TASK))
-                                    .addInputsSet(ImmutableList.of(buildSymbol2, symbol12))
-                                    .fixedHashDistributionPartitioningScheme(
-                                            ImmutableList.of(buildSymbol, symbol1),
-                                            ImmutableList.of(buildSymbol))
-                                    .type(REPARTITION)
-                                    .scope(LOCAL)),
-                            new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
-                });
+        return assertReorderPartitionedJoin(buildRowCount, probeRowCount, true);
     }
 
     private RuleAssert assertWithoutPartialAgg(double buildRowCount, double probeRowCount)
     {
+        return assertReorderPartitionedJoin(buildRowCount, probeRowCount, false);
+    }
+
+    private RuleAssert assertReorderPartitionedJoin(double buildRowCount, double probeRowCount, boolean withPartialAgg)
+    {
         RuleTester ruleTester = tester();
-        String buildRemoteSourceId = "buildRemoteSourceId";
-        String probeRemoteSourceId = "probeRemoteSourceId";
         return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
                 .setSystemProperty(RETRY_POLICY, TASK.name())
                 .overrideStats("buildRemoteSourceId", PlanNodeStatsEstimate.builder()
@@ -650,30 +439,78 @@ public class TestAdaptiveReorderPartitionedJoin
                     Symbol symbol1 = p.symbol("symbol1", BIGINT);
                     Symbol probeSymbol = p.symbol("probeSymbol", BIGINT);
                     Symbol symbol2 = p.symbol("symbol2", BIGINT);
+                    PlanNode buildExchange = localHashExchange(p, remoteSourceNode(p, "buildRemoteSourceId", "2", buildSymbol, symbol1), buildSymbol);
                     return p.join(
                             INNER,
                             PARTITIONED,
-                            p.remoteSource(
-                                    new PlanNodeId(probeRemoteSourceId),
-                                    ImmutableList.of(new PlanFragmentId("1")),
-                                    ImmutableList.of(probeSymbol, symbol2),
-                                    Optional.empty(),
-                                    REPARTITION,
-                                    TASK),
+                            remoteSourceNode(p, "probeRemoteSourceId", "1", probeSymbol, symbol2),
+                            maybeAddPartialAggregation(p, buildExchange, withPartialAgg, buildSymbol, symbol1),
+                            new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
+                });
+    }
+
+    private RuleAssert assertReorderPartitionedJoinWithMultipleSources(boolean withPartialAgg, boolean reverseSecondSourceOutputs)
+    {
+        RuleTester ruleTester = tester();
+        return ruleTester.assertThat(new AdaptiveReorderPartitionedJoin(ruleTester.getMetadata()))
+                .setSystemProperty(RETRY_POLICY, TASK.name())
+                .overrideStats("buildRemoteSourceA", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(20_000_000_000L)
+                        .build())
+                .overrideStats("buildRemoteSourceB", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(20_000_000_000L)
+                        .build())
+                .overrideStats("probeRemoteSourceA", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(10_000_000_000L)
+                        .build())
+                .overrideStats("probeRemoteSourceB", PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(10_000_000_000L)
+                        .build())
+                .on(p -> {
+                    Symbol buildSymbol = p.symbol("buildSymbol", BIGINT);
+                    Symbol symbol1 = p.symbol("symbol1", BIGINT);
+                    Symbol buildSymbol1 = p.symbol("buildSymbol1", BIGINT);
+                    Symbol symbol11 = p.symbol("symbol11", BIGINT);
+                    Symbol buildSymbol2 = p.symbol("buildSymbol2", BIGINT);
+                    Symbol symbol12 = p.symbol("symbol12", BIGINT);
+
+                    Symbol probeSymbol = p.symbol("probeSymbol", BIGINT);
+                    Symbol symbol2 = p.symbol("symbol2", BIGINT);
+                    Symbol probeSymbol1 = p.symbol("probeSymbol1", BIGINT);
+                    Symbol symbol21 = p.symbol("symbol21", BIGINT);
+                    Symbol probeSymbol2 = p.symbol("probeSymbol2", BIGINT);
+                    Symbol symbol22 = p.symbol("symbol22", BIGINT);
+
+                    List<Symbol> probeSourceBOutputs = reverseSecondSourceOutputs
+                            ? ImmutableList.of(symbol22, probeSymbol2)
+                            : ImmutableList.of(probeSymbol2, symbol22);
+                    List<Symbol> buildSourceBOutputs = reverseSecondSourceOutputs
+                            ? ImmutableList.of(symbol12, buildSymbol2)
+                            : ImmutableList.of(buildSymbol2, symbol12);
+
+                    PlanNode buildExchange = p.exchange(builder -> builder
+                            .addSource(remoteSourceNode(p, "buildRemoteSourceA", "3", buildSymbol1, symbol11))
+                            .addInputsSet(ImmutableList.of(buildSymbol1, symbol11))
+                            .addSource(remoteSourceNode(p, "buildRemoteSourceB", "4", buildSourceBOutputs))
+                            .addInputsSet(ImmutableList.of(buildSymbol2, symbol12))
+                            .fixedHashDistributionPartitioningScheme(
+                                    ImmutableList.of(buildSymbol, symbol1),
+                                    ImmutableList.of(buildSymbol))
+                            .type(REPARTITION)
+                            .scope(LOCAL));
+
+                    return p.join(
+                            INNER,
+                            PARTITIONED,
                             p.exchange(builder -> builder
-                                    .addInputsSet(buildSymbol, symbol1)
-                                    .addSource(p.remoteSource(
-                                            new PlanNodeId(buildRemoteSourceId),
-                                            ImmutableList.of(new PlanFragmentId("2")),
-                                            ImmutableList.of(buildSymbol, symbol1),
-                                            Optional.empty(),
-                                            REPARTITION,
-                                            TASK))
-                                    .fixedHashDistributionPartitioningScheme(
-                                            ImmutableList.of(buildSymbol, symbol1),
-                                            ImmutableList.of(buildSymbol))
+                                    .addSource(remoteSourceNode(p, "probeRemoteSourceA", "1", probeSymbol1, symbol21))
+                                    .addInputsSet(ImmutableList.of(probeSymbol1, symbol21))
+                                    .addSource(remoteSourceNode(p, "probeRemoteSourceB", "2", probeSourceBOutputs))
+                                    .addInputsSet(ImmutableList.of(probeSymbol2, symbol22))
+                                    .fixedArbitraryDistributionPartitioningScheme(ImmutableList.of(probeSymbol, symbol2), 2)
                                     .type(REPARTITION)
                                     .scope(LOCAL)),
+                            maybeAddPartialAggregation(p, buildExchange, withPartialAgg, buildSymbol, symbol1),
                             new JoinNode.EquiJoinClause(probeSymbol, buildSymbol));
                 });
     }
@@ -796,12 +633,28 @@ public class TestAdaptiveReorderPartitionedJoin
                 .scope(LOCAL));
     }
 
+    private static PlanNode maybeAddPartialAggregation(PlanBuilder p, PlanNode source, boolean withPartialAgg, Symbol... groupingKeys)
+    {
+        if (!withPartialAgg) {
+            return source;
+        }
+        return p.aggregation(builder -> builder
+                .step(PARTIAL)
+                .singleGroupingSet(groupingKeys)
+                .source(source));
+    }
+
     private static PlanNode remoteSourceNode(PlanBuilder p, String nodeId, String sourceFragmentId, Symbol... outputSymbols)
+    {
+        return remoteSourceNode(p, nodeId, sourceFragmentId, ImmutableList.copyOf(outputSymbols));
+    }
+
+    private static PlanNode remoteSourceNode(PlanBuilder p, String nodeId, String sourceFragmentId, List<Symbol> outputSymbols)
     {
         return p.remoteSource(
                 new PlanNodeId(nodeId),
                 ImmutableList.of(new PlanFragmentId(sourceFragmentId)),
-                ImmutableList.copyOf(outputSymbols),
+                outputSymbols,
                 Optional.empty(),
                 REPARTITION,
                 TASK);
