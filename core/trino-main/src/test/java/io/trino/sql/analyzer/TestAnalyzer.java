@@ -95,9 +95,12 @@ import io.trino.sql.SqlEnvironmentConfig;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.planner.OptimizerConfig;
+import io.trino.sql.planner.ScopeAware;
 import io.trino.sql.rewrite.ShowQueriesRewrite;
 import io.trino.sql.rewrite.StatementRewrite;
+import io.trino.sql.tree.Node;
 import io.trino.sql.tree.Statement;
+import io.trino.sql.util.AstUtils;
 import io.trino.testing.PlanTester;
 import io.trino.testing.TestingAccessControlManager;
 import io.trino.testing.TestingMetadata;
@@ -214,6 +217,7 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.planner.ScopeAware.scopeAwareKey;
 import static io.trino.testing.TestingAccessControlManager.TestingPrivilegeType.SELECT_COLUMN;
 import static io.trino.testing.TestingAccessControlManager.privilege;
 import static io.trino.testing.TestingEventListenerManager.emptyEventListenerManager;
@@ -814,6 +818,83 @@ public class TestAnalyzer
                 "GROUP BY b")
                 .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
                 .hasMessageMatching("line 1:16: Subquery uses 't.a' which must appear in GROUP BY clause");
+    }
+
+    @Test
+    public void testGroupByExpressionMatching()
+    {
+        // Complex GROUP BY expressions with nesting, qualification, case differences, and mixed column references
+        analyze("SELECT ((a + 1) * 2) + sum(b) FROM t1 GROUP BY (a + 1) * 2");
+        analyze("SELECT t1.a + 1, sum(b) FROM t1 GROUP BY a + 1");
+        analyze("SELECT a + 1, sum(b) FROM t1 GROUP BY t1.a + 1");
+        analyze("SELECT A + 1, sum(b) FROM t1 GROUP BY a + 1");
+        analyze("SELECT (a + 1) + b FROM t1 GROUP BY a + 1, b");
+
+        // ROW expressions and field dereferences in GROUP BY and SELECT
+        analyze("SELECT r.someField + 1, sum(b) FROM (VALUES (CAST(ROW(1) AS ROW(someField BIGINT)), 2)) t(r, b) GROUP BY r.someField");
+        analyze("SELECT r.SomeField + 1, sum(b) FROM (VALUES (CAST(ROW(1) AS ROW(someField BIGINT)), 2)) t(r, b) GROUP BY r.somefield + 1");
+        analyze("SELECT r.someField, sum(b) FROM (VALUES (CAST(ROW(1) AS ROW(someField BIGINT)), 2)) t(r, b) GROUP BY r");
+        assertFails("SELECT r.otherField FROM (VALUES ROW(CAST(ROW(1, 2) AS ROW(someField BIGINT, otherField BIGINT)))) t(r) GROUP BY r.someField")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:8: 'r.otherField' must be an aggregate expression or appear in GROUP BY clause");
+
+        // Outer references and qualified inner references in complex GROUP BY expressions
+        analyze("SELECT (SELECT (t1.a + u.b) + sum(u.c) FROM (VALUES (1, 2)) u(b, c) GROUP BY t1.a + u.b) FROM t1");
+        assertFails("SELECT (SELECT u.a + 1 FROM (VALUES (1, 2)) u(a, b) GROUP BY u.b + 1) FROM (VALUES (1)) t(a)")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:20: '(u.a + 1)' must be an aggregate expression or appear in GROUP BY clause");
+
+        // Complex GROUP BY expressions with ORDER BY, output aliases, and lambdas
+        analyze("SELECT sum(b) FROM t1 GROUP BY a + 1 ORDER BY a + 1");
+        analyze("SELECT sum(b) AS a FROM t1 GROUP BY a + 1 ORDER BY a + 1");
+        analyze("SELECT apply(1, a -> a + 1) FROM t1 GROUP BY a + 1");
+
+        // Expressions referencing ungrouped columns must fail validation
+        assertFails("SELECT a + 2 FROM t1 GROUP BY a + 1")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:10: '(a + 2)' must be an aggregate expression or appear in GROUP BY clause");
+        assertFails("SELECT (a + 1) + b FROM t1 GROUP BY a + 1")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:16: '((a + 1) + b)' must be an aggregate expression or appear in GROUP BY clause");
+        assertFails("SELECT apply(1, a -> a + b) FROM t1 GROUP BY a + 1")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:8: 'apply(1, (a) -> (a + b))' must be an aggregate expression or appear in GROUP BY clause");
+        assertFails("SELECT a + 1 FROM t1 GROUP BY a + 1 HAVING b > 0")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:46: '(b > 0)' must be an aggregate expression or appear in GROUP BY clause");
+        assertFails("SELECT sum(b) FROM t1 GROUP BY a + 1 ORDER BY a + 2")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:49: '(a + 2)' must be an aggregate expression or appear in GROUP BY clause");
+        assertFails("SELECT random() + a FROM t1 GROUP BY random() + a")
+                .hasErrorCode(EXPRESSION_NOT_AGGREGATE)
+                .hasMessage("line 1:17: '(random() + a)' must be an aggregate expression or appear in GROUP BY clause");
+    }
+
+    @Test
+    public void testScopeAwareHasherParity()
+    {
+        Analysis analysis = analyze(
+                """
+                SELECT t.a + 1, A + 2, t.r.SomeField + 3, (SELECT b FROM (VALUES 1) u(b)), sum(b)
+                FROM (VALUES (1, 2, CAST(ROW(3) AS ROW(someField BIGINT)))) t(a, b, r)
+                GROUP BY t.a + 1, A + 2, t.r.somefield + 3
+                """);
+        Statement root = analysis.getStatement();
+        Scope scope = analysis.getRootScope();
+        ScopeAware.Hasher hasher = new ScopeAware.Hasher(analysis, scope);
+
+        // Compute root hash first so subsequent lookups exercise cached interior nodes
+        int rootHash = hasher.hash(root);
+        assertThat(rootHash).isEqualTo(scopeAwareKey(root, analysis, scope).hashCode());
+
+        // Verify every node in the AST matches direct ScopeAware hashing
+        for (Node node : AstUtils.preOrder(root).toList()) {
+            ScopeAware<Node> direct = scopeAwareKey(node, analysis, scope);
+            assertThat(hasher.hash(node)).isEqualTo(direct.hashCode());
+            ScopeAware<Node> cached = hasher.scopeAwareKey(node);
+            assertThat(cached.hashCode()).isEqualTo(direct.hashCode());
+            assertThat(cached).isEqualTo(direct);
+        }
     }
 
     @Test
