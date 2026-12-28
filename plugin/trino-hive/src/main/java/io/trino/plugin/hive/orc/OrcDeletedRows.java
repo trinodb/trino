@@ -394,21 +394,27 @@ public class OrcDeletedRows
         return sizeOfObjectArray(rowCount) + ((long) rowCount * RowId.INSTANCE_SIZE) + pageSize;
     }
 
+    public static String deleteDeltaFileName(String sourceFileName, OptionalInt originalFileBucketId)
+    {
+        // When direct insert is enabled base and delta directories contain bucket_[id]_[attemptId] files
+        // but delete delta directories contain bucket files without attemptId so we have to remove it from filename.
+        if (hasAttemptId(sourceFileName)) {
+            return sourceFileName.substring(0, sourceFileName.lastIndexOf('_'));
+        }
+
+        if (originalFileBucketId.isPresent()) {
+            // Original file format is different from delete delta, construct delete delta file path from bucket ID of original file.
+            return bucketFileName(originalFileBucketId.orElseThrow());
+        }
+
+        return sourceFileName;
+    }
+
     private static Location createPath(AcidInfo acidInfo, String deleteDeltaDirectory, String fileName)
     {
         Location directory = Location.of(acidInfo.partitionLocation()).appendPath(deleteDeltaDirectory);
-
-        // When direct insert is enabled base and delta directories contain bucket_[id]_[attemptId] files
-        // but delete delta directories contain bucket files without attemptId so we have to remove it from filename.
-        if (hasAttemptId(fileName)) {
-            return directory.appendPath(fileName.substring(0, fileName.lastIndexOf('_')));
-        }
-
-        if (!acidInfo.originalFiles().isEmpty()) {
-            // Original file format is different from delete delta, construct delete delta file path from bucket ID of original file.
-            return bucketFileName(directory, acidInfo.bucketId());
-        }
-        return directory.appendPath(fileName);
+        OptionalInt originalFileBucketId = acidInfo.originalFiles().isEmpty() ? OptionalInt.empty() : OptionalInt.of(acidInfo.bucketId());
+        return directory.appendPath(deleteDeltaFileName(fileName, originalFileBucketId));
     }
 
     private record RowId(long originalTransaction, int bucket, int statementId, long rowId)

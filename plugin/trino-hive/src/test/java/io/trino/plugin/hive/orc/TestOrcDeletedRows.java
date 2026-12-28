@@ -138,6 +138,17 @@ public class TestOrcDeletedRows
         assertThat(block.getPositionCount()).isEqualTo(10);
     }
 
+    @Test
+    public void testDeleteDeltaFileName()
+    {
+        assertThat(OrcDeletedRows.deleteDeltaFileName("bucket_00000", OptionalInt.empty())).isEqualTo("bucket_00000");
+        assertThat(OrcDeletedRows.deleteDeltaFileName("bucket_00003_0", OptionalInt.empty())).isEqualTo("bucket_00003");
+        assertThat(OrcDeletedRows.deleteDeltaFileName("bucket_00003_12", OptionalInt.of(9))).isEqualTo("bucket_00003");
+        assertThat(OrcDeletedRows.deleteDeltaFileName("000000_0", OptionalInt.of(0))).isEqualTo("bucket_00000");
+        assertThat(OrcDeletedRows.deleteDeltaFileName("000005_0_copy_1", OptionalInt.of(5))).isEqualTo("bucket_00005");
+        assertThat(OrcDeletedRows.deleteDeltaFileName("000000_0", OptionalInt.empty())).isEqualTo("000000_0");
+    }
+
     private static void addDeleteDelta(AcidInfo.Builder acidInfoBuilder, long minWriteId, long maxWriteId, OptionalInt statementId, Location path)
     {
         String subdir = statementId.stream()
