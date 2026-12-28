@@ -81,10 +81,10 @@ public class TestPlanNodeStatsEstimateMath
         PlanNodeStatsEstimate fractionalRowCountSecond = statistics(0.2, 0.3, 0.4, NON_EMPTY_RANGE);
 
         assertThatAddAverageRowSize(unknownRowCount, unknownRowCount).isNaN();
-        assertThatAddAverageRowSize(unknownNullsFraction, unknownNullsFraction).isNaN();
+        assertThatAddAverageRowSize(unknownNullsFraction, unknownNullsFraction).isEqualTo(10);
         assertThatAddAverageRowSize(unknownAverageRowSize, unknownAverageRowSize).isNaN();
         assertThatAddAverageRowSize(first, unknownRowCount).isNaN();
-        assertThatAddAverageRowSize(unknownNullsFraction, second).isNaN();
+        assertThatAddAverageRowSize(unknownNullsFraction, second).isEqualTo(14);
         assertThatAddAverageRowSize(first, unknownAverageRowSize).isNaN();
         assertThatAddAverageRowSize(first, second).isEqualTo(18.2);
         assertThatAddAverageRowSize(fractionalRowCountFirst, fractionalRowCountSecond).isEqualTo(0.3608695652173913);

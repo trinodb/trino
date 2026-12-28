@@ -32,6 +32,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.cost.FilterStatsCalculator.UNKNOWN_FILTER_COEFFICIENT;
+import static io.trino.util.MoreMath.firstNonNaN;
 import static java.lang.Double.NaN;
 import static java.lang.Double.isNaN;
 import static java.lang.Double.max;
@@ -361,10 +362,11 @@ public final class PlanNodeStatsEstimateMath
         StatisticRange sum = strategy.add(leftRange, rightRange);
         double nullsCountRight = rightStats.getNullsFraction() * rightRows;
         double nullsCountLeft = leftStats.getNullsFraction() * leftRows;
-        double totalSizeLeft = (leftRows - nullsCountLeft) * leftStats.getAverageRowSize();
-        double totalSizeRight = (rightRows - nullsCountRight) * rightStats.getAverageRowSize();
+        // Assume no nulls when the nulls fraction is unknown, as PlanNodeStatsEstimate does
+        double totalSizeLeft = (leftRows - firstNonNaN(nullsCountLeft, 0)) * leftStats.getAverageRowSize();
+        double totalSizeRight = (rightRows - firstNonNaN(nullsCountRight, 0)) * rightStats.getAverageRowSize();
         double newNullsFraction = (nullsCountLeft + nullsCountRight) / newRowCount;
-        double newNonNullsRowCount = newRowCount * (1.0 - newNullsFraction);
+        double newNonNullsRowCount = newRowCount * (1.0 - firstNonNaN(newNullsFraction, 0));
 
         // FIXME, weights to average. left and right should be equal in most cases anyway
         double newAverageRowSize = newNonNullsRowCount == 0 ? 0 : ((totalSizeLeft + totalSizeRight) / newNonNullsRowCount);
