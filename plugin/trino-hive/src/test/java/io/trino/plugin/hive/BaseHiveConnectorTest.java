@@ -9860,7 +9860,7 @@ public abstract class BaseHiveConnectorTest
     public void testExtraPropertiesWithCtas()
     {
         String tableName = "create_table_ctas_with_multiple_extra_properties_" + randomNameSuffix();
-        assertUpdate("CREATE TABLE %s (c1 integer) WITH (extra_properties = MAP(ARRAY['extra.property.one', 'extra.property.two'], ARRAY['one', 'two']))".formatted(tableName));
+        assertUpdate("CREATE TABLE %s WITH (extra_properties = MAP(ARRAY['extra.property.one', 'extra.property.two'], ARRAY['one', 'two'])) AS SELECT 1 AS c1".formatted(tableName), 1);
 
         assertQuery(
                 "SELECT \"extra.property.one\", \"extra.property.two\" FROM \"%s$properties\"".formatted(tableName),
@@ -9900,8 +9900,8 @@ public abstract class BaseHiveConnectorTest
                 "CREATE TABLE create_table_with_duplicate_extra_properties (c1 integer) WITH (extra_properties = MAP(ARRAY['extra.property', 'extra.property'], ARRAY['true', 'false']))",
                 "line 1:78: Invalid value for catalog 'hive' table property 'extra_properties': Cannot convert.*");
         assertQueryFails(
-                "CREATE TABLE create_table_select_as_with_duplicate_extra_properties (c1 integer) WITH (extra_properties = MAP(ARRAY['extra.property', 'extra.property'], ARRAY['true', 'false']))",
-                "line 1:88: Invalid value for catalog 'hive' table property 'extra_properties': Cannot convert.*");
+                "CREATE TABLE create_table_select_as_with_duplicate_extra_properties WITH (extra_properties = MAP(ARRAY['extra.property', 'extra.property'], ARRAY['true', 'false'])) AS SELECT 1 AS c1",
+                "line 1:75: Invalid value for catalog 'hive' table property 'extra_properties': Cannot convert.*");
     }
 
     @Test
