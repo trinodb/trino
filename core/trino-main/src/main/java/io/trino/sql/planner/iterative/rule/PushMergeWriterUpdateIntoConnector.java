@@ -28,6 +28,7 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.planner.ConnectorExpressionTranslator;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.MergeProcessorNode;
 import io.trino.sql.planner.plan.MergeWriterNode;
@@ -94,7 +95,7 @@ public class PushMergeWriterUpdateIntoConnector
         Map<String, ColumnHandle> columnHandles = metadata.getColumnHandles(context.getSession(), mergeWriter.getTarget().getHandle());
         List<String> orderedColumnNames = mergeWriter.getTarget().getMergeParadigmAndTypes().getColumnNames();
         Expression mergeRow = project.getAssignments().get(mergeProcessor.getMergeRowSymbol());
-        Map<ColumnHandle, io.trino.spi.expression.Constant> assignments = buildAssignments(orderedColumnNames, mergeRow, columnHandles, context);
+        Map<ColumnHandle, io.trino.spi.expression.Constant> assignments = buildAssignments(orderedColumnNames, mergeRow, columnHandles, tableScan.getAssignments(), context);
 
         if (assignments.isEmpty()) {
             return Result.empty();
@@ -113,15 +114,16 @@ public class PushMergeWriterUpdateIntoConnector
             List<String> orderedColumnNames,
             Expression mergeRow,
             Map<String, ColumnHandle> columnHandles,
+            Map<Symbol, ColumnHandle> scanAssignments,
             Context context)
     {
         ImmutableMap.Builder<ColumnHandle, io.trino.spi.expression.Constant> assignments = ImmutableMap.builder();
         if (mergeRow instanceof Row row) {
             List<? extends Expression> fields = row.children();
             for (int i = 0; i < orderedColumnNames.size(); i++) {
-                String columnName = orderedColumnNames.get(i);
+                ColumnHandle columnHandle = columnHandles.get(orderedColumnNames.get(i));
                 Expression field = fields.get(i);
-                if (field instanceof Reference) {
+                if (field instanceof Reference reference && columnHandle.equals(scanAssignments.get(Symbol.from(reference)))) {
                     // the column is not updated
                     continue;
                 }
@@ -134,7 +136,7 @@ public class PushMergeWriterUpdateIntoConnector
                 if (connectorExpression.isEmpty() || !(connectorExpression.get() instanceof io.trino.spi.expression.Constant constant)) {
                     return ImmutableMap.of();
                 }
-                assignments.put(columnHandles.get(columnName), constant);
+                assignments.put(columnHandle, constant);
             }
         }
         else if (mergeRow instanceof Constant(RowType type, SqlRow rowValue)) {

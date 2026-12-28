@@ -1816,6 +1816,21 @@ public abstract class BaseJdbcConnectorTest
     }
 
     @Test
+    public void testUpdateColumnFromAnotherColumn()
+    {
+        skipTestUnless(hasBehavior(SUPPORTS_CREATE_TABLE) && hasBehavior(SUPPORTS_UPDATE));
+        try (TestTable table = createTestTableForWrites("test_update_from_column", "(a INT, b INT, c INT)", ImmutableList.of("1, 2, 3"), "c")) {
+            if (!hasBehavior(SUPPORTS_ROW_LEVEL_UPDATE)) {
+                assertQueryFails("UPDATE " + table.getName() + " SET a = 5, b = c", MODIFYING_ROWS_MESSAGE);
+                assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 2, 3)");
+                return;
+            }
+            assertUpdate("UPDATE " + table.getName() + " SET a = 5, b = c", 1);
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES (5, 3, 3)");
+        }
+    }
+
+    @Test
     @Override
     public void testUpdateWithPredicates()
     {
