@@ -461,14 +461,12 @@ public class TestHivePageSink
                 .map(hiveType -> TESTING_TYPE_MANAGER.getType(hiveType.getTypeDescriptor()))
                 .collect(toList());
         PageBuilder pageBuilder = new PageBuilder(columnTypes);
-        int rows = 0;
         for (LineItem lineItem : new LineItemGenerator(0.01, 1, 1)) {
+            if (pageBuilder.getPositionCount() >= rowCount) {
+                break;
+            }
             if (!filter.apply(lineItem)) {
                 continue;
-            }
-            rows++;
-            if (rows >= rowCount) {
-                break;
             }
             pageBuilder.declarePosition();
             for (int i = 0; i < columns.size(); i++) {
