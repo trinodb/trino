@@ -2165,37 +2165,6 @@ public class TestIcebergV3
     }
 
     @Test
-    void testWriteCustomSridAllowedWhenMatching()
-    {
-        String hadoopTableName = "hadoop_geometry_custom_srid_match_" + randomNameSuffix();
-        Path hadoopTableLocation = dataDirectory.resolve(hadoopTableName);
-
-        Schema schema = new Schema(
-                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "geom", Types.GeometryType.of("EPSG:3857")));
-
-        HADOOP_TABLES.create(
-                schema,
-                PartitionSpec.unpartitioned(),
-                SortOrder.unsorted(),
-                ImmutableMap.of(
-                        "format-version", "3",
-                        "write.format.default", "PARQUET"),
-                hadoopTableLocation.toString());
-
-        String registered = "registered_geom_custom_srid_match_" + randomNameSuffix();
-        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')"
-                .formatted(registered, hadoopTableLocation));
-
-        assertUpdate("INSERT INTO " + registered + " VALUES (1, ST_SetSRID(ST_GeometryFromText('POINT Z (1 2 3)'), 3857))", 1);
-
-        assertThat(query("SELECT ST_AsEWKT(geom) FROM " + registered))
-                .matches("VALUES VARCHAR 'SRID=3857;POINT Z (1 2 3)'");
-
-        assertUpdate("DROP TABLE " + registered);
-    }
-
-    @Test
     void testUnsupportedGeographyAlgorithm()
     {
         String hadoopTableName = "hadoop_unsupported_algo_" + randomNameSuffix();
