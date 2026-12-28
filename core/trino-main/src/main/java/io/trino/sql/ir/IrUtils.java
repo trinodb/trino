@@ -141,23 +141,15 @@ public final class IrUtils
 
     public static Expression combineConjuncts(Collection<Expression> expressions)
     {
-        requireNonNull(expressions, "expressions is null");
-
-        List<Expression> conjuncts = expressions.stream()
-                .flatMap(e -> extractConjuncts(e).stream())
-                .filter(e -> !e.equals(TRUE))
-                .collect(toList());
-
-        conjuncts = removeDuplicates(conjuncts);
-
-        if (conjuncts.contains(FALSE)) {
-            return FALSE;
-        }
-
-        return and(conjuncts);
+        return combineConjuncts(expressions, true);
     }
 
     public static Expression combineConjunctsWithDuplicates(Collection<Expression> expressions)
+    {
+        return combineConjuncts(expressions, false);
+    }
+
+    private static Expression combineConjuncts(Collection<Expression> expressions, boolean deduplicate)
     {
         requireNonNull(expressions, "expressions is null");
 
@@ -165,6 +157,10 @@ public final class IrUtils
                 .flatMap(e -> extractConjuncts(e).stream())
                 .filter(e -> !e.equals(TRUE))
                 .collect(toList());
+
+        if (deduplicate) {
+            conjuncts = removeDuplicates(conjuncts);
+        }
 
         if (conjuncts.contains(FALSE)) {
             return FALSE;
