@@ -246,6 +246,30 @@ final class TestSemiTransactionalHiveMetastore
     }
 
     @Test
+    void testGetPartitionStatisticsWithPendingDrop()
+    {
+        transactionalMetastore.dropPartition(SESSION, PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName(), ImmutableList.of("1"), true);
+        assertThat(transactionalMetastore.getPartitionStatistics(
+                PARTITIONED_TABLE.getSchemaName(),
+                PARTITIONED_TABLE.getTableName(),
+                ImmutableSet.of("a", "b"),
+                ImmutableSet.of(PARTITION_NAME, SECOND_PARTITION_NAME)))
+                .containsExactlyInAnyOrderEntriesOf(ImmutableMap.of(
+                        PARTITION_NAME, PartitionStatistics.empty(),
+                        SECOND_PARTITION_NAME, EXISTING_STATISTICS));
+
+        transactionalMetastore.dropPartition(SESSION, PARTITIONED_TABLE.getSchemaName(), PARTITIONED_TABLE.getTableName(), ImmutableList.of("2"), false);
+        assertThat(transactionalMetastore.getPartitionStatistics(
+                PARTITIONED_TABLE.getSchemaName(),
+                PARTITIONED_TABLE.getTableName(),
+                ImmutableSet.of("a", "b"),
+                ImmutableSet.of(PARTITION_NAME, SECOND_PARTITION_NAME)))
+                .containsExactlyInAnyOrderEntriesOf(ImmutableMap.of(
+                        PARTITION_NAME, PartitionStatistics.empty(),
+                        SECOND_PARTITION_NAME, PartitionStatistics.empty()));
+    }
+
+    @Test
     void testCommitRejectsConcurrentColumnChange()
     {
         Table table = metastore.getTable(TABLE.getSchemaName(), TABLE.getTableName()).orElseThrow();

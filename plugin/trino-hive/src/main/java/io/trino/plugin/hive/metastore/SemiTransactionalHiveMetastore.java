@@ -360,7 +360,11 @@ public class SemiTransactionalHiveMetastore
                 }
             }
             else {
-                resultBuilder.put(partitionName, partitionAction.data().statistics());
+                PartitionStatistics statistics = switch (partitionAction.type()) {
+                    case ADD, ALTER, INSERT_EXISTING, MERGE -> partitionAction.data().statistics();
+                    case DROP, DROP_PRESERVE_DATA -> PartitionStatistics.empty();
+                };
+                resultBuilder.put(partitionName, statistics);
             }
         }
 
@@ -2765,7 +2769,7 @@ public class SemiTransactionalHiveMetastore
         @Override
         public T data()
         {
-            checkState(type != ActionType.DROP);
+            checkState(type != ActionType.DROP && type != ActionType.DROP_PRESERVE_DATA);
             return data;
         }
     }
