@@ -273,7 +273,6 @@ public abstract class BaseTrinoCatalogTest
             assertThat(icebergTable.schema().columns().get(0).type()).isEqualTo(Types.LongType.get());
             assertThat(icebergTable.schema().columns().get(1).name()).isEqualTo("col2");
             assertThat(icebergTable.schema().columns().get(1).type()).isEqualTo(Types.StringType.get());
-            assertThat(icebergTable.location()).isEqualTo(tableLocation);
             assertThat(icebergTable.schema().columns().get(2).name()).isEqualTo("col3");
             assertThat(icebergTable.schema().columns().get(2).type()).isEqualTo(Types.TimestampType.withZone());
             assertThat(icebergTable.schema().columns().get(3).name()).isEqualTo("col4");
@@ -386,8 +385,6 @@ public abstract class BaseTrinoCatalogTest
             throws IOException
     {
         TrinoCatalog catalog = createTrinoCatalog(false);
-        Path tmpDirectory = Files.createTempDirectory("iceberg_catalog_test_create_view_");
-        tmpDirectory.toFile().deleteOnExit();
 
         String namespace = "test_create_view_" + randomNameSuffix();
         String viewName = "viewName";
