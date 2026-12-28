@@ -177,6 +177,60 @@ public class TestWindowFrameExclusion
                 "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) " +
                 "FROM (VALUES (CAST(null AS integer), 1), (2, 2), (3, 3)) t(a, b)"))
                 .matches("VALUES 2, 3, 2");
+
+        // last_value with IGNORE NULLS and EXCLUDE CURRENT ROW, EXCLUDE GROUP, EXCLUDE TIES
+        assertThat(assertions.query("SELECT last_value(v) IGNORE NULLS OVER(ORDER BY k " +
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) " +
+                "FROM (VALUES (1, 10), (2, 20), (3, CAST(null AS integer))) t(k, v)"))
+                .matches("VALUES 20, 10, 20");
+
+        assertThat(assertions.query(
+                """
+                SELECT k, v,
+                    last_value(v) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                    last_value(v) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+                FROM (VALUES
+                    (1, 10),
+                    (2, CAST(null AS integer)),
+                    (2, 20),
+                    (3, CAST(null AS integer))
+                ) t(k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, 10, 20, 20),
+                            (2, CAST(null AS integer), 10, 10),
+                            (2, 20, 10, 20),
+                            (3, CAST(null AS integer), 20, 20)
+                        """);
+
+        // nth_value with IGNORE NULLS and EXCLUDE CURRENT ROW, EXCLUDE GROUP, EXCLUDE TIES
+        assertThat(assertions.query("SELECT nth_value(v, 2) IGNORE NULLS OVER(ORDER BY k " +
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) " +
+                "FROM (VALUES (1, CAST(null AS integer)), (2, 10), (3, 20), (4, 30)) t(k, v)"))
+                .matches("VALUES 20, 30, 30, 20");
+
+        assertThat(assertions.query(
+                """
+                SELECT k, v,
+                    nth_value(v, 2) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                    nth_value(v, 2) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+                FROM (VALUES
+                    (1, 10),
+                    (2, CAST(null AS integer)),
+                    (2, 20),
+                    (3, 30)
+                ) t(k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, 10, 30, 20),
+                            (2, CAST(null AS integer), 30, 30),
+                            (2, 20, 30, 20),
+                            (3, 30, 20, 20)
+                        """);
     }
 
     @Test

@@ -17,6 +17,8 @@ import com.google.common.collect.ImmutableList;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.PagesIndex;
+import io.trino.operator.window.WindowFunctionTestUtils.Frame;
+import io.trino.operator.window.WindowFunctionTestUtils.FrameSequence;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -33,12 +35,12 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.operator.window.WindowFunctionTestUtils.frames;
+import static io.trino.operator.window.WindowFunctionTestUtils.processRow;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -155,56 +157,19 @@ public class TestMinMaxWindowFunction
                 new FrameSequence("variable offset", frames(rows, row -> new Frame(max(row - random.nextInt(10), 0), min(row + random.nextInt(10), last)))));
     }
 
-    private static List<Frame> frames(int rows, IntFunction<Frame> frame)
-    {
-        return IntStream.range(0, rows)
-                .mapToObj(frame)
-                .map(value -> value.start() > value.end() ? Frame.EMPTY : value)
-                .collect(toImmutableList());
-    }
-
     private static List<Object> evaluate(WindowFunction function, Type type, Input input, FrameSequence sequence, FrameExclusion exclusion)
     {
         function.reset(input.windowIndex());
         List<Frame> frames = sequence.frames();
         BlockBuilder output = type.createBlockBuilder(null, frames.size());
         for (int row = 0; row < frames.size(); row++) {
-            processRow(function, output, row, frames.get(row), exclusion);
+            processRow(function, output, row, frames.size(), frames.get(row), exclusion, PEER_GROUP_SIZE);
         }
         Block block = output.build();
         // the values contain nulls
         return IntStream.range(0, block.getPositionCount())
                 .mapToObj(position -> type.getObjectValue(block, position))
                 .toList();
-    }
-
-    // excludes rows as RegularWindowPartition does
-    private static void processRow(WindowFunction function, BlockBuilder output, int row, Frame frame, FrameExclusion exclusion)
-    {
-        int peerGroupStart = row - (row % PEER_GROUP_SIZE);
-        int peerGroupEnd = peerGroupStart + PEER_GROUP_SIZE - 1;
-
-        int excludedStart = peerGroupStart;
-        int excludedEnd = peerGroupEnd;
-        if (exclusion == FrameExclusion.CURRENT_ROW) {
-            excludedStart = row;
-            excludedEnd = row;
-        }
-        excludedStart = max(excludedStart, frame.start());
-        excludedEnd = min(excludedEnd, frame.end());
-
-        int keptRow = -1;
-        if (exclusion == FrameExclusion.TIES && row >= frame.start() && row <= frame.end()) {
-            keptRow = row;
-        }
-
-        if (exclusion == FrameExclusion.NO_OTHERS || excludedStart > excludedEnd) {
-            // nothing to exclude within the frame
-            excludedStart = 0;
-            excludedEnd = -1;
-            keptRow = -1;
-        }
-        function.processRow(output, peerGroupStart, peerGroupEnd, frame.start(), frame.end(), excludedStart, excludedEnd, keptRow);
     }
 
     private WindowFunction createAggregation(String name, Type type)
@@ -268,11 +233,4 @@ public class TestMinMaxWindowFunction
     }
 
     private record Input(String name, WindowIndex windowIndex) {}
-
-    private record FrameSequence(String name, List<Frame> frames) {}
-
-    private record Frame(int start, int end)
-    {
-        public static final Frame EMPTY = new Frame(-1, -1);
-    }
 }

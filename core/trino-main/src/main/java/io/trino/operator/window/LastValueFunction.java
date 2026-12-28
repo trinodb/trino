@@ -17,10 +17,12 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.ValueWindowFunction;
 import io.trino.spi.function.WindowFunctionSignature;
+import io.trino.spi.function.WindowIndex;
 
 import java.util.List;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static java.lang.Math.max;
 
 @WindowFunctionSignature(name = "last_value", typeVariable = "T", returnType = "T", argumentTypes = "T")
 public class LastValueFunction
@@ -29,13 +31,9 @@ public class LastValueFunction
     private final int argumentChannel;
     private final boolean ignoreNulls;
 
-    // Record a frame end with corresponding first non-null position
-    // or last seen null position (going backwards).
-    // The non-null position is valid for all frames starting from the recorded non-null position or before
-    // and ending at the recorded frame end or before.
-    private int recordedFrameEnd = -1;
-    private int recordedValuePosition = -1;
-    private int recordedNullPosition = -1;
+    private final LastNonNullCache mainCache = new LastNonNullCache();
+    private final LastNonNullCache leftExclusionCache = new LastNonNullCache();
+    private final LastNonNullCache rightExclusionCache = new LastNonNullCache();
 
     public LastValueFunction(List<Integer> argumentChannels, boolean ignoreNulls)
     {
@@ -46,9 +44,9 @@ public class LastValueFunction
     @Override
     public void reset()
     {
-        recordedFrameEnd = -1;
-        recordedValuePosition = -1;
-        recordedNullPosition = -1;
+        mainCache.reset();
+        leftExclusionCache.reset();
+        rightExclusionCache.reset();
     }
 
     @SqlNullable
@@ -61,78 +59,139 @@ public class LastValueFunction
             return;
         }
 
-        if (excludedStart <= excludedEnd) {
-            // the frame has a hole punched out by an EXCLUDE clause; scan backwards for the last surviving
-            // position, skipping nulls when IGNORE NULLS is specified. The recorded-position optimization below
-            // assumes a contiguous frame, so it is bypassed here.
-            for (int position = frameEnd; position >= frameStart; position--) {
-                boolean excluded = position >= excludedStart && position <= excludedEnd && position != keptRow;
-                if (!excluded && (!ignoreNulls || !windowIndex.isNull(argumentChannel, position))) {
-                    windowIndex.appendTo(argumentChannel, position, output);
-                    return;
-                }
-            }
-            output.appendNull();
-            return;
-        }
-
-        if (!ignoreNulls) {
-            windowIndex.appendTo(argumentChannel, frameEnd, output);
-            return;
-        }
-
-        if (recordedFrameEnd >= 0 && frameEnd <= recordedFrameEnd) {
-            // try to use the recorded non-null position
-            if (recordedValuePosition >= 0 && frameEnd >= recordedValuePosition) {
-                if (frameStart > recordedValuePosition) {
-                    // only nulls in the frame
-                    output.appendNull();
-                    return;
-                }
-                // use the recorded non-null position
-                windowIndex.appendTo(argumentChannel, recordedValuePosition, output);
-                return;
-            }
-            // try to use the recorded null position
-            if (recordedNullPosition >= 0 && frameEnd >= recordedNullPosition) {
-                if (frameStart >= recordedNullPosition) {
-                    // only nulls in the frame
-                    output.appendNull();
-                    return;
-                }
-            }
-        }
-
-        // there is no recorded position or the current frame is before / after the recorded frame
-        // find the first non-null or last null position for current the frame and record it for future reference
-        // try to optimize by using the recorded null position
         int valuePosition;
-        if (recordedFrameEnd >= 0 && recordedNullPosition >= 0 && frameEnd <= recordedFrameEnd && frameEnd >= recordedNullPosition) {
-            valuePosition = recordedNullPosition;
+        if (excludedStart <= excludedEnd) {
+            valuePosition = findLastInExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
         }
-        else {
+        else if (!ignoreNulls) {
             valuePosition = frameEnd;
         }
+        else {
+            valuePosition = mainCache.findLastNonNull(windowIndex, argumentChannel, frameStart, frameEnd);
+        }
 
-        recordedFrameEnd = frameEnd;
-        recordedValuePosition = -1;
-        recordedNullPosition = -1;
+        if (valuePosition < 0) {
+            output.appendNull();
+        }
+        else {
+            windowIndex.appendTo(argumentChannel, valuePosition, output);
+        }
+    }
 
-        while (valuePosition >= frameStart) {
-            if (!windowIndex.isNull(argumentChannel, valuePosition)) {
-                break;
+    private int findLastInExcludedFrame(int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
+    {
+        // Search right of the excluded rows, then the kept row, then left
+        if (!ignoreNulls) {
+            if (excludedEnd < frameEnd) {
+                return frameEnd;
+            }
+            if (keptRow >= 0) {
+                return keptRow;
+            }
+            if (frameStart < excludedStart) {
+                return excludedStart - 1;
+            }
+            return -1;
+        }
+
+        if (excludedEnd < frameEnd) {
+            int position = rightExclusionCache.findLastNonNull(windowIndex, argumentChannel, excludedEnd + 1, frameEnd);
+            if (position >= 0) {
+                return position;
+            }
+        }
+
+        if (keptRow >= 0 && !windowIndex.isNull(argumentChannel, keptRow)) {
+            return keptRow;
+        }
+
+        if (frameStart < excludedStart) {
+            return leftExclusionCache.findLastNonNull(windowIndex, argumentChannel, frameStart, excludedStart - 1);
+        }
+
+        return -1;
+    }
+
+    private static final class LastNonNullCache
+    {
+        // Records a frame end together with either:
+        // - recordedValuePosition >= 0: non-null at recordedValuePosition and all nulls in (recordedValuePosition, recordedFrameEnd]
+        // - recordedNullPosition >= 0: all nulls in [recordedNullPosition, recordedFrameEnd]
+        private int recordedFrameEnd = -1;
+        private int recordedValuePosition = -1;
+        private int recordedNullPosition = -1;
+
+        public void reset()
+        {
+            recordedFrameEnd = -1;
+            recordedValuePosition = -1;
+            recordedNullPosition = -1;
+        }
+
+        public int findLastNonNull(WindowIndex windowIndex, int channel, int frameStart, int frameEnd)
+        {
+            if (recordedFrameEnd >= 0 && frameEnd > recordedFrameEnd) {
+                int scanStop = max(frameStart, recordedFrameEnd + 1);
+                int valuePosition = scanBackward(windowIndex, channel, frameEnd, scanStop);
+                if (valuePosition >= scanStop) {
+                    return recordValue(frameEnd, valuePosition);
+                }
+                if (frameStart > recordedFrameEnd + 1) {
+                    return recordNull(frameEnd, frameStart);
+                }
+                // [recordedFrameEnd + 1, frameEnd] is all null, so extend the recorded suffix
+                recordedFrameEnd = frameEnd;
             }
 
-            valuePosition--;
+            if (recordedFrameEnd >= 0 && frameEnd <= recordedFrameEnd) {
+                if (recordedValuePosition >= 0 && frameEnd >= recordedValuePosition) {
+                    return frameStart <= recordedValuePosition ? recordedValuePosition : -1;
+                }
+                if (recordedNullPosition >= 0 && frameEnd >= recordedNullPosition) {
+                    if (frameStart >= recordedNullPosition) {
+                        return -1;
+                    }
+                    int valuePosition = scanBackward(windowIndex, channel, recordedNullPosition - 1, frameStart);
+                    if (valuePosition < frameStart) {
+                        return recordNull(recordedFrameEnd, frameStart);
+                    }
+                    return recordValue(recordedFrameEnd, valuePosition);
+                }
+            }
+
+            int valuePosition = scanBackward(windowIndex, channel, frameEnd, frameStart);
+            if (valuePosition < frameStart) {
+                return recordNull(frameEnd, frameStart);
+            }
+            return recordValue(frameEnd, valuePosition);
         }
 
-        if (valuePosition < frameStart) {
-            recordedNullPosition = frameStart;
-            output.appendNull();
-            return;
+        private int recordValue(int frameEnd, int valuePosition)
+        {
+            recordedFrameEnd = frameEnd;
+            recordedValuePosition = valuePosition;
+            recordedNullPosition = -1;
+            return valuePosition;
         }
 
-        recordedValuePosition = valuePosition;
-        windowIndex.appendTo(argumentChannel, valuePosition, output);
+        private int recordNull(int frameEnd, int nullPosition)
+        {
+            recordedFrameEnd = frameEnd;
+            recordedValuePosition = -1;
+            recordedNullPosition = nullPosition;
+            return -1;
+        }
+
+        private static int scanBackward(WindowIndex windowIndex, int channel, int startPosition, int stopPosition)
+        {
+            int position = startPosition;
+            while (position >= stopPosition) {
+                if (!windowIndex.isNull(channel, position)) {
+                    return position;
+                }
+                position--;
+            }
+            return position;
+        }
     }
 }
