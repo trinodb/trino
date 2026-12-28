@@ -440,7 +440,8 @@ export async function executeStatement(tabId: string, sql: string, origin: Posit
             }
             update({
                 queryId: page.id,
-                columns: page.columns ?? run.columns,
+                // every page repeats the columns as a new array: keeping the first one keeps the grid memoized
+                columns: run.columns ?? page.columns,
                 rowCount: rows.length,
                 bytes: run.bytes + dataBytes,
                 stats: page.stats ?? run.stats,

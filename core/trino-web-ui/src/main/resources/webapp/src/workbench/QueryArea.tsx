@@ -114,6 +114,20 @@ export const QueryArea = () => {
     activeSession = tab.session
 
     // persisting on every keystroke would rewrite local storage needlessly
+    // a new object on every render would make the editor apply its options again on every result page
+    const editorOptions = useMemo(
+        () =>
+            ({
+                minimap: { enabled: false },
+                fontSize: preferences.fontSize,
+                wordWrap: preferences.wordWrap ? 'on' : 'off',
+                lineNumbers: 'on',
+                scrollBeyondLastLine: false,
+                automaticLayout: true,
+                fixedOverflowWidgets: true,
+            }) as const,
+        [preferences.fontSize, preferences.wordWrap]
+    )
     const saveSql = useMemo(() => debounce((id: string, sql: string) => updateTab(id, { sql }), 300), [updateTab])
     useEffect(() => () => saveSql.flush(), [saveSql])
 
@@ -495,15 +509,7 @@ export const QueryArea = () => {
                     theme={dark ? 'vs-dark' : 'light'}
                     onMount={handleMount}
                     onChange={(value) => saveSql(tab.id, value ?? '')}
-                    options={{
-                        minimap: { enabled: false },
-                        fontSize: preferences.fontSize,
-                        wordWrap: preferences.wordWrap ? 'on' : 'off',
-                        lineNumbers: 'on',
-                        scrollBeyondLastLine: false,
-                        automaticLayout: true,
-                        fixedOverflowWidgets: true,
-                    }}
+                    options={editorOptions}
                 />
             </Box>
 
