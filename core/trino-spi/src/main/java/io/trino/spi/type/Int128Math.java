@@ -1043,7 +1043,7 @@ public final class Int128Math
         if (shift <= MAX_POWER_OF_FIVE_INT) {
             multiply256Destructive(value, POWERS_OF_FIVES_INT[shift]);
         }
-        else if (shift < MAX_POWER_OF_TEN_LONG) {
+        else if (shift <= MAX_POWER_OF_FIVE_LONG) {
             multiply256Destructive(value, POWERS_OF_FIVE_LONG[shift]);
         }
         else {
