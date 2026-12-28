@@ -1927,7 +1927,7 @@ public class IcebergMetadata
                 return Optional.empty();
             }
             if (!staged) {
-                stageInsert(session, transaction, icebergTableHandle, fragments);
+                stageInsert(session, transaction, fragments);
             }
             stageStatistics(session, transaction, icebergTableHandle, computedStatistics);
             commitCreateTable(transaction);
@@ -2108,13 +2108,13 @@ public class IcebergMetadata
 
         IcebergWritableTableHandle table = (IcebergWritableTableHandle) insertHandle;
         Transaction transaction = newWriteTransaction();
-        stageInsert(session, transaction, table, fragments);
+        stageInsert(session, transaction, fragments);
         stageStatistics(session, transaction, table, computedStatistics);
         commitWriteTransaction(transaction, "insert");
         return outputMetadata(transaction.table());
     }
 
-    private void stageInsert(ConnectorSession session, Transaction transaction, IcebergWritableTableHandle table, Collection<Slice> fragments)
+    private void stageInsert(ConnectorSession session, Transaction transaction, Collection<Slice> fragments)
     {
         Table icebergTable = transaction.table();
 
@@ -2124,21 +2124,7 @@ public class IcebergMetadata
         // Commit tasks are deserialized and converted one at a time to bound coordinator memory for writes producing many files
         for (Slice fragment : fragments) {
             CommitTaskData task = commitTaskCodec.fromJson(fragment.getInput());
-            DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                    .withPath(task.path())
-                    .withFileSizeInBytes(task.fileSizeInBytes())
-                    .withFormat(table.fileFormat().toIceberg())
-                    .withMetrics(task.metrics().metrics())
-                    .withSortOrder(sortOrders.get(task.sortOrderId()));
-            task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-            if (partitionSpec.isPartitioned()) {
-                String partitionDataJson = task.partitionDataJson()
-                        .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-            }
-
-            appendFiles.appendFile(builder.build());
+            appendFiles.appendFile(buildDataFile(task, partitionSpec, sortOrders));
         }
 
         appendFiles.scanManifestsWith(icebergScanExecutor);
@@ -2626,21 +2612,7 @@ public class IcebergMetadata
         PartitionSpec partitionSpec = icebergTable.spec();
         for (Slice fragment : fragments) {
             CommitTaskData task = commitTaskCodec.fromJson(fragment.getInput());
-            DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                    .withPath(task.path())
-                    .withFileSizeInBytes(task.fileSizeInBytes())
-                    .withFormat(optimizeHandle.fileFormat().toIceberg())
-                    .withMetrics(task.metrics().metrics())
-                    .withSortOrder(sortOrders.get(task.sortOrderId()));
-            task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-            if (partitionSpec.isPartitioned()) {
-                String partitionDataJson = task.partitionDataJson()
-                        .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-            }
-
-            newFiles.add(builder.build());
+            newFiles.add(buildDataFile(task, partitionSpec, sortOrders));
         }
 
         if (optimizeHandle.snapshotId().isEmpty() || (scannedDataFiles.isEmpty() && fullyAppliedDeleteFiles.isEmpty() && newFiles.isEmpty())) {
@@ -3882,20 +3854,7 @@ public class IcebergMetadata
             switch (task.content()) {
                 case DATA -> {
                     hasDataTasks = true;
-                    DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                            .withPath(task.path())
-                            .withFormat(task.fileFormat().toIceberg())
-                            .withFileSizeInBytes(task.fileSizeInBytes())
-                            .withMetrics(task.metrics().metrics())
-                            .withSortOrder(sortOrders.get(task.sortOrderId()));
-                    task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-                    if (partitionSpec.isPartitioned()) {
-                        String partitionDataJson = task.partitionDataJson()
-                                .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                        builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-                    }
-                    rowDelta.addRows(builder.build());
+                    rowDelta.addRows(buildDataFile(task, partitionSpec, sortOrders));
                 }
                 case POSITION_DELETES -> {
                     if (formatVersion < 2) {
@@ -3912,9 +3871,7 @@ public class IcebergMetadata
                                 .withMetrics(task.metrics().metrics());
                         task.fileSplitOffsets().ifPresent(deleteBuilder::withSplitOffsets);
                         if (partitionSpec.isPartitioned()) {
-                            deleteBuilder.withPartition(PartitionData.fromJson(
-                                    task.partitionDataJson().orElseThrow(() -> new VerifyException("No partition data for partitioned table")),
-                                    partitionSpec));
+                            deleteBuilder.withPartition(parsePartitionData(task, partitionSpec));
                         }
 
                         rowDelta.addDeletes(deleteBuilder.build());
@@ -3922,9 +3879,7 @@ public class IcebergMetadata
                     else {
                         // v3 delete: deletion vector for updated files are merged with any existing delection vectors or legacy position delete files.
                         Optional<PartitionData> partitionData = partitionSpec.isPartitioned()
-                                ? Optional.of(PartitionData.fromJson(
-                                task.partitionDataJson().orElseThrow(() -> new VerifyException("No partition data for partitioned table")),
-                                partitionSpec))
+                                ? Optional.of(parsePartitionData(task, partitionSpec))
                                 : Optional.empty();
                         deletionVectorInfos.add(new DeletionVectorInfo(
                                 task.referencedDataFile().orElseThrow(() -> new VerifyException("v3 POSITION_DELETES task missing referencedDataFile")),
@@ -3967,6 +3922,29 @@ public class IcebergMetadata
         commitUpdate(rowDelta, session, "write");
         commitWriteTransaction(transaction, "write");
         return outputMetadata(icebergTable);
+    }
+
+    private static DataFile buildDataFile(CommitTaskData task, PartitionSpec partitionSpec, Map<Integer, SortOrder> sortOrders)
+    {
+        DataFiles.Builder builder = DataFiles.builder(partitionSpec)
+                .withPath(task.path())
+                .withFileSizeInBytes(task.fileSizeInBytes())
+                .withFormat(task.fileFormat().toIceberg())
+                .withMetrics(task.metrics().metrics())
+                .withSortOrder(sortOrders.get(task.sortOrderId()));
+        task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
+
+        if (partitionSpec.isPartitioned()) {
+            builder.withPartition(parsePartitionData(task, partitionSpec));
+        }
+        return builder.build();
+    }
+
+    private static PartitionData parsePartitionData(CommitTaskData task, PartitionSpec partitionSpec)
+    {
+        String partitionDataJson = task.partitionDataJson()
+                .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
+        return PartitionData.fromJson(partitionDataJson, partitionSpec);
     }
 
     /**
@@ -4666,21 +4644,7 @@ public class IcebergMetadata
         PartitionSpec partitionSpec = icebergTable.spec();
         for (Slice fragment : fragments) {
             CommitTaskData task = commitTaskCodec.fromJson(fragment.getInput());
-            DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                    .withPath(task.path())
-                    .withFileSizeInBytes(task.fileSizeInBytes())
-                    .withFormat(table.fileFormat().toIceberg())
-                    .withMetrics(task.metrics().metrics())
-                    .withSortOrder(sortOrders.get(task.sortOrderId()));
-            task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-            if (partitionSpec.isPartitioned()) {
-                String partitionDataJson = task.partitionDataJson()
-                        .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-            }
-
-            appendFiles.appendFile(builder.build());
+            appendFiles.appendFile(buildDataFile(task, partitionSpec, sortOrders));
         }
 
         List<String> tableDependencies = new ArrayList<>();
