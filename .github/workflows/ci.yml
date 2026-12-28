@@ -120,18 +120,23 @@ jobs:
     permissions:
       actions: write # to dispatch cancel-merge-queue-workflow on failure
       contents: read
+    needs: path-filters
     runs-on: ubuntu-latest
     name: maven-checks ${{ matrix.java-version }}
     strategy:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix:
         include:
-          - { java-distribution: corretto, java-version: 25.0.5.1.2, cache: 'true', cleanup-node: true }
-          - { java-distribution: corretto, java-version: 27, cache: 'restore', cleanup-node: true }
-          #- { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true }
+          - { java-distribution: corretto, java-version: 25.0.5.1.2, cache: 'true', cleanup-node: true, primary: true }
+          - { java-distribution: corretto, java-version: 27, cache: 'restore', cleanup-node: true, primary: false }
+          #- { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true, primary: false }
     timeout-minutes: 45
+    env:
+      # path-filters only runs on pull_request and merge_group; on schedule/repository_dispatch, non_docs is empty.
+      DOCS_ONLY: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && needs.path-filters.outputs.non_docs != 'true' }}
     steps:
       - uses: actions/checkout@v7.0.1
+        if: matrix.primary || env.DOCS_ONLY != 'true'
         with:
           fetch-depth: 0 # checkout all commits, as the build result depends on `git describe` equivalent
           persist-credentials: false
@@ -140,6 +145,7 @@ jobs:
                 github.event.client_payload.pull_request.head.sha == github.event.client_payload.slash_command.args.named.sha &&
                 format('refs/pull/{0}/head', github.event.client_payload.pull_request.number) || '' }}
       - name: Check text files end with a newline
+        if: matrix.primary
         run: |
           git grep -z -I -l '' |
             grep --null-data -v '\.java$' `# checked by mvn airstyle:check` |
@@ -150,20 +156,30 @@ jobs:
             grep --null-data -v '/_delta_log/' |
             xargs -0 -r -n1 -P "$(nproc)" sh -euc 'last="$(tail -c1 -- "$1")"; [ -z "$last" ] || { echo "Missing newline at end of file: $1"; exit 1; }' -
       - uses: $/.github/actions/setup
+        if: matrix.primary || env.DOCS_ONLY != 'true'
         timeout-minutes: 15
         with:
-          cache: ${{ matrix.cache }}
+          cache: ${{ env.DOCS_ONLY == 'true' && 'restore' || matrix.cache }}
           java-distribution: ${{ matrix.java-distribution }}
           java-version: ${{ matrix.java-version }}
-          cleanup-node: true
-          bun-cache: true
+          cleanup-node: ${{ env.DOCS_ONLY != 'true' && matrix.cleanup-node }}
+          bun-cache: ${{ matrix.primary && env.DOCS_ONLY != 'true' }}
       - name: Maven Checks
+        if: matrix.primary || env.DOCS_ONLY != 'true'
+        env:
+          PRIMARY: ${{ matrix.primary }}
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci
+          if [ "${DOCS_ONLY}" = "true" ]; then
+            $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci -am -pl :trino-docs -Dskip.installbun=true -Dskip.bun=true
+          elif [ "${PRIMARY}" != "true" ]; then
+            $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci -Dskip.installbun=true -Dskip.bun=true -pl '!:trino-docs'
+          else
+            $MAVEN clean verify -B --strict-checksums -V -T 1C -DskipTests -P ci
+          fi
       - name: Remove Trino from local Maven repo to avoid caching it
         # Avoid caching artifacts built in this job, cache should only include dependencies
-        if: steps.cache.outputs.cache-hit != 'true' && matrix.cache == 'true'
+        if: steps.cache.outputs.cache-hit != 'true' && matrix.cache == 'true' && env.DOCS_ONLY != 'true'
         run: rm -rf ~/.m2/repository/io/trino/trino-*
       - name: Cancel merge queue workflow
         if: ${{ failure() && github.event_name == 'merge_group' }}
