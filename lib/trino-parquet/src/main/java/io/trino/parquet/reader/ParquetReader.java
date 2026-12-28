@@ -767,7 +767,7 @@ public class ParquetReader
                 }
             }
 
-            return create(originalPositionCount, newPositions, 0, size);
+            return new SelectedPositions(originalPositionCount, size, newPositions, 0, new SelectionAnalysis());
         }
 
         public SelectedPositions selectPositionsView(int[] positions, int offset, int size)
@@ -784,11 +784,6 @@ public class ParquetReader
             analyze();
             int[] retainedPositions = Arrays.copyOfRange(positions, positionsOffset, positionsOffset + positionCount);
             return new SelectedPositions(originalPositionCount, positionCount, retainedPositions, 0, analysis);
-        }
-
-        private static SelectedPositions create(int originalPositionCount, int[] positions, int offset, int size)
-        {
-            return new SelectedPositions(originalPositionCount, size, positions, offset, new SelectionAnalysis());
         }
 
         private void analyze()
