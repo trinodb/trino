@@ -19,6 +19,7 @@ import io.trino.spi.function.LiteralParameter;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.type.NumberType;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.TrinoNumber.AsBigDecimal;
@@ -27,6 +28,7 @@ import io.trino.spi.type.TrinoNumber.Infinity;
 import io.trino.spi.type.TrinoNumber.NotANumber;
 
 import java.math.BigDecimal;
+import java.math.MathContext;
 import java.math.RoundingMode;
 
 import static io.airlift.slice.Slices.utf8Slice;
@@ -149,8 +151,16 @@ public final class NumberOperators
                     // We could return Infinity (or NaN) when dividing by zero, to match double semantics.
                     // However, we decided to match decimal division semantics instead.
                     // Modeled after decimal division, see DecimalOperators.decimalDivideOperator
-                    int resultScale = Math.max(dividendValue.scale() + divisorValue.precision() + 1, 6);
+                    // Count the trailing zeros of an integer as digits, as DECIMAL does
+                    int dividendScale = Math.max(dividendValue.scale(), 0);
+                    int divisorPrecision = divisorValue.precision() - Math.min(divisorValue.scale(), 0);
+                    int resultScale = Math.max(dividendScale + divisorPrecision + 1, 6);
+                    // The result keeps at most the maximum precision, so do not compute digits beyond it
+                    long minimumResultDigits = (long) dividendValue.precision() - dividendValue.scale() - divisorValue.precision() + divisorValue.scale() + resultScale;
                     try {
+                        if (minimumResultDigits > NumberType.currentMaxPrecision()) {
+                            yield toTrinoNumber(dividendValue.divide(divisorValue, new MathContext(NumberType.currentMaxPrecision(), RoundingMode.HALF_UP)));
+                        }
                         yield toTrinoNumber(dividendValue.divide(divisorValue, resultScale, RoundingMode.HALF_UP));
                     }
                     catch (ArithmeticException e) {
