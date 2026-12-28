@@ -208,6 +208,11 @@ public class BenchmarkVariableWidthBlockBuilder
             }
         }
 
+        VariableWidthBlock block()
+        {
+            return block;
+        }
+
         int[] nextSelection()
         {
             selectionIndex = (selectionIndex + 1) & (SELECTIONS - 1);
