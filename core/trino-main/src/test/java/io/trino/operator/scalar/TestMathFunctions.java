@@ -2558,6 +2558,12 @@ public class TestMathFunctions
         assertThat(assertions.function("round", "DECIMAL '-123456789012345678.99'", "-30"))
                 .isEqualTo(decimal("0.00", createDecimalType(21, 2)));
 
+        assertThat(assertions.function("round", "DECIMAL '12345678901234567890'", "-39"))
+                .isEqualTo(decimal("0", createDecimalType(21)));
+
+        assertThat(assertions.function("round", "DECIMAL '123456789012345678'", "INTEGER '-2147483648'"))
+                .isEqualTo(decimal("0", createDecimalType(19)));
+
         assertThat(assertions.function("round", "DECIMAL '9999999999999999999999999999999999999.9'", "1"))
                 .isEqualTo(decimal("9999999999999999999999999999999999999.9", createDecimalType(38, 1)));
 

@@ -1081,11 +1081,15 @@ public final class MathFunctions
         @SqlType("decimal(rp, s)")
         @Constraint(variable = "rp", expression = "min(38, p + 1)")
         public static Int128 roundNLong(
+                @LiteralParameter("p") int numPrecision,
                 @LiteralParameter("s") int numScale,
                 @LiteralParameter("rp") int resultPrecision,
                 @SqlType("decimal(p, s)") Int128 num,
                 @SqlType(StandardTypes.INTEGER) long decimals)
         {
+            if (numPrecision - numScale + decimals < 0) {
+                return Int128.ZERO;
+            }
             if (decimals >= numScale) {
                 return num;
             }
@@ -1108,12 +1112,13 @@ public final class MathFunctions
         @SqlType("decimal(rp, s)")
         @Constraint(variable = "rp", expression = "min(38, p + 1)")
         public static Int128 roundNShortLong(
+                @LiteralParameter("p") int numPrecision,
                 @LiteralParameter("s") int numScale,
                 @LiteralParameter("rp") int resultPrecision,
                 @SqlType("decimal(p, s)") long num,
                 @SqlType(StandardTypes.INTEGER) long decimals)
         {
-            return roundNLong(numScale, resultPrecision, Int128.valueOf(num), decimals);
+            return roundNLong(numPrecision, numScale, resultPrecision, Int128.valueOf(num), decimals);
         }
     }
 
