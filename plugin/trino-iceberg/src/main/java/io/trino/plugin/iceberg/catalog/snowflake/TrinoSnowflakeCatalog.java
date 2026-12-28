@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg.catalog.snowflake;
 
 import com.google.common.cache.Cache;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.trino.cache.EvictableCacheBuilder;
@@ -186,6 +187,18 @@ public class TrinoSnowflakeCatalog
                 .flatMap(namespace -> listTables(session, Optional.of(namespace)).stream())
                 .map(TableInfo::tableName)
                 .collect(toImmutableList());
+    }
+
+    @Override
+    public List<SchemaTableName> listViews(ConnectorSession session, Optional<String> namespace)
+    {
+        return ImmutableList.of();
+    }
+
+    @Override
+    public List<SchemaTableName> listMaterializedViews(ConnectorSession session, Optional<String> namespace)
+    {
+        return ImmutableList.of();
     }
 
     @Override

@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
 import io.trino.cache.EvictableCacheBuilder;
 import io.trino.metastore.TableInfo;
+import io.trino.plugin.base.util.AutoCloseableCloser;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
@@ -1036,6 +1037,95 @@ public class TestTrinoRestCatalog
 
         catalog.dropView(SESSION, viewName);
         catalog.dropNamespace(SESSION, namespace);
+    }
+
+    @Test
+    public void testListMaterializedViewsMakesNoRestCalls()
+            throws Exception
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger listNamespacesCount = new AtomicInteger();
+        AtomicInteger listTablesCount = new AtomicInteger();
+        AtomicInteger listViewsCount = new AtomicInteger();
+        Map<String, AtomicInteger> counters = ImmutableMap.of(
+                "listNamespaces", listNamespacesCount,
+                "listTables", listTablesCount,
+                "listViews", listViewsCount);
+
+        Catalog countingBackend = (Catalog) Proxy.newProxyInstance(
+                getClass().getClassLoader(),
+                new Class<?>[] {Catalog.class, SupportsNamespaces.class, ViewCatalog.class, Closeable.class},
+                (_, method, args) -> {
+                    AtomicInteger counter = counters.get(method.getName());
+                    if (counter != null) {
+                        counter.incrementAndGet();
+                    }
+                    try {
+                        return method.invoke(backend, args);
+                    }
+                    catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+
+        try (RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend)
+                .build();
+                AutoCloseableCloser closer = AutoCloseableCloser.create()) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+            ConnectorMetadata metadata = createIcebergMetadata(catalog);
+
+            String namespace1 = "ns_mv_test_1_" + randomNameSuffix();
+            String namespace2 = "ns_mv_test_2_" + randomNameSuffix();
+            SchemaTableName table1 = new SchemaTableName(namespace1, "table1");
+            SchemaTableName table2 = new SchemaTableName(namespace2, "table2");
+            SchemaTableName view1 = new SchemaTableName(namespace1, "view1");
+
+            TrinoPrincipal principal = new TrinoPrincipal(PrincipalType.USER, SESSION.getUser());
+            catalog.createNamespace(SESSION, namespace1, ImmutableMap.of(), principal);
+            closer.register(() -> catalog.dropNamespace(SESSION, namespace1));
+            catalog.createNamespace(SESSION, namespace2, ImmutableMap.of(), principal);
+            closer.register(() -> catalog.dropNamespace(SESSION, namespace2));
+
+            Schema tableSchema = new Schema(Types.NestedField.required(1, "c", Types.IntegerType.get()));
+            backend.buildTable(TableIdentifier.of(namespace1, table1.getTableName()), tableSchema).create();
+            closer.register(() -> catalog.dropTable(SESSION, table1));
+            backend.buildTable(TableIdentifier.of(namespace2, table2.getTableName()), tableSchema).create();
+            closer.register(() -> catalog.dropTable(SESSION, table2));
+            catalog.createView(
+                    SESSION,
+                    view1,
+                    viewDefinition("SELECT 1 AS c", new ViewColumn("c", BIGINT.getTypeId(), Optional.empty())),
+                    ImmutableMap.of(),
+                    false);
+            closer.register(() -> catalog.dropView(SESSION, view1));
+
+            listNamespacesCount.set(0);
+            listTablesCount.set(0);
+            listViewsCount.set(0);
+
+            assertThat(catalog.listMaterializedViews(SESSION, Optional.empty())).isEmpty();
+            assertThat(catalog.listMaterializedViews(SESSION, Optional.of(namespace1))).isEmpty();
+            assertThat(metadata.listMaterializedViews(SESSION, Optional.empty())).isEmpty();
+            assertThat(metadata.listMaterializedViews(SESSION, Optional.of(namespace1))).isEmpty();
+            assertThat(metadata.getMaterializedViews(SESSION, Optional.empty())).isEmpty();
+            assertThat(metadata.getMaterializedViews(SESSION, Optional.of(namespace1))).isEmpty();
+
+            assertThat(listNamespacesCount.get()).as("listNamespaces calls").isEqualTo(0);
+            assertThat(listTablesCount.get()).as("listTables calls").isEqualTo(0);
+            assertThat(listViewsCount.get()).as("listViews calls").isEqualTo(0);
+
+            // Verify the counting proxy intercepts REST listing calls (1 listNamespaces + 2 listTables + 2 listViews)
+            assertThat(catalog.listTables(SESSION, Optional.empty())).hasSize(3);
+            assertThat(listNamespacesCount.get()).as("listNamespaces calls during listTables").isEqualTo(1);
+            assertThat(listTablesCount.get()).as("listTables calls during listTables").isEqualTo(2);
+            assertThat(listViewsCount.get()).as("listViews calls during listTables").isEqualTo(2);
+        }
     }
 
     private static ConnectorViewDefinition viewDefinition(@Language("SQL") String sql, ViewColumn... columns)
