@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Supplier;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSortedSet;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.SetMultimap;
@@ -63,6 +64,7 @@ import io.trino.operator.RetryPolicy;
 import io.trino.operator.TaskStats;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.FailTaskRequest;
+import io.trino.server.SerializedPlanFragment;
 import io.trino.server.TaskUpdateRequest;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
@@ -77,9 +79,7 @@ import io.trino.tracing.TrinoAttributes;
 import java.net.URI;
 import java.time.Instant;
 import java.util.Collection;
-import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -95,12 +95,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
@@ -151,6 +151,7 @@ public final class HttpRemoteTask
     private final RemoteTaskNodeInstance nodeInstance;
     private final AtomicBoolean speculative;
     private final PlanFragment planFragment;
+    private final AtomicReference<SerializedPlanFragment> serializedPlanFragment;
     private final Map<PlanNodeId, ConnectorTableCredentials> tableCredentials;
 
     private final AtomicLong nextSplitId = new AtomicLong();
@@ -226,6 +227,7 @@ public final class HttpRemoteTask
             boolean speculative,
             URI location,
             PlanFragment planFragment,
+            SerializedPlanFragment serializedPlanFragment,
             Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             Multimap<PlanNodeId, Split> initialSplits,
             OutputBuffers outputBuffers,
@@ -256,6 +258,7 @@ public final class HttpRemoteTask
         requireNonNull(node, "node is null");
         requireNonNull(location, "location is null");
         requireNonNull(planFragment, "planFragment is null");
+        requireNonNull(serializedPlanFragment, "serializedPlanFragment is null");
         requireNonNull(tableCredentials, "tableCredentials is null");
         requireNonNull(outputBuffers, "outputBuffers is null");
         requireNonNull(httpClient, "httpClient is null");
@@ -277,6 +280,7 @@ public final class HttpRemoteTask
             this.speculative = new AtomicBoolean(speculative);
             // workers don't read the stats and costs
             this.planFragment = planFragment.withoutStatsAndCosts();
+            this.serializedPlanFragment = new AtomicReference<>(serializedPlanFragment);
             this.tableCredentials = ImmutableMap.copyOf(tableCredentials);
             this.outputBuffers.set(outputBuffers);
             this.httpClient = httpClient;
@@ -649,6 +653,12 @@ public final class HttpRemoteTask
         return dynamicFiltersFetcher;
     }
 
+    @VisibleForTesting
+    boolean hasSerializedPlanFragment()
+    {
+        return serializedPlanFragment.get() != null;
+    }
+
     private synchronized void updateSplitQueueSpace()
     {
         // Must check whether the unacknowledged split count threshold is reached even without listeners registered yet
@@ -793,12 +803,18 @@ public final class HttpRemoteTask
         List<SplitAssignment> splitAssignments = getSplitAssignments(currentSplitBatchSize);
         VersionedDynamicFilterDomains dynamicFilterDomains = outboundDynamicFiltersCollector.acknowledgeAndGetNewDomains(sentDynamicFiltersVersion.get());
 
-        Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
-        TaskUpdateRequest updateRequest = new TaskUpdateRequest(
+        Optional<PlanFragment> fragment = Optional.empty();
+        Optional<SerializedPlanFragment> serializedFragment = Optional.empty();
+        if (sendPlan.get()) {
+            fragment = Optional.of(planFragment);
+            serializedFragment = Optional.ofNullable(serializedPlanFragment.get());
+        }
+        TaskUpdateRequest updateRequest = TaskUpdateRequest.withSerializedFragment(
                 session.toSessionRepresentation(),
                 session.getIdentity().getExtraCredentials(),
                 stageSpan,
                 fragment,
+                serializedFragment,
                 tableCredentials,
                 splitAssignments,
                 outputBuffers.get(),
@@ -864,10 +880,21 @@ public final class HttpRemoteTask
         // limit the number of splits only for a partitioned source
         if (planFragment.isPartitionedSources(planNodeId) && currentSplitBatchSize < splits.size()) {
             log.debug("%s - Splits are limited by splitBatchSize: splitBatchSize=%s, splits=%s, planNodeId=%s", taskId, currentSplitBatchSize, splits.size(), planNodeId);
-            splits = splits.stream()
-                    .sorted(Comparator.comparingLong(ScheduledSplit::sequenceId))
-                    .limit(currentSplitBatchSize)
-                    .collect(Collectors.toCollection(LinkedHashSet::new));
+            // pendingSplits is a LinkedHashMultimap populated exclusively with monotonically increasing sequenceIds,
+            // so iteration order is already sorted by sequenceId
+            ImmutableSortedSet.Builder<ScheduledSplit> limitedSplits = new ImmutableSortedSet.Builder<>(SplitAssignment.SEQUENCE_ID_COMPARATOR);
+            int count = 0;
+            long previousSequenceId = Long.MIN_VALUE;
+            for (ScheduledSplit split : splits) {
+                if (count == currentSplitBatchSize) {
+                    break;
+                }
+                verify(split.sequenceId() > previousSequenceId, "pendingSplits must be ordered by sequenceId");
+                previousSequenceId = split.sequenceId();
+                limitedSplits.add(split);
+                count++;
+            }
+            splits = limitedSplits.build();
             // if not last batch, we need to defer setting no more splits
             noMoreSplits = false;
         }
@@ -886,6 +913,7 @@ public final class HttpRemoteTask
         if (!terminating.compareAndSet(false, true)) {
             return;
         }
+        serializedPlanFragment.set(null);
 
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
@@ -903,6 +931,7 @@ public final class HttpRemoteTask
         if (!terminating.compareAndSet(false, true)) {
             return;
         }
+        serializedPlanFragment.set(null);
 
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
@@ -928,8 +957,9 @@ public final class HttpRemoteTask
             whenSplitQueueHasSpace.complete(null, executor);
         }
 
-        // clear pending outbound dynamic filters to free memory
+        // clear pending outbound dynamic filters and serialized plan to free memory
         outboundDynamicFiltersCollector.acknowledge(Long.MAX_VALUE);
+        serializedPlanFragment.set(null);
 
         // only when termination is complete do we shut down status fetching
         if (taskState.isDone()) {
@@ -1194,6 +1224,7 @@ public final class HttpRemoteTask
         if (!terminating.compareAndSet(false, true)) {
             return;
         }
+        serializedPlanFragment.set(null);
 
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
@@ -1219,6 +1250,7 @@ public final class HttpRemoteTask
         requireNonNull(cause, "cause is null");
         // Prevent concurrent abort commands after this point
         terminating.set(true);
+        serializedPlanFragment.set(null);
         synchronized (this) {
             try (SetThreadName _ = new SetThreadName("HttpRemoteTask-" + taskId)) {
                 TaskStatus taskStatus = getTaskStatus();
@@ -1284,7 +1316,11 @@ public final class HttpRemoteTask
                 sentDynamicFiltersVersion.set(currentRequestDynamicFiltersVersion);
                 // Remove dynamic filters which were successfully sent to free up memory
                 outboundDynamicFiltersCollector.acknowledge(currentRequestDynamicFiltersVersion);
-                sendPlan.set(value.needsPlan());
+                boolean needsPlan = value.needsPlan();
+                sendPlan.set(needsPlan);
+                if (!needsPlan) {
+                    serializedPlanFragment.set(null);
+                }
                 currentRequest.set(null);
                 updateStats();
                 nodeInstance.taskUpdateSucceeded();
