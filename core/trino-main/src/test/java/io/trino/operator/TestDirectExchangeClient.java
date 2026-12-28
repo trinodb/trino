@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
@@ -1106,7 +1107,7 @@ public class TestDirectExchangeClient
                 pageBufferClientCallbackExecutor,
                 (_, _) -> {});
         exchangeClient.getAllClients().putAll(Map.of(locationOne, pendingClient, locationTwo, clientToBeSkipped));
-        exchangeClient.getRunningClients().add(pendingClient);
+        exchangeClient.addRunningClient(pendingClient);
         exchangeClient.getQueuedClients().add(clientToBeSkipped);
 
         int clientCount = exchangeClient.scheduleRequestIfNecessary();
@@ -1218,6 +1219,224 @@ public class TestDirectExchangeClient
 
         exchangeClient.close();
         assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    @Timeout(20)
+    public void testHighFanInBackpressureAndReservedBytesAccounting()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(2, Unit.KILOBYTE);
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+        ExecutorService httpExecutor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-highFanIn-%s"));
+        try {
+            int upstreamTasks = 64;
+            int pagesPerTask = 4;
+            @SuppressWarnings("resource")
+            DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                    "localhost",
+                    DataIntegrityVerification.ABORT,
+                    new StreamingDirectExchangeBuffer(scheduler, DataSize.of(8, Unit.KILOBYTE)),
+                    maxResponseSize,
+                    MAX_RESPONSE_CONTENT_LENGTH,
+                    1,
+                    new Duration(1, TimeUnit.MINUTES),
+                    false,
+                    new TestingHttpClient(processor, httpExecutor),
+                    scheduler,
+                    new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                    pageBufferClientCallbackExecutor,
+                    (_, _) -> {});
+
+            for (int task = 0; task < upstreamTasks; task++) {
+                URI location = URI.create("http://localhost:8080/fanin/" + task);
+                for (int p = 0; p < pagesPerTask; p++) {
+                    // Vary page sizes so averageRequestSizeInBytes changes across requests
+                    processor.addPage(location, createPage(10 + ((task + p) % 5) * 200));
+                }
+                processor.setComplete(location);
+                exchangeClient.addLocation(new TaskId(new StageId("query", 1), task, 0), location, "node-instance");
+            }
+            exchangeClient.noMoreLocations();
+
+            int totalPages = 0;
+            while (!exchangeClient.isFinished()) {
+                Slice page = getNextPage(exchangeClient);
+                if (page != null) {
+                    totalPages++;
+                }
+                assertThat(exchangeClient.getReservedBytesForScheduledClients()).isGreaterThanOrEqualTo(0);
+            }
+
+            assertThat(totalPages).isEqualTo(upstreamTasks * pagesPerTask);
+            assertThat(exchangeClient.getRunningClients()).isEmpty();
+            assertThat(exchangeClient.getReservedBytesForScheduledClients()).isZero();
+            exchangeClient.close();
+            assertThat(exchangeClient.getReservedBytesForScheduledClients()).isZero();
+        }
+        finally {
+            httpExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    public void testReservedBytesZeroDriftUnderDynamicAverageRetryFailureAndClose()
+            throws Exception
+    {
+        // Part 1: Verify zero drift when averageRequestSizeInBytes changes while a client is running
+        DataSize maxResponseSize = DataSize.of(8, Unit.MEGABYTE);
+        MockExchangeRequestProcessor staticProcessor = new MockExchangeRequestProcessor(maxResponseSize);
+        URI uri1 = URI.create("http://localhost:8080/dynamic/1");
+        URI uri2 = URI.create("http://localhost:8080/dynamic/2");
+        URI uri3 = URI.create("http://localhost:8080/dynamic/3");
+
+        HttpPageBufferClient client1 = createHttpPageBufferClient(staticProcessor, maxResponseSize, uri1, new MockClientCallback());
+        HttpPageBufferClient client2 = createHttpPageBufferClient(staticProcessor, maxResponseSize, uri2, new MockClientCallback());
+        HttpPageBufferClient client3 = createHttpPageBufferClient(staticProcessor, maxResponseSize, uri3, new MockClientCallback());
+        client1.requestSucceeded(DataSize.of(10, Unit.MEGABYTE).toBytes());
+        client2.requestSucceeded(DataSize.of(10, Unit.MEGABYTE).toBytes());
+        client3.requestSucceeded(DataSize.of(15, Unit.MEGABYTE).toBytes());
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient accountingClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                new StreamingDirectExchangeBuffer(scheduler, DataSize.of(25, Unit.MEGABYTE)),
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(staticProcessor, scheduler),
+                scheduler,
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {});
+        accountingClient.getAllClients().putAll(Map.of(uri1, client1, uri2, client2, uri3, client3));
+        accountingClient.getQueuedClients().addAll(ImmutableList.of(client1, client2, client3));
+
+        // 25 MB budget schedules client1 (10 MB) + client2 (10 MB) + client3 (15 MB) because projected=20MB < 25MB
+        assertThat(accountingClient.scheduleRequestIfNecessary()).isEqualTo(3);
+        assertThat(accountingClient.getReservedBytesForScheduledClients())
+                .isEqualTo(DataSize.of(35, Unit.MEGABYTE).toBytes());
+
+        // Mutate averageRequestSizeInBytes while running (as HttpPageBufferClient.onSuccess() does before requestComplete())
+        client1.requestSucceeded(DataSize.of(50, Unit.MEGABYTE).toBytes());
+        // Reserved bytes remains anchored to the scheduled reservation until completion
+        assertThat(accountingClient.getReservedBytesForScheduledClients())
+                .isEqualTo(DataSize.of(35, Unit.MEGABYTE).toBytes());
+        accountingClient.close();
+        assertThat(accountingClient.scheduleRequestIfNecessary()).isZero();
+
+        // Part 2: Transient retries, fatal TrinoException failure, and healthy tasks -> zero drift
+        DataSize smallResponseSize = DataSize.of(4, Unit.KILOBYTE);
+        MockExchangeRequestProcessor delegate = new MockExchangeRequestProcessor(smallResponseSize);
+        AtomicLong flakyAttempts = new AtomicLong();
+        TestingHttpClient.Processor flakyProcessor = request -> {
+            if (request.getMethod().equals("GET") && request.getUri().getPath().contains("/flaky") && flakyAttempts.incrementAndGet() <= 2) {
+                return new TestingResponse(HttpStatus.SERVICE_UNAVAILABLE, ImmutableListMultimap.of(), new byte[0]);
+            }
+            return delegate.handle(request);
+        };
+
+        TestingDirectExchangeBuffer buffer = new TestingDirectExchangeBuffer(DataSize.of(16, Unit.KILOBYTE));
+        @SuppressWarnings("resource")
+        DirectExchangeClient retryFailClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                buffer,
+                smallResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(10, SECONDS),
+                false,
+                new TestingHttpClient(flakyProcessor, scheduler),
+                scheduler,
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {});
+
+        TaskId flakyTask = new TaskId(new StageId("query", 2), 0, 0);
+        TaskId failingTask = new TaskId(new StageId("query", 2), 1, 0);
+        TaskId healthyTask = new TaskId(new StageId("query", 2), 2, 0);
+        URI flakyUri = URI.create("http://localhost:8080/flaky");
+        URI failingUri = URI.create("http://localhost:8080/failing");
+        URI healthyUri = URI.create("http://localhost:8080/healthy");
+
+        delegate.addPage(flakyUri, createSerializedPage(10));
+        delegate.addPage(flakyUri, createSerializedPage(200));
+        delegate.setComplete(flakyUri);
+        delegate.setFailed(failingUri, new TrinoException(GENERIC_INTERNAL_ERROR, "fatal remote failure"));
+        delegate.addPage(healthyUri, createSerializedPage(50));
+        delegate.setComplete(healthyUri);
+
+        retryFailClient.addLocation(flakyTask, flakyUri, "node-instance");
+        retryFailClient.addLocation(failingTask, failingUri, "node-instance");
+        retryFailClient.addLocation(healthyTask, healthyUri, "node-instance");
+        retryFailClient.noMoreLocations();
+
+        buffer.whenTaskFinished(flakyTask).get(10, SECONDS);
+        buffer.whenTaskFailed(failingTask).get(10, SECONDS);
+        buffer.whenTaskFinished(healthyTask).get(10, SECONDS);
+
+        assertEventually(() -> {
+            assertThat(retryFailClient.getRunningClients()).isEmpty();
+            assertThat(retryFailClient.getReservedBytesForScheduledClients()).isZero();
+        });
+        retryFailClient.close();
+
+        // Part 3: Mid-flight close while slow clients are running and others are queued -> zero drift
+        CountDownLatch releaseSlowGets = new CountDownLatch(1);
+        CountDownLatch slowGetStarted = new CountDownLatch(1);
+        MockExchangeRequestProcessor slowDelegate = new MockExchangeRequestProcessor(smallResponseSize);
+        TestingHttpClient.Processor slowProcessor = request -> {
+            if (request.getMethod().equals("GET")) {
+                slowGetStarted.countDown();
+                releaseSlowGets.await(10, SECONDS);
+            }
+            return slowDelegate.handle(request);
+        };
+        ExecutorService slowHttpExecutor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-midFlightClose-%s"));
+        try {
+            @SuppressWarnings("resource")
+            DirectExchangeClient closingClient = new DirectExchangeClient(
+                    "localhost",
+                    DataIntegrityVerification.ABORT,
+                    new StreamingDirectExchangeBuffer(scheduler, DataSize.of(4, Unit.KILOBYTE)),
+                    smallResponseSize,
+                    MAX_RESPONSE_CONTENT_LENGTH,
+                    1,
+                    new Duration(10, SECONDS),
+                    false,
+                    new TestingHttpClient(slowProcessor, slowHttpExecutor),
+                    scheduler,
+                    new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                    pageBufferClientCallbackExecutor,
+                    (_, _) -> {});
+
+            for (int i = 0; i < 20; i++) {
+                URI uri = URI.create("http://localhost:8080/slow/" + i);
+                slowDelegate.addPage(uri, createPage(100));
+                closingClient.addLocation(new TaskId(new StageId("query", 3), i, 0), uri, "node-instance");
+            }
+            closingClient.noMoreLocations();
+            assertThat(slowGetStarted.await(10, SECONDS)).isTrue();
+
+            closingClient.close();
+            releaseSlowGets.countDown();
+
+            assertEventually(() -> {
+                assertThat(closingClient.isFinished()).isTrue();
+                assertThat(closingClient.getRunningClients()).isEmpty();
+                assertThat(closingClient.getReservedBytesForScheduledClients()).isZero();
+            });
+            assertThat(closingClient.scheduleRequestIfNecessary()).isZero();
+        }
+        finally {
+            releaseSlowGets.countDown();
+            slowHttpExecutor.shutdownNow();
+        }
     }
 
     private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, HttpPageBufferClient.ClientCallback callback)

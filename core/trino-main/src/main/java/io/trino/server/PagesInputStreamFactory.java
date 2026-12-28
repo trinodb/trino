@@ -14,9 +14,7 @@
 package io.trino.server;
 
 import com.google.inject.Inject;
-import io.airlift.slice.OutputStreamSliceOutput;
 import io.airlift.slice.Slice;
-import io.airlift.slice.SliceOutput;
 import io.trino.FeaturesConfig;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 
@@ -24,15 +22,25 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.List;
 
 import static com.google.common.base.Throwables.getCausalChain;
 import static io.trino.execution.buffer.PagesSerdeUtil.NO_CHECKSUM;
 import static io.trino.execution.buffer.PagesSerdeUtil.calculateChecksum;
+import static java.nio.ByteOrder.LITTLE_ENDIAN;
 
 public class PagesInputStreamFactory
 {
     public static final int SERIALIZED_PAGES_MAGIC = 0xFEA4F001;
+
+    private static final int CHECKSUM_OFFSET = Integer.BYTES;
+    private static final int PAGES_COUNT_OFFSET = CHECKSUM_OFFSET + Long.BYTES;
+    private static final int RESPONSE_HEADER_SIZE = PAGES_COUNT_OFFSET + Integer.BYTES;
+
+    private static final VarHandle INT_HANDLE = MethodHandles.byteArrayViewVarHandle(int[].class, LITTLE_ENDIAN);
+    private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
 
     private final boolean dataIntegrityVerificationEnabled;
 
@@ -46,14 +54,16 @@ public class PagesInputStreamFactory
             throws IOException
     {
         try (stream) {
-            SliceOutput header = new OutputStreamSliceOutput(stream);
-            header.writeInt(SERIALIZED_PAGES_MAGIC);
-            header.writeLong(dataIntegrityVerificationEnabled ? calculateChecksum(serializedPages) : NO_CHECKSUM);
-            header.writeInt(serializedPages.size());
-            header.flush();
+            byte[] header = new byte[RESPONSE_HEADER_SIZE];
+            INT_HANDLE.set(header, 0, SERIALIZED_PAGES_MAGIC);
+            LONG_HANDLE.set(header, CHECKSUM_OFFSET, dataIntegrityVerificationEnabled ? calculateChecksum(serializedPages) : NO_CHECKSUM);
+            INT_HANDLE.set(header, PAGES_COUNT_OFFSET, serializedPages.size());
+            stream.write(header);
 
             for (Slice page : serializedPages) {
-                page.getInput().transferTo(stream);
+                if (page.length() > 0) {
+                    page.getBytes(0, stream, page.length());
+                }
             }
         }
         catch (IOException | UncheckedIOException e) {

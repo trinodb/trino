@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -31,6 +32,7 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.HttpPageBufferClient.ClientCallback;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.plugin.base.metrics.TDigestHistogram;
+import it.unimi.dsi.fastutil.objects.Object2LongOpenHashMap;
 import jakarta.annotation.Nullable;
 
 import java.io.Closeable;
@@ -48,6 +50,7 @@ import java.util.concurrent.locks.ReentrantLock;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Verify.verify;
 import static com.google.common.math.LongMath.saturatedMultiply;
 import static java.util.Objects.requireNonNull;
 
@@ -75,7 +78,9 @@ public class DirectExchangeClient
     @GuardedBy("this")
     private final Set<HttpPageBufferClient> queuedClients = new LinkedHashSet<>();
     @GuardedBy("this")
-    private final Set<HttpPageBufferClient> runningClients = new LinkedHashSet<>();
+    private final Object2LongOpenHashMap<HttpPageBufferClient> runningClients = createRunningClientsMap();
+    // Updates are guarded by "this"; volatile for lock-free backpressure checks in pollPage()
+    private volatile long reservedBytesForScheduledClients;
 
     private final Set<HttpPageBufferClient> completedClients = ConcurrentHashMap.newKeySet();
     private final DirectExchangeBuffer buffer;
@@ -238,12 +243,20 @@ public class DirectExchangeClient
 
         // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
         updateRetainedMemory();
-        scheduleRequestIfNecessary();
+        if (hasCapacityToSchedule()) {
+            scheduleRequestIfNecessary();
+        }
 
         // Return the page even if the client is closed.
         // A concurrent thread may have responded to the `isFinished` change
         // triggered by polling this page and may have closed the client.
         return page;
+    }
+
+    private boolean hasCapacityToSchedule()
+    {
+        long neededBytes = buffer.getRemainingCapacityInBytes();
+        return neededBytes > 0 && saturatedMultiply(neededBytes, concurrentRequestMultiplier) > reservedBytesForScheduledClients;
     }
 
     public boolean isFinished()
@@ -276,11 +289,7 @@ public class DirectExchangeClient
     @VisibleForTesting
     synchronized int scheduleRequestIfNecessary()
     {
-        if (queuedClients.isEmpty()) {
-            return 0;
-        }
-
-        if ((buffer.isFinished() || buffer.isFailed()) && completedClients.size() == allClients.size()) {
+        if (closed || queuedClients.isEmpty()) {
             return 0;
         }
 
@@ -289,10 +298,15 @@ public class DirectExchangeClient
             return 0;
         }
 
-        long reservedBytesForScheduledClients = runningClients.stream()
-                .mapToLong(HttpPageBufferClient::getAverageRequestSizeInBytes)
-                .sum();
         long maxBytesToRequest = saturatedMultiply(neededBytes, concurrentRequestMultiplier) - reservedBytesForScheduledClients;
+        if (maxBytesToRequest <= 0) {
+            return 0;
+        }
+
+        if ((buffer.isFinished() || buffer.isFailed()) && completedClients.size() == allClients.size()) {
+            return 0;
+        }
+
         long projectedBytesToBeRequested = 0;
         int clientCount = 0;
 
@@ -302,13 +316,14 @@ public class DirectExchangeClient
             if (projectedBytesToBeRequested >= maxBytesToRequest) {
                 break;
             }
-            projectedBytesToBeRequested += client.getAverageRequestSizeInBytes();
+            long averageRequestSize = client.getAverageRequestSizeInBytes();
+            projectedBytesToBeRequested += averageRequestSize;
 
             client.scheduleRequest();
 
             // Remove the client from the queuedClient's set.
             clientIterator.remove();
-            runningClients.add(client);
+            addRunningClient(client, averageRequestSize);
 
             clientCount++;
         }
@@ -328,15 +343,59 @@ public class DirectExchangeClient
     }
 
     @VisibleForTesting
-    Set<HttpPageBufferClient> getRunningClients()
+    synchronized Set<HttpPageBufferClient> getRunningClients()
     {
-        return runningClients;
+        return ImmutableSet.copyOf(runningClients.keySet());
+    }
+
+    @VisibleForTesting
+    synchronized void addRunningClient(HttpPageBufferClient client)
+    {
+        addRunningClient(client, client.getAverageRequestSizeInBytes());
+    }
+
+    @VisibleForTesting
+    synchronized long getReservedBytesForScheduledClients()
+    {
+        return reservedBytesForScheduledClients;
     }
 
     @VisibleForTesting
     Map<URI, HttpPageBufferClient> getAllClients()
     {
         return allClients;
+    }
+
+    @GuardedBy("this")
+    private void addRunningClient(HttpPageBufferClient client, long reservedBytes)
+    {
+        checkArgument(reservedBytes >= 0, "reservedBytes is negative: %s", reservedBytes);
+        long previous = runningClients.put(client, reservedBytes);
+        long updatedReservedBytes = reservedBytesForScheduledClients;
+        if (previous != -1L) {
+            updatedReservedBytes -= previous;
+        }
+        updatedReservedBytes += reservedBytes;
+        verify(updatedReservedBytes >= 0, "reservedBytesForScheduledClients is negative: %s", updatedReservedBytes);
+        reservedBytesForScheduledClients = updatedReservedBytes;
+    }
+
+    @GuardedBy("this")
+    private void removeRunningClient(HttpPageBufferClient client)
+    {
+        long previous = runningClients.removeLong(client);
+        if (previous != -1L) {
+            long updatedReservedBytes = reservedBytesForScheduledClients - previous;
+            verify(updatedReservedBytes >= 0, "reservedBytesForScheduledClients is negative: %s", updatedReservedBytes);
+            reservedBytesForScheduledClients = updatedReservedBytes;
+        }
+    }
+
+    private static Object2LongOpenHashMap<HttpPageBufferClient> createRunningClientsMap()
+    {
+        Object2LongOpenHashMap<HttpPageBufferClient> runningClients = new Object2LongOpenHashMap<>();
+        runningClients.defaultReturnValue(-1L);
+        return runningClients;
     }
 
     private boolean addPages(HttpPageBufferClient client, List<Slice> pages)
@@ -405,7 +464,7 @@ public class DirectExchangeClient
         requestDuration.add(client.getLastRequestDurationMillis());
         if (!completedClients.contains(client) && !queuedClients.contains(client)) {
             queuedClients.add(client);
-            runningClients.remove(client);
+            removeRunningClient(client);
         }
         scheduleRequestIfNecessary();
     }
@@ -414,7 +473,7 @@ public class DirectExchangeClient
     {
         requireNonNull(client, "client is null");
         if (completedClients.add(client)) {
-            runningClients.remove(client);
+            removeRunningClient(client);
             buffer.taskFinished(client.getRemoteTaskId());
         }
         scheduleRequestIfNecessary();
@@ -424,7 +483,7 @@ public class DirectExchangeClient
     {
         requireNonNull(client, "client is null");
         if (completedClients.add(client)) {
-            runningClients.remove(client);
+            removeRunningClient(client);
             buffer.taskFailed(client.getRemoteTaskId(), cause);
             scheduledExecutor.execute(() -> taskFailureListener.onTaskFailed(client.getRemoteTaskId(), cause));
             closeQuietly(client);
