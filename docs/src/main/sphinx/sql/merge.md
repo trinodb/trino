@@ -42,7 +42,7 @@ Additional conditions can narrow down the affected rows.
 
 For each source row, the `WHEN` clauses are processed in order. Only the first
 matching `WHEN` clause is executed and subsequent clauses are ignored. The query
-fails if a single target table row matches more than one source row.
+fails if more than one source row updates or deletes the same target table row.
 
 In `WHEN` clauses with `UPDATE` operations, the column value expressions
 can depend on any field of the target or the source. In the `NOT MATCHED`

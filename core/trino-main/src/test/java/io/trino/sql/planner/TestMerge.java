@@ -31,8 +31,8 @@ import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
-import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
@@ -54,6 +54,7 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.planner.OptimizerConfig.JoinDistributionType.PARTITIONED;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.assignUniqueId;
@@ -123,15 +124,15 @@ public class TestMerge
                 anyTree(
                         filter(
                                 new Case(
-                                        ImmutableList.of(new WhenClause(new Call(NOT, ImmutableList.of(new Reference(BOOLEAN, "is_distinct"))), new Cast(new Call(FAIL, ImmutableList.of(new Constant(INTEGER, (long) MERGE_TARGET_ROW_MULTIPLE_MATCHES.toErrorCode().getCode()), new Constant(VARCHAR, utf8Slice("One MERGE target table row matched more than one source row")))), BOOLEAN))),
+                                        ImmutableList.of(new WhenClause(new Logical(AND, ImmutableList.of(new Call(NOT, ImmutableList.of(new Reference(BOOLEAN, "is_distinct"))), new Call(NOT, ImmutableList.of(new Reference(BOOLEAN, "unchanged"))))), new Cast(new Call(FAIL, ImmutableList.of(new Constant(INTEGER, (long) MERGE_TARGET_ROW_MULTIPLE_MATCHES.toErrorCode().getCode()), new Constant(VARCHAR, utf8Slice("One MERGE target table row matched more than one source row")))), BOOLEAN))),
                                         TRUE),
-                                markDistinct("is_distinct", ImmutableList.of("unique_id", "case_number"),
+                                markDistinct("is_distinct", ImmutableList.of("unique_id", "unchanged"),
                                         anyTree(
                                                 project(ImmutableMap.of(
                                                                 "unique_id", expression(new Coalesce(ImmutableList.of(new Reference(BIGINT, "target_unique_id"), new Reference(BIGINT, "source_unique_id")))),
                                                                 "field", expression(new Reference(BIGINT, "field")),
                                                                 "merge_row", expression(new Reference(ROW_TYPE, "merge_row")),
-                                                                "case_number", expression(new FieldReference(new Reference(ROW_TYPE, "merge_row"), 4))),
+                                                                "unchanged", expression(new IsNull(new Reference(ROW_TYPE, "merge_row")))),
                                                         project(ImmutableMap.of(
                                                                         "field", expression(new Reference(BIGINT, "field")),
                                                                         "merge_row", expression(new Case(

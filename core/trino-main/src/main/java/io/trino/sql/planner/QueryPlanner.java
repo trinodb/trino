@@ -51,7 +51,6 @@ import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.ir.FieldReference;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
@@ -86,6 +85,7 @@ import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.tree.CallArgument;
 import io.trino.sql.tree.Delete;
 import io.trino.sql.tree.FetchFirst;
+import io.trino.sql.tree.FieldReference;
 import io.trino.sql.tree.FrameBound;
 import io.trino.sql.tree.FunctionCall;
 import io.trino.sql.tree.FunctionCall.NullTreatment;
@@ -731,7 +731,7 @@ class QueryPlanner
             builder = filter(builder, node.getWhere().get(), node);
         }
 
-        io.trino.sql.tree.FieldReference reference = analysis.getRowIdField(table);
+        FieldReference reference = analysis.getRowIdField(table);
         Symbol rowIdSymbol = builder.translate(reference);
         List<Symbol> outputs = ImmutableList.of(
                 symbolAllocator.newSymbol("partialrows", BIGINT),
@@ -877,7 +877,7 @@ class QueryPlanner
             }
         }
 
-        io.trino.sql.tree.FieldReference rowIdReference = analysis.getRowIdField(mergeAnalysis.getTargetTable());
+        FieldReference rowIdReference = analysis.getRowIdField(mergeAnalysis.getTargetTable());
         assignments.putIdentity(relationPlan.getFieldMappings().get(rowIdReference.getFieldIndex()));
 
         // Add the "present" field
@@ -1000,7 +1000,7 @@ class QueryPlanner
 
         PlanBuilder subPlan = newPlanBuilder(joinPlan, analysis, lambdaDeclarationToSymbolMap, session, plannerContext, symbolAllocator);
 
-        io.trino.sql.tree.FieldReference rowIdReference = analysis.getRowIdField(mergeAnalysis.getTargetTable());
+        FieldReference rowIdReference = analysis.getRowIdField(mergeAnalysis.getTargetTable());
         Symbol rowIdSymbol = planWithPresentColumn.getFieldMappings().get(rowIdReference.getFieldIndex());
 
         // Build the SearchedCaseExpression that creates the project merge_row
@@ -1067,7 +1067,7 @@ class QueryPlanner
             // Add the operation number
             rowBuilder.add(new Constant(TINYINT, (long) getMergeCaseOperationNumber(mergeCase)));
 
-            // Add the merge case number, needed by MarkDistinct
+            // Add the merge case number, used by the merge sink
             rowBuilder.add(new Constant(INTEGER, (long) caseNumber));
 
             Expression condition = presentColumn.toSymbolReference();
@@ -1110,7 +1110,7 @@ class QueryPlanner
                         null));
 
         Symbol mergeRowSymbol = symbolAllocator.newSymbol("merge_row", mergeAnalysis.getMergeRowType());
-        Symbol caseNumberSymbol = symbolAllocator.newSymbol("case_number", INTEGER);
+        Symbol unchangedSymbol = symbolAllocator.newSymbol("unchanged", BOOLEAN);
 
         // Project the partition symbols, the merge_row, the rowId, and the unique_id symbol
         Assignments.Builder projectionAssignmentsBuilder = Assignments.builder();
@@ -1136,23 +1136,26 @@ class QueryPlanner
                 subPlan.getRoot(),
                 projectionAssignmentsBuilder.build());
 
-        // Now add a column for the case_number, gotten from the merge_row
+        // Now add a column which is true if no merge case applies to the row, so the row does not change the target table
         ProjectNode project = new ProjectNode(
                 idAllocator.getNextId(),
                 subPlanProject,
                 Assignments.builder()
                         .putIdentities(subPlanProject.getOutputSymbols())
-                        .put(caseNumberSymbol, new FieldReference(mergeRowSymbol.toSymbolReference(), mergeAnalysis.getMergeRowType().getFields().size() - 1))
+                        .put(unchangedSymbol, new IsNull(mergeRowSymbol.toSymbolReference()))
                         .build());
 
-        // Mark distinct combinations of the unique_id value and the case_number
+        // Mark distinct combinations of the unique_id value and the unchanged flag, so rows
+        // that do not change the target table row cannot make a row that does look like a duplicate
         Symbol isDistinctSymbol = symbolAllocator.newSymbol("is_distinct", BOOLEAN);
-        MarkDistinctNode markDistinctNode = new MarkDistinctNode(idAllocator.getNextId(), project, isDistinctSymbol, ImmutableList.of(uniqueIdSymbol, caseNumberSymbol));
+        MarkDistinctNode markDistinctNode = new MarkDistinctNode(idAllocator.getNextId(), project, isDistinctSymbol, ImmutableList.of(uniqueIdSymbol, unchangedSymbol));
 
         // The unique_id which originates from either the source or target table will not be null
-        // Raise an error if the unique_id/case_number combination was not distinct
+        // Raise an error if two source rows change the same target table row, whichever merge cases they match
         Expression filter = ifExpression(
-                not(metadata, getCharVarcharCoercion(session), isDistinctSymbol.toSymbolReference()),
+                and(
+                        not(metadata, getCharVarcharCoercion(session), isDistinctSymbol.toSymbolReference()),
+                        not(metadata, getCharVarcharCoercion(session), unchangedSymbol.toSymbolReference())),
                 new Cast(
                         failFunction(metadata, getCharVarcharCoercion(session), MERGE_TARGET_ROW_MULTIPLE_MATCHES, "One MERGE target table row matched more than one source row"),
                         BOOLEAN),

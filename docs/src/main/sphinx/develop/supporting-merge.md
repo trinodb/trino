@@ -129,8 +129,8 @@ SELECT
 ```
 
 The Trino engine executes the `RIGHT JOIN` and `CASE` expression,
-and ensures that no target table row matches more than one source expression
-row, and ultimately creates a sequence of pages to be routed to the node that
+and ensures that no target table row is updated or deleted by more than one
+source expression row, and ultimately creates a sequence of pages to be routed to the node that
 runs the `ConnectorMergeSink.storeMergedRows(...)` method.
 
 Like `DELETE` and `UPDATE`, `MERGE` target table rows are identified by
@@ -254,17 +254,18 @@ the page it returns.
 
 ## Detecting duplicate matching target rows
 
-The SQL `MERGE` specification requires that in each `MERGE` case,
-a single target table row must match at most one source row, after
-applying the `MERGE` case condition expression. The first step
-toward finding these error is done by labeling each row in the target
-table with a unique id, using an `AssignUniqueId` node above the
-target table scan. The projected results from the `RIGHT JOIN`
-have these unique ids for matched target table rows as well as
-the `WHEN` clause number. A `MarkDistinct` node adds an
+A `MERGE` fails if more than one source row updates or deletes the
+same target table row, whichever `WHEN` clauses those source rows
+match. Source rows that match a target table row but no `WHEN` clause
+do not change it, and are ignored. The first step toward finding these
+errors is done by labeling each row in the target table with a unique
+id, using an `AssignUniqueId` node above the target table scan. The
+projected results from the `RIGHT JOIN` have these unique ids for
+matched target table rows, and an `unchanged` column which is true
+if no `WHEN` clause applies to the row. A `MarkDistinct` node adds an
 `is_distinct` column which is true if no other row has the same
-unique id and `WHEN` clause number, and false otherwise. If
-any row has `is_distinct` equal to false, a
+unique id and `unchanged` value, and false otherwise. If any row
+that changes the target table has `is_distinct` equal to false, a
 `MERGE_TARGET_ROW_MULTIPLE_MATCHES` exception is raised and
 the `MERGE` operation fails.
 
