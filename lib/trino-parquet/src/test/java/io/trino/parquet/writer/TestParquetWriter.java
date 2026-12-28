@@ -1495,7 +1495,7 @@ public class TestParquetWriter
     }
 
     @ParameterizedTest
-    @EnumSource(value = CompressionCodec.class, names = {"UNCOMPRESSED", "GZIP", "SNAPPY", "ZSTD", "LZ4"})
+    @EnumSource(value = CompressionCodec.class, names = {"UNCOMPRESSED", "GZIP", "SNAPPY", "ZSTD", "LZ4", "LZ4_RAW"})
     public void testWidePagesCompressedThroughSharedBuffers(CompressionCodec codec)
             throws IOException
     {
@@ -1615,7 +1615,7 @@ public class TestParquetWriter
         Compressor compressor = switch (codec) {
             case SNAPPY -> SnappyCompressor.create();
             case ZSTD -> ZstdCompressor.create();
-            case LZ4 -> Lz4Compressor.create();
+            case LZ4, LZ4_RAW -> Lz4Compressor.create();
             default -> throw new IllegalArgumentException("Unexpected codec: " + codec);
         };
         byte[] output = new byte[compressor.maxCompressedLength(uncompressed.length())];

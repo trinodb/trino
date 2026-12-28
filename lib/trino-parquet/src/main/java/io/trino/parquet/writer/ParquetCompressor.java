@@ -44,12 +44,12 @@ interface ParquetCompressor
             case GZIP -> new GzipCompressor();
             case SNAPPY -> new AirLiftCompressor(SnappyCompressor.create());
             case ZSTD -> new AirLiftCompressor(ZstdCompressor.create());
+            // Writes raw LZ4 blocks without the Hadoop framing that LZ4 readers expect, including ours
             case LZ4 -> new AirLiftCompressor(Lz4Compressor.create());
+            case LZ4_RAW -> new AirLiftCompressor(Lz4Compressor.create());
             case UNCOMPRESSED -> null;
-            case LZO, LZ4_RAW, BROTLI -> {
-                // TODO Support LZO and LZ4_RAW compression
-                // Note: LZ4 compression scheme has been deprecated by parquet-format in favor of LZ4_RAW
-                // When using airlift LZO or LZ4 compressor, decompressing page in reader throws exception.
+            case LZO, BROTLI -> {
+                // TODO Support LZO compression
                 throw new RuntimeException("Unsupported codec: " + codec);
             }
         };
