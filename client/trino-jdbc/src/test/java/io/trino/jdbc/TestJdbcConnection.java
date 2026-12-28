@@ -516,10 +516,16 @@ public class TestJdbcConnection
             throws SQLException
     {
         try (Connection connection = createConnection("path=test.default");
-                Statement statement = connection.createStatement();
-                ResultSet rs = statement.executeQuery("SELECT CURRENT_PATH")) {
-            assertThat(rs.next()).isTrue();
-            assertThat(rs.getString(1)).isEqualTo("test.default");
+                Statement statement = connection.createStatement()) {
+            assertThat(currentPath(statement)).isEqualTo("test.default");
+
+            // a statement that does not set the path keeps it
+            statement.execute("SET SESSION query_max_run_time = '1h'");
+            assertThat(currentPath(statement)).isEqualTo("test.default");
+
+            statement.execute("SET PATH blackhole.default");
+            statement.execute("SET SESSION query_max_run_time = '2h'");
+            assertThat(currentPath(statement)).isEqualTo("blackhole.default");
         }
     }
 
@@ -862,6 +868,15 @@ public class TestJdbcConnection
             }
         }
         return set.build();
+    }
+
+    private static String currentPath(Statement statement)
+            throws SQLException
+    {
+        try (ResultSet rs = statement.executeQuery("SELECT CURRENT_PATH")) {
+            assertThat(rs.next()).isTrue();
+            return rs.getString(1);
+        }
     }
 
     private static Set<String> listSession(Connection connection)

@@ -547,7 +547,11 @@ class StatementClientV1
     {
         setCatalog.set(headers.get(TRINO_HEADERS.responseSetCatalog()));
         setSchema.set(headers.get(TRINO_HEADERS.responseSetSchema()));
-        setPath.set(safeSplitToList(headers.get(TRINO_HEADERS.responseSetPath())));
+        String setPath = headers.get(TRINO_HEADERS.responseSetPath());
+        if (setPath != null) {
+            this.setPath.set(safeSplitToList(setPath));
+        }
+
         String setAuthorizationUser = headers.get(TRINO_HEADERS.responseSetAuthorizationUser());
         if (setAuthorizationUser != null) {
             this.setAuthorizationUser.set(setAuthorizationUser);
@@ -613,7 +617,7 @@ class StatementClientV1
 
     private List<String> safeSplitToList(String value)
     {
-        if (value == null || value.isEmpty()) {
+        if (value.isEmpty()) {
             return ImmutableList.of();
         }
         return Splitter.on(',').trimResults().splitToList(value);
