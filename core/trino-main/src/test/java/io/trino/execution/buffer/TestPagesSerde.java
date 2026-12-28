@@ -915,7 +915,6 @@ public class TestPagesSerde
 
         // page with one value
         BIGINT.writeLong(builder, 123);
-        pageSize = 35; // Now we have moved to the normal block implementation so the page size overhead is 35
         page = new Page(builder.build());
         int firstValueSize = serializedSize(ImmutableList.of(BIGINT), page) - pageSize;
         assertThat(firstValueSize).isEqualTo(8); // value size + value overhead
@@ -939,7 +938,6 @@ public class TestPagesSerde
 
         // page with one value
         VARCHAR.writeString(builder, "alice");
-        pageSize = 43; // Now we have moved to the normal block implementation so the page size overhead is 43
         page = new Page(builder.build());
         int firstValueSize = serializedSize(ImmutableList.of(VARCHAR), page) - pageSize;
         assertThat(firstValueSize).isEqualTo(4 + 5); // ending offset + nonNullsCount + "alice"

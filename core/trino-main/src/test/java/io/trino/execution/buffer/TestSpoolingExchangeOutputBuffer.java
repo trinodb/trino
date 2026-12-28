@@ -316,7 +316,7 @@ public class TestSpoolingExchangeOutputBuffer
 
         outputBuffer.abort();
         assertThat(outputBuffer.getState()).isEqualTo(ABORTED);
-        // the buffer is flushing, this page is expected to be rejected
+        // the buffer is aborted, this page is expected to be rejected
         outputBuffer.enqueue(0, ImmutableList.of(createPage("page4")));
         assertThat(exchangeSink.getDataBuffer()).isEqualTo(expectedDataBufferState);
 
