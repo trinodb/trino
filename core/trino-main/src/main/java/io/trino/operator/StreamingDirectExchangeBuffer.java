@@ -97,13 +97,14 @@ public class StreamingDirectExchangeBuffer
     }
 
     @Override
-    public synchronized void addTask(TaskId taskId)
+    public synchronized boolean addTask(TaskId taskId)
     {
         if (closed) {
-            return;
+            return false;
         }
         checkState(!noMoreTasks, "no more tasks are expected");
         activeTasks.add(taskId);
+        return false;
     }
 
     @Override
