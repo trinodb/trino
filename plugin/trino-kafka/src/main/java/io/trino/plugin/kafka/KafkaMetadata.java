@@ -14,6 +14,7 @@
 package io.trino.plugin.kafka;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.slice.Slice;
 import io.trino.decoder.dummy.DummyRowDecoder;
@@ -33,13 +34,11 @@ import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.SchemaTableName;
-import io.trino.spi.connector.SchemaTablePrefix;
 import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.statistics.ComputedStatistics;
 
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
@@ -108,9 +107,7 @@ public class KafkaMetadata
                         kafkaTopicDescription.message().flatMap(KafkaTopicFieldGroup::dataSchema),
                         kafkaTopicDescription.key().flatMap(KafkaTopicFieldGroup::subject),
                         kafkaTopicDescription.message().flatMap(KafkaTopicFieldGroup::subject),
-                        getColumnHandles(session, schemaTableName).values().stream()
-                                .map(KafkaColumnHandle.class::cast)
-                                .collect(toImmutableList()),
+                        ImmutableList.copyOf(getColumnHandles(schemaTableName, kafkaTopicDescription).values()),
                         TupleDomain.all()))
                 .orElse(null);
     }
@@ -137,13 +134,12 @@ public class KafkaMetadata
     @Override
     public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        return getColumnHandles(session, ((KafkaTableHandle) tableHandle).schemaTableName());
+        return ((KafkaTableHandle) tableHandle).columns().stream()
+                .collect(toImmutableMap(KafkaColumnHandle::getName, identity()));
     }
 
-    private Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, SchemaTableName schemaTableName)
+    private Map<String, KafkaColumnHandle> getColumnHandles(SchemaTableName schemaTableName, KafkaTopicDescription kafkaTopicDescription)
     {
-        KafkaTopicDescription kafkaTopicDescription = getRequiredTopicDescription(session, schemaTableName);
-
         Stream<KafkaColumnHandle> keyColumnHandles = kafkaTopicDescription.key().stream()
                 .map(KafkaTopicFieldGroup::fields)
                 .flatMap(Collection::stream)
@@ -180,29 +176,17 @@ public class KafkaMetadata
             Optional<String> schemaName,
             UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        SchemaTablePrefix prefix = schemaName.map(SchemaTablePrefix::new)
-                .orElseGet(SchemaTablePrefix::new);
-
-        List<SchemaTableName> tableNames;
-        if (prefix.getTable().isEmpty()) {
-            tableNames = listTables(session, prefix.getSchema());
-        }
-        else {
-            tableNames = ImmutableList.of(prefix.toSchemaTableName());
-        }
-
-        Map<SchemaTableName, RelationColumnsMetadata> relationColumns = new HashMap<>();
-        for (SchemaTableName tableName : tableNames) {
+        Set<SchemaTableName> tables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
+        ImmutableList.Builder<RelationColumnsMetadata> relationColumns = ImmutableList.builder();
+        for (SchemaTableName tableName : tables) {
             try {
-                relationColumns.put(tableName, RelationColumnsMetadata.forTable(tableName, getTableMetadata(session, tableName).getColumns()));
+                relationColumns.add(RelationColumnsMetadata.forTable(tableName, getTableMetadata(session, tableName).getColumns()));
             }
             catch (TableNotFoundException e) {
-                // information_schema table or a system table
+                // table disappeared during listing operation
             }
         }
-        return relationFilter.apply(relationColumns.keySet()).stream()
-                .map(relationColumns::get)
-                .iterator();
+        return relationColumns.build().iterator();
     }
 
     @Override
