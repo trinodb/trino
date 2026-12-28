@@ -195,7 +195,6 @@ import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
@@ -812,21 +811,6 @@ public class IcebergMetadata
         return tableHandleForCurrentSnapshot(session, tableName, table);
     }
 
-    // TODO: Remove when Iceberg v3 is fully supported
-    private static void validateTableForTrino(BaseTable table, OptionalLong tableSnapshotId)
-    {
-        Snapshot snapshot = tableSnapshotId.isPresent() ? table.snapshot(tableSnapshotId.orElseThrow()) : table.currentSnapshot();
-        if (snapshot == null) {
-            // empty table, nothing to validate
-            return;
-        }
-
-        TableMetadata metadata = table.operations().current();
-        if (metadata.formatVersion() < 3) {
-            return;
-        }
-    }
-
     private IcebergTableHandle tableHandleForCurrentSnapshot(ConnectorSession session, SchemaTableName tableName, BaseTable table)
     {
         return tableHandleForSnapshot(
@@ -846,7 +830,6 @@ public class IcebergMetadata
             Schema tableSchema,
             Optional<PartitionSpec> partitionSpec)
     {
-        validateTableForTrino(table, tableSnapshotId);
         Map<String, String> tableProperties = table.properties();
         return new IcebergTableHandle(
                 tableName.getSchemaName(),
@@ -2003,7 +1986,6 @@ public class IcebergMetadata
         BaseTable icebergTable = (BaseTable) catalog.loadTable(session, table.getSchemaTableName());
 
         validateNotModifyingOldSnapshot(table, icebergTable);
-        validateTableForTrino(icebergTable, getCurrentSnapshotId(icebergTable));
         validateNotEncryptedForWrite(icebergTable);
         validateNoUnknownTypeForWrite(icebergTable);
         setWriteTable(icebergTable);
