@@ -20,6 +20,7 @@ import java.math.BigInteger;
 import java.math.RoundingMode;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
 import static io.trino.spi.type.Int128Math.add;
 import static io.trino.spi.type.Int128Math.compareAbsolute;
@@ -457,6 +458,20 @@ final class TestInt128Math
 
         // remainder in [2^127, 2^128) overflows signed Int128
         assertDivideAllSigns("20000000000000000000000000000000000000", 1, "30000000000000000000000000000000000000", 1);
+        assertDivideAllSigns(Int128.valueOf(TWO.pow(124)), 1, Int128.valueOf(TWO.pow(125)), 1);
+        // remainder is 2^127 + 2 (high == Long.MIN_VALUE, low != 0), overflowing signed Int128
+        assertDivideAllSigns("17014118346046923173168730371588410573", 1, "10000000000000000000000000000000000000", 2);
+        // remainder at signed Int128 boundaries and overflowing 128-bit unsigned
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.valueOf("10000000000000000000000000000000000000"), 2);
+        Int128 twoTo126 = Int128.valueOf(TWO.pow(126));
+        assertDivideAllSigns(twoTo126, 1, twoTo126, 2);
+
+        // quotient exceeds 128 bits, remainder fits
+        assertDivideAllSigns("10000000000000000000000000000000000000", 2, "1", 0);
+        assertDivideAllSigns("20000000000000000000000000000000000000", 2, "3", 0);
+        // maximum SQL decimal scale factor (38) where quotient is ~250 bits
+        assertDivideAllSigns("10000000000000000000000000000000000000", 38, "3", 0);
+        assertDivideAllSigns(MAX_DECIMAL, 38, Int128.ONE, 0);
 
         assertThatThrownBy(() -> divideRoundUp(0, 1, 0, 0, 0, 1))
                 .isInstanceOf(ArithmeticException.class)
@@ -839,10 +854,10 @@ final class TestInt128Math
         BigInteger expectedQuotient = new BigDecimal(rescaledDividend).divide(new BigDecimal(rescaledDivisor), RoundingMode.HALF_UP).toBigIntegerExact();
         BigInteger expectedRemainder = rescaledDividend.remainder(rescaledDivisor);
 
-        boolean quotientOverflowIsExpected = expectedQuotient.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) > 0;
-        // remainder() uses dividePositives(), which also overflows when the unsigned truncated quotient exceeds 128 bits
-        boolean remainderOverflowIsExpected = expectedRemainder.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) > 0
-                || rescaledDividend.divide(rescaledDivisor).abs().bitLength() > 128;
+        boolean quotientOverflowIsExpected = dividendRescaleFactor >= MAX_PRECISION
+                || divisorRescaleFactor >= MAX_PRECISION
+                || expectedQuotient.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) > 0;
+        boolean remainderOverflowIsExpected = !fitsInInt128(expectedRemainder);
 
         String expression = "%s / %s ([%s * 10^%d] / [%s * 10^%d])".formatted(
                 rescaledDividend,
@@ -861,7 +876,8 @@ final class TestInt128Math
                     divisor.getLow(),
                     divisorRescaleFactor))
                     .as("quotient of %s", expression)
-                    .isInstanceOf(ArithmeticException.class);
+                    .isInstanceOf(ArithmeticException.class)
+                    .hasMessage("Overflow");
         }
         else {
             Int128 quotient = divideRoundUp(
@@ -885,7 +901,8 @@ final class TestInt128Math
                     divisor.getLow(),
                     divisorRescaleFactor))
                     .as("remainder of %s", expression)
-                    .isInstanceOf(ArithmeticException.class);
+                    .isInstanceOf(ArithmeticException.class)
+                    .hasMessage("Overflow");
         }
         else {
             Int128 remainder = remainder(
@@ -899,6 +916,12 @@ final class TestInt128Math
                     .as("remainder of %s", expression)
                     .isEqualTo(expectedRemainder);
         }
+    }
+
+    private static boolean fitsInInt128(BigInteger value)
+    {
+        return value.compareTo(Int128.MIN_VALUE.toBigInteger()) >= 0
+                && value.compareTo(Int128.MAX_VALUE.toBigInteger()) <= 0;
     }
 
     private static boolean isShort(BigInteger value)

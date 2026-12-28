@@ -123,16 +123,13 @@ public class TestTryFunction
                 .binding("a", "-9223372036854775807 - 1"))
                 .isNull(BIGINT);
 
-        // Division or modulo by a non-zero constant that overflows
+        // Division by a non-zero constant that overflows
         assertThat(assertions.expression("try(a / -1)")
                 .binding("a", "INTEGER '-2147483648'"))
                 .isNull(INTEGER);
         assertThat(assertions.expression("try(a / DECIMAL '0.1')")
                 .binding("a", "DECIMAL '99999999999999999999999999999999999999'"))
                 .isNull(createDecimalType(38, 6));
-        assertThat(assertions.expression("try(a % DECIMAL '0.01')")
-                .binding("a", "DECIMAL '99999999999999999999999999999999999999'"))
-                .isNull(createDecimalType(2, 2));
 
         // Unlike DOUBLE / DOUBLE, an interval divided by a zero DOUBLE fails
         assertThat(assertions.expression("try(a / 0e0)")

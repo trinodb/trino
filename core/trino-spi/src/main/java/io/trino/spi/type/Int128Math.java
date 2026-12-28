@@ -962,7 +962,6 @@ public final class Int128Math
 
     public static Int128 remainder(long dividendHigh, long dividendLow, int dividendScaleFactor, long divisorHigh, long divisorLow, int divisorScaleFactor)
     {
-        long[] quotient = new long[2];
         long[] remainder = new long[2];
 
         boolean dividendIsNegative = dividendHigh < 0;
@@ -984,21 +983,32 @@ public final class Int128Math
             divisorHigh = tmpHigh;
         }
 
-        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, remainder);
+        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, null, remainder);
 
-        // The remainder is unsigned, so a set high bit means it does not fit in a signed value.
-        if (remainder[0] < 0) {
-            throw overflowException();
-        }
+        checkUnsignedMagnitudeFitsSigned(remainder[0], remainder[1], dividendIsNegative);
 
         if (dividendIsNegative) {
-            // negateExact not needed since all positive values can be negated without overflow
             negate(remainder, 0);
         }
 
         return Int128.valueOf(remainder);
     }
 
+    /**
+     * Checks that an unsigned 128-bit magnitude fits in signed {@link Int128} once the sign is applied.
+     * Unsigned {@code 2^127} ({@code Long.MIN_VALUE}, 0) fits only when negative, where it negates to {@link Int128#MIN_VALUE}.
+     */
+    private static void checkUnsignedMagnitudeFitsSigned(long high, long low, boolean negative)
+    {
+        if (high < 0 && (!negative || high != Long.MIN_VALUE || low != 0)) {
+            throw overflowException();
+        }
+    }
+
+    /**
+     * Divides unsigned {@code dividend * 10^dividendScaleFactor} by unsigned {@code divisor * 10^divisorScaleFactor}.
+     * When {@code quotient} is {@code null}, the quotient is neither packed nor checked for 128-bit overflow.
+     */
     private static void dividePositives(long dividendHigh, long dividendLow, int dividendScaleFactor, long divisorHigh, long divisorLow, int divisorScaleFactor, long[] quotient, long[] remainder)
     {
         if (divisorHigh == 0 && divisorLow == 0) {
@@ -1031,7 +1041,9 @@ public final class Int128Math
         int[] multiPrecisionQuotient = new int[NUMBER_OF_INTS * 2];
         divideUnsignedMultiPrecision(dividend, divisor, multiPrecisionQuotient);
 
-        pack(multiPrecisionQuotient, quotient);
+        if (quotient != null) {
+            pack(multiPrecisionQuotient, quotient);
+        }
         pack(dividend, remainder);
     }
 
