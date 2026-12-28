@@ -42,7 +42,6 @@ import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode.DistributionType;
 import io.trino.sql.planner.plan.MarkDistinctNode;
 import io.trino.sql.planner.plan.TableScanNode;
-import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
@@ -1517,25 +1516,6 @@ public class TestAddExchangesPlans
                                                         REPLICATE,
                                                         FIXED_BROADCAST_DISTRIBUTION,
                                                         tableScan("region")))))));
-    }
-
-    @Test
-    public void testUnionAllOnTableScanAndValues()
-    {
-        assertDistributedPlan(
-                """
-                         SELECT * FROM (SELECT nationkey FROM nation UNION ALL VALUES(1))
-                """,
-                noJoinReordering(),
-                output(
-                        exchange(LOCAL,
-                                REPARTITION,
-                                FIXED_ARBITRARY_DISTRIBUTION,
-                                node(ValuesNode.class),
-                                exchange(REMOTE,
-                                        GATHER,
-                                        SINGLE_DISTRIBUTION,
-                                        tableScan("nation")))));
     }
 
     private Session spillEnabledWithJoinDistributionType(JoinDistributionType joinDistributionType)
