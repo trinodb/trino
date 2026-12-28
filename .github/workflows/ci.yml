@@ -114,7 +114,12 @@ jobs:
               - 'mvnw'
               - '**/pom.xml'
               - 'core/trino-server-core/src/main/provisio/trino-core.xml'
-              - '.github/**'
+              # .github files used by mvnd-build and the setup action
+              - '.github/workflows/ci.yml'
+              - '.github/actions/setup/**'
+              - '.github/bin/retry'
+              - '.github/problem-matcher.json'
+              - '.github/bin/cancel-merge-queue-workflow.sh'
 
   maven-checks:
     permissions:
