@@ -49,6 +49,8 @@ import io.trino.spi.HostAddress;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
@@ -66,6 +68,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
 import org.bson.Document;
+import org.bson.conversions.Bson;
 import org.bson.types.Binary;
 import org.bson.types.Decimal128;
 import org.bson.types.ObjectId;
@@ -80,12 +83,15 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ExecutionException;
+import java.util.function.UnaryOperator;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -94,6 +100,9 @@ import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.mongodb.client.model.Projections.excludeId;
+import static com.mongodb.client.model.Projections.fields;
+import static com.mongodb.client.model.Projections.include;
 import static io.trino.plugin.mongodb.MongoErrorCode.MONGODB_CLUSTER_ERROR;
 import static io.trino.plugin.mongodb.MongoNetworkErrorTranslator.translateNetworkErrors;
 import static io.trino.plugin.mongodb.ObjectIdType.OBJECT_ID;
@@ -260,6 +269,165 @@ public class MongoSession
         return builder.build().stream()
                 .map(name -> name.toLowerCase(ENGLISH))
                 .collect(toImmutableSet());
+    }
+
+    public List<RelationColumnsMetadata> listRelationColumns(Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        try {
+            return doListRelationColumns(schemaName, relationFilter);
+        }
+        catch (MongoCommandException e) {
+            throw new TrinoException(MONGODB_CLUSTER_ERROR, e);
+        }
+    }
+
+    private List<RelationColumnsMetadata> doListRelationColumns(Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<String, SchemaTableMetadata> schemas = loadSchemaTableMetadata(
+                schemaName,
+                fields(include(TABLE_NAME_KEY, FIELDS_KEY), excludeId()));
+        Set<SchemaTableName> allowedTables = relationFilter.apply(collectCandidateTables(schemas));
+
+        ImmutableList.Builder<RelationColumnsMetadata> relationColumns = ImmutableList.builder();
+        for (SchemaTableName tableName : allowedTables) {
+            SchemaTableMetadata schemaMetadata = schemas.get(tableName.getSchemaName());
+            if (schemaMetadata == null) {
+                continue;
+            }
+            String remoteTableName = schemaMetadata.resolveRemoteTableName(tableName.getTableName());
+            Document tableMeta = schemaMetadata.schemaDocuments().get(remoteTableName);
+            if (tableMeta != null) {
+                relationColumns.add(RelationColumnsMetadata.forTable(tableName, buildColumnMetadata(tableMeta)));
+                continue;
+            }
+            if (!schemaMetadata.collectionNames().contains(remoteTableName)) {
+                continue;
+            }
+            try {
+                Document introspected = getTableMetadata(schemaMetadata.remoteSchemaName(), remoteTableName);
+                relationColumns.add(RelationColumnsMetadata.forTable(tableName, buildColumnMetadata(introspected)));
+            }
+            catch (TableNotFoundException _) {
+                // table disappeared during listing operation
+            }
+        }
+        return relationColumns.build();
+    }
+
+    public List<RelationCommentMetadata> listRelationComments(Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        try {
+            return doListRelationComments(schemaName, relationFilter);
+        }
+        catch (MongoCommandException e) {
+            throw new TrinoException(MONGODB_CLUSTER_ERROR, e);
+        }
+    }
+
+    private List<RelationCommentMetadata> doListRelationComments(Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<String, SchemaTableMetadata> schemas = loadSchemaTableMetadata(
+                schemaName,
+                fields(include(TABLE_NAME_KEY, COMMENT_KEY), excludeId()));
+        Set<SchemaTableName> allowedTables = relationFilter.apply(collectCandidateTables(schemas));
+
+        ImmutableList.Builder<RelationCommentMetadata> relationComments = ImmutableList.builder();
+        for (SchemaTableName tableName : allowedTables) {
+            SchemaTableMetadata schemaMetadata = schemas.get(tableName.getSchemaName());
+            if (schemaMetadata == null) {
+                continue;
+            }
+            String remoteTableName = schemaMetadata.resolveRemoteTableName(tableName.getTableName());
+            Document tableMeta = schemaMetadata.schemaDocuments().get(remoteTableName);
+            if (tableMeta != null) {
+                relationComments.add(RelationCommentMetadata.forRelation(tableName, getComment(tableMeta)));
+            }
+            else if (schemaMetadata.collectionNames().contains(remoteTableName)) {
+                relationComments.add(RelationCommentMetadata.forRelation(tableName, Optional.empty()));
+            }
+        }
+        return relationComments.build();
+    }
+
+    private Map<String, SchemaTableMetadata> loadSchemaTableMetadata(Optional<String> schemaName, Bson projection)
+    {
+        Map<String, String> remoteSchemas = resolveSchemas(schemaName);
+        ImmutableMap.Builder<String, SchemaTableMetadata> schemas = ImmutableMap.builderWithExpectedSize(remoteSchemas.size());
+        for (Entry<String, String> entry : remoteSchemas.entrySet()) {
+            String trinoSchemaName = entry.getKey();
+            String remoteSchemaName = entry.getValue();
+            List<String> allCollections = listCollectionNames(remoteSchemaName);
+            Map<String, Document> schemaDocuments = readTableMetadataDocuments(remoteSchemaName, projection);
+
+            Set<String> collectionNames = ImmutableSet.copyOf(allCollections);
+            ImmutableSet.Builder<String> candidateTableNames = ImmutableSet.builder();
+            for (String collectionName : allCollections) {
+                if (!collectionName.equals(schemaCollection) && !SYSTEM_TABLES.contains(collectionName)) {
+                    candidateTableNames.add(collectionName.toLowerCase(ENGLISH));
+                }
+            }
+            for (String tableName : schemaDocuments.keySet()) {
+                candidateTableNames.add(tableName.toLowerCase(ENGLISH));
+            }
+
+            Map<String, String> remoteTableNamesByLowerCase = new HashMap<>();
+            if (caseInsensitiveNameMatching) {
+                for (String collectionName : allCollections) {
+                    remoteTableNamesByLowerCase.putIfAbsent(collectionName.toLowerCase(ENGLISH), collectionName);
+                }
+            }
+
+            schemas.put(trinoSchemaName, new SchemaTableMetadata(
+                    remoteSchemaName,
+                    collectionNames,
+                    candidateTableNames.build(),
+                    ImmutableMap.copyOf(remoteTableNamesByLowerCase),
+                    schemaDocuments));
+        }
+        return schemas.buildOrThrow();
+    }
+
+    private Map<String, String> resolveSchemas(Optional<String> schemaName)
+    {
+        if (schemaName.isPresent()) {
+            String trinoSchemaName = schemaName.get();
+            return ImmutableMap.of(trinoSchemaName, toRemoteSchemaName(trinoSchemaName));
+        }
+
+        Map<String, String> schemas = new LinkedHashMap<>();
+        for (String remoteSchemaName : listDatabaseNames()) {
+            if (SYSTEM_DATABASES.contains(remoteSchemaName)) {
+                continue;
+            }
+            String trinoSchemaName = remoteSchemaName.toLowerCase(ENGLISH);
+            if (caseInsensitiveNameMatching) {
+                String resolvedRemoteSchemaName = SYSTEM_DATABASES.contains(trinoSchemaName) ? trinoSchemaName : remoteSchemaName;
+                schemas.putIfAbsent(trinoSchemaName, resolvedRemoteSchemaName);
+            }
+            else if (remoteSchemaName.equals(trinoSchemaName)) {
+                schemas.putIfAbsent(trinoSchemaName, remoteSchemaName);
+            }
+        }
+        return ImmutableMap.copyOf(schemas);
+    }
+
+    private static Set<SchemaTableName> collectCandidateTables(Map<String, SchemaTableMetadata> schemas)
+    {
+        ImmutableSet.Builder<SchemaTableName> candidates = ImmutableSet.builder();
+        for (Entry<String, SchemaTableMetadata> entry : schemas.entrySet()) {
+            String trinoSchemaName = entry.getKey();
+            for (String tableName : entry.getValue().candidateTableNames()) {
+                candidates.add(new SchemaTableName(trinoSchemaName, tableName));
+            }
+        }
+        return candidates.build();
+    }
+
+    private List<ColumnMetadata> buildColumnMetadata(Document tableMeta)
+    {
+        return getColumnMetadata(tableMeta).stream()
+                .map(columnMetadata -> buildColumnHandle(columnMetadata).toColumnMetadata())
+                .collect(toImmutableList());
     }
 
     public MongoTable getTable(SchemaTableName tableName)
@@ -860,6 +1028,24 @@ public class MongoSession
         }
     }
 
+    private Map<String, Document> readTableMetadataDocuments(String schemaName, Bson projection)
+    {
+        Map<String, Document> documents = new LinkedHashMap<>();
+        try (MongoCursor<Document> cursor = getClient().getDatabase(schemaName).getCollection(schemaCollection)
+                .find()
+                .projection(projection)
+                .iterator()) {
+            while (cursor.hasNext()) {
+                Document document = cursor.next();
+                String tableName = document.getString(TABLE_NAME_KEY);
+                if (tableName != null) {
+                    documents.putIfAbsent(tableName, document);
+                }
+            }
+        }
+        return ImmutableMap.copyOf(documents);
+    }
+
     private void createTableMetadata(RemoteTableName remoteSchemaTableName, List<MongoColumnHandle> columns, Optional<String> tableComment)
     {
         String remoteSchemaName = remoteSchemaTableName.databaseName();
@@ -1100,5 +1286,18 @@ public class MongoSession
     private MongoClient getClient()
     {
         return client.get();
+    }
+
+    private record SchemaTableMetadata(
+            String remoteSchemaName,
+            Set<String> collectionNames,
+            Set<String> candidateTableNames,
+            Map<String, String> remoteTableNamesByLowerCase,
+            Map<String, Document> schemaDocuments)
+    {
+        public String resolveRemoteTableName(String tableName)
+        {
+            return remoteTableNamesByLowerCase.getOrDefault(tableName, tableName);
+        }
     }
 }

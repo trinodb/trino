@@ -44,9 +44,9 @@ import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.LocalProperty;
-import io.trino.spi.connector.NotFoundException;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
@@ -107,7 +107,6 @@ import static io.trino.plugin.mongodb.MongoSessionProperties.isProjectionPushdow
 import static io.trino.plugin.mongodb.TypeUtils.isPushdownSupportedDomain;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static io.trino.spi.connector.RelationColumnsMetadata.forTable;
 import static io.trino.spi.connector.SaveMode.REPLACE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -219,19 +218,13 @@ public class MongoMetadata
     @Override
     public Iterator<RelationColumnsMetadata> streamRelationColumns(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
-        ImmutableList.Builder<RelationColumnsMetadata> relationColumns = ImmutableList.builder();
+        return mongoSession.listRelationColumns(schemaName, relationFilter).iterator();
+    }
 
-        Set<SchemaTableName> tables = relationFilter.apply(ImmutableSet.copyOf(listTables(session, schemaName)));
-        for (SchemaTableName tableName : tables) {
-            try {
-                relationColumns.add(forTable(tableName, getTableMetadata(tableName).getColumns()));
-            }
-            catch (NotFoundException e) {
-                // table disappeared during listing operation
-            }
-        }
-
-        return relationColumns.build().iterator();
+    @Override
+    public Iterator<RelationCommentMetadata> streamRelationComments(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        return mongoSession.listRelationComments(schemaName, relationFilter).iterator();
     }
 
     @Override
