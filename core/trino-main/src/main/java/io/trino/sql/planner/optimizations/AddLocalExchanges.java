@@ -405,37 +405,15 @@ public class AddLocalExchanges
                     .withPartitioning(node.getPartitionBy());
 
             PlanWithProperties child = planAndEnforce(node.getSource(), childRequirements, childRequirements);
-
-            List<LocalProperty<Symbol>> desiredProperties = new ArrayList<>();
-            if (!node.getPartitionBy().isEmpty()) {
-                desiredProperties.add(new GroupingProperty<>(node.getPartitionBy()));
-            }
-            node.getOrderingScheme().ifPresent(orderingScheme -> desiredProperties.addAll(orderingScheme.toLocalProperties()));
-            Iterator<Optional<LocalProperty<Symbol>>> matchIterator = LocalProperties.match(child.getProperties().getLocalProperties(), desiredProperties).iterator();
-
-            Set<Symbol> prePartitionedInputs = ImmutableSet.of();
-            if (!node.getPartitionBy().isEmpty()) {
-                Optional<LocalProperty<Symbol>> groupingRequirement = matchIterator.next();
-                Set<Symbol> unPartitionedInputs = groupingRequirement.map(LocalProperty::getColumns).orElse(ImmutableSet.of());
-                prePartitionedInputs = node.getPartitionBy().stream()
-                        .filter(symbol -> !unPartitionedInputs.contains(symbol))
-                        .collect(toImmutableSet());
-            }
-
-            int preSortedOrderPrefix = 0;
-            if (prePartitionedInputs.equals(ImmutableSet.copyOf(node.getPartitionBy()))) {
-                while (matchIterator.hasNext() && matchIterator.next().isEmpty()) {
-                    preSortedOrderPrefix++;
-                }
-            }
+            MatchedLocalProperties matchedProperties = matchLocalProperties(node.getSpecification(), child.getProperties().getLocalProperties());
 
             WindowNode result = new WindowNode(
                     node.getId(),
                     child.getNode(),
                     node.getSpecification(),
                     node.getWindowFunctions(),
-                    prePartitionedInputs,
-                    preSortedOrderPrefix);
+                    matchedProperties.prePartitionedInputs(),
+                    matchedProperties.preSortedOrderPrefix());
 
             return deriveProperties(result, child.getProperties());
         }
@@ -449,36 +427,14 @@ public class AddLocalExchanges
                     .withPartitioning(node.getPartitionBy());
 
             PlanWithProperties child = planAndEnforce(node.getSource(), childRequirements, childRequirements);
-
-            List<LocalProperty<Symbol>> desiredProperties = new ArrayList<>();
-            if (!node.getPartitionBy().isEmpty()) {
-                desiredProperties.add(new GroupingProperty<>(node.getPartitionBy()));
-            }
-            node.getOrderingScheme().ifPresent(orderingScheme -> desiredProperties.addAll(orderingScheme.toLocalProperties()));
-            Iterator<Optional<LocalProperty<Symbol>>> matchIterator = LocalProperties.match(child.getProperties().getLocalProperties(), desiredProperties).iterator();
-
-            Set<Symbol> prePartitionedInputs = ImmutableSet.of();
-            if (!node.getPartitionBy().isEmpty()) {
-                Optional<LocalProperty<Symbol>> groupingRequirement = matchIterator.next();
-                Set<Symbol> unPartitionedInputs = groupingRequirement.map(LocalProperty::getColumns).orElse(ImmutableSet.of());
-                prePartitionedInputs = node.getPartitionBy().stream()
-                        .filter(symbol -> !unPartitionedInputs.contains(symbol))
-                        .collect(toImmutableSet());
-            }
-
-            int preSortedOrderPrefix = 0;
-            if (prePartitionedInputs.equals(ImmutableSet.copyOf(node.getPartitionBy()))) {
-                while (matchIterator.hasNext() && matchIterator.next().isEmpty()) {
-                    preSortedOrderPrefix++;
-                }
-            }
+            MatchedLocalProperties matchedProperties = matchLocalProperties(node.getSpecification(), child.getProperties().getLocalProperties());
 
             PatternRecognitionNode result = new PatternRecognitionNode(
                     node.getId(),
                     child.getNode(),
                     node.getSpecification(),
-                    prePartitionedInputs,
-                    preSortedOrderPrefix,
+                    matchedProperties.prePartitionedInputs(),
+                    matchedProperties.preSortedOrderPrefix(),
                     node.getWindowFunctions(),
                     node.getMeasures(),
                     node.getCommonBaseFrame(),
@@ -513,7 +469,7 @@ public class AddLocalExchanges
                 return rebaseAndDeriveProperties(node, ImmutableList.of(child));
             }
 
-            List<Symbol> partitionBy = node.getSpecification().orElseThrow().partitionBy();
+            DataOrganizationSpecification specification = node.getSpecification().orElseThrow();
             StreamPreferredProperties childRequirements;
             if (!node.isPruneWhenEmpty()) {
                 childRequirements = singleStream();
@@ -522,17 +478,46 @@ public class AddLocalExchanges
                 childRequirements = parentPreferences
                         .constrainTo(node.getSource().orElseThrow().getOutputSymbols())
                         .withDefaultParallelism(session)
-                        .withPartitioning(partitionBy);
+                        .withPartitioning(specification.partitionBy());
             }
 
             PlanWithProperties child = planAndEnforce(node.getSource().orElseThrow(), childRequirements, childRequirements);
+            MatchedLocalProperties matchedProperties = matchLocalProperties(specification, child.getProperties().getLocalProperties());
 
+            TableFunctionProcessorNode result = new TableFunctionProcessorNode(
+                    node.getId(),
+                    node.getName(),
+                    node.getProperOutputs(),
+                    Optional.of(child.getNode()),
+                    node.isPruneWhenEmpty(),
+                    node.getPassThroughSpecifications(),
+                    node.getRequiredSymbols(),
+                    node.getMarkerSymbols(),
+                    node.getSpecification(),
+                    matchedProperties.prePartitionedInputs(),
+                    matchedProperties.preSortedOrderPrefix(),
+                    node.getHandle());
+
+            return deriveProperties(result, child.getProperties());
+        }
+
+        private record MatchedLocalProperties(Set<Symbol> prePartitionedInputs, int preSortedOrderPrefix)
+        {
+            private MatchedLocalProperties
+            {
+                prePartitionedInputs = ImmutableSet.copyOf(prePartitionedInputs);
+            }
+        }
+
+        private static MatchedLocalProperties matchLocalProperties(DataOrganizationSpecification specification, List<LocalProperty<Symbol>> localProperties)
+        {
+            List<Symbol> partitionBy = specification.partitionBy();
             List<LocalProperty<Symbol>> desiredProperties = new ArrayList<>();
             if (!partitionBy.isEmpty()) {
                 desiredProperties.add(new GroupingProperty<>(partitionBy));
             }
-            node.getSpecification().flatMap(DataOrganizationSpecification::orderingScheme).ifPresent(orderingScheme -> desiredProperties.addAll(orderingScheme.toLocalProperties()));
-            Iterator<Optional<LocalProperty<Symbol>>> matchIterator = LocalProperties.match(child.getProperties().getLocalProperties(), desiredProperties).iterator();
+            specification.orderingScheme().ifPresent(orderingScheme -> desiredProperties.addAll(orderingScheme.toLocalProperties()));
+            Iterator<Optional<LocalProperty<Symbol>>> matchIterator = LocalProperties.match(localProperties, desiredProperties).iterator();
 
             Set<Symbol> prePartitionedInputs = ImmutableSet.of();
             if (!partitionBy.isEmpty()) {
@@ -550,21 +535,7 @@ public class AddLocalExchanges
                 }
             }
 
-            TableFunctionProcessorNode result = new TableFunctionProcessorNode(
-                    node.getId(),
-                    node.getName(),
-                    node.getProperOutputs(),
-                    Optional.of(child.getNode()),
-                    node.isPruneWhenEmpty(),
-                    node.getPassThroughSpecifications(),
-                    node.getRequiredSymbols(),
-                    node.getMarkerSymbols(),
-                    node.getSpecification(),
-                    prePartitionedInputs,
-                    preSortedOrderPrefix,
-                    node.getHandle());
-
-            return deriveProperties(result, child.getProperties());
+            return new MatchedLocalProperties(prePartitionedInputs, preSortedOrderPrefix);
         }
 
         @Override
