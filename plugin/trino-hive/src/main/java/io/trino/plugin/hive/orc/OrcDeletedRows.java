@@ -23,6 +23,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.orc.OrcCorruptionException;
 import io.trino.plugin.hive.AcidInfo;
+import io.trino.plugin.hive.orc.OriginalFilesUtils.SyntheticRowIdPrefix;
 import io.trino.plugin.hive.util.AcidBucketCodec;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
@@ -65,6 +66,7 @@ public class OrcDeletedRows
     private final OrcDeleteDeltaPageSourceFactory pageSourceFactory;
     private final TrinoFileSystem fileSystem;
     private final AcidInfo acidInfo;
+    private final Optional<SyntheticRowIdPrefix> syntheticRowIdPrefix;
     private final LocalMemoryContext memoryUsage;
 
     private State state = State.NOT_LOADED;
@@ -87,12 +89,14 @@ public class OrcDeletedRows
             ConnectorIdentity identity,
             TrinoFileSystemFactory fileSystemFactory,
             AcidInfo acidInfo,
+            Optional<SyntheticRowIdPrefix> syntheticRowIdPrefix,
             AggregatedMemoryContext memoryContext)
     {
         this.sourceFileName = requireNonNull(sourceFileName, "sourceFileName is null");
         this.pageSourceFactory = requireNonNull(pageSourceFactory, "pageSourceFactory is null");
         this.fileSystem = requireNonNull(fileSystemFactory, "fileSystemFactory is null").create(identity);
         this.acidInfo = requireNonNull(acidInfo, "acidInfo is null");
+        this.syntheticRowIdPrefix = requireNonNull(syntheticRowIdPrefix, "syntheticRowIdPrefix is null");
         this.memoryUsage = memoryContext.newLocalMemoryContext(OrcDeletedRows.class.getSimpleName());
     }
 
@@ -211,11 +215,10 @@ public class OrcDeletedRows
             int bucket;
             int statementId;
             if (startRowId.isPresent()) {
-                // original transaction ID is always 0 for original file row delete delta.
-                originalTransaction = 0;
-                // Hive uses the bucket in the original file name even if the table is not bucketed, and statement ID 0
-                bucket = acidInfo.bucketId();
-                statementId = 0;
+                SyntheticRowIdPrefix prefix = syntheticRowIdPrefix.orElseThrow();
+                originalTransaction = prefix.writeId();
+                bucket = prefix.bucket();
+                statementId = prefix.statementId();
                 // In case of original files, calculate row ID is start row ID of the page + current position in the page
                 row = startRowId.orElseThrow() + position;
             }

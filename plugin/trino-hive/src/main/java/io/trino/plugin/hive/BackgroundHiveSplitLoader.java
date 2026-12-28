@@ -34,6 +34,7 @@ import io.trino.metastore.HiveType;
 import io.trino.metastore.Partition;
 import io.trino.metastore.StorageFormat;
 import io.trino.metastore.Table;
+import io.trino.plugin.hive.AcidInfo.OriginalFileInfo;
 import io.trino.plugin.hive.HiveSplit.BucketConversion;
 import io.trino.plugin.hive.HiveSplit.BucketValidation;
 import io.trino.plugin.hive.fs.DirectoryLister;
@@ -76,6 +77,7 @@ import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.IntPredicate;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -83,6 +85,7 @@ import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.MoreFutures.addExceptionCallback;
 import static io.airlift.concurrent.MoreFutures.toListenableFuture;
@@ -597,8 +600,10 @@ public class BackgroundHiveSplitLoader
 
         // Collect base files, delta files, and delete delta paths
         List<TrinoFileStatus> acidFiles = new ArrayList<>();
+        // Original format files in base and delta directories, e.g. added by Hive LOAD DATA
+        List<FileEntry> originalFormatFiles = new ArrayList<>();
         for (FileEntry file : acidState.baseFiles()) {
-            acidFiles.add(new TrinoFileStatus(file));
+            addAcidFile(file, fullAcid, acidFiles, originalFormatFiles);
         }
 
         for (ParsedDelta delta : acidState.deltas()) {
@@ -611,7 +616,7 @@ public class BackgroundHiveSplitLoader
             }
             else {
                 for (FileEntry file : delta.files()) {
-                    acidFiles.add(new TrinoFileStatus(file));
+                    addAcidFile(file, fullAcid, acidFiles, originalFormatFiles);
                 }
             }
         }
@@ -620,6 +625,15 @@ public class BackgroundHiveSplitLoader
             // Hive requires "original" files of transactional tables to conform to the bucketed tables naming pattern, to match them with delete deltas.
             getBucketNumber(entry.location()).ifPresent(bucketId -> acidInfoBuilder.addOriginalFile(entry.location(), entry.length(), bucketId));
         }
+
+        ListMultimap<OriginalFormatFileGroup, OriginalFileInfo> originalFormatFileGroups = ArrayListMultimap.create();
+        for (FileEntry entry : originalFormatFiles) {
+            originalFormatFileGroups.put(OriginalFormatFileGroup.of(entry.location()), new OriginalFileInfo(entry.location().fileName(), entry.length()));
+        }
+        Map<OriginalFormatFileGroup, AcidInfo> originalFormatFileAcidInfos = Multimaps.asMap(originalFormatFileGroups).entrySet().stream()
+                .collect(toImmutableMap(Entry::getKey, entry -> acidInfoBuilder.buildWithOriginalFiles(entry.getKey().bucketId(), entry.getValue())));
+        Function<FileEntry, Optional<AcidInfo>> originalFormatFileAcidInfo = entry ->
+                Optional.of(originalFormatFileAcidInfos.get(OriginalFormatFileGroup.of(entry.location())));
 
         if (tableBucketInfo.isPresent()) {
             BucketSplitInfo bucketInfo = tableBucketInfo.get();
@@ -630,6 +644,11 @@ public class BackgroundHiveSplitLoader
                 hiveSplitSource.addToQueue(getBucketedSplits(fileStatuses, splitFactory, bucketInfo, bucketConversion, splittable, acidInfo));
             }
 
+            for (FileEntry entry : originalFormatFiles) {
+                List<TrinoFileStatus> fileStatuses = ImmutableList.of(new TrinoFileStatus(entry));
+                fileIterators.addLast(getBucketedSplits(fileStatuses, splitFactory, bucketInfo, bucketConversion, splittable, originalFormatFileAcidInfo.apply(entry)).iterator());
+            }
+
             Optional<AcidInfo> acidInfo = acidInfo(fullAcid, acidInfoBuilder);
             return hiveSplitSource.addToQueue(getBucketedSplits(acidFiles, splitFactory, bucketInfo, bucketConversion, splittable, acidInfo));
         }
@@ -637,23 +656,50 @@ public class BackgroundHiveSplitLoader
         Optional<AcidInfo> acidInfo = acidInfo(fullAcid, acidInfoBuilder);
         fileIterators.addLast(createInternalHiveSplitIterator(splitFactory, splittable, acidInfo, acidFiles.stream()));
 
-        fileIterators.addLast(generateOriginalFilesSplits(splitFactory, acidState.originalFiles(), splittable, acidInfoBuilder, fullAcid));
+        fileIterators.addLast(generateOriginalFilesSplits(splitFactory, acidState.originalFiles(), splittable, entry -> acidInfoForOriginalFiles(fullAcid, acidInfoBuilder, entry.location())));
+        fileIterators.addLast(generateOriginalFilesSplits(splitFactory, originalFormatFiles, splittable, originalFormatFileAcidInfo));
 
         return COMPLETED_FUTURE;
+    }
+
+    private static void addAcidFile(FileEntry file, boolean fullAcid, List<TrinoFileStatus> acidFiles, List<FileEntry> originalFormatFiles)
+    {
+        if (fullAcid && isOriginalFormatFile(file.location().fileName())) {
+            if (file.length() > 0) {
+                originalFormatFiles.add(file);
+            }
+        }
+        else {
+            acidFiles.add(new TrinoFileStatus(file));
+        }
+    }
+
+    /// Hive writes ACID files as `bucket_N`, while files added by `LOAD DATA` keep original names like `000000_0`.
+    @VisibleForTesting
+    static boolean isOriginalFormatFile(String name)
+    {
+        return !BUCKET_WITH_OPTIONAL_ATTEMPT_ID_PATTERN.matcher(name).matches() && getBucketNumber(name).isPresent();
+    }
+
+    private record OriginalFormatFileGroup(Location directory, int bucketId)
+    {
+        static OriginalFormatFileGroup of(Location location)
+        {
+            return new OriginalFormatFileGroup(location.parentDirectory(), getBucketNumber(location).orElseThrow());
+        }
     }
 
     private static Iterator<InternalHiveSplit> generateOriginalFilesSplits(
             InternalHiveSplitFactory splitFactory,
             List<FileEntry> originalFileLocations,
             boolean splittable,
-            AcidInfo.Builder acidInfoBuilder,
-            boolean fullAcid)
+            Function<FileEntry, Optional<AcidInfo>> acidInfo)
     {
         return originalFileLocations.stream()
                 .map(entry -> createInternalHiveSplit(
                         splitFactory,
                         splittable,
-                        acidInfoForOriginalFiles(fullAcid, acidInfoBuilder, entry.location()),
+                        acidInfo.apply(entry),
                         new TrinoFileStatus(entry)))
                 .flatMap(Optional::stream)
                 .iterator();

@@ -28,6 +28,7 @@ import io.trino.orc.metadata.CompressionKind;
 import io.trino.orc.metadata.OrcType;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.AcidInfo;
+import io.trino.plugin.hive.AcidInfo.OriginalFileInfo;
 import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.HivePageSourceFactory;
@@ -306,6 +307,21 @@ public class TestOrcPageSourceFactory
         assertThat(result.stream().anyMatch(acidNationRow -> acidNationRow.name().equals(deletedRowNameColumn) && acidNationRow.nationKey() == deletedRowKey))
                 .describedAs("Deleted row shouldn't be present in the result")
                 .isFalse();
+    }
+
+    @Test
+    public void testOriginalFileWithAcidSchema()
+            throws Exception
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        Location fileLocation = copyResource(fileSystemFactory, "nationFile25kRowsSortedOnNationKey/bucket_00000");
+        long fileLength = fileSystemFactory.create(ConnectorIdentity.ofUser("test")).newInputFile(fileLocation).length();
+
+        AcidInfo acidInfo = AcidInfo.builder(fileLocation.parentDirectory().parentDirectory())
+                .buildWithOriginalFiles(0, List.of(new OriginalFileInfo(fileLocation.fileName(), fileLength)));
+
+        assertThatThrownBy(() -> readFile(fileSystemFactory, ALL_COLUMNS, OptionalLong.empty(), Optional.of(acidInfo), fileLocation, fileLength))
+                .hasMessage("Original file is an ACID file: " + fileLocation);
     }
 
     private static void assertRead(Map<NationColumn, Integer> columns, OptionalLong nationKeyPredicate, Optional<AcidInfo> acidInfo, LongPredicate deletedRows)
