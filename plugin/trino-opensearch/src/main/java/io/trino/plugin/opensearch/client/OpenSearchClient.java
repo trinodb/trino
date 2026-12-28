@@ -592,15 +592,18 @@ public class OpenSearchClient
 
     public SearchResponse beginSearch(String index, int shard, QueryBuilder query, Optional<List<String>> fields, List<String> documentFields, Optional<String> sort, OptionalLong limit)
     {
+        checkArgument(limit.isEmpty() || limit.orElseThrow() >= 0, "limit must be non-negative");
+
         SearchSourceBuilder sourceBuilder = SearchSourceBuilder.searchSource()
                 .query(query);
 
-        if (limit.isPresent() && limit.orElseThrow() < scrollSize) {
-            // Safe to cast it to int because scrollSize is int.
-            sourceBuilder.size(toIntExact(limit.orElseThrow()));
+        boolean useScroll = limit.isEmpty() || limit.orElseThrow() > scrollSize;
+        if (useScroll) {
+            sourceBuilder.size(scrollSize);
         }
         else {
-            sourceBuilder.size(scrollSize);
+            // Safe to cast it to int because scrollSize is int.
+            sourceBuilder.size(toIntExact(limit.orElseThrow()));
         }
 
         sort.ifPresent(sourceBuilder::sort);
@@ -620,8 +623,10 @@ public class OpenSearchClient
         SearchRequest request = new SearchRequest(index)
                 .searchType(QUERY_THEN_FETCH)
                 .preference("_shards:" + shard)
-                .scroll(new TimeValue(scrollTimeout.toMillis()))
                 .source(sourceBuilder);
+        if (useScroll) {
+            request.scroll(TimeValue.timeValueMillis(scrollTimeout.toMillis()));
+        }
 
         long start = System.nanoTime();
         try {
