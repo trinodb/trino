@@ -35,7 +35,6 @@ import io.trino.plugin.jdbc.JdbcExpression;
 import io.trino.plugin.jdbc.JdbcJoinCondition;
 import io.trino.plugin.jdbc.JdbcMetadata;
 import io.trino.plugin.jdbc.JdbcSortItem;
-import io.trino.plugin.jdbc.JdbcSplit;
 import io.trino.plugin.jdbc.JdbcStatisticsConfig;
 import io.trino.plugin.jdbc.JdbcTableHandle;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
@@ -115,6 +114,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.base.Verify.verify;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.jdbc.JdbcErrorCode.JDBC_ERROR;
 import static io.trino.plugin.jdbc.JdbcErrorCode.JDBC_NON_TRANSIENT_ERROR;
 import static io.trino.plugin.jdbc.JdbcJoinPushdownUtil.implementJoinCostAware;
@@ -318,19 +318,21 @@ public class RedshiftClient
     }
 
     @Override
-    public Connection getConnection(ConnectorSession session, JdbcSplit split, JdbcTableHandle tableHandle)
+    public Connection getConnection(ConnectorSession session)
             throws SQLException
     {
-        Connection connection = super.getConnection(session, split, tableHandle);
+        Connection connection = connectionFactory.openConnection(session);
         try {
-            // super.getConnection sets read-only, since the connection is going to be used only for reads.
-            // However, for a complex query, Redshift may decide to create some temporary tables behind
+            // BaseJdbcClient.getConnection sets read-only, since the connection is going to be used only for reads.
+            // However, for a complex query or UNLOAD, Redshift may decide to create some temporary tables behind
             // the scenes, and this requires the connection not to be read-only, otherwise Redshift
             // may fail with "ERROR: transaction is read-only".
-            connection.setReadOnly(false);
+            if (connection.isReadOnly()) {
+                connection.setReadOnly(false);
+            }
         }
-        catch (SQLException e) {
-            connection.close();
+        catch (Throwable e) {
+            closeAllSuppress(e, connection);
             throw e;
         }
         return connection;
