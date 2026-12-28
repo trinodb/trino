@@ -1212,6 +1212,14 @@ public class TestDeltaLakeConnectorTest
                     .isFullyPushedDown();
             assertQueryReturnsEmptyResult("SELECT x FROM " + table.getName() + " WHERE \"$path\" IS NULL");
 
+            // A list longer than the default domain compaction threshold of 1000 must still be applied exactly
+            String missingPaths = IntStream.range(0, 1000)
+                    .mapToObj(i -> "'missing " + i + "'")
+                    .collect(Collectors.joining(", "));
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE \"$path\" NOT IN ('" + secondFilePath + "', " + missingPaths + ")"))
+                    .matches("VALUES CAST('first' AS VARCHAR)")
+                    .isFullyPushedDown();
+
             assertQuery("SHOW STATS FOR (SELECT x FROM " + table.getName() + " WHERE \"$path\" = '" + firstFilePath + "')",
                     "VALUES " +
                             "('x', 11.0, 1.0, 0.0, null, null, null)," +
@@ -1219,6 +1227,7 @@ public class TestDeltaLakeConnectorTest
 
             // test simple delete correctness
             assertUpdate("DELETE FROM " + table.getName() + " WHERE \"$path\" = 'not exist'", 0);
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE \"$path\" NOT IN ('" + firstFilePath + "', '" + secondFilePath + "', " + missingPaths + ")", 0);
             assertQuery("SELECT x FROM " + table.getName(), "VALUES 'first', 'second'");
             assertUpdate("DELETE FROM " + table.getName() + " WHERE \"$path\" = '" + firstFilePath + "'", 1);
             assertQuery("SELECT x FROM " + table.getName(), "VALUES 'second'");
@@ -1226,6 +1235,53 @@ public class TestDeltaLakeConnectorTest
             // test simple update correctness
             assertUpdate("UPDATE " + table.getName() + " SET x = 'update' WHERE \"$path\" = '" + secondFilePath + "'", 1);
             assertQuery("SELECT x FROM " + table.getName(), "VALUES 'update'");
+        }
+    }
+
+    @Test
+    public void testPathColumnInListLongerThanCompactionThreshold()
+    {
+        try (TestTable table = newTrinoTable("test_path_column_long_in_list", "(x integer)")) {
+            for (int x = 1; x <= 4; x++) {
+                assertUpdate("INSERT INTO " + table.getName() + " VALUES " + x, 1);
+            }
+            List<MaterializedRow> files = computeActual("SELECT \"$path\", x FROM " + table.getName() + " ORDER BY 1").getMaterializedRows();
+            MaterializedRow first = files.getFirst();
+            MaterializedRow last = files.getLast();
+
+            // A list longer than the default domain compaction threshold of 1000, which compacts to a range that also covers the other two files
+            String paths = IntStream.range(0, 1100)
+                    .mapToObj(i -> "'missing " + i + "'")
+                    .collect(Collectors.joining(", ", "'" + first.getField(0) + "', '" + last.getField(0) + "', ", ""));
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE \"$path\" IN (" + paths + ")"))
+                    .matches("VALUES %s, %s".formatted(first.getField(1), last.getField(1)))
+                    .isFullyPushedDown();
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE \"$path\" IN (" + paths + ")", 2);
+            assertThat(query("SELECT x FROM " + table.getName()))
+                    .matches("VALUES %s, %s".formatted(files.get(1).getField(1), files.get(2).getField(1)));
+        }
+    }
+
+    @Test
+    public void testFileModifiedTimeNotInListLongerThanCompactionThreshold()
+    {
+        try (TestTable table = newTrinoTable("test_file_modified_time_long_not_in_list", "(x) AS VALUES 1, 2")) {
+            // A list longer than the default domain compaction threshold of 1000 keeps the domain exact, so after simplifying
+            // the CASE the planner pushes an equality that conflicts with the year filter, and the file column domain becomes empty
+            String times = IntStream.range(0, 1001)
+                    .mapToObj(i -> "TIMESTAMP '2023-01-01 00:%02d:%02d.000 UTC'".formatted(i / 60, i % 60))
+                    .collect(Collectors.joining(", "));
+            String predicate = "year(\"$file_modified_time\") <> 2024 AND \"$file_modified_time\" NOT IN (" + times + ") AND " +
+                    "CASE WHEN CASE WHEN \"$file_modified_time\" = TIMESTAMP '2024-01-01 00:00:00.000 UTC' THEN CAST(NULL AS boolean) ELSE true END THEN CAST(NULL AS boolean) ELSE true END";
+            assertQueryReturnsEmptyResult("SELECT x FROM " + table.getName() + " WHERE " + predicate);
+            assertUpdate(
+                    getSession(),
+                    "DELETE FROM " + table.getName() + " WHERE " + predicate,
+                    0,
+                    plan -> assertThat(searchFrom(plan.getRoot()).where(TableDeleteNode.class::isInstance).matches())
+                            .describedAs("A TableDeleteNode should be present")
+                            .isTrue());
+            assertQuery("SELECT x FROM " + table.getName(), "VALUES 1, 2");
         }
     }
 
