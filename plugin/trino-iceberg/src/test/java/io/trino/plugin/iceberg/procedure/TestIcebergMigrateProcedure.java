@@ -40,6 +40,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
@@ -382,13 +383,10 @@ public class TestIcebergMigrateProcedure
         assertUpdate("CREATE TABLE " + hiveTableNameOneColumn + " WITH (format='" + fileFormat + "') AS SELECT 1 col1", 1);
         assertUpdate("CREATE TABLE " + hiveTableNameTwoColumns + " WITH (format='" + fileFormat + "') AS SELECT 2 col1, CAST(row(10, 20) AS row(x integer, y integer)) AS nested", 1);
 
-        // Copy the parquet file containing only one column to the table with two columns
-        Path tableNameOneColumnLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameOneColumn));
-        Path tableNameTwoColumnsLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameTwoColumns));
-        try (Stream<Path> files = Files.list(tableNameOneColumnLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.copy(file, tableNameTwoColumnsLocation.resolve(file.getFileName()));
-        }
+        // Copy the file containing only one column to the table with two columns
+        copyOnlyDataFile(
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameOneColumn)),
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameTwoColumns)));
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableNameTwoColumns + "')");
 
@@ -420,12 +418,9 @@ public class TestIcebergMigrateProcedure
         assertUpdate("CREATE TABLE " + hiveTableNameRowOneField + " WITH (format='" + fileFormat + "') AS SELECT CAST(row(1) AS row(x integer)) as nested", 1);
         assertUpdate("CREATE TABLE " + hiveTableNameRowTwoFields + " WITH (format='" + fileFormat + "') AS SELECT CAST(row(10, 20) AS row(x integer, y integer)) AS nested", 1);
 
-        Path tableNameRowOneFieldLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowOneField));
-        Path tableNameRowTwoFieldsLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowTwoFields));
-        try (Stream<Path> files = Files.list(tableNameRowOneFieldLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.copy(file, tableNameRowTwoFieldsLocation.resolve(file.getFileName()));
-        }
+        copyOnlyDataFile(
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowOneField)),
+                Path.of("%s/tpch/%s".formatted(dataDirectory, tableNameRowTwoFields)));
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableNameRowTwoFields + "')");
 
@@ -536,20 +531,8 @@ public class TestIcebergMigrateProcedure
     public void testMigrateTableWithRecursiveDirectory()
             throws Exception
     {
-        String tableName = "test_migrate_" + randomNameSuffix();
-        String hiveTableName = "hive.tpch." + tableName;
+        String tableName = createHiveTableWithNestedDirectory();
         String icebergTableName = "iceberg.tpch." + tableName;
-
-        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
-
-        // Copy a file to nested directory
-        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
-        Path nestedDirectory = tableLocation.resolve("nested");
-        try (Stream<Path> files = Files.list(tableLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.createDirectory(nestedDirectory);
-            Files.copy(file, nestedDirectory.resolve(file.getFileName()));
-        }
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "', 'true')");
 
@@ -565,20 +548,8 @@ public class TestIcebergMigrateProcedure
     public void testMigrateTableWithoutRecursiveDirectory()
             throws Exception
     {
-        String tableName = "test_migrate_" + randomNameSuffix();
-        String hiveTableName = "hive.tpch." + tableName;
+        String tableName = createHiveTableWithNestedDirectory();
         String icebergTableName = "iceberg.tpch." + tableName;
-
-        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
-
-        // Copy a file to nested directory
-        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
-        Path nestedDirectory = tableLocation.resolve("nested");
-        try (Stream<Path> files = Files.list(tableLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.createDirectory(nestedDirectory);
-            Files.copy(file, nestedDirectory.resolve(file.getFileName()));
-        }
 
         assertUpdate("CALL iceberg.system.migrate('tpch', '" + tableName + "', 'false')");
 
@@ -594,19 +565,8 @@ public class TestIcebergMigrateProcedure
     public void testMigrateTableFailRecursiveDirectory()
             throws Exception
     {
-        String tableName = "test_migrate_" + randomNameSuffix();
+        String tableName = createHiveTableWithNestedDirectory();
         String hiveTableName = "hive.tpch." + tableName;
-
-        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
-
-        // Copy a file to nested directory
-        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
-        Path nestedDirectory = tableLocation.resolve("nested");
-        try (Stream<Path> files = Files.list(tableLocation)) {
-            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".")).collect(onlyElement());
-            Files.createDirectory(nestedDirectory);
-            Files.copy(file, nestedDirectory.resolve(file.getFileName()));
-        }
 
         // The default and explicit 'fail' mode should throw an exception when nested directory exists
         assertQueryFails("CALL iceberg.system.migrate('tpch', '" + tableName + "')", "Failed to migrate table");
@@ -615,6 +575,32 @@ public class TestIcebergMigrateProcedure
         assertQuery("SELECT * FROM " + hiveTableName, "VALUES (1)");
 
         assertUpdate("DROP TABLE " + hiveTableName);
+    }
+
+    private String createHiveTableWithNestedDirectory()
+            throws IOException
+    {
+        String tableName = "test_migrate_" + randomNameSuffix();
+        String hiveTableName = "hive.tpch." + tableName;
+
+        assertUpdate("CREATE TABLE " + hiveTableName + " AS SELECT 1 x", 1);
+
+        // Copy a file to nested directory
+        Path tableLocation = Path.of("%s/tpch/%s".formatted(dataDirectory, tableName));
+        Path nestedDirectory = tableLocation.resolve("nested");
+        Files.createDirectory(nestedDirectory);
+        copyOnlyDataFile(tableLocation, nestedDirectory);
+
+        return tableName;
+    }
+
+    private static void copyOnlyDataFile(Path sourceDirectory, Path targetDirectory)
+            throws IOException
+    {
+        try (Stream<Path> files = Files.list(sourceDirectory)) {
+            Path file = files.filter(path -> !path.getFileName().toString().startsWith(".") && Files.isRegularFile(path)).collect(onlyElement());
+            Files.copy(file, targetDirectory.resolve(file.getFileName()));
+        }
     }
 
     @Test
