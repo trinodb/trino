@@ -1009,6 +1009,24 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    void testRepeatedCheckpointsWithoutMinMaxStatistics()
+    {
+        try (TestTable table = newTrinoTable("test_repeated_checkpoints_without_min_max", "(x boolean) WITH (checkpoint_interval = 1)")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES true", 1);
+            assertThat(Files.exists(tableLocation.resolve("_delta_log/00000000000000000001.checkpoint.parquet"))).isTrue();
+
+            // the second checkpoint copies statistics from the first one
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES NULL", 1);
+            assertThat(Files.exists(tableLocation.resolve("_delta_log/00000000000000000002.checkpoint.parquet"))).isTrue();
+
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "')");
+            assertThat(query("TABLE " + table.getName())).matches("VALUES true, NULL");
+            assertQuery("SHOW STATS FOR " + table.getName(), "VALUES ('x', null, 1.0, 0.5, null, null, null), (null, null, null, null, 2.0, null, null)");
+        }
+    }
+
+    @Test
     void testWriteCheckpointOnSchemaChange()
     {
         try (TestTable table = newTrinoTable("test_write_checkpoint_on_schema_change", "(x int) WITH (checkpoint_interval = 2)")) {

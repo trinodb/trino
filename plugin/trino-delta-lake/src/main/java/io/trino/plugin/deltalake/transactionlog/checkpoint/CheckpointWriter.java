@@ -40,7 +40,6 @@ import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
-import io.trino.spi.type.RowType.Field;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import jakarta.annotation.Nullable;
@@ -70,10 +69,8 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.se
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY;
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.deserializePartitionValue;
-import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static java.util.Objects.requireNonNull;
-import static java.util.stream.Collectors.toMap;
 
 public class CheckpointWriter
 {
@@ -464,40 +461,29 @@ public class CheckpointWriter
         });
     }
 
-    private void writeParsedStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, int fieldId)
+    private void writeParsedStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, int statsFieldId)
     {
-        RowType statsType = getInternalRowType(entryType, fieldId, "stats_parsed");
+        RowType statsType = getInternalRowType(entryType, statsFieldId, "stats_parsed");
         if (addFileEntry.getStats().isEmpty()) {
             entryBlockBuilder.appendNull();
             return;
         }
         DeltaLakeFileStatistics stats = addFileEntry.getStats().get();
+        boolean isJson = stats instanceof DeltaLakeJsonFileStatistics;
+        List<RowType.Field> statsFields = statsType.getFields();
         ((RowBlockBuilder) entryBlockBuilder).buildEntry(fieldBuilders -> {
-            if (stats instanceof DeltaLakeParquetFileStatistics) {
-                writeLong(fieldBuilders.get(0), statsType, 0, "numRecords", stats.getNumRecords().orElse(null));
-                writeMinMaxMapAsFields(fieldBuilders.get(1), statsType, 1, "minValues", stats.getMinValues(), false, false);
-                writeMinMaxMapAsFields(fieldBuilders.get(2), statsType, 2, "maxValues", stats.getMaxValues(), false, false);
-                writeNullCountAsFields(fieldBuilders.get(3), statsType, 3, "nullCount", stats.getNullCount());
-                writeBoolean(fieldBuilders.get(4), statsType, 4, "tightBounds", stats.getTightBounds().orElse(null));
-            }
-            else {
-                int internalFieldId = 0;
-
-                writeLong(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "numRecords", stats.getNumRecords().orElse(null));
-                internalFieldId++;
-
-                if (statsType.getFields().stream().anyMatch(field -> field.getName().orElseThrow().equals("minValues"))) {
-                    writeMinMaxMapAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "minValues", stats.getMinValues(), true, false);
-                    internalFieldId++;
+            // The min and max fields are absent when no column in the table supports them
+            for (int fieldId = 0; fieldId < statsFields.size(); fieldId++) {
+                BlockBuilder fieldBuilder = fieldBuilders.get(fieldId);
+                String fieldName = statsFields.get(fieldId).getName().orElseThrow();
+                switch (fieldName) {
+                    case "numRecords" -> writeLong(fieldBuilder, statsType, fieldId, fieldName, stats.getNumRecords().orElse(null));
+                    case "minValues" -> writeColumnValues(fieldBuilder, statsType, fieldId, fieldName, stats.getMinValues(), isJson, false);
+                    case "maxValues" -> writeColumnValues(fieldBuilder, statsType, fieldId, fieldName, stats.getMaxValues(), isJson, true);
+                    case "nullCount" -> writeColumnValues(fieldBuilder, statsType, fieldId, fieldName, stats.getNullCount(), isJson, false);
+                    case "tightBounds" -> writeBoolean(fieldBuilder, statsType, fieldId, fieldName, stats.getTightBounds().orElse(null));
+                    default -> throw new IllegalArgumentException("Unexpected statistics field: " + fieldName);
                 }
-                if (statsType.getFields().stream().anyMatch(field -> field.getName().orElseThrow().equals("maxValues"))) {
-                    writeMinMaxMapAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "maxValues", stats.getMaxValues(), true, true);
-                    internalFieldId++;
-                }
-                writeNullCountAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "nullCount", stats.getNullCount());
-                internalFieldId++;
-
-                writeBoolean(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "tightBounds", stats.getTightBounds().orElse(null));
             }
         });
     }
@@ -519,86 +505,36 @@ public class CheckpointWriter
         });
     }
 
-    private void writeMinMaxMapAsFields(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values, boolean isJson, boolean upperBound)
+    private void writeColumnValues(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values, boolean isJson, boolean upperBound)
     {
-        RowType.Field valuesField = validateAndGetField(type, fieldId, fieldName);
-        RowType valuesFieldType = (RowType) valuesField.getType();
-        writeObjectMapAsFields(blockBuilder, type, fieldId, fieldName, preprocessMinMaxValues(valuesFieldType, values, isJson, upperBound));
-    }
-
-    private void writeNullCountAsFields(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values)
-    {
-        writeObjectMapAsFields(blockBuilder, type, fieldId, fieldName, preprocessNullCount(values));
-    }
-
-    private void writeObjectMapAsFields(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values)
-    {
+        RowType valuesType = getInternalRowType(type, fieldId, fieldName);
         if (values.isEmpty()) {
             blockBuilder.appendNull();
             return;
         }
 
-        Field valuesField = validateAndGetField(type, fieldId, fieldName);
-        List<Field> fields = ((RowType) valuesField.getType()).getFields();
+        Map<String, Object> columnValues = values.get();
+        List<RowType.Field> columns = valuesType.getFields();
         ((RowBlockBuilder) blockBuilder).buildEntry(fieldBuilders -> {
-            for (int i = 0; i < fields.size(); i++) {
-                Field field = fields.get(i);
-                BlockBuilder fieldBlockBuilder = fieldBuilders.get(i);
-                Object value = values.get().get(field.getName().orElseThrow());
-                if (value instanceof Map<?, ?> && field.getType() instanceof RowType rowType) {
-                    // JSON statistics store the null counts of a struct column as a nested object
-                    value = jsonValueToTrinoValue(rowType, value);
-                }
-                writeNativeValue(field.getType(), fieldBlockBuilder, value);
+            for (int i = 0; i < columns.size(); i++) {
+                Type columnType = columns.get(i).getType();
+                Object value = columnValues.get(columns.get(i).getName().orElseThrow());
+                writeNativeValue(columnType, fieldBuilders.get(i), toColumnValue(columnType, value, isJson, upperBound));
             }
         });
     }
 
-    private Optional<Map<String, Object>> preprocessMinMaxValues(RowType valuesType, Optional<Map<String, Object>> valuesOptional, boolean isJson, boolean upperBound)
+    @Nullable
+    private static Object toColumnValue(Type type, @Nullable Object value, boolean isJson, boolean upperBound)
     {
-        return valuesOptional.map(
-                values -> {
-                    Map<String, Type> fieldTypes = valuesType.getFields().stream().collect(toImmutableMap(
-                            // anonymous row fields are not expected here
-                            field -> field.getName().orElseThrow(),
-                            RowType.Field::getType));
-
-                    return values.entrySet().stream()
-                            .collect(toMap(
-                                    Entry::getKey,
-                                    entry -> {
-                                        Type type = fieldTypes.get(entry.getKey());
-                                        Object value = entry.getValue();
-                                        if (isJson && upperBound) {
-                                            return jsonValueToTrinoValueUpperBound(type, value);
-                                        }
-                                        if (isJson) {
-                                            return jsonValueToTrinoValue(type, value);
-                                        }
-                                        if (type == TIMESTAMP_MICROS) {
-                                            // This is TIMESTAMP_NTZ type in Delta Lake
-                                            return value;
-                                        }
-                                        checkState(Primitives.wrap(type.getJavaType()).isInstance(value), "Unexpected value class for type %s, expected %s, got %s", type, type.getJavaType(), value.getClass());
-                                        return value;
-                                    }));
-                });
-    }
-
-    private Optional<Map<String, Object>> preprocessNullCount(Optional<Map<String, Object>> valuesOptional)
-    {
-        return valuesOptional.map(
-                values ->
-                        values.entrySet().stream()
-                                .collect(toMap(
-                                        Entry::getKey,
-                                        entry -> {
-                                            Object value = entry.getValue();
-                                            if (value instanceof Integer) {
-                                                return (long) (int) value;
-                                            }
-                                            return value;
-                                        })));
+        if (isJson && upperBound) {
+            return jsonValueToTrinoValueUpperBound(type, value);
+        }
+        if (isJson) {
+            return jsonValueToTrinoValue(type, value);
+        }
+        checkState(value == null || Primitives.wrap(type.getJavaType()).isInstance(value), "Unexpected value for type %s: %s", type, value);
+        return value;
     }
 
     private void writeRemoveFileEntry(PageBuilder pageBuilder, RowType entryType, RemoveFileEntry removeFileEntry)
