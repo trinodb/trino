@@ -564,6 +564,70 @@ public class TestSqlTaskExecution
     }
 
     @Test
+    public void testDrainedSplitQueueReportedUntilAllSourcesClose()
+            throws Exception
+    {
+        ScheduledExecutorService taskNotificationExecutor = newScheduledThreadPool(10, threadsNamed("task-notification-%s"));
+        ScheduledExecutorService driverTimeoutExecutor = newScheduledThreadPool(2, threadsNamed("driver-timeout-%s"));
+        TaskExecutor taskExecutor = new TimeSharingTaskExecutor(5, 10, 3, 4, Ticker.systemTicker());
+
+        taskExecutor.start();
+        try {
+            TaskStateMachine taskStateMachine = new TaskStateMachine(TASK_ID, taskNotificationExecutor);
+            PartitionedOutputBuffer outputBuffer = newTestingOutputBuffer(taskNotificationExecutor);
+            OutputBufferConsumer outputBufferConsumer = new OutputBufferConsumer(outputBuffer, OUTPUT_BUFFER_ID);
+
+            //
+            // two partitioned pipelines, like a union of two tables, whose sources the coordinator schedules one after the other
+            //
+            PlanNodeId firstScanNodeId = new PlanNodeId("firstScan");
+            TestingScanOperatorFactory firstScanOperatorFactory = new TestingScanOperatorFactory(0, firstScanNodeId);
+            TestingScanOperatorFactory secondScanOperatorFactory = new TestingScanOperatorFactory(0, TABLE_SCAN_NODE_ID);
+            LocalExecutionPlan localExecutionPlan = new LocalExecutionPlan(
+                    ImmutableList.of(
+                            newScanToTaskOutputPipeline(0, firstScanOperatorFactory, outputBuffer),
+                            newScanToTaskOutputPipeline(1, secondScanOperatorFactory, outputBuffer)),
+                    ImmutableList.of(firstScanNodeId, TABLE_SCAN_NODE_ID));
+            AtomicInteger statusChanges = new AtomicInteger();
+            TaskContext taskContext = newTestingTaskContext(taskNotificationExecutor, driverTimeoutExecutor, taskStateMachine, statusChanges::incrementAndGet);
+            SqlTaskExecution sqlTaskExecution = new SqlTaskExecution(
+                    taskStateMachine,
+                    taskContext,
+                    Span.getInvalid(),
+                    outputBuffer,
+                    localExecutionPlan.getDriverFactories(),
+                    localExecutionPlan.getPartitionedSourceOrder(),
+                    taskExecutor,
+                    noopTracer(),
+                    taskNotificationExecutor);
+            sqlTaskExecution.start();
+
+            // the second source is still open, so starting the first source's last split reports the drained queue, once for both splits
+            sqlTaskExecution.addSplitAssignments(ImmutableList.of(new SplitAssignment(
+                    firstScanNodeId,
+                    ImmutableSet.of(
+                            newScheduledSplit(0, firstScanNodeId, 0, 100),
+                            newScheduledSplit(1, firstScanNodeId, 100, 100)),
+                    true)));
+            outputBufferConsumer.consume(200, ASSERT_WAIT_TIMEOUT);
+            assertThat(statusChanges.get()).isEqualTo(1);
+
+            // with every source closed, the coordinator has no splits left to send, so the drain is not reported
+            sqlTaskExecution.addSplitAssignments(ImmutableList.of(new SplitAssignment(
+                    TABLE_SCAN_NODE_ID,
+                    ImmutableSet.of(newScheduledSplit(0, TABLE_SCAN_NODE_ID, 100, 200)),
+                    true)));
+            outputBufferConsumer.consume(200, ASSERT_WAIT_TIMEOUT);
+            assertThat(statusChanges.get()).isEqualTo(1);
+        }
+        finally {
+            taskExecutor.stop();
+            taskNotificationExecutor.shutdownNow();
+            driverTimeoutExecutor.shutdown();
+        }
+    }
+
+    @Test
     public void testTerminationCompletesWhenClosingPipelineFails()
     {
         ScheduledExecutorService driverExecutor = newScheduledThreadPool(1, threadsNamed("driver-%s"));
@@ -749,8 +813,13 @@ public class TestSqlTaskExecution
 
     private TaskContext newTestingTaskContext(Executor taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)
     {
+        return newTestingTaskContext(taskNotificationExecutor, driverTimeoutExecutor, taskStateMachine, () -> {});
+    }
+
+    private TaskContext newTestingTaskContext(Executor taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine, Runnable notifyStatusChanged)
+    {
         return newTestingQueryContext(taskNotificationExecutor, driverTimeoutExecutor)
-                .addTaskContext(taskStateMachine, ImmutableMap.of(), TEST_SESSION, () -> {}, false, false);
+                .addTaskContext(taskStateMachine, ImmutableMap.of(), TEST_SESSION, notifyStatusChanged, false, false);
     }
 
     private TaskContext newTestingV2TaskContext(Executor taskNotificationExecutor, ScheduledExecutorService driverTimeoutExecutor, TaskStateMachine taskStateMachine)

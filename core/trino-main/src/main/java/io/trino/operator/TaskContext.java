@@ -117,6 +117,7 @@ public class TaskContext
     private final DynamicFiltersCollector dynamicFiltersCollector;
     private final Runnable notifyStatusChanged;
     private final Set<PlanNodeId> abandonedRemoteSources = ConcurrentHashMap.newKeySet();
+    private volatile boolean noMorePartitionedSplits;
 
     // The collector is shared for dynamic filters collected from coordinator
     // as well as from local build-side of replicated joins. It is also shared
@@ -482,6 +483,26 @@ public class TaskContext
     public void remoteSourceAbandoned(PlanNodeId remoteSourceId)
     {
         if (abandonedRemoteSources.add(requireNonNull(remoteSourceId, "remoteSourceId is null"))) {
+            notifyStatusChanged.run();
+        }
+    }
+
+    /**
+     * Records that every partitioned source of the task has received all its splits,
+     * so the coordinator has no more splits to send when a split queue drains.
+     */
+    public void noMorePartitionedSplits()
+    {
+        noMorePartitionedSplits = true;
+    }
+
+    /**
+     * Reports that a partitioned pipeline started its last queued split, so that the coordinator
+     * learns the task has room for more splits without waiting for its next status poll.
+     */
+    public void partitionedSplitQueueDrained()
+    {
+        if (!noMorePartitionedSplits) {
             notifyStatusChanged.run();
         }
     }

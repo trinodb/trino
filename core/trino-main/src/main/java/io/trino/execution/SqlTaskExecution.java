@@ -424,6 +424,11 @@ public class SqlTaskExecution
         }
         if (noMoreSplits) {
             pendingSplitsForPlanNode.setNoMoreSplits();
+            // With every partitioned source closed the coordinator has no splits left for this task, so a drained queue
+            // is not reported. This is set before these splits' drivers are enqueued, so their start is not reported.
+            if (pendingSplitsByPlanNode.values().stream().allMatch(pendingSplits -> pendingSplits.getState() != ADDING_SPLITS)) {
+                taskContext.noMorePartitionedSplits();
+            }
         }
     }
 

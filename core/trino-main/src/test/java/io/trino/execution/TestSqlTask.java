@@ -440,7 +440,7 @@ public class TestSqlTask
                 Span.getInvalid(),
                 Optional.of(PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE),
                 ImmutableMap.of(),
-                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), false)),
+                EMPTY_SPLIT_ASSIGNMENTS,
                 PipelinedOutputBuffers.createInitial(PARTITIONED)
                         .withBuffer(OUT, 0)
                         .withNoMoreBufferIds(),
@@ -680,7 +680,11 @@ public class TestSqlTask
                 false,
                 true);
 
+        // Starting the split may also report its drained split queue while the task is still running
         TaskInfo flushingSummarized = sqlTask.getTaskInfo(STARTING_VERSION, true).get();
+        while (flushingSummarized.taskStatus().state() == TaskState.RUNNING) {
+            flushingSummarized = sqlTask.getTaskInfo(flushingSummarized.taskStatus().version(), true).get();
+        }
         assertThat(flushingSummarized.taskStatus().state()).isEqualTo(TaskState.FLUSHING);
         assertThat(flushingSummarized.stats().pipelines()).isEmpty();
         assertThat(flushingSummarized.stats().totalDrivers()).isGreaterThan(0);
