@@ -1757,6 +1757,9 @@ public class IcebergMetadata
         try {
             catalog.updateMaterializedViewComment(session, viewName, comment);
         }
+        catch (TrinoException e) {
+            throw e;
+        }
         catch (RuntimeException e) {
             throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set materialized view comment: " + requireNonNullElse(e.getMessage(), e), e);
         }
@@ -1767,6 +1770,9 @@ public class IcebergMetadata
     {
         try {
             catalog.updateMaterializedViewColumnComment(session, viewName, columnName, comment);
+        }
+        catch (TrinoException e) {
+            throw e;
         }
         catch (RuntimeException e) {
             throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set materialized view column comment: " + requireNonNullElse(e.getMessage(), e), e);
