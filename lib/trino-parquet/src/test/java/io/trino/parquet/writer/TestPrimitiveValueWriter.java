@@ -186,6 +186,7 @@ final class TestPrimitiveValueWriter
         assertThat(actual.dictionarySize()).describedAs("%s", testCase).isEqualTo(expected.dictionarySize());
         assertThat(actual.dictionaryBytes()).describedAs("%s", testCase).isEqualTo(expected.dictionaryBytes());
         assertThat(actual.statistics().hasNonNullValue()).describedAs("%s", testCase).isEqualTo(expected.statistics().hasNonNullValue());
+        assertThat(actual.statistics().getNanCount()).describedAs("%s", testCase).isEqualTo(expected.statistics().getNanCount());
         if (expected.statistics().hasNonNullValue()) {
             assertThat(actual.statistics().getMinBytes()).describedAs("%s", testCase).isEqualTo(expected.statistics().getMinBytes());
             assertThat(actual.statistics().getMaxBytes()).describedAs("%s", testCase).isEqualTo(expected.statistics().getMaxBytes());
@@ -237,8 +238,8 @@ final class TestPrimitiveValueWriter
                 .add(testCase(INTEGER, 1L, -70000L, 3L))
                 .add(testCase(BIGINT, 1L, -70000L, 12345678901L))
                 .add(testCase(DATE, 0L, -365L, 19000L))
-                .add(testCase(REAL, (long) floatToRawIntBits(1.5f), (long) floatToRawIntBits(-2.5f), (long) floatToRawIntBits(0f)))
-                .add(testCase(DOUBLE, 1.5, -2.5, 0.0))
+                .add(testCase(REAL, (long) floatToRawIntBits(1.5f), (long) floatToRawIntBits(-2.5f), (long) floatToRawIntBits(Float.NaN)))
+                .add(testCase(DOUBLE, 1.5, -2.5, Double.NaN))
                 .add(testCase(VARCHAR, utf8Slice("a"), utf8Slice("bbb"), utf8Slice("")))
                 .add(testCase(VARCHAR, utf8Slice("a".repeat(20)), utf8Slice("b".repeat(20)), utf8Slice("c".repeat(20)), utf8Slice("d".repeat(20))))
                 .add(testCase(VARBINARY, wrappedBuffer(new byte[] {1, 2}), wrappedBuffer(new byte[] {3}), wrappedBuffer(new byte[] {})))
