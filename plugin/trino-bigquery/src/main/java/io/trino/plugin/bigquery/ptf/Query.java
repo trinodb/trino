@@ -23,6 +23,7 @@ import com.google.inject.Provider;
 import io.airlift.slice.Slice;
 import io.trino.plugin.base.classloader.ClassLoaderSafeConnectorTableFunction;
 import io.trino.plugin.bigquery.BigQueryClient;
+import io.trino.plugin.bigquery.BigQueryClient.DryRunResult;
 import io.trino.plugin.bigquery.BigQueryClientFactory;
 import io.trino.plugin.bigquery.BigQueryColumnHandle;
 import io.trino.plugin.bigquery.BigQueryQueryRelationHandle;
@@ -114,9 +115,10 @@ public class Query
             String query = ((Slice) argument.getValue()).toStringUtf8();
 
             BigQueryClient client = clientFactory.create(session);
-            TableId destinationTable = buildDestinationTable(client.getDestinationTable(query));
+            DryRunResult dryRunResult = client.dryRunQuery(query);
+            TableId destinationTable = buildDestinationTable(dryRunResult.destinationTable());
             boolean useStorageApi = client.useStorageApi(query, destinationTable);
-            Schema schema = client.getSchema(query);
+            Schema schema = dryRunResult.schema();
 
             BigQueryQueryRelationHandle queryRelationHandle = new BigQueryQueryRelationHandle(query, new RemoteTableName(destinationTable), useStorageApi);
             BigQueryTableHandle tableHandle = new BigQueryTableHandle(queryRelationHandle, TupleDomain.all(), Optional.empty(), OptionalLong.empty());

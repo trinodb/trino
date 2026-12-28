@@ -103,7 +103,7 @@ class TestBigQueryWithBothProjectIdsSet
             assertThat(query("SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM `%s.%s`'))".formatted(projectId, table.getName()))).returnsEmptyResult();
             assertThat(query("SELECT * FROM TABLE(bigquery.system.query(query => 'SELECT * FROM `%s.%s`'))".formatted(parentProjectId, table.getName())))
                     .failure()
-                    .hasMessageContaining("Failed to get destination table for query");
+                    .hasMessageContaining("Failed to dry-run query");
         }
     }
 
