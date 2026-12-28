@@ -881,7 +881,6 @@ public final class Int128Math
         }
 
         long[] quotient = new long[2];
-        long[] remainder = new long[2];
 
         boolean dividendIsNegative = dividendHigh < 0;
         boolean divisorIsNegative = divisorHigh < 0;
@@ -903,34 +902,17 @@ public final class Int128Math
             divisorHigh = tmpHigh;
         }
 
-        if (dividendScaleFactor > 0 && divisorScaleFactor > 0) {
-            int commonScaleFactor = Math.min(dividendScaleFactor, divisorScaleFactor);
-            dividendScaleFactor -= commonScaleFactor;
-            divisorScaleFactor -= commonScaleFactor;
+        boolean shouldRoundUp = dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, null);
+
+        long truncatedQuotientHigh = quotient[0];
+        if (shouldRoundUp) {
+            incrementUnsafe(quotient, 0);
         }
 
-        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, 0, quotient, remainder);
-
-        if (divisorScaleFactor > 0) {
-            // dividendScaleFactor == 0 so quotient <= dividend < 2^127.
-            // Since 10^divisorScaleFactor / 2 is an integer, rounding the truncated quotient
-            // by 10^divisorScaleFactor gives the same result as rounding the exact division.
-            scaleDownRoundUp(quotient[0], quotient[1], divisorScaleFactor, quotient, 0);
-        }
-        else {
-            long truncatedQuotientHigh = quotient[0];
-
-            // if (2 * remainder >= divisor) - increment quotient by one
-            shiftLeft(remainder, 1);
-            if (compareUnsigned(remainder[0], remainder[1], divisorHigh, divisorLow) >= 0) {
-                incrementUnsafe(quotient, 0);
-            }
-
-            // The quotient is unsigned, so a set high bit means it does not fit in a signed value.
-            // Rounding can clear the high bit by wrapping to zero, so the quotient before rounding is checked, too.
-            if ((truncatedQuotientHigh | quotient[0]) < 0) {
-                throw overflowException();
-            }
+        // The quotient is unsigned, so a set high bit means it does not fit in a signed value.
+        // Rounding can clear the high bit by wrapping to zero, so the quotient before rounding is checked, too.
+        if ((truncatedQuotientHigh | quotient[0]) < 0) {
+            throw overflowException();
         }
 
         if (quotientIsNegative) {
@@ -1007,9 +989,19 @@ public final class Int128Math
 
     /**
      * Divides unsigned {@code dividend * 10^dividendScaleFactor} by unsigned {@code divisor * 10^divisorScaleFactor}.
-     * When {@code quotient} is {@code null}, the quotient is neither packed nor checked for 128-bit overflow.
+     * Either {@code quotient} or {@code remainder} may be {@code null} to skip packing and 128-bit overflow checks for
+     * that output. When {@code remainder} is {@code null}, returns whether {@code 2 * remainder >= rescaledDivisor}
+     * (HALF_UP rounding decision); otherwise returns {@code false}.
      */
-    private static void dividePositives(long dividendHigh, long dividendLow, int dividendScaleFactor, long divisorHigh, long divisorLow, int divisorScaleFactor, long[] quotient, long[] remainder)
+    private static boolean dividePositives(
+            long dividendHigh,
+            long dividendLow,
+            int dividendScaleFactor,
+            long divisorHigh,
+            long divisorLow,
+            int divisorScaleFactor,
+            long[] quotient,
+            long[] remainder)
     {
         if (divisorHigh == 0 && divisorLow == 0) {
             throw divisionByZeroException();
@@ -1039,12 +1031,15 @@ public final class Int128Math
         }
 
         int[] multiPrecisionQuotient = new int[NUMBER_OF_INTS * 2];
-        divideUnsignedMultiPrecision(dividend, divisor, multiPrecisionQuotient);
+        boolean shouldRoundUp = divideUnsignedMultiPrecision(dividend, divisor, multiPrecisionQuotient, remainder != null);
 
         if (quotient != null) {
             pack(multiPrecisionQuotient, quotient);
         }
-        pack(dividend, remainder);
+        if (remainder != null) {
+            pack(dividend, remainder);
+        }
+        return shouldRoundUp;
     }
 
     /**
@@ -1064,10 +1059,13 @@ public final class Int128Math
     }
 
     /**
-     * Divides mutableDividend / mutable divisor
-     * Places remainder in first argument and quotient in the last argument
+     * Divides mutable unsigned {@code dividend} by mutable unsigned {@code divisor}, placing the quotient in {@code quotient}.
+     * When {@code computeRemainder} is {@code true}, {@code dividend} is updated to hold the un-normalized remainder and
+     * {@code false} is returned. When {@code computeRemainder} is {@code false}, {@code dividend} does not hold the remainder
+     * (on the one-word divisor path it holds the quotient; on the multi-word path it holds the normalized remainder), and the
+     * return value is the HALF_UP rounding decision ({@code 2 * remainder >= divisor}).
      */
-    private static void divideUnsignedMultiPrecision(int[] dividend, int[] divisor, int[] quotient)
+    private static boolean divideUnsignedMultiPrecision(int[] dividend, int[] divisor, int[] quotient, boolean computeRemainder)
     {
         checkArgument(dividend.length == NUMBER_OF_INTS * 2 + 1);
         checkArgument(divisor.length == NUMBER_OF_INTS * 2);
@@ -1077,16 +1075,19 @@ public final class Int128Math
         int dividendLength = digitsInIntegerBase(dividend);
 
         if (dividendLength < divisorLength) {
-            return;
+            return !computeRemainder && isTwiceAtLeast(dividend, divisor, divisorLength);
         }
 
         if (divisorLength == 1) {
             int remainder = divideUnsignedMultiPrecision(dividend, dividendLength, divisor[0]);
             checkState(dividend[dividend.length - 1] == 0);
             arraycopy(dividend, 0, quotient, 0, quotient.length);
-            fill(dividend, 0);
-            dividend[0] = remainder;
-            return;
+            if (computeRemainder) {
+                fill(dividend, 0);
+                dividend[0] = remainder;
+                return false;
+            }
+            return (toUnsignedLong(remainder) << 1) >= toUnsignedLong(divisor[0]);
         }
 
         // normalize divisor. Most significant divisor word must be > BASE/2
@@ -1098,8 +1099,34 @@ public final class Int128Math
 
         divideKnuthNormalized(dividend, normalizedDividendLength, divisor, divisorLength, quotient);
 
-        // un-normalize remainder which is stored in dividend
-        shiftRightMultiPrecision(dividend, normalizedDividendLength, nlz);
+        if (computeRemainder) {
+            // un-normalize remainder which is stored in dividend
+            shiftRightMultiPrecision(dividend, normalizedDividendLength, nlz);
+            return false;
+        }
+
+        // Both remainder (in dividend) and divisor are scaled by 2^nlz, so 2 * remainder >= divisor is preserved
+        return isTwiceAtLeast(dividend, divisor, divisorLength);
+    }
+
+    /**
+     * Returns true if {@code 2 * remainder >= divisor} for unsigned multi-precision integers
+     * where {@code remainder < divisor} and both fit in {@code length} 32-bit words.
+     */
+    private static boolean isTwiceAtLeast(int[] remainder, int[] divisor, int length)
+    {
+        if (remainder[length - 1] < 0) {
+            // Shifting remainder left by 1 carries out past length words, so 2 * remainder >= 2^(32 * length) > divisor
+            return true;
+        }
+        for (int i = length - 1; i > 0; i--) {
+            int doubled = (remainder[i] << 1) | (remainder[i - 1] >>> 31);
+            int comparison = Integer.compareUnsigned(doubled, divisor[i]);
+            if (comparison != 0) {
+                return comparison > 0;
+            }
+        }
+        return Integer.compareUnsigned(remainder[0] << 1, divisor[0]) >= 0;
     }
 
     private static void divideKnuthNormalized(int[] remainder, int dividendLength, int[] divisor, int divisorLength, int[] quotient)
