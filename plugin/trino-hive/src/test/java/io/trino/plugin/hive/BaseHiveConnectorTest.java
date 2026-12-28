@@ -3323,11 +3323,6 @@ public abstract class BaseHiveConnectorTest
                 ", CAST('3.14' AS DECIMAL(3,2)) _decimal_short" +
                 ", CAST('12345678901234567890.0123456789' AS DECIMAL(30,10)) _decimal_long";
 
-        if (storageFormat == HiveStorageFormat.AVRO) {
-            select = select.replace(" CAST (43 AS SMALLINT) _smallint,", " 3 _smallint,");
-            select = select.replace(" CAST (44 AS TINYINT) _tinyint,", " 4 _tinyint,");
-        }
-
         assertUpdate(session, "INSERT INTO test_insert_format_table " + select, 1);
 
         assertQuery(session, "SELECT * FROM test_insert_format_table", select);
@@ -3564,12 +3559,7 @@ public abstract class BaseHiveConnectorTest
         assertUpdate(session, "DROP TABLE IF EXISTS test_insert_unicode");
         assertUpdate(session, "CREATE TABLE test_insert_unicode(test varchar) WITH (format = '" + storageFormat + "')");
 
-        // Test with U+10FFF to cover testInsertHighestUnicodeCharacter
-        assertUpdate("INSERT INTO test_insert_unicode(test) VALUES 'Hello', U&'hello\\6d4B\\8Bd5\\+10FFFFworld\\7F16\\7801' ", 2);
-        assertThat(computeActual("SELECT test FROM test_insert_unicode").getOnlyColumnAsSet())
-                .containsExactlyInAnyOrder("Hello", "hello测试􏿿world编码");
-        assertUpdate(session, "DELETE FROM test_insert_unicode");
-
+        // Test with U+10FFFF to cover testInsertHighestUnicodeCharacter
         assertUpdate(session, "INSERT INTO test_insert_unicode(test) VALUES 'Hello', U&'hello\\6d4B\\8Bd5\\+10FFFFworld\\7F16\\7801' ", 2);
         assertThat(computeActual(session, "SELECT test FROM test_insert_unicode").getOnlyColumnAsSet())
                 .containsExactlyInAnyOrder("Hello", "hello测试􏿿world编码");
@@ -4285,7 +4275,6 @@ public abstract class BaseHiveConnectorTest
             assertThat(files).isBetween(2L, workers);
         }
         finally {
-            assertUpdate("DROP TABLE IF EXISTS skewed_table");
             assertUpdate("DROP TABLE IF EXISTS scale_writers_skewed");
         }
     }
@@ -4353,7 +4342,7 @@ public abstract class BaseHiveConnectorTest
                 .build();
         String tableName = "writing_tasks_limit_%s".formatted(randomNameSuffix());
         @Language("SQL") String createTableSql = format(
-                "CREATE TABLE %s WITH (format = 'ORC' %s) AS SELECT *, mod(orderkey, 2) as part_key FROM tpch.sf3.orders LIMIT",
+                "CREATE TABLE %s WITH (format = 'ORC' %s) AS SELECT *, mod(orderkey, 2) as part_key FROM tpch.sf3.orders",
                 tableName,
                 partitioned ? ", partitioned_by = ARRAY['part_key']" : "");
         try {
