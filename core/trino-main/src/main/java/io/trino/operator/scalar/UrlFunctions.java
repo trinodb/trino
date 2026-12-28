@@ -144,7 +144,8 @@ public final class UrlFunctions
 
         for (String queryArg : queryArgs) {
             Iterator<String> arg = ARG_SPLITTER.split(queryArg).iterator();
-            if (arg.next().equals(parameter)) {
+            // the raw query only contains valid escapes, as URI parsing rejects malformed ones
+            if (URLDecoder.decode(arg.next(), UTF_8).equals(parameter)) {
                 if (arg.hasNext()) {
                     return decodeUrl(arg.next());
                 }
