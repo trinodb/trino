@@ -48,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.net.URISyntaxException;
 import java.time.Instant;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -328,6 +329,68 @@ public class TestTableSnapshot
                     .hasMessage("first add entry read");
         }
         assertThat(openCounter.get()).isEqualTo(0);
+    }
+
+    @Test
+    public void testV2ParquetCheckpointUsesKnownFileSizes()
+            throws Exception
+    {
+        String v2TableLocation = getClass().getClassLoader().getResource("deltalake/v2_checkpoint_parquet").toURI().toString();
+        DefaultDeltaLakeFileSystemFactory fileSystemFactory = new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider());
+        TrinoFileSystem fileSystem = fileSystemFactory.create(SESSION, Optional.empty());
+        Optional<LastCheckpoint> lastCheckpoint = readLastCheckpoint(fileSystem, v2TableLocation);
+        TableSnapshot tableSnapshot = load(
+                SESSION,
+                new FileSystemTransactionLogReader(v2TableLocation, Optional.empty(), fileSystemFactory),
+                new SchemaTableName("schema", "table"),
+                lastCheckpoint,
+                v2TableLocation,
+                parquetReaderOptions,
+                true,
+                domainCompactionThreshold,
+                DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE,
+                Optional.empty());
+        TransactionLogAccess transactionLogAccess = new TransactionLogAccess(
+                TESTING_TYPE_MANAGER,
+                checkpointSchemaManager,
+                new DeltaLakeConfig(),
+                new FileFormatDataSourceStats(),
+                fileSystemFactory,
+                new ParquetReaderConfig(),
+                newDirectExecutorService(),
+                new FileSystemTransactionLogReaderFactory(fileSystemFactory));
+        MetadataEntry metadataEntry = transactionLogAccess.getMetadataEntry(SESSION, fileSystem, tableSnapshot);
+        ProtocolEntry protocolEntry = transactionLogAccess.getProtocolEntry(SESSION, fileSystem, tableSnapshot);
+
+        Map<String, Long> predeclaredFileSizes = new HashMap<>();
+        TrinoFileSystem recordingFileSystem = new ForwardingTrinoFileSystem(fileSystem)
+        {
+            @Override
+            public TrinoInputFile newInputFile(Location location, long length)
+            {
+                predeclaredFileSizes.put(location.toString().replaceFirst(".*/_delta_log/", ""), length);
+                return super.newInputFile(location, length);
+            }
+        };
+
+        try (Stream<DeltaLakeTransactionLogEntry> stream = tableSnapshot.getCheckpointTransactionLogEntries(
+                SESSION,
+                ImmutableSet.of(ADD),
+                checkpointSchemaManager,
+                TESTING_TYPE_MANAGER,
+                recordingFileSystem,
+                new FileFormatDataSourceStats(),
+                Optional.of(new MetadataAndProtocolEntry(metadataEntry, protocolEntry)),
+                TupleDomain.all(),
+                Optional.of(alwaysTrue()),
+                newDirectExecutorService())) {
+            List<DeltaLakeTransactionLogEntry> entries = stream.collect(toImmutableList());
+            assertThat(entries).isNotEmpty();
+        }
+
+        assertThat(predeclaredFileSizes).containsExactlyInAnyOrderEntriesOf(Map.of(
+                "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", 19019L,
+                "_sidecars/00000000000000000001.checkpoint.0000000001.0000000001.03288d7e-af16-44ed-829c-196064a71812.parquet", 9415L));
     }
 
     @Test
