@@ -858,7 +858,7 @@ public class ParquetReader
     private SelectedPositionsReadMode getSelectedPositionsReadMode(Field field, SelectedPositions selectedPositions, int unloadedColumnCount)
             throws IOException
     {
-        if (!selectedPositions.hasPositions()) {
+        if (!options.isSelectedPositionsPushdownEnabled() || !selectedPositions.hasPositions()) {
             return SelectedPositionsReadMode.FULL;
         }
         if (!(field instanceof PrimitiveField primitiveField)) {
