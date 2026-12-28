@@ -145,7 +145,7 @@ public final class IcebergTypes
         }
 
         // Geometry and Geography should never reach here - they're excluded from
-        // predicate pushdown and statistics collection
+        // predicate pushdown and from scalar min/max statistics
         if (isGeospatialType(type)) {
             throw new UnsupportedOperationException("Geometry/Geography values cannot be converted for Iceberg expressions or statistics");
         }
@@ -221,7 +221,7 @@ public final class IcebergTypes
         }
 
         // Geometry and Geography should never reach here - they're excluded from
-        // partitioning and statistics
+        // partitioning and from scalar min/max statistics
         if (isIcebergGeospatialType(icebergType)) {
             throw new UnsupportedOperationException("Geometry/Geography values cannot be converted from Iceberg partition or statistics values");
         }

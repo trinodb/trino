@@ -55,10 +55,12 @@ import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionKeyMetadata;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.formats.FormatModelRegistry;
+import org.apache.iceberg.geospatial.GeospatialBound;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFileFactory;
 import org.apache.iceberg.parquet.Parquet;
+import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.GeometryType;
@@ -2155,6 +2157,31 @@ public class TestIcebergV3
                 .matches("VALUES BIGINT '2'");
 
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testGeometryBoundsWrittenByTrino()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_geometry_bounds_written_by_trino_",
+                "(id INTEGER, geom geometry) WITH (format = 'PARQUET', format_version = 3)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES " +
+                    "(1, ST_GeometryFromText('POINT Z (7 -2 3)')), " +
+                    "(2, ST_GeometryFromText('POLYGON ((-4 0, 5 0, 5 6, -4 6, -4 0))')), " +
+                    "(3, NULL)", 3);
+
+            BaseTable icebergTable = loadTable(table.getName());
+            DataFile dataFile = getOnlyElement(SnapshotChanges.builderFor(icebergTable).build().addedDataFiles());
+            // the bounds cover the X and Y of every value, and leave out Z
+            assertThat(Conversions.<GeospatialBound>fromByteBuffer(GeometryType.crs84(), dataFile.lowerBounds().get(2)))
+                    .isEqualTo(GeospatialBound.createXY(-4, -2));
+            assertThat(Conversions.<GeospatialBound>fromByteBuffer(GeometryType.crs84(), dataFile.upperBounds().get(2)))
+                    .isEqualTo(GeospatialBound.createXY(7, 6));
+            assertThat(dataFile.nullValueCounts()).containsEntry(2, 1L);
+
+            assertThat(query("SELECT element_at(data_file.lower_bounds, 2), element_at(data_file.upper_bounds, 2) FROM \"" + table.getName() + "$entries\""))
+                    .matches("VALUES (VARCHAR 'GeospatialBound(x=-4.0, y=-2.0)', VARCHAR 'GeospatialBound(x=7.0, y=6.0)')");
+        }
     }
 
     private static Record geometryRecord(Table table, int id, ByteBuffer geometry)

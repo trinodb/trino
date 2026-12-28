@@ -13,7 +13,10 @@
  */
 package io.trino.parquet;
 
+import com.google.common.collect.ImmutableList;
 import org.apache.parquet.column.statistics.BinaryStatistics;
+import org.apache.parquet.format.BoundingBox;
+import org.apache.parquet.format.GeospatialStatistics;
 import org.apache.parquet.format.LogicalType;
 import org.apache.parquet.format.Statistics;
 import org.apache.parquet.io.api.Binary;
@@ -24,6 +27,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Arrays;
 
 import static io.trino.parquet.ParquetMetadataConverter.convertToLogicalType;
+import static io.trino.parquet.ParquetMetadataConverter.fromParquetGeospatialStatistics;
 import static io.trino.parquet.ParquetMetadataConverter.fromParquetStatistics;
 import static io.trino.parquet.ParquetMetadataConverter.getLogicalTypeAnnotation;
 import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
@@ -240,6 +244,43 @@ class TestParquetMetadataConverter
 
         assertGeospatialStatisticsOmitExactSingleValue(geometry);
         assertGeospatialStatisticsOmitExactSingleValue(geography);
+    }
+
+    @Test
+    void testFromParquetGeospatialStatistics()
+    {
+        assertThat(fromParquetGeospatialStatistics(null)).isNull();
+
+        // a bounding box without geometry types, with X and Y but no Z or M
+        var statistics = fromParquetGeospatialStatistics(new GeospatialStatistics().setBbox(new BoundingBox(-10.0, 10.0, -20.0, 20.0)));
+        assertThat(statistics.getGeospatialTypes()).isNull();
+        var boundingBox = statistics.getBoundingBox();
+        assertThat(boundingBox.isValid()).isTrue();
+        assertThat(boundingBox.getXMin()).isEqualTo(-10.0);
+        assertThat(boundingBox.getXMax()).isEqualTo(10.0);
+        assertThat(boundingBox.getYMin()).isEqualTo(-20.0);
+        assertThat(boundingBox.getYMax()).isEqualTo(20.0);
+        assertThat(boundingBox.isZEmpty()).isTrue();
+        assertThat(boundingBox.isMEmpty()).isTrue();
+
+        // geometry types without a bounding box
+        statistics = fromParquetGeospatialStatistics(new GeospatialStatistics().setGeospatial_types(ImmutableList.of(1)));
+        assertThat(statistics.getBoundingBox()).isNull();
+        assertThat(statistics.getGeospatialTypes().getTypes()).containsExactly(1);
+
+        statistics = fromParquetGeospatialStatistics(new GeospatialStatistics()
+                .setBbox(new BoundingBox(1.0, 2.0, 3.0, 4.0).setZmin(5.0).setZmax(6.0).setMmin(7.0).setMmax(8.0))
+                .setGeospatial_types(ImmutableList.of(3001, 3002, 3003)));
+        boundingBox = statistics.getBoundingBox();
+        assertThat(boundingBox.getXMin()).isEqualTo(1.0);
+        assertThat(boundingBox.getXMax()).isEqualTo(2.0);
+        assertThat(boundingBox.getYMin()).isEqualTo(3.0);
+        assertThat(boundingBox.getYMax()).isEqualTo(4.0);
+        assertThat(boundingBox.getZMin()).isEqualTo(5.0);
+        assertThat(boundingBox.getZMax()).isEqualTo(6.0);
+        assertThat(boundingBox.getMMin()).isEqualTo(7.0);
+        assertThat(boundingBox.getMMax()).isEqualTo(8.0);
+        assertThat(statistics.getGeospatialTypes().getTypes()).containsExactlyInAnyOrder(3001, 3002, 3003);
     }
 
     private static void assertGeospatialStatisticsOmitExactSingleValue(PrimitiveType type)
