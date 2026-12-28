@@ -51,7 +51,6 @@ import static io.trino.spi.function.InvocationConvention.InvocationArgumentConve
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
-import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.function.OperatorType.INDETERMINATE;
@@ -98,7 +97,6 @@ public final class MapConstructor
     {
         return FunctionDependencyDeclaration.builder()
                 .addOperatorSignature(HASH_CODE, ImmutableList.of(typeVariable("K")))
-                .addOperatorSignature(EQUAL, ImmutableList.of(typeVariable("K"), typeVariable("K")))
                 .addOperatorSignature(IDENTICAL, ImmutableList.of(typeVariable("K"), typeVariable("K")))
                 .addOperatorSignature(INDETERMINATE, ImmutableList.of(typeVariable("K")))
                 .build();
