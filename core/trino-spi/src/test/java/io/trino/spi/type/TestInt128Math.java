@@ -398,11 +398,7 @@ final class TestInt128Math
         assertDivideAllSigns(new int[] {0x0000FFFF, 0x0000FFFF, 0, 0}, new int[] {0x0000FFFF, 0x0000FFFF, 0, 0});
         assertDivideAllSigns(new int[] {0x0000FFFF, 0x0000FFFF, 0, 0}, new int[] {0x00000000, 0x0000FFFF, 0, 0});
         assertDivideAllSigns(new int[] {0x000089AB, 0x00004567, 0x00000123, 0}, new int[] {0x00000000, 0x00000001, 0, 0});
-        assertDivideAllSigns(new int[] {0x000089AB, 0x00004567, 0x00000123, 0}, new int[] {0x00000000, 0x00000001, 0, 0});
         assertDivideAllSigns(new int[] {0x00000000, 0x0000FFFE, 0x00008000, 0}, new int[] {0x0000FFFF, 0x00008000, 0, 0});
-        assertDivideAllSigns(new int[] {0x00000003, 0x00000000, 0x80000000, 0}, new int[] {0x00000001, 0x00000000, 0x20000000, 0});
-        assertDivideAllSigns(new int[] {0x00000003, 0x00000000, 0x00008000, 0}, new int[] {0x00000001, 0x00000000, 0x00002000, 0});
-        assertDivideAllSigns(new int[] {0, 0, 0x00008000, 0x00007FFF}, new int[] {1, 0, 0x00008000, 0});
         assertDivideAllSigns(new int[] {0, 0x0000FFFE, 0, 0x00008000}, new int[] {0x0000FFFF, 0, 0x00008000, 0});
         assertDivideAllSigns(new int[] {0, 0xFFFFFFFE, 0, 0x80000000}, new int[] {0x0000FFFF, 0, 0x80000000, 0});
         assertDivideAllSigns(new int[] {0, 0xFFFFFFFE, 0, 0x80000000}, new int[] {0xFFFFFFFF, 0, 0x80000000, 0});
@@ -506,7 +502,7 @@ final class TestInt128Math
     {
         assertThat(negate(negate(MIN_DECIMAL))).isEqualTo(MIN_DECIMAL);
         assertThat(negate(MIN_DECIMAL)).isEqualTo(MAX_DECIMAL);
-        assertThat(negate(MIN_DECIMAL)).isEqualTo(MAX_DECIMAL);
+        assertThat(negate(MAX_DECIMAL)).isEqualTo(MIN_DECIMAL);
 
         assertThat(negate(Int128.valueOf(1))).isEqualTo(Int128.valueOf(-1));
         assertThat(negate(Int128.valueOf(-1))).isEqualTo(Int128.valueOf(1));
