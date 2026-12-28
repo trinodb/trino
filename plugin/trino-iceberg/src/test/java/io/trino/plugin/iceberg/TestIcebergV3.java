@@ -37,7 +37,9 @@ import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -53,7 +55,9 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.GenericParquetWriter;
 import org.apache.iceberg.deletes.BaseDVFileWriter;
 import org.apache.iceberg.deletes.DVFileWriter;
+import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteIndex;
+import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionKeyMetadata;
 import org.apache.iceberg.expressions.Expressions;
@@ -85,6 +89,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -2190,6 +2195,51 @@ public class TestIcebergV3
             // remains since all data files were dropped instead of getting a full-coverage deletion vector
             assertThat(query("SELECT count_if(file_format <> 'PUFFIN') > 0, count_if(file_format = 'PUFFIN') > 0 FROM \"" + table.getName() + "$files\" WHERE content = 1"))
                     .matches("VALUES (true, false)");
+        }
+    }
+
+    @Test
+    void testV2ToV3MigrationWithFileScopedPositionDeletes()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("trino_v2_to_v3_file_scoped_deletes", "(id INTEGER) WITH (format = 'PARQUET', format_version = 2)")) {
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "INSERT INTO " + table.getName() + " VALUES 1, 2, 3, 4, 5", 5);
+            assertThat(query("SELECT count(*) FROM \"" + table.getName() + "$files\""))
+                    .matches("VALUES BIGINT '1'");
+            String dataFilePath = (String) computeScalar("SELECT file_path FROM \"" + table.getName() + "$files\"");
+
+            // Other engines may scope a v2 position delete file to the one data file it applies to
+            Table icebergTable = loadTable(table.getName());
+            String deletePath = Path.of(icebergTable.location()).resolve("data")
+                    .resolve("delete-" + UUID.randomUUID() + ".parquet")
+                    .toString();
+            EncryptedOutputFile outputFile = encryptedOutput(icebergTable.io().newOutputFile(deletePath), EncryptionKeyMetadata.EMPTY);
+            PositionDeleteWriter<Object> writer = FormatModelRegistry.positionDeleteWriteBuilder(FileFormat.PARQUET, outputFile)
+                    .spec(icebergTable.spec())
+                    .build();
+            try (Closeable _ = writer) {
+                writer.write(PositionDelete.create().set(dataFilePath, 0L));
+            }
+            DeleteFile deleteFile = FileMetadata.deleteFileBuilder(icebergTable.spec())
+                    .copy(writer.toDeleteFile())
+                    .withReferencedDataFile(dataFilePath)
+                    .build();
+            icebergTable.newRowDelta().addDeletes(deleteFile).commit();
+
+            assertThat(query("SELECT id FROM " + table.getName()))
+                    .matches("VALUES 2, 3, 4, 5");
+
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES format_version = 3");
+
+            // The new deletion vector absorbs the v2 position delete, which is removed from the table
+            assertUpdate("DELETE FROM " + table.getName() + " WHERE id = 3", 1);
+            assertThat(query("SELECT id FROM " + table.getName()))
+                    .matches("VALUES 2, 4, 5");
+            assertThat(query("SELECT file_format FROM \"" + table.getName() + "$files\" WHERE content = 1"))
+                    .matches("VALUES VARCHAR 'PUFFIN'");
         }
     }
 
