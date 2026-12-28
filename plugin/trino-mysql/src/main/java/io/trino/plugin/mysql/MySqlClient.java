@@ -98,7 +98,7 @@ import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
-import org.jdbi.v3.core.statement.UnableToExecuteStatementException;
+import org.jdbi.v3.core.statement.StatementException;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -1485,27 +1485,26 @@ public class MySqlClient
 
         Map<String, String> getColumnHistograms(JdbcTableHandle table)
         {
+            RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
             try {
-                handle.execute("SELECT 1 FROM INFORMATION_SCHEMA.COLUMN_STATISTICS WHERE 0=1");
+                return handle.createQuery(
+                                """
+                                SELECT COLUMN_NAME, HISTOGRAM FROM INFORMATION_SCHEMA.COLUMN_STATISTICS
+                                WHERE SCHEMA_NAME = :schema AND TABLE_NAME = :table_name
+                                """)
+                        .bind("schema", remoteTableName.getCatalogName().orElse(null))
+                        .bind("table_name", remoteTableName.getTableName())
+                        .map((rs, _) -> new SimpleEntry<>(rs.getString("COLUMN_NAME"), rs.getString("HISTOGRAM")))
+                        .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
             }
-            catch (UnableToExecuteStatementException e) {
-                if (e.getCause() instanceof SQLSyntaxErrorException && ((SQLSyntaxErrorException) e.getCause()).getErrorCode() == ER_UNKNOWN_TABLE) {
+            catch (StatementException e) {
+                if (e.getCause() instanceof SQLSyntaxErrorException sqlException && sqlException.getErrorCode() == ER_UNKNOWN_TABLE) {
                     // The table is available since MySQL 8
                     log.debug("INFORMATION_SCHEMA.COLUMN_STATISTICS table is not available: %s", e);
                     return ImmutableMap.of();
                 }
+                throw e;
             }
-
-            RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
-            return handle.createQuery(
-                            """
-                            SELECT COLUMN_NAME, HISTOGRAM FROM INFORMATION_SCHEMA.COLUMN_STATISTICS
-                            WHERE SCHEMA_NAME = :schema AND TABLE_NAME = :table_name
-                            """)
-                    .bind("schema", remoteTableName.getCatalogName().orElse(null))
-                    .bind("table_name", remoteTableName.getTableName())
-                    .map((rs, _) -> new SimpleEntry<>(rs.getString("COLUMN_NAME"), rs.getString("HISTOGRAM")))
-                    .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
         }
     }
 
