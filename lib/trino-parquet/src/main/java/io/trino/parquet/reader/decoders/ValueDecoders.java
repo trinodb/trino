@@ -328,6 +328,21 @@ public final class ValueDecoders
         };
     }
 
+    private ValueDecoder<long[]> getRoundedLongDecoder(ParquetEncoding encoding, int magnitude)
+    {
+        if (magnitude <= 0) {
+            return getLongDecoder(encoding);
+        }
+        return new InlineTransformDecoder<>(
+                getLongDecoder(encoding),
+                (values, offset, length) -> {
+                    // round to lower precision
+                    for (int i = offset; i < offset + length; i++) {
+                        values[i] = round(values[i], magnitude);
+                    }
+                });
+    }
+
     public ValueDecoder<long[]> getTimeMicrosDecoder(ParquetEncoding encoding)
     {
         return new InlineTransformDecoder<>(
@@ -439,7 +454,21 @@ public final class ValueDecoders
                 field.getType() instanceof TimestampWithTimeZoneType timestampWithTimeZoneType && timestampWithTimeZoneType.isShort(),
                 "Trino type %s is not a short timestamp with timezone",
                 field.getType());
-        ValueDecoder<int[]> delegate = getInt96TimestampDecoder(encoding);
+        int precision = ((TimestampWithTimeZoneType) field.getType()).getPrecision();
+        ValueDecoder<int[]> delegate;
+        if (precision < 3) {
+            delegate = new InlineTransformDecoder<>(
+                    getInt96TimestampDecoder(encoding),
+                    (values, offset, length) -> {
+                        // round nanosOfSecond to lower precision
+                        for (int i = offset; i < offset + length; i++) {
+                            encodeFixed12(decodeFixed12First(values, i), (int) round(decodeFixed12Second(values, i), 9 - precision), values, i);
+                        }
+                    });
+        }
+        else {
+            delegate = getInt96TimestampDecoder(encoding);
+        }
         return new ValueDecoder<>()
         {
             @Override
@@ -456,7 +485,8 @@ public final class ValueDecoders
                 for (int i = 0; i < length; i++) {
                     long epochSeconds = decodeFixed12First(int96Buffer, i);
                     int nanosOfSecond = decodeFixed12Second(int96Buffer, i);
-                    long utcMillis = epochSeconds * MILLISECONDS_PER_SECOND + (nanosOfSecond / NANOSECONDS_PER_MILLISECOND);
+                    // nanosOfSecond is not negative, so this rounds half up to millis
+                    long utcMillis = epochSeconds * MILLISECONDS_PER_SECOND + ((nanosOfSecond + NANOSECONDS_PER_MILLISECOND / 2) / NANOSECONDS_PER_MILLISECOND);
                     values[offset + i] = packDateTimeWithZone(utcMillis, UTC_KEY);
                 }
             }
@@ -770,7 +800,8 @@ public final class ValueDecoders
 
     public ValueDecoder<int[]> getInt64TimestampMicrosToLongTimestampWithTimeZoneDecoder(ParquetEncoding encoding)
     {
-        ValueDecoder<long[]> delegate = getLongDecoder(encoding);
+        int precision = ((TimestampWithTimeZoneType) field.getType()).getPrecision();
+        ValueDecoder<long[]> delegate = getRoundedLongDecoder(encoding, 6 - precision);
         return new ValueDecoder<>()
         {
             @Override
@@ -805,6 +836,7 @@ public final class ValueDecoders
 
     public ValueDecoder<int[]> getInt64TimestampNanosToLongTimestampDecoder(ParquetEncoding encoding, DateTimeZone timeZone)
     {
+        int precision = ((TimestampType) field.getType()).getPrecision();
         ValueDecoder<long[]> delegate = getLongDecoder(encoding);
         return new ValueDecoder<>()
         {
@@ -819,26 +851,27 @@ public final class ValueDecoders
             {
                 long[] buffer = new long[length];
                 delegate.read(buffer, 0, length);
-                // decoded values are epochNanos, convert to (epochMicros, picosOfNanos)
+                // decoded values are epochNanos, convert to (epochMicros, picosOfMicro)
                 for (int i = 0; i < length; i++) {
                     long epochNanos = buffer[i];
-                    int picosOfNanos = floorMod(epochNanos, NANOSECONDS_PER_MICROSECOND) * PICOSECONDS_PER_NANOSECOND;
+                    long epochMicros;
                     if (timeZone == DateTimeZone.UTC) {
-                        encodeFixed12(
-                                floorDiv(epochNanos, NANOSECONDS_PER_MICROSECOND),
-                                picosOfNanos,
-                                values,
-                                i + offset);
+                        epochMicros = floorDiv(epochNanos, NANOSECONDS_PER_MICROSECOND);
                     }
                     else {
                         long localMillis = timeZone.convertUTCToLocal(floorDiv(epochNanos, NANOSECONDS_PER_MILLISECOND));
                         long microsFromNanos = floorMod(epochNanos, NANOSECONDS_PER_MILLISECOND) / NANOSECONDS_PER_MICROSECOND;
-                        encodeFixed12(
-                                (localMillis * MICROSECONDS_PER_MILLISECOND) + microsFromNanos,
-                                picosOfNanos,
-                                values,
-                                i + offset);
+                        epochMicros = (localMillis * MICROSECONDS_PER_MILLISECOND) + microsFromNanos;
                     }
+                    int nanosOfMicro = floorMod(epochNanos, NANOSECONDS_PER_MICROSECOND);
+                    if (precision < 9) {
+                        // Round the local value, as the statistics do, since rounding the instant first can carry it across a
+                        // time zone transition. Rounding only the nanos of the micro cannot overflow near the ends of the range.
+                        nanosOfMicro = (int) round(nanosOfMicro, 9 - precision);
+                        epochMicros += nanosOfMicro / NANOSECONDS_PER_MICROSECOND;
+                        nanosOfMicro %= NANOSECONDS_PER_MICROSECOND;
+                    }
+                    encodeFixed12(epochMicros, nanosOfMicro * PICOSECONDS_PER_NANOSECOND, values, i + offset);
                 }
             }
 
@@ -852,8 +885,8 @@ public final class ValueDecoders
 
     public ValueDecoder<int[]> getInt64TimestampNanosToLongTimestampWithTimeZoneDecoder(ParquetEncoding encoding)
     {
-        ValueDecoder<long[]> delegate = getLongDecoder(encoding);
         int precision = ((TimestampWithTimeZoneType) field.getType()).getPrecision();
+        ValueDecoder<long[]> delegate = getRoundedLongDecoder(encoding, 9 - precision);
         return new ValueDecoder<>()
         {
             @Override
@@ -867,9 +900,9 @@ public final class ValueDecoders
             {
                 long[] buffer = new long[length];
                 delegate.read(buffer, 0, length);
-                // decoded values are epochNanos, round to lower precision and convert to (packed epochMillisUtc, picosOfMilli)
+                // decoded values are epochNanos, convert to (packed epochMillisUtc, picosOfMilli)
                 for (int i = 0; i < length; i++) {
-                    long epochNanos = round(buffer[i], 9 - precision);
+                    long epochNanos = buffer[i];
                     encodeFixed12(
                             packDateTimeWithZone(floorDiv(epochNanos, NANOSECONDS_PER_MILLISECOND), UTC_KEY),
                             floorMod(epochNanos, NANOSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_NANOSECOND,
