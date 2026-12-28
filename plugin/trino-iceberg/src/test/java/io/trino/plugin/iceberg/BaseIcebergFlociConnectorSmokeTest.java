@@ -344,7 +344,7 @@ public abstract class BaseIcebergFlociConnectorSmokeTest
         HiveMetastore metastore = new BridgingHiveMetastore(
                 testingThriftHiveMetastoreBuilder()
                         .metastoreClient(hiveFlociDataLake.getHiveMetastoreEndpoint())
-                        .build(this::closeAfterClass));
+                        .build());
         metastore.dropTable(schemaName, tableName, false);
         assertThat(metastore.getTable(schemaName, tableName)).isEmpty();
     }
@@ -355,7 +355,7 @@ public abstract class BaseIcebergFlociConnectorSmokeTest
         HiveMetastore metastore = new BridgingHiveMetastore(
                 testingThriftHiveMetastoreBuilder()
                         .metastoreClient(hiveFlociDataLake.getHiveMetastoreEndpoint())
-                        .build(this::closeAfterClass));
+                        .build());
         return metastore
                 .getTable(schemaName, tableName).orElseThrow()
                 .getParameters().get("metadata_location");

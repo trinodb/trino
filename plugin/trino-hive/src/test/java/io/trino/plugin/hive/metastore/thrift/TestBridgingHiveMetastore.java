@@ -71,7 +71,7 @@ final class TestBridgingHiveMetastore
         metastore = new BridgingHiveMetastore(testingThriftHiveMetastoreBuilder()
                 .metastoreClient(hiveHadoop.getHiveMetastoreEndpoint(), metastoreClientAdapterProvider)
                 .thriftMetastoreConfig(new ThriftMetastoreConfig().setDeleteFilesOnDrop(true))
-                .build(closer::register));
+                .build());
     }
 
     @AfterAll

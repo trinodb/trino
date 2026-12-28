@@ -19,7 +19,6 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.errorprone.annotations.ThreadSafe;
-import io.airlift.concurrent.MoreFutures;
 import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.filesystem.Location;
@@ -85,7 +84,6 @@ import org.apache.thrift.TException;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.UnknownHostException;
-import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -97,8 +95,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -161,7 +157,6 @@ public final class ThriftHiveMetastore
     private final boolean assumeCanonicalPartitionKeys;
     private final boolean useSparkTableStatisticsFallback;
     private final ThriftMetastoreStats stats;
-    private final ExecutorService writeStatisticsExecutor;
 
     public ThriftHiveMetastore(
             Optional<ConnectorIdentity> identity,
@@ -176,8 +171,7 @@ public final class ThriftHiveMetastore
             boolean deleteFilesOnDrop,
             boolean assumeCanonicalPartitionKeys,
             boolean useSparkTableStatisticsFallback,
-            ThriftMetastoreStats stats,
-            ExecutorService writeStatisticsExecutor)
+            ThriftMetastoreStats stats)
     {
         this.identity = requireNonNull(identity, "identity is null");
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
@@ -192,7 +186,6 @@ public final class ThriftHiveMetastore
         this.assumeCanonicalPartitionKeys = assumeCanonicalPartitionKeys;
         this.useSparkTableStatisticsFallback = useSparkTableStatisticsFallback;
         this.stats = requireNonNull(stats, "stats is null");
-        this.writeStatisticsExecutor = requireNonNull(writeStatisticsExecutor, "writeStatisticsExecutor is null");
     }
 
     @VisibleForTesting
@@ -627,25 +620,23 @@ public final class ThriftHiveMetastore
         }
     }
 
+    private static List<ColumnStatisticsObj> toMetastoreColumnStatistics(PartitionWithStatistics partitionWithStatistics)
+    {
+        Map<String, HiveColumnStatistics> columnStatistics = partitionWithStatistics.getStatistics().columnStatistics();
+        if (columnStatistics.isEmpty()) {
+            return ImmutableList.of();
+        }
+        Map<String, HiveType> columnTypes = partitionWithStatistics.getPartition().getColumns().stream()
+                .collect(toImmutableMap(Column::getName, Column::getType));
+        return toMetastoreColumnStatistics(columnTypes, columnStatistics);
+    }
+
     private static List<ColumnStatisticsObj> toMetastoreColumnStatistics(Map<String, HiveType> columns, Map<String, HiveColumnStatistics> columnStatistics)
     {
         return columnStatistics.entrySet().stream()
                 .filter(entry -> columns.containsKey(entry.getKey()))
                 .map(entry -> createMetastoreColumnStatistics(entry.getKey(), columns.get(entry.getKey()), entry.getValue()))
                 .collect(toImmutableList());
-    }
-
-    private void setPartitionColumnStatistics(
-            String databaseName,
-            String tableName,
-            String partitionName,
-            Map<String, HiveType> columns,
-            Map<String, HiveColumnStatistics> columnStatistics)
-    {
-        List<ColumnStatisticsObj> metastoreColumnStatistics = toMetastoreColumnStatistics(columns, columnStatistics);
-        if (!metastoreColumnStatistics.isEmpty()) {
-            setPartitionColumnStatistics(databaseName, tableName, partitionName, metastoreColumnStatistics);
-        }
     }
 
     private void setPartitionsColumnStatistics(String databaseName, String tableName, Map<String, List<ColumnStatisticsObj>> partitionStatistics)
@@ -1204,30 +1195,14 @@ public final class ThriftHiveMetastore
                 .collect(toImmutableList());
         addPartitionsWithoutStatistics(databaseName, tableName, partitions);
 
-        List<Future<?>> updateStatisticsFutures = new ArrayList<>();
+        ImmutableMap.Builder<String, List<ColumnStatisticsObj>> partitionColumnStatistics = ImmutableMap.builder();
         for (PartitionWithStatistics partitionWithStatistics : partitionsWithStatistics) {
-            updateStatisticsFutures.add(writeStatisticsExecutor.submit(() ->
-                    storePartitionColumnStatistics(
-                            databaseName,
-                            tableName,
-                            partitionWithStatistics.getPartitionName(),
-                            partitionWithStatistics)));
-        }
-
-        try {
-            updateStatisticsFutures.forEach(MoreFutures::getFutureValue);
-        }
-        catch (Throwable failure) {
-            try {
-                updateStatisticsFutures.forEach(future -> future.cancel(true));
+            List<ColumnStatisticsObj> metastoreColumnStatistics = toMetastoreColumnStatistics(partitionWithStatistics);
+            if (!metastoreColumnStatistics.isEmpty()) {
+                partitionColumnStatistics.put(partitionWithStatistics.getPartitionName(), metastoreColumnStatistics);
             }
-            catch (RuntimeException e) {
-                if (failure != e) {
-                    failure.addSuppressed(e);
-                }
-            }
-            throw failure;
         }
+        setPartitionsColumnStatistics(databaseName, tableName, partitionColumnStatistics.buildOrThrow());
     }
 
     private void addPartitionsWithoutStatistics(String databaseName, String tableName, List<Partition> partitions)
@@ -1329,14 +1304,10 @@ public final class ThriftHiveMetastore
 
     private void storePartitionColumnStatistics(String databaseName, String tableName, String partitionName, PartitionWithStatistics partitionWithStatistics)
     {
-        PartitionStatistics statistics = partitionWithStatistics.getStatistics();
-        Map<String, HiveColumnStatistics> columnStatistics = statistics.columnStatistics();
-        if (columnStatistics.isEmpty()) {
-            return;
+        List<ColumnStatisticsObj> metastoreColumnStatistics = toMetastoreColumnStatistics(partitionWithStatistics);
+        if (!metastoreColumnStatistics.isEmpty()) {
+            setPartitionColumnStatistics(databaseName, tableName, partitionName, metastoreColumnStatistics);
         }
-        Map<String, HiveType> columnTypes = partitionWithStatistics.getPartition().getColumns().stream()
-                .collect(toImmutableMap(Column::getName, Column::getType));
-        setPartitionColumnStatistics(databaseName, tableName, partitionName, columnTypes, columnStatistics);
     }
 
     /*

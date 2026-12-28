@@ -154,11 +154,11 @@ public final class S3HiveQueryRunner
             addHiveProperty("s3.aws-access-key", s3AccessKey);
             addHiveProperty("s3.aws-secret-key", s3SecretKey);
             addHiveProperty("s3.path-style-access", "true");
-            setMetastore(distributedQueryRunner -> new BridgingHiveMetastore(
+            setMetastore(_ -> new BridgingHiveMetastore(
                     testingThriftHiveMetastoreBuilder()
                             .metastoreClient(hiveMetastoreEndpoint, thriftMetastoreTimeout)
                             .thriftMetastoreConfig(thriftMetastoreConfig)
-                            .build(distributedQueryRunner::registerResource)));
+                            .build()));
             setInitialSchemasLocationBase("s3a://" + bucketName); // cannot use s3:// as Hive metastore is not configured to accept it
             return super.build();
         }

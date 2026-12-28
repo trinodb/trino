@@ -44,7 +44,7 @@ public class TestDeltaLakeFlushMetadataCacheProcedure
         metastore = new BridgingHiveMetastore(
                 testingThriftHiveMetastoreBuilder()
                         .metastoreClient(hiveFlociDataLake.getHiveMetastoreEndpoint())
-                        .build(this::closeAfterClass));
+                        .build());
 
         return DeltaLakeQueryRunner.builder("default")
                 .addMetastoreProperties(hiveFlociDataLake.getHiveHadoop())

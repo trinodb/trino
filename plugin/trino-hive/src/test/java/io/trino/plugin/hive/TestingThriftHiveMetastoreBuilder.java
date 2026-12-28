@@ -28,8 +28,6 @@ import io.trino.plugin.hive.metastore.thrift.UgiBasedMetastoreClientFactory;
 
 import java.net.URI;
 import java.util.Optional;
-import java.util.concurrent.ExecutorService;
-import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_ENVIRONMENT;
@@ -39,7 +37,6 @@ import static io.trino.plugin.base.security.UserNameProvider.SIMPLE_USER_NAME_PR
 import static io.trino.plugin.hive.HiveTestUtils.SESSION;
 import static io.trino.plugin.hive.metastore.thrift.TestingTokenAwareMetastoreClientFactory.TIMEOUT;
 import static java.util.Objects.requireNonNull;
-import static java.util.concurrent.Executors.newFixedThreadPool;
 
 public final class TestingThriftHiveMetastoreBuilder
 {
@@ -99,17 +96,14 @@ public final class TestingThriftHiveMetastoreBuilder
         return this;
     }
 
-    public ThriftMetastore build(Consumer<AutoCloseable> registerResource)
+    public ThriftMetastore build()
     {
         checkState(tokenAwareMetastoreClientFactory != null, "metastore client not set");
-        ExecutorService executorService = newFixedThreadPool(thriftMetastoreConfig.getWriteStatisticsThreads());
-        registerResource.accept(executorService);
         ThriftHiveMetastoreFactory metastoreFactory = new ThriftHiveMetastoreFactory(
                 new UgiBasedMetastoreClientFactory(tokenAwareMetastoreClientFactory, SIMPLE_USER_NAME_PROVIDER, thriftMetastoreConfig),
                 new HiveMetastoreConfig().isHideDeltaLakeTables(),
                 thriftMetastoreConfig,
-                fileSystemFactory,
-                executorService);
+                fileSystemFactory);
         return metastoreFactory.createMetastore(Optional.of(SESSION.getIdentity()));
     }
 }

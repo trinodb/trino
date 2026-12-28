@@ -159,7 +159,7 @@ public abstract class BaseDeltaLakeConnectorSmokeTest
         return new BridgingHiveMetastore(
                 testingThriftHiveMetastoreBuilder()
                         .metastoreClient(hiveHadoop.getHiveMetastoreEndpoint())
-                        .build(this::closeAfterClass));
+                        .build());
     }
 
     protected HiveHadoop createHiveHadoop()

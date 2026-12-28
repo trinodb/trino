@@ -111,7 +111,7 @@ abstract class BaseTestHiveOnDataLake
         this.metastoreClient = new BridgingHiveMetastore(
                 testingThriftHiveMetastoreBuilder()
                         .metastoreClient(hiveFlociDataLake.getHiveMetastoreEndpoint())
-                        .build(this::closeAfterClass));
+                        .build());
         return S3HiveQueryRunner.builder(hiveFlociDataLake)
                 .setThriftMetastoreTimeout(new Duration(5, TimeUnit.MINUTES))
                 .addExtraProperty("sql.path", "hive.functions")
