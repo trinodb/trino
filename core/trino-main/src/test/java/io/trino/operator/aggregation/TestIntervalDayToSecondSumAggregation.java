@@ -111,7 +111,7 @@ public class TestIntervalDayToSecondSumAggregation
             LongIntervalState secondPartial = StateCompiler.generateStateFactory(LongIntervalState.class).createSingleState();
             IntervalDayToSecondSumAggregation.sumLong(firstPartial, first);
             IntervalDayToSecondSumAggregation.sumLong(secondPartial, second);
-            IntervalDayToSecondSumAggregation.combine(firstPartial, secondPartial);
+            IntervalDayToSecondSumAggregation.combine(12, firstPartial, secondPartial);
             assertThat(firstPartial.getMicros()).isEqualTo(Long.MIN_VALUE);
             assertThat(firstPartial.getPicosOfMicro()).isZero();
         }
@@ -131,7 +131,7 @@ public class TestIntervalDayToSecondSumAggregation
             LongIntervalState secondPartial = StateCompiler.generateStateFactory(LongIntervalState.class).createSingleState();
             IntervalDayToSecondSumAggregation.sumLong(firstPartial, value);
             IntervalDayToSecondSumAggregation.sumLong(secondPartial, increment);
-            assertTrinoExceptionThrownBy(() -> IntervalDayToSecondSumAggregation.combine(firstPartial, secondPartial))
+            assertTrinoExceptionThrownBy(() -> IntervalDayToSecondSumAggregation.combine(12, firstPartial, secondPartial))
                     .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
         }
     }
