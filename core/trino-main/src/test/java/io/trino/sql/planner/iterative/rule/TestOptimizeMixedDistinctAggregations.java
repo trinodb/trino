@@ -1087,7 +1087,7 @@ public class TestOptimizeMixedDistinctAggregations
                         .singleGroupingSet(groupingKey1, groupingKey2)
                         .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
                         .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
-                        .source(p.values(p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
+                        .source(p.values(aggregationSourceId, p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
                 .matches(aggregation(
                         singleGroupingSet("groupingKey1", "groupingKey2"),
                         ImmutableMap.of(
@@ -1111,6 +1111,26 @@ public class TestOptimizeMixedDistinctAggregations
     }
 
     @Test
+    public void testAutomaticDecisionForTwoGroupByKeyWithHighCardinality()
+    {
+        int clusterThreadCount = NODES_COUNT * tester().getSession().getSystemProperty(TASK_CONCURRENCY, Integer.class);
+        PlanNodeId aggregationSourceId = new PlanNodeId("aggregationSourceId");
+        Symbol groupingKey1 = new Symbol(BIGINT, "groupingKey1");
+        Symbol groupingKey2 = new Symbol(BIGINT, "groupingKey2");
+        tester().assertThat(new OptimizeMixedDistinctAggregations(tester().getPlannerContext(), TASK_COUNT_ESTIMATOR))
+                .setSystemProperty(DISTINCT_AGGREGATIONS_STRATEGY, "automatic")
+                .overrideStats(aggregationSourceId.toString(), PlanNodeStatsEstimate.builder()
+                        .addSymbolStatistics(groupingKey1, SymbolStatsEstimate.builder().setDistinctValuesCount(100 * clusterThreadCount).build())
+                        .addSymbolStatistics(groupingKey2, SymbolStatsEstimate.builder().setDistinctValuesCount(100 * clusterThreadCount).build()).build())
+                .on(p -> p.aggregation(builder -> builder
+                        .singleGroupingSet(groupingKey1, groupingKey2)
+                        .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
+                        .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
+                        .source(p.values(aggregationSourceId, p.symbol("a", BIGINT), p.symbol("b", BIGINT), p.symbol("groupingKey1", BIGINT), p.symbol("groupingKey2", BIGINT)))))
+                .doesNotFire();
+    }
+
+    @Test
     public void testAutomaticDecisionForThreeGroupByKeyWithLowCardinality()
     {
         int clusterThreadCount = NODES_COUNT * tester().getSession().getSystemProperty(TASK_CONCURRENCY, Integer.class);
@@ -1129,6 +1149,7 @@ public class TestOptimizeMixedDistinctAggregations
                         .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
                         .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
                         .source(p.values(
+                                aggregationSourceId,
                                 p.symbol("a", BIGINT),
                                 p.symbol("b", BIGINT),
                                 p.symbol("groupingKey1", BIGINT),
@@ -1148,6 +1169,7 @@ public class TestOptimizeMixedDistinctAggregations
                         .addAggregation(p.symbol("non-distinct", BIGINT), aggregation("sum", ImmutableList.of(new Reference(BIGINT, "a"))), ImmutableList.of(BIGINT))
                         .addAggregation(p.symbol("distinct", BIGINT), aggregation("sum", true, ImmutableList.of(new Reference(BIGINT, "b"))), ImmutableList.of(BIGINT))
                         .source(p.values(
+                                aggregationSourceId,
                                 p.symbol("a", BIGINT),
                                 p.symbol("b", BIGINT),
                                 p.symbol("groupingKey1", BIGINT),
