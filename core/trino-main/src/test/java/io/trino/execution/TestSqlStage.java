@@ -354,6 +354,94 @@ public class TestSqlStage
         stage.finish();
     }
 
+    @Test
+    public void testTaskFragmentReusedAcrossTasksWithSamePartitioning()
+    {
+        List<PlanFragment> capturedFragments = new ArrayList<>();
+        RemoteTaskFactory capturingFactory = new RemoteTaskFactory()
+        {
+            private final RemoteTaskFactory delegate = new MockRemoteTaskFactory(executor, scheduledExecutor);
+
+            @Override
+            public RemoteTask createRemoteTask(
+                    Session session,
+                    Span stageSpan,
+                    TaskId taskId,
+                    InternalNode node,
+                    boolean speculative,
+                    PlanFragment fragment,
+                    Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+                    Multimap<PlanNodeId, Split> initialSplits,
+                    OutputBuffers outputBuffers,
+                    PartitionedSplitCountTracker partitionedSplitCountTracker,
+                    Set<DynamicFilterId> outboundDynamicFilterIds,
+                    Optional<DataSize> estimatedMemory,
+                    boolean summarizeTaskInfo)
+            {
+                capturedFragments.add(fragment);
+                return delegate.createRemoteTask(session, stageSpan, taskId, node, speculative, fragment, tableCredentials, initialSplits, outputBuffers, partitionedSplitCountTracker, outboundDynamicFilterIds, estimatedMemory, summarizeTaskInfo);
+            }
+        };
+
+        SqlStage stage = createSqlStage(
+                dummyMetadata(),
+                new StageId(new QueryId("query"), 0),
+                createScanPlanFragment(),
+                ImmutableMap.of(),
+                capturingFactory,
+                TEST_SESSION,
+                true,
+                new NodeTaskMap(new FinalizerService()),
+                TestingInternalNodeManager.createDefault(),
+                executor,
+                noopTracer(),
+                Span.getInvalid(),
+                new SplitSchedulerStats(),
+                (_, _) -> OptionalInt.empty());
+
+        int[] bucketToPartition1 = new int[] {0, 1};
+        int[] bucketToPartition2 = new int[] {1, 0};
+
+        for (int partition = 0; partition < 3; partition++) {
+            InternalNode node = new InternalNode("node" + partition, "node" + partition + "-instance", URI.create("http://node/" + partition), NodeVersion.UNKNOWN, false);
+            stage.createTask(
+                    node,
+                    partition,
+                    0,
+                    Optional.of(bucketToPartition1),
+                    OptionalInt.empty(),
+                    PipelinedOutputBuffers.createInitial(ARBITRARY),
+                    ImmutableListMultimap.of(TABLE_SCAN_NODE_ID, SPLIT.split()),
+                    ImmutableSet.of(),
+                    Optional.empty(),
+                    false);
+        }
+
+        for (int partition = 3; partition < 5; partition++) {
+            InternalNode node = new InternalNode("node" + partition, "node" + partition + "-instance", URI.create("http://node/" + partition), NodeVersion.UNKNOWN, false);
+            stage.createTask(
+                    node,
+                    partition,
+                    0,
+                    Optional.of(bucketToPartition2),
+                    OptionalInt.empty(),
+                    PipelinedOutputBuffers.createInitial(ARBITRARY),
+                    ImmutableListMultimap.of(TABLE_SCAN_NODE_ID, SPLIT.split()),
+                    ImmutableSet.of(),
+                    Optional.empty(),
+                    false);
+        }
+
+        assertThat(capturedFragments).hasSize(5);
+        assertThat(capturedFragments.get(1)).isSameAs(capturedFragments.get(0));
+        assertThat(capturedFragments.get(2)).isSameAs(capturedFragments.get(0));
+        assertThat(capturedFragments.get(3)).isNotSameAs(capturedFragments.get(0));
+        assertThat(capturedFragments.get(3).getOutputPartitioningScheme().getBucketToPartition().orElseThrow()).containsExactly(1, 0);
+        assertThat(capturedFragments.get(4)).isSameAs(capturedFragments.get(3));
+
+        stage.finish();
+    }
+
     private void createTestTask(SqlStage stage, int partition)
     {
         InternalNode node = new InternalNode("node" + partition, "node" + partition + "-instance", URI.create("http://node/" + partition), NodeVersion.UNKNOWN, false);

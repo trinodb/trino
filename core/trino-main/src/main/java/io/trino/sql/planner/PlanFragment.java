@@ -305,6 +305,9 @@ public class PlanFragment
 
     public PlanFragment withoutStatsAndCosts()
     {
+        if (statsAndCosts.getStats().isEmpty() && statsAndCosts.getCosts().isEmpty()) {
+            return this;
+        }
         return new PlanFragment(
                 id,
                 root,

@@ -79,6 +79,7 @@ import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SymbolKeyDeserializer;
@@ -105,6 +106,13 @@ import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.UriInfo;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import tools.jackson.core.JsonGenerator;
+import tools.jackson.databind.BeanDescription;
+import tools.jackson.databind.SerializationConfig;
+import tools.jackson.databind.SerializationContext;
+import tools.jackson.databind.ValueSerializer;
+import tools.jackson.databind.module.SimpleModule;
+import tools.jackson.databind.ser.ValueSerializerModifier;
 
 import java.io.EOFException;
 import java.net.ConnectException;
@@ -119,6 +127,7 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
@@ -747,6 +756,153 @@ public class TestHttpRemoteTask
         assertThat(((HttpRemoteTask) remoteTask).splitBatchSize.get()).isGreaterThan(250);
     }
 
+    @Test
+    @Timeout(30)
+    public void testPlanFragmentSerializedOnceAcrossTasksAndRetries()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        testingTaskResource.setAcknowledgePlanOnReceive(true);
+        // Inject dropped connections before workers accept updates to force multiple retries
+        testingTaskResource.setConnectFailures(10);
+
+        AtomicInteger planSerializationCount = new AtomicInteger();
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
+                testingTaskResource,
+                createDynamicFilterService(),
+                new QueryManagerConfig(),
+                TASK_MANAGER_CONFIG,
+                planSerializationCount);
+
+        PlanFragment sharedFragment = TaskTestUtils.PLAN_FRAGMENT.withoutStatsAndCosts();
+        List<HttpRemoteTask> tasks = new ArrayList<>();
+        for (int partition = 0; partition < 5; partition++) {
+            HttpRemoteTask task = createRemoteTask(httpRemoteTaskFactory, partition, sharedFragment, ImmutableSet.of(), TEST_SESSION);
+            testingTaskResource.setInitialTaskInfo(task.getTaskInfo());
+            assertThat(task.hasSerializedPlanFragment()).isTrue();
+            tasks.add(task);
+        }
+
+        // Serialization is lazy until first sendUpdate
+        assertThat(planSerializationCount).hasValue(0);
+
+        tasks.forEach(HttpRemoteTask::start);
+
+        poll(() -> testingTaskResource.getConnectFailures() == 0);
+        poll(() -> testingTaskResource.getCreateOrUpdateCounter() >= 5);
+        poll(() -> tasks.stream().noneMatch(HttpRemoteTask::hasSerializedPlanFragment));
+
+        // Exactly one PlanFragment JSON serialization across all 5 tasks and all 10 dropped-connection retries
+        assertThat(planSerializationCount).hasValue(1);
+        assertThat(testingTaskResource.isPlanReceived()).isTrue();
+
+        // Once all tasks have acknowledged the plan (needsPlan = false), the weakly cached SerializedPlanFragment
+        // must become eligible for GC even while sharedFragment and httpRemoteTaskFactory remain strongly referenced
+        assertEventually(new Duration(10, SECONDS), () -> {
+            System.gc();
+            assertThat(httpRemoteTaskFactory.getCachedSerializedPlanFragmentCount()).isEqualTo(0);
+        });
+        assertThat(sharedFragment).isNotNull();
+
+        tasks.forEach(HttpRemoteTask::cancel);
+        poll(() -> tasks.stream().allMatch(task -> task.getTaskStatus().state().isDone()));
+        httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testSerializedPlanFragmentReleasedOnCancelBeforeStart()
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        AtomicInteger planSerializationCount = new AtomicInteger();
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
+                testingTaskResource,
+                createDynamicFilterService(),
+                new QueryManagerConfig(),
+                TASK_MANAGER_CONFIG,
+                planSerializationCount);
+
+        HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+        assertThat(remoteTask.hasSerializedPlanFragment()).isTrue();
+
+        remoteTask.cancel();
+        assertThat(remoteTask.hasSerializedPlanFragment()).isFalse();
+        assertThat(planSerializationCount).hasValue(0);
+
+        httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testSplitAssignmentOrderingUnderBatchingAndAdaptiveResize()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        testingTaskResource.setAcknowledgePlanOnReceive(true);
+
+        Session session = testSessionBuilder()
+                .setCatalog("tpch")
+                .setSchema(TINY_SCHEMA_NAME)
+                .setSystemProperty(REMOTE_TASK_ADAPTIVE_UPDATE_REQUEST_SIZE_ENABLED, "true")
+                .setSystemProperty(REMOTE_TASK_MAX_REQUEST_SIZE, "8kB")
+                .setSystemProperty(REMOTE_TASK_REQUEST_SIZE_HEADROOM, "1kB")
+                .setSystemProperty(REMOTE_TASK_GUARANTEED_SPLITS_PER_REQUEST, "1")
+                .build();
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session);
+
+        testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+        remoteTask.start();
+
+        int totalSplits = 150;
+        for (int batch = 0; batch < 3; batch++) {
+            Multimap<PlanNodeId, Split> splits = HashMultimap.create();
+            for (int i = 0; i < totalSplits / 3; i++) {
+                splits.put(TABLE_SCAN_NODE_ID, new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));
+            }
+            remoteTask.addSplits(splits);
+        }
+        remoteTask.noMoreSplits(TABLE_SCAN_NODE_ID);
+
+        poll(() -> testingTaskResource.getTaskSplitAssignment(TABLE_SCAN_NODE_ID) != null
+                && testingTaskResource.getTaskSplitAssignment(TABLE_SCAN_NODE_ID).getSplits().size() == totalSplits
+                && testingTaskResource.getTaskSplitAssignment(TABLE_SCAN_NODE_ID).isNoMoreSplits());
+
+        List<SplitAssignment> receivedBatches = testingTaskResource.getReceivedSplitBatches(TABLE_SCAN_NODE_ID);
+        assertThat(receivedBatches.size()).isGreaterThan(1);
+
+        List<Long> deliveredSequenceIds = new ArrayList<>();
+        for (int i = 0; i < receivedBatches.size(); i++) {
+            SplitAssignment batch = receivedBatches.get(i);
+            long previousInBatch = -1;
+            for (ScheduledSplit split : batch.getSplits()) {
+                assertThat(split.sequenceId()).isGreaterThan(previousInBatch);
+                previousInBatch = split.sequenceId();
+                deliveredSequenceIds.add(split.sequenceId());
+            }
+            if (i < receivedBatches.size() - 1) {
+                assertThat(batch.isNoMoreSplits()).isFalse();
+            }
+            else {
+                assertThat(batch.isNoMoreSplits()).isTrue();
+            }
+        }
+
+        assertThat(deliveredSequenceIds).hasSize(totalSplits);
+        for (int i = 0; i < totalSplits; i++) {
+            assertThat(deliveredSequenceIds.get(i)).isEqualTo((long) i);
+        }
+
+        remoteTask.cancel();
+        poll(() -> remoteTask.getTaskStatus().state().isDone());
+        poll(() -> remoteTask.getTaskInfo().taskStatus().state().isDone());
+        httpRemoteTaskFactory.stop();
+    }
+
     private void runTest(FailureScenario failureScenario)
             throws Exception
     {
@@ -811,13 +967,23 @@ public class TestHttpRemoteTask
 
     private HttpRemoteTask createRemoteTask(HttpRemoteTaskFactory httpRemoteTaskFactory, Set<DynamicFilterId> outboundDynamicFilterIds, Session session)
     {
+        return createRemoteTask(httpRemoteTaskFactory, 2, TaskTestUtils.PLAN_FRAGMENT, outboundDynamicFilterIds, session);
+    }
+
+    private HttpRemoteTask createRemoteTask(
+            HttpRemoteTaskFactory httpRemoteTaskFactory,
+            int partition,
+            PlanFragment planFragment,
+            Set<DynamicFilterId> outboundDynamicFilterIds,
+            Session session)
+    {
         return httpRemoteTaskFactory.createRemoteTask(
                 session,
                 Span.getInvalid(),
-                new TaskId(new StageId("test", 1), 2, 0),
+                new TaskId(new StageId("test", 1), partition, 0),
                 new InternalNode("node-id", NODE_INSTANCE_ID, URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, false),
                 false,
-                TaskTestUtils.PLAN_FRAGMENT,
+                planFragment,
                 ImmutableMap.of(),
                 ImmutableMultimap.of(),
                 PipelinedOutputBuffers.createInitial(BROADCAST),
@@ -857,6 +1023,39 @@ public class TestHttpRemoteTask
             QueryManagerConfig config,
             TaskManagerConfig taskManagerConfig)
     {
+        return createHttpRemoteTaskFactory(testingTaskResource, dynamicFilterService, config, taskManagerConfig, new AtomicInteger());
+    }
+
+    private static HttpRemoteTaskFactory createHttpRemoteTaskFactory(
+            TestingTaskResource testingTaskResource,
+            DynamicFilterService dynamicFilterService,
+            QueryManagerConfig config,
+            TaskManagerConfig taskManagerConfig,
+            AtomicInteger planFragmentSerializationCount)
+    {
+        SimpleModule countingModule = new SimpleModule();
+        countingModule.setSerializerModifier(new ValueSerializerModifier()
+        {
+            @Override
+            public ValueSerializer<?> modifySerializer(SerializationConfig serializationConfig, BeanDescription.Supplier beanDesc, ValueSerializer<?> serializer)
+            {
+                if (PlanFragment.class.isAssignableFrom(beanDesc.getBeanClass())) {
+                    @SuppressWarnings("unchecked")
+                    ValueSerializer<Object> delegate = (ValueSerializer<Object>) serializer;
+                    return new ValueSerializer<>()
+                    {
+                        @Override
+                        public void serialize(Object value, JsonGenerator generator, SerializationContext context)
+                        {
+                            planFragmentSerializationCount.incrementAndGet();
+                            delegate.serialize(value, generator, context);
+                        }
+                    };
+                }
+                return serializer;
+            }
+        });
+
         Bootstrap app = new Bootstrap(
                 new JsonModule(),
                 new HandleJsonModule(),
@@ -867,6 +1066,7 @@ public class TestHttpRemoteTask
                     {
                         binder.bind(JaxRsJsonMapper.class).in(SINGLETON);
                         binder.bind(Metadata.class).toInstance(createTestingMetadataManager());
+                        jsonBinder(binder).addModuleBinding().toInstance(countingModule);
                         jsonBinder(binder).addDeserializerBinding(Type.class).to(TypeDeserializer.class);
                         jsonBinder(binder).addDeserializerBinding(TypeDescriptor.class).to(TypeDescriptorDeserializer.class);
                         jsonBinder(binder).addKeyDeserializerBinding(TypeDescriptor.class).to(TypeDescriptorKeyDeserializer.class);
@@ -877,6 +1077,7 @@ public class TestHttpRemoteTask
                         jsonBinder(binder).addDeserializerBinding(Block.class).to(BlockJsonSerde.Deserializer.class);
                         jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
                         jsonCodecBinder(binder).bindJsonCodec(TaskUpdateRequest.class);
+                        jsonCodecBinder(binder).bindJsonCodec(PlanFragment.class);
                         jsonCodecBinder(binder).bindJsonCodec(FailTaskRequest.class);
 
                         binder.bind(BlockEncodingSimdSupport.class).toInstance(new BlockEncodingSimdSupport(true));
@@ -896,6 +1097,7 @@ public class TestHttpRemoteTask
                             JsonCodec<VersionedDynamicFilterDomains> dynamicFilterDomainsCodec,
                             JsonCodec<TaskInfo> taskInfoCodec,
                             JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec,
+                            JsonCodec<PlanFragment> planFragmentCodec,
                             JsonCodec<FailTaskRequest> failTaskRequestCodec)
                     {
                         JaxrsTestingHttpProcessor jaxrsTestingHttpProcessor = new JaxrsTestingHttpProcessor(URI.create("http://fake.invalid/"), testingTaskResource, jsonMapper)
@@ -920,6 +1122,7 @@ public class TestHttpRemoteTask
                                 dynamicFilterDomainsCodec,
                                 taskInfoCodec,
                                 taskUpdateRequestCodec,
+                                planFragmentCodec,
                                 failTaskRequestCodec,
                                 noopTracer(),
                                 new RemoteTaskStats(),
@@ -1003,7 +1206,9 @@ public class TestHttpRemoteTask
         private boolean taskUpdateResponseLost;
         private int connectFailures;
         private boolean planReceived;
+        private boolean acknowledgePlanOnReceive;
         private final List<String> deletedNodeInstanceIds = new ArrayList<>();
+        private final Map<PlanNodeId, List<SplitAssignment>> receivedSplitBatches = new HashMap<>();
 
         private long statusFetchCounter;
         private long taskInfoFetchCounter;
@@ -1056,6 +1261,7 @@ public class TestHttpRemoteTask
                 planReceived = true;
             }
             for (SplitAssignment splitAssignment : taskUpdateRequest.splitAssignments()) {
+                receivedSplitBatches.computeIfAbsent(splitAssignment.getPlanNodeId(), _ -> new ArrayList<>()).add(splitAssignment);
                 taskSplitAssignmentMap.compute(splitAssignment.getPlanNodeId(), (_, taskSplitAssignment) -> taskSplitAssignment == null ? splitAssignment : taskSplitAssignment.update(splitAssignment));
             }
             if (!taskUpdateRequest.dynamicFilterDomains().isEmpty()) {
@@ -1100,6 +1306,16 @@ public class TestHttpRemoteTask
         public synchronized boolean isPlanReceived()
         {
             return planReceived;
+        }
+
+        public synchronized void setAcknowledgePlanOnReceive(boolean acknowledgePlanOnReceive)
+        {
+            this.acknowledgePlanOnReceive = acknowledgePlanOnReceive;
+        }
+
+        public synchronized List<SplitAssignment> getReceivedSplitBatches(PlanNodeId planNodeId)
+        {
+            return ImmutableList.copyOf(receivedSplitBatches.getOrDefault(planNodeId, ImmutableList.of()));
         }
 
         public synchronized List<String> getDeletedNodeInstanceIds()
@@ -1271,6 +1487,7 @@ public class TestHttpRemoteTask
 
         private TaskInfo buildTaskInfo()
         {
+            boolean needsPlan = !(acknowledgePlanOnReceive && planReceived) && initialTaskInfo.needsPlan();
             return new TaskInfo(
                     buildTaskStatus(),
                     initialTaskInfo.lastHeartbeat(),
@@ -1278,7 +1495,7 @@ public class TestHttpRemoteTask
                     initialTaskInfo.noMoreSplits(),
                     initialTaskInfo.stats(),
                     initialTaskInfo.estimatedMemory(),
-                    initialTaskInfo.needsPlan());
+                    needsPlan);
         }
 
         private TaskStatus buildTaskStatus()

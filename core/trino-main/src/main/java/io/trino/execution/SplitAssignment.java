@@ -16,18 +16,21 @@ package io.trino.execution;
 import com.fasterxml.jackson.annotation.JsonCreator;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ImmutableSortedSet;
 import io.trino.sql.planner.plan.PlanNodeId;
 
+import java.util.Comparator;
 import java.util.Set;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableSortedSet.toImmutableSortedSet;
 import static java.util.Comparator.comparingLong;
 import static java.util.Objects.requireNonNull;
 
 public class SplitAssignment
 {
+    public static final Comparator<ScheduledSplit> SEQUENCE_ID_COMPARATOR = comparingLong(ScheduledSplit::sequenceId);
+
     private final PlanNodeId planNodeId;
     private final Set<ScheduledSplit> splits;
     private final boolean noMoreSplits;
@@ -40,8 +43,7 @@ public class SplitAssignment
     {
         this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
         // Sort the splits to make sure that the order of scheduling splits is deterministic
-        this.splits = requireNonNull(splits, "splits is null").stream()
-                .collect(toImmutableSortedSet(comparingLong(ScheduledSplit::sequenceId)));
+        this.splits = ImmutableSortedSet.copyOf(SEQUENCE_ID_COMPARATOR, requireNonNull(splits, "splits is null"));
         this.noMoreSplits = noMoreSplits;
     }
 

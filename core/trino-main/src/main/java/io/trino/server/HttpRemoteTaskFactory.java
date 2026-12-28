@@ -13,7 +13,10 @@
  */
 package io.trino.server;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.concurrent.BoundedExecutor;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
@@ -24,6 +27,7 @@ import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
 import io.trino.Session;
+import io.trino.cache.NonKeyEvictableCache;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.LocationFactory;
 import io.trino.execution.NodeTaskMap.PartitionedSplitCountTracker;
@@ -50,12 +54,14 @@ import org.weakref.jmx.Nested;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.trino.cache.SafeCaches.buildNonEvictableCacheWithWeakInvalidateAll;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -69,7 +75,12 @@ public class HttpRemoteTaskFactory
     private final JsonCodec<VersionedDynamicFilterDomains> dynamicFilterDomainsCodec;
     private final JsonCodec<TaskInfo> taskInfoCodec;
     private final JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec;
+    private final JsonCodec<PlanFragment> planFragmentCodec;
     private final JsonCodec<FailTaskRequest> failTaskRequestCoded;
+    private final NonKeyEvictableCache<PlanFragment, SerializedPlanFragment> serializedPlanFragments = buildNonEvictableCacheWithWeakInvalidateAll(
+            CacheBuilder.newBuilder()
+                    .weakKeys()
+                    .weakValues());
     private final Duration maxErrorDuration;
     private final Duration taskStatusRefreshMaxWait;
     private final Duration taskInfoUpdateInterval;
@@ -93,6 +104,7 @@ public class HttpRemoteTaskFactory
             JsonCodec<VersionedDynamicFilterDomains> dynamicFilterDomainsCodec,
             JsonCodec<TaskInfo> taskInfoCodec,
             JsonCodec<TaskUpdateRequest> taskUpdateRequestCodec,
+            JsonCodec<PlanFragment> planFragmentCodec,
             JsonCodec<FailTaskRequest> failTaskRequestCoded,
             Tracer tracer,
             RemoteTaskStats stats,
@@ -104,6 +116,7 @@ public class HttpRemoteTaskFactory
         this.dynamicFilterDomainsCodec = dynamicFilterDomainsCodec;
         this.taskInfoCodec = taskInfoCodec;
         this.taskUpdateRequestCodec = taskUpdateRequestCodec;
+        this.planFragmentCodec = requireNonNull(planFragmentCodec, "planFragmentCodec is null");
         this.failTaskRequestCoded = failTaskRequestCoded;
         this.maxErrorDuration = config.getRemoteTaskMaxErrorDuration();
         this.taskStatusRefreshMaxWait = taskConfig.getStatusRefreshMaxWait();
@@ -130,6 +143,7 @@ public class HttpRemoteTaskFactory
     @PreDestroy
     public void stop()
     {
+        serializedPlanFragments.invalidateAll();
         coreExecutor.shutdownNow();
         updateScheduledExecutor.shutdownNow();
         errorScheduledExecutor.shutdownNow();
@@ -151,6 +165,7 @@ public class HttpRemoteTaskFactory
             Optional<DataSize> estimatedMemory,
             boolean summarizeTaskInfo)
     {
+        SerializedPlanFragment serializedPlanFragment = getSerializedPlanFragment(fragment);
         return new HttpRemoteTask(
                 session,
                 stageSpan,
@@ -159,6 +174,7 @@ public class HttpRemoteTaskFactory
                 speculative,
                 locationFactory.createTaskLocation(node, taskId),
                 fragment,
+                serializedPlanFragment,
                 tableCredentials,
                 initialSplits,
                 outputBuffers,
@@ -182,5 +198,22 @@ public class HttpRemoteTaskFactory
                 dynamicFilterService,
                 outboundDynamicFilterIds,
                 estimatedMemory);
+    }
+
+    @VisibleForTesting
+    public long getCachedSerializedPlanFragmentCount()
+    {
+        serializedPlanFragments.cleanUp();
+        return serializedPlanFragments.size();
+    }
+
+    private SerializedPlanFragment getSerializedPlanFragment(PlanFragment fragment)
+    {
+        try {
+            return serializedPlanFragments.get(fragment, () -> new SerializedPlanFragment(fragment.withoutStatsAndCosts(), planFragmentCodec));
+        }
+        catch (ExecutionException e) {
+            throw new UncheckedExecutionException(e.getCause());
+        }
     }
 }

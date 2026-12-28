@@ -41,6 +41,7 @@ import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
 
+import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -90,6 +91,14 @@ public final class SqlStage
     private final Set<TaskId> finishedTasks = new HashSet<>();
     @GuardedBy("this")
     private final Set<TaskId> tasksWithFinalInfo = new HashSet<>();
+    @GuardedBy("this")
+    private PlanNode rewrittenRoot;
+    @GuardedBy("this")
+    private Optional<int[]> cachedBucketToPartition;
+    @GuardedBy("this")
+    private OptionalInt cachedSkewedBucketCount;
+    @GuardedBy("this")
+    private PlanFragment cachedTaskFragment;
 
     public static SqlStage createSqlStage(
             Metadata metadata,
@@ -175,7 +184,20 @@ public final class SqlStage
     // this is a separate method to ensure that the `this` reference is not leaked during construction
     private void initialize()
     {
-        stateMachine.addStateChangeListener(_ -> checkAllTaskFinal());
+        stateMachine.addStateChangeListener(state -> {
+            if (state.isDone()) {
+                clearCachedTaskFragment();
+            }
+            checkAllTaskFinal();
+        });
+    }
+
+    private synchronized void clearCachedTaskFragment()
+    {
+        rewrittenRoot = null;
+        cachedBucketToPartition = null;
+        cachedSkewedBucketCount = null;
+        cachedTaskFragment = null;
     }
 
     public StageId getStageId()
@@ -196,6 +218,7 @@ public final class SqlStage
     public synchronized void finish()
     {
         if (stateMachine.transitionToFinished()) {
+            clearCachedTaskFragment();
             tasks.values().forEach(RemoteTask::cancel);
         }
     }
@@ -203,6 +226,7 @@ public final class SqlStage
     public synchronized void abort()
     {
         if (stateMachine.transitionToAborted()) {
+            clearCachedTaskFragment();
             tasks.values().forEach(RemoteTask::abort);
         }
     }
@@ -211,6 +235,7 @@ public final class SqlStage
     {
         requireNonNull(throwable, "throwable is null");
         if (stateMachine.transitionToFailed(throwable)) {
+            clearCachedTaskFragment();
             tasks.values().forEach(RemoteTask::abort);
         }
     }
@@ -302,12 +327,7 @@ public final class SqlStage
         InternalNode currentNode = nodeManager.getCurrentInstance(node);
 
         // set partitioning information on coordinator side
-        PlanFragment fragment = stateMachine.getFragment();
-        fragment = fragment.withOutputPartitioning(bucketToPartition, skewedBucketCount);
-        PlanNode newRoot = fragment.getRoot();
-        LocalExchangePartitionRewriter rewriter = new LocalExchangePartitionRewriter(handle -> bucketCountProvider.getBucketCount(session, handle));
-        newRoot = SimplePlanRewriter.rewriteWith(rewriter, newRoot);
-        fragment = fragment.withRoot(newRoot);
+        PlanFragment fragment = getTaskFragment(bucketToPartition, skewedBucketCount);
 
         RemoteTask task = remoteTaskFactory.createRemoteTask(
                 session,
@@ -335,6 +355,41 @@ public final class SqlStage
         task.addFinalTaskInfoListener(this::updateFinalTaskInfo);
 
         return Optional.of(task);
+    }
+
+    @GuardedBy("this")
+    private PlanFragment getTaskFragment(Optional<int[]> bucketToPartition, OptionalInt skewedBucketCount)
+    {
+        if (cachedTaskFragment != null
+                && cachedSkewedBucketCount.equals(skewedBucketCount)
+                && bucketToPartitionEquals(cachedBucketToPartition, bucketToPartition)) {
+            return cachedTaskFragment;
+        }
+
+        if (rewrittenRoot == null) {
+            LocalExchangePartitionRewriter rewriter = new LocalExchangePartitionRewriter(handle -> bucketCountProvider.getBucketCount(session, handle));
+            rewrittenRoot = SimplePlanRewriter.rewriteWith(rewriter, stateMachine.getFragment().getRoot());
+        }
+
+        PlanFragment fragment = stateMachine.getFragment()
+                .withoutStatsAndCosts()
+                .withOutputPartitioning(bucketToPartition, skewedBucketCount)
+                .withRoot(rewrittenRoot);
+        cachedBucketToPartition = bucketToPartition;
+        cachedSkewedBucketCount = skewedBucketCount;
+        cachedTaskFragment = fragment;
+        return fragment;
+    }
+
+    private static boolean bucketToPartitionEquals(Optional<int[]> first, Optional<int[]> second)
+    {
+        if (first.isEmpty() && second.isEmpty()) {
+            return true;
+        }
+        if (first.isEmpty() || second.isEmpty()) {
+            return false;
+        }
+        return Arrays.equals(first.get(), second.get());
     }
 
     public void recordSplitSourceMetrics(PlanNodeId nodeId, Metrics metrics, long start)
