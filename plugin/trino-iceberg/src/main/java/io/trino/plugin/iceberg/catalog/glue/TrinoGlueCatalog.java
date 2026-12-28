@@ -421,11 +421,11 @@ public class TrinoGlueCatalog
                         ConnectorViewDefinition definition = ViewReaderUtil.PrestoViewReader.decodeViewData(table.viewOriginalText());
                         unfilteredResult.add(RelationColumnsMetadata.forView(name, definition.getColumns()));
                     }
-                    else if (isRedirected.test(name)) {
-                        unfilteredResult.add(RelationColumnsMetadata.forRedirectedTable(name));
-                    }
                     else if (!isIcebergTable(tableParameters)) {
-                        // This can be e.g. Hive, Delta table, a Hive view, etc. Skip for columns listing
+                        if (isRedirectedNonIcebergTable(name, table, isRedirected)) {
+                            unfilteredResult.add(RelationColumnsMetadata.forRedirectedTable(name));
+                        }
+                        // Otherwise this can be e.g. a Hive view, or a Hive/Delta table without redirection configured. Skip for columns listing
                     }
                     else {
                         Optional<List<ColumnMetadata>> columnMetadata = getCachedColumnMetadata(table);
@@ -512,12 +512,14 @@ public class TrinoGlueCatalog
                         Optional<String> comment = ViewReaderUtil.PrestoViewReader.decodeViewData(table.viewOriginalText()).getComment();
                         unfilteredResult.add(RelationCommentMetadata.forRelation(name, comment));
                     }
-                    else if (isRedirected.test(name)) {
-                        unfilteredResult.add(RelationCommentMetadata.forRedirectedTable(name));
-                    }
                     else if (!isIcebergTable(tableParameters)) {
-                        // This can be e.g. Hive, Delta table, a Hive view, etc. Would be returned by listTables, so do not skip it
-                        unfilteredResult.add(RelationCommentMetadata.forRelation(name, Optional.empty()));
+                        if (isRedirectedNonIcebergTable(name, table, isRedirected)) {
+                            unfilteredResult.add(RelationCommentMetadata.forRedirectedTable(name));
+                        }
+                        else {
+                            // This can be e.g. a Hive view, or a Hive/Delta table without redirection configured. Would be returned by listTables, so do not skip it
+                            unfilteredResult.add(RelationCommentMetadata.forRelation(name, Optional.empty()));
+                        }
                     }
                     else {
                         String metadataLocation = tableParameters.get(METADATA_LOCATION_PROP);
@@ -573,6 +575,17 @@ public class TrinoGlueCatalog
             }
             resultsCollector.accept(RelationCommentMetadata.forRelation(tableName, comment));
         }
+    }
+
+    private boolean isRedirectedNonIcebergTable(SchemaTableName name, Table table, Predicate<SchemaTableName> isRedirected)
+    {
+        if (VIRTUAL_VIEW.name().equals(getTableTypeNullable(table))) {
+            return false;
+        }
+        // Populate glueTableCache so redirectTable does not issue a redundant GetTable RPC.
+        // Potentially racy with invalidation, but TrinoGlueCatalog is session-scoped.
+        uncheckedCacheGet(glueTableCache, name, () -> table);
+        return isRedirected.test(name);
     }
 
     private static void logSkippedRelation(RuntimeException exception, SchemaTableName tableName)
