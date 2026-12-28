@@ -94,6 +94,7 @@ public class CachingJdbcClient
     private final Cache<ProcedureHandlesByQueryCacheKey, JdbcProcedureHandle> procedureHandlesByQueryCache;
     private final Cache<ColumnsCacheKey, List<JdbcColumnHandle>> columnsCache;
     private final Cache<TableListingCacheKey, List<RelationCommentMetadata>> tableCommentsCache;
+    private final Cache<TablePropertiesCacheKey, Map<String, Object>> tablePropertiesCache;
     private final Cache<JdbcTableHandle, TableStatistics> statisticsCache;
     private final Cache<RemoteTableName, List<JdbcColumnHandle>> tablePrimaryKeysCache;
 
@@ -142,6 +143,7 @@ public class CachingJdbcClient
         procedureHandlesByQueryCache = buildCache(ticker, cacheMaximumSize, metadataCachingTtl);
         columnsCache = buildCache(ticker, cacheMaximumSize, metadataCachingTtl);
         tableCommentsCache = buildCache(ticker, cacheMaximumSize, metadataCachingTtl);
+        tablePropertiesCache = buildCache(ticker, cacheMaximumSize, metadataCachingTtl);
         statisticsCache = buildCache(ticker, cacheMaximumSize, statisticsCachingTtl);
         tablePrimaryKeysCache = buildCache(ticker, cacheMaximumSize, statisticsCachingTtl);
     }
@@ -631,7 +633,14 @@ public class CachingJdbcClient
     @Override
     public Map<String, Object> getTableProperties(ConnectorSession session, JdbcTableHandle tableHandle)
     {
-        return delegate.getTableProperties(session, tableHandle);
+        if (tableHandle.isSynthetic()) {
+            return delegate.getTableProperties(session, tableHandle);
+        }
+        TablePropertiesCacheKey key = new TablePropertiesCacheKey(
+                getIdentityKey(session),
+                getSessionProperties(session),
+                tableHandle.asPlainTable().getSchemaTableName());
+        return get(tablePropertiesCache, key, () -> delegate.getTableProperties(session, tableHandle));
     }
 
     @Override
@@ -699,9 +708,12 @@ public class CachingJdbcClient
         tableNamesCache.invalidateAll();
         tableHandlesByNameCache.invalidateAll();
         tableHandlesByQueryCache.invalidateAll();
+        procedureHandlesByQueryCache.invalidateAll();
         columnsCache.invalidateAll();
         tableCommentsCache.invalidateAll();
+        tablePropertiesCache.invalidateAll();
         statisticsCache.invalidateAll();
+        tablePrimaryKeysCache.invalidateAll();
     }
 
     private IdentityCacheKey getIdentityKey(ConnectorSession session)
@@ -733,7 +745,9 @@ public class CachingJdbcClient
         tableHandlesByQueryCache.invalidateAll();
         invalidateAllIf(tableNamesCache, key -> key.schemaName.equals(Optional.of(schemaTableName.getSchemaName())));
         invalidateAllIf(tableCommentsCache, key -> key.schemaName.equals(Optional.of(schemaTableName.getSchemaName())));
+        invalidateAllIf(tablePropertiesCache, key -> key.table.equals(schemaTableName));
         invalidateAllIf(statisticsCache, key -> key.mayReference(schemaTableName));
+        tablePrimaryKeysCache.invalidateAll();
     }
 
     private void invalidateColumnsCache(SchemaTableName table)
@@ -778,14 +792,36 @@ public class CachingJdbcClient
     }
 
     @VisibleForTesting
+    CacheStats getTablePropertiesCacheStats()
+    {
+        return tablePropertiesCache.stats();
+    }
+
+    @VisibleForTesting
     CacheStats getStatisticsCacheStats()
     {
         return statisticsCache.stats();
     }
 
+    @VisibleForTesting
+    CacheStats getTablePrimaryKeysCacheStats()
+    {
+        return tablePrimaryKeysCache.stats();
+    }
+
     private record ColumnsCacheKey(IdentityCacheKey identity, Map<String, Object> sessionProperties, SchemaTableName table)
     {
         private ColumnsCacheKey
+        {
+            requireNonNull(identity, "identity is null");
+            sessionProperties = ImmutableMap.copyOf(requireNonNull(sessionProperties, "sessionProperties is null"));
+            requireNonNull(table, "table is null");
+        }
+    }
+
+    private record TablePropertiesCacheKey(IdentityCacheKey identity, Map<String, Object> sessionProperties, SchemaTableName table)
+    {
+        private TablePropertiesCacheKey
         {
             requireNonNull(identity, "identity is null");
             sessionProperties = ImmutableMap.copyOf(requireNonNull(sessionProperties, "sessionProperties is null"));
@@ -877,6 +913,13 @@ public class CachingJdbcClient
     public CacheStatsMBean getColumnsCache()
     {
         return new CacheStatsMBean(columnsCache);
+    }
+
+    @Managed
+    @Nested
+    public CacheStatsMBean getTablePropertiesCache()
+    {
+        return new CacheStatsMBean(tablePropertiesCache);
     }
 
     @Managed

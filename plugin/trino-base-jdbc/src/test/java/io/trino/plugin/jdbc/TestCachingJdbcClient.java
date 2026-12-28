@@ -47,6 +47,7 @@ import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
+import java.sql.Types;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -60,6 +61,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -803,40 +807,389 @@ public class TestCachingJdbcClient
     }
 
     @Test
-    public void testFlushCache()
+    public void testTablePropertiesCached()
     {
+        AtomicInteger uncachedDelegateCalls = new AtomicInteger();
+        AtomicInteger cachedDelegateCalls = new AtomicInteger();
+        AtomicReference<Map<String, Object>> currentProperties = new AtomicReference<>(ImmutableMap.of("prop", "v1"));
+
+        JdbcClient uncachedDelegate = jdbcClientWithTableProperties((_, _) -> {
+            uncachedDelegateCalls.incrementAndGet();
+            return currentProperties.get();
+        });
+        CachingJdbcClient uncachedClient = cachingClientBuilder()
+                .delegate(uncachedDelegate)
+                .config(new BaseJdbcConfig().setMetadataCacheTtl(ZERO))
+                .build();
+
+        JdbcClient cachedDelegate = jdbcClientWithTableProperties((_, _) -> {
+            cachedDelegateCalls.incrementAndGet();
+            return currentProperties.get();
+        });
         CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
-                .delegate(jdbcClientWithTableStats())
+                .delegate(cachedDelegate)
+                .build();
+
+        JdbcTableHandle table = createTable(new SchemaTableName(schema, "table_properties_cached"));
+
+        // Baseline without caching: 5 calls -> 5 delegate invocations
+        assertTablePropertiesCacheStats(uncachedClient).loads(5).misses(5).afterRunning(() -> {
+            for (int i = 0; i < 5; i++) {
+                assertThat(uncachedClient.getTableProperties(SESSION, table)).containsExactlyEntriesOf(ImmutableMap.of("prop", "v1"));
+            }
+        });
+        assertThat(uncachedDelegateCalls.get()).isEqualTo(5);
+
+        // With caching: 5 calls -> 1 delegate invocation (1 miss/load, 4 hits)
+        assertTablePropertiesCacheStats(cachingJdbcClient).loads(1).misses(1).hits(4).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(SESSION, table)).containsExactlyEntriesOf(ImmutableMap.of("prop", "v1"));
+            currentProperties.set(ImmutableMap.of("prop", "v2"));
+            for (int i = 0; i < 4; i++) {
+                assertThat(cachingJdbcClient.getTableProperties(SESSION, table)).containsExactlyEntriesOf(ImmutableMap.of("prop", "v1"));
+            }
+        });
+        assertThat(cachedDelegateCalls.get()).isEqualTo(1);
+
+        dropTable(table);
+    }
+
+    @Test
+    public void testTablePropertiesCachedPerSessionAndIdentity()
+    {
+        AtomicInteger delegateCalls = new AtomicInteger();
+        CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
+                .delegate(jdbcClientWithTableProperties((session, _) -> {
+                    delegateCalls.incrementAndGet();
+                    String sessionName = session.getProperty("session_name", String.class);
+                    return ImmutableMap.of(
+                            "user", session.getUser(),
+                            "session", sessionName == null ? "default" : sessionName);
+                }))
+                .identityCacheMapping(new ExtraCredentialsBasedIdentityCacheMapping(new ExtraCredentialConfig()
+                        .setUserCredentialName("user")
+                        .setPasswordCredentialName("password")))
+                .build();
+
+        ConnectorSession aliceFirst = TestingConnectorSession.builder()
+                .setIdentity(ConnectorIdentity.forUser("alice")
+                        .withExtraCredentials(ImmutableMap.of("user", "alice"))
+                        .build())
+                .setPropertyMetadata(PROPERTY_METADATA)
+                .setPropertyValues(ImmutableMap.of("session_name", "first"))
+                .build();
+        ConnectorSession aliceSecond = TestingConnectorSession.builder()
+                .setIdentity(ConnectorIdentity.forUser("alice")
+                        .withExtraCredentials(ImmutableMap.of("user", "alice"))
+                        .build())
+                .setPropertyMetadata(PROPERTY_METADATA)
+                .setPropertyValues(ImmutableMap.of("session_name", "second"))
+                .build();
+        ConnectorSession bobFirst = TestingConnectorSession.builder()
+                .setIdentity(ConnectorIdentity.forUser("bob")
+                        .withExtraCredentials(ImmutableMap.of("user", "bob"))
+                        .build())
+                .setPropertyMetadata(PROPERTY_METADATA)
+                .setPropertyValues(ImmutableMap.of("session_name", "first"))
+                .build();
+
+        JdbcTableHandle table = createTable(new SchemaTableName(schema, "table_properties_scoped"));
+
+        assertTablePropertiesCacheStats(cachingJdbcClient).loads(3).misses(3).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(aliceFirst, table))
+                    .containsExactlyEntriesOf(ImmutableMap.of("user", "alice", "session", "first"));
+            assertThat(cachingJdbcClient.getTableProperties(aliceSecond, table))
+                    .containsExactlyEntriesOf(ImmutableMap.of("user", "alice", "session", "second"));
+            assertThat(cachingJdbcClient.getTableProperties(bobFirst, table))
+                    .containsExactlyEntriesOf(ImmutableMap.of("user", "bob", "session", "first"));
+        });
+        assertThat(delegateCalls.get()).isEqualTo(3);
+
+        assertTablePropertiesCacheStats(cachingJdbcClient).hits(3).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(aliceFirst, table))
+                    .containsExactlyEntriesOf(ImmutableMap.of("user", "alice", "session", "first"));
+            assertThat(cachingJdbcClient.getTableProperties(aliceSecond, table))
+                    .containsExactlyEntriesOf(ImmutableMap.of("user", "alice", "session", "second"));
+            assertThat(cachingJdbcClient.getTableProperties(bobFirst, table))
+                    .containsExactlyEntriesOf(ImmutableMap.of("user", "bob", "session", "first"));
+        });
+        assertThat(delegateCalls.get()).isEqualTo(3);
+
+        dropTable(table);
+    }
+
+    @Test
+    public void testTablePropertiesSyntheticHandleBypassesCache()
+    {
+        AtomicInteger delegateCalls = new AtomicInteger();
+        CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
+                .delegate(jdbcClientWithTableProperties((_, _) -> {
+                    delegateCalls.incrementAndGet();
+                    return ImmutableMap.of("calls", delegateCalls.get());
+                }))
+                .build();
+
+        JdbcTableHandle plainTable = createTable(new SchemaTableName(schema, "table_properties_synthetic"));
+        JdbcTableHandle constrainedTable = plainTable.intersectedWithConstraint(TupleDomain.none());
+        JdbcTableHandle queryTable = new JdbcTableHandle(
+                new JdbcQueryRelationHandle(new PreparedQuery("SELECT * FROM table_properties_synthetic", List.of())),
+                TupleDomain.all(),
+                ImmutableList.of(),
+                Optional.empty(),
+                OptionalLong.empty(),
+                Optional.empty(),
+                Optional.of(Set.of(plainTable.asPlainTable().getSchemaTableName())),
+                0,
+                Optional.empty(),
+                ImmutableList.of());
+
+        assertThat(constrainedTable.isSynthetic()).isTrue();
+        assertThat(queryTable.isSynthetic()).isTrue();
+
+        assertCacheStats(cachingJdbcClient).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(SESSION, constrainedTable)).containsExactlyEntriesOf(ImmutableMap.of("calls", 1));
+            assertThat(cachingJdbcClient.getTableProperties(SESSION, constrainedTable)).containsExactlyEntriesOf(ImmutableMap.of("calls", 2));
+            assertThat(cachingJdbcClient.getTableProperties(SESSION, queryTable)).containsExactlyEntriesOf(ImmutableMap.of("calls", 3));
+            assertThat(cachingJdbcClient.getTableProperties(SESSION, queryTable)).containsExactlyEntriesOf(ImmutableMap.of("calls", 4));
+        });
+        assertThat(delegateCalls.get()).isEqualTo(4);
+
+        dropTable(plainTable);
+    }
+
+    @Test
+    public void testTablePropertiesCacheInvalidation()
+    {
+        AtomicInteger version = new AtomicInteger(1);
+        CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
+                .delegate(jdbcClientWithTableProperties((_, handle) -> ImmutableMap.of(
+                        "table", handle.asPlainTable().getSchemaTableName().getTableName(),
+                        "version", version.get())))
+                .build();
+        ConnectorSession firstSession = createSession("first");
+        ConnectorSession secondSession = createSession("second");
+
+        JdbcTableHandle firstTable = createTable(new SchemaTableName(schema, "first_props_table"));
+        JdbcTableHandle secondTable = createTable(new SchemaTableName(schema, "second_props_table"));
+
+        // Populate cache for both tables across both sessions
+        assertTablePropertiesCacheStats(cachingJdbcClient).loads(4).misses(4).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(firstSession, firstTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "first_props_table", "version", 1));
+            assertThat(cachingJdbcClient.getTableProperties(secondSession, firstTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "first_props_table", "version", 1));
+            assertThat(cachingJdbcClient.getTableProperties(firstSession, secondTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "second_props_table", "version", 1));
+            assertThat(cachingJdbcClient.getTableProperties(secondSession, secondTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "second_props_table", "version", 1));
+        });
+
+        version.set(2);
+        // setTableProperties invalidates only firstTable for all sessions
+        cachingJdbcClient.setTableProperties(firstSession, firstTable, ImmutableMap.of());
+
+        assertTablePropertiesCacheStats(cachingJdbcClient).loads(2).misses(2).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(firstSession, firstTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "first_props_table", "version", 2));
+            assertThat(cachingJdbcClient.getTableProperties(secondSession, firstTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "first_props_table", "version", 2));
+        });
+
+        // secondTable remains cached
+        assertTablePropertiesCacheStats(cachingJdbcClient).hits(2).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(firstSession, secondTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "second_props_table", "version", 1));
+            assertThat(cachingJdbcClient.getTableProperties(secondSession, secondTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "second_props_table", "version", 1));
+        });
+
+        version.set(3);
+        // dropTable invalidates firstTable while secondTable remains cached
+        cachingJdbcClient.dropTable(firstSession, firstTable);
+        JdbcTableHandle recreatedFirstTable = createTable(new SchemaTableName(schema, "first_props_table"));
+
+        assertTablePropertiesCacheStats(cachingJdbcClient).loads(1).misses(1).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(firstSession, recreatedFirstTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "first_props_table", "version", 3));
+            assertThat(cachingJdbcClient.getTableProperties(firstSession, secondTable))
+                    .containsExactlyEntriesOf(ImmutableMap.of("table", "second_props_table", "version", 1));
+        });
+
+        dropTable(recreatedFirstTable);
+        dropTable(secondTable);
+    }
+
+    @Test
+    public void testTablePrimaryKeysCacheInvalidation()
+    {
+        AtomicInteger primaryKeyCalls = new AtomicInteger();
+        JdbcColumnHandle pkColumn = JdbcColumnHandle.builder()
+                .setColumnName("id")
+                .setJdbcTypeHandle(new JdbcTypeHandle(Types.INTEGER, Optional.of("integer"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()))
+                .setColumnType(INTEGER)
+                .build();
+        CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
+                .delegate(new ForwardingJdbcClient()
+                {
+                    @Override
+                    protected JdbcClient delegate()
+                    {
+                        return database.getJdbcClient();
+                    }
+
+                    @Override
+                    public List<JdbcColumnHandle> getPrimaryKeys(ConnectorSession session, RemoteTableName remoteTableName)
+                    {
+                        primaryKeyCalls.incrementAndGet();
+                        return ImmutableList.of(pkColumn);
+                    }
+                })
+                .build();
+
+        JdbcTableHandle table = createTable(new SchemaTableName(schema, "pk_invalidation_table"));
+        // MySQL-style RemoteTableName with catalogName set and schemaName empty (must not call RemoteTableName.getSchemaTableName())
+        RemoteTableName mysqlStyleRemoteTableName = new RemoteTableName(Optional.of("my_catalog"), Optional.empty(), "PK_INVALIDATION_TABLE");
+
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(SESSION, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(SESSION, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        assertThat(primaryKeyCalls.get()).isEqualTo(1);
+
+        // invalidateTableCaches via dropTable must evict tablePrimaryKeysCache without throwing NoSuchElementException
+        cachingJdbcClient.dropTable(SESSION, table);
+
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(SESSION, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        assertThat(primaryKeyCalls.get()).isEqualTo(2);
+
+        // flushCache must also evict tablePrimaryKeysCache
+        cachingJdbcClient.flushCache();
+
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(SESSION, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        assertThat(primaryKeyCalls.get()).isEqualTo(3);
+    }
+
+    @Test
+    public void testFlushCache()
+            throws Exception
+    {
+        AtomicInteger tablePropertiesCalls = new AtomicInteger();
+        AtomicInteger primaryKeysCalls = new AtomicInteger();
+        JdbcColumnHandle pkColumn = JdbcColumnHandle.builder()
+                .setColumnName("id")
+                .setJdbcTypeHandle(new JdbcTypeHandle(Types.INTEGER, Optional.of("integer"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()))
+                .setColumnType(INTEGER)
+                .build();
+        CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
+                .delegate(new ForwardingJdbcClient()
+                {
+                    @Override
+                    protected JdbcClient delegate()
+                    {
+                        return database.getJdbcClient();
+                    }
+
+                    @Override
+                    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
+                    {
+                        return NON_EMPTY_STATS;
+                    }
+
+                    @Override
+                    public Map<String, Object> getTableProperties(ConnectorSession session, JdbcTableHandle tableHandle)
+                    {
+                        tablePropertiesCalls.incrementAndGet();
+                        return ImmutableMap.of("calls", tablePropertiesCalls.get());
+                    }
+
+                    @Override
+                    public List<JdbcColumnHandle> getPrimaryKeys(ConnectorSession session, RemoteTableName remoteTableName)
+                    {
+                        primaryKeysCalls.incrementAndGet();
+                        return ImmutableList.of(pkColumn);
+                    }
+                })
                 .build();
         ConnectorSession session = createSession("asession");
 
-        JdbcTableHandle first = createTable(new SchemaTableName(schema, "atable"));
+        SchemaTableName tableName = new SchemaTableName(schema, "atable");
+        JdbcTableHandle first = createTable(tableName);
+        createProcedure("flush_test_procedure");
+        ProcedureQuery procedureQuery = new ProcedureQuery("CALL %s.flush_test_procedure ('%s')".formatted(schema, tableName));
+        RemoteTableName mysqlStyleRemoteTableName = new RemoteTableName(Optional.of("my_catalog"), Optional.empty(), "ATABLE");
 
-        // load table
+        // load all caches
         assertStatisticsCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getTableStatistics(session, first)).isEqualTo(NON_EMPTY_STATS);
         });
+        assertTablePropertiesCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(session, first)).containsExactlyEntriesOf(ImmutableMap.of("calls", 1));
+        });
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(session, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        JdbcProcedureHandle cachedProcedure = assertProcedureHandleByQueryCache(cachingJdbcClient)
+                .loads(1)
+                .misses(1)
+                .calling(() -> cachingJdbcClient.getProcedureHandle(session, procedureQuery));
 
-        // read from cache
+        // read from caches
         assertStatisticsCacheStats(cachingJdbcClient).hits(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getTableStatistics(session, first)).isEqualTo(NON_EMPTY_STATS);
+        });
+        assertTablePropertiesCacheStats(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(session, first)).containsExactlyEntriesOf(ImmutableMap.of("calls", 1));
+        });
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(session, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        assertProcedureHandleByQueryCache(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getProcedureHandle(session, procedureQuery)).isSameAs(cachedProcedure);
         });
 
         // flush cache
         cachingJdbcClient.flushCache();
-        JdbcTableHandle secondFirst = createTable(new SchemaTableName(schema, "first"));
 
-        // load table again
+        // all caches reload after flush
         assertStatisticsCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
-            assertThat(cachingJdbcClient.getTableStatistics(session, secondFirst)).isEqualTo(NON_EMPTY_STATS);
+            assertThat(cachingJdbcClient.getTableStatistics(session, first)).isEqualTo(NON_EMPTY_STATS);
         });
+        assertTablePropertiesCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(session, first)).containsExactlyEntriesOf(ImmutableMap.of("calls", 2));
+        });
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(session, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        JdbcProcedureHandle reloadedProcedure = assertProcedureHandleByQueryCache(cachingJdbcClient)
+                .loads(1)
+                .misses(1)
+                .calling(() -> cachingJdbcClient.getProcedureHandle(session, procedureQuery));
+        assertThat(reloadedProcedure).isNotSameAs(cachedProcedure);
+        assertThat(reloadedProcedure.getProcedureQuery()).isEqualTo(procedureQuery);
+        assertThat(tablePropertiesCalls.get()).isEqualTo(2);
+        assertThat(primaryKeysCalls.get()).isEqualTo(2);
 
-        // read table from cache
+        // read from caches again
         assertStatisticsCacheStats(cachingJdbcClient).hits(1).afterRunning(() -> {
-            assertThat(cachingJdbcClient.getTableStatistics(session, secondFirst)).isEqualTo(NON_EMPTY_STATS);
+            assertThat(cachingJdbcClient.getTableStatistics(session, first)).isEqualTo(NON_EMPTY_STATS);
+        });
+        assertTablePropertiesCacheStats(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableProperties(session, first)).containsExactlyEntriesOf(ImmutableMap.of("calls", 2));
+        });
+        assertTablePrimaryKeysCacheStats(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getPrimaryKeys(session, mysqlStyleRemoteTableName)).containsExactly(pkColumn);
+        });
+        assertProcedureHandleByQueryCache(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getProcedureHandle(session, procedureQuery)).isSameAs(reloadedProcedure);
         });
 
         // cleanup
+        dropProcedure("flush_test_procedure");
         jdbcClient.dropTable(SESSION, first);
     }
 
@@ -1191,6 +1544,27 @@ public class TestCachingJdbcClient
         }
     }
 
+    private JdbcClient jdbcClientWithTableProperties(BiFunction<ConnectorSession, JdbcTableHandle, Map<String, Object>> tablePropertiesProvider)
+    {
+        return new ForwardingJdbcClient()
+        {
+            @Override
+            protected JdbcClient delegate()
+            {
+                return database.getJdbcClient();
+            }
+
+            @Override
+            public Map<String, Object> getTableProperties(ConnectorSession session, JdbcTableHandle tableHandle)
+            {
+                return tablePropertiesProvider.apply(session, tableHandle);
+            }
+
+            @Override
+            public void setTableProperties(ConnectorSession session, JdbcTableHandle handle, Map<String, Optional<Object>> properties) {}
+        };
+    }
+
     private JdbcClient jdbcClientWithTableStats()
     {
         return new ForwardingJdbcClient()
@@ -1244,9 +1618,19 @@ public class TestCachingJdbcClient
         return assertCacheStats(client, CachingJdbcCache.COLUMNS_CACHE);
     }
 
+    private static SingleJdbcCacheStatsAssertions assertTablePropertiesCacheStats(CachingJdbcClient client)
+    {
+        return assertCacheStats(client, CachingJdbcCache.TABLE_PROPERTIES_CACHE);
+    }
+
     private static SingleJdbcCacheStatsAssertions assertStatisticsCacheStats(CachingJdbcClient client)
     {
         return assertCacheStats(client, CachingJdbcCache.STATISTICS_CACHE);
+    }
+
+    private static SingleJdbcCacheStatsAssertions assertTablePrimaryKeysCacheStats(CachingJdbcClient client)
+    {
+        return assertCacheStats(client, CachingJdbcCache.TABLE_PRIMARY_KEYS_CACHE);
     }
 
     private static SingleJdbcCacheStatsAssertions assertCacheStats(CachingJdbcClient client, CachingJdbcCache cache)
@@ -1375,7 +1759,9 @@ public class TestCachingJdbcClient
         TABLE_HANDLES_BY_QUERY_CACHE(CachingJdbcClient::getTableHandlesByQueryCacheStats),
         PROCEDURE_HANDLES_BY_QUERY_CACHE(CachingJdbcClient::getProcedureHandlesByQueryCacheStats),
         COLUMNS_CACHE(CachingJdbcClient::getColumnsCacheStats),
+        TABLE_PROPERTIES_CACHE(CachingJdbcClient::getTablePropertiesCacheStats),
         STATISTICS_CACHE(CachingJdbcClient::getStatisticsCacheStats),
+        TABLE_PRIMARY_KEYS_CACHE(CachingJdbcClient::getTablePrimaryKeysCacheStats),
         /**/;
 
         private final Function<CachingJdbcClient, CacheStats> statsGetter;
