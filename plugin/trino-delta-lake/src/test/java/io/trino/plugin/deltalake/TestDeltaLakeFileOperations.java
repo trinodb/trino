@@ -870,65 +870,47 @@ public class TestDeltaLakeFileOperations
             TimeUnit.MILLISECONDS.sleep(5);
         }
 
-        ImmutableList.Builder<FileOperation> allVersionOperationsBuilder = ImmutableList.builder();
-        for (int i = 0; i <= 25; i++) {
-            allVersionOperationsBuilder
-                    .add(new FileOperation(TRANSACTION_LOG_JSON, "%020d.json".formatted(i), "InputFile.newStream"))
-                    .add(new FileOperation(TRANSACTION_LOG_JSON, "%020d.json".formatted(i), "InputFile.length"));
-        }
-        List<FileOperation> allInsertOperations = allVersionOperationsBuilder.build();
-
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timeAfterCreateTable + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 0, 2, 1))
+                        .addAll(transactionLogJsonOperations(0))
                         .add(new FileOperation(CHECKSUM, "00000000000000000000.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(1) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 0, 2, 3))
+                        .addAll(transactionLogJsonOperations(0, 1, 2))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 2)
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(2) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 0, 2, 4, 3))
+                        .addAll(transactionLogJsonOperations(0, 1, 2, 3))
                         .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 3)
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(8) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000009.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 9, 11, 10))
+                        .addAll(transactionLogJsonOperations(0, 1, 2, 3, 4, 5, 6, 7, 8, 9))
                         .add(new FileOperation(CHECKSUM, "00000000000000000009.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000009.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 9)
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(13) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(11 * 2, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000014.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 15, 14))
+                        .addAll(transactionLogJsonOperations(11, 12, 13, 14))
                         .add(new FileOperation(CHECKSUM, "00000000000000000014.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000014.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000010.checkpoint.parquet", "InputFile.length"), 2)
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000010.checkpoint.parquet", "InputFile.newInput"), 2)
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 14)
@@ -936,12 +918,10 @@ public class TestDeltaLakeFileOperations
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(20) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(20 * 2, 22 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 21, 23, 22))
+                        .addAll(transactionLogJsonOperations(21))
                         .add(new FileOperation(CHECKSUM, "00000000000000000021.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000022.json", "InputFile.length"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.length"), 2)
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.newInput"), 2)
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 21)
@@ -949,18 +929,11 @@ public class TestDeltaLakeFileOperations
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(23) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(20 * 2, 25 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000022.json", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000022.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000023.json", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000023.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000024.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 21, 23, 25, 24))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000027.json", "InputFile.length"))
+                        .addAll(transactionLogJsonOperations(21, 22, 23, 24))
                         .add(new FileOperation(CHECKSUM, "00000000000000000024.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000024.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000025.json", "InputFile.length"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.length"), 2)
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.newInput"), 2)
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 24)
@@ -2153,6 +2126,17 @@ public class TestDeltaLakeFileOperations
         CDF_DATA,
         DELETION_VECTOR,
         CHECKSUM,
+    }
+
+    private static List<FileOperation> transactionLogJsonOperations(int... versions)
+    {
+        ImmutableList.Builder<FileOperation> operations = ImmutableList.builder();
+        for (int version : versions) {
+            String fileName = "%020d.json".formatted(version);
+            operations.add(new FileOperation(TRANSACTION_LOG_JSON, fileName, "InputFile.newStream"));
+            operations.add(new FileOperation(TRANSACTION_LOG_JSON, fileName, "InputFile.length"));
+        }
+        return operations.build();
     }
 
     private void registerTable(String name, String resourcePath)

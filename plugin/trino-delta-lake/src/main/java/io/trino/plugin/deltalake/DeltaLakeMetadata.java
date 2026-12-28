@@ -468,8 +468,6 @@ public class DeltaLakeMetadata
 
     private static final String CHECK_CONSTRAINT_CONVERT_FAIL_EXPRESSION = "CAST(fail('Failed to convert Delta check constraints to Trino expression') AS boolean)";
 
-    private static final int TEMPORAL_TIME_TRAVEL_LINEAR_SEARCH_MAX_SIZE = 1000;
-
     private final DeltaLakeMetastore metastore;
     private final TransactionLogAccess transactionLogAccess;
     private final CachingTableStatisticsProvider tableStatisticsProvider;
@@ -643,15 +641,15 @@ public class DeltaLakeMetadata
         }
     }
 
-    private static long getVersion(ConnectorSession session, TrinoFileSystem fileSystem, String tableLocation, ConnectorTableVersion version, Executor executor)
+    private static long getVersion(ConnectorSession session, TrinoFileSystem fileSystem, String tableLocation, ConnectorTableVersion version)
     {
         return switch (version.getPointerType()) {
-            case TEMPORAL -> getTemporalSnapshotIdFromVersion(session, fileSystem, tableLocation, version, executor);
+            case TEMPORAL -> getTemporalSnapshotIdFromVersion(session, fileSystem, tableLocation, version);
             case TARGET_ID -> getTargetVersion(fileSystem, tableLocation, version);
         };
     }
 
-    private static long getTemporalSnapshotIdFromVersion(ConnectorSession session, TrinoFileSystem fileSystem, String tableLocation, ConnectorTableVersion version, Executor executor)
+    private static long getTemporalSnapshotIdFromVersion(ConnectorSession session, TrinoFileSystem fileSystem, String tableLocation, ConnectorTableVersion version)
     {
         Type versionType = version.getVersionType();
         if (versionType.equals(DATE)) {
@@ -661,7 +659,7 @@ public class DeltaLakeMetadata
                     .atZone(session.getTimeZoneKey().getZoneId())
                     .toInstant()
                     .toEpochMilli();
-            return findSnapshotIdAsOfTime(fileSystem, tableLocation, epochMillis, executor);
+            return findSnapshotIdAsOfTime(fileSystem, tableLocation, epochMillis);
         }
         if (versionType instanceof TimestampType timestampVersionType) {
             long epochMicrosUtc = timestampVersionType.isShort()
@@ -672,22 +670,22 @@ public class DeltaLakeMetadata
                     .atZone(session.getTimeZoneKey().getZoneId())
                     .toInstant()
                     .toEpochMilli();
-            return findSnapshotIdAsOfTime(fileSystem, tableLocation, epochMillis, executor);
+            return findSnapshotIdAsOfTime(fileSystem, tableLocation, epochMillis);
         }
         if (versionType instanceof TimestampWithTimeZoneType timeZonedVersionType) {
             long epochMillis = timeZonedVersionType.isShort()
                     ? unpackMillisUtc((long) version.getVersion())
                     : ((LongTimestampWithTimeZone) version.getVersion()).getEpochMillis();
-            return findSnapshotIdAsOfTime(fileSystem, tableLocation, epochMillis, executor);
+            return findSnapshotIdAsOfTime(fileSystem, tableLocation, epochMillis);
         }
 
         throw new TrinoException(NOT_SUPPORTED, "Unsupported type for temporal table version: " + versionType.getDisplayName());
     }
 
-    private static long findSnapshotIdAsOfTime(TrinoFileSystem fileSystem, String tableLocation, long epochMillis, Executor executor)
+    private static long findSnapshotIdAsOfTime(TrinoFileSystem fileSystem, String tableLocation, long epochMillis)
     {
         try {
-            return findLatestVersionUsingTemporal(fileSystem, tableLocation, epochMillis, executor, TEMPORAL_TIME_TRAVEL_LINEAR_SEARCH_MAX_SIZE);
+            return findLatestVersionUsingTemporal(fileSystem, tableLocation, epochMillis);
         }
         catch (IOException e) {
             throw new TrinoException(
@@ -894,7 +892,7 @@ public class DeltaLakeMetadata
             String tableLocation,
             Optional<ConnectorTableVersion> endVersion)
     {
-        Optional<Long> endTableVersion = endVersion.map(version -> getVersion(session, fileSystem, tableLocation, version, metadataFetchingExecutor));
+        Optional<Long> endTableVersion = endVersion.map(version -> getVersion(session, fileSystem, tableLocation, version));
 
         if (isLoadMetadataFromChecksumFile(session)) {
             Optional<DeltaLakeTableDescriptor> descriptor = loadDescriptorFromChecksum(table.schemaTableName(), fileSystem, tableLocation, endTableVersion);

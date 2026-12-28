@@ -404,6 +404,8 @@ public class TestDeltaLakeAlluxioCacheFileOperations
                         .addCopies(new CacheOperation("InputFile.newStream", "_last_checkpoint"), 2)
                         .addCopies(new CacheOperation("InputFile.length", "00000000000000000002.json"), 2)
                         .add(new CacheOperation("Alluxio.readCached", "00000000000000000002.json", 0, 613))
+                        .addCopies(new CacheOperation("InputFile.length", "00000000000000000003.json"), 2)
+                        .add(new CacheOperation("Alluxio.readCached", "00000000000000000003.json", 0, 613))
                         .build());
         assertFileSystemAccesses(
                 "SELECT * FROM time_travel_with_last_checkpoint_using_temporal FOR TIMESTAMP AS OF TIMESTAMP '2024-03-13 04:33:19.342 UTC'", // version 2
@@ -415,6 +417,8 @@ public class TestDeltaLakeAlluxioCacheFileOperations
                         .addCopies(new CacheOperation("InputFile.newStream", "_last_checkpoint"), 2)
                         .addCopies(new CacheOperation("InputFile.length", "00000000000000000002.json"), 2)
                         .add(new CacheOperation("Alluxio.readCached", "00000000000000000002.json", 0, 613))
+                        .addCopies(new CacheOperation("InputFile.length", "00000000000000000003.json"), 2)
+                        .add(new CacheOperation("Alluxio.readCached", "00000000000000000003.json", 0, 613))
                         .build());
 
         assertUpdate("DROP TABLE time_travel_with_last_checkpoint_using_temporal");
@@ -489,7 +493,6 @@ public class TestDeltaLakeAlluxioCacheFileOperations
         assertFileSystemAccesses(
                 "SELECT * FROM time_travel_without_last_checkpoint_using_temporal FOR TIMESTAMP AS OF TIMESTAMP '2024-03-13 04:33:19.122 UTC'", // version 1
                 ImmutableMultiset.<CacheOperation>builder()
-                        .add(new CacheOperation("InputFile.exists", "00000000000000000000.json"))
                         .addCopies(new CacheOperation("Alluxio.readCached", "00000000000000000000.json", 0, 1015), 2)
                         .addCopies(new CacheOperation("InputFile.length", "00000000000000000000.json"), 3)
                         .addCopies(new CacheOperation("Alluxio.readCached", "00000000000000000001.json", 0, 613), 2)
@@ -501,12 +504,13 @@ public class TestDeltaLakeAlluxioCacheFileOperations
                         .addCopies(new CacheOperation("InputFile.newStream", "_last_checkpoint"), 2)
                         .addCopies(new CacheOperation("InputFile.length", "00000000000000000002.json"), 2)
                         .add(new CacheOperation("Alluxio.readCached", "00000000000000000002.json", 0, 613))
+                        .addCopies(new CacheOperation("InputFile.length", "00000000000000000003.json"), 2)
+                        .add(new CacheOperation("Alluxio.readCached", "00000000000000000003.json", 0, 613))
                         .build());
 
         assertFileSystemAccesses(
                 "SELECT * FROM time_travel_without_last_checkpoint_using_temporal FOR TIMESTAMP AS OF TIMESTAMP '2024-03-13 04:33:19.342 UTC'", // version 2
                 ImmutableMultiset.<CacheOperation>builder()
-                        .add(new CacheOperation("InputFile.exists", "00000000000000000000.json"))
                         .add(new CacheOperation("InputFile.length", "00000000000000000000.json"))
                         .add(new CacheOperation("Alluxio.readCached", "00000000000000000000.json", 0, 1015))
                         .add(new CacheOperation("InputFile.length", "00000000000000000000.json"))
@@ -531,7 +535,6 @@ public class TestDeltaLakeAlluxioCacheFileOperations
         assertFileSystemAccesses(
                 "SELECT * FROM time_travel_without_last_checkpoint_using_temporal FOR TIMESTAMP AS OF TIMESTAMP '2024-03-13 04:33:19.342 UTC'", // version 2
                 ImmutableMultiset.<CacheOperation>builder()
-                        .add(new CacheOperation("InputFile.exists", "00000000000000000000.json"))
                         .add(new CacheOperation("InputFile.length", "00000000000000000000.json"))
                         .add(new CacheOperation("InputFile.length", "00000000000000000001.json"))
                         .add(new CacheOperation("Alluxio.readCached", "00000000000000000000.json", 0, 1015))
