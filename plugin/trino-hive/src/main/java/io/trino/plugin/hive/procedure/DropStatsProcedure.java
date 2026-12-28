@@ -15,12 +15,15 @@ package io.trino.plugin.hive.procedure;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
 import com.google.inject.Inject;
 import com.google.inject.Provider;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.PartitionStatistics;
+import io.trino.metastore.Table;
 import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.hive.HiveColumnHandle;
+import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.TransactionalMetadata;
 import io.trino.plugin.hive.TransactionalMetadataFactory;
 import io.trino.spi.TrinoException;
@@ -72,11 +75,13 @@ public class DropStatsProcedure
     }
 
     private final TransactionalMetadataFactory hiveMetadataFactory;
+    private final int maxPartitionBatchSize;
 
     @Inject
-    public DropStatsProcedure(TransactionalMetadataFactory hiveMetadataFactory)
+    public DropStatsProcedure(TransactionalMetadataFactory hiveMetadataFactory, HiveConfig hiveConfig)
     {
         this.hiveMetadataFactory = requireNonNull(hiveMetadataFactory, "hiveMetadataFactory is null");
+        this.maxPartitionBatchSize = requireNonNull(hiveConfig, "hiveConfig is null").getMaxPartitionBatchSize();
     }
 
     @Override
@@ -130,12 +135,10 @@ public class DropStatsProcedure
                         .collect(toImmutableList());
                 validatePartitions(partitionStringValues, partitionColumns);
 
-                partitionStringValues.forEach(values -> metastore.updatePartitionStatistics(
-                        metastore.getTable(schema, table)
-                                .orElseThrow(() -> new TableNotFoundException(schemaTableName)),
-                        CLEAR_ALL,
-                        ImmutableMap.of(
-                                makePartName(partitionColumns, values), PartitionStatistics.empty())));
+                List<String> partitionNames = partitionStringValues.stream()
+                        .map(values -> makePartName(partitionColumns, values))
+                        .collect(toImmutableList());
+                clearPartitionStatistics(metastore, schemaTableName, partitionNames);
             }
             else {
                 // no partition specified, so drop stats for the entire table
@@ -151,16 +154,31 @@ public class DropStatsProcedure
                 else {
                     // the table is partitioned; remove stats for every partition
                     hiveMetadata.getMetastore().getPartitionNamesByFilter(schemaTableName.getSchemaName(), schemaTableName.getTableName(), partitionColumns, TupleDomain.all())
-                            .ifPresent(partitions -> partitions.forEach(partitionName -> metastore.updatePartitionStatistics(
-                                    metastore.getTable(schema, table)
-                                            .orElseThrow(() -> new TableNotFoundException(schemaTableName)),
-                                    CLEAR_ALL,
-                                    ImmutableMap.of(
-                                            partitionName, PartitionStatistics.empty()))));
+                            .ifPresent(partitionNames -> clearPartitionStatistics(metastore, schemaTableName, partitionNames));
                 }
             }
 
             hiveMetadata.commit();
+        }
+    }
+
+    private void clearPartitionStatistics(HiveMetastore metastore, SchemaTableName schemaTableName, List<String> partitionNames)
+    {
+        if (partitionNames.isEmpty()) {
+            return;
+        }
+
+        List<String> uniquePartitionNames = partitionNames.stream()
+                .distinct()
+                .collect(toImmutableList());
+        Table metastoreTable = metastore.getTable(schemaTableName.getSchemaName(), schemaTableName.getTableName())
+                .orElseThrow(() -> new TableNotFoundException(schemaTableName));
+        for (List<String> partitionBatch : Lists.partition(uniquePartitionNames, maxPartitionBatchSize)) {
+            ImmutableMap.Builder<String, PartitionStatistics> updates = ImmutableMap.builderWithExpectedSize(partitionBatch.size());
+            for (String partitionName : partitionBatch) {
+                updates.put(partitionName, PartitionStatistics.empty());
+            }
+            metastore.updatePartitionStatistics(metastoreTable, CLEAR_ALL, updates.buildOrThrow());
         }
     }
 

@@ -414,7 +414,7 @@ public class TestHiveMetastoreAccessOperations
                 ImmutableMultiset.<MetastoreMethod>builder()
                         .add(GET_TABLE)
                         .add(GET_PARTITION_NAMES_BY_FILTER)
-                        .addCopies(UPDATE_PARTITION_STATISTICS, 2)
+                        .add(UPDATE_PARTITION_STATISTICS)
                         .build());
     }
 
