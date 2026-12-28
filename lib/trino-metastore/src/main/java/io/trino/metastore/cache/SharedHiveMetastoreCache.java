@@ -323,6 +323,20 @@ public class SharedHiveMetastoreCache
             return new AggregateCacheStatsMBean(CachingHiveMetastore::getConfigValuesCache);
         }
 
+        @Managed
+        @Nested
+        public AggregateCacheStatsMBean getAllFunctionsStats()
+        {
+            return new AggregateCacheStatsMBean(CachingHiveMetastore::getAllFunctionsCache);
+        }
+
+        @Managed
+        @Nested
+        public AggregateCacheStatsMBean getFunctionsStats()
+        {
+            return new AggregateCacheStatsMBean(CachingHiveMetastore::getFunctionsCache);
+        }
+
         public class AggregateCacheStatsMBean
         {
             private final Function<CachingHiveMetastore, Cache<?, ?>> cacheExtractor;

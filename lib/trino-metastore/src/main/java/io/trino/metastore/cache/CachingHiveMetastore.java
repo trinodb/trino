@@ -17,6 +17,7 @@ import com.google.common.cache.Cache;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.CacheLoader.InvalidCacheLoadException;
 import com.google.common.cache.LoadingCache;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
@@ -129,6 +130,8 @@ public final class CachingHiveMetastore
     private final LoadingCache<String, Set<String>> rolesCache;
     private final LoadingCache<HivePrincipal, Set<RoleGrant>> roleGrantsCache;
     private final LoadingCache<String, Optional<String>> configValuesCache;
+    private final LoadingCache<String, List<LanguageFunction>> allFunctionsCache;
+    private final LoadingCache<FunctionKey, List<LanguageFunction>> functionsCache;
 
     public static CachingHiveMetastore createPerTransactionCache(HiveMetastore delegate, long maximumSize)
     {
@@ -210,6 +213,8 @@ public final class CachingHiveMetastore
         rolesCache = cacheFactory.buildCache(_ -> loadRoles());
         roleGrantsCache = cacheFactory.buildCache(this::loadRoleGrants);
         configValuesCache = cacheFactory.buildCache(this::loadConfigValue);
+        allFunctionsCache = cacheFactory.buildCache(this::loadAllFunctions);
+        functionsCache = cacheFactory.buildCache(this::loadFunctions);
 
         partitionStatisticsCache = partitionStatsCacheFactory.buildBulkCache();
         partitionFilterCache = partitionCacheFactory.buildCache(this::loadPartitionNamesByFilter);
@@ -230,6 +235,8 @@ public final class CachingHiveMetastore
         tableColumnStatisticsCache.invalidateAll();
         partitionStatisticsCache.invalidateAll();
         rolesCache.invalidateAll();
+        allFunctionsCache.invalidateAll();
+        functionsCache.invalidateAll();
     }
 
     public void flushPartitionCache(String schemaName, String tableName, List<String> partitionColumns, List<String> partitionValues)
@@ -627,6 +634,8 @@ public final class CachingHiveMetastore
     {
         databaseCache.invalidate(databaseName);
         databaseNamesCache.invalidateAll();
+        allFunctionsCache.invalidate(databaseName);
+        invalidateAllIf(functionsCache, key -> key.databaseName().equals(databaseName));
     }
 
     @Override
@@ -1094,31 +1103,67 @@ public final class CachingHiveMetastore
     @Override
     public Collection<LanguageFunction> getAllFunctions(String databaseName)
     {
-        return delegate.getAllFunctions(databaseName);
+        return get(allFunctionsCache, databaseName);
+    }
+
+    private List<LanguageFunction> loadAllFunctions(String databaseName)
+    {
+        return ImmutableList.copyOf(delegate.getAllFunctions(databaseName));
     }
 
     @Override
     public Collection<LanguageFunction> getFunctions(String databaseName, String functionName)
     {
-        return delegate.getFunctions(databaseName, functionName);
+        FunctionKey key = new FunctionKey(databaseName, functionName);
+        List<LanguageFunction> functions = get(functionsCache, key);
+        if (functions.isEmpty() && !cacheMissing.contains(OTHER)) {
+            functionsCache.invalidate(key);
+        }
+        return functions;
+    }
+
+    private List<LanguageFunction> loadFunctions(FunctionKey key)
+    {
+        return ImmutableList.copyOf(delegate.getFunctions(key.databaseName(), key.functionName()));
     }
 
     @Override
     public void createFunction(String databaseName, String functionName, LanguageFunction function)
     {
-        delegate.createFunction(databaseName, functionName, function);
+        try {
+            delegate.createFunction(databaseName, functionName, function);
+        }
+        finally {
+            invalidateFunction(databaseName, functionName);
+        }
     }
 
     @Override
     public void replaceFunction(String databaseName, String functionName, LanguageFunction function)
     {
-        delegate.replaceFunction(databaseName, functionName, function);
+        try {
+            delegate.replaceFunction(databaseName, functionName, function);
+        }
+        finally {
+            invalidateFunction(databaseName, functionName);
+        }
     }
 
     @Override
     public void dropFunction(String databaseName, String functionName, String signatureToken)
     {
-        delegate.dropFunction(databaseName, functionName, signatureToken);
+        try {
+            delegate.dropFunction(databaseName, functionName, signatureToken);
+        }
+        finally {
+            invalidateFunction(databaseName, functionName);
+        }
+    }
+
+    private void invalidateFunction(String databaseName, String functionName)
+    {
+        functionsCache.invalidate(new FunctionKey(databaseName, functionName));
+        allFunctionsCache.invalidate(databaseName);
     }
 
     @Override
@@ -1196,6 +1241,15 @@ public final class CachingHiveMetastore
         public boolean matches(String databaseName, String tableName)
         {
             return this.database.equals(databaseName) && this.table.equals(tableName);
+        }
+    }
+
+    private record FunctionKey(String databaseName, String functionName)
+    {
+        private FunctionKey
+        {
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(functionName, "functionName is null");
         }
     }
 
@@ -1294,6 +1348,20 @@ public final class CachingHiveMetastore
         return new CacheStatsMBean(configValuesCache);
     }
 
+    @Managed
+    @Nested
+    public CacheStatsMBean getAllFunctionsStats()
+    {
+        return new CacheStatsMBean(allFunctionsCache);
+    }
+
+    @Managed
+    @Nested
+    public CacheStatsMBean getFunctionsStats()
+    {
+        return new CacheStatsMBean(functionsCache);
+    }
+
     //
     // Expose caches with ImpersonationCachingHiveMetastoreFactory so they can be aggregated
     //
@@ -1360,6 +1428,16 @@ public final class CachingHiveMetastore
     LoadingCache<String, Optional<String>> getConfigValuesCache()
     {
         return configValuesCache;
+    }
+
+    LoadingCache<String, List<LanguageFunction>> getAllFunctionsCache()
+    {
+        return allFunctionsCache;
+    }
+
+    LoadingCache<?, ?> getFunctionsCache()
+    {
+        return functionsCache;
     }
 
     private record CacheFactory(
