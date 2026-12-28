@@ -4607,6 +4607,10 @@ public class DeltaLakeMetadata
         }
         checkWriteAllowed(session, tableHandle);
         checkWriteSupported(tableHandle);
+        if (tableHandle.getEnforcedPartitionConstraint().isNone() || tableHandle.getNonPartitionConstraint().isNone()) {
+            // No file can match, and the file column domains of a none constraint would match every file
+            return OptionalLong.of(0);
+        }
 
         try {
             IsolationLevel isolationLevel = getIsolationLevel(tableHandle.getMetadataEntry());
