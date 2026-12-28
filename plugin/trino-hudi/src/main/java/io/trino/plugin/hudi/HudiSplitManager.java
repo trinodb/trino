@@ -44,6 +44,7 @@ import static io.trino.plugin.hive.util.HiveUtil.getPartitionKeyColumnHandles;
 import static io.trino.plugin.hudi.HudiSessionProperties.getMaxOutstandingSplits;
 import static io.trino.plugin.hudi.HudiSessionProperties.getMaxSplitsPerSecond;
 import static io.trino.plugin.hudi.partition.HiveHudiPartitionInfo.NON_PARTITION;
+import static io.trino.spi.connector.FixedSplitSource.emptySplitSource;
 import static io.trino.spi.connector.SchemaTableName.schemaTableName;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
@@ -87,6 +88,12 @@ public class HudiSplitManager
             Constraint constraint)
     {
         HudiTableHandle hudiTableHandle = (HudiTableHandle) tableHandle;
+        if (hudiTableHandle.getPartitionPredicates().isNone()
+                || hudiTableHandle.getRegularPredicates().isNone()
+                || constraint.getSummary().isNone()) {
+            return emptySplitSource();
+        }
+
         HiveMetastore metastore = transactionManager.get(transaction, session.getIdentity()).getMetastore();
         Table table = metastore.getTable(hudiTableHandle.getSchemaName(), hudiTableHandle.getTableName())
                 .orElseThrow(() -> new TableNotFoundException(schemaTableName(hudiTableHandle.getSchemaName(), hudiTableHandle.getTableName())));
@@ -95,6 +102,9 @@ public class HudiSplitManager
         Map<String, HiveColumnHandle> partitionColumnHandles = partitionColumns.stream()
                 .collect(toImmutableMap(HiveColumnHandle::getName, identity()));
         List<String> partitions = getPartitions(metastore, hudiTableHandle, partitionColumns);
+        if (partitions.isEmpty()) {
+            return emptySplitSource();
+        }
 
         HudiSplitSource splitSource = new HudiSplitSource(
                 session,
