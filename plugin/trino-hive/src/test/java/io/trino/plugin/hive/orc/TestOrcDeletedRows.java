@@ -18,6 +18,7 @@ import io.trino.filesystem.Location;
 import io.trino.orc.OrcReaderOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.AcidInfo;
+import io.trino.plugin.hive.orc.OriginalFilesUtils.SyntheticRowIdPrefix;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -27,6 +28,7 @@ import io.trino.spi.security.ConnectorIdentity;
 import org.apache.hadoop.hive.ql.io.AcidUtils;
 import org.junit.jupiter.api.Test;
 
+import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
@@ -111,6 +113,11 @@ public class TestOrcDeletedRows
         testPage = createTestPage(5, 9);
         block = deletedRows.maskPage(SourcePage.create(testPage), OptionalLong.empty()).getBlock(1);
         assertThat(block.getPositionCount()).isEqualTo(4);
+
+        // delete deltas refer to statement 0, so rows of another statement survive
+        OrcDeletedRows otherStatement = createOrcDeletedRows(acidInfoBuilder.buildWithRequiredOriginalFiles(0), "000000_0", new SyntheticRowIdPrefix(0, 0, 3));
+        block = otherStatement.maskPage(SourcePage.create(createTestPage(0, 8)), OptionalLong.of(0L)).getBlock(0);
+        assertThat(block.getPositionCount()).isEqualTo(8);
     }
 
     @Test
@@ -149,6 +156,11 @@ public class TestOrcDeletedRows
 
     private static OrcDeletedRows createOrcDeletedRows(AcidInfo acidInfo, String sourceFileName)
     {
+        return createOrcDeletedRows(acidInfo, sourceFileName, new SyntheticRowIdPrefix(0, 0, 0));
+    }
+
+    private static OrcDeletedRows createOrcDeletedRows(AcidInfo acidInfo, String sourceFileName, SyntheticRowIdPrefix syntheticRowIdPrefix)
+    {
         OrcDeleteDeltaPageSourceFactory pageSourceFactory = new OrcDeleteDeltaPageSourceFactory(
                 new OrcReaderOptions(),
                 new FileFormatDataSourceStats());
@@ -159,6 +171,7 @@ public class TestOrcDeletedRows
                 ConnectorIdentity.ofUser("test"),
                 HDFS_FILE_SYSTEM_FACTORY,
                 acidInfo,
+                Optional.of(syntheticRowIdPrefix),
                 newSimpleAggregatedMemoryContext());
 
         // ensure deletedRows is loaded

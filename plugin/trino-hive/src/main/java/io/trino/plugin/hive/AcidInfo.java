@@ -136,6 +136,14 @@ public record AcidInfo(
             return new AcidInfo(partitionLocation.toString(), deleteDeltaDirectories, bucketIdToOriginalFileInfoMap.get(bucketId), bucketId, orcAcidVersionValidated);
         }
 
+        /// Build for original format files in a base or delta directory, e.g. added by Hive `LOAD DATA`.
+        public AcidInfo buildWithOriginalFiles(int bucketId, List<OriginalFileInfo> originalFiles)
+        {
+            checkArgument(bucketId > -1, "Invalid bucket id: %s", bucketId);
+            checkArgument(!originalFiles.isEmpty(), "originalFiles is empty");
+            return new AcidInfo(partitionLocation.toString(), deleteDeltaDirectories, originalFiles, bucketId, orcAcidVersionValidated);
+        }
+
         public Optional<AcidInfo> build()
         {
             if (deleteDeltaDirectories.isEmpty() && orcAcidVersionValidated) {

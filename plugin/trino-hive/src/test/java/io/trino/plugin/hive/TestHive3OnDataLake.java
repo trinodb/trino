@@ -15,6 +15,7 @@ package io.trino.plugin.hive;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.plugin.hive.containers.Hive3FlociDataLake;
 import io.trino.plugin.hive.containers.HiveHadoop;
 import io.trino.plugin.hive.s3.S3HiveQueryRunner;
@@ -24,6 +25,8 @@ import io.trino.testing.QueryRunner;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Map;
 import java.util.Optional;
@@ -184,6 +187,123 @@ class TestHive3OnDataLake
         }
         finally {
             assertUpdate("DROP TABLE " + testTable);
+        }
+    }
+
+    @Test
+    void testLoadDataIntoFullAcidTable()
+    {
+        // Run sequentially, as concurrent LOAD DATA may lose Hadoop staging files
+        testLoadDataIntoFullAcidTable(false, "delta_");
+        testLoadDataIntoFullAcidTable(true, "base_");
+    }
+
+    private void testLoadDataIntoFullAcidTable(boolean overwrite, String directoryPrefix)
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String stageTableName = "test_load_data_stage_" + randomNameSuffix();
+        String hiveStageTable = getHiveTestTableName(stageTableName);
+        String stageLocation = "s3a://%s/%s/%s".formatted(bucketName, HIVE_TEST_SCHEMA, stageTableName);
+        String tableName = "test_load_data_acid_" + randomNameSuffix();
+        String hiveTable = getHiveTestTableName(tableName);
+        String testTable = getFullyQualifiedTestTableName(tableName);
+
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
+            hiveFlociDataLake.runOnHive("CREATE EXTERNAL TABLE " + hiveStageTable + " (k int, v string) STORED AS ORC LOCATION '" + stageLocation + "'");
+            closer.register(() -> hiveFlociDataLake.runOnHive("DROP TABLE " + hiveStageTable));
+            hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveTable + " (k int, v string) STORED AS ORC TBLPROPERTIES ('transactional'='true')");
+            closer.register(() -> hiveFlociDataLake.runOnHive("DROP TABLE " + hiveTable));
+
+            // LOAD DATA names the files 000000_0 and 000001_0
+            hiveFlociDataLake.runOnHive("INSERT INTO " + hiveStageTable + " VALUES (3, 'three'), (4, 'four')");
+            hiveFlociDataLake.runOnHive("INSERT INTO " + hiveStageTable + " VALUES (1, 'one'), (2, 'two'), (5, 'five')");
+            hiveFlociDataLake.runOnHive("LOAD DATA INPATH '" + stageLocation + "' " + (overwrite ? "OVERWRITE " : "") + "INTO TABLE " + hiveTable);
+
+            assertThat((String) computeScalar("SELECT DISTINCT \"$path\" FROM " + testTable + " WHERE k IN (1, 2, 5)")).matches(".*/" + directoryPrefix + "[^/]+/000001_0");
+            assertThat((String) computeScalar("SELECT DISTINCT \"$path\" FROM " + testTable + " WHERE k IN (3, 4)")).matches(".*/" + directoryPrefix + "[^/]+/000000_0");
+            assertQuery("SELECT k, v FROM " + testTable, "VALUES (1, 'one'), (2, 'two'), (3, 'three'), (4, 'four'), (5, 'five')");
+
+            // Delete deltas written by Hive refer to synthetic row IDs of the original format file
+            hiveFlociDataLake.runOnHive("DELETE FROM " + hiveTable + " WHERE k = 1");
+            hiveFlociDataLake.runOnHive("UPDATE " + hiveTable + " SET v = 'updated' WHERE k = 2");
+            assertQuery("SELECT k, v FROM " + testTable, "VALUES (2, 'updated'), (3, 'three'), (4, 'four'), (5, 'five')");
+
+            // Delete rows from both files to verify the bucket of synthetic row IDs written by Trino
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE k IN (3, 5)", 2);
+            assertQuery("SELECT k, v FROM " + testTable, "VALUES (2, 'updated'), (4, 'four')");
+            assertThat(hiveFlociDataLake.runOnHive("SELECT k, v, count(*) OVER () FROM " + hiveTable))
+                    .containsPattern("[ |]+2[ |]+updated[ |]+2[ |]+")
+                    .containsPattern("[ |]+4[ |]+four[ |]+2[ |]+");
+        }
+    }
+
+    @Test
+    void testLoadDataCopyFileIntoFullAcidTable()
+    {
+        String stageTableName = "test_load_data_copy_stage_" + randomNameSuffix();
+        String hiveStageTable = getHiveTestTableName(stageTableName);
+        String stageLocation = "s3a://%s/%s/%s".formatted(bucketName, HIVE_TEST_SCHEMA, stageTableName);
+        String tableName = "test_load_data_copy_acid_" + randomNameSuffix();
+        String hiveTable = getHiveTestTableName(tableName);
+        String testTable = getFullyQualifiedTestTableName(tableName);
+
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
+            hiveFlociDataLake.runOnHive("CREATE EXTERNAL TABLE " + hiveStageTable + " (k int) STORED AS ORC LOCATION '" + stageLocation + "'");
+            closer.register(() -> hiveFlociDataLake.runOnHive("DROP TABLE " + hiveStageTable));
+            hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveTable + " (k int) STORED AS ORC TBLPROPERTIES ('transactional'='true')");
+            closer.register(() -> hiveFlociDataLake.runOnHive("DROP TABLE " + hiveTable));
+
+            hiveFlociDataLake.runOnHive("INSERT INTO " + hiveStageTable + " VALUES (3), (4)");
+            hiveFlociDataLake.runOnHive("INSERT INTO " + hiveStageTable + " VALUES (1), (2)");
+            hiveFlociDataLake.runOnHive("LOAD DATA INPATH '" + stageLocation + "' INTO TABLE " + hiveTable);
+
+            // Move 000001_0 to bucket 0, so its synthetic row IDs start after the rows of 000000_0
+            String key = hiveFlociDataLake.floci().listObjects(bucketName, HIVE_TEST_SCHEMA + "/" + tableName + "/").stream()
+                    .filter(name -> name.endsWith("/000001_0"))
+                    .findFirst()
+                    .orElseThrow();
+            hiveFlociDataLake.floci().copyObject(bucketName, key, bucketName, key.replace("/000001_0", "/000000_0_copy_1"));
+            hiveFlociDataLake.floci().deleteObject(bucketName, key);
+
+            assertThat((String) computeScalar("SELECT \"$path\" FROM " + testTable + " WHERE k = 1")).endsWith("/000000_0_copy_1");
+            hiveFlociDataLake.runOnHive("DELETE FROM " + hiveTable + " WHERE k = 1");
+            assertQuery("SELECT k FROM " + testTable, "VALUES 2, 3, 4");
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testDeleteFromLoadDataFilesInPartition(boolean parallelWrites)
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .setCatalogSessionProperty("hive", "parallel_partitioned_bucketed_writes", Boolean.toString(parallelWrites))
+                .build();
+        String stageTableName = "test_load_data_partition_stage_" + randomNameSuffix();
+        String hiveStageTable = getHiveTestTableName(stageTableName);
+        String stageLocation = "s3a://%s/%s/%s".formatted(bucketName, HIVE_TEST_SCHEMA, stageTableName);
+        String tableName = "test_load_data_partition_acid_" + randomNameSuffix();
+        String hiveTable = getHiveTestTableName(tableName);
+        String testTable = getFullyQualifiedTestTableName(tableName);
+
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
+            hiveFlociDataLake.runOnHive("CREATE EXTERNAL TABLE " + hiveStageTable + " (k int) STORED AS ORC LOCATION '" + stageLocation + "'");
+            closer.register(() -> hiveFlociDataLake.runOnHive("DROP TABLE " + hiveStageTable));
+            hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveTable + " (k int) PARTITIONED BY (p int) STORED AS ORC TBLPROPERTIES ('transactional'='true')");
+            closer.register(() -> hiveFlociDataLake.runOnHive("DROP TABLE " + hiveTable));
+
+            hiveFlociDataLake.runOnHive("INSERT INTO " + hiveStageTable + " VALUES (3), (4)");
+            hiveFlociDataLake.runOnHive("INSERT INTO " + hiveStageTable + " VALUES (1), (2)");
+            hiveFlociDataLake.runOnHive("LOAD DATA INPATH '" + stageLocation + "' INTO TABLE " + hiveTable + " PARTITION (p = 7)");
+
+            assertQuery("SELECT k, regexp_extract(\"$path\", '[^/]+$') FROM " + testTable + " WHERE k IN (1, 3)", "VALUES (1, '000001_0'), (3, '000000_0')");
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE k IN (1, 3)", 2);
+            assertQuery("SELECT k FROM " + testTable, "VALUES 2, 4");
+            assertThat(hiveFlociDataLake.runOnHive("SELECT k, count(*) OVER () FROM " + hiveTable))
+                    .containsPattern("[ |]+2[ |]+2[ |]+")
+                    .containsPattern("[ |]+4[ |]+2[ |]+");
         }
     }
 

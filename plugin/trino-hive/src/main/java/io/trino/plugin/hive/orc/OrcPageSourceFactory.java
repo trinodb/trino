@@ -45,6 +45,7 @@ import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.acid.AcidSchema;
 import io.trino.plugin.hive.acid.AcidTransaction;
 import io.trino.plugin.hive.coercions.TypeCoercer;
+import io.trino.plugin.hive.orc.OriginalFilesUtils.SyntheticRowIdPrefix;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
@@ -107,6 +108,7 @@ import static io.trino.plugin.hive.HiveSessionProperties.isUseOrcColumnNames;
 import static io.trino.plugin.hive.orc.OrcFileWriter.computeBucketValue;
 import static io.trino.plugin.hive.orc.OrcPageSource.handleException;
 import static io.trino.plugin.hive.orc.OrcTypeTranslator.createCoercer;
+import static io.trino.plugin.hive.orc.OriginalFilesUtils.getSyntheticRowIdPrefix;
 import static io.trino.plugin.hive.util.HiveUtil.splitError;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.block.RowBlock.fromFieldBlocks;
@@ -124,7 +126,6 @@ import static java.util.stream.Collectors.toList;
 public class OrcPageSourceFactory
         implements HivePageSourceFactory
 {
-    private static final Block ORIGINAL_FILE_TRANSACTION_ID_BLOCK = writeNativeValue(BIGINT, 0L);
     private static final Pattern DEFAULT_HIVE_COLUMN_NAME_PATTERN = Pattern.compile("_col\\d+");
     private final OrcReaderOptions orcReaderOptions;
     private final TrinoFileSystemFactory fileSystemFactory;
@@ -270,6 +271,10 @@ public class OrcPageSourceFactory
             List<Type> fileReadTypes = new ArrayList<>();
             List<OrcReader.ProjectedLayout> fileReadLayouts = new ArrayList<>();
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
+            if (isFullAcid && originalFilesPresent && hasAcidSchema(reader)) {
+                // Original files are detected by file name, so verify the schema to avoid reading ACID files as original files
+                throw new TrinoException(HIVE_BAD_DATA, "Original file is an ACID file: " + path);
+            }
             if (isFullAcid && !originalFilesPresent) {
                 verifyAcidSchema(reader, path);
                 Map<String, OrcColumn> acidColumnsByName = uniqueIndex(fileColumns, orcColumn -> orcColumn.getColumnName().toLowerCase(ENGLISH));
@@ -411,10 +416,16 @@ public class OrcPageSourceFactory
                             options,
                             stats));
 
+            Optional<SyntheticRowIdPrefix> syntheticRowIdPrefix = acidInfo
+                    .filter(AcidInfo::hasOriginalFiles)
+                    .map(info -> getSyntheticRowIdPrefix(info, path));
+
             boolean appendRowNumberColumn = false;
             if (transaction.isMerge()) {
                 if (originalFilesPresent) {
-                    transforms.transform(new MergedRowAdaptationWithOriginalFiles(originalFileRowId.orElse(0L), acidInfo.orElseThrow().bucketId()));
+                    transforms.transform(new MergedRowAdaptationWithOriginalFiles(
+                            originalFileRowId.orElse(0L),
+                            syntheticRowIdPrefix.orElseThrow()));
                     appendRowNumberColumn = true;
                 }
                 else {
@@ -443,6 +454,7 @@ public class OrcPageSourceFactory
                             session.getIdentity(),
                             fileSystemFactory,
                             info,
+                            syntheticRowIdPrefix,
                             memoryUsage));
 
             ConnectorPageSource pageSource = new OrcPageSource(
@@ -554,6 +566,17 @@ public class OrcPageSourceFactory
         return builder.build();
     }
 
+    /// Check the schema, not `hive.acid.key.index`, because Trino CTAS writes it to original files too.
+    private static boolean hasAcidSchema(OrcReader reader)
+    {
+        List<String> columnNames = reader.getRootColumn().getNestedColumns().stream()
+                .map(column -> column.getColumnName().toLowerCase(ENGLISH))
+                .collect(toImmutableList());
+        return columnNames.equals(AcidSchema.ACID_COLUMN_NAMES.stream()
+                .map(name -> name.toLowerCase(ENGLISH))
+                .collect(toImmutableList()));
+    }
+
     private static void verifyFileHasColumnNames(List<OrcColumn> columns, Location path)
     {
         if (!columns.isEmpty() && columns.stream().map(OrcColumn::getColumnName).allMatch(physicalColumnName -> DEFAULT_HIVE_COLUMN_NAME_PATTERN.matcher(physicalColumnName).matches())) {
@@ -584,19 +607,21 @@ public class OrcPageSourceFactory
 
     /**
      * The rowId contains the ACID columns - - originalTransaction, rowId, bucket,
-     * derived from the original file.  The transactionId is always zero,
-     * and the rowIds count up from the startingRowId.
+     * derived from the original file. The transactionId is the write ID of the base or
+     * delta directory containing the file or zero, and the rowIds count up from the startingRowId.
      */
     private static final class MergedRowAdaptationWithOriginalFiles
             implements Function<SourcePage, Block>
     {
         private final long startingRowId;
+        private final Block transactionBlock;
         private final Block bucketBlock;
 
-        public MergedRowAdaptationWithOriginalFiles(long startingRowId, int bucketId)
+        public MergedRowAdaptationWithOriginalFiles(long startingRowId, SyntheticRowIdPrefix prefix)
         {
             this.startingRowId = startingRowId;
-            this.bucketBlock = writeNativeValue(INTEGER, (long) computeBucketValue(bucketId, 0));
+            this.transactionBlock = writeNativeValue(BIGINT, prefix.writeId());
+            this.bucketBlock = writeNativeValue(INTEGER, (long) computeBucketValue(prefix.bucket(), prefix.statementId()));
         }
 
         @Override
@@ -616,7 +641,7 @@ public class OrcPageSourceFactory
             return fromFieldBlocks(
                     positionCount,
                     new Block[] {
-                            RunLengthEncodedBlock.create(ORIGINAL_FILE_TRANSACTION_ID_BLOCK, positionCount),
+                            RunLengthEncodedBlock.create(transactionBlock, positionCount),
                             RunLengthEncodedBlock.create(bucketBlock, positionCount),
                             rowNumberBlock,
                     });
