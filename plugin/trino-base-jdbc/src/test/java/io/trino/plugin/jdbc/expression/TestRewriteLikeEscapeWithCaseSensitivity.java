@@ -16,6 +16,7 @@ package io.trino.plugin.jdbc.expression;
 import io.trino.plugin.base.expression.ConnectorExpressionRule;
 import io.trino.plugin.jdbc.QueryParameter;
 import io.trino.spi.expression.Call;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.FunctionName;
 import io.trino.spi.expression.Variable;
 import org.junit.jupiter.api.Test;
@@ -23,9 +24,11 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VarcharType.createVarcharType;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRewriteLikeEscapeWithCaseSensitivity
@@ -58,8 +61,8 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_sensitive_value", BIGINT),
-                        new Variable("pattern", VARCHAR),
-                        new Variable("escape", VARCHAR)));
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Constant(utf8Slice("!"), createVarcharType(1))));
 
         assertNoRewrite(expression);
     }
@@ -72,8 +75,8 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_sensitive_value", VARCHAR),
-                        new Variable("pattern", BIGINT),
-                        new Variable("escape", VARCHAR)));
+                        new Constant(1L, BIGINT),
+                        new Constant(utf8Slice("!"), createVarcharType(1))));
 
         assertNoRewrite(expression);
     }
@@ -86,8 +89,8 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_sensitive_value", VARCHAR),
-                        new Variable("pattern", VARCHAR),
-                        new Variable("escape", BIGINT)));
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Constant(1L, BIGINT)));
 
         assertNoRewrite(expression);
     }
@@ -100,10 +103,22 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_insensitive_value", VARCHAR),
-                        new Variable("pattern", VARCHAR),
-                        new Variable("escape", VARCHAR)));
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Constant(utf8Slice("!"), createVarcharType(1))));
 
         assertNoRewrite(expression);
+    }
+
+    @Test
+    public void testRewriteLikeEscapeCallOnUnknownCaseSensitivityValue()
+    {
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("unknown_case_sensitivity_value", VARCHAR),
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Constant(utf8Slice("!"), createVarcharType(1)))));
     }
 
     @Test
@@ -114,14 +129,50 @@ public class TestRewriteLikeEscapeWithCaseSensitivity
                 new FunctionName("$like"),
                 List.of(
                         new Variable("case_sensitive_value", VARCHAR),
-                        new Variable("pattern", VARCHAR),
-                        new Variable("escape", VARCHAR)));
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Constant(utf8Slice("!"), createVarcharType(1))));
 
         ParameterizedExpression rewritten = apply(expression).orElseThrow();
-        assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE \"pattern\" ESCAPE \"escape\"");
+        assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE ? ESCAPE ?");
         assertThat(rewritten.parameters()).isEqualTo(List.of(
                 new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
-                new QueryParameter(VARCHAR, Optional.of("pattern")),
-                new QueryParameter(VARCHAR, Optional.of("escape"))));
+                new QueryParameter(VARCHAR, Optional.of(utf8Slice("a[%"))),
+                new QueryParameter(createVarcharType(1), Optional.of(utf8Slice("!")))));
+    }
+
+    @Test
+    public void testRewriteLikeEscapeCallNonConstantPattern()
+    {
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Variable("pattern", VARCHAR),
+                        new Constant(utf8Slice("!"), createVarcharType(1)))));
+    }
+
+    @Test
+    public void testRewriteLikeEscapeCallNonConstantEscape()
+    {
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Variable("escape", VARCHAR))));
+    }
+
+    @Test
+    public void testRewriteLikeEscapeCallNonColumnValue()
+    {
+        assertNoRewrite(new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Call(VARCHAR, new FunctionName("lower"), List.of(new Variable("case_sensitive_value", VARCHAR))),
+                        new Constant(utf8Slice("a[%"), VARCHAR),
+                        new Constant(utf8Slice("!"), createVarcharType(1)))));
     }
 }
