@@ -22,6 +22,7 @@ import io.airlift.slice.Slice;
 import io.airlift.units.Duration;
 import io.trino.execution.buffer.ExchangeStreamFrameDecoder.ClientFrameListener;
 import io.trino.execution.buffer.ExchangeStreamFrameDecoder.ProtocolViolationException;
+import io.trino.execution.buffer.ExchangeStreamStats.StreamEnd;
 import jakarta.annotation.Nullable;
 
 import java.io.EOFException;
@@ -52,6 +53,14 @@ import static io.trino.execution.buffer.ExchangeStreamFrames.encodeKeepAliveAck;
 import static io.trino.execution.buffer.ExchangeStreamFrames.encodeNotify;
 import static io.trino.execution.buffer.ExchangeStreamFrames.encodePageBatch;
 import static io.trino.execution.buffer.ExchangeStreamFrames.encodeStreamFailed;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.CLIENT_CLOSED;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.CLIENT_DISCONNECTED;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.CLIENT_TIMED_OUT;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.COMPLETED;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.FAILED;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.PROTOCOL_VIOLATION;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.REPLACED;
+import static io.trino.execution.buffer.ExchangeStreamStats.StreamEnd.TASK_FAILED;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_FAILED;
 import static java.lang.Math.max;
@@ -200,6 +209,7 @@ public final class ExchangeStreamProducer
     // the largest page the client accepts, and the largest batch of several pages
     private final long maxPageBytes;
     private final long maxBatchBytes;
+    private final ExchangeStreamStats stats;
     private final ResponseAborter responseAborter;
     private final Duration readerEndTimeout;
     private final SettableFuture<Void> clientDoneFuture = SettableFuture.create();
@@ -213,9 +223,15 @@ public final class ExchangeStreamProducer
     // the client sent a CLOSE, and sends nothing more
     @GuardedBy("this")
     private boolean clientClosed;
+    // the CLOSE acknowledged the COMPLETE sent, rather than crossed it
+    @GuardedBy("this")
+    private boolean closeAcknowledgedComplete;
     // the client ended its frames, or failed
     @GuardedBy("this")
     private boolean clientDone;
+    // the client's frames ended in a failed read rather than at their end, so a COMPLETE sent may not have reached it
+    @GuardedBy("this")
+    private boolean clientInputBroken;
     @GuardedBy("this")
     @Nullable
     private Throwable clientFailure;
@@ -261,13 +277,13 @@ public final class ExchangeStreamProducer
      * @param keepAliveIntervalMillis the longest time without a write, and the longest the client goes without sending a frame; see {@link #keepAliveIntervalMillis}
      * @param maxPageBytes the largest page the client accepts
      */
-    public ExchangeStreamProducer(TaskOutput taskOutput, long resumeSequenceId, boolean dataIntegrityVerificationEnabled, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, ResponseAborter responseAborter)
+    public ExchangeStreamProducer(TaskOutput taskOutput, long resumeSequenceId, boolean dataIntegrityVerificationEnabled, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, ExchangeStreamStats stats, ResponseAborter responseAborter)
     {
-        this(taskOutput, resumeSequenceId, dataIntegrityVerificationEnabled, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, responseAborter, READER_END_TIMEOUT);
+        this(taskOutput, resumeSequenceId, dataIntegrityVerificationEnabled, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, stats, responseAborter, READER_END_TIMEOUT);
     }
 
     @VisibleForTesting
-    ExchangeStreamProducer(TaskOutput taskOutput, long resumeSequenceId, boolean dataIntegrityVerificationEnabled, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, ResponseAborter responseAborter, Duration readerEndTimeout)
+    ExchangeStreamProducer(TaskOutput taskOutput, long resumeSequenceId, boolean dataIntegrityVerificationEnabled, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, ExchangeStreamStats stats, ResponseAborter responseAborter, Duration readerEndTimeout)
     {
         this.taskOutput = requireNonNull(taskOutput, "taskOutput is null");
         checkArgument(resumeSequenceId >= 0, "resumeSequenceId is negative");
@@ -282,6 +298,7 @@ public final class ExchangeStreamProducer
         // a page larger than a frame can carry is only announced, like a page larger than the client accepts
         this.maxPageBytes = min(maxPageBytes, MAX_PAGE_BYTES);
         this.maxBatchBytes = min(MAX_BATCH_BYTES, this.maxPageBytes);
+        this.stats = requireNonNull(stats, "stats is null");
         this.responseAborter = requireNonNull(responseAborter, "responseAborter is null");
         this.readerEndTimeout = requireNonNull(readerEndTimeout, "readerEndTimeout is null");
 
@@ -355,15 +372,23 @@ public final class ExchangeStreamProducer
         lastClientFrameNanos = System.nanoTime();
         Thread reader = READER_THREADS.newThread(() -> readClientFrames(input));
         reader.start();
+        stats.streamStarted();
+        // a stream that throws failed, even once it decided how it ends, unless its client broke the protocol
+        StreamEnd end = FAILED;
         try {
-            writeFrames(output);
+            end = writeFrames(output);
         }
         catch (IOException e) {
             // EOF exception occurs when the client disconnects while writing data
             // This is not a "server" problem so we don't want to log this
-            if (getCausalChain(e).stream().noneMatch(EOFException.class::isInstance)) {
+            List<Throwable> causes = getCausalChain(e);
+            if (causes.stream().noneMatch(EOFException.class::isInstance)) {
+                if (causes.stream().anyMatch(ProtocolViolationException.class::isInstance)) {
+                    end = PROTOCOL_VIOLATION;
+                }
                 throw e;
             }
+            end = CLIENT_DISCONNECTED;
         }
         finally {
             stateListenerTarget.set(null);
@@ -372,7 +397,12 @@ public final class ExchangeStreamProducer
                 read.cancel(false);
                 read = null;
             }
-            releaseReader(reader);
+            try {
+                releaseReader(reader);
+            }
+            finally {
+                stats.streamEnded(end);
+            }
         }
     }
 
@@ -414,7 +444,10 @@ public final class ExchangeStreamProducer
         return failure;
     }
 
-    private void writeFrames(OutputStream output)
+    /**
+     * @return how the stream ended
+     */
+    private StreamEnd writeFrames(OutputStream output)
             throws IOException
     {
         // send the response headers at once, so the client sees the stream open, and keeps it alive, before the first
@@ -425,7 +458,9 @@ public final class ExchangeStreamProducer
             long granted;
             long seenEvents;
             boolean closed;
+            boolean closedAfterComplete;
             boolean ended;
+            boolean inputBroken;
             boolean answerKeepAlive;
             Throwable failure;
             ProtocolViolationException violation;
@@ -433,7 +468,9 @@ public final class ExchangeStreamProducer
                 failure = clientFailure;
                 violation = protocolViolation;
                 closed = clientClosed;
+                closedAfterComplete = closeAcknowledgedComplete;
                 ended = clientClosed || clientDone;
+                inputBroken = clientInputBroken;
                 granted = grantedBytes;
                 seenEvents = events;
                 answerKeepAlive = keepAliveRequested;
@@ -450,7 +487,7 @@ public final class ExchangeStreamProducer
                 log.debug("Exchange stream of %s ends at sequence id %s, since its client broke the protocol: %s", taskOutput, sentSequenceId, violation.getMessage());
                 // the reader discards the rest of the client's frames, and the stream ends once they end
                 awaitClientDone(reported);
-                return;
+                return PROTOCOL_VIOLATION;
             }
             if (failure != null) {
                 throw new IOException("Exchange stream client failed", failure);
@@ -463,16 +500,25 @@ public final class ExchangeStreamProducer
                     write(output, encodeStreamFailed(sentSequenceId, REMOTE_TASK_FAILED.toErrorCode().getCode(), TASK_FAILED_MESSAGE));
                 }
                 awaitClientDone(reported);
-                return;
+                // a failure the client did not learn of, since it closed first, leaves the stream ended by the close
+                return reported ? TASK_FAILED : CLIENT_CLOSED;
             }
             if (ended) {
                 awaitClientDone(false);
-                return;
+                // a close that crossed the COMPLETE, or a connection that broke after it, ended the stream before its client
+                // read the COMPLETE
+                if (completeSent && (closedAfterComplete || (!closed && !inputBroken))) {
+                    return COMPLETED;
+                }
+                if (closed) {
+                    return CLIENT_CLOSED;
+                }
+                return CLIENT_DISCONNECTED;
             }
             // the pages the client did not acknowledge stay for its next stream
             if (System.nanoTime() - lastClientFrameNanos >= clientTimeoutNanos) {
                 log.debug("Exchange stream of %s ends at sequence id %s, since its client sent nothing for %s", taskOutput, sentSequenceId, succinctNanos(clientTimeoutNanos));
-                return;
+                return CLIENT_TIMED_OUT;
             }
 
             long framesWrittenBefore = framesWritten;
@@ -495,11 +541,12 @@ public final class ExchangeStreamProducer
                         read.addListener(this::wakeUp, directExecutor());
                     }
                 }
-                if (read.isCancelled()) {
-                    log.debug("Exchange stream of %s ends at sequence id %s, since its client opened a newer stream or acknowledged pages past it", taskOutput, sentSequenceId);
-                    return;
-                }
                 if (read.isDone()) {
+                    // a newer stream may cancel the read at any moment, so the cancel is checked once the read is done and can no longer change
+                    if (read.isCancelled()) {
+                        log.debug("Exchange stream of %s ends at sequence id %s, since its client opened a newer stream or acknowledged pages past it", taskOutput, sentSequenceId);
+                        return REPLACED;
+                    }
                     readAgain = writeReadResult(output, granted);
                 }
             }
@@ -566,15 +613,22 @@ public final class ExchangeStreamProducer
             sentSequenceId += pageCount;
             sentBytes += batchBytes;
             write(output, batch);
+            stats.batchSent(pageCount, batchBytes);
             read = null;
             return true;
         }
         if (!pages.isEmpty()) {
             // the next page does not fit, so keep it until the credit grows; a client that cannot accept it fails
             if (notifiedSequenceId != sentSequenceId || notifiedGrantedBytes != granted) {
-                write(output, encodeNotify(sentSequenceId, pages.getFirst().length()));
+                int nextPageBytes = pages.getFirst().length();
+                write(output, encodeNotify(sentSequenceId, nextPageBytes));
                 notifiedSequenceId = sentSequenceId;
                 notifiedGrantedBytes = granted;
+                // a page larger than the client accepts is not waiting for credit, so it is no stall, and neither is a
+                // page announced before the client's first grant
+                if (granted > 0 && nextPageBytes <= maxPageBytes) {
+                    stats.creditStalled();
+                }
             }
             return false;
         }
@@ -735,7 +789,7 @@ public final class ExchangeStreamProducer
                 // close that crossed the COMPLETE may come from a client that will not delete it
                 boolean acknowledgesComplete = completeSent && ackSequenceId == sentSequenceId;
                 // the writer sends nothing more, even a task failure it sees while the client buffer is destroyed
-                markClientClosed();
+                markClientClosed(acknowledgesComplete);
                 try {
                     acknowledge(ackSequenceId);
                 }
@@ -778,7 +832,7 @@ public final class ExchangeStreamProducer
         catch (IOException _) {
             // the client is gone, or the stream ended and interrupted the read, and the pages
             // the client did not acknowledge stay for its next stream
-            markClientDone(null);
+            markClientInputBroken();
         }
         catch (Throwable t) {
             markClientDone(t);
@@ -845,9 +899,10 @@ public final class ExchangeStreamProducer
         wakeUp();
     }
 
-    private synchronized void markClientClosed()
+    private synchronized void markClientClosed(boolean acknowledgedComplete)
     {
         clientClosed = true;
+        closeAcknowledgedComplete = acknowledgedComplete;
         wakeUp();
     }
 
@@ -855,6 +910,13 @@ public final class ExchangeStreamProducer
     {
         protocolViolation = violation;
         wakeUp();
+    }
+
+    private synchronized void markClientInputBroken()
+    {
+        // a read the end of the stream interrupted sets it too, but only after the stream decided how it ended
+        clientInputBroken = true;
+        markClientDone(null);
     }
 
     private synchronized void markClientDone(@Nullable Throwable failure)

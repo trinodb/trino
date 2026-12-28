@@ -31,6 +31,7 @@ final class TestingClientFrameInput
         extends InputStream
 {
     private static final byte[] END = new byte[0];
+    private static final byte[] BROKEN = new byte[0];
 
     private final BlockingQueue<byte[]> chunks = new LinkedBlockingQueue<>();
     private final Set<Thread> readers = ConcurrentHashMap.newKeySet();
@@ -48,6 +49,14 @@ final class TestingClientFrameInput
     void end()
     {
         chunks.add(END);
+    }
+
+    /**
+     * Breaks the connection after the frames sent, so the next read fails.
+     */
+    void breakConnection()
+    {
+        chunks.add(BROKEN);
     }
 
     /**
@@ -88,6 +97,9 @@ final class TestingClientFrameInput
             catch (InterruptedException _) {
                 Thread.currentThread().interrupt();
                 throw new InterruptedIOException();
+            }
+            if (chunk == BROKEN) {
+                throw new IOException("Connection broken");
             }
             if (chunk == END) {
                 ended = true;
