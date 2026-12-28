@@ -57,7 +57,8 @@ public class HudiSplitSource
         implements ConnectorSplitSource
 {
     private final AsyncQueue<ConnectorSplit> queue;
-    private final ScheduledFuture splitLoaderFuture;
+    private final HudiBackgroundSplitLoader splitLoader;
+    private final ScheduledFuture<?> splitLoaderFuture;
     private final AtomicReference<TrinoException> trinoException = new AtomicReference<>();
 
     public HudiSplitSource(
@@ -90,8 +91,10 @@ public class HudiSplitSource
                 maxSplitSize);
 
         this.queue = new ThrottledAsyncQueue<>(maxSplitsPerSecond, maxOutstandingSplits, executor);
-        HudiBackgroundSplitLoader splitLoader = new HudiBackgroundSplitLoader(
+        this.splitLoader = new HudiBackgroundSplitLoader(
                 session,
+                metastore,
+                table,
                 tableHandle,
                 hudiDirectoryLister,
                 queue,
@@ -123,6 +126,7 @@ public class HudiSplitSource
     @Override
     public void close()
     {
+        splitLoader.stop();
         queue.finish();
     }
 
