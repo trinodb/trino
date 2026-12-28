@@ -991,6 +991,11 @@ public final class Int128Math
 
         dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, remainder);
 
+        // The remainder is unsigned, so a set high bit means it does not fit in a signed value.
+        if (remainder[0] < 0) {
+            throw overflowException();
+        }
+
         if (dividendIsNegative) {
             // negateExact not needed since all positive values can be negated without overflow
             negate(remainder, 0);
