@@ -72,6 +72,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -177,8 +178,9 @@ public class TestParquetReader
         assertThat(isRowSelectionBeneficial(8_192, 2_048, 16, 400, BINARY, false, false, 1_024, 5)).isFalse();
     }
 
-    @Test
-    public void testSelectedPositionsPushdownDisabled()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testSelectedPositionsPushdownDisabled(boolean forceSelectedPositionsPushdown)
             throws IOException
     {
         int rowCount = 4_096;
@@ -203,9 +205,11 @@ public class TestParquetReader
                 types,
                 columnNames,
                 TupleDomain.all(),
-                true)) {
+                forceSelectedPositionsPushdown)) {
+            long firstRow = 0;
             SourcePage page = reader.nextPage();
             while (page.getPositionCount() < 1_024) {
+                firstRow += page.getPositionCount();
                 page = reader.nextPage();
             }
 
@@ -214,6 +218,15 @@ public class TestParquetReader
             assertThat(page.trySelectPositions(positions, 0, positions.length)).isFalse();
             assertThat(page.getPositionCount()).isEqualTo(originalPositionCount);
             assertThat(reader.getSelectedPositionsPushdownCount()).isZero();
+            assertThat(reader.getMetrics().getMetrics()).containsEntry(SELECTED_POSITIONS_PUSHDOWNS, new LongCount(0));
+
+            page.selectPositions(positions, 0, positions.length);
+            assertThat(page.getPositionCount()).isEqualTo(positions.length);
+            long pageFirstRow = firstRow;
+            assertThat(blockValues(page.getBlock(0))).containsExactlyElementsOf(
+                    IntStream.range(400, 440).mapToLong(position -> pageFirstRow + position).boxed().toList());
+            assertThat(reader.getSelectedPositionsPushdownCount()).isZero();
+            assertThat(reader.getSelectedPositionsFallbackCount()).isOne();
             assertThat(reader.getMetrics().getMetrics()).containsEntry(SELECTED_POSITIONS_PUSHDOWNS, new LongCount(0));
         }
     }
