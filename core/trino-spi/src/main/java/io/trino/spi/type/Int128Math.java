@@ -157,7 +157,7 @@ public final class Int128Math
 
         if (negative) {
             long tmpHigh = negateHighExact(high, low);
-            long tmpLow = negateLowExact(high, low);
+            long tmpLow = negateLow(high, low);
 
             high = tmpHigh;
             low = tmpLow;
@@ -167,7 +167,7 @@ public final class Int128Math
 
         if (negative) {
             long tmpHigh = negateHighExact(result[offset], result[offset + 1]);
-            long tmpLow = negateLowExact(result[offset], result[offset + 1]);
+            long tmpLow = negateLow(result[offset], result[offset + 1]);
 
             result[offset] = tmpHigh;
             result[offset + 1] = tmpLow;
@@ -261,7 +261,7 @@ public final class Int128Math
         boolean rightNegative = rightHigh < 0;
 
         if (leftNegative) {
-            long tmpLow = negateLowExact(leftHigh, leftLow);
+            long tmpLow = negateLow(leftHigh, leftLow);
             long tmpHigh = negateHighExact(leftHigh, leftLow);
 
             leftLow = tmpLow;
@@ -269,7 +269,7 @@ public final class Int128Math
         }
 
         if (rightNegative) {
-            long tmpLow = negateLowExact(rightHigh, rightLow);
+            long tmpLow = negateLow(rightHigh, rightLow);
             long tmpHigh = negateHighExact(rightHigh, rightLow);
 
             rightLow = tmpLow;
@@ -280,7 +280,7 @@ public final class Int128Math
 
         if (leftNegative != rightNegative) {
             long tmpHigh = negateHighExact(result[offset], result[offset + 1]);
-            long tmpLow = negateLowExact(result[offset], result[offset + 1]);
+            long tmpLow = negateLow(result[offset], result[offset + 1]);
 
             result[offset] = tmpHigh;
             result[offset + 1] = tmpLow;
@@ -632,7 +632,7 @@ public final class Int128Math
     {
         return Int128.valueOf(
                 negateHighExact(value.getHigh(), value.getLow()),
-                negateLowExact(value.getHigh(), value.getLow()));
+                negateLow(value.getHigh(), value.getLow()));
     }
 
     private static void negate(long[] value, int offset)
@@ -661,11 +661,6 @@ public final class Int128Math
     private static long negateLow(long unusedHigh, long low)
     {
         return -low;
-    }
-
-    private static long negateLowExact(long high, long low)
-    {
-        return negateLow(high, low);
     }
 
     private static void scaleDownRoundUp(long high, long low, int scaleFactor, long[] result, int offset)
@@ -704,7 +699,7 @@ public final class Int128Math
     {
         boolean negative = high < 0;
         if (negative) {
-            long tmpLow = negateLowExact(high, low);
+            long tmpLow = negateLow(high, low);
             long tmpHigh = negateHighExact(high, low);
 
             low = tmpLow;
@@ -846,7 +841,7 @@ public final class Int128Math
         boolean quotientIsNegative = (dividendIsNegative != divisorIsNegative);
 
         if (dividendIsNegative) {
-            long tmpLow = negateLowExact(dividendHigh, dividendLow);
+            long tmpLow = negateLow(dividendHigh, dividendLow);
             long tmpHigh = negateHighExact(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
@@ -854,7 +849,7 @@ public final class Int128Math
         }
 
         if (divisorIsNegative) {
-            long tmpLow = negateLowExact(divisorHigh, divisorLow);
+            long tmpLow = negateLow(divisorHigh, divisorLow);
             long tmpHigh = negateHighExact(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
@@ -893,7 +888,7 @@ public final class Int128Math
         boolean quotientIsNegative = (dividendIsNegative != divisorIsNegative);
 
         if (dividendIsNegative) {
-            long tmpLow = negateLowExact(dividendHigh, dividendLow);
+            long tmpLow = negateLow(dividendHigh, dividendLow);
             long tmpHigh = negateHighExact(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
@@ -901,7 +896,7 @@ public final class Int128Math
         }
 
         if (divisorIsNegative) {
-            long tmpLow = negateLowExact(divisorHigh, divisorLow);
+            long tmpLow = negateLow(divisorHigh, divisorLow);
             long tmpHigh = negateHighExact(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
@@ -974,7 +969,7 @@ public final class Int128Math
         boolean divisorIsNegative = divisorHigh < 0;
 
         if (dividendIsNegative) {
-            long tmpLow = negateLowExact(dividendHigh, dividendLow);
+            long tmpLow = negateLow(dividendHigh, dividendLow);
             long tmpHigh = negateHighExact(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
@@ -982,7 +977,7 @@ public final class Int128Math
         }
 
         if (divisorIsNegative) {
-            long tmpLow = negateLowExact(divisorHigh, divisorLow);
+            long tmpLow = negateLow(divisorHigh, divisorLow);
             long tmpHigh = negateHighExact(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
