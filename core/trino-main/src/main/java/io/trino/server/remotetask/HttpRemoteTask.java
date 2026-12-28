@@ -15,6 +15,7 @@ package io.trino.server.remotetask;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Supplier;
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.LinkedHashMultimap;
@@ -384,7 +385,8 @@ public final class HttpRemoteTask
                     errorScheduledExecutor,
                     stats,
                     estimatedMemory,
-                    retryPolicy);
+                    retryPolicy,
+                    Ticker.systemTicker());
 
             taskStatusFetcher.addStateChangeListener(newStatus -> {
                 TaskState state = newStatus.state();

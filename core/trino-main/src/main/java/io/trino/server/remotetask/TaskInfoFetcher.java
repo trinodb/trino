@@ -13,6 +13,7 @@
  */
 package io.trino.server.remotetask;
 
+import com.google.common.base.Ticker;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -39,6 +40,7 @@ import io.trino.operator.RetryPolicy;
 import java.net.URI;
 import java.util.Optional;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -53,16 +55,19 @@ import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonRespo
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
 import static io.airlift.http.client.Request.Builder.prepareGet;
-import static io.airlift.units.Duration.nanosSince;
+import static io.airlift.units.Duration.succinctNanos;
 import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 public class TaskInfoFetcher
 {
     private static final Logger log = Logger.get(TaskInfoFetcher.class);
 
+    private static final long MIN_UNEXPECTED_FAILURE_RETRY_DELAY_NANOS = MILLISECONDS.toNanos(100);
     private static final SpoolingOutputStats.Snapshot ALREADY_RETRIEVED_MARKER = new SpoolingOutputStats.Snapshot(Slices.EMPTY_SLICE, 0);
 
     private final TaskId taskId;
@@ -73,7 +78,8 @@ public class TaskInfoFetcher
     private final StateMachine<Optional<TaskInfo>> finalTaskInfo;
     private final JsonCodec<TaskInfo> taskInfoCodec;
 
-    private final long updateIntervalMillis;
+    private final long updateIntervalNanos;
+    private final Ticker ticker;
     private final AtomicLong lastUpdateNanos = new AtomicLong();
     private final ScheduledExecutorService updateScheduledExecutor;
 
@@ -99,6 +105,9 @@ public class TaskInfoFetcher
     @GuardedBy("this")
     private ListenableFuture<FullJsonResponseHandler.JsonResponse<TaskInfo>> future;
 
+    @GuardedBy("this")
+    private ListenableFuture<Void> errorRateLimitFuture;
+
     public TaskInfoFetcher(
             Consumer<Throwable> onFail,
             ContinuousTaskStatusFetcher taskStatusFetcher,
@@ -115,7 +124,8 @@ public class TaskInfoFetcher
             ScheduledExecutorService errorScheduledExecutor,
             RemoteTaskStats stats,
             Optional<DataSize> estimatedMemory,
-            RetryPolicy retryPolicy)
+            RetryPolicy retryPolicy,
+            Ticker ticker)
     {
         requireNonNull(initialTask, "initialTask is null");
         requireNonNull(errorScheduledExecutor, "errorScheduledExecutor is null");
@@ -128,9 +138,10 @@ public class TaskInfoFetcher
         this.finalTaskInfo = new StateMachine<>("task-" + taskId, executor, Optional.empty());
         this.taskInfoCodec = requireNonNull(taskInfoCodec, "taskInfoCodec is null");
 
-        this.updateIntervalMillis = updateInterval.toMillis();
+        this.updateIntervalNanos = updateInterval.roundTo(NANOSECONDS);
+        this.ticker = requireNonNull(ticker, "ticker is null");
         this.updateScheduledExecutor = requireNonNull(updateScheduledExecutor, "updateScheduledExecutor is null");
-        this.errorTracker = new RequestErrorTracker(taskId, initialTask.taskStatus().self(), maxErrorDuration, errorScheduledExecutor, "getting info for task");
+        this.errorTracker = new RequestErrorTracker(taskId, initialTask.taskStatus().self(), maxErrorDuration, errorScheduledExecutor, "getting info for task", ticker);
 
         this.summarizeTaskInfo = summarizeTaskInfo;
 
@@ -155,8 +166,8 @@ public class TaskInfoFetcher
         }
         running = true;
         // The first fetch waits one interval because the task update that starts the task returns its info
-        lastUpdateNanos.set(System.nanoTime());
-        scheduleUpdate();
+        lastUpdateNanos.set(ticker.read());
+        scheduleNextUpdate();
     }
 
     private synchronized void stop()
@@ -168,6 +179,11 @@ public class TaskInfoFetcher
         }
         if (scheduledFuture != null) {
             scheduledFuture.cancel(true);
+            scheduledFuture = null;
+        }
+        if (errorRateLimitFuture != null) {
+            errorRateLimitFuture.cancel(false);
+            errorRateLimitFuture = null;
         }
     }
 
@@ -200,53 +216,111 @@ public class TaskInfoFetcher
         return Optional.ofNullable(result);
     }
 
-    private synchronized void scheduleUpdate()
+    private synchronized void scheduleNextUpdate()
     {
-        scheduledFuture = updateScheduledExecutor.scheduleWithFixedDelay(() -> {
-            try {
-                synchronized (this) {
-                    // if the previous request still running, don't schedule a new request
-                    if (future != null && !future.isDone()) {
-                        return;
-                    }
-                }
-                if (nanosSince(lastUpdateNanos.get()).toMillis() >= updateIntervalMillis) {
-                    sendNextRequest();
-                }
-            }
-            catch (Throwable e) {
-                // ignore to avoid getting unscheduled
-                log.error(e, "Unexpected error while getting task info");
-            }
-        }, 0, 100, MILLISECONDS);
+        scheduleNextUpdate(remainingDelayNanos());
     }
 
-    private synchronized void sendNextRequest()
+    private synchronized void scheduleNextUpdate(long delayNanos)
     {
-        TaskStatus taskStatus = getTaskInfo().taskStatus();
-
         if (!running) {
             return;
         }
-
-        // we already have the final task info
         if (isDone(getTaskInfo())) {
             stop();
             return;
         }
-
-        // if we have an outstanding request
-        if (future != null && !future.isDone()) {
+        if (hasPendingRequestOrBackoff()) {
             return;
         }
+        if (scheduledFuture != null && !scheduledFuture.isDone()) {
+            return;
+        }
+        if (updateScheduledExecutor.isShutdown()) {
+            return;
+        }
+        try {
+            scheduledFuture = updateScheduledExecutor.schedule(this::pollOrReschedule, delayNanos, NANOSECONDS);
+        }
+        catch (RejectedExecutionException e) {
+            if (updateScheduledExecutor.isShutdown()) {
+                return;
+            }
+            throw e;
+        }
+    }
 
+    private synchronized boolean hasPendingRequestOrBackoff()
+    {
+        return future != null || (errorRateLimitFuture != null && !errorRateLimitFuture.isDone());
+    }
+
+    private long remainingDelayNanos()
+    {
+        long lastUpdate = lastUpdateNanos.get();
+        long elapsedNanos = max(0L, ticker.read() - lastUpdate);
+        if (elapsedNanos >= updateIntervalNanos) {
+            return 0;
+        }
+        return updateIntervalNanos - elapsedNanos;
+    }
+
+    private synchronized void pollOrReschedule()
+    {
+        // Clear scheduledFuture before rescheduling because ScheduledFuture.isDone() is still false while running
+        scheduledFuture = null;
+        pollOrRescheduleInternal();
+    }
+
+    private synchronized void onErrorRateLimitComplete(ListenableFuture<Void> completedRateLimit)
+    {
+        if (errorRateLimitFuture != completedRateLimit) {
+            return;
+        }
+        errorRateLimitFuture = null;
+        pollOrRescheduleInternal();
+    }
+
+    private synchronized void pollOrRescheduleInternal()
+    {
+        try {
+            if (!running) {
+                return;
+            }
+            if (isDone(getTaskInfo())) {
+                stop();
+                return;
+            }
+            if (hasPendingRequestOrBackoff()) {
+                return;
+            }
+
+            long remainingNanos = remainingDelayNanos();
+            if (remainingNanos > 0) {
+                scheduleNextUpdate(remainingNanos);
+                return;
+            }
+
+            sendNextRequest();
+        }
+        catch (Throwable e) {
+            // retry after a delay so a synchronous failure cannot stop polling or spin
+            log.error(e, "Unexpected error while getting task info");
+            scheduleNextUpdate(max(updateIntervalNanos, MIN_UNEXPECTED_FAILURE_RETRY_DELAY_NANOS));
+        }
+    }
+
+    private synchronized void sendNextRequest()
+    {
         // if throttled due to error, asynchronously wait for timeout and try again
         ListenableFuture<Void> errorRateLimit = errorTracker.acquireRequestPermit();
         if (!errorRateLimit.isDone()) {
-            errorRateLimit.addListener(this::sendNextRequest, executor);
+            errorRateLimitFuture = errorRateLimit;
+            errorRateLimit.addListener(() -> onErrorRateLimitComplete(errorRateLimit), executor);
             return;
         }
 
+        TaskStatus taskStatus = getTaskInfo().taskStatus();
         HttpUriBuilder httpUriBuilder = uriBuilderFrom(taskStatus.self());
         URI uri = summarizeTaskInfo ? httpUriBuilder.addParameter("summarize").build() : httpUriBuilder.build();
         String nodeInstanceId = nodeInstance.nodeInstanceId();
@@ -272,7 +346,7 @@ public class TaskInfoFetcher
      */
     void updateTaskInfoFromTaskUpdate(TaskInfo newTaskInfo)
     {
-        lastUpdateNanos.set(System.nanoTime());
+        lastUpdateNanos.set(ticker.read());
         updateTaskInfo(newTaskInfo);
     }
 
@@ -355,13 +429,13 @@ public class TaskInfoFetcher
     private class TaskInfoResponseCallback
             implements SimpleHttpResponseCallback<TaskInfo>
     {
-        private final long requestStartNanos = System.nanoTime();
+        private final long requestStartNanos = ticker.read();
 
         @Override
         public void success(TaskInfo newValue)
         {
             try (SetThreadName _ = new SetThreadName("TaskInfoFetcher-" + taskId)) {
-                lastUpdateNanos.set(System.nanoTime());
+                lastUpdateNanos.set(ticker.read());
 
                 updateStats(requestStartNanos);
                 boolean taskInstanceMismatch = isTaskInstanceMismatch(newValue);
@@ -379,7 +453,7 @@ public class TaskInfoFetcher
         public void failed(Throwable cause)
         {
             try (SetThreadName _ = new SetThreadName("TaskInfoFetcher-" + taskId)) {
-                lastUpdateNanos.set(System.nanoTime());
+                lastUpdateNanos.set(ticker.read());
 
                 // if task not already done, record error
                 if (!isDone(getTaskInfo())) {
@@ -402,6 +476,7 @@ public class TaskInfoFetcher
         public void fatal(Throwable cause)
         {
             try (SetThreadName _ = new SetThreadName("TaskInfoFetcher-" + taskId)) {
+                lastUpdateNanos.set(ticker.read());
                 onFail.accept(cause);
             }
             finally {
@@ -421,11 +496,12 @@ public class TaskInfoFetcher
             // remove outstanding reference to JSON response
             future = null;
         }
+        scheduleNextUpdate();
     }
 
     private void updateStats(long currentRequestStartNanos)
     {
-        stats.infoRoundTripMillis(nanosSince(currentRequestStartNanos).toMillis());
+        stats.infoRoundTripMillis(succinctNanos(max(0L, ticker.read() - currentRequestStartNanos)).toMillis());
     }
 
     private static boolean isDone(TaskInfo taskInfo)
