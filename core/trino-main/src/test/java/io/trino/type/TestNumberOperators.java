@@ -3540,13 +3540,13 @@ public class TestNumberOperators
         assertThat(assertions.operator(IDENTICAL, "NUMBER '37'", "NUMBER '37'"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "38"))
+        assertThat(assertions.operator(IDENTICAL, "NUMBER '37'", "NUMBER '38'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "NULL", "37"))
+        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS number)", "NUMBER '37'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "NULL"))
+        assertThat(assertions.operator(IDENTICAL, "NUMBER '37'", "CAST(NULL AS number)"))
                 .isEqualTo(false);
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER '-2'", "NUMBER '-3'"))
@@ -3605,22 +3605,25 @@ public class TestNumberOperators
                 .isEqualTo(false);
 
         // delegation from other operator (exercises block-position convention implementation)
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1.23, 4.56]", "ARRAY [1.23, 4.56]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NUMBER '4.56']", "ARRAY [NUMBER '1.23', NUMBER '4.56']"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1.23, NULL]", "ARRAY [1.23, 4.56]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NUMBER '4.56']", "ARRAY [NUMBER '1.23', NUMBER '4.57']"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1.23, NULL]", "ARRAY [NULL, 4.56]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NULL]", "ARRAY [NUMBER '1.23', NUMBER '4.56']"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1234567890.123456789, 9876543210.987654321]", "ARRAY [1234567890.123456789, 9876543210.987654321]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1.23', NULL]", "ARRAY [NULL, NUMBER '4.56']"))
+                .isEqualTo(false);
+
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1234567890.123456789', NUMBER '9876543210.987654321']", "ARRAY [NUMBER '1234567890.123456789', NUMBER '9876543210.987654321']"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1234567890.123456789, NULL]", "ARRAY [1234567890.123456789, 9876543210.987654321]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1234567890.123456789', NULL]", "ARRAY [NUMBER '1234567890.123456789', NUMBER '9876543210.987654321']"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "ARRAY [1234567890.123456789, NULL]", "ARRAY [NULL, 9876543210.987654321]"))
+        assertThat(assertions.operator(IDENTICAL, "ARRAY [NUMBER '1234567890.123456789', NULL]", "ARRAY [NULL, NUMBER '9876543210.987654321']"))
                 .isEqualTo(false);
 
         assertThat(assertions.operator(IDENTICAL, "NUMBER 'NaN'", "NUMBER 'NaN'"))
