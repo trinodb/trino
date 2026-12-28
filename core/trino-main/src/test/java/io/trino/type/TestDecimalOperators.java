@@ -2382,13 +2382,13 @@ public class TestDecimalOperators
         assertThat(assertions.operator(IDENTICAL, "DECIMAL '37'", "DECIMAL '37'"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "38"))
+        assertThat(assertions.operator(IDENTICAL, "DECIMAL '37'", "DECIMAL '38'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "NULL", "37"))
+        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS DECIMAL(2, 0))", "DECIMAL '37'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "NULL"))
+        assertThat(assertions.operator(IDENTICAL, "DECIMAL '37'", "CAST(NULL AS DECIMAL(2, 0))"))
                 .isEqualTo(false);
 
         // short short
