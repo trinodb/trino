@@ -54,6 +54,8 @@ import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.Decimals.MAX_PRECISION;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.NumberType.NUMBER;
 import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -564,7 +566,19 @@ public final class IrExpressions
         if (isModuloOrDivide(function) && arguments.get(1) instanceof Constant divisor && !canCauseDivisionByZeroError(divisor) && !canOverflowDivision(function, divisor)) {
             return false;
         }
+        if (isRoundNumberToNonNegativeScale(function, arguments)) {
+            return false;
+        }
         return true;
+    }
+
+    // Rounding a NUMBER can be out of range only when it rounds to the left of the decimal point.
+    private static boolean isRoundNumberToNonNegativeScale(ResolvedFunction function, List<Expression> arguments)
+    {
+        return function.name().equals(builtinFunctionName("round")) &&
+                function.signature().getArgumentTypes().equals(ImmutableList.of(NUMBER, INTEGER)) &&
+                arguments.get(1) instanceof Constant decimals &&
+                (decimals.value() == null || (long) decimals.value() >= 0);
     }
 
     private static boolean isModuloOrDivide(ResolvedFunction function)
