@@ -806,8 +806,6 @@ public class UnwrapCastInComparison
 
             if (target instanceof TimeWithTimeZoneType) {
                 // For example, CAST from TIME WITH TIME ZONE to TIME and back to TIME WITH TIME ZONE does not round trip
-
-                // TODO add test coverage
                 return false;
             }
 
