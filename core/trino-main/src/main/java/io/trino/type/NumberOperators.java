@@ -220,22 +220,7 @@ public final class NumberOperators
     @SqlType(StandardTypes.TINYINT)
     public static long castToTinyint(@SqlType(StandardTypes.NUMBER) TrinoNumber value)
     {
-        AsBigDecimal asBigDecimal = value.toBigDecimal();
-        if (asBigDecimal instanceof NotANumber) {
-            throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast NUMBER '%s' to TINYINT", asBigDecimal));
-        }
-        try {
-            if (asBigDecimal instanceof BigDecimalValue(BigDecimal bigDecimal)) {
-                long valueAsLong = bigDecimal.setScale(0, RoundingMode.HALF_UP).longValueExact();
-                if (valueAsLong >= Byte.MIN_VALUE && valueAsLong <= Byte.MAX_VALUE) {
-                    return valueAsLong;
-                }
-            }
-        }
-        catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to TINYINT", asBigDecimal), e);
-        }
-        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to TINYINT", asBigDecimal));
+        return castToIntegral(value, Byte.MIN_VALUE, Byte.MAX_VALUE, "TINYINT");
     }
 
     // fallible
@@ -243,22 +228,7 @@ public final class NumberOperators
     @SqlType(StandardTypes.SMALLINT)
     public static long castToSmallint(@SqlType(StandardTypes.NUMBER) TrinoNumber value)
     {
-        AsBigDecimal asBigDecimal = value.toBigDecimal();
-        if (asBigDecimal instanceof NotANumber) {
-            throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast NUMBER '%s' to SMALLINT", asBigDecimal));
-        }
-        try {
-            if (asBigDecimal instanceof BigDecimalValue(BigDecimal bigDecimal)) {
-                long valueAsLong = bigDecimal.setScale(0, RoundingMode.HALF_UP).longValueExact();
-                if (valueAsLong >= Short.MIN_VALUE && valueAsLong <= Short.MAX_VALUE) {
-                    return valueAsLong;
-                }
-            }
-        }
-        catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to SMALLINT", asBigDecimal), e);
-        }
-        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to SMALLINT", asBigDecimal));
+        return castToIntegral(value, Short.MIN_VALUE, Short.MAX_VALUE, "SMALLINT");
     }
 
     // fallible
@@ -266,22 +236,7 @@ public final class NumberOperators
     @SqlType(StandardTypes.INTEGER)
     public static long castToInteger(@SqlType(StandardTypes.NUMBER) TrinoNumber value)
     {
-        AsBigDecimal asBigDecimal = value.toBigDecimal();
-        if (asBigDecimal instanceof NotANumber) {
-            throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast NUMBER '%s' to INTEGER", asBigDecimal));
-        }
-        try {
-            if (asBigDecimal instanceof BigDecimalValue(BigDecimal bigDecimal)) {
-                long valueAsLong = bigDecimal.setScale(0, RoundingMode.HALF_UP).longValueExact();
-                if (valueAsLong >= Integer.MIN_VALUE && valueAsLong <= Integer.MAX_VALUE) {
-                    return valueAsLong;
-                }
-            }
-        }
-        catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to INTEGER", asBigDecimal), e);
-        }
-        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to INTEGER", asBigDecimal));
+        return castToIntegral(value, Integer.MIN_VALUE, Integer.MAX_VALUE, "INTEGER");
     }
 
     // fallible
@@ -289,19 +244,27 @@ public final class NumberOperators
     @SqlType(StandardTypes.BIGINT)
     public static long castToBigint(@SqlType(StandardTypes.NUMBER) TrinoNumber value)
     {
+        return castToIntegral(value, Long.MIN_VALUE, Long.MAX_VALUE, "BIGINT");
+    }
+
+    private static long castToIntegral(TrinoNumber value, long minValue, long maxValue, String targetType)
+    {
         AsBigDecimal asBigDecimal = value.toBigDecimal();
         if (asBigDecimal instanceof NotANumber) {
-            throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast NUMBER '%s' to BIGINT", asBigDecimal));
+            throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast NUMBER '%s' to %s", asBigDecimal, targetType));
         }
         try {
             if (asBigDecimal instanceof BigDecimalValue(BigDecimal bigDecimal)) {
-                return bigDecimal.setScale(0, RoundingMode.HALF_UP).longValueExact();
+                long valueAsLong = bigDecimal.setScale(0, RoundingMode.HALF_UP).longValueExact();
+                if (valueAsLong >= minValue && valueAsLong <= maxValue) {
+                    return valueAsLong;
+                }
             }
         }
         catch (ArithmeticException e) {
-            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to BIGINT", asBigDecimal), e);
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to %s", asBigDecimal, targetType), e);
         }
-        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to BIGINT", asBigDecimal));
+        throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast NUMBER '%s' to %s", asBigDecimal, targetType));
     }
 
     @ScalarOperator(CAST)
