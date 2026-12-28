@@ -559,6 +559,16 @@ public class TransactionLogAccess
         return Stream.concat(filteredCheckpointEntries, activeJsonEntries.values().stream());
     }
 
+    public MetadataAndProtocolEntry getRequiredMetadataAndProtocolEntry(ConnectorSession session, TrinoFileSystem fileSystem, TableSnapshot tableSnapshot)
+    {
+        MetadataAndProtocolEntries logEntries = getMetadataAndProtocolEntry(session, fileSystem, tableSnapshot);
+        MetadataEntry metadataEntry = logEntries.metadata()
+                .orElseThrow(() -> new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Metadata not found in transaction log for " + tableSnapshot.getTable()));
+        ProtocolEntry protocolEntry = logEntries.protocol()
+                .orElseThrow(() -> new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Protocol not found in transaction log for " + tableSnapshot.getTable()));
+        return new MetadataAndProtocolEntry(metadataEntry, protocolEntry);
+    }
+
     public MetadataAndProtocolEntries getMetadataAndProtocolEntry(ConnectorSession session, TrinoFileSystem fileSystem, TableSnapshot tableSnapshot)
     {
         if (tableSnapshot.getCachedMetadata().isEmpty() && tableSnapshot.getCachedProtocol().isEmpty()) {

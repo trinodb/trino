@@ -21,6 +21,7 @@ import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
+import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.util.PageListBuilder;
 import io.trino.spi.Page;
@@ -106,8 +107,9 @@ public class DeltaLakePartitionsTable
         }
 
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
-        this.metadataEntry = transactionLogAccess.getMetadataEntry(session, fileSystem, tableSnapshot);
-        this.protocolEntry = transactionLogAccess.getProtocolEntry(session, fileSystem, tableSnapshot);
+        MetadataAndProtocolEntry logEntries = transactionLogAccess.getRequiredMetadataAndProtocolEntry(session, fileSystem, tableSnapshot);
+        this.metadataEntry = logEntries.metadataEntry();
+        this.protocolEntry = logEntries.protocolEntry();
         this.schema = extractSchema(metadataEntry, protocolEntry, typeManager);
 
         this.partitionColumns = getPartitionColumns();

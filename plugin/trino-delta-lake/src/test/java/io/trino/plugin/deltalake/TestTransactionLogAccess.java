@@ -29,6 +29,7 @@ import io.trino.plugin.deltalake.transactionlog.DeltaLakeTableDescriptor;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
+import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointSchemaManager;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.MetadataAndProtocolEntries;
@@ -36,6 +37,7 @@ import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogR
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
@@ -77,6 +79,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.filesystem.tracing.FileSystemAttributes.FILE_LOCATION;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.plugin.deltalake.DeltaLakeColumnType.REGULAR;
+import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.createTable;
 import static io.trino.plugin.deltalake.metastore.DeltaTableType.MANAGED_TABLE;
@@ -92,6 +95,7 @@ import static java.time.ZoneOffset.UTC;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toCollection;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SequentialMethods // e.g. DistributedQueryRunner.spans is shared mutable state
 public class TestTransactionLogAccess
@@ -361,6 +365,63 @@ public class TestTransactionLogAccess
         ProtocolEntry protocolEntry = logEntries.protocol().orElseThrow();
         assertThat(protocolEntry.minReaderVersion()).isEqualTo(1);
         assertThat(protocolEntry.minWriterVersion()).isEqualTo(2);
+    }
+
+    @Test
+    public void testGetRequiredMetadataAndProtocolEntry()
+            throws Exception
+    {
+        Path tempDir = Files.createTempDirectory("required-metadata-protocol");
+        Path tableDir = tempDir.resolve("person");
+        Path transactionLogDir = tableDir.resolve(TRANSACTION_LOG_DIRECTORY);
+        Files.createDirectories(transactionLogDir);
+
+        Path resourceDir = Path.of(getClass().getClassLoader().getResource("databricks73/person/_delta_log").toURI());
+        Files.copy(resourceDir.resolve(LAST_CHECKPOINT_FILENAME), transactionLogDir.resolve(LAST_CHECKPOINT_FILENAME));
+        Files.copy(resourceDir.resolve("00000000000000000010.checkpoint.parquet"), transactionLogDir.resolve("00000000000000000010.checkpoint.parquet"));
+        Files.copy(resourceDir.resolve("00000000000000000011.json"), transactionLogDir.resolve("00000000000000000011.json"));
+
+        setupTransactionLogAccess("person", tableDir.toUri().toString());
+        TrinoFileSystem fileSystem = tracingFileSystemFactory.create(SESSION, tableLocation);
+        assertFileSystemAccesses(
+                () -> {
+                    MetadataAndProtocolEntry logEntries = transactionLogAccess.getRequiredMetadataAndProtocolEntry(SESSION, fileSystem, tableSnapshot);
+                    assertThat(logEntries.metadataEntry().getOriginalPartitionColumns()).containsOnly("age");
+                    assertThat(logEntries.protocolEntry().minReaderVersion()).isEqualTo(1);
+                    assertThat(logEntries.protocolEntry().minWriterVersion()).isEqualTo(2);
+                },
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation("00000000000000000010.checkpoint.parquet", "InputFile.length"))
+                        .add(new FileOperation("00000000000000000010.checkpoint.parquet", "InputFile.newInput"))
+                        .build());
+
+        // Missing metadata throws DELTA_LAKE_INVALID_SCHEMA
+        Path missingMetadataDir = tempDir.resolve("missing_metadata");
+        Path missingMetadataLogDir = missingMetadataDir.resolve(TRANSACTION_LOG_DIRECTORY);
+        Files.createDirectories(missingMetadataLogDir);
+        Files.writeString(
+                missingMetadataLogDir.resolve("00000000000000000000.json"),
+                "{\"protocol\":{\"minReaderVersion\":1,\"minWriterVersion\":2}}\n");
+        setupTransactionLogAccess("missing_metadata", missingMetadataDir.toUri().toString());
+        assertThatThrownBy(() -> transactionLogAccess.getRequiredMetadataAndProtocolEntry(SESSION, tracingFileSystemFactory.create(SESSION, tableLocation), tableSnapshot))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Metadata not found in transaction log for schema.missing_metadata")
+                .extracting(e -> ((TrinoException) e).getErrorCode())
+                .isEqualTo(DELTA_LAKE_INVALID_SCHEMA.toErrorCode());
+
+        // Missing protocol throws DELTA_LAKE_INVALID_SCHEMA
+        Path missingProtocolDir = tempDir.resolve("missing_protocol");
+        Path missingProtocolLogDir = missingProtocolDir.resolve(TRANSACTION_LOG_DIRECTORY);
+        Files.createDirectories(missingProtocolLogDir);
+        Files.writeString(
+                missingProtocolLogDir.resolve("00000000000000000000.json"),
+                "{\"metaData\":{\"id\":\"id\",\"format\":{\"provider\":\"parquet\",\"options\":{}},\"schemaString\":\"{\\\"type\\\":\\\"struct\\\",\\\"fields\\\":[]}\",\"partitionColumns\":[],\"configuration\":{},\"createdTime\":1}}\n");
+        setupTransactionLogAccess("missing_protocol", missingProtocolDir.toUri().toString());
+        assertThatThrownBy(() -> transactionLogAccess.getRequiredMetadataAndProtocolEntry(SESSION, tracingFileSystemFactory.create(SESSION, tableLocation), tableSnapshot))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Protocol not found in transaction log for schema.missing_protocol")
+                .extracting(e -> ((TrinoException) e).getErrorCode())
+                .isEqualTo(DELTA_LAKE_INVALID_SCHEMA.toErrorCode());
     }
 
     @Test

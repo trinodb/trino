@@ -20,6 +20,7 @@ import io.trino.plugin.deltalake.metastore.DeltaMetastoreTable;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TableSnapshot;
+import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.util.PageListBuilder;
 import io.trino.spi.Page;
@@ -83,20 +84,18 @@ public class DeltaLakePropertiesTable
     @Override
     public ConnectorPageSource pageSource(ConnectorTransactionHandle transactionHandle, ConnectorSession session, TupleDomain<Integer> constraint)
     {
-        MetadataEntry metadataEntry;
-        ProtocolEntry protocolEntry;
+        MetadataAndProtocolEntry logEntries;
 
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         try {
             TableSnapshot tableSnapshot = transactionLogAccess.loadSnapshot(session, table, tableCredentials, Optional.empty());
-            metadataEntry = transactionLogAccess.getMetadataEntry(session, fileSystem, tableSnapshot);
-            protocolEntry = transactionLogAccess.getProtocolEntry(session, fileSystem, tableSnapshot);
+            logEntries = transactionLogAccess.getRequiredMetadataAndProtocolEntry(session, fileSystem, tableSnapshot);
         }
         catch (IOException e) {
             throw new TrinoException(DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA, "Unable to load table metadata from location: " + table.location(), e);
         }
 
-        return new FixedPageSource(buildPages(metadataEntry, protocolEntry), NO_LIMIT);
+        return new FixedPageSource(buildPages(logEntries.metadataEntry(), logEntries.protocolEntry()), NO_LIMIT);
     }
 
     private List<Page> buildPages(MetadataEntry metadataEntry, ProtocolEntry protocolEntry)
