@@ -15,7 +15,9 @@ package io.trino.plugin.redshift;
 
 import io.trino.plugin.base.mapping.DefaultIdentifierMapping;
 import io.trino.plugin.jdbc.BaseJdbcConfig;
+import io.trino.plugin.jdbc.ConnectionFactory;
 import io.trino.plugin.jdbc.DefaultQueryBuilder;
+import io.trino.plugin.jdbc.ForwardingConnection;
 import io.trino.plugin.jdbc.JdbcColumnHandle;
 import io.trino.plugin.jdbc.JdbcExpression;
 import io.trino.plugin.jdbc.JdbcJoinCondition;
@@ -40,6 +42,7 @@ import io.trino.spi.expression.FunctionName;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.Type;
@@ -47,10 +50,15 @@ import io.trino.spi.type.VarcharType;
 import io.trino.testing.TestingConnectorSession;
 import org.junit.jupiter.api.Test;
 
+import java.sql.Connection;
+import java.sql.PreparedStatement;
+import java.sql.SQLException;
 import java.sql.Types;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -68,6 +76,7 @@ import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestRedshiftClient
 {
@@ -82,14 +91,7 @@ public class TestRedshiftClient
             new RemoteTableName(Optional.empty(), Optional.of("test_schema"), "test_table"),
             Optional.empty());
 
-    private static final RedshiftClient CLIENT = new RedshiftClient(
-            new BaseJdbcConfig(),
-            new RedshiftConfig(),
-            _ -> { throw new UnsupportedOperationException(); },
-            new JdbcStatisticsConfig(),
-            new DefaultQueryBuilder(RemoteQueryModifier.NONE),
-            new DefaultIdentifierMapping(),
-            RemoteQueryModifier.NONE);
+    private static final RedshiftClient CLIENT = createClient(_ -> { throw new UnsupportedOperationException(); });
 
     private static final ConnectorSession SESSION = session(Map.of());
 
@@ -191,6 +193,39 @@ public class TestRedshiftClient
         assertThat(supportsTopN(TIMESTAMP_TZ_COLUMN)).isTrue();
     }
 
+    @Test
+    public void testDeleteWithConstraintExpression()
+    {
+        JdbcTableHandle table = new JdbcTableHandle(
+                TABLE.getRelationHandle(),
+                TupleDomain.all(),
+                List.of(new ParameterizedExpression("\"a\" = \"b\"", List.of())),
+                Optional.empty(),
+                OptionalLong.empty(),
+                Optional.empty(),
+                Optional.of(Set.of()),
+                0,
+                Optional.empty(),
+                List.of());
+        // The connection fails with the statement it was asked to prepare
+        RedshiftClient client = createClient(_ -> new StatementCapturingConnection());
+
+        assertThatThrownBy(() -> client.delete(SESSION, table))
+                .hasRootCauseMessage("DELETE FROM \"test_schema\".\"test_table\" WHERE (\"a\" = \"b\")");
+    }
+
+    private static RedshiftClient createClient(ConnectionFactory connectionFactory)
+    {
+        return new RedshiftClient(
+                new BaseJdbcConfig(),
+                new RedshiftConfig(),
+                connectionFactory,
+                new JdbcStatisticsConfig(),
+                new DefaultQueryBuilder(RemoteQueryModifier.NONE),
+                new DefaultIdentifierMapping(),
+                RemoteQueryModifier.NONE);
+    }
+
     private static Optional<JdbcExpression> implementAggregation(String function, JdbcColumnHandle column, boolean distinct)
     {
         Type outputType = function.equals("count") ? BIGINT : column.getColumnType();
@@ -248,5 +283,34 @@ public class TestRedshiftClient
                 .setPropertyMetadata(new JdbcMetadataSessionProperties(new JdbcMetadataConfig(), Optional.empty()).getSessionProperties())
                 .setPropertyValues(properties)
                 .build();
+    }
+
+    private static class StatementCapturingConnection
+            extends ForwardingConnection
+    {
+        @Override
+        protected Connection delegate()
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean getAutoCommit()
+        {
+            return true;
+        }
+
+        @Override
+        public void setAutoCommit(boolean autoCommit) {}
+
+        @Override
+        public PreparedStatement prepareStatement(String sql)
+                throws SQLException
+        {
+            throw new SQLException(sql);
+        }
+
+        @Override
+        public void close() {}
     }
 }
