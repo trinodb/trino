@@ -41,6 +41,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.StandardSystemProperty.OS_ARCH;
 import static com.google.common.base.StandardSystemProperty.OS_NAME;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.Iterators.transform;
 import static io.trino.block.BlockSerdeUtil.readBlock;
 import static io.trino.block.BlockSerdeUtil.writeBlock;
 import static java.util.Arrays.asList;
@@ -126,7 +127,8 @@ public final class PagesSerdeUtil
 
     public static Iterator<Page> readPages(PageDeserializer deserializer, InputStream inputStream)
     {
-        return new PageReader(deserializer, inputStream);
+        requireNonNull(deserializer, "deserializer is null");
+        return transform(readSerializedPages(inputStream), deserializer::deserialize);
     }
 
     public static int getSerializedPagePositionCount(Slice serializedPage)
@@ -209,40 +211,6 @@ public final class PagesSerdeUtil
         associatedData.setInt(Integer.BYTES * 2, lastChunk ? uncompressedSize : 0);
         associatedData.setInt(Integer.BYTES * 3, lastChunk ? 1 : 0);
         cipher.updateAAD(associatedData.byteArray(), associatedData.byteArrayOffset(), associatedData.length());
-    }
-
-    private static class PageReader
-            extends AbstractIterator<Page>
-    {
-        private final PageDeserializer deserializer;
-        private final InputStream inputStream;
-        private final byte[] headerBuffer = new byte[SERIALIZED_PAGE_HEADER_SIZE];
-        private final Slice headerSlice = Slices.wrappedBuffer(headerBuffer);
-
-        PageReader(PageDeserializer deserializer, InputStream inputStream)
-        {
-            this.deserializer = requireNonNull(deserializer, "deserializer is null");
-            this.inputStream = requireNonNull(inputStream, "inputStream is null");
-        }
-
-        @Override
-        protected Page computeNext()
-        {
-            try {
-                int read = inputStream.readNBytes(headerBuffer, 0, headerBuffer.length);
-                if (read <= 0) {
-                    return endOfData();
-                }
-                if (read != headerBuffer.length) {
-                    throw new EOFException();
-                }
-
-                return deserializer.deserialize(readSerializedPage(headerSlice, inputStream));
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        }
     }
 
     public static Iterator<Slice> readSerializedPages(InputStream inputStream)
