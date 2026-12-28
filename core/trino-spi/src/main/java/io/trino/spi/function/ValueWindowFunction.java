@@ -52,10 +52,10 @@ public abstract class ValueWindowFunction
      * <p>
      * The window frame is the contiguous range of positions {@code [frameStart, frameEnd]}
      * with the positions {@code [excludedStart, excludedEnd]} removed, as directed by the
-     * {@code EXCLUDE} clause of the frame specification. The excluded range is empty (excludes
-     * nothing) when {@code excludedStart > excludedEnd}. {@code keptRow}, when non-negative, is
-     * a single position within the excluded range that remains part of the frame (expressing
-     * {@code EXCLUDE TIES}).
+     * {@code EXCLUDE} clause of the frame specification. The excluded range is a contiguous
+     * sub-range of the frame; when it is empty ({@code excludedStart > excludedEnd}) no
+     * positions are excluded. {@code keptRow}, when non-negative, is a single position within
+     * the excluded range that remains part of the frame (expressing {@code EXCLUDE TIES}).
      *
      * @param output the {@link BlockBuilder} to use for writing the output row
      * @param frameStart the position of the first row in the window frame
