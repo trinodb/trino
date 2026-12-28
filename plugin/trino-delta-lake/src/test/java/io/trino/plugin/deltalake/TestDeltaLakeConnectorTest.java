@@ -1309,6 +1309,16 @@ public class TestDeltaLakeConnectorTest
             // test simple delete correctness
             assertUpdate("DELETE FROM " + table.getName() + " WHERE \"$file_modified_time\" = from_iso8601_timestamp('" + beforeTime.format(ISO_OFFSET_DATE_TIME) + "')", 0);
             assertQuery("SELECT col FROM " + table.getName(), "VALUES 1, 2");
+            // The planner pushes the year range and, after simplifying the CASE, an equality outside it, so the file column domain becomes empty
+            assertUpdate(
+                    getSession(),
+                    "DELETE FROM " + table.getName() + " WHERE year(\"$file_modified_time\") = 2024 AND " +
+                            "CASE WHEN CASE WHEN \"$file_modified_time\" = TIMESTAMP '2025-01-01 00:00:00.000 UTC' THEN CAST(NULL AS boolean) ELSE true END THEN CAST(NULL AS boolean) ELSE true END",
+                    0,
+                    plan -> assertThat(searchFrom(plan.getRoot()).where(TableDeleteNode.class::isInstance).matches())
+                            .describedAs("A TableDeleteNode should be present")
+                            .isTrue());
+            assertQuery("SELECT col FROM " + table.getName(), "VALUES 1, 2");
             assertUpdate("DELETE FROM " + table.getName() + " WHERE \"$file_modified_time\" = from_iso8601_timestamp('" + fileModifiedTime.format(ISO_OFFSET_DATE_TIME) + "')", 1);
             assertQuery("SELECT col FROM " + table.getName(), "VALUES 2");
 
