@@ -44,6 +44,8 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.OperatorType.HASH_CODE;
 import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static it.unimi.dsi.fastutil.Hash.DEFAULT_LOAD_FACTOR;
+import static it.unimi.dsi.fastutil.HashCommon.arraySize;
 
 @ScalarFunction(value = "array_distinct")
 @Description("Remove duplicate values from the given array")
@@ -151,7 +153,7 @@ public final class ArrayDistinctFunction
         long[] valueIsValid = arrays.mayHaveNull() ? allocateWords(positionCount, false) : null;
         IntArrayList ids = new IntArrayList();
         boolean removed = false;
-        LongOpenHashSet seen = null;
+        LongSetCache seenCache = null;
 
         for (int index = 0; index < positionCount; index++) {
             int arrayPosition = arrayColumn.getUnderlyingValuePosition(selectedPositions.position(index));
@@ -169,14 +171,23 @@ public final class ArrayDistinctFunction
                     ids.add(start + i);
                 }
             }
-            else {
-                boolean containsNull = false;
-                if (seen == null) {
-                    seen = new LongOpenHashSet(length);
+            else if (length == 2) {
+                ids.add(start);
+                boolean firstNull = elements.isNull(start);
+                boolean secondNull = elements.isNull(start + 1);
+                if (firstNull == secondNull && (firstNull || BIGINT.getLong(elements, start) == BIGINT.getLong(elements, start + 1))) {
+                    removed = true;
                 }
                 else {
-                    seen.clear();
+                    ids.add(start + 1);
                 }
+            }
+            else {
+                boolean containsNull = false;
+                if (seenCache == null) {
+                    seenCache = new LongSetCache();
+                }
+                LongOpenHashSet seen = seenCache.acquire(length);
                 for (int i = 0; i < length; i++) {
                     int elementPosition = start + i;
                     if (elements.isNull(elementPosition)) {
@@ -204,6 +215,67 @@ public final class ArrayDistinctFunction
         }
 
         return buildArrayFromElementIds(elements, ids.toIntArray(), offsets, valueIsValid, positionCount);
+    }
+
+    /**
+     * Caches reusable {@link LongOpenHashSet} instances bucketed by exact backing table size.
+     * {@link LongOpenHashSet#clear()} zeroes the entire backing array without shrinking it,
+     * so reusing a single oversized set across skewed array lengths degrades to O(rows * maxArrayLength).
+     * Each small table size up to 16,384 slots is cached and only the latest large size is kept,
+     * keeping clear/allocation work O(length) per row while bounding retained memory.
+     */
+    private static final class LongSetCache
+    {
+        // Minimum table size for length >= 3 at DEFAULT_LOAD_FACTOR (0.75f) is 4 (1 << 2).
+        private static final int MIN_SMALL_TABLE_SIZE_SHIFT = 2;
+        // Cache power-of-two table sizes up to 16,384 slots (~128 KB; sum of all small buckets is about 256 KB).
+        private static final int MAX_SMALL_TABLE_SIZE_SHIFT = 14;
+        private static final int MAX_SMALL_TABLE_SIZE = 1 << MAX_SMALL_TABLE_SIZE_SHIFT;
+        private static final int SMALL_BUCKET_COUNT = MAX_SMALL_TABLE_SIZE_SHIFT - MIN_SMALL_TABLE_SIZE_SHIFT + 1;
+
+        private LongOpenHashSet[] smallSets;
+        private LongOpenHashSet largeSet;
+        private int largeSetTableSize;
+        private LongOpenHashSet currentSet;
+        private int currentMinElements;
+        private int currentMaxElements;
+
+        public LongOpenHashSet acquire(int expectedElements)
+        {
+            if (expectedElements <= currentMaxElements && expectedElements >= currentMinElements) {
+                currentSet.clear();
+                return currentSet;
+            }
+
+            int tableSize = arraySize(expectedElements, DEFAULT_LOAD_FACTOR);
+            currentMinElements = (tableSize >>> 3) * 3 + 1;
+            currentMaxElements = (tableSize >>> 2) * 3;
+            if (tableSize <= MAX_SMALL_TABLE_SIZE) {
+                if (smallSets == null) {
+                    smallSets = new LongOpenHashSet[SMALL_BUCKET_COUNT];
+                }
+                int bucket = Integer.numberOfTrailingZeros(tableSize) - MIN_SMALL_TABLE_SIZE_SHIFT;
+                LongOpenHashSet set = smallSets[bucket];
+                if (set == null) {
+                    set = new LongOpenHashSet(expectedElements);
+                    smallSets[bucket] = set;
+                }
+                else {
+                    set.clear();
+                }
+                currentSet = set;
+                return set;
+            }
+            if (largeSet != null && largeSetTableSize == tableSize) {
+                largeSet.clear();
+            }
+            else {
+                largeSet = new LongOpenHashSet(expectedElements);
+                largeSetTableSize = tableSize;
+            }
+            currentSet = largeSet;
+            return largeSet;
+        }
     }
 
     @TypeParameter("E")
