@@ -69,8 +69,10 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Random;
+import java.util.function.ToLongFunction;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.log.Level.ERROR;
@@ -81,6 +83,7 @@ import static io.trino.parquet.ParquetTimestampUtils.JULIAN_EPOCH_OFFSET_DAYS;
 import static io.trino.parquet.ParquetTypeUtils.paddingBigInteger;
 import static io.trino.parquet.predicate.TupleDomainParquetPredicate.checkInBloomFilter;
 import static io.trino.parquet.predicate.TupleDomainParquetPredicate.getDomain;
+import static io.trino.parquet.reader.ColumnReaderFactory.isSupported;
 import static io.trino.spi.predicate.Domain.all;
 import static io.trino.spi.predicate.Domain.create;
 import static io.trino.spi.predicate.Domain.notNull;
@@ -242,51 +245,46 @@ public class TestTupleDomainParquetPredicate
     public void testSkipBloomFilterForUnsupportedType()
             throws Exception
     {
-        ColumnDescriptor column = new ColumnDescriptor(new String[] {"column"}, Types.required(INT64).named("column"), 0, 0);
-        for (Domain domain : ImmutableList.of(
-                singleValue(TIMESTAMP_MICROS, 42L),
-                singleValue(TIME_MICROS, 42_000_000L),
-                singleValue(createDecimalType(10, 2), 42L),
-                singleValue(BOOLEAN, true))) {
-            List<ColumnPath> requested = new ArrayList<>();
-            TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
-                    withColumnDomains(ImmutableMap.of(column, domain)), ImmutableList.of(column), UTC);
-            assertThat(predicate.matches(recordingBloomFilterStore(requested, new BlockSplitBloomFilter(1024)), 256)).isTrue();
-            assertThat(requested).isEmpty();
+        // the reader reads these columns, but the lookup cannot hash their values the way the writer did
+        Map<PrimitiveType, Domain> readableColumns = ImmutableMap.of(
+                Types.required(INT64).as(LogicalTypeAnnotation.timestampType(true, TimeUnit.MICROS)).named("column"), singleValue(TIMESTAMP_MICROS, 42L),
+                Types.required(INT64).as(LogicalTypeAnnotation.timeType(false, TimeUnit.MICROS)).named("column"), singleValue(TIME_MICROS, 42_000_000L),
+                Types.required(INT64).as(decimalType(2, 10)).named("column"), singleValue(createDecimalType(10, 2), 42L),
+                Types.required(PrimitiveTypeName.BOOLEAN).named("column"), singleValue(BOOLEAN, true));
+        for (Entry<PrimitiveType, Domain> readableColumn : readableColumns.entrySet()) {
+            assertThat(isSupported(readableColumn.getValue().getType(), readableColumn.getKey())).isTrue();
+            assertSkipsBloomFilter(readableColumn.getKey(), readableColumn.getValue());
         }
+
+        // Hive coerces a plain long column to a decimal by scaling the stored integer, which the filter holds unscaled
+        assertSkipsBloomFilter(Types.required(INT64).named("column"), singleValue(createDecimalType(10, 2), 42L));
+
+        // the reader refuses these columns
+        assertSkipsBloomFilter(Types.required(INT64).as(decimalType(2, 18)).named("column"), singleValue(BIGINT, 42L));
+        assertSkipsBloomFilter(Types.required(FIXED_LEN_BYTE_ARRAY).length(16).as(decimalType(2, 38)).named("column"), singleValue(VARBINARY, utf8Slice("a")));
     }
 
     @Test
-    public void testSkipBloomFilterOfWidenedColumn()
+    public void testSkipBloomFilterOfColumnReadAsAnotherType()
             throws Exception
     {
-        // The reader widens these columns, so a lookup hashes other bytes than the writer hashed for the stored value
-        BloomFilter hasher = new BlockSplitBloomFilter(1024);
-        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(BIGINT, 1L), hasher.hash(1));
-        for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER)) {
-            assertSkipsBloomFilter(Types.required(INT64).named("column"), singleValue(type, 1L), hasher.hash(1L));
-        }
-        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(DOUBLE, 1.0), hasher.hash(1));
-        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(VARCHAR, utf8Slice("1")), hasher.hash(1));
-        assertSkipsBloomFilter(Types.required(FLOAT).named("column"), singleValue(DOUBLE, 1.5), hasher.hash(1.5f));
-        assertSkipsBloomFilter(
-                Types.required(BINARY).as(decimalType(0, 10)).named("column"),
-                singleValue(BIGINT, 1L),
-                hasher.hash(Binary.fromConstantByteArray(new byte[] {1})));
-        assertSkipsBloomFilter(
-                Types.required(BINARY).as(decimalType(0, 10)).named("column"),
-                singleValue(VARCHAR, utf8Slice("1")),
-                hasher.hash(Binary.fromConstantByteArray(new byte[] {1})));
+        // A lookup of these values would hash other bytes than the writer hashed for the stored value
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(DOUBLE, 1.0));
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(VARCHAR, utf8Slice("1")));
+        // the reader takes the stored integer as the bits of the real
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(REAL, (long) floatToRawIntBits(1.0f)));
+        assertSkipsBloomFilter(Types.required(INT64).named("column"), singleValue(REAL, (long) floatToRawIntBits(1.0f)));
+        // a zero scale decimal in a byte array hashes its two's complement bytes, and as varchar it is formatted as a string
+        assertSkipsBloomFilter(Types.required(BINARY).as(decimalType(0, 10)).named("column"), singleValue(BIGINT, 1L));
+        assertSkipsBloomFilter(Types.required(BINARY).as(decimalType(0, 10)).named("column"), singleValue(VARCHAR, utf8Slice("1")));
     }
 
-    private static void assertSkipsBloomFilter(PrimitiveType parquetType, Domain domain, long storedValueHash)
+    private static void assertSkipsBloomFilter(PrimitiveType parquetType, Domain domain)
             throws IOException
     {
-        BloomFilter bloomFilter = new BlockSplitBloomFilter(1024);
-        bloomFilter.insertHash(storedValueHash);
         ColumnDescriptor column = new ColumnDescriptor(new String[] {"column"}, parquetType, 0, 0);
         List<ColumnPath> requested = new ArrayList<>();
-        BloomFilterStore store = recordingBloomFilterStore(requested, bloomFilter);
+        BloomFilterStore store = recordingBloomFilterStore(requested, new BlockSplitBloomFilter(1024));
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 withColumnDomains(ImmutableMap.of(column, domain)), ImmutableList.of(column), UTC);
         assertThat(predicate.matches(store, 256)).isTrue();
@@ -298,6 +296,45 @@ public class TestTupleDomainParquetPredicate
                 withColumnDomains(ImmutableMap.of(column, domain, otherColumn, singleValue(BIGINT, 42L))), ImmutableList.of(column, otherColumn), UTC);
         assertThat(predicate.matches(store, 256)).isFalse();
         assertThat(requested).containsExactly(ColumnPath.get(otherColumn.getPath()));
+    }
+
+    @Test
+    public void testBloomFilterLookupAtColumnWidth()
+            throws Exception
+    {
+        // the writer hashed each value as the physical type of the column
+        PrimitiveType int32 = Types.required(INT32).named("column");
+        BloomFilter integerBloomFilter = intBloomFilter(42);
+        assertBloomFilterMatches(int32, integerBloomFilter, singleValue(BIGINT, 42L), true);
+        // narrowing this bigint to an integer would wrap it around to 42, but the reader never produces it
+        assertBloomFilterMatches(int32, integerBloomFilter, singleValue(BIGINT, 42L + (1L << 32)), false);
+
+        PrimitiveType int64 = Types.required(INT64).named("column");
+        BloomFilter longBloomFilter = bloomFilter(filter -> filter.hash(42L));
+        assertBloomFilterMatches(int64, longBloomFilter, singleValue(INTEGER, 42L), true);
+        assertBloomFilterMatches(int64, longBloomFilter, singleValue(TINYINT, 42L), true);
+        assertBloomFilterMatches(int64, longBloomFilter, singleValue(SMALLINT, 42L), true);
+        assertBloomFilterMatches(int64, longBloomFilter, singleValue(DATE, 42L), true);
+
+        PrimitiveType floatType = Types.required(FLOAT).named("column");
+        float tenth = 0.1f;
+        BloomFilter floatBloomFilter = bloomFilter(filter -> filter.hash(tenth));
+        assertBloomFilterMatches(floatType, floatBloomFilter, singleValue(DOUBLE, (double) tenth), true);
+        assertBloomFilterMatches(floatType, floatBloomFilter, singleValue(DOUBLE, 0.25), false);
+        // the double 0.1 rounds to the stored float, but the reader never produces it
+        assertBloomFilterMatches(floatType, floatBloomFilter, singleValue(DOUBLE, 0.1), false);
+    }
+
+    private static void assertBloomFilterMatches(PrimitiveType type, BloomFilter bloomFilter, Domain domain, boolean expected)
+            throws IOException
+    {
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"column"}, type, 0, 0);
+        List<ColumnPath> requested = new ArrayList<>();
+        TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(withColumnDomains(ImmutableMap.of(column, domain)), ImmutableList.of(column), UTC);
+        assertThat(predicate.matches(recordingBloomFilterStore(requested, bloomFilter), 256))
+                .describedAs("%s over %s", domain, type)
+                .isEqualTo(expected);
+        assertThat(requested).hasSize(1);
     }
 
     private static BloomFilterStore recordingBloomFilterStore(List<ColumnPath> requested, BloomFilter bloomFilter)
@@ -320,8 +357,13 @@ public class TestTupleDomainParquetPredicate
 
     private static BloomFilter intBloomFilter(int value)
     {
+        return bloomFilter(filter -> filter.hash(value));
+    }
+
+    private static BloomFilter bloomFilter(ToLongFunction<BloomFilter> hash)
+    {
         BloomFilter bloomFilter = new BlockSplitBloomFilter(1024);
-        bloomFilter.insertHash(bloomFilter.hash(value));
+        bloomFilter.insertHash(hash.applyAsLong(bloomFilter));
         return bloomFilter;
     }
 

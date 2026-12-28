@@ -56,6 +56,7 @@ import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotat
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.joda.time.DateTimeZone;
 
 import java.io.Serializable;
@@ -78,6 +79,7 @@ import static io.trino.parquet.ParquetTypeUtils.getShortDecimalValue;
 import static io.trino.parquet.predicate.PredicateUtils.isStatisticsOverflow;
 import static io.trino.parquet.reader.ColumnReaderFactory.isDecimalRescaled;
 import static io.trino.parquet.reader.ColumnReaderFactory.isIntegerAnnotationAndPrimitive;
+import static io.trino.parquet.reader.ColumnReaderFactory.isSupported;
 import static io.trino.plugin.base.type.TrinoTimestampEncoderFactory.createTimestampEncoder;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -96,6 +98,8 @@ import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Objects.requireNonNull;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 
@@ -287,7 +291,8 @@ public class TupleDomainParquetPredicate
                 continue;
             }
             BloomFilter bloomFilter = bloomFilterOptional.get();
-            if (discreteValues.get().stream().noneMatch(value -> checkInBloomFilter(bloomFilter, value, effectivePredicateDomain.getType()))) {
+            PrimitiveTypeName primitiveType = column.getPrimitiveType().getPrimitiveTypeName();
+            if (discreteValues.get().stream().noneMatch(value -> checkInBloomFilter(bloomFilter, value, effectivePredicateDomain.getType(), primitiveType))) {
                 return false;
             }
         }
@@ -391,7 +396,7 @@ public class TupleDomainParquetPredicate
             throw new VerifyException("Impossible boolean statistics");
         }
 
-        if (type.equals(BIGINT) || type.equals(INTEGER) || type.equals(DATE) || type.equals(SMALLINT) || type.equals(TINYINT)) {
+        if (isIntegralType(type)) {
             SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
                 long min = asLong(minimums.get(i));
@@ -778,6 +783,33 @@ public class TupleDomainParquetPredicate
     }
 
     /**
+     * The writer hashed each value as the physical type of the column, so a value of a wider or narrower type is looked
+     * up at that width. A value the physical type cannot hold exactly is not among the values the reader produces.
+     */
+    private static boolean checkInBloomFilter(BloomFilter bloomFilter, Object predicateValue, Type sqlType, PrimitiveTypeName primitiveType)
+    {
+        if (isFloatingPointNaN(sqlType, predicateValue)) {
+            return true;
+        }
+        if (sqlType == BIGINT && primitiveType == INT32) {
+            // the reader returns the bits of an unsigned integer as a signed value, which an int holds
+            // TODO https://github.com/trinodb/trino/issues/31908 an unsigned value above the int range must be looked up if the reader returns unsigned values
+            long value = (long) predicateValue;
+            return value == (int) value && checkInBloomFilter(bloomFilter, value, INTEGER);
+        }
+        if (primitiveType == INT64 && isIntegralType(sqlType)) {
+            // the reader fails on a stored value outside the type, so only an equal one reads as this value
+            return checkInBloomFilter(bloomFilter, predicateValue, BIGINT);
+        }
+        if (sqlType == DOUBLE && primitiveType == FLOAT) {
+            double value = (double) predicateValue;
+            float floatValue = (float) value;
+            return floatValue == value && checkInBloomFilter(bloomFilter, (long) floatToRawIntBits(floatValue), REAL);
+        }
+        return checkInBloomFilter(bloomFilter, predicateValue, sqlType);
+    }
+
+    /**
      * Check if the predicateValue might be in the bloomfilter. The value is hashed as {@code sqlType},
      * so the filter must be of a column whose physical type stores it that way.
      *
@@ -825,12 +857,19 @@ public class TupleDomainParquetPredicate
         return true;
     }
 
+    /**
+     * A lookup can rule a value out only when it hashes the value the way the writer hashed the column, over a column
+     * the reader can read. An integer, date or double type is looked up at the width of the column, see
+     * {@link #checkInBloomFilter(BloomFilter, Object, Type, PrimitiveTypeName)}.
+     */
     private static boolean isBloomFilterSupported(Type type, PrimitiveType parquetType)
     {
+        if (!isSupported(type, parquetType)) {
+            return false;
+        }
         return switch (parquetType.getPrimitiveTypeName()) {
-            case INT32 -> type == TINYINT || type == SMALLINT || type == INTEGER || type == DATE;
-            case INT64 -> type == BIGINT;
-            case FLOAT -> type == REAL;
+            case INT32, INT64 -> isIntegralType(type);
+            case FLOAT -> type == REAL || type == DOUBLE;
             case DOUBLE -> type == DOUBLE;
             case BINARY -> isBinaryBloomFilterSupported(type, parquetType);
             case FIXED_LEN_BYTE_ARRAY -> isBinaryBloomFilterSupported(type, parquetType) || type instanceof UuidType;
@@ -843,6 +882,14 @@ public class TupleDomainParquetPredicate
         // a decimal read as varchar is formatted as a string, while the filter holds the hash of its stored bytes
         return type instanceof VarbinaryType ||
                 (type instanceof VarcharType && !(parquetType.getLogicalTypeAnnotation() instanceof DecimalLogicalTypeAnnotation));
+    }
+
+    /**
+     * The integer and date types, whose values and bounds are held as a long.
+     */
+    private static boolean isIntegralType(Type type)
+    {
+        return type.equals(BIGINT) || type.equals(INTEGER) || type.equals(DATE) || type.equals(SMALLINT) || type.equals(TINYINT);
     }
 
     private static Optional<Collection<Object>> extractDiscreteValues(int domainCompactionThreshold, ValueSet valueSet)
