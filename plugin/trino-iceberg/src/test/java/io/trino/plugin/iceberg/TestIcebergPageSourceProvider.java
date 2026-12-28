@@ -64,6 +64,10 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.testing.TestingConnectorSession;
+import org.apache.avro.SchemaBuilder;
+import org.apache.avro.file.DataFileWriter;
+import org.apache.avro.generic.GenericData;
+import org.apache.avro.generic.GenericDatumWriter;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
@@ -74,7 +78,9 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.avro.DataWriter;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.mapping.MappedField;
 import org.apache.iceberg.mapping.MappingUtil;
+import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -98,6 +104,7 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.parquet.AbstractParquetDataSource.PREFETCHED_BYTES;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
+import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergFileFormat.AVRO;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.PARQUET_PREFETCH_ENABLED;
@@ -105,6 +112,7 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.ENCRYPTION_MANAGER_FACTOR
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -297,6 +305,58 @@ class TestIcebergPageSourceProvider
             assertThat(pageSource.getMemoryUsage()).isZero();
         }
         assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    void testAvroDuplicateFieldIdFromNameMapping(@TempDir Path tempDir)
+            throws IOException
+    {
+        org.apache.avro.Schema avroSchema = SchemaBuilder.record("record")
+                .fields()
+                .optionalLong("x")
+                .optionalLong("y")
+                .endRecord();
+        Path dataFilePath = tempDir.resolve("duplicate_id.avro");
+        try (DataFileWriter<GenericData.Record> writer = new DataFileWriter<>(new GenericDatumWriter<>(avroSchema))) {
+            writer.create(avroSchema, dataFilePath.toFile());
+            GenericData.Record record = new GenericData.Record(avroSchema);
+            record.put("x", 1L);
+            record.put("y", 2L);
+            writer.append(record);
+        }
+        LocalInputFile dataInputFile = new LocalInputFile(dataFilePath.toFile());
+
+        Schema tableSchema = new Schema(optional(1, "x", Types.LongType.get()));
+        NameMapping nameMapping = NameMapping.of(MappedField.of(1, ImmutableList.of("x", "y")));
+        IcebergColumnHandle columnHandle = IcebergColumnHandle.optional(new ColumnIdentity(1, "x", PRIMITIVE, ImmutableList.of()))
+                .columnType(BIGINT)
+                .build();
+
+        IcebergPageSourceProvider provider = createPageSourceProvider(MemoryContext.NO_LIMIT);
+        assertTrinoExceptionThrownBy(() -> provider.createPageSource(
+                createSession(),
+                ImmutableList.of(columnHandle),
+                tableSchema,
+                PartitionSpec.unpartitioned(),
+                new PartitionData(new Object[] {}),
+                ImmutableList.of(),
+                DynamicFilter.EMPTY,
+                TupleDomain.all(),
+                TupleDomain.all(),
+                dataInputFile.location().toString(),
+                0,
+                dataInputFile.length(),
+                dataInputFile.length(),
+                1,
+                AVRO,
+                new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of()),
+                OptionalLong.of(0),
+                OptionalLong.empty(),
+                Optional.of(nameMapping),
+                newSimpleAggregatedMemoryContext(),
+                Optional.empty()))
+                .hasErrorCode(ICEBERG_BAD_DATA)
+                .hasMessageContaining("Duplicate Iceberg field ID 1");
     }
 
     @Test

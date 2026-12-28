@@ -146,6 +146,7 @@ import java.security.GeneralSecurityException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -252,8 +253,6 @@ import static org.joda.time.DateTimeZone.UTC;
 public class IcebergPageSourceProvider
         implements ConnectorPageSourceProvider
 {
-    private static final String AVRO_FIELD_ID = "field-id";
-
     // This is used whenever a query doesn't reference any data columns.
     // We need to limit the number of rows per page in case there are projections
     // in the query that can cause page sizes to explode. For example: SELECT rand() FROM some_table
@@ -1603,12 +1602,8 @@ public class IcebergPageSourceProvider
         // The column orders in the generated schema might be different from the original order
         try (DataFileStream<?> avroFileReader = new DataFileStream<>(file.newStream(), new GenericDatumReader<>())) {
             org.apache.avro.Schema avroSchema = avroFileReader.getSchema();
-            boolean applyNameMapping = nameMapping.isPresent() && avroSchema.getFields().stream().anyMatch(not(IcebergPageSourceProvider::hasId));
-            List<org.apache.avro.Schema.Field> fileFields = avroSchema.getFields().stream()
-                    .map(field -> hasId(field) ? field : setMissingFieldId(field, nameMapping.orElse(null), ImmutableList.of(field.name())))
-                    .collect(toImmutableList());
-
-            Map<Integer, org.apache.avro.Schema.Field> fileColumnsByIcebergId = mapIdsToAvroFields(fileFields);
+            boolean applyNameMapping = nameMapping.isPresent() && avroSchema.getFields().stream().anyMatch(not(AvroSchemaUtil::hasFieldId));
+            Set<Integer> fileColumnIds = avroFileFieldIds(avroSchema, nameMapping, inputFile.location());
 
             ImmutableList.Builder<String> columnNames = ImmutableList.builder();
             ImmutableList.Builder<Type> columnTypes = ImmutableList.builder();
@@ -1640,7 +1635,7 @@ public class IcebergPageSourceProvider
                 else if (column.isMergeRowIdColumn()) {
                     appendRowNumberColumn = true;
                     Integer sourceRowIdOrdinal = baseColumnIdToOrdinal.get(IcebergMetadataColumn.ROW_ID.getId());
-                    if (sourceRowIdOrdinal == null && fileColumnsByIcebergId.containsKey(IcebergMetadataColumn.ROW_ID.getId())) {
+                    if (sourceRowIdOrdinal == null && fileColumnIds.contains(IcebergMetadataColumn.ROW_ID.getId())) {
                         IcebergColumnHandle rowIdColumn = IcebergColumnHandle.rowIdColumnHandle();
                         sourceRowIdOrdinal = nextOrdinal;
                         nextOrdinal++;
@@ -1662,7 +1657,7 @@ public class IcebergPageSourceProvider
                     appendRowNumberColumn = true;
                     transforms.transform(new GetRowPositionFromSource());
                 }
-                else if (!fileColumnsByIcebergId.containsKey(column.getBaseColumnId())) {
+                else if (!fileColumnIds.contains(column.getBaseColumnId())) {
                     if (column.isRowIdColumn() && fileFirstRowId.isPresent()) {
                         appendRowNumberColumn = true;
                         transforms.transform(new RowIdTransform(fileFirstRowId.orElseThrow(), -1));
@@ -1749,11 +1744,6 @@ public class IcebergPageSourceProvider
         return getColumnHandle(readSchema.findField(column.getBaseColumnId()), typeManager);
     }
 
-    private static boolean hasId(org.apache.avro.Schema.Field field)
-    {
-        return AvroSchemaUtil.hasFieldId(field);
-    }
-
     private static String getAvroColumnName(IcebergColumnHandle column)
     {
         if (column.isRowIdColumn()) {
@@ -1765,40 +1755,34 @@ public class IcebergPageSourceProvider
         return column.getName();
     }
 
-    private static org.apache.avro.Schema.Field setMissingFieldId(org.apache.avro.Schema.Field field, @Nullable NameMapping nameMapping, List<String> qualifiedPath)
+    private static Set<Integer> avroFileFieldIds(org.apache.avro.Schema avroSchema, Optional<NameMapping> nameMapping, Location location)
     {
-        MappedField mappedField = nameMapping == null ? null : nameMapping.find(qualifiedPath);
-        Integer fieldId = null;
-        if (mappedField != null) {
-            fieldId = mappedField.id();
-        }
-        if (fieldId == null) {
-            // Name mapping does not include metadata columns; assign well-known IDs when these fields are present.
-            if (field.name().equals(MetadataColumns.ROW_ID.name())) {
-                fieldId = MetadataColumns.ROW_ID.fieldId();
-            }
-            else if (field.name().equals(MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name())) {
-                fieldId = MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.fieldId();
-            }
-        }
-
-        org.apache.avro.Schema schema = field.schema();
-        if (fieldId != null) {
-            field.addProp(AVRO_FIELD_ID, fieldId);
-        }
-
-        return new org.apache.avro.Schema.Field(field, schema);
-    }
-
-    private static Map<Integer, org.apache.avro.Schema.Field> mapIdsToAvroFields(List<org.apache.avro.Schema.Field> fields)
-    {
-        ImmutableMap.Builder<Integer, org.apache.avro.Schema.Field> fieldsById = ImmutableMap.builder();
-        for (org.apache.avro.Schema.Field field : fields) {
+        Set<Integer> fieldIds = new HashSet<>();
+        for (org.apache.avro.Schema.Field field : avroSchema.getFields()) {
+            Integer fieldId;
             if (AvroSchemaUtil.hasFieldId(field)) {
-                fieldsById.put(AvroSchemaUtil.getFieldId(field), field);
+                fieldId = AvroSchemaUtil.getFieldId(field);
+            }
+            else {
+                fieldId = nameMapping
+                        .map(mapping -> mapping.find(ImmutableList.of(field.name())))
+                        .map(MappedField::id)
+                        .orElse(null);
+                if (fieldId == null) {
+                    // Name mapping does not include metadata columns; assign well-known IDs when these fields are present.
+                    if (field.name().equals(MetadataColumns.ROW_ID.name())) {
+                        fieldId = MetadataColumns.ROW_ID.fieldId();
+                    }
+                    else if (field.name().equals(MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.name())) {
+                        fieldId = MetadataColumns.LAST_UPDATED_SEQUENCE_NUMBER.fieldId();
+                    }
+                }
+            }
+            if (fieldId != null && !fieldIds.add(fieldId)) {
+                throw new TrinoException(ICEBERG_BAD_DATA, "Duplicate Iceberg field ID %s for Avro field '%s' in file %s".formatted(fieldId, field.name(), location));
             }
         }
-        return fieldsById.buildOrThrow();
+        return ImmutableSet.copyOf(fieldIds);
     }
 
     /// Creates a new NameMapping that finds the names in the file schema, because NameMapping is case sensitive.
