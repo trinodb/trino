@@ -454,6 +454,26 @@ public class TestUnwrapCastInComparison
         validateComparisons(newYork, "timestamp(3)", "TIMESTAMP '2021-11-07 01:45:00'", "timestamp(3) with time zone", List.of("TIMESTAMP '2021-11-07 01:30:00 -05:00'"));
     }
 
+    @Test
+    public void testCastToTimeWithTimeZone()
+    {
+        // in a +05:00 session, TIME '01:00' casts to 20:00 UTC and TIME '06:00' to 01:00 UTC, so the cast does not preserve order
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setTimeZoneKey(TimeZoneKey.getTimeZoneKey("+05:00"))
+                .build();
+        Session withoutPreimages = Session.builder(session)
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+
+        validateComparisons(withoutPreimages, "time(3)", "TIME '01:00:00.000'", "time(3) with time zone", ImmutableList.of("TIME '06:00:00.000 +05:00'", "TIME '01:00:00.000 +00:00'"));
+        validateComparisons(withoutPreimages, "time(3)", "TIME '06:00:00.000'", "time(3) with time zone", ImmutableList.of("TIME '06:00:00.000 +05:00'", "TIME '01:00:00.000 +00:00'"));
+        validateComparisons(session, "ROW(time(3))", "ROW(TIME '01:00:00.000')", "ROW(time(3) with time zone)", ImmutableList.of("ROW(TIME '06:00:00.000 +05:00')", "ROW(TIME '01:00:00.000 +00:00')"));
+        validateComparisons(session, "ROW(time(3))", "ROW(TIME '06:00:00.000')", "ROW(time(3) with time zone)", ImmutableList.of("ROW(TIME '06:00:00.000 +05:00')", "ROW(TIME '01:00:00.000 +00:00')"));
+
+        // TIME '23:59:59.999600' rounds to midnight at millisecond precision
+        validateComparisons(withoutPreimages, "time(3) with time zone", "TIME '12:00:00.000 +00:00'", "time(6) with time zone", ImmutableList.of("TIME '23:59:59.999600 +00:00'"));
+    }
+
     private void validateComparisons(String fromType, Object fromValue, String toType, List<?> toValues)
     {
         validateComparisons(assertions.getDefaultSession(), COMPARISON_OPERATORS, fromType, fromValue, toType, toValues);
