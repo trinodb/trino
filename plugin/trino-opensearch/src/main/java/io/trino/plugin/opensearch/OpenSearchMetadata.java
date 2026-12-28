@@ -266,7 +266,7 @@ public class OpenSearchMetadata
                     converted.type(),
                     field.type(),
                     converted.decoderDescriptor(),
-                    supportsPredicates(field.type(), converted.type)));
+                    field.supportsPredicates() && supportsPredicates(field.type(), converted.type())));
         }
 
         return result.buildOrThrow();
@@ -353,7 +353,7 @@ public class OpenSearchMetadata
     public static IndexMetadata.Field elementField(IndexMetadata.Field field)
     {
         checkArgument(field.isArray(), "Cannot get element field from a non-array field");
-        return new IndexMetadata.Field(field.asRawJson(), false, field.name(), field.type());
+        return new IndexMetadata.Field(field.asRawJson(), false, field.name(), field.type(), field.supportsPredicates());
     }
 
     @Override
@@ -543,7 +543,7 @@ public class OpenSearchMetadata
                         escape = Optional.of((Slice) ((Constant) arguments.get(2)).getValue());
                     }
 
-                    if (!newRegexes.containsKey(columnName) && pattern instanceof Slice slice) {
+                    if (column.supportsPredicates() && !newRegexes.containsKey(columnName) && pattern instanceof Slice slice) {
                         IndexMetadata metadata = client.getIndexMetadata(handle.index());
                         if (metadata.schema()
                                 .fields().stream()
@@ -760,18 +760,25 @@ public class OpenSearchMetadata
         DecoderDescriptor decoderDescriptor = baseColumn.decoderDescriptor();
         IndexMetadata.Type opensearchType = baseColumn.opensearchType();
         Type type = baseColumn.type();
+        boolean supportsPredicates = true;
 
         for (int index : indices) {
             checkArgument(type instanceof RowType, "type should be Row type");
             RowType rowType = (RowType) type;
             RowType.Field field = rowType.getFields().get(index);
-            path.add(field.getName()
-                    .orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "ROW type does not have field names declared: " + rowType)));
+            String fieldName = field.getName()
+                    .orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "ROW type does not have field names declared: " + rowType));
+            path.add(fieldName);
             type = field.getType();
 
             checkArgument(decoderDescriptor instanceof RowDecoder.Descriptor, "decoderDescriptor should be RowDecoder.Descriptor type");
             decoderDescriptor = ((RowDecoder.Descriptor) decoderDescriptor).getFields().get(index).getDescriptor();
-            opensearchType = ((IndexMetadata.ObjectType) opensearchType).fields().get(index).type();
+            IndexMetadata.Field mappingField = ((ObjectType) opensearchType).fields().stream()
+                    .filter(candidate -> candidate.name().equals(fieldName))
+                    .findFirst()
+                    .orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "ROW field does not exist in OpenSearch mapping: " + fieldName));
+            supportsPredicates &= mappingField.supportsPredicates();
+            opensearchType = mappingField.type();
         }
 
         return new OpenSearchColumnHandle(
@@ -779,7 +786,7 @@ public class OpenSearchMetadata
                 projectedColumnType,
                 opensearchType,
                 decoderDescriptor,
-                supportsPredicates(opensearchType, projectedColumnType));
+                supportsPredicates && supportsPredicates(opensearchType, projectedColumnType));
     }
 
     @Override

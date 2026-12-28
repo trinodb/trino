@@ -16,6 +16,7 @@ package io.trino.plugin.opensearch;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Resources;
 import com.google.common.net.HostAndPort;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.QueryRunner;
 import org.apache.hc.client5.http.impl.async.HttpAsyncClientBuilder;
@@ -44,7 +45,6 @@ import java.util.Optional;
 import static com.google.common.io.Resources.getResource;
 import static io.airlift.testing.Closeables.closeAll;
 import static io.trino.plugin.base.ssl.SslUtils.createSSLContext;
-import static io.trino.plugin.opensearch.OpenSearchServer.OPENSEARCH_IMAGE;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -56,16 +56,20 @@ public class TestPasswordAuthentication
 {
     private static final String USER = "admin";
     private static final String PASSWORD = "admin";
+    private static final String RESTRICTED_USER = "restricted";
+    private static final String RESTRICTED_PASSWORD = "Kd8!vQm2#pLw";
 
     private OpenSearchServer opensearch;
     private RestHighLevelClient client;
     private QueryAssertions assertions;
+    private QueryAssertions restrictedAssertions;
 
     @BeforeAll
     public void setUp()
             throws Exception
     {
-        opensearch = new OpenSearchServer(OPENSEARCH_IMAGE, true, ImmutableMap.<String, String>builder()
+        // The v4 privileges evaluation, which resolves patterns to the indexes the role may access, needs OpenSearch 3.7
+        opensearch = new OpenSearchServer("opensearchproject/opensearch:3.10.1", true, ImmutableMap.<String, String>builder()
                 .put("opensearch.yml", loadResource("opensearch.yml"))
                 .put("esnode.pem", loadResource("esnode.pem"))
                 .put("esnode-key.pem", loadResource("esnode-key.pem"))
@@ -75,19 +79,48 @@ public class TestPasswordAuthentication
         HostAndPort address = opensearch.getAddress();
         client = createSecureClient(address);
 
-        QueryRunner runner = OpenSearchQueryRunner.builder(opensearch.getAddress())
+        request("PATCH", "/_plugins/_security/api/securityconfig",
+                """
+                [{"op": "add", "path": "/config/dynamic/privileges_evaluation_type", "value": "v4"}]
+                """);
+        // The role may get the index metadata of only one index its pattern covers, but may search both
+        request("PUT", "/_plugins/_security/api/roles/" + RESTRICTED_USER,
+                """
+                {
+                    "cluster_permissions": ["cluster:monitor/*", "indices:data/read/scroll", "indices:data/read/scroll/clear"],
+                    "index_permissions": [
+                        {
+                            "index_patterns": ["partial_*"],
+                            "allowed_actions": ["read", "indices:admin/mappings/get", "indices:admin/aliases/get", "indices:admin/shards/search_shards", "indices:monitor/*"]
+                        },
+                        {
+                            "index_patterns": ["partial_a"],
+                            "allowed_actions": ["indices:admin/get"]
+                        }
+                    ]
+                }
+                """);
+        request("PUT", "/_plugins/_security/api/internalusers/" + RESTRICTED_USER, format("{\"password\": \"%s\", \"backend_roles\": []}", RESTRICTED_PASSWORD));
+        request("PUT", "/_plugins/_security/api/rolesmapping/" + RESTRICTED_USER, format("{\"users\": [\"%s\"]}", RESTRICTED_USER));
+
+        assertions = new QueryAssertions(createQueryRunner(USER, PASSWORD));
+        restrictedAssertions = new QueryAssertions(createQueryRunner(RESTRICTED_USER, RESTRICTED_PASSWORD));
+    }
+
+    private QueryRunner createQueryRunner(String user, String password)
+            throws Exception
+    {
+        return OpenSearchQueryRunner.builder(opensearch.getAddress())
                 .addConnectorProperties(ImmutableMap.<String, String>builder()
                         .put("opensearch.security", "PASSWORD")
-                        .put("opensearch.auth.user", USER)
-                        .put("opensearch.auth.password", PASSWORD)
+                        .put("opensearch.auth.user", user)
+                        .put("opensearch.auth.password", password)
                         .put("opensearch.tls.enabled", "true")
                         .put("opensearch.tls.verify-hostnames", "false")
                         .put("opensearch.tls.truststore-path", new File(getResource("truststore.jks").toURI()).getPath())
                         .put("opensearch.tls.truststore-password", "123456")
                         .buildOrThrow())
                 .build();
-
-        assertions = new QueryAssertions(runner);
     }
 
     @SuppressWarnings("deprecation")
@@ -121,10 +154,12 @@ public class TestPasswordAuthentication
     {
         closeAll(
                 () -> assertions.close(),
+                () -> restrictedAssertions.close(),
                 () -> opensearch.close(),
                 () -> client.close());
 
         assertions = null;
+        restrictedAssertions = null;
         opensearch = null;
         client = null;
     }
@@ -133,16 +168,48 @@ public class TestPasswordAuthentication
     public void test()
             throws IOException
     {
-        String json = new JsonMapper().writeValueAsString(ImmutableMap.of("value", 42L));
+        request("POST", "/test/_doc?refresh", new JsonMapper().writeValueAsString(ImmutableMap.of("value", 42L)));
 
-        Request request = new Request("POST", "/test/_doc?refresh");
+        assertThat(assertions.query("SELECT * FROM test"))
+                .matches("VALUES BIGINT '42'");
+    }
+
+    @Test
+    public void testPredicatePushdownRequiresMetadataOfEveryIndex()
+            throws IOException
+    {
+        request("PUT", "/partial_a",
+                """
+                {"mappings": {"properties": {"key": {"type": "keyword"}}}}
+                """);
+        request("PUT", "/partial_b",
+                """
+                {
+                    "settings": {"analysis": {"normalizer": {"lowercase_normalizer": {"type": "custom", "filter": ["lowercase"]}}}},
+                    "mappings": {"properties": {"key": {"type": "keyword", "normalizer": "lowercase_normalizer"}}}
+                }
+                """);
+        request("POST", "/partial_a/_doc?refresh", "{\"key\": \"x\"}");
+        request("POST", "/partial_b/_doc?refresh", "{\"key\": \"X\"}");
+
+        // The pattern metadata covers only partial_a, whose plain keyword alone would allow push down
+        assertThat(restrictedAssertions.query("SELECT key FROM \"partial_*\" WHERE key = 'x'"))
+                .matches("VALUES VARCHAR 'x'")
+                .isNotFullyPushedDown(FilterNode.class);
+
+        // The pattern covers no index whose metadata the role may get, so the columns come from the mappings
+        assertThat(restrictedAssertions.query("SELECT key FROM \"partial_b*\""))
+                .matches("VALUES VARCHAR 'X'");
+    }
+
+    private void request(String method, String path, String json)
+            throws IOException
+    {
+        Request request = new Request(method, path);
         request.setJsonEntity(json);
         request.setOptions(RequestOptions.DEFAULT.toBuilder()
                 .addHeader("Authorization", format("Basic %s", Base64.getEncoder().encodeToString(format("%s:%s", USER, PASSWORD).getBytes(StandardCharsets.UTF_8)))));
         client.getLowLevelClient().performRequest(request);
-
-        assertThat(assertions.query("SELECT * FROM test"))
-                .matches("VALUES BIGINT '42'");
     }
 
     private static String loadResource(String file)
