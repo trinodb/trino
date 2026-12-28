@@ -289,11 +289,9 @@ public final class ParquetTypeUtils
         int repetitionLevel = columnIO.getRepetitionLevel();
         int definitionLevel = columnIO.getDefinitionLevel();
         if (isVariantType(type, columnIO)) {
-            if (!(columnIO instanceof GroupColumnIO groupColumnIo)) {
-                throw new IllegalStateException("Expected columnIO to be GroupColumnIO but got %s".formatted(columnIO.getClass().getSimpleName()));
-            }
-            PrimitiveField valueField = (PrimitiveField) constructField(VARBINARY, groupColumnIo.getChild("value"), false).orElseThrow();
-            PrimitiveField metadataField = (PrimitiveField) constructField(VARBINARY, groupColumnIo.getChild("metadata"), false).orElseThrow();
+            GroupColumnIO groupColumnIO = (GroupColumnIO) columnIO;
+            PrimitiveField valueField = (PrimitiveField) constructField(VARBINARY, groupColumnIO.getChild("value"), false).orElseThrow();
+            PrimitiveField metadataField = (PrimitiveField) constructField(VARBINARY, groupColumnIO.getChild("metadata"), false).orElseThrow();
             if (type == VARIANT) {
                 // Like row fields, the leaves are read null-suppressed and expanded to the variant positions in ParquetReader.readVariant
                 return Optional.of(new VariantField(type, repetitionLevel, definitionLevel, required, valueField, metadataField));
