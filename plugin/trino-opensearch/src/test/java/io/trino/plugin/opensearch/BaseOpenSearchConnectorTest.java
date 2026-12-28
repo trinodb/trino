@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.net.HostAndPort;
 import io.trino.Session;
 import io.trino.spi.type.VarcharType;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.testing.AbstractTestQueries;
 import io.trino.testing.BaseConnectorTest;
@@ -1174,6 +1175,212 @@ public abstract class BaseOpenSearchConnectorTest
                 "WHERE keyword_column LIKE 'При%'"))
                 .matches("VALUES VARCHAR 'Привет'")
                 .isFullyPushedDown();
+    }
+
+    @Test
+    public void testPredicatePushdownSkipsFieldsIndexedDifferentlyFromSource()
+            throws IOException
+    {
+        String tableName = "field_mapping_pushdown_" + randomNameSuffix();
+        createIndexWithBody(tableName,
+                """
+                {
+                    "settings": {"analysis": {"normalizer": {"lowercase_normalizer": {"type": "custom", "filter": ["lowercase"]}}}},
+                    "mappings": {
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "normalized": {"type": "keyword", "normalizer": "lowercase_normalizer"},
+                            "truncated": {"type": "keyword", "ignore_above": 3},
+                            "defaulted": {"type": "keyword", "null_value": "unknown"},
+                            "malformed": {"type": "integer", "ignore_malformed": true},
+                            "plain": {"type": "keyword"},
+                            "row": {
+                                "properties": {
+                                    "a_unsupported": {"type": "half_float"},
+                                    "b_plain": {"type": "keyword"},
+                                    "c_normalized": {"type": "keyword", "normalizer": "lowercase_normalizer"}
+                                }
+                            }
+                        }
+                    }
+                }
+                """);
+        try {
+            index(tableName, ImmutableMap.<String, Object>builder()
+                    .put("id", 1)
+                    .put("normalized", "X")
+                    .put("truncated", "abcdef")
+                    .put("defaulted", "known")
+                    .put("malformed", 1)
+                    .put("plain", "first")
+                    .put("row", ImmutableMap.of("b_plain", "first", "c_normalized", "X"))
+                    .buildOrThrow());
+            Map<String, Object> secondDocument = new HashMap<>(ImmutableMap.<String, Object>builder()
+                    .put("id", 2)
+                    .put("normalized", "x")
+                    .put("truncated", "abc")
+                    .put("malformed", "n/a")
+                    .put("plain", "second")
+                    .put("row", ImmutableMap.of("b_plain", "second", "c_normalized", "x"))
+                    .buildOrThrow());
+            // null_value replaces only explicit nulls
+            secondDocument.put("defaulted", null);
+            index(tableName, secondDocument);
+
+            // The normalizer lowercases indexed values and query terms, while _source keeps the original value
+            assertThat(query("SELECT normalized FROM " + tableName + " WHERE normalized = 'x'"))
+                    .matches("VALUES VARCHAR 'x'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT normalized FROM " + tableName + " WHERE normalized LIKE '%x'"))
+                    .matches("VALUES VARCHAR 'x'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            // The ROW type omits the unsupported field, so the mapping of a projected field is found by name
+            assertThat(query("SELECT row.c_normalized FROM " + tableName + " WHERE row.c_normalized = 'x'"))
+                    .matches("VALUES VARCHAR 'x'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            // Values longer than ignore_above are not indexed
+            assertThat(query("SELECT id FROM " + tableName + " WHERE truncated = 'abcdef'"))
+                    .matches("VALUES 1")
+                    .isNotFullyPushedDown(FilterNode.class);
+            // A null is indexed as the null_value replacement
+            assertThat(query("SELECT id FROM " + tableName + " WHERE defaulted = 'unknown'"))
+                    .returnsEmptyResult()
+                    .isNotFullyPushedDown(FilterNode.class);
+            // A malformed value is not indexed, so Trino reads it from _source and reports it instead of skipping the row
+            assertQueryFails("SELECT id FROM " + tableName + " WHERE malformed = 1", "Cannot parse value for field 'malformed' as INTEGER: n/a");
+
+            assertThat(query("SELECT id FROM " + tableName + " WHERE plain = 'first'"))
+                    .matches("VALUES 1")
+                    .isFullyPushedDown();
+        }
+        finally {
+            deleteIndex(tableName);
+        }
+    }
+
+    @Test
+    public void testPredicatePushdownSkipsFieldsAffectedByIndexMapping()
+            throws IOException
+    {
+        String tableName = "index_mapping_pushdown_" + randomNameSuffix();
+        createIndexWithBody(tableName,
+                """
+                {
+                    "settings": {"index.mapping.ignore_malformed": true},
+                    "mappings": {
+                        "_source": {"excludes": ["hidden"]},
+                        "properties": {
+                            "plain": {"type": "keyword", "copy_to": "combined"},
+                            "combined": {"type": "keyword"},
+                            "hidden": {"type": "keyword"},
+                            "value": {"type": "long"},
+                            "obj": {"properties": {"value": {"type": "long"}}},
+                            "nested_object": {"type": "nested", "properties": {"key": {"type": "keyword"}}},
+                            "disabled_object": {"type": "object", "enabled": false, "properties": {"key": {"type": "keyword"}}}
+                        }
+                    }
+                }
+                """);
+        try {
+            index(tableName, ImmutableMap.of(
+                    "plain", "first",
+                    "hidden", "secret",
+                    "value", 10,
+                    "nested_object", ImmutableMap.of("key", "a"),
+                    "disabled_object", ImmutableMap.of("key", "a")));
+            index(tableName, ImmutableMap.of("plain", "second", "value", "n/a", "obj", ImmutableMap.of("value", "n/a")));
+
+            // copy_to indexes values under the target field, which _source does not contain
+            assertThat(query("SELECT plain FROM " + tableName + " WHERE combined = 'first'"))
+                    .returnsEmptyResult()
+                    .isNotFullyPushedDown(FilterNode.class);
+            // _source excludes remove values that are still indexed
+            assertThat(query("SELECT plain FROM " + tableName + " WHERE hidden = 'secret'"))
+                    .returnsEmptyResult()
+                    .isNotFullyPushedDown(FilterNode.class);
+            // Fields of nested objects are indexed as separate documents, and fields of disabled objects are not indexed
+            assertThat(query("SELECT plain FROM " + tableName + " WHERE nested_object.key = 'a'"))
+                    .matches("VALUES VARCHAR 'first'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT plain FROM " + tableName + " WHERE disabled_object.key = 'a'"))
+                    .matches("VALUES VARCHAR 'first'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            // The index default for ignore_malformed applies to numeric fields, including fields of objects.
+            // A malformed value is not indexed, so Trino reads it from _source and reports it instead of skipping the row.
+            assertQueryFails("SELECT plain FROM " + tableName + " WHERE value = 10", "Cannot parse value for field 'value' as BIGINT: n/a");
+            assertQueryFails("SELECT plain FROM " + tableName + " WHERE obj.value = 10", "Cannot parse value for field 'obj.value' as BIGINT: n/a");
+
+            assertThat(query("SELECT plain FROM " + tableName + " WHERE plain = 'first'"))
+                    .matches("VALUES VARCHAR 'first'")
+                    .isFullyPushedDown();
+
+            // A closed index cannot supply field defaults, but its columns remain readable
+            client.getLowLevelClient().performRequest(new Request("POST", format("/%s/_close", tableName)));
+            assertThat(computeActual("SHOW COLUMNS FROM " + tableName).project("Column").getOnlyColumnAsSet())
+                    .contains("plain", "value");
+        }
+        finally {
+            deleteIndex(tableName);
+        }
+    }
+
+    @Test
+    public void testPredicatePushdownRequiresSameMappingInEveryIndex()
+            throws IOException
+    {
+        String suffix = randomNameSuffix();
+        String plainIndex = "alias_mapping_a_" + suffix;
+        String normalizedIndex = "alias_mapping_b_" + suffix;
+        String emptyIndex = "alias_mapping_0_" + suffix;
+        String alias = "alias_mapping_" + suffix;
+        String aliasWithEmptyIndex = "alias_mapping_empty_" + suffix;
+        createIndex(emptyIndex);
+        createIndex(plainIndex,
+                """
+                {"properties": {"key": {"type": "keyword"}, "other": {"type": "keyword"}, "obj": {"properties": {"key": {"type": "keyword"}}}}}
+                """);
+        createIndexWithBody(normalizedIndex,
+                """
+                {
+                    "settings": {"analysis": {"normalizer": {"lowercase_normalizer": {"type": "custom", "filter": ["lowercase"]}}}},
+                    "mappings": {
+                        "properties": {
+                            "key": {"type": "keyword", "normalizer": "lowercase_normalizer"},
+                            "other": {"type": "keyword"},
+                            "obj": {"properties": {"key": {"type": "keyword", "normalizer": "lowercase_normalizer"}}}
+                        }
+                    }
+                }
+                """);
+        try {
+            index(plainIndex, ImmutableMap.of("key", "x", "other", "first", "obj", ImmutableMap.of("key", "x")));
+            index(normalizedIndex, ImmutableMap.of("key", "X", "other", "second", "obj", ImmutableMap.of("key", "X")));
+            addAlias(plainIndex, alias);
+            addAlias(normalizedIndex, alias);
+
+            assertThat(query("SELECT key FROM " + alias + " WHERE key = 'x'"))
+                    .matches("VALUES VARCHAR 'x'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            // Fields of objects are compared across indexes too
+            assertThat(query("SELECT obj.key FROM " + alias + " WHERE obj.key = 'x'"))
+                    .matches("VALUES VARCHAR 'x'")
+                    .isNotFullyPushedDown(FilterNode.class);
+            assertThat(query("SELECT key FROM " + alias + " WHERE other = 'second'"))
+                    .matches("VALUES VARCHAR 'X'")
+                    .isFullyPushedDown();
+
+            // The index without mappings sorts first, but supplies no columns
+            addAlias(emptyIndex, aliasWithEmptyIndex);
+            addAlias(plainIndex, aliasWithEmptyIndex);
+            assertThat(query("SELECT other FROM " + aliasWithEmptyIndex + " WHERE other = 'first'"))
+                    .matches("VALUES VARCHAR 'first'")
+                    .isNotFullyPushedDown(FilterNode.class);
+        }
+        finally {
+            deleteIndex(emptyIndex);
+            deleteIndex(plainIndex);
+            deleteIndex(normalizedIndex);
+        }
     }
 
     @Test
@@ -2599,6 +2806,14 @@ public abstract class BaseOpenSearchConnectorTest
         String mappings = indexMapping(properties);
         Request request = new Request("PUT", "/" + indexName);
         request.setJsonEntity(mappings);
+        client.getLowLevelClient().performRequest(request);
+    }
+
+    private void createIndexWithBody(String indexName, @Language("JSON") String body)
+            throws IOException
+    {
+        Request request = new Request("PUT", "/" + indexName);
+        request.setJsonEntity(body);
         client.getLowLevelClient().performRequest(request);
     }
 
