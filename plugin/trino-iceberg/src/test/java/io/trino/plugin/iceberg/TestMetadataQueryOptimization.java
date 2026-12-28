@@ -115,6 +115,15 @@ public class TestMetadataQueryOptimization
                                 ImmutableList.of(new Constant(INTEGER, 6L), new Constant(INTEGER, 7L))))));
 
         assertPlan(
+                format("SELECT DISTINCT b, c FROM (SELECT b, c FROM %s LIMIT 10)", testTable),
+                session,
+                anyTree(values(
+                        ImmutableList.of("b", "c"),
+                        ImmutableList.of(
+                                ImmutableList.of(new Constant(INTEGER, 9L), new Constant(INTEGER, 10L)),
+                                ImmutableList.of(new Constant(INTEGER, 6L), new Constant(INTEGER, 7L))))));
+
+        assertPlan(
                 format("SELECT DISTINCT b, c FROM %s WHERE b > 7", testTable),
                 session,
                 anyTree(values(
@@ -195,6 +204,26 @@ public class TestMetadataQueryOptimization
         // Metadata column predicates are enforced by the split source, so the scan must not be replaced with partition values
         assertPlan(
                 format("SELECT DISTINCT b, c FROM %s WHERE \"$path\" IS NOT NULL", testTable),
+                session,
+                anyTree(tableScan(testTable)));
+    }
+
+    @Test
+    public void testOptimizationSkippedWithSample()
+    {
+        String testTable = "test_metadata_optimization_skipped_with_sample";
+
+        getPlanTester().executeStatement(format(
+                "CREATE TABLE %s (a, b, c) WITH (PARTITIONING = ARRAY['b', 'c']) AS VALUES (5, 6, 7), (8, 9, 10)",
+                testTable));
+
+        Session session = Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+
+        // Bernoulli sampling keeps each row independently, so the scan must not be replaced with one row per partition
+        assertPlan(
+                format("SELECT DISTINCT b, c FROM %s TABLESAMPLE BERNOULLI (50)", testTable),
                 session,
                 anyTree(tableScan(testTable)));
     }

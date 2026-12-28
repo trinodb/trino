@@ -639,6 +639,26 @@ public abstract class BaseHiveConnectorTest
     }
 
     @Test
+    public void testOptimizeMetadataQueriesWithRepeatedPartitionValues()
+    {
+        Session session = Session.builder(getSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+        try (TestTable table = newTrinoTable(
+                "test_metadata_queries_repeated_values_",
+                "(x int, p int) WITH (partitioned_by = ARRAY['p'])",
+                ImmutableList.of("1, 1", "2, 1", "3, 2", "4, 3", "5, 3"))) {
+            // these results depend on how many rows share each partition value
+            assertThat(query(session, "SELECT max(p, 2) FROM " + table.getName()))
+                    .matches("VALUES ARRAY[3, 3]");
+            assertThat(query(session, "SELECT min(p, 2) FROM " + table.getName()))
+                    .matches("VALUES ARRAY[1, 1]");
+            assertThat(query(session, "SELECT max(p) FROM (SELECT p FROM " + table.getName() + " ORDER BY p LIMIT 2)"))
+                    .matches("VALUES 1");
+        }
+    }
+
+    @Test
     public void testPartitionValuesWithNonPositiveYears()
     {
         try (TestTable table = newTrinoTable(

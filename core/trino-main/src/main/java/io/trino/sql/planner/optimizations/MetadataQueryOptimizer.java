@@ -15,7 +15,6 @@ package io.trino.sql.planner.optimizations;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
@@ -45,13 +44,11 @@ import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.TableScanNode;
-import io.trino.sql.planner.plan.TopNNode;
 import io.trino.sql.planner.plan.ValuesNode;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static java.util.Objects.requireNonNull;
@@ -63,11 +60,9 @@ import static java.util.Objects.requireNonNull;
 public class MetadataQueryOptimizer
         implements PlanOptimizer
 {
-    private static final Set<CatalogSchemaFunctionName> ALLOWED_FUNCTIONS = ImmutableSet.<CatalogSchemaFunctionName>builder()
-            .add(builtinFunctionName("max"))
-            .add(builtinFunctionName("min"))
-            .add(builtinFunctionName("approx_distinct"))
-            .build();
+    private static final CatalogSchemaFunctionName MIN = builtinFunctionName("min");
+    private static final CatalogSchemaFunctionName MAX = builtinFunctionName("max");
+    private static final CatalogSchemaFunctionName APPROX_DISTINCT = builtinFunctionName("approx_distinct");
 
     private final PlannerContext plannerContext;
 
@@ -111,9 +106,8 @@ public class MetadataQueryOptimizer
         @Override
         public PlanNode visitAggregation(AggregationNode node, RewriteContext<Void> context)
         {
-            // supported functions are only MIN/MAX/APPROX_DISTINCT or distinct aggregates
             for (Aggregation aggregation : node.getAggregations().values()) {
-                if (!ALLOWED_FUNCTIONS.contains(aggregation.getResolvedFunction().signature().getName()) && !aggregation.isDistinct()) {
+                if (!ignoresRepeatedValues(aggregation)) {
                     return context.defaultRewrite(node);
                 }
             }
@@ -122,6 +116,19 @@ public class MetadataQueryOptimizer
                     .flatMap(this::optimize)
                     .map(values -> SimplePlanRewriter.rewriteWith(new Replacer(values), node))
                     .orElseGet(() -> context.defaultRewrite(node));
+        }
+
+        private static boolean ignoresRepeatedValues(Aggregation aggregation)
+        {
+            if (aggregation.isDistinct()) {
+                return true;
+            }
+            CatalogSchemaFunctionName name = aggregation.getResolvedFunction().signature().getName();
+            if (name.equals(APPROX_DISTINCT)) {
+                return true;
+            }
+            // min(x, n) and max(x, n) return the n smallest or largest values, counting repeats
+            return (name.equals(MIN) || name.equals(MAX)) && aggregation.getArguments().size() == 1;
         }
 
         private Optional<ValuesNode> optimize(TableScanNode tableScan)
@@ -185,13 +192,20 @@ public class MetadataQueryOptimizer
         private Optional<TableScanNode> findTableScan(PlanNode source)
         {
             while (true) {
-                // allow any chain of linear transformations
+                // the replacement has one row per partition, so walk only through nodes whose result does
+                // not depend on how many rows share a value; an unordered Limit may keep any rows, so one row
+                // per partition is still a valid answer, but TopN and an ordered Limit keep the first rows
                 if (source instanceof MarkDistinctNode ||
-                        source instanceof FilterNode ||
-                        source instanceof LimitNode ||
-                        source instanceof TopNNode ||
-                        source instanceof SortNode) {
+                        source instanceof SortNode ||
+                        (source instanceof LimitNode limit && !limit.isWithTies() && !limit.requiresPreSortedInputs())) {
                     source = source.getSources().get(0);
+                }
+                else if (source instanceof FilterNode filter) {
+                    // verify the predicate is deterministic
+                    if (!DeterminismEvaluator.isDeterministic(filter.getPredicate())) {
+                        return Optional.empty();
+                    }
+                    source = filter.getSource();
                 }
                 else if (source instanceof ProjectNode project) {
                     // verify projections are deterministic
