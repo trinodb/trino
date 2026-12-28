@@ -1773,9 +1773,11 @@ public abstract class BaseTestJdbcResultSet
             throws Exception
     {
         try (ConnectedStatement connectedStatement = newStatement()) {
-            try (ResultSet rs = connectedStatement.getStatement().executeQuery("SELECT * FROM (VALUES (1), (2), (3))")) {
+            ResultSet rs = connectedStatement.getStatement().executeQuery("SELECT * FROM (VALUES (1), (2), (3))");
+            try (rs) {
                 assertThat(rs.getStatement()).isEqualTo(connectedStatement.getStatement());
             }
+            assertSqlExceptionThrownBy(rs::getStatement).hasMessage("ResultSet is closed");
         }
     }
 
