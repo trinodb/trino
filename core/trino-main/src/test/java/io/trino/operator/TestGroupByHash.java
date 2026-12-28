@@ -710,25 +710,32 @@ public class TestGroupByHash
     @Test
     public void testFullTableFinishesKnownDictionaryEntries()
     {
-        AtomicInteger memoryRequests = new AtomicInteger();
-        GroupByHash groupByHash = new LongGroupByHash(BIGINT, 3, false, () -> {
-            memoryRequests.incrementAndGet();
-            return false;
-        });
+        for (GroupByHashType groupByHashType : GroupByHashType.values()) {
+            // the number of groups that fills the smallest table with room for them
+            int groupCount = switch (groupByHashType) {
+                case LONG -> 3;
+                case FLAT -> 13;
+            };
+            AtomicInteger memoryRequests = new AtomicInteger();
+            GroupByHash groupByHash = groupByHashType.createGroupByHash(groupCount, () -> {
+                memoryRequests.incrementAndGet();
+                return false;
+            });
 
-        // the third position fills the table, and after that every entry is known
-        int[] ids = {0, 1, 2, 0, 1, 2};
-        Page page = new Page(DictionaryBlock.create(ids.length, createLongSequenceBlock(0, 3), ids));
-        assertThat(getGroupIds(groupByHash, page)).isEqualTo(ids);
-        assertThat(getGroupIds(groupByHash, page)).isEqualTo(ids);
-        assertThat(memoryRequests).hasValue(0);
+            // the first half of the positions fills the table, and after that every entry is known
+            int[] ids = IntStream.range(0, 2 * groupCount).map(position -> position % groupCount).toArray();
+            Page page = new Page(DictionaryBlock.create(ids.length, createLongSequenceBlock(0, groupCount), ids));
+            assertThat(getGroupIds(groupByHash, page)).isEqualTo(ids);
+            assertThat(groupByHash.addPage(page).process()).isTrue();
+            assertThat(memoryRequests).hasValue(0);
 
-        long sizeBeforeGrowth = groupByHash.getEstimatedSize();
-        assertThat(groupByHash.addPage(new Page(createLongsBlock(3L))).process()).isFalse();
-        assertThat(groupByHash.getEstimatedSize()).isGreaterThan(sizeBeforeGrowth);
-        // the output does not need the memory that is reserved for the refused growth
-        groupByHash.startReleasingOutput();
-        assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeBeforeGrowth);
+            long sizeBeforeGrowth = groupByHash.getEstimatedSize();
+            assertThat(groupByHash.addPage(new Page(createLongsBlock(groupCount))).process()).isFalse();
+            assertThat(groupByHash.getEstimatedSize()).isGreaterThan(sizeBeforeGrowth);
+            // the output does not need the memory that is reserved for the refused growth
+            groupByHash.startReleasingOutput();
+            assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeBeforeGrowth);
+        }
     }
 
     @Test
