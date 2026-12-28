@@ -420,8 +420,7 @@ public class TestHivePageSink
         List<Type> columnTypes = columns.stream()
                 .map(LineItemColumn::getType)
                 .map(TestHivePageSink::getType)
-                .map(hiveType -> TESTING_TYPE_MANAGER.getType(hiveType.getTypeDescriptor()))
-                .collect(toList());
+                .collect(toImmutableList());
         Page page = createPage(_ -> true);
         pageSink.appendPage(page);
         getFutureValue(pageSink.finish());
@@ -458,8 +457,7 @@ public class TestHivePageSink
         List<Type> columnTypes = columns.stream()
                 .map(LineItemColumn::getType)
                 .map(TestHivePageSink::getType)
-                .map(hiveType -> TESTING_TYPE_MANAGER.getType(hiveType.getTypeDescriptor()))
-                .collect(toList());
+                .collect(toImmutableList());
         PageBuilder pageBuilder = new PageBuilder(columnTypes);
         for (LineItem lineItem : new LineItemGenerator(0.01, 1, 1)) {
             if (pageBuilder.getPositionCount() >= rowCount) {
