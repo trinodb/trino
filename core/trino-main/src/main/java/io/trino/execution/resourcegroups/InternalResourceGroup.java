@@ -559,7 +559,7 @@ public class InternalResourceGroup
         checkArgument(weight > 0, "weight must be positive");
         synchronized (root) {
             this.schedulingWeight = weight;
-            if (parent.isPresent() && parent.get().schedulingPolicy == WEIGHTED && parent.get().eligibleSubGroups.contains(this)) {
+            if (parent.isPresent() && (parent.get().schedulingPolicy == WEIGHTED || parent.get().schedulingPolicy == WEIGHTED_FAIR) && parent.get().eligibleSubGroups.contains(this)) {
                 parent.get().addOrUpdateSubGroup(this);
             }
         }

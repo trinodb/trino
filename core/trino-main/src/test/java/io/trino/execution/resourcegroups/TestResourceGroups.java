@@ -1307,6 +1307,53 @@ public class TestResourceGroups
     }
 
     @Test
+    public void testWeightedFairSchedulingUsesChangedWeights()
+    {
+        InternalResourceGroup root = new InternalResourceGroup("root", (_, _) -> {}, directExecutor())
+        {
+            @Override
+            public void triggerProcessQueuedQueries()
+            {
+                // No op to allow the test fine-grained control about when to trigger the next query.
+            }
+        };
+        root.setSoftMemoryLimitBytes(DataSize.of(1, MEGABYTE).toBytes());
+        root.setMaxQueuedQueries(4);
+        root.setHardConcurrencyLimit(2);
+
+        InternalResourceGroup other = root.getOrCreateSubGroup("other");
+        other.setSoftMemoryLimitBytes(DataSize.of(1, MEGABYTE).toBytes());
+        other.setMaxQueuedQueries(4);
+        other.setHardConcurrencyLimit(2);
+
+        InternalResourceGroup sub = root.getOrCreateSubGroup("sub");
+        sub.setSoftMemoryLimitBytes(DataSize.of(1, MEGABYTE).toBytes());
+        sub.setMaxQueuedQueries(4);
+        sub.setHardConcurrencyLimit(2);
+
+        other.run(new MockManagedQueryExecutionBuilder().build());
+        sub.run(new MockManagedQueryExecutionBuilder().build());
+        MockManagedQueryExecution otherQueued = new MockManagedQueryExecutionBuilder().build();
+        other.run(otherQueued);
+        MockManagedQueryExecution subQueued = new MockManagedQueryExecutionBuilder().build();
+        sub.run(subQueued);
+        assertThat(otherQueued.getState()).isEqualTo(QUEUED);
+        assertThat(subQueued.getState()).isEqualTo(QUEUED);
+
+        // switch to weighted fair scheduling, then change the weights of the queued sub groups
+        root.setSchedulingPolicy(WEIGHTED_FAIR);
+        other.setSchedulingWeight(1);
+        sub.setSchedulingWeight(100);
+
+        root.setHardConcurrencyLimit(3);
+        root.updateGroupsAndProcessQueuedQueries();
+
+        // both sub groups run one query, so the one with the larger weight is further below its share
+        assertThat(subQueued.getState()).isEqualTo(RUNNING);
+        assertThat(otherQueued.getState()).isEqualTo(QUEUED);
+    }
+
+    @Test
     @Timeout(10)
     public void testWeightedFairSchedulingEqualWeights()
     {
