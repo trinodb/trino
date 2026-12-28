@@ -59,8 +59,11 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.SqlTimestamp;
+import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -89,6 +92,7 @@ import java.net.URISyntaxException;
 import java.nio.file.Path;
 import java.time.Instant;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -134,6 +138,8 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.JsonType.JSON;
 import static java.lang.Math.max;
@@ -145,6 +151,7 @@ import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.apache.parquet.hadoop.ParquetFileWriter.Mode.OVERWRITE;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MILLIS;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.NANOS;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.intType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.timestampType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
@@ -1949,36 +1956,79 @@ public class TestParquetReader
         }
 
         DateTimeZone timeZone = DateTimeZone.forID("America/New_York");
-        List<Long> values = readTimestampValues(file, timeZone, TupleDomain.all());
+        List<Object> values = readTimestampValues(file, TIMESTAMP_MILLIS, timeZone, TupleDomain.all());
         assertThat(values).hasSize(rowCount);
-        for (long value : ImmutableSet.copyOf(values)) {
-            List<Long> expected = values.stream()
-                    .filter(candidate -> candidate == value)
+        for (Object value : ImmutableSet.copyOf(values)) {
+            List<Object> expected = values.stream()
+                    .filter(value::equals)
                     .collect(toImmutableList());
-            assertThat(readTimestampValues(file, timeZone, TupleDomain.withColumnDomains(ImmutableMap.of("ts", Domain.singleValue(TIMESTAMP_MILLIS, value)))))
-                    .filteredOn(candidate -> candidate == value)
+            assertThat(readTimestampValues(file, TIMESTAMP_MILLIS, timeZone, TupleDomain.withColumnDomains(ImmutableMap.of("ts", Domain.singleValue(TIMESTAMP_MILLIS, value)))))
+                    .filteredOn(value::equals)
                     .isEqualTo(expected);
         }
     }
 
-    private static List<Long> readTimestampValues(Path file, DateTimeZone timeZone, TupleDomain<String> predicate)
+    @Test
+    public void testInt64NanosTimestampRoundsLocalValue(@TempDir Path directory)
+            throws IOException
+    {
+        MessageType schema = Types.buildMessage()
+                .required(INT64).as(timestampType(true, NANOS)).named("ts")
+                .named("test");
+        Path file = directory.resolve("timestamps.parquet");
+        // One row per row group, so each row group has singleton statistics
+        ExampleParquetWriter.Builder builder = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withType(schema)
+                .withWriteMode(OVERWRITE)
+                .withDictionaryEncoding(false)
+                .withRowGroupRowCountLimit(1);
+        try (ParquetWriter<Group> writer = builder.build()) {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            writer.write(factory.newGroup().append("ts", Long.MIN_VALUE));
+            // the last nanosecond before the America/New_York fall-back from UTC-4 to UTC-5
+            writer.write(factory.newGroup().append("ts", SECONDS.toNanos(Instant.parse("2024-11-03T06:00:00Z").getEpochSecond()) - 1));
+            writer.write(factory.newGroup().append("ts", Long.MAX_VALUE));
+        }
+
+        TimestampType type = createTimestampType(8);
+        DateTimeZone timeZone = DateTimeZone.forID("America/New_York");
+        List<Object> values = readTimestampValues(file, type, timeZone, TupleDomain.all());
+        assertThat(values)
+                .map(value -> SqlTimestamp.newInstance(8, ((LongTimestamp) value).getEpochMicros(), ((LongTimestamp) value).getPicosOfMicro()).toLocalDateTime())
+                .containsExactly(
+                        // the ends of the range round past the smallest and largest epoch nanos
+                        LocalDateTime.parse("1677-09-20T19:16:41.145224190"),
+                        // local 01:59:59.999999999 rounds up to 02:00, where rounding the instant first would carry it past the transition to 01:00
+                        LocalDateTime.parse("2024-11-03T02:00:00"),
+                        LocalDateTime.parse("2262-04-11T19:47:16.854775810"));
+        // the statistics round the same local value, so a filter on the value read finds its row group
+        for (Object value : values) {
+            assertThat(readTimestampValues(file, type, timeZone, TupleDomain.withColumnDomains(ImmutableMap.of("ts", Domain.singleValue(type, value)))))
+                    .containsExactly(value);
+        }
+    }
+
+    private static List<Object> readTimestampValues(Path file, Type type, DateTimeZone timeZone, TupleDomain<String> predicate)
             throws IOException
     {
         ParquetDataSource dataSource = new FileParquetDataSource(file.toFile(), ParquetReaderOptions.defaultOptions());
         ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
-        ImmutableList.Builder<Long> values = ImmutableList.builder();
+        ImmutableList.Builder<Object> values = ImmutableList.builder();
         try (ParquetReader reader = createParquetReader(
                 dataSource,
                 parquetMetadata,
                 ParquetReaderOptions.defaultOptions(),
                 newSimpleAggregatedMemoryContext(),
-                ImmutableList.of(TIMESTAMP_MILLIS),
+                ImmutableList.of(type),
                 ImmutableList.of("ts"),
                 predicate,
                 false,
                 timeZone)) {
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
-                values.addAll(blockValues(page.getBlock(0)));
+                Block block = page.getBlock(0);
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    values.add(readNativeValue(type, block, position));
+                }
             }
         }
         return values.build();

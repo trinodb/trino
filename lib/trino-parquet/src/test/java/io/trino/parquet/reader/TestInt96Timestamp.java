@@ -30,6 +30,7 @@ import io.trino.spi.block.Fixed12Block;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.SqlTimestamp;
 import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Timestamps;
 import io.trino.spi.type.Type;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
@@ -44,6 +45,7 @@ import java.io.File;
 import java.io.IOException;
 import java.net.URISyntaxException;
 import java.time.LocalDateTime;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -53,12 +55,17 @@ import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregate
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.reader.TestingColumnReader.encodeInt96Timestamp;
+import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_PICOS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
+import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
@@ -88,15 +95,21 @@ public class TestInt96Timestamp
             LocalDateTime.of(2022, 2, 3, 12, 8, 51, 999999999),
             LocalDateTime.of(123456, 1, 2, 3, 4, 5, 678901234),
     };
+    // timestamp with time zone cannot represent the year 123456
+    private static final LocalDateTime[] TIMESTAMPS_WITH_TIME_ZONE = Arrays.stream(TIMESTAMPS)
+            .filter(timestamp -> timestamp.getYear() < 100_000)
+            .toArray(LocalDateTime[]::new);
 
     @Test
     public void testVariousTimestamps()
             throws IOException
     {
-        testVariousTimestamps(TIMESTAMP_MILLIS);
-        testVariousTimestamps(TIMESTAMP_MICROS);
-        testVariousTimestamps(TIMESTAMP_NANOS);
-        testVariousTimestamps(TIMESTAMP_PICOS);
+        testVariousTimestamps(TIMESTAMP_MILLIS, TIMESTAMPS);
+        testVariousTimestamps(TIMESTAMP_MICROS, TIMESTAMPS);
+        testVariousTimestamps(TIMESTAMP_NANOS, TIMESTAMPS);
+        testVariousTimestamps(TIMESTAMP_PICOS, TIMESTAMPS);
+        testVariousTimestamps(createTimestampWithTimeZoneType(0), TIMESTAMPS_WITH_TIME_ZONE);
+        testVariousTimestamps(TIMESTAMP_TZ_MILLIS, TIMESTAMPS_WITH_TIME_ZONE);
     }
 
     @Test
@@ -141,15 +154,20 @@ public class TestInt96Timestamp
                 LocalDateTime.of(123456, 1, 2, 0, 56, 30, 494898191));
     }
 
-    private void testVariousTimestamps(TimestampType type)
+    private void testVariousTimestamps(Type type, LocalDateTime[] timestamps)
             throws IOException
     {
-        int valueCount = TIMESTAMPS.length;
+        int valueCount = timestamps.length;
+        int precision = switch (type) {
+            case TimestampType timestampType -> timestampType.getPrecision();
+            case TimestampWithTimeZoneType timestampWithTimeZoneType -> timestampWithTimeZoneType.getPrecision();
+            default -> throw new IllegalArgumentException("Unsupported type: " + type);
+        };
 
         PrimitiveField field = new PrimitiveField(type, true, new ColumnDescriptor(new String[] {"dummy"}, Types.required(INT96).named("dummy"), 0, 0), 0);
         ValuesWriter writer = new FixedLenByteArrayPlainValuesWriter(12, 1024, 1024, HeapByteBufferAllocator.getInstance());
 
-        for (LocalDateTime timestamp : TIMESTAMPS) {
+        for (LocalDateTime timestamp : timestamps) {
             long expectedEpochSeconds = timestamp.toEpochSecond(UTC);
             int nanos = timestamp.get(NANO_OF_SECOND);
             writer.writeBytes(encodeInt96Timestamp(expectedEpochSeconds, nanos));
@@ -178,10 +196,10 @@ public class TestInt96Timestamp
         Block block = reader.readPrimitive().getBlock();
 
         for (int i = 0; i < valueCount; i++) {
-            LocalDateTime timestamp = TIMESTAMPS[i];
+            LocalDateTime timestamp = timestamps[i];
             long expectedEpochSeconds = timestamp.toEpochSecond(UTC);
             int nanos = timestamp.get(NANO_OF_SECOND);
-            int precisionToNanos = Math.max(0, 9 - type.getPrecision());
+            int precisionToNanos = Math.max(0, 9 - precision);
             int expectedNanos = (int) Timestamps.round(nanos, precisionToNanos);
             if (expectedNanos == 1_000_000_000) {
                 expectedEpochSeconds++;
@@ -194,9 +212,13 @@ public class TestInt96Timestamp
         }
     }
 
-    private static DecodedTimestamp toDecodedTimestamp(TimestampType timestampType, Block block, int position)
+    private static DecodedTimestamp toDecodedTimestamp(Type type, Block block, int position)
     {
-        if (timestampType.isShort()) {
+        if (type instanceof TimestampWithTimeZoneType) {
+            long millisUtc = unpackMillisUtc(TIMESTAMP_TZ_MILLIS.getLong(block, position));
+            return new DecodedTimestamp(floorDiv(millisUtc, MILLISECONDS_PER_SECOND), floorMod(millisUtc, MILLISECONDS_PER_SECOND) * NANOSECONDS_PER_MILLISECOND);
+        }
+        if (((TimestampType) type).isShort()) {
             long value = TIMESTAMP_MICROS.getLong(block, position);
             return new DecodedTimestamp(floorDiv(value, MICROSECONDS_PER_SECOND), floorMod(value, MICROSECONDS_PER_SECOND) * NANOSECONDS_PER_MICROSECOND);
         }

@@ -86,6 +86,7 @@ import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_PICOS;
+import static io.trino.spi.type.TimestampType.createTimestampType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
@@ -586,13 +587,18 @@ public class TestingColumnReader
 
     public static Assertion<Number> assertTimestampNanos(int precision)
     {
+        return assertTimestampNanos(precision, 0);
+    }
+
+    private static Assertion<Number> assertTimestampNanos(int precision, int rounding)
+    {
         int multiplier = IntMath.pow(10, precision);
         return (values, block, offset, blockOffset) ->
         {
             LongTimestamp value = (LongTimestamp) TIMESTAMP_NANOS.getObject(block, blockOffset);
             // We ignore higher bits of long timestamp as we only test on small numbers
             long longValue = (value.getEpochMicros() * 1_000_000) + value.getPicosOfMicro();
-            assertThat(longValue).isEqualTo(values[offset].longValue() * multiplier);
+            assertThat(longValue).isEqualTo(Timestamps.round(values[offset].longValue(), rounding) * multiplier);
         };
     }
 
@@ -620,13 +626,18 @@ public class TestingColumnReader
 
     private static Assertion<Number> assertLongTimestampWithTimeZoneNanos(int precision)
     {
+        return assertLongTimestampWithTimeZoneNanos(precision, 0);
+    }
+
+    private static Assertion<Number> assertLongTimestampWithTimeZoneNanos(int precision, int rounding)
+    {
         long multiplier = LongMath.pow(10, precision);
         return (values, block, offset, blockOffset) ->
         {
             LongTimestampWithTimeZone packed = (LongTimestampWithTimeZone) TIMESTAMP_TZ_NANOS.getObject(block, blockOffset);
             long longValue = (packed.getEpochMillis() * 1_000_000_000) + packed.getPicosOfMilli();
             TimeZoneKey timeZoneKey = getTimeZoneKey(packed.getTimeZoneKey());
-            long value = values[offset].longValue();
+            long value = Timestamps.round(values[offset].longValue(), rounding);
             assertThat(timeZoneKey).isEqualTo(UTC_KEY);
             assertThat(longValue).isEqualTo(value * multiplier);
         };
@@ -775,12 +786,16 @@ public class TestingColumnReader
                 new ColumnReaderFormat<>(INT64, timestampType(false, MICROS), TIMESTAMP_MICROS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTime(TIME_MICROS, 0)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, MICROS), TIMESTAMP_NANOS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTimestampNanos(6)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, MICROS), TIMESTAMP_TZ_MILLIS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTimestampWithTimeZoneMillis(-3, 3)),
+                new ColumnReaderFormat<>(INT64, timestampType(false, MICROS), createTimestampWithTimeZoneType(5), PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertLongTimestampWithTimeZoneNanos(6, 1)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, MICROS), TIMESTAMP_TZ_NANOS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertLongTimestampWithTimeZoneNanos(6)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), TIMESTAMP_MILLIS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTime(TIME_NANOS, -3, 6)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), TIMESTAMP_MICROS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTime(TIME_NANOS, -3)),
+                new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), createTimestampType(8), PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTimestampNanos(3, 1)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), TIMESTAMP_NANOS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTimestampNanos(3)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), TIMESTAMP_TZ_MILLIS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertTimestampWithTimeZoneMillis(-6, 3)),
+                new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), createTimestampWithTimeZoneType(8), PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertLongTimestampWithTimeZoneNanos(3, 1)),
                 new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), TIMESTAMP_TZ_NANOS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertLongTimestampWithTimeZoneNanos(3)),
+                new ColumnReaderFormat<>(INT64, timestampType(false, NANOS), TIMESTAMP_TZ_PICOS, PLAIN, DELTA_BINARY_PACKED, WRITE_LONG_TIMESTAMP, assertLongTimestampWithTimeZoneNanos(3)),
                 new ColumnReaderFormat<>(INT96, 12, null, TIMESTAMP_MILLIS, PLAIN, PLAIN, WRITE_INT96, assertTimestampMicros(6)),
                 new ColumnReaderFormat<>(INT96, 12, null, TIMESTAMP_MICROS, PLAIN, PLAIN, WRITE_INT96, assertTimestampMicros(3)),
                 new ColumnReaderFormat<>(INT96, 12, null, TIMESTAMP_NANOS, PLAIN, PLAIN, WRITE_INT96, assertTimestampNanos()),
