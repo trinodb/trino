@@ -533,6 +533,7 @@ public class ParquetReader
                 }
             }
             if (!beneficial) {
+                retainedSizeInBytes -= sizeOf(selectedPositionsReadModes);
                 selectedPositionsReadModes = null;
                 return false;
             }
