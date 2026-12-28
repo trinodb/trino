@@ -232,22 +232,15 @@ public abstract class AbstractVariableWidthType
                 @FlatVariableWidth byte[] variableSizeSlice,
                 @FlatVariableOffset int variableSizeOffset)
         {
-            Slice rawSlice = block.getRawSlice();
-            int rawSliceOffset = block.getRawSliceOffset(position);
             int length = block.getSliceLength(position);
 
             writeFlatVariableLength(length, fixedSizeSlice, fixedSizeOffset);
-            byte[] bytes;
-            int offset;
             if (length <= MAX_SHORT_FLAT_LENGTH) {
-                bytes = fixedSizeSlice;
-                offset = fixedSizeOffset + 1;
+                block.copyValue(position, fixedSizeSlice, fixedSizeOffset + 1);
             }
             else {
-                bytes = variableSizeSlice;
-                offset = variableSizeOffset;
+                block.copyValue(position, variableSizeSlice, variableSizeOffset);
             }
-            rawSlice.getBytes(rawSliceOffset, bytes, offset, length);
         }
     }
 
@@ -262,15 +255,7 @@ public abstract class AbstractVariableWidthType
         @ScalarOperator(EQUAL)
         private static boolean equalOperator(@BlockPosition VariableWidthBlock leftBlock, @BlockIndex int leftPosition, @BlockPosition VariableWidthBlock rightBlock, @BlockIndex int rightPosition)
         {
-            Slice leftRawSlice = leftBlock.getRawSlice();
-            int leftRawSliceOffset = leftBlock.getRawSliceOffset(leftPosition);
-            int leftLength = leftBlock.getSliceLength(leftPosition);
-
-            Slice rightRawSlice = rightBlock.getRawSlice();
-            int rightRawSliceOffset = rightBlock.getRawSliceOffset(rightPosition);
-            int rightLength = rightBlock.getSliceLength(rightPosition);
-
-            return leftRawSlice.equals(leftRawSliceOffset, leftLength, rightRawSlice, rightRawSliceOffset, rightLength);
+            return leftBlock.valueEquals(leftPosition, rightBlock, rightPosition);
         }
 
         @ScalarOperator(EQUAL)
@@ -282,11 +267,7 @@ public abstract class AbstractVariableWidthType
         @ScalarOperator(EQUAL)
         private static boolean equalOperator(@BlockPosition VariableWidthBlock leftBlock, @BlockIndex int leftPosition, Slice right)
         {
-            Slice leftRawSlice = leftBlock.getRawSlice();
-            int leftRawSliceOffset = leftBlock.getRawSliceOffset(leftPosition);
-            int leftLength = leftBlock.getSliceLength(leftPosition);
-
-            return leftRawSlice.equals(leftRawSliceOffset, leftLength, right, 0, right.length());
+            return leftBlock.valueEquals(leftPosition, right.byteArray(), right.byteArrayOffset(), right.length());
         }
 
         @ScalarOperator(EQUAL)
@@ -346,26 +327,10 @@ public abstract class AbstractVariableWidthType
                 @BlockIndex int rightPosition)
         {
             int leftLength = readVariableWidthLength(leftFixedSizeSlice, leftFixedSizeOffset);
-
-            Slice rightRawSlice = rightBlock.getRawSlice();
-            int rightRawSliceOffset = rightBlock.getRawSliceOffset(rightPosition);
-            int rightLength = rightBlock.getSliceLength(rightPosition);
-
-            if (leftLength != rightLength) {
-                return false;
-            }
-
-            byte[] leftBytes;
-            int leftOffset;
             if (leftLength <= MAX_SHORT_FLAT_LENGTH) {
-                leftBytes = leftFixedSizeSlice;
-                leftOffset = leftFixedSizeOffset + 1;
+                return rightBlock.valueEquals(rightPosition, leftFixedSizeSlice, leftFixedSizeOffset + 1, leftLength);
             }
-            else {
-                leftBytes = leftVariableSizeSlice;
-                leftOffset = leftVariableSizeOffset;
-            }
-            return rightRawSlice.equals(rightRawSliceOffset, rightLength, leftBytes, leftOffset, leftLength);
+            return rightBlock.valueEquals(rightPosition, leftVariableSizeSlice, leftVariableSizeOffset, leftLength);
         }
 
         @ScalarOperator(XX_HASH_64)
@@ -377,7 +342,7 @@ public abstract class AbstractVariableWidthType
         @ScalarOperator(XX_HASH_64)
         private static long xxHash64Operator(@BlockPosition VariableWidthBlock block, @BlockIndex int position)
         {
-            return XxHash64.hash(block.getRawSlice(), block.getRawSliceOffset(position), block.getSliceLength(position));
+            return block.valueHash(position);
         }
 
         @ScalarOperator(XX_HASH_64)
@@ -413,35 +378,19 @@ public abstract class AbstractVariableWidthType
         @ScalarOperator(COMPARISON_UNORDERED_LAST)
         private static long comparisonOperator(@BlockPosition VariableWidthBlock leftBlock, @BlockIndex int leftPosition, @BlockPosition VariableWidthBlock rightBlock, @BlockIndex int rightPosition)
         {
-            Slice leftRawSlice = leftBlock.getRawSlice();
-            int leftRawSliceOffset = leftBlock.getRawSliceOffset(leftPosition);
-            int leftLength = leftBlock.getSliceLength(leftPosition);
-
-            Slice rightRawSlice = rightBlock.getRawSlice();
-            int rightRawSliceOffset = rightBlock.getRawSliceOffset(rightPosition);
-            int rightLength = rightBlock.getSliceLength(rightPosition);
-
-            return leftRawSlice.compareTo(leftRawSliceOffset, leftLength, rightRawSlice, rightRawSliceOffset, rightLength);
+            return leftBlock.compareValue(leftPosition, rightBlock, rightPosition);
         }
 
         @ScalarOperator(COMPARISON_UNORDERED_LAST)
         private static long comparisonOperator(@BlockPosition VariableWidthBlock leftBlock, @BlockIndex int leftPosition, Slice right)
         {
-            Slice leftRawSlice = leftBlock.getRawSlice();
-            int leftRawSliceOffset = leftBlock.getRawSliceOffset(leftPosition);
-            int leftLength = leftBlock.getSliceLength(leftPosition);
-
-            return leftRawSlice.compareTo(leftRawSliceOffset, leftLength, right, 0, right.length());
+            return leftBlock.compareValue(leftPosition, right.byteArray(), right.byteArrayOffset(), right.length());
         }
 
         @ScalarOperator(COMPARISON_UNORDERED_LAST)
         private static long comparisonOperator(Slice left, @BlockPosition VariableWidthBlock rightBlock, @BlockIndex int rightPosition)
         {
-            Slice rightRawSlice = rightBlock.getRawSlice();
-            int rightRawSliceOffset = rightBlock.getRawSliceOffset(rightPosition);
-            int rightLength = rightBlock.getSliceLength(rightPosition);
-
-            return left.compareTo(0, left.length(), rightRawSlice, rightRawSliceOffset, rightLength);
+            return -comparisonOperator(rightBlock, rightPosition, left);
         }
 
         @ScalarOperator(SORT_KEY_PREFIX_UNORDERED_LAST)
