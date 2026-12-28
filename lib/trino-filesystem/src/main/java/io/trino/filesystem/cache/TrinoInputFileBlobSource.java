@@ -25,12 +25,14 @@ public final class TrinoInputFileBlobSource
         implements BlobSource
 {
     private final TrinoInputFile delegate;
+    private final boolean canRememberLength;
     private TrinoInput input;
     private boolean closed;
 
-    public TrinoInputFileBlobSource(TrinoInputFile delegate)
+    public TrinoInputFileBlobSource(TrinoInputFile delegate, boolean canRememberLength)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
+        this.canRememberLength = canRememberLength;
     }
 
     @Override
@@ -38,6 +40,12 @@ public final class TrinoInputFileBlobSource
             throws IOException
     {
         return delegate.length();
+    }
+
+    @Override
+    public boolean canRememberLength()
+    {
+        return canRememberLength;
     }
 
     @Override

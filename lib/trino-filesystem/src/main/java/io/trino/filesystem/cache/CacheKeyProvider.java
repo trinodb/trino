@@ -43,6 +43,18 @@ public interface CacheKeyProvider
     }
 
     /**
+     * Whether the cache may remember the length of the given file across opens instead of
+     * asking the file system on every open. Return true only for files that are never
+     * overwritten in place and whose readers do not rely on an open failing once the file is
+     * deleted: a remembered length is served until the cache TTL expires, even after the file
+     * is deleted or overwritten outside Trino.
+     */
+    default boolean canRememberLength(TrinoInputFile inputFile)
+    {
+        return false;
+    }
+
+    /**
      * Splits a location into cache key components: a root component holding the scheme and
      * authority, followed by one component per path segment. A file's key therefore
      * {@link CacheKey#startsWith starts with} the key of any directory containing it, so a

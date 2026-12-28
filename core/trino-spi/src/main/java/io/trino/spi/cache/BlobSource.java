@@ -36,6 +36,24 @@ public interface BlobSource
             throws IOException;
 
     /**
+     * Whether the cache may remember this source's {@link #length} across lookups of the same
+     * key instead of asking the source again. Asking the source doubles as a check that the
+     * content still exists in storage, so a source returns true only when its readers do not
+     * rely on each lookup making that check, for example to notice that the content was
+     * deleted. Returns false by default, so a cache asks the source on every lookup that needs
+     * the length.
+     * <p>
+     * Returning false only stops the cache from remembering the length apart from the content;
+     * it does not make every lookup check that the content still exists. A cache that holds
+     * the content itself, such as an in-memory cache, serves a hit without asking the source
+     * for its length.
+     */
+    default boolean canRememberLength()
+    {
+        return false;
+    }
+
+    /**
      * Reads exactly {@code length} bytes at {@code position} of the underlying object into
      * {@code buffer} at {@code offset}, or fails without a partial read when the range is
      * not fully available.

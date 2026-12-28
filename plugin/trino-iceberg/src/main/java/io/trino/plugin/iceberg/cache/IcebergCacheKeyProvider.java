@@ -37,4 +37,12 @@ public class IcebergCacheKeyProvider
         // immutable, so the location is a stable identifier.
         return Optional.of(CacheKeyProvider.locationKey(inputFile.location()));
     }
+
+    @Override
+    public boolean canRememberLength(TrinoInputFile inputFile)
+    {
+        // Iceberg data and metadata files are immutable and uniquely named, so a remembered
+        // length stays correct for as long as the file exists
+        return true;
+    }
 }

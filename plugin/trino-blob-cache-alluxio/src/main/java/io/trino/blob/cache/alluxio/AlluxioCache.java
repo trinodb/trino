@@ -19,11 +19,13 @@ import alluxio.client.file.cache.CacheManager;
 import alluxio.conf.AlluxioConfiguration;
 import alluxio.wire.FileInfo;
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
 import com.google.common.hash.HashFunction;
 import com.google.common.hash.Hasher;
 import com.google.common.hash.Hashing;
 import com.google.inject.Inject;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Tracer;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobSource;
@@ -46,6 +48,8 @@ public class AlluxioCache
     private final DataSize pageSize;
     private final CacheManager cacheManager;
     private final AlluxioConfiguration config;
+    // Remembered lengths of sources that allow it, or empty for a zero TTL
+    private final Optional<LengthCache> lengths;
 
     @Inject
     public AlluxioCache(Tracer tracer, AlluxioCacheConfig config)
@@ -55,6 +59,13 @@ public class AlluxioCache
         this.config = AlluxioConfigurationFactory.create(requireNonNull(config, "config is null"));
         this.pageSize = config.getCachePageSize();
         this.cacheManager = CacheManager.Factory.create(this.config);
+        Optional<Duration> ttl = config.getCacheTTL();
+        if (ttl.isPresent() && ttl.orElseThrow().toMillis() == 0) {
+            this.lengths = Optional.empty();
+        }
+        else {
+            this.lengths = Optional.of(new LengthCache(LengthCache.DEFAULT_MAX_SIZE, ttl, Ticker.systemTicker()));
+        }
     }
 
     public Optional<Blob> get(CacheKey key, BlobSource source, AlluxioCacheStats statistics)
@@ -63,7 +74,7 @@ public class AlluxioCache
         requireNonNull(key, "key is null");
         requireNonNull(source, "source is null");
         try {
-            URIStatus status = uriStatus(cacheIdentifier(key), source);
+            URIStatus status = uriStatus(cacheIdentifier(key), source, length(key, source));
             CacheManager tracingCacheManager = new TracingCacheManager(tracer, key.toString(), pageSize, cacheManager);
             return Optional.of(new AlluxioBlob(tracer, source, key.toString(), status, tracingCacheManager, config, statistics));
         }
@@ -96,9 +107,13 @@ public class AlluxioCache
     // deliver any of it: page ids are one-way hashes of the full cache key, so a key prefix
     // cannot be mapped back to its pages without an in-memory index over every cached blob,
     // which is unbounded (millions of entries) and would not survive restarts anyway. Stale
-    // entries are dropped by TTL and size eviction only, so keys must be versioned (file length,
-    // lastModified) when content can be overwritten in place.
-    public void tryInvalidate(CacheKey prefix) {}
+    // pages are dropped by TTL and size eviction only, so keys must be versioned (file length,
+    // lastModified) when content can be overwritten in place. Remembered lengths are invalidated.
+    public void tryInvalidate(CacheKey prefix)
+    {
+        requireNonNull(prefix, "prefix is null");
+        lengths.ifPresent(cache -> cache.invalidate(prefix));
+    }
 
     @PreDestroy
     public void shutdown()
@@ -107,12 +122,24 @@ public class AlluxioCache
         cacheManager.close();
     }
 
-    private static URIStatus uriStatus(String cacheIdentifier, BlobSource source)
+    // A lookup needs the length even when every page is cached. Only a source that lets its
+    // length be remembered is spared the request; any other is asked on every lookup, which
+    // also fails the lookup once its file is deleted.
+    // TODO: let a source expose a length it already knows, so such lookups skip the length cache and leave its room to files that need it
+    private long length(CacheKey key, BlobSource source)
             throws IOException
+    {
+        if (source.canRememberLength() && lengths.isPresent()) {
+            return lengths.orElseThrow().length(key, source);
+        }
+        return source.length();
+    }
+
+    private static URIStatus uriStatus(String cacheIdentifier, BlobSource source, long length)
     {
         FileInfo info = new FileInfo()
                 .setPath(source.toString())
-                .setLength(source.length());
+                .setLength(length);
         return new URIStatus(info, CacheContext.defaults().setCacheIdentifier(cacheIdentifier));
     }
 }
