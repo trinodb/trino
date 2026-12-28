@@ -357,10 +357,14 @@ public class TestTrinoSnowflakeCatalog
         TrinoCatalog catalog = createTrinoCatalog(false);
 
         List<TableInfo> tables = catalog.listTables(SESSION, Optional.of(SNOWFLAKE_TEST_SCHEMA));
-        assertThat(tables.stream().map(table -> table.tableName().getTableName()).toList()).contains(TpchTable.NATION.getTableName(), TpchTable.REGION.getTableName());
+        assertThat(tables.stream().map(table -> table.tableName().getTableName()).toList())
+                .contains(TpchTable.NATION.getTableName(), TpchTable.REGION.getTableName());
 
-        tables = catalog.listTables(SESSION, Optional.of(SNOWFLAKE_TEST_SCHEMA));
-        assertThat(tables.stream().map(table -> table.tableName().getTableName()).toList()).contains(TpchTable.NATION.getTableName(), TpchTable.REGION.getTableName());
+        tables = catalog.listTables(SESSION, Optional.empty());
+        assertThat(tables.stream().map(TableInfo::tableName).toList())
+                .contains(
+                        SchemaTableName.schemaTableName(SNOWFLAKE_TEST_SCHEMA, TpchTable.NATION.getTableName()),
+                        SchemaTableName.schemaTableName(SNOWFLAKE_TEST_SCHEMA, TpchTable.REGION.getTableName()));
     }
 
     @Test
