@@ -36,7 +36,6 @@ import org.projectnessie.client.api.NessieApiV2;
 
 import java.io.File;
 import java.io.IOException;
-import java.net.URI;
 import java.nio.file.Path;
 import java.util.Map;
 
@@ -50,7 +49,6 @@ import static java.nio.file.Files.createTempDirectory;
 import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
-import static org.assertj.core.api.Assertions.fail;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -79,32 +77,21 @@ public class TestTrinoNessieCatalog
     @Override
     protected void createNamespaceWithProperties(TrinoCatalog catalog, String namespace, Map<String, String> properties)
     {
-        IcebergNessieCatalogConfig icebergNessieCatalogConfig = new IcebergNessieCatalogConfig()
-                .setServerUri(URI.create(nessieContainer.getRestApiUri()));
-        NessieApiV2 nessieApi = NessieClientBuilder.createClientBuilderFromSystemSettings()
-                .withUri(nessieContainer.getRestApiUri())
-                .build(NessieApiV2.class);
-        NessieIcebergClient nessieClient = new NessieIcebergClient(nessieApi, icebergNessieCatalogConfig.getDefaultReferenceName(), null, ImmutableMap.of());
-        nessieClient.createNamespace(Namespace.of(namespace), properties);
+        createNessieClient().createNamespace(Namespace.of(namespace), properties);
     }
 
     @Override
     protected TrinoCatalog createTrinoCatalog(boolean useUniqueTableLocations)
+            throws IOException
     {
-        Path tmpDirectory = null;
-        try {
-            tmpDirectory = createTempDirectory("test_nessie_catalog_warehouse_dir_");
-        }
-        catch (IOException e) {
-            fail(e.getMessage());
-        }
+        Path tmpDirectory = createTempDirectory("test_nessie_catalog_warehouse_dir_");
+        return createTrinoNessieCatalog(useUniqueTableLocations, tmpDirectory.toAbsolutePath().toString());
+    }
+
+    private TrinoCatalog createTrinoNessieCatalog(boolean useUniqueTableLocations, String defaultWarehouseDir)
+    {
         TrinoFileSystemFactory fileSystemFactory = new HdfsFileSystemFactory(HDFS_ENVIRONMENT, HDFS_FILE_SYSTEM_STATS);
-        IcebergNessieCatalogConfig icebergNessieCatalogConfig = new IcebergNessieCatalogConfig()
-                .setServerUri(URI.create(nessieContainer.getRestApiUri()));
-        NessieApiV2 nessieApi = NessieClientBuilder.createClientBuilderFromSystemSettings()
-                .withUri(nessieContainer.getRestApiUri())
-                .build(NessieApiV2.class);
-        NessieIcebergClient nessieClient = new NessieIcebergClient(nessieApi, icebergNessieCatalogConfig.getDefaultReferenceName(), null, ImmutableMap.of());
+        NessieIcebergClient nessieClient = createNessieClient();
         return new TrinoNessieCatalog(
                 new CatalogName("catalog_name"),
                 TESTING_TYPE_MANAGER,
@@ -112,8 +99,17 @@ public class TestTrinoNessieCatalog
                 FILE_IO_FACTORY,
                 new IcebergNessieTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, nessieClient, ENCRYPTION_MANAGER_FACTORY),
                 nessieClient,
-                tmpDirectory.toAbsolutePath().toString(),
+                defaultWarehouseDir,
                 useUniqueTableLocations);
+    }
+
+    private NessieIcebergClient createNessieClient()
+    {
+        IcebergNessieCatalogConfig icebergNessieCatalogConfig = new IcebergNessieCatalogConfig();
+        NessieApiV2 nessieApi = NessieClientBuilder.createClientBuilderFromSystemSettings()
+                .withUri(nessieContainer.getRestApiUri())
+                .build(NessieApiV2.class);
+        return new NessieIcebergClient(nessieApi, icebergNessieCatalogConfig.getDefaultReferenceName(), null, ImmutableMap.of());
     }
 
     @Test
@@ -122,23 +118,7 @@ public class TestTrinoNessieCatalog
     {
         Path tmpDirectory = createTempDirectory("test_nessie_catalog_default_location_");
         tmpDirectory.toFile().deleteOnExit();
-        TrinoFileSystemFactory fileSystemFactory = new HdfsFileSystemFactory(HDFS_ENVIRONMENT, HDFS_FILE_SYSTEM_STATS);
-        IcebergNessieCatalogConfig icebergNessieCatalogConfig = new IcebergNessieCatalogConfig()
-                .setDefaultWarehouseDir(tmpDirectory.toAbsolutePath().toString())
-                .setServerUri(URI.create(nessieContainer.getRestApiUri()));
-        NessieApiV2 nessieApi = NessieClientBuilder.createClientBuilderFromSystemSettings()
-                .withUri(nessieContainer.getRestApiUri())
-                .build(NessieApiV2.class);
-        NessieIcebergClient nessieClient = new NessieIcebergClient(nessieApi, icebergNessieCatalogConfig.getDefaultReferenceName(), null, ImmutableMap.of());
-        TrinoCatalog catalogWithDefaultLocation = new TrinoNessieCatalog(
-                new CatalogName("catalog_name"),
-                TESTING_TYPE_MANAGER,
-                fileSystemFactory,
-                FILE_IO_FACTORY,
-                new IcebergNessieTableOperationsProvider(fileSystemFactory, FILE_IO_FACTORY, nessieClient, ENCRYPTION_MANAGER_FACTORY),
-                nessieClient,
-                icebergNessieCatalogConfig.getDefaultWarehouseDir(),
-                false);
+        TrinoCatalog catalogWithDefaultLocation = createTrinoNessieCatalog(false, tmpDirectory.toAbsolutePath().toString());
 
         String namespace = "test_default_location_" + randomNameSuffix();
         String table = "tableName";
@@ -178,6 +158,7 @@ public class TestTrinoNessieCatalog
     @Test
     @Override
     public void testNonLowercaseNamespace()
+            throws IOException
     {
         TrinoCatalog catalog = createTrinoCatalog(false);
 
