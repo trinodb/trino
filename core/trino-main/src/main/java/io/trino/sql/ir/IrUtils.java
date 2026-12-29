@@ -21,6 +21,7 @@ import io.trino.spi.type.Type;
 import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
+import jakarta.annotation.Nullable;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -273,6 +274,66 @@ public final class IrUtils
 
             return or(resultDisjunct.build());
         };
+    }
+
+    /// Removes occurrences of {@code redundantTerm} (if non-null) and duplicate deterministic
+    /// expressions while preserving relative order. Returns {@code expressions} itself when
+    /// nothing is removed.
+    public static List<Expression> removeRedundantTerms(
+            List<Expression> expressions,
+            @Nullable Expression redundantTerm,
+            Predicate<Expression> isDeterministic)
+    {
+        // Binary AND/OR is the common case in nested boolean trees; compare directly without allocating a set.
+        if (expressions.size() == 2) {
+            Expression first = expressions.get(0);
+            Expression second = expressions.get(1);
+            boolean firstRedundant = redundantTerm != null && first.equals(redundantTerm);
+            boolean secondRedundant = redundantTerm != null && second.equals(redundantTerm);
+            if (firstRedundant && !secondRedundant) {
+                return ImmutableList.of(second);
+            }
+            if (secondRedundant && !firstRedundant) {
+                return ImmutableList.of(first);
+            }
+            if (!firstRedundant) {
+                if (first.equals(second) && isDeterministic.test(first)) {
+                    return ImmutableList.of(first);
+                }
+                return expressions;
+            }
+        }
+
+        ExpressionSet seenDeterministic = null;
+        ImmutableList.Builder<Expression> result = null;
+
+        int lastIndex = expressions.size() - 1;
+        for (int i = 0; i <= lastIndex; i++) {
+            Expression expression = expressions.get(i);
+            boolean redundant = redundantTerm != null && expression.equals(redundantTerm);
+            boolean duplicate = !redundant && seenDeterministic != null && seenDeterministic.contains(expression);
+            if (redundant || duplicate) {
+                if (result == null) {
+                    result = ImmutableList.builderWithExpectedSize(expressions.size() - 1);
+                    for (int j = 0; j < i; j++) {
+                        result.add(expressions.get(j));
+                    }
+                }
+            }
+            else {
+                if (result != null) {
+                    result.add(expression);
+                }
+                if (i < lastIndex && isDeterministic.test(expression)) {
+                    if (seenDeterministic == null) {
+                        seenDeterministic = new ExpressionSet();
+                    }
+                    seenDeterministic.add(expression);
+                }
+            }
+        }
+
+        return result != null ? result.build() : expressions;
     }
 
     /**
