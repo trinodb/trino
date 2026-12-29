@@ -180,6 +180,27 @@ public class TestTrinoRestCatalog
             Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceTableListingCache,
             Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceViewListingCache)
     {
+        return createTrinoRestCatalog(
+                useUniqueTableLocations,
+                restSessionCatalog,
+                nestedNamespaceEnabled,
+                caseInsensitiveNameMatching,
+                sessionType,
+                namespaceTableListingCache,
+                namespaceViewListingCache,
+                true);
+    }
+
+    private static TrinoRestCatalog createTrinoRestCatalog(
+            boolean useUniqueTableLocations,
+            RESTSessionCatalog restSessionCatalog,
+            boolean nestedNamespaceEnabled,
+            boolean caseInsensitiveNameMatching,
+            SessionType sessionType,
+            Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceTableListingCache,
+            Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceViewListingCache,
+            boolean viewEndpointsEnabled)
+    {
         String catalogName = "iceberg_rest";
         return new TrinoRestCatalog(
                 new DefaultIcebergFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY),
@@ -197,7 +218,7 @@ public class TestTrinoRestCatalog
                 EvictableCacheBuilder.newBuilder().expireAfterWrite(1000, MILLISECONDS).shareNothingWhenDisabled().build(),
                 namespaceTableListingCache,
                 namespaceViewListingCache,
-                true,
+                viewEndpointsEnabled,
                 false);
     }
 
@@ -285,6 +306,36 @@ public class TestTrinoRestCatalog
 
             assertThat(catalog.getView(SESSION, viewName)).isEmpty();
             assertThat(catalog.listViews(SESSION, Optional.of("test"))).isEmpty();
+            assertThat(catalog.getViews(SESSION, Optional.of("test"))).isEmpty();
+        }
+    }
+
+    @Test
+    public void testGetViewsSkipsRestCallWhenViewEndpointsDisabled()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger listViewsCount = new AtomicInteger();
+
+        try (RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, "listViews", listViewsCount))
+                .build()) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false, NONE, Optional.empty(), Optional.empty(), false);
+
+            String schema = "disabled_views_" + randomNameSuffix();
+            catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+            try {
+                listViewsCount.set(0);
+                assertThat(catalog.getViews(SESSION, Optional.of(schema))).isEmpty();
+                assertThat(listViewsCount.get()).isEqualTo(0);
+            }
+            finally {
+                catalog.dropNamespace(SESSION, schema);
+            }
         }
     }
 
