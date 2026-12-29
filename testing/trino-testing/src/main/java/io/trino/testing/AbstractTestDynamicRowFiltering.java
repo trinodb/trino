@@ -145,6 +145,26 @@ public abstract class AbstractTestDynamicRowFiltering
         }
     }
 
+    @Test
+    @Timeout(30)
+    public void testRangeOverStructuralValuesWithNulls()
+    {
+        // structural values containing nulls or NaN sort last in the span an inequality join filters by, but comparing with them is not true
+        try (TestTable table = newTrinoTable(
+                "test_range_structural",
+                "(id integer, r row(x integer, y integer), a array(integer), d row(x double))",
+                ImmutableList.of(
+                        "1, ROW(5, 5), ARRAY[5], ROW(5e0)",
+                        "2, ROW(10, 10), ARRAY[10], ROW(10e0)",
+                        "3, ROW(NULL, 1), ARRAY[NULL], ROW(nan())"))) {
+            Session session = dynamicRowFiltering(JoinDistributionType.BROADCAST);
+            for (String column : ImmutableList.of("r", "a", "d")) {
+                assertThat(query(session, "SELECT count(*) FROM %1$s p, %1$s b WHERE p.id = 1 AND b.id IN (2, 3) AND p.%2$s <= b.%2$s".formatted(table.getName(), column)))
+                        .matches("VALUES BIGINT '1'");
+            }
+        }
+    }
+
     protected void assertRowFiltering(@Language("SQL") String sql, JoinDistributionType joinDistributionType, String tableName)
     {
         QueryRunner.MaterializedResultWithPlan rowFilteringResultWithQueryId = getDistributedQueryRunner().executeWithPlan(

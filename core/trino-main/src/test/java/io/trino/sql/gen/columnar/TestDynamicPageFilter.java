@@ -299,6 +299,24 @@ public class TestDynamicPageFilter
     }
 
     @Test
+    public void testStructuralRangeWithBoundUnequalToItself()
+    {
+        // A value with a nested null or NaN does not equal itself, so comparing with it as a range bound is null or false
+        RowType type = RowType.anonymous(ImmutableList.of(BIGINT, BIGINT));
+        Page page = new Page(createRowBlock(type.getTypeParameters(), new Object[] {2L, 2L}, new Object[] {5L, 5L}));
+        assertThat(selectedPositions(rangeFilter(type, row(type, 1L, 1L), true, row(type, null, 1L), true), page)).containsExactly(0, 1);
+        assertThat(selectedPositions(rangeFilter(type, row(type, 1L, 1L), true, row(type, null, 1L), false), page)).containsExactly(0, 1);
+        // Bounds that equal themselves still filter
+        assertThat(selectedPositions(rangeFilter(type, row(type, 1L, 1L), true, row(type, 3L, 3L), true), page)).containsExactly(0);
+        // A lower bound still filters, even one that does not equal itself, because every build value sorts at or above it
+        assertThat(selectedPositions(rangeFilter(type, row(type, 3L, null), true, row(type, null, 1L), true), page)).containsExactly(1);
+
+        RowType doubleType = RowType.anonymous(ImmutableList.of(DOUBLE));
+        Page doublePage = new Page(createRowBlock(doubleType.getTypeParameters(), new Object[] {2.0}, new Object[] {5.0}));
+        assertThat(selectedPositions(rangeFilter(doubleType, row(doubleType, 1.0), true, row(doubleType, Double.NaN), true), doublePage)).containsExactly(0, 1);
+    }
+
+    @Test
     public void testSelectivePageFilter()
     {
         ColumnHandle columnB = new TestingColumnHandle("columnB");
@@ -794,6 +812,18 @@ public class TestDynamicPageFilter
                         .mapToObj(_ -> createLongSequenceBlock(0, positionsPerBlock))
                         .toArray(Block[]::new)))
                 .collect(toImmutableList());
+    }
+
+    private static FilterEvaluator rangeFilter(Type type, Object low, boolean lowInclusive, Object high, boolean highInclusive)
+    {
+        return createDynamicFilterEvaluator(
+                TupleDomain.withColumnDomains(ImmutableMap.of(COLUMN, Domain.create(ValueSet.ofRanges(Range.range(type, low, lowInclusive, high, highInclusive)), false))),
+                ImmutableMap.of(COLUMN, 0));
+    }
+
+    private static SqlRow row(RowType type, Object... fields)
+    {
+        return (SqlRow) readNativeValue(type, createRowBlock(type.getTypeParameters(), fields), 0);
     }
 
     private static Domain getRangePredicate(long start, long end)

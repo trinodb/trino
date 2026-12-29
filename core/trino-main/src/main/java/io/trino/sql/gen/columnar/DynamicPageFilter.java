@@ -23,9 +23,12 @@ import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.SortedRangeSet;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.Decision;
 import io.trino.sql.ir.Expression;
@@ -40,18 +43,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Predicate;
 import java.util.function.Supplier;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createInSetDynamicFilterEvaluator;
 import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.boundsAware;
 import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.boundsAwareEvaluators;
 import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.rejectsPage;
+import static io.trino.sql.planner.DomainTranslator.equalToItself;
 import static java.util.Objects.requireNonNull;
 
 public final class DynamicPageFilter
@@ -61,6 +67,7 @@ public final class DynamicPageFilter
 
     private final Session session;
     private final IrExpressionOptimizer irExpressionOptimizer;
+    private final TypeOperators typeOperators;
     private final DomainTranslator domainTranslator;
     private final Map<ColumnHandle, Symbol> columnHandles;
     private final Map<Symbol, Integer> sourceLayout;
@@ -87,6 +94,7 @@ public final class DynamicPageFilter
     {
         this.session = requireNonNull(session, "session is null");
         this.irExpressionOptimizer = plannerContext.getExpressionOptimizer();
+        this.typeOperators = plannerContext.getTypeOperators();
         this.domainTranslator = new DomainTranslator(plannerContext.getMetadata());
         this.columnHandles = columnHandles.entrySet()
                 .stream()
@@ -151,7 +159,7 @@ public final class DynamicPageFilter
                         evaluator = inSetEvaluator;
                     }
                     else {
-                        domain = rangeTermCount(collapsed) > MAX_RANGE_TERMS ? collapsed.simplify(1) : collapsed;
+                        domain = openBoundsUnequalToThemselves(rangeTermCount(collapsed) > MAX_RANGE_TERMS ? collapsed.simplify(1) : collapsed);
                         Expression expression = domainTranslator.toPredicate(getCharVarcharCoercion(session), domain, symbol.toSymbolReference());
                         // Run the expression derived from TupleDomain through IR optimizer to simplify predicates. E.g. SimplifyContinuousInValues
                         expression = irExpressionOptimizer.process(expression, session, symbolAllocator, ImmutableMap.of()).orElse(expression);
@@ -170,6 +178,24 @@ public final class DynamicPageFilter
             }
             return new DynamicFilterEvaluator(filterEvaluators, selectivityThreshold);
         };
+    }
+
+    // An upper bound holding a nested null or NaN does not equal itself, so comparing with it can be null or false for a value the join keeps
+    private Domain openBoundsUnequalToThemselves(Domain domain)
+    {
+        Type type = domain.getType();
+        if (!isStructural(type) || !(domain.getValues() instanceof SortedRangeSet values) || values.isDiscreteSet()) {
+            return domain;
+        }
+        Predicate<Object> isEqualToItself = equalToItself(typeOperators, type);
+        for (Range range : values.getOrderedRanges()) {
+            // A single value is tested with =, which the join cannot satisfy for a value unequal to itself either
+            if (!range.isSingleValue() && !range.isHighUnbounded() && !isEqualToItself.test(range.getHighBoundedValue())) {
+                // Ranges are ordered, so the open side covers every later range
+                return domain.union(Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(type, range.getHighBoundedValue())), false));
+            }
+        }
+        return domain;
     }
 
     // Single values share one in-list, while every other range is its own OR term
