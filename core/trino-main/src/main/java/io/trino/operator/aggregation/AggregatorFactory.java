@@ -84,7 +84,7 @@ public class AggregatorFactory
         return step.isOutputPartial() ? intermediateType : finalType;
     }
 
-    public Aggregator createAggregator(AggregationMetrics metrics)
+    public Aggregator createAggregator()
     {
         Supplier<Accumulator> accumulatorSupplier;
         if (step.isInputRaw()) {
@@ -93,7 +93,7 @@ public class AggregatorFactory
         else {
             accumulatorSupplier = () -> accumulatorFactory.createIntermediateAccumulator(lambdaProviders);
         }
-        return new Aggregator(accumulatorSupplier, step, intermediateType, finalType, inputChannels, maskChannel, accumulatorFactory.createAggregationMaskBuilder(), metrics);
+        return new Aggregator(accumulatorSupplier, step, intermediateType, finalType, inputChannels, maskChannel, accumulatorFactory.createAggregationMaskBuilder());
     }
 
     public GroupedAggregator createGroupedAggregator(AggregationMetrics metrics)

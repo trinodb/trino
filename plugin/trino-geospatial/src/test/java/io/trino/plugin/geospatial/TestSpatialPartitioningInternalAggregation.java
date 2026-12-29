@@ -185,7 +185,7 @@ public class TestSpatialPartitioningInternalAggregation
         assertThat(groupedAggregator.getEstimatedSize()).isEqualTo(groupedEmptySize + 7 * rectangleSize);
 
         // the global state is charged one extent and three samples
-        Aggregator aggregator = aggregatorFactory.createAggregator(new AggregationMetrics());
+        Aggregator aggregator = aggregatorFactory.createAggregator();
         long emptySize = aggregator.getEstimatedSize();
         aggregator.processPage(geometryPage(ImmutableList.of(point(0, 0), point(1, 1), point(2, 2)), 2));
         assertThat(aggregator.getEstimatedSize()).isEqualTo(emptySize + 4 * rectangleSize);
@@ -194,7 +194,7 @@ public class TestSpatialPartitioningInternalAggregation
     private String aggregate(TestingAggregationFunction function, List<? extends Geometry> geometries, int partitionCount)
     {
         AggregatorFactory aggregatorFactory = function.createAggregatorFactory(SINGLE, Ints.asList(0, 1), OptionalInt.empty());
-        Aggregator aggregator = aggregatorFactory.createAggregator(new AggregationMetrics());
+        Aggregator aggregator = aggregatorFactory.createAggregator();
         aggregator.processPage(geometryPage(geometries, partitionCount));
         return (String) BlockAssertions.getOnlyValue(function.getFinalType(), getFinalBlock(function.getFinalType(), aggregator));
     }

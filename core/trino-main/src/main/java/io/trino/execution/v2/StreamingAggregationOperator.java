@@ -272,15 +272,18 @@ public final class StreamingAggregationOperator
         }
         if (aggregators == null) {
             aggregators = aggregatorFactories.stream()
-                    .map(factory -> factory.createAggregator(metrics))
+                    .map(AggregatorFactory::createAggregator)
                     .collect(toImmutableList());
         }
         Page region = (startPosition == 0 && endPosition == page.getPositionCount())
                 ? page
                 : page.getRegion(startPosition, endPosition - startPosition);
+        // TODO: read the clock once per page, without counting the time in downstream operators and memory waits
+        long start = System.nanoTime();
         for (Aggregator aggregator : aggregators) {
             aggregator.processPage(region);
         }
+        metrics.recordAccumulatorUpdateTimeSince(start);
     }
 
     private boolean finishCurrentGroup(OperatorOutput output)

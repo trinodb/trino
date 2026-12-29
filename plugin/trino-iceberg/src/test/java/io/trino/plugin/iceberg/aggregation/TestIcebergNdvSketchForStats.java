@@ -16,7 +16,6 @@ package io.trino.plugin.iceberg.aggregation;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slices;
 import io.trino.metadata.TestingFunctionResolution;
-import io.trino.operator.AggregationMetrics;
 import io.trino.operator.aggregation.Aggregator;
 import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.plugin.iceberg.IcebergPlugin;
@@ -253,10 +252,10 @@ final class TestIcebergNdvSketchForStats
 
         TestingAggregationFunction function = FUNCTION_RESOLUTION.getAggregateFunction(IcebergHllSketchForStats.NAME, fromTypes(BIGINT));
         Aggregator finalAggregator = function.createAggregatorFactory(FINAL, ImmutableList.of(0), OptionalInt.empty())
-                .createAggregator(new AggregationMetrics());
+                .createAggregator();
         for (ValueBlock block : ImmutableList.of(first, second)) {
             Aggregator partialAggregator = function.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty())
-                    .createAggregator(new AggregationMetrics());
+                    .createAggregator();
             partialAggregator.processPage(new Page(block));
             BlockBuilder intermediate = function.getIntermediateType().createBlockBuilder(null, 1);
             partialAggregator.evaluate(intermediate);
@@ -346,7 +345,7 @@ final class TestIcebergNdvSketchForStats
         // resolve the function like the engine does, as there is an input function per type
         Aggregator aggregator = FUNCTION_RESOLUTION.getAggregateFunction(functionName, fromTypes(type))
                 .createAggregatorFactory(SINGLE, ImmutableList.of(0), OptionalInt.empty())
-                .createAggregator(new AggregationMetrics());
+                .createAggregator();
         aggregator.processPage(new Page(block));
         BlockBuilder output = VARBINARY.createBlockBuilder(null, 1);
         aggregator.evaluate(output);

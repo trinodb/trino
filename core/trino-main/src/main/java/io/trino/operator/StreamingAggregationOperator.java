@@ -206,7 +206,7 @@ public class StreamingAggregationOperator
             this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
 
             this.aggregates = requireNonNull(aggregatorFactories, "aggregatorFactories is null").stream()
-                    .map(factory -> factory.createAggregator(aggregationMetrics))
+                    .map(AggregatorFactory::createAggregator)
                     .collect(toImmutableList());
             this.pageBuilder = new PageBuilder(toTypes(groupByTypes, aggregates));
             requireNonNull(joinCompiler, "joinCompiler is null");
@@ -333,7 +333,7 @@ public class StreamingAggregationOperator
         {
             Page region = page.getRegion(startPosition, endPosition - startPosition + 1);
             for (Aggregator aggregator : aggregates) {
-                aggregator.processPageUntimed(region);
+                aggregator.processPage(region);
             }
         }
 

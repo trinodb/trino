@@ -80,7 +80,7 @@ public final class GlobalAggregationOperator
     {
         if (aggregators == null) {
             aggregators = factories.stream()
-                    .map(factory -> factory.createAggregator(metrics))
+                    .map(AggregatorFactory::createAggregator)
                     .collect(toImmutableList());
             reserveMemory();
         }
@@ -117,9 +117,11 @@ public final class GlobalAggregationOperator
                 page = input.project(inputs).retainFinal(bytes -> state.reserve(saturatedAdd(live, bytes))).page();
             }
         }
+        long start = System.nanoTime();
         for (Aggregator aggregator : aggregators) {
             aggregator.processPage(page);
         }
+        metrics.recordAccumulatorUpdateTimeSince(start);
         reserveMemory();
         return true;
     }

@@ -24,6 +24,7 @@ import io.trino.operator.PagesIndex;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
@@ -364,6 +365,7 @@ final class TestV2StreamingAggregationOperator
         }
         V2DriverHarness.closeLeaseAfterRelease(context);
         assertThat(driver.getOperatorStats().getFirst().getPeakUserMemoryReservation().toBytes()).isGreaterThan(openGroup);
+        assertThat(((DurationTiming) driver.getOperatorStats().getFirst().getMetrics().getMetrics().get("Accumulator update CPU time")).getDuration()).isPositive();
     }
 
     private List<Page> compareWithStock(

@@ -58,8 +58,7 @@ final class WriteStatistics
         allocation = memory.allocate(WriteStatistics.class.getSimpleName());
         grouped = !groupingChannels.isEmpty();
         if (!grouped) {
-            AggregationMetrics metrics = new AggregationMetrics();
-            aggregators = mappedCopy(factories, factory -> factory.createAggregator(metrics));
+            aggregators = mappedCopy(factories, AggregatorFactory::createAggregator);
             return;
         }
         // Without a memory bound, a partial step never flushes early. The builder may

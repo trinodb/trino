@@ -23,7 +23,6 @@ import io.trino.ExceededMemoryLimitException;
 import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.executor.scheduler.FairScheduler;
 import io.trino.metadata.TestingFunctionResolution;
-import io.trino.operator.AggregationMetrics;
 import io.trino.operator.AggregationOperator.AggregationOperatorFactory;
 import io.trino.operator.DriverContext;
 import io.trino.operator.FlatHashStrategyCompiler;
@@ -33,6 +32,7 @@ import io.trino.operator.aggregation.Aggregator;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.operator.exchange.LocalExchange;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.spi.Page;
 import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Bitmap;
@@ -643,7 +643,7 @@ final class TestV2GlobalAggregationOperator
         Page smallBatch = nullableDecimalPage(columns, 128);
         Page largeBatch = nullableDecimalPage(columns, 2048);
 
-        List<Aggregator> reference = factories.stream().map(factory -> factory.createAggregator(new AggregationMetrics())).collect(toImmutableList());
+        List<Aggregator> reference = factories.stream().map(AggregatorFactory::createAggregator).collect(toImmutableList());
         long initialState = reference.stream().mapToLong(Aggregator::getEstimatedSize).sum();
         reference.forEach(aggregator -> aggregator.processPage(smallBatch));
         long afterSmall = reference.stream().mapToLong(Aggregator::getEstimatedSize).sum();
@@ -665,6 +665,7 @@ final class TestV2GlobalAggregationOperator
             Driver.run(driver, new DirectControl(), source, ImmutableList.of(GlobalAggregationOperator.createOperatorFactory(1, ID, factories, false)), sink, Optional.empty(), () -> {});
         }
         assertThat(observedCharges).containsExactly(afterSmall, afterLarge);
+        assertThat(((DurationTiming) driver.getOperatorStats().get(1).getMetrics().getMetrics().get("Accumulator update CPU time")).getDuration()).isPositive();
         assertThat(driver.getMemoryUsage()).isZero();
         assertThat(results).hasSize(1);
 
@@ -870,7 +871,7 @@ final class TestV2GlobalAggregationOperator
     private static long stateBytes(List<AggregatorFactory> functions)
     {
         return functions.stream()
-                .mapToLong(factory -> factory.createAggregator(new AggregationMetrics()).getEstimatedSize())
+                .mapToLong(factory -> factory.createAggregator().getEstimatedSize())
                 .sum();
     }
 
