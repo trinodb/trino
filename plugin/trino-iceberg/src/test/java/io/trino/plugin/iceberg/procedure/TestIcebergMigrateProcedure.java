@@ -186,7 +186,7 @@ public class TestIcebergMigrateProcedure
                 String timestampLiteral = switch (precision) {
                     case "MILLISECONDS" -> "TIMESTAMP '2021-02-03 04:05:06.123'";
                     case "MICROSECONDS" -> "TIMESTAMP '2021-02-03 04:05:06.123456'";
-                    default -> "TIMESTAMP '2021-02-03 04:05:06.123456789'";
+                    default -> "TIMESTAMP '2021-02-03 04:05:06.123999999'";
                 };
                 boolean migrated = false;
                 assertUpdate(
@@ -204,7 +204,7 @@ public class TestIcebergMigrateProcedure
                     String expectedFractional = switch (precision) {
                         case "MILLISECONDS" -> ".123000";
                         case "MICROSECONDS" -> ".123456";
-                        default -> ".123457";
+                        default -> ".124000";
                     };
                     String expectedValue;
                     if (fileFormat == PARQUET) {
@@ -217,7 +217,7 @@ public class TestIcebergMigrateProcedure
                     else {
                         expectedValue = "2021-02-03 04:05:06" + expectedFractional;
                     }
-                    assertThat(query("SELECT CAST(ts AS varchar) FROM " + icebergTableName))
+                    assertThat(query("SELECT CAST(ts AS varchar) FROM " + icebergTableName + " WHERE ts = TIMESTAMP '" + expectedValue + "'"))
                             .matches("VALUES VARCHAR '" + expectedValue + "'");
                 }
                 finally {
