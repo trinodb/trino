@@ -62,6 +62,7 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
 import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.type.CharVarcharCoercion;
 import jakarta.annotation.Nullable;
 
@@ -73,7 +74,6 @@ import java.util.Optional;
 import java.util.function.BiFunction;
 
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.BytecodeExpressions.constantFalse;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
 import static io.airlift.classfile.BytecodeExpressions.constantNull;
@@ -91,10 +91,13 @@ import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.ir.IrUtils.collectFieldPath;
 import static io.trino.sql.ir.IrUtils.extractPredicates;
 import static io.trino.sql.ir.IrUtils.stripReinterpret;
+import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.CompilerUtils.accessibleType;
 import static io.trino.util.CompilerUtils.toJavaIdentifierString;
 import static java.util.Objects.requireNonNull;
+import static java.util.stream.Collectors.counting;
+import static java.util.stream.Collectors.groupingBy;
 
 /**
  * Compiles Trino IR {@link Expression}s into {@code io.airlift.classfile} {@link BytecodeExpression}s.
@@ -597,18 +600,28 @@ public final class ExpressionBytecodeCompiler
                 return lookup.get();
             }
 
-            // Rewrite Match into Let(operand, Case(whenClauses, defaultValue)):
-            // single evaluation of operand, proper SQL three-valued logic on null predicates,
-            // and collision-free operand naming across nested Match expressions.
-            Symbol operand = new Symbol(node.operand().type(), "$$MATCH_OPERAND$$" + context.lets().size());
-            Reference operandReference = operand.toSymbolReference();
-            List<WhenClause> whenClauses = node.clauses().stream()
-                    .map(clause -> new WhenClause(inlineMatchPredicate(clause, operandReference), clause.result()))
-                    .collect(toImmutableList());
-            return process(new Let(operand, node.operand(), new Case(whenClauses, node.defaultValue())), context);
+            return process(rewriteMatch(node, context.lets().size()), context);
         }
 
-        private Expression inlineMatchPredicate(MatchClause clause, Reference operand)
+        /// Rewrites a [Match] into `Let(operand, Case(whenClauses, defaultValue))`: single evaluation
+        /// of the operand, proper SQL three-valued logic on null predicates, and collision-free
+        /// synthetic naming across nested Match expressions, keyed by the number of enclosing lets.
+        @VisibleForTesting
+        static Expression rewriteMatch(Match match, int letCount)
+        {
+            Symbol operand = new Symbol(match.operand().type(), "$$MATCH_OPERAND$$" + letCount);
+            Reference operandReference = operand.toSymbolReference();
+            List<MatchClause> clauses = match.clauses();
+            ImmutableList.Builder<WhenClause> whenClauses = ImmutableList.builderWithExpectedSize(clauses.size());
+            for (int index = 0; index < clauses.size(); index++) {
+                MatchClause clause = clauses.get(index);
+                String bindPrefix = "$$MATCH_BIND$$" + letCount + "_" + index + "_";
+                whenClauses.add(new WhenClause(inlineMatchPredicate(clause, operandReference, bindPrefix), clause.result()));
+            }
+            return new Let(operand, match.operand(), new Case(whenClauses.build(), match.defaultValue()));
+        }
+
+        private static Expression inlineMatchPredicate(MatchClause clause, Reference operand, String bindPrefix)
         {
             Lambda lambda = clause.lambda();
             Bind bind = clause.bind();
@@ -619,11 +632,26 @@ public final class ExpressionBytecodeCompiler
 
             Map<String, Expression> substitutions = new HashMap<>();
             substitutions.put(arguments.getLast().name(), operand);
+            // A non-deterministic captured value that the body uses more than once is bound to a Let
+            // around this clause's predicate, so every use sees the same draw. Every other value is
+            // substituted directly: a deterministic or single-use value keeps the fragment's own
+            // short-circuit, so it is never evaluated where the fragment would not reach it.
+            Map<String, Long> useCounts = SymbolsExtractor.extractAll(lambda.body()).stream()
+                    .collect(groupingBy(Symbol::name, counting()));
+            List<Integer> boundIndexes = new ArrayList<>();
             for (int index = 0; index < captureCount; index++) {
-                substitutions.put(arguments.get(index).name(), bind.values().get(index));
+                Expression value = bind.values().get(index);
+                String name = arguments.get(index).name();
+                if (isDeterministic(value) || useCounts.getOrDefault(name, 0L) <= 1) {
+                    substitutions.put(name, value);
+                }
+                else {
+                    substitutions.put(name, new Reference(value.type(), bindPrefix + index));
+                    boundIndexes.add(index);
+                }
             }
 
-            return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
+            Expression predicate = ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
             {
                 @Override
                 public Expression rewriteReference(Reference node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
@@ -641,6 +669,11 @@ public final class ExpressionBytecodeCompiler
                     return null;
                 }
             }, lambda.body());
+            for (int index : boundIndexes.reversed()) {
+                Expression value = bind.values().get(index);
+                predicate = new Let(new Symbol(value.type(), bindPrefix + index), value, predicate);
+            }
+            return predicate;
         }
 
         @Override

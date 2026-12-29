@@ -614,6 +614,39 @@ public class TestExtendedCase
     }
 
     @Test
+    public void testSingleBoundValueEvaluation()
+    {
+        // A value that a WHEN fragment compares the operand against is also evaluated once per
+        // row. Each draw of r is 0 or 2, so `1 BETWEEN r AND r` never holds for a single draw;
+        // evaluating r separately for each bound would match every row that draws 0 and then 2.
+        assertThat(assertions.query(
+                """
+                SELECT count(*)
+                FROM (
+                    SELECT CASE x
+                                WHEN BETWEEN r AND r THEN 1
+                                ELSE 0
+                           END AS matched
+                    FROM (SELECT 1 AS x, 2 * random(2) AS r FROM unnest(sequence(1, 10000)) AS t(s)))
+                WHERE matched = 1
+                """))
+                .matches("VALUES BIGINT '0'");
+    }
+
+    @Test
+    public void testBoundValueKeepsShortCircuit()
+    {
+        // A bound value is evaluated only where the fragment reaches it. For x = 1 the lower bound
+        // already fails, so the upper bound 100 / 0 is never computed and cannot raise division by zero.
+        assertThat(assertions.query(
+                """
+                SELECT CASE x WHEN BETWEEN 10 AND z THEN 1 ELSE 0 END
+                FROM (SELECT x, 100 / y AS z FROM unnest(ARRAY[1, 20], ARRAY[0, 2]) t(x, y))
+                """))
+                .matches("VALUES 0, 1");
+    }
+
+    @Test
     public void testRejectsInSearchedCase()
     {
         // Searched CASE has no implicit LHS for a predicate fragment to attach to, so the
