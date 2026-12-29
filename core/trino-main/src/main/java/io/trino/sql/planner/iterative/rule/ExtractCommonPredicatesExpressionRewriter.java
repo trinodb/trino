@@ -18,26 +18,28 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
+import io.trino.sql.ir.ExpressionSet;
 import io.trino.sql.ir.ExpressionTreeRewriter;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.planner.DeterminismEvaluator;
 
 import java.util.Collection;
-import java.util.LinkedHashSet;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.sql.ir.IrUtils.combinePredicates;
 import static io.trino.sql.ir.IrUtils.extractPredicates;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
-import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static java.util.stream.Collectors.toList;
 
 public final class ExtractCommonPredicatesExpressionRewriter
 {
+    // Below this threshold, linear scan avoids allocating and hashing a per-branch HashSet.
+    private static final int LINEAR_INTERSECTION_THRESHOLD = 4;
+
     public static Expression extractCommonPredicates(Expression expression)
     {
         return ExpressionTreeRewriter.rewriteWith(new Visitor(), expression, NodeContext.ROOT_NODE);
@@ -48,6 +50,8 @@ public final class ExtractCommonPredicatesExpressionRewriter
     private static class Visitor
             extends ExpressionRewriter<NodeContext>
     {
+        private final DeterminismEvaluator determinismEvaluator = DeterminismEvaluator.caching();
+
         @Override
         protected Expression rewriteExpression(Expression node, NodeContext context, ExpressionTreeRewriter<NodeContext> treeRewriter)
         {
@@ -61,11 +65,32 @@ public final class ExtractCommonPredicatesExpressionRewriter
         @Override
         public Expression rewriteLogical(Logical node, NodeContext context, ExpressionTreeRewriter<NodeContext> treeRewriter)
         {
-            Expression expression = combinePredicates(
-                    node.operator(),
-                    extractPredicates(node.operator(), node).stream()
-                            .map(subExpression -> treeRewriter.rewrite(subExpression, NodeContext.NOT_ROOT_NODE))
-                            .collect(toImmutableList()));
+            List<Expression> extracted = extractPredicates(node);
+            ImmutableList.Builder<Expression> rewrittenBuilder = null;
+            for (int i = 0; i < extracted.size(); i++) {
+                Expression subExpression = extracted.get(i);
+                Expression rewritten = treeRewriter.rewrite(subExpression, NodeContext.NOT_ROOT_NODE);
+                if (rewritten != subExpression) {
+                    if (rewrittenBuilder == null) {
+                        rewrittenBuilder = ImmutableList.builderWithExpectedSize(extracted.size());
+                        for (int j = 0; j < i; j++) {
+                            rewrittenBuilder.add(extracted.get(j));
+                        }
+                    }
+                    rewrittenBuilder.add(rewritten);
+                }
+                else if (rewrittenBuilder != null) {
+                    rewrittenBuilder.add(subExpression);
+                }
+            }
+            List<Expression> rewrittenTerms = rewrittenBuilder != null ? rewrittenBuilder.build() : extracted;
+            Expression expression = combinePredicates(node.operator(), rewrittenTerms, determinismEvaluator::evaluate);
+            // Keep the original instance when nothing changed so ExpressionTreeRewriter sees no change.
+            if (expression instanceof Logical combined
+                    && combined.operator() == node.operator()
+                    && sameElementsByIdentity(node.terms(), combined.terms())) {
+                expression = node;
+            }
 
             if (!(expression instanceof Logical logical)) {
                 return expression;
@@ -90,15 +115,10 @@ public final class ExtractCommonPredicatesExpressionRewriter
         private Expression extractCommonPredicates(Logical node)
         {
             List<List<Expression>> subPredicates = getSubPredicates(node);
-
-            Set<Expression> mutableCommonPredicates = new LinkedHashSet<>();
-            if (!subPredicates.isEmpty()) {
-                mutableCommonPredicates.addAll(filterDeterministicPredicates(subPredicates.getFirst()));
-                for (int index = 1; index < subPredicates.size() && !mutableCommonPredicates.isEmpty(); index++) {
-                    mutableCommonPredicates.retainAll(filterDeterministicPredicates(subPredicates.get(index)));
-                }
+            Set<Expression> commonPredicates = findCommonDeterministicPredicates(subPredicates);
+            if (commonPredicates.isEmpty()) {
+                return node;
             }
-            Set<Expression> commonPredicates = ImmutableSet.copyOf(mutableCommonPredicates);
 
             List<List<Expression>> uncorrelatedSubPredicates = subPredicates.stream()
                     .map(predicateList -> removeAll(predicateList, commonPredicates))
@@ -107,22 +127,118 @@ public final class ExtractCommonPredicatesExpressionRewriter
             Logical.Operator flippedOperator = node.operator().flip();
 
             List<Expression> uncorrelatedPredicates = uncorrelatedSubPredicates.stream()
-                    .map(predicate -> combinePredicates(flippedOperator, predicate))
+                    .map(predicate -> combinePredicates(flippedOperator, predicate, determinismEvaluator::evaluate))
                     .collect(toImmutableList());
-            Expression combinedUncorrelatedPredicates = combinePredicates(node.operator(), uncorrelatedPredicates);
+            Expression combinedUncorrelatedPredicates = combinePredicates(node.operator(), uncorrelatedPredicates, determinismEvaluator::evaluate);
 
-            return combinePredicates(flippedOperator, ImmutableList.<Expression>builder()
-                    .addAll(commonPredicates)
-                    .add(combinedUncorrelatedPredicates)
-                    .build());
+            return combinePredicates(
+                    flippedOperator,
+                    ImmutableList.<Expression>builder()
+                            .addAll(commonPredicates)
+                            .add(combinedUncorrelatedPredicates)
+                            .build(),
+                    determinismEvaluator::evaluate);
+        }
+
+        private Set<Expression> findCommonDeterministicPredicates(List<List<Expression>> subPredicates)
+        {
+            if (subPredicates.isEmpty()) {
+                return ImmutableSet.of();
+            }
+
+            int minIndex = 0;
+            int minSize = subPredicates.getFirst().size();
+            for (int i = 1; i < subPredicates.size(); i++) {
+                int size = subPredicates.get(i).size();
+                if (size < minSize) {
+                    minSize = size;
+                    minIndex = i;
+                }
+            }
+
+            if (minSize == 0) {
+                return ImmutableSet.of();
+            }
+
+            if (minSize == 1) {
+                Expression candidate = subPredicates.get(minIndex).getFirst();
+                for (int i = 0; i < subPredicates.size(); i++) {
+                    if (i != minIndex && !subPredicates.get(i).contains(candidate)) {
+                        return ImmutableSet.of();
+                    }
+                }
+                return determinismEvaluator.evaluate(candidate) ? ImmutableSet.of(candidate) : ImmutableSet.of();
+            }
+
+            ExpressionSet candidates = ExpressionSet.ordered(subPredicates.get(minIndex));
+
+            for (int i = 0; i < subPredicates.size() && !candidates.isEmpty(); i++) {
+                if (i == minIndex) {
+                    continue;
+                }
+                List<Expression> branch = subPredicates.get(i);
+                if (candidates.size() <= LINEAR_INTERSECTION_THRESHOLD) {
+                    candidates.removeIf(candidate -> !branch.contains(candidate));
+                }
+                else {
+                    Set<Expression> branchSet = new HashSet<>();
+                    for (Expression predicate : branch) {
+                        if (candidates.containsClass(predicate)) {
+                            branchSet.add(predicate);
+                        }
+                    }
+                    candidates.retainAll(branchSet);
+                }
+            }
+
+            if (candidates.isEmpty()) {
+                return ImmutableSet.of();
+            }
+
+            candidates.removeIf(predicate -> !determinismEvaluator.evaluate(predicate));
+            if (candidates.isEmpty()) {
+                return ImmutableSet.of();
+            }
+
+            if (minIndex == 0) {
+                return candidates.toImmutableSet();
+            }
+
+            ImmutableSet.Builder<Expression> ordered = ImmutableSet.builderWithExpectedSize(candidates.size());
+            for (Expression predicate : subPredicates.getFirst()) {
+                if (candidates.contains(predicate)) {
+                    ordered.add(predicate);
+                }
+            }
+            return ordered.build();
         }
 
         private static List<List<Expression>> getSubPredicates(Logical expression)
         {
-            return extractPredicates(expression.operator(), expression).stream()
-                    .map(predicate -> predicate instanceof Logical logical ?
-                            extractPredicates(logical) : ImmutableList.of(predicate))
-                    .collect(toImmutableList());
+            List<Expression> terms = extractPredicates(expression);
+            ImmutableList.Builder<List<Expression>> result = ImmutableList.builderWithExpectedSize(terms.size());
+            for (Expression predicate : terms) {
+                if (predicate instanceof Logical logical) {
+                    result.add(extractPredicates(logical));
+                }
+                else {
+                    result.add(ImmutableList.of(predicate));
+                }
+            }
+            return result.build();
+        }
+
+        private static boolean sameElementsByIdentity(List<Expression> left, List<Expression> right)
+        {
+            if (left.size() != right.size()) {
+                return false;
+            }
+            for (int i = 0; i < left.size(); i++) {
+                if (left.get(i) != right.get(i)) {
+                    return false;
+                }
+            }
+            return true;
         }
 
         /**
@@ -136,7 +252,7 @@ public final class ExtractCommonPredicatesExpressionRewriter
          */
         private Expression distributeIfPossible(Logical expression)
         {
-            if (!isDeterministic(expression)) {
+            if (!determinismEvaluator.evaluate(expression)) {
                 // Do not distribute boolean expressions if there are any non-deterministic elements
                 // TODO: This can be optimized further if non-deterministic elements are not repeated
                 return expression;
@@ -173,15 +289,9 @@ public final class ExtractCommonPredicatesExpressionRewriter
             return combinePredicates(
                     expression.operator().flip(),
                     crossProduct.stream()
-                            .map(expressions -> combinePredicates(expression.operator(), expressions))
-                            .collect(toImmutableList()));
-        }
-
-        private Set<Expression> filterDeterministicPredicates(List<Expression> predicates)
-        {
-            return predicates.stream()
-                    .filter(DeterminismEvaluator::isDeterministic)
-                    .collect(toImmutableSet());
+                            .map(expressions -> combinePredicates(expression.operator(), expressions, determinismEvaluator::evaluate))
+                            .collect(toImmutableList()),
+                    determinismEvaluator::evaluate);
         }
 
         private static <T> List<T> removeAll(Collection<T> collection, Collection<T> elementsToRemove)
