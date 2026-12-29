@@ -1102,6 +1102,10 @@ public class TestNumberOperators
         assertThat(assertions.operator(DIVIDE, "NUMBER '1e300'", "NUMBER '3'"))
                 .isEqualTo(number("3." + "3".repeat(199) + "E+299"));
 
+        // the exact quotient continues with 46, rounded once to 200 digits
+        assertThat(assertions.operator(DIVIDE, "NUMBER '5e-10'", "NUMBER '13e-198'"))
+                .isEqualTo(number("384615".repeat(33) + "38E-12"));
+
         assertThat(assertions.operator(DIVIDE, "NUMBER '1'", "NUMBER '999999999999999999'"))
                 .isEqualTo(number("1E-18"));
 
