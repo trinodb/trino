@@ -1027,6 +1027,50 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    void testCheckpointAfterDropColumn()
+    {
+        try (TestTable table = newTrinoTable("test_checkpoint_after_drop_column", "(a int, b int, c int, n int) WITH (column_mapping_mode = 'name', checkpoint_interval = 2)")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 10, 100, NULL)", 1);
+
+            // statistics of the dropped column are in the JSON log
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN a");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (NULL, 200, NULL)", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000003.checkpoint.parquet")).exists();
+
+            // statistics of the dropped column are in the previous checkpoint, and the new column with the same name has another type
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN b");
+            assertUpdate("ALTER TABLE " + table.getName() + " ADD COLUMN b varchar");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (300, NULL, 'x'), (NULL, NULL, 'y')", 2);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000006.checkpoint.parquet")).exists();
+
+            // statistics of the remaining columns are preserved
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "')");
+            assertThat(query("TABLE " + table.getName()))
+                    .skippingTypesCheck()
+                    .matches("VALUES (100, NULL, NULL), (200, NULL, NULL), (300, NULL, 'x'), (NULL, NULL, 'y')");
+            assertQuery(
+                    "SHOW STATS FOR " + table.getName(),
+                    "VALUES ('c', null, 3.0, 0.25, null, 100, 300), ('n', 0.0, 0.0, 1.0, null, null, null), ('b', 2.0, 2.0, 0.1, null, null, null), (null, null, null, null, 4.0, null, null)");
+        }
+    }
+
+    @Test
+    void testCheckpointAfterDropColumnWithoutRemainingMinMaxColumns()
+    {
+        try (TestTable table = newTrinoTable("test_checkpoint_no_min_max", "(a int, b boolean) WITH (column_mapping_mode = 'name', checkpoint_interval = 2)")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, true)", 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, false)", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000002.checkpoint.parquet")).exists();
+
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN a");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES true", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000004.checkpoint.parquet")).exists();
+        }
+    }
+
+    @Test
     void testWriteCheckpointOnSchemaChange()
     {
         try (TestTable table = newTrinoTable("test_write_checkpoint_on_schema_change", "(x int) WITH (checkpoint_interval = 2)")) {

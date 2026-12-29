@@ -35,8 +35,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.collect.Maps.filterKeys;
 import static com.google.common.math.LongMath.divide;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -93,6 +95,23 @@ public class DeltaLakeJsonFileStatistics
         this.maxValues = maxValues.map(maxValuesMap -> toCanonicalNameKeyedMap(maxValuesMap, canonicalColumnNames));
         this.nullCount = nullCount.map(nullCountMap -> toCanonicalNameKeyedMap(nullCountMap, canonicalColumnNames));
         this.tightBounds = requireNonNull(tightBounds, "tightBounds is null");
+    }
+
+    private DeltaLakeJsonFileStatistics(DeltaLakeJsonFileStatistics statistics, Set<CanonicalColumnName> columns)
+    {
+        this.numRecords = statistics.numRecords;
+        this.minValues = statistics.minValues.map(values -> filterKeys(values, columns::contains));
+        this.maxValues = statistics.maxValues.map(values -> filterKeys(values, columns::contains));
+        this.nullCount = statistics.nullCount.map(values -> filterKeys(values, columns::contains));
+        this.tightBounds = statistics.tightBounds;
+    }
+
+    /**
+     * Leaves out the statistics of all other columns, such as columns dropped after the file was written.
+     */
+    public DeltaLakeJsonFileStatistics retainColumns(Set<CanonicalColumnName> columns)
+    {
+        return new DeltaLakeJsonFileStatistics(this, columns);
     }
 
     @JsonProperty

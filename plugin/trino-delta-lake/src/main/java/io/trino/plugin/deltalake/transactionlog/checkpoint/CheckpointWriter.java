@@ -24,6 +24,7 @@ import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.DeltaLakeColumnMetadata;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
+import io.trino.plugin.deltalake.transactionlog.CanonicalColumnName;
 import io.trino.plugin.deltalake.transactionlog.DeletionVectorEntry;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
@@ -53,12 +54,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.convertParquetToJsonStatistics;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.jsonValueToTrinoValue;
@@ -135,6 +138,7 @@ public class CheckpointWriter
             implements Closeable
     {
         private final Map<String, Type> columnTypes;
+        private final Set<CanonicalColumnName> columnNames;
         private final boolean writeStatsAsJson;
         private final boolean writeStatsAsStruct;
         private final RowType txnEntryType;
@@ -154,6 +158,9 @@ public class CheckpointWriter
             requireNonNull(metadataEntry, "metadataEntry is null");
             requireNonNull(protocolEntry, "protocolEntry is null");
             this.columnTypes = getColumnTypeMapping(metadataEntry, protocolEntry);
+            this.columnNames = columnTypes.keySet().stream()
+                    .map(CanonicalColumnName::new)
+                    .collect(toImmutableSet());
 
             Map<String, String> configuration = metadataEntry.getConfiguration();
             this.writeStatsAsJson = Boolean.parseBoolean(configuration.getOrDefault(DELTA_CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY, "true"));
@@ -224,6 +231,7 @@ public class CheckpointWriter
                     addEntryType,
                     addFileEntry,
                     columnTypes,
+                    columnNames,
                     partitionColumns,
                     partitionValuesParsedFieldTypes,
                     writeStatsAsJson,
@@ -352,6 +360,7 @@ public class CheckpointWriter
             RowType entryType,
             AddFileEntry addFileEntry,
             Map<String, Type> columnTypes,
+            Set<CanonicalColumnName> columnNames,
             List<DeltaLakeColumnHandle> partitionColumns,
             List<RowType.Field> partitionValuesParsedFieldTypes,
             boolean writeStatsAsJson,
@@ -377,7 +386,7 @@ public class CheckpointWriter
             fieldId++;
 
             if (writeStatsAsJson) {
-                writeJsonStats(fieldBuilders.get(fieldId), entryType, addFileEntry, columnTypes, fieldId);
+                writeJsonStats(fieldBuilders.get(fieldId), entryType, addFileEntry, columnTypes, columnNames, fieldId);
                 fieldId++;
             }
 
@@ -400,18 +409,19 @@ public class CheckpointWriter
         appendNullOtherBlocks(pageBuilder, ADD_BLOCK_CHANNEL);
     }
 
-    private void writeJsonStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, Map<String, Type> columnTypes, int fieldId)
+    private void writeJsonStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, Map<String, Type> columnTypes, Set<CanonicalColumnName> columnNames, int fieldId)
     {
         String statsJson = null;
         if (addFileEntry.getStats().isPresent()) {
             DeltaLakeFileStatistics statistics = addFileEntry.getStats().get();
+            DeltaLakeJsonFileStatistics jsonFileStatistics;
             if (statistics instanceof DeltaLakeParquetFileStatistics parquetFileStatistics) {
-                DeltaLakeJsonFileStatistics jsonFileStatistics = convertParquetToJsonStatistics(columnTypes, parquetFileStatistics);
-                statsJson = getStatsString(jsonFileStatistics).orElse(null);
+                jsonFileStatistics = convertParquetToJsonStatistics(columnTypes, parquetFileStatistics);
             }
             else {
-                statsJson = addFileEntry.getStatsString().orElse(null);
+                jsonFileStatistics = ((DeltaLakeJsonFileStatistics) statistics).retainColumns(columnNames);
             }
+            statsJson = getStatsString(jsonFileStatistics).orElse(null);
         }
         writeString(entryBlockBuilder, entryType, fieldId, "stats", statsJson);
     }

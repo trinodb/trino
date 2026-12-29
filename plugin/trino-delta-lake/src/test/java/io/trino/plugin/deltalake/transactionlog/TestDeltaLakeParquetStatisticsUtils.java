@@ -48,6 +48,7 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatistic
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.toJsonValue;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.toJsonValueUpperBound;
 import static io.trino.spi.block.RowValueBuilder.buildRowValue;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -415,6 +416,19 @@ public class TestDeltaLakeParquetStatisticsUtils
         DeltaLakeJsonFileStatistics jsonStatistics = convertParquetToJsonStatistics(ImmutableMap.of("ts", TIMESTAMP_MICROS), statistics);
         assertThat(jsonStatistics.getMinValues()).contains(ImmutableMap.of("ts", "2024-01-15T10:30:00.123Z"));
         assertThat(jsonStatistics.getMaxValues()).contains(ImmutableMap.of("ts", "2024-01-15T10:30:00.124Z"));
+    }
+
+    @Test
+    public void testConvertParquetToJsonStatisticsIgnoresDroppedColumns()
+    {
+        RowType rowType = RowType.rowType(field("x", BIGINT));
+        SqlRow row = buildRowValue(rowType, fields -> BIGINT.writeLong(fields.get(0), 5));
+        Map<String, Object> values = ImmutableMap.of("id", 1L, "dropped", 2L, "dropped_row", row);
+        DeltaLakeParquetFileStatistics statistics = new DeltaLakeParquetFileStatistics(Optional.of(10L), Optional.of(values), Optional.of(values), Optional.of(values));
+
+        Optional<Map<String, Object>> expected = Optional.of(ImmutableMap.of("id", 1L));
+        assertThat(convertParquetToJsonStatistics(ImmutableMap.of("id", BIGINT), statistics))
+                .isEqualTo(new DeltaLakeJsonFileStatistics(Optional.of(10L), expected, expected, expected, Optional.empty()));
     }
 
     @Test

@@ -49,6 +49,8 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.File;
 import java.io.IOException;
@@ -73,6 +75,7 @@ import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_STATS;
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.convertParquetToJsonStatistics;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.serializeStatsAsJson;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.DELETION_VECTORS_FEATURE_NAME;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.addFileEntry;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTransactionLogEntry.metadataEntry;
@@ -94,6 +97,7 @@ import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.util.DateTimeUtils.parseDate;
 import static java.math.RoundingMode.HALF_UP;
 import static java.time.ZoneOffset.UTC;
+import static java.util.UUID.randomUUID;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestCheckpointWriter
@@ -734,6 +738,82 @@ public class TestCheckpointWriter
         assertThat(secondStatistics.getMinValues()).contains(expectedMinValues);
         assertThat(secondStatistics.getMaxValues()).contains(expectedMaxValues);
         assertThat(secondStatistics.getNullCount()).contains(expectedNullCount);
+    }
+
+    @ParameterizedTest(name = "writeStatsAsStruct={0}")
+    @ValueSource(booleans = {false, true})
+    void testCheckpointOmitsDroppedColumnStatistics(boolean writeStatsAsStruct, @TempDir Path directory)
+            throws IOException
+    {
+        String keptFields =
+                """
+                {"name": "id", "type": "integer", "nullable": true, "metadata": {}},
+                {"name": "row", "type": {"type": "struct", "fields": [{"name": "x", "type": "integer", "nullable": true, "metadata": {}}]}, "nullable": true, "metadata": {}}""";
+        String droppedFields =
+                """
+                {"name": "dropped", "type": "integer", "nullable": true, "metadata": {}},
+                {"name": "dropped_row", "type": {"type": "struct", "fields": [{"name": "x", "type": "integer", "nullable": true, "metadata": {}}]}, "nullable": true, "metadata": {}}""";
+        String schema = "{\"type\": \"struct\", \"fields\": [%s]}";
+        MetadataEntry previousMetadata = MetadataEntry.builder()
+                .setSchemaString(schema.formatted(droppedFields + "," + keptFields))
+                .setConfiguration(ImmutableMap.of())
+                .build();
+        ProtocolEntry protocolEntry = new ProtocolEntry(1, 2, Optional.empty(), Optional.empty());
+        AddFileEntry jsonStatisticsEntry = new AddFileEntry(
+                "file.parquet",
+                ImmutableMap.of(),
+                1000,
+                1001,
+                true,
+                Optional.of(
+                        """
+                        {
+                          "numRecords": 20,
+                          "minValues": {"dropped": 1, "dropped_row": {"x": 2}, "id": 3, "row": {"x": 4}},
+                          "maxValues": {"dropped": 5, "dropped_row": {"x": 6}, "id": 7, "row": {"x": 8}},
+                          "nullCount": {"dropped": 9, "dropped_row": {"x": 10}, "id": 11, "row": {"x": 12}},
+                          "tightBounds": false
+                        }"""),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+        CheckpointWriter writer = new CheckpointWriter(typeManager, checkpointSchemaManager, "test");
+        String previousCheckpoint = writeCheckpoint(
+                writer,
+                new CheckpointEntries(previousMetadata, protocolEntry, ImmutableSet.of(), ImmutableSet.of(jsonStatisticsEntry), ImmutableSet.of()),
+                directory.resolve("previous.checkpoint.parquet"));
+        AddFileEntry parquetStatisticsEntry = getOnlyElement(readCheckpoint(previousCheckpoint, previousMetadata, protocolEntry, true).addFileEntries());
+        assertThat(parquetStatisticsEntry.getStats().orElseThrow()).isInstanceOf(DeltaLakeParquetFileStatistics.class);
+
+        DeltaLakeJsonFileStatistics expected = DeltaLakeJsonFileStatistics.create(
+                """
+                {
+                  "numRecords": 20,
+                  "minValues": {"id": 3, "row": {"x": 4}},
+                  "maxValues": {"id": 7, "row": {"x": 8}},
+                  "nullCount": {"id": 11, "row": {"x": 12}},
+                  "tightBounds": false
+                }""");
+        // The checkpoint has either the stats_parsed column or the JSON stats column
+        MetadataEntry currentMetadata = MetadataEntry.builder()
+                .setSchemaString(schema.formatted(keptFields))
+                .setConfiguration(ImmutableMap.of(
+                        "delta.checkpoint.writeStatsAsJson", String.valueOf(!writeStatsAsStruct),
+                        "delta.checkpoint.writeStatsAsStruct", String.valueOf(writeStatsAsStruct)))
+                .build();
+        Map<String, Type> columnTypes = extractSchema(currentMetadata, protocolEntry, typeManager).stream()
+                .collect(toImmutableMap(DeltaLakeColumnMetadata::physicalName, DeltaLakeColumnMetadata::physicalColumnType));
+        for (AddFileEntry entry : ImmutableList.of(jsonStatisticsEntry, parquetStatisticsEntry)) {
+            String checkpoint = writeCheckpoint(
+                    writer,
+                    new CheckpointEntries(currentMetadata, protocolEntry, ImmutableSet.of(), ImmutableSet.of(entry), ImmutableSet.of()),
+                    directory.resolve(randomUUID() + ".checkpoint.parquet"));
+            DeltaLakeFileStatistics statistics = getOnlyElement(readCheckpoint(checkpoint, currentMetadata, protocolEntry, true).addFileEntries()).getStats().orElseThrow();
+            if (writeStatsAsStruct) {
+                statistics = convertParquetToJsonStatistics(columnTypes, (DeltaLakeParquetFileStatistics) statistics);
+            }
+            assertThat(DeltaLakeJsonFileStatistics.create(serializeStatsAsJson(statistics))).isEqualTo(expected);
+        }
     }
 
     @Test
