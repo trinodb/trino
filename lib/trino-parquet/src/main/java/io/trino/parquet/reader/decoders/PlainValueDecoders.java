@@ -98,6 +98,7 @@ public final class PlainValueDecoders
         @Override
         public void read(short[] values, int offset, int length)
         {
+            input.checkAvailable(length * Integer.BYTES);
             for (int i = offset; i < offset + length; i++) {
                 values[i] = toShortExact(input.readIntUnchecked());
             }
@@ -124,6 +125,7 @@ public final class PlainValueDecoders
         @Override
         public void read(byte[] values, int offset, int length)
         {
+            input.checkAvailable(length * Integer.BYTES);
             for (int i = offset; i < offset + length; i++) {
                 values[i] = toByteExact(input.readIntUnchecked());
             }
@@ -167,6 +169,7 @@ public final class PlainValueDecoders
         @Override
         public void read(long[] values, int offset, int length)
         {
+            input.checkAvailable(length * typeLength);
             if (typeLength <= Long.BYTES) {
                 decimalValueDecoder.getShortDecimalValues(input, values, offset, length);
                 return;
@@ -278,6 +281,7 @@ public final class PlainValueDecoders
         @Override
         public void read(int[] values, int offset, int length)
         {
+            input.checkAvailable(length * LENGTH);
             for (int i = offset; i < offset + length; i++) {
                 DecodedTimestamp timestamp = decodeInt96Timestamp(input.readLongUnchecked(), input.readIntUnchecked());
                 encodeFixed12(timestamp.epochSeconds(), timestamp.nanosOfSecond(), values, i);
