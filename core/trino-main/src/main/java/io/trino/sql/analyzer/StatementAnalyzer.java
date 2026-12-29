@@ -5977,6 +5977,9 @@ class StatementAnalyzer
             }
 
             // b) validate top-level shape of recursive query
+            union.getCorresponding().ifPresent(corresponding -> {
+                throw semanticException(NOT_SUPPORTED, corresponding, "CORRESPONDING in recursive query");
+            });
             withQuery.getQuery().getWith().ifPresent(innerWith -> {
                 throw semanticException(NOT_SUPPORTED, innerWith, "immediate WITH clause in recursive query");
             });

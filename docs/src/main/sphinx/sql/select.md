@@ -230,6 +230,8 @@ due to implementation choices, in addition to `WITH` clause limitations:
   allowed. References to following queries are forbidden.
 - usage of outer joins, set operations, limit clause, and others is not always
   allowed in the step relation
+- `CORRESPONDING` is not supported on the `UNION` between the recursion base
+  and the recursion step
 - recursion depth is fixed, defaults to `10`, and doesn't depend on the actual
   query results
 
