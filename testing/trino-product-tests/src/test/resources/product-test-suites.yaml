@@ -15,6 +15,7 @@ smoke-only:
   - ai-functions
   - bigquery
   - blackhole
+  - blob-cache-local
   - datasketches
   - druid
   - duckdb

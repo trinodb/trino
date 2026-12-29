@@ -23,6 +23,7 @@
     - lib/trino-hdfs
     - lib/trino-hive-formats
     - plugin/trino-blob-cache-alluxio
+    - plugin/trino-blob-cache-local
     - plugin/trino-blob-cache-memory
 - modules:
     - plugin/trino-faker

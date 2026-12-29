@@ -49,6 +49,12 @@
         </artifact>
     </artifactSet>
 
+    <artifactSet to="plugin/blob-cache-local">
+        <artifact id="${project.groupId}:trino-blob-cache-local:zip:${project.version}">
+            <unpack />
+        </artifact>
+    </artifactSet>
+
     <artifactSet to="plugin/blob-cache-memory">
         <artifact id="${project.groupId}:trino-blob-cache-memory:zip:${project.version}">
             <unpack />

@@ -8,11 +8,13 @@ even different queries from different users, often access, and therefore
 transfer, the same objects.
 
 Trino caches these files with a *cache manager*, configured on every node of the
-cluster. Two cache managers are available:
+cluster. Three cache managers are available:
 
 * `alluxio` caches files on local disks with the help of the open source
-  [Alluxio](https://github.com/Alluxio/alluxio) libraries, and is the cache
-  manager to use for caching table data.
+  [Alluxio](https://github.com/Alluxio/alluxio) libraries, and can be used for
+  caching table data.
+* `local` caches files on local disks without using any additional libraries,
+  and can be used instead of `alluxio` for caching table data.
 * `memory` caches files on the Java heap, and is used by the coordinator to cache
   the metadata files it reads during query planning.
 
@@ -127,14 +129,15 @@ fs.cache.directories=/tmp/trino-cache
 fs.cache.max-sizes=500GB
 ```
 
-A cluster can load at most one cache manager for each kind of caching. Loading
+A cluster can load at most one cache manager for each kind of caching, and
+therefore either `alluxio` or `local`, but not both. Loading
 both `alluxio` and `memory` therefore uses `alluxio` for table data, since it is
 the only one that can cache more data than fits on the heap, and `memory` for
 coordinator metadata caching of catalogs that do not enable table data caching.
 
 Trino loads the `memory` cache manager with default configuration unless
 `cache-manager.config-files` lists it, so that the coordinator caches metadata
-files even when only `alluxio` is listed. List `memory` explicitly to change its
+files even when only `alluxio` or `local` is listed. List `memory` explicitly to change its
 configuration.
 
 :::{list-table} Alluxio cache manager properties
@@ -179,6 +182,39 @@ connectors treat as immutable from the cache, including their length, until
 `fs.cache.ttl` expires, even if they are deleted or overwritten outside Trino.
 Delta Lake transaction log files are always checked in storage when opened.
 
+The `local` cache manager uses the same properties and default values as the
+`alluxio` cache manager, with the following differences:
+
+* Every directory can only be used by one Trino server. Trino fails to start when
+  another server on the same machine uses the directory.
+* Directories must be on a file system that supports hard links, such as ext4 or
+  XFS.
+* The maximum size accounts for the disk space of the cached files, in blocks of
+  4kB and with a minimum of 16kB for each page. Trino removes the least frequently
+  read files when 95 percent of the maximum size is in use, or when the disk is
+  full.
+* The additional property `fs.cache.page-protection` selects how cached data is
+  protected on the disks:
+  * `NONE`, the default, detects most, but not all, data that was lost in a power
+    loss, and does not notice when a disk returns wrong data. Use `CHECKSUM` to
+    detect these.
+  * `CHECKSUM` detects any accidental damage of cached data, at the cost of
+    computing a checksum for every read.
+
+  Damaged data is retrieved from object storage again. Changing the property
+  deletes the previously cached data, but does not overwrite it on the disks.
+* Cached data is kept when Trino restarts. After changing the page size, or the
+  number, order, or relative sizes of several directories, previously cached data
+  is no longer used and is removed over time.
+* Trino does not remember the length of cached files. Opening a file whose length
+  is not known sends a request to object storage, even when all of its data is
+  cached.
+* Setting `fs.cache.ttl` to `0s` turns off caching.
+
+To change from `alluxio` to `local`, set `cache-manager.name=local` on all nodes,
+and delete the content of the cache directories before starting Trino. Trino does
+not use or remove the files of the `alluxio` cache manager.
+
 :::{list-table} Memory cache manager properties
 :widths: 25, 75
 :header-rows: 1
@@ -207,11 +243,11 @@ that must cache table data:
 fs.cache.enabled=true
 ```
 
-Every node must have a cache manager that can cache table data, `alluxio`, when
-a catalog enables caching. Trino fails to start the catalog otherwise.
+Every node must have a cache manager that can cache table data, `alluxio` or
+`local`, when a catalog enables caching. Trino fails to start the catalog otherwise.
 
 A catalog that enables table data caching serves coordinator metadata reads
-from `alluxio` as well and does not use the `memory` cache.
+from the same cache manager as well and does not use the `memory` cache.
 
 ## Monitoring
 
@@ -219,6 +255,11 @@ The Alluxio cache manager exposes the
 [Alluxio JMX client metrics](https://docs.alluxio.io/ee-da/user/stable/en/reference/Metrics-List.html#client-metrics)
 under the `org.alluxio` package, and metrics on external reads and cache reads
 per catalog under `io.trino.blob.cache.alluxio:type=AlluxioCacheStats,name=<catalog>`.
+
+The local cache manager exposes per-catalog metrics under
+`io.trino.blob.cache.local:type=LocalBlobCacheStats,name=<catalog>`, and metrics
+for all cache directories of the node, including the disk space in use, under
+`io.trino.blob.cache.local:name=LocalBlobCache`.
 
 The memory cache manager exposes per-catalog metrics under
 `io.trino.blob.cache.memory:type=MemoryBlobCacheStats,name=<catalog>`, and metrics
