@@ -20,11 +20,17 @@ import software.amazon.awssdk.services.kms.KmsClient;
 import software.amazon.awssdk.services.kms.model.CreateKeyRequest;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.DeleteObjectRequest;
+import software.amazon.awssdk.services.s3.model.HeadObjectResponse;
+import software.amazon.awssdk.services.s3.model.S3Object;
 
 import java.net.URI;
+import java.util.List;
 import java.util.Map;
+import java.util.function.Predicate;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.plugin.exchange.filesystem.s3.ExchangeS3Config.S3SseType.KMS;
 import static io.trino.testing.containers.Floci.FLOCI_ACCESS_KEY;
 import static io.trino.testing.containers.Floci.FLOCI_REGION;
@@ -74,6 +80,25 @@ public final class FlociStorage
             properties.put("exchange.s3.sse.kms-key-id", kmsKeyId);
         }
         return properties.buildOrThrow();
+    }
+
+    public String getKmsKeyId()
+    {
+        checkState(kmsKeyId != null, "KMS key is not created");
+        return kmsKeyId;
+    }
+
+    public List<HeadObjectResponse> headObjects(Predicate<String> keyFilter)
+    {
+        try (S3Client s3 = floci.createS3Client()) {
+            return s3.listObjectsV2Paginator(request -> request.bucket(bucketName))
+                    .contents()
+                    .stream()
+                    .map(S3Object::key)
+                    .filter(keyFilter)
+                    .map(key -> s3.headObject(request -> request.bucket(bucketName).key(key)))
+                    .collect(toImmutableList());
+        }
     }
 
     public void deleteObject(URI file)
