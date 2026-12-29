@@ -22,8 +22,7 @@ import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 import io.trino.spi.type.StandardTypes;
-
-import java.lang.invoke.MethodHandle;
+import io.trino.type.BlockTypeOperators.BlockPositionIsIdentical;
 
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -33,6 +32,8 @@ import static io.trino.spi.function.OperatorType.IDENTICAL;
 @ScalarFunction(value = "contains_sequence", neverFails = true)
 public final class ArrayContainsSequence
 {
+    static final int KMP_MIN_WASTED_COMPARISONS = 16;
+
     private ArrayContainsSequence() {}
 
     @TypeParameter("T")
@@ -43,28 +44,91 @@ public final class ArrayContainsSequence
                     operator = IDENTICAL,
                     argumentTypes = {"T", "T"},
                     convention = @Convention(arguments = {BLOCK_POSITION, BLOCK_POSITION}, result = FAIL_ON_NULL))
-            MethodHandle identical,
+            BlockPositionIsIdentical identical,
             @SqlType("array(T)") Block arrayBlock,
             @SqlType("array(T)") Block value)
-            throws Throwable
     {
-        int arrayLimit = arrayBlock.getPositionCount() - value.getPositionCount();
+        int valueLength = value.getPositionCount();
+        if (valueLength == 0) {
+            return true;
+        }
+        int arrayLimit = arrayBlock.getPositionCount() - valueLength;
+        if (arrayLimit < 0) {
+            return false;
+        }
+
+        // Scan linearly until failed partial matches reach max(16, M - 1), then switch to KMP
+        // at the mismatch position carrying the matched prefix length.
+        int kmpBudget = Math.max(KMP_MIN_WASTED_COMPARISONS, valueLength - 1);
         for (int arrayPosition = 0; arrayPosition <= arrayLimit; arrayPosition++) {
-            if (containsSequenceAt(identical, arrayBlock, arrayPosition, value)) {
+            if (!identical.isIdentical(arrayBlock, arrayPosition, value, 0)) {
+                continue;
+            }
+            int valuePosition = 1;
+            while (valuePosition < valueLength && identical.isIdentical(arrayBlock, arrayPosition + valuePosition, value, valuePosition)) {
+                valuePosition++;
+            }
+            if (valuePosition == valueLength) {
                 return true;
+            }
+            if (valueLength > 2 && arrayPosition < arrayLimit) {
+                kmpBudget -= valuePosition;
+                if (kmpBudget <= 0) {
+                    return containsSequenceKmp(identical, arrayBlock, value, arrayPosition + valuePosition, valuePosition);
+                }
             }
         }
         return false;
     }
 
-    private static boolean containsSequenceAt(MethodHandle identical, Block arrayBlock, int arrayPosition, Block value)
-            throws Throwable
+    private static boolean containsSequenceKmp(
+            BlockPositionIsIdentical identical,
+            Block arrayBlock,
+            Block value,
+            int arrayPosition,
+            int matchedLength)
     {
-        for (int valuePosition = 0; valuePosition < value.getPositionCount(); valuePosition++) {
-            if (!(boolean) identical.invokeExact(arrayBlock, arrayPosition + valuePosition, value, valuePosition)) {
-                return false;
+        int valueLength = value.getPositionCount();
+        int arrayLimit = arrayBlock.getPositionCount() - valueLength;
+        // Full matches return immediately, so fallback only consults the first M - 1 entries.
+        int[] longestPrefixSuffix = computePrefixTable(identical, value, valueLength - 1);
+        int valuePosition = longestPrefixSuffix[matchedLength - 1];
+        while (arrayPosition - valuePosition <= arrayLimit) {
+            if (identical.isIdentical(arrayBlock, arrayPosition, value, valuePosition)) {
+                valuePosition++;
+                if (valuePosition == valueLength) {
+                    return true;
+                }
+                arrayPosition++;
+            }
+            else if (valuePosition > 0) {
+                valuePosition = longestPrefixSuffix[valuePosition - 1];
+            }
+            else {
+                arrayPosition++;
             }
         }
-        return true;
+        return false;
+    }
+
+    private static int[] computePrefixTable(BlockPositionIsIdentical identical, Block value, int length)
+    {
+        int[] longestPrefixSuffix = new int[length];
+        int prefixLength = 0;
+        int index = 1;
+        while (index < length) {
+            if (identical.isIdentical(value, index, value, prefixLength)) {
+                prefixLength++;
+                longestPrefixSuffix[index] = prefixLength;
+                index++;
+            }
+            else if (prefixLength > 0) {
+                prefixLength = longestPrefixSuffix[prefixLength - 1];
+            }
+            else {
+                index++;
+            }
+        }
+        return longestPrefixSuffix;
     }
 }
