@@ -504,6 +504,9 @@ public class TestJsonFunctions
         assertThat(assertions.function("json_array_contains", "'[9.6E400]'", "4.2"))
                 .isEqualTo(false);
 
+        assertThat(assertions.function("json_array_contains", "'[9.6E400]'", "infinity()"))
+                .isEqualTo(false);
+
         assertThat(assertions.function("json_array_contains", "JSON '[]'", "1"))
                 .isEqualTo(false);
 
@@ -527,6 +530,12 @@ public class TestJsonFunctions
 
         assertThat(assertions.function("json_array_contains", "CAST(ARRAY[infinity()] AS JSON)", "4.2"))
                 .isEqualTo(false);
+
+        assertThat(assertions.function("json_array_contains", "JSON '[1.5]'", "nan()"))
+                .isEqualTo(false);
+
+        assertThat(assertions.function("json_array_contains", "JSON '{\"a\": 1.5}'", "nan()"))
+                .isNull(BOOLEAN);
 
         assertThat(assertions.function("json_array_contains", "null", "1.5"))
                 .isNull(BOOLEAN);
@@ -929,7 +938,7 @@ public class TestJsonFunctions
     @Test
     public void testJsonArrayContainsInvalid()
     {
-        for (String value : new String[] {"'x'", "2.5", "8", "true", "cast(null as varchar)"}) {
+        for (String value : new String[] {"'x'", "2.5", "nan()", "8", "true", "cast(null as varchar)"}) {
             for (String array : new String[] {"", "123", "[", "[1,0,]", "[1,,0]"}) {
                 assertThat(assertions.function("json_array_contains", "'%s'".formatted(array), value))
                         .isNull(BOOLEAN);

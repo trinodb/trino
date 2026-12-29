@@ -340,11 +340,11 @@ public final class JsonFunctions
         if (jsonValue.isRawText()) {
             return jsonArrayContainsText(jsonValue.rawText(), value);
         }
-        if (!Double.isFinite(value)) {
-            return false;
-        }
         if (!jsonValue.isArray()) {
             return null;
+        }
+        if (!Double.isFinite(value)) {
+            return false;
         }
         return jsonValue.anyArrayElement(element -> {
             if (!element.isScalar()) {
@@ -369,10 +369,6 @@ public final class JsonFunctions
 
     private static Boolean jsonArrayContainsText(Slice json, double value)
     {
-        if (!Double.isFinite(value)) {
-            return false;
-        }
-
         try (JsonParser parser = createJsonParser(JSON_MAPPER, json)) {
             if (parser.nextToken() != START_ARRAY) {
                 return null;
