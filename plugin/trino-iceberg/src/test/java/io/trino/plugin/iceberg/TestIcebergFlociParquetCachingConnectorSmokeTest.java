@@ -14,9 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableMap;
-import com.google.common.io.Closer;
 import org.apache.iceberg.FileFormat;
-import org.junit.jupiter.api.AfterAll;
 
 import java.io.IOException;
 import java.nio.file.Files;
@@ -31,21 +29,12 @@ public class TestIcebergFlociParquetCachingConnectorSmokeTest
         extends BaseIcebergFlociConnectorSmokeTest
 {
     private final Path cacheDirectory;
-    private final Closer closer = Closer.create();
 
     TestIcebergFlociParquetCachingConnectorSmokeTest()
             throws IOException
     {
         super(FileFormat.PARQUET);
         cacheDirectory = Files.createTempDirectory("cache");
-        closer.register(() -> deleteRecursively(cacheDirectory, ALLOW_INSECURE));
-    }
-
-    @AfterAll
-    public void tearDown()
-            throws Exception
-    {
-        closer.close();
     }
 
     @Override
@@ -59,6 +48,8 @@ public class TestIcebergFlociParquetCachingConnectorSmokeTest
     @Override
     protected Optional<Map<String, String>> getBlobCacheProperties()
     {
+        // Registered before the query runner, so it runs after the query runner is closed
+        closeAfterClass(() -> deleteRecursively(cacheDirectory, ALLOW_INSECURE));
         return Optional.of(ImmutableMap.<String, String>builder()
                 .put("fs.cache.directories", cacheDirectory.toAbsolutePath().toString())
                 .put("fs.cache.max-sizes", "100MB")

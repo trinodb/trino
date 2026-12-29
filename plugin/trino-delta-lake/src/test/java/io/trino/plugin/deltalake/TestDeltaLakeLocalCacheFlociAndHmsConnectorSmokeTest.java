@@ -13,50 +13,24 @@
  */
 package io.trino.plugin.deltalake;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import org.junit.jupiter.api.AfterAll;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.Comparator;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.CopyOnWriteArrayList;
-import java.util.stream.Stream;
+
+import static com.google.common.io.MoreFiles.deleteRecursively;
+import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 
 /**
- * Delta Lake connector smoke test exercising Hive metastore and MinIO storage with Alluxio caching.
+ * Delta Lake connector smoke test exercising Hive metastore and MinIO storage with local file system caching.
  */
-public class TestDeltaLakeAlluxioCacheFlociAndHmsConnectorSmokeTest
+public class TestDeltaLakeLocalCacheFlociAndHmsConnectorSmokeTest
         extends TestDeltaLakeFlociAndHmsConnectorSmokeTest
 {
-    private final List<Path> cacheDirectories = new CopyOnWriteArrayList<>();
-
-    @AfterAll
-    final void deleteDirectory()
-    {
-        for (Path directory : ImmutableList.copyOf(cacheDirectories)) {
-            try (Stream<Path> walk = Files.walk(directory)) {
-                walk.sorted(Comparator.reverseOrder()).forEach(path -> {
-                    try {
-                        Files.delete(path);
-                    }
-                    catch (IOException e) {
-                        throw new UncheckedIOException(e);
-                    }
-                });
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
-        }
-        super.cleanUp();
-    }
-
     @Override
     protected Map<String, String> deltaStorageConfiguration()
     {
@@ -76,7 +50,8 @@ public class TestDeltaLakeAlluxioCacheFlociAndHmsConnectorSmokeTest
         catch (IOException e) {
             throw new UncheckedIOException(e);
         }
-        cacheDirectories.add(cacheDirectory);
+        // Registered before the query runner, so it runs after the query runner is closed
+        closeAfterClass(() -> deleteRecursively(cacheDirectory, ALLOW_INSECURE));
         return Optional.of(ImmutableMap.<String, String>builder()
                 .put("fs.cache.directories", cacheDirectory.toAbsolutePath().toString())
                 .put("fs.cache.max-sizes", "100MB")

@@ -44,7 +44,7 @@ public class CacheFileSystemTraceUtils
     public static List<SpanData> getCacheOperationSpans(QueryRunner queryRunner)
     {
         return queryRunner.getSpans().stream()
-                .filter(span -> span.getName().startsWith("Input.") || span.getName().startsWith("InputFile.") || span.getName().startsWith("Alluxio."))
+                .filter(span -> span.getName().startsWith("Input.") || span.getName().startsWith("InputFile.") || span.getName().startsWith("Alluxio.") || span.getName().startsWith("LocalCache."))
                 .filter(span -> !span.getName().startsWith("InputFile.newInput"))
                 .filter(span -> !isTrinoSchemaOrPermissions(getFileLocation(span)))
                 .collect(toImmutableList());
