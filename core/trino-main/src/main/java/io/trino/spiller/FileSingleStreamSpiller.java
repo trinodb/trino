@@ -127,6 +127,12 @@ public class FileSingleStreamSpiller
             this.spillFiles = builder.build();
         }
         catch (IOException e) {
+            try {
+                closeResources();
+            }
+            catch (IOException | RuntimeException closeException) {
+                e.addSuppressed(closeException);
+            }
             this.fileSystemErrorHandler.run();
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to create spill file", e);
         }
@@ -308,15 +314,21 @@ public class FileSingleStreamSpiller
     {
         encryptionKey = Optional.empty();
 
-        closer.register(localSpillContext);
-        closer.register(this::releaseMemory);
         try {
-            closer.close();
+            closeResources();
         }
         catch (IOException e) {
             fileSystemErrorHandler.run();
             throw new TrinoException(GENERIC_INTERNAL_ERROR, "Failed to close spiller", e);
         }
+    }
+
+    private void closeResources()
+            throws IOException
+    {
+        closer.register(localSpillContext);
+        closer.register(this::releaseMemory);
+        closer.close();
     }
 
     private void updateSerdeRetainedBytes(long delta)
