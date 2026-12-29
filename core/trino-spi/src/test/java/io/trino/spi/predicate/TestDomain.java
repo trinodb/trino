@@ -51,8 +51,14 @@ public class TestDomain
         assertThat(Domain.all(BIGINT).intersect(point)).isSameAs(point);
         assertThat(point.union(Domain.none(BIGINT))).isSameAs(point);
         assertThat(Domain.none(BIGINT).union(point)).isSameAs(point);
+        Domain none = Domain.none(BIGINT);
+        assertThat(point.subtract(none)).isSameAs(point);
+        assertThat(none.subtract(point)).isSameAs(none);
+        assertThat(point.subtract(point)).isEqualTo(Domain.none(BIGINT));
+        assertThat(point.subtract(Domain.all(BIGINT))).isEqualTo(Domain.none(BIGINT));
         assertThatThrownBy(() -> point.intersect(Domain.all(DOUBLE))).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> point.union(Domain.none(DOUBLE))).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> point.subtract(Domain.none(DOUBLE))).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test

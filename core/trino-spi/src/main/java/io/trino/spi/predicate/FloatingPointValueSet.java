@@ -37,7 +37,7 @@ import static java.lang.Float.floatToRawIntBits;
 import static java.util.Objects.requireNonNull;
 
 /// A set of REAL, DOUBLE, or NUMBER values. NaN membership is independent of the
-/// ordered values, so union, intersection, and complement preserve complete membership.
+/// ordered values, so union, intersection, subtraction, and complement preserve complete membership.
 /// NaN is never used as an ordered range endpoint.
 public final class FloatingPointValueSet
         implements ValueSet
@@ -360,7 +360,17 @@ public final class FloatingPointValueSet
     @Override
     public FloatingPointValueSet subtract(ValueSet other)
     {
-        return intersect(compatible(other).complement());
+        FloatingPointValueSet that = compatible(other);
+        if (isNone() || that.isNone()) {
+            return this;
+        }
+        if (this == that || that.isAll()) {
+            return new FloatingPointValueSet(SortedRangeSet.none(getType()), false, true);
+        }
+        SortedRangeSet resultOrdered = that.allOrderedValues
+                ? SortedRangeSet.none(getType())
+                : orderedValues.subtractRanges(that.orderedValues);
+        return withOrderedValues(resultOrdered, nanAllowed && !that.nanAllowed);
     }
 
     @Override
