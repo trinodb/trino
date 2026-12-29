@@ -34,6 +34,7 @@ import java.util.function.Supplier;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.sql.gen.columnar.VarcharContainsColumnarFilter.createVarcharContainsFilter;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -43,10 +44,15 @@ import static java.util.Objects.requireNonNull;
  */
 abstract sealed class VectorizedColumnarFilter
         implements ColumnarFilter
+        permits VarcharContainsColumnarFilter,
+                VectorizedColumnarFilter.DoubleLessThan,
+                VectorizedColumnarFilter.IntegerLessThan,
+                VectorizedColumnarFilter.IntegerNotEqual,
+                VectorizedColumnarFilter.VarcharNotEmpty
 {
     private final ColumnarFilter fallbackFilter;
 
-    private VectorizedColumnarFilter(ColumnarFilter fallbackFilter)
+    VectorizedColumnarFilter(ColumnarFilter fallbackFilter)
     {
         this.fallbackFilter = requireNonNull(fallbackFilter, "fallbackFilter is null");
     }
@@ -54,6 +60,11 @@ abstract sealed class VectorizedColumnarFilter
     // Other filters are left out until a benchmark shows a gain
     static Optional<Supplier<ColumnarFilter>> createVectorizedFilter(Expression filter, Supplier<ColumnarFilter> fallbackFilter)
     {
+        // The search compares whole vectors without compressing them, but needs the same wide registers
+        Optional<Supplier<ColumnarFilter>> containsFilter = createVarcharContainsFilter(filter, fallbackFilter);
+        if (containsFilter.isPresent()) {
+            return containsFilter;
+        }
         return switch (matchComparison(filter)) {
             case LessThan(Reference column, Constant(Type _, Long value)) when isIntegerOrDate(column.type()) -> Optional.of(() -> new IntegerLessThan(toIntExact(value), fallbackFilter.get()));
             case NotEqual(Reference column, Constant(Type _, Long value)) when isIntegerOrDate(column.type()) -> Optional.of(() -> new IntegerNotEqual(toIntExact(value), fallbackFilter.get()));
@@ -66,6 +77,11 @@ abstract sealed class VectorizedColumnarFilter
     private static boolean isIntegerOrDate(Type type)
     {
         return type.equals(INTEGER) || type.equals(DATE);
+    }
+
+    final ColumnarFilter fallbackFilter()
+    {
+        return fallbackFilter;
     }
 
     @Override
