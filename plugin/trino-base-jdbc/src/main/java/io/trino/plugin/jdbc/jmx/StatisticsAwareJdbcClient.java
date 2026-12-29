@@ -66,6 +66,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static java.util.Objects.requireNonNull;
 
@@ -450,6 +451,12 @@ public final class StatisticsAwareJdbcClient
     public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
     {
         return stats.getGetTableStatistics().wrap(() -> delegate().getTableStatistics(session, handle));
+    }
+
+    @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+    {
+        return stats.getGetTableStatistics().wrap(() -> delegate().getTableStatistics(session, handle, columnsSupplier));
     }
 
     @Override

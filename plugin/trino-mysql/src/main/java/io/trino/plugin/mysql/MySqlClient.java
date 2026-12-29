@@ -124,6 +124,7 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -1253,6 +1254,12 @@ public class MySqlClient
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
     {
+        return getTableStatistics(session, handle, () -> JdbcMetadata.getColumns(session, this, handle));
+    }
+
+    @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+    {
         if (!statisticsEnabled) {
             return TableStatistics.empty();
         }
@@ -1260,7 +1267,7 @@ public class MySqlClient
             return TableStatistics.empty();
         }
         try {
-            return readTableStatistics(session, handle);
+            return readTableStatistics(session, handle, columnsSupplier);
         }
         catch (SQLException | RuntimeException e) {
             throwIfInstanceOf(e, TrinoException.class);
@@ -1268,7 +1275,7 @@ public class MySqlClient
         }
     }
 
-    private TableStatistics readTableStatistics(ConnectorSession session, JdbcTableHandle table)
+    private TableStatistics readTableStatistics(ConnectorSession session, JdbcTableHandle table, Supplier<List<JdbcColumnHandle>> columnsSupplier)
             throws SQLException
     {
         checkArgument(table.isNamedRelation(), "Relation is not a table: %s", table);
@@ -1298,7 +1305,7 @@ public class MySqlClient
                 return tableStatistics.build();
             }
 
-            for (JdbcColumnHandle column : JdbcMetadata.getColumns(session, this, table)) {
+            for (JdbcColumnHandle column : columnsSupplier.get()) {
                 ColumnStatistics.Builder columnStatisticsBuilder = ColumnStatistics.builder();
 
                 String columnName = column.getColumnName();

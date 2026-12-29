@@ -50,6 +50,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
@@ -254,6 +255,11 @@ public interface JdbcClient
             throws SQLException;
 
     TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle);
+
+    default TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+    {
+        return getTableStatistics(session, handle);
+    }
 
     void createSchema(ConnectorSession session, String schemaName);
 

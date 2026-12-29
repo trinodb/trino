@@ -67,6 +67,7 @@ import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Throwables.throwIfInstanceOf;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -494,6 +495,12 @@ public class CachingJdbcClient
     @Override
     public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
     {
+        return getTableStatistics(session, handle, () -> JdbcMetadata.getColumns(session, this, handle));
+    }
+
+    @Override
+    public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+    {
         // TODO depend on Identity when needed
         TableStatistics cachedStatistics = statisticsCache.getIfPresent(handle);
         if (cachedStatistics != null) {
@@ -502,7 +509,7 @@ public class CachingJdbcClient
             }
             statisticsCache.invalidate(handle);
         }
-        return get(statisticsCache, handle, () -> delegate.getTableStatistics(session, handle));
+        return get(statisticsCache, handle, () -> delegate.getTableStatistics(session, handle, columnsSupplier));
     }
 
     @Override

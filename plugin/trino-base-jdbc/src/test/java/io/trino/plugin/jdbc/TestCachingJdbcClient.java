@@ -18,6 +18,7 @@ import com.google.common.cache.CacheStats;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.Futures;
+import dev.failsafe.RetryPolicy;
 import io.airlift.testing.TestingTicker;
 import io.airlift.units.Duration;
 import io.trino.plugin.base.cache.identity.IdentityCacheMapping;
@@ -25,6 +26,7 @@ import io.trino.plugin.base.cache.identity.SingletonIdentityCacheMapping;
 import io.trino.plugin.base.session.SessionPropertiesProvider;
 import io.trino.plugin.jdbc.JdbcProcedureHandle.ProcedureQuery;
 import io.trino.plugin.jdbc.credential.ExtraCredentialConfig;
+import io.trino.plugin.jdbc.jmx.StatisticsAwareJdbcClient;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
 import io.trino.spi.connector.ConnectorSession;
@@ -34,6 +36,7 @@ import io.trino.spi.connector.TableNotFoundException;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.session.PropertyMetadata;
+import io.trino.spi.statistics.ColumnStatistics;
 import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.testing.TestingConnectorSession;
@@ -60,7 +63,9 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -648,6 +653,197 @@ public class TestCachingJdbcClient
     }
 
     @Test
+    public void testGetTableStatisticsReusesCachedColumns()
+    {
+        AtomicInteger delegateGetColumnsCalls = new AtomicInteger();
+        AtomicInteger openConnections = new AtomicInteger();
+        AtomicInteger maxConcurrentConnections = new AtomicInteger();
+
+        JdbcClient countingDelegate = new ForwardingJdbcClient()
+        {
+            @Override
+            protected JdbcClient delegate()
+            {
+                return database.getJdbcClient();
+            }
+
+            @Override
+            public List<JdbcColumnHandle> getColumns(ConnectorSession session, SchemaTableName schemaTableName, RemoteTableName remoteTableName)
+            {
+                delegateGetColumnsCalls.incrementAndGet();
+                int active = openConnections.incrementAndGet();
+                maxConcurrentConnections.accumulateAndGet(active, Math::max);
+                try {
+                    return super.getColumns(session, schemaTableName, remoteTableName);
+                }
+                finally {
+                    openConnections.decrementAndGet();
+                }
+            }
+
+            @Override
+            public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
+            {
+                return getTableStatistics(session, handle, () -> JdbcMetadata.getColumns(session, this, handle));
+            }
+
+            @Override
+            public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+            {
+                int active = openConnections.incrementAndGet();
+                maxConcurrentConnections.accumulateAndGet(active, Math::max);
+                try {
+                    TableStatistics.Builder builder = TableStatistics.builder()
+                            .setRowCount(Estimate.of(10));
+                    for (JdbcColumnHandle column : columnsSupplier.get()) {
+                        builder.setColumnStatistics(column, ColumnStatistics.empty());
+                    }
+                    return builder.build();
+                }
+                finally {
+                    openConnections.decrementAndGet();
+                }
+            }
+        };
+
+        // Mirror the production decorator stack:
+        // per-transaction CachingJdbcClient -> singleton CachingJdbcClient -> RetryingJdbcClient -> StatisticsAwareJdbcClient -> ForwardingJdbcClient -> base client
+        JdbcClient decoratedDelegate = new RetryingJdbcClient(
+                new StatisticsAwareJdbcClient(ForwardingJdbcClient.of(() -> countingDelegate)),
+                RetryPolicy.ofDefaults());
+        CachingJdbcClient singletonCache = cachingClientBuilder()
+                .delegate(decoratedDelegate)
+                .config(new BaseJdbcConfig()
+                        .setMetadataCacheTtl(ZERO)
+                        .setStatisticsCacheTtl(ZERO))
+                .build();
+        CachingJdbcClient perTransactionCache = cachingClientBuilder()
+                .delegate(singletonCache)
+                .build();
+
+        ConnectorSession session = createSession("stats_reuse");
+        JdbcTableHandle table = createTable(new SchemaTableName(schema, "stats_reuse_table"));
+        JdbcColumnHandle column = addColumn(table, "col1");
+
+        // 1. Analyzer populates per-transaction columns cache, then stats fetch reuses it
+        assertColumnCacheStats(perTransactionCache).loads(1).misses(1).afterRunning(() -> {
+            assertThat(getColumns(session, perTransactionCache, table)).containsExactly(column);
+        });
+        assertThat(delegateGetColumnsCalls.get()).isEqualTo(1);
+        maxConcurrentConnections.set(0);
+
+        assertCacheStats(perTransactionCache)
+                .hits(CachingJdbcCache.COLUMNS_CACHE, 1)
+                .loads(CachingJdbcCache.STATISTICS_CACHE, 1)
+                .misses(CachingJdbcCache.STATISTICS_CACHE, 1)
+                .afterRunning(() -> {
+                    TableStatistics stats = perTransactionCache.getTableStatistics(session, table);
+                    assertThat(stats.getRowCount()).isEqualTo(Estimate.of(10));
+                    assertThat(stats.getColumnStatistics()).containsOnlyKeys(column);
+                });
+        // No second delegate getColumns call and no nested concurrent connection
+        assertThat(delegateGetColumnsCalls.get()).isEqualTo(1);
+        assertThat(maxConcurrentConnections.get()).isEqualTo(1);
+
+        // 2. When stats fetch runs first in a fresh transaction, it populates columns cache for subsequent getColumns
+        CachingJdbcClient secondTransactionCache = cachingClientBuilder()
+                .delegate(singletonCache)
+                .build();
+        delegateGetColumnsCalls.set(0);
+        maxConcurrentConnections.set(0);
+
+        assertCacheStats(secondTransactionCache)
+                .loads(CachingJdbcCache.COLUMNS_CACHE, 1)
+                .misses(CachingJdbcCache.COLUMNS_CACHE, 1)
+                .loads(CachingJdbcCache.STATISTICS_CACHE, 1)
+                .misses(CachingJdbcCache.STATISTICS_CACHE, 1)
+                .afterRunning(() -> {
+                    TableStatistics stats = secondTransactionCache.getTableStatistics(session, table);
+                    assertThat(stats.getRowCount()).isEqualTo(Estimate.of(10));
+                    assertThat(stats.getColumnStatistics()).containsOnlyKeys(column);
+                });
+        assertThat(delegateGetColumnsCalls.get()).isEqualTo(1);
+        assertThat(maxConcurrentConnections.get()).isEqualTo(2);
+
+        assertColumnCacheStats(secondTransactionCache).hits(1).afterRunning(() -> {
+            assertThat(getColumns(session, secondTransactionCache, table)).containsExactly(column);
+        });
+        assertThat(delegateGetColumnsCalls.get()).isEqualTo(1);
+
+        // 3. When singleton metadata cache is enabled and statistics cache is disabled, a new transaction reuses singleton columns cache
+        CachingJdbcClient singletonMetadataCache = cachingClientBuilder()
+                .delegate(decoratedDelegate)
+                .config(new BaseJdbcConfig()
+                        .setMetadataCacheTtl(FOREVER)
+                        .setStatisticsCacheTtl(ZERO))
+                .build();
+        delegateGetColumnsCalls.set(0);
+        maxConcurrentConnections.set(0);
+
+        CachingJdbcClient warmTx = cachingClientBuilder().delegate(singletonMetadataCache).build();
+        assertThat(getColumns(session, warmTx, table)).containsExactly(column);
+        assertThat(delegateGetColumnsCalls.get()).isEqualTo(1);
+
+        CachingJdbcClient statsOnlyTx = cachingClientBuilder().delegate(singletonMetadataCache).build();
+        maxConcurrentConnections.set(0);
+        TableStatistics stats = statsOnlyTx.getTableStatistics(session, table);
+        assertThat(stats.getRowCount()).isEqualTo(Estimate.of(10));
+        assertThat(stats.getColumnStatistics()).containsOnlyKeys(column);
+        assertThat(delegateGetColumnsCalls.get()).isEqualTo(1);
+        assertThat(maxConcurrentConnections.get()).isEqualTo(1);
+
+        jdbcClient.dropTable(SESSION, table);
+    }
+
+    @Test
+    public void testGetTableStatisticsLazilyLoadsColumns()
+    {
+        AtomicInteger delegateGetColumnsCalls = new AtomicInteger();
+
+        JdbcClient emptyStatsDelegate = new ForwardingJdbcClient()
+        {
+            @Override
+            protected JdbcClient delegate()
+            {
+                return database.getJdbcClient();
+            }
+
+            @Override
+            public List<JdbcColumnHandle> getColumns(ConnectorSession session, SchemaTableName schemaTableName, RemoteTableName remoteTableName)
+            {
+                delegateGetColumnsCalls.incrementAndGet();
+                return super.getColumns(session, schemaTableName, remoteTableName);
+            }
+
+            @Override
+            public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
+            {
+                return TableStatistics.empty();
+            }
+
+            @Override
+            public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
+            {
+                return TableStatistics.empty();
+            }
+        };
+
+        CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
+                .delegate(emptyStatsDelegate)
+                .build();
+        ConnectorSession session = createSession("lazy_columns");
+
+        JdbcTableHandle missingTable = createTable(new SchemaTableName(schema, "dropped_before_stats"));
+        jdbcClient.dropTable(SESSION, missingTable);
+
+        // Must not eagerly invoke getColumns (which would open a connection or throw TableNotFoundException)
+        assertStatisticsCacheStats(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getTableStatistics(session, missingTable)).isEqualTo(TableStatistics.empty());
+        });
+        assertThat(delegateGetColumnsCalls.get()).isZero();
+    }
+
+    @Test
     public void testCacheGetTableStatisticsWithQueryRelationHandle()
     {
         CachingJdbcClient cachingJdbcClient = cachingClientBuilder()
@@ -1203,6 +1399,12 @@ public class TestCachingJdbcClient
 
             @Override
             public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle)
+            {
+                return NON_EMPTY_STATS;
+            }
+
+            @Override
+            public TableStatistics getTableStatistics(ConnectorSession session, JdbcTableHandle handle, Supplier<List<JdbcColumnHandle>> columnsSupplier)
             {
                 return NON_EMPTY_STATS;
             }
