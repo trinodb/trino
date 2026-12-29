@@ -18,9 +18,11 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.Domain;
 
 import java.io.IOException;
 import java.util.List;
+import java.util.Optional;
 import java.util.function.ObjLongConsumer;
 
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -141,6 +143,12 @@ public class MappedPageSource
         public boolean trySelectPositions(int[] positions, int offset, int size)
         {
             return sourcePage.trySelectPositions(positions, offset, size);
+        }
+
+        @Override
+        public Optional<Domain> getValueBounds(int channel)
+        {
+            return sourcePage.getValueBounds(channels[channel]);
         }
 
         @Override

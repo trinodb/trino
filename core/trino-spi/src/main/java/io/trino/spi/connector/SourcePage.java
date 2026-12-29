@@ -15,7 +15,9 @@ package io.trino.spi.connector;
 
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
+import io.trino.spi.predicate.Domain;
 
+import java.util.Optional;
 import java.util.function.ObjLongConsumer;
 
 /**
@@ -97,6 +99,22 @@ public interface SourcePage
     default boolean trySelectPositions(int[] positions, int offset, int size)
     {
         return false;
+    }
+
+    /**
+     * Returns a domain that contains the value of the channel at every position of this page, when the source
+     * knows one without reading the data, for example from the statistics of the row group the page comes from.
+     * <p>
+     * The engine may skip a filter on the channel when the bounds prove that every position passes, and may drop
+     * the whole page when they prove that none does. The domain must have the channel's type, must hold for every
+     * position, and must allow null unless the channel is known to hold no nulls. Bounds that are wider than the
+     * data are always valid. The engine ignores bounds on types with NaN, such as REAL and DOUBLE, on structural
+     * types, and on types that are not orderable. Returning the same instance for consecutive pages sharing the
+     * same bounds lets the engine reuse its decision.
+     */
+    default Optional<Domain> getValueBounds(int channel)
+    {
+        return Optional.empty();
     }
 
     /**
