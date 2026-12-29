@@ -313,35 +313,45 @@ public final class CoalescePageProjection
             return 0;
         }
 
-        int[] valuePositions = collectValuePositions(operand, selectedPositions, rows, rowCount);
+        int[] valuePositions;
+        int selectionOffset;
+        if (operand instanceof DictionaryBlock || selectedPositions.isList()) {
+            valuePositions = collectValuePositions(operand, selectedPositions, rows, rowCount);
+            selectionOffset = 0;
+        }
+        else {
+            // The value positions are the rows plus an offset
+            valuePositions = rows;
+            selectionOffset = selectedPositions.getOffset();
+        }
         return switch (operand.getUnderlyingValueBlock()) {
             case ByteArrayBlock bytes -> {
-                int offset = bytes.getRawValuesOffset();
+                int offset = bytes.getRawValuesOffset() + selectionOffset;
                 copyBytes(bytes.getRawValues(), offset, valuePositions, rows, rowCount, (byte[]) output);
                 yield retainNullRows(bytes.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
             case ShortArrayBlock shorts -> {
-                int offset = shorts.getRawValuesOffset();
+                int offset = shorts.getRawValuesOffset() + selectionOffset;
                 copyShorts(shorts.getRawValues(), offset, valuePositions, rows, rowCount, (short[]) output);
                 yield retainNullRows(shorts.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
             case IntArrayBlock ints -> {
-                int offset = ints.getRawValuesOffset();
+                int offset = ints.getRawValuesOffset() + selectionOffset;
                 copyInts(ints.getRawValues(), offset, valuePositions, rows, rowCount, (int[]) output);
                 yield retainNullRows(ints.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
             case LongArrayBlock longs -> {
-                int offset = longs.getRawValuesOffset();
+                int offset = longs.getRawValuesOffset() + selectionOffset;
                 copyLongs(longs.getRawValues(), offset, valuePositions, rows, rowCount, (long[]) output);
                 yield retainNullRows(longs.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
             case Int128ArrayBlock int128s -> {
-                int offset = int128s.getRawOffset();
+                int offset = int128s.getRawOffset() + selectionOffset;
                 copyInt128s(int128s.getRawValues(), offset, valuePositions, rows, rowCount, (long[]) output);
                 yield retainNullRows(int128s.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
             case Fixed12Block fixed12s -> {
-                int offset = fixed12s.getRawOffset();
+                int offset = fixed12s.getRawOffset() + selectionOffset;
                 copyFixed12s(fixed12s.getRawValues(), offset, valuePositions, rows, rowCount, (int[]) output);
                 yield retainNullRows(fixed12s.getRawValueIsValid(), offset, valuePositions, rows, rowCount);
             }
@@ -371,6 +381,7 @@ public final class CoalescePageProjection
         }
         int nullCount = 0;
         for (int index = 0; index < rowCount; index++) {
+            // The value positions can be the same array as the rows, because no write changes a row that is still to be read
             int bitIndex = offset + valuePositions[index];
             // This writes every row, because a branch on unpredictable nulls is slower
             rows[nullCount] = rows[index];
