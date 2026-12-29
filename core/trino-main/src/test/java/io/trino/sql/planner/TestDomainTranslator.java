@@ -2044,9 +2044,71 @@ public class TestDomainTranslator
                                 varcharType,
                                 utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf0"),
                                 true,
-                                utf8Slice("abc\u0123\ud83d\ude80def\u007f"),
+                                utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf1"),
                                 false)),
                         false));
+
+        testSimpleComparison(
+                like(C_VARCHAR, "\u4e2d\u6587%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\u4e2d\u6587%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\u4e2d\u6587"),
+                                true,
+                                utf8Slice("\u4e2d\u6588"),
+                                false)),
+                        false));
+
+        testSimpleComparison(
+                like(C_VARCHAR, "\ud83d\ude80\ud83d\udd25\u4e2d_%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\ud83d\ude80\ud83d\udd25\u4e2d_%"),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\ud83d\ude80\ud83d\udd25\u4e2d"),
+                                true,
+                                utf8Slice("\ud83d\ude80\ud83d\udd25\u4e2e"),
+                                false)),
+                        false));
+
+        // UTF-8 byte-length boundaries
+        testSimpleComparison(
+                like(C_VARCHAR, "\u007f%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\u007f%"),
+                Domain.create(ValueSet.ofRanges(Range.range(varcharType, utf8Slice("\u007f"), true, utf8Slice("\u0080"), false)), false));
+        testSimpleComparison(
+                like(C_VARCHAR, "\uffff%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\uffff%"),
+                Domain.create(ValueSet.ofRanges(Range.range(varcharType, utf8Slice("\uffff"), true, utf8Slice("\ud800\udc00"), false)), false));
+
+        // surrogate range boundary (U+D7FF -> U+E000)
+        testSimpleComparison(
+                like(C_VARCHAR, "\ud7ff%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\ud7ff%"),
+                Domain.create(ValueSet.ofRanges(Range.range(varcharType, utf8Slice("\ud7ff"), true, utf8Slice("\ue000"), false)), false));
+
+        // U+10FFFF carry and all-U+10FFFF lower-bound fallback
+        testSimpleComparison(
+                like(C_VARCHAR, "a\udbff\udfff%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "a\udbff\udfff%"),
+                Domain.create(ValueSet.ofRanges(Range.range(varcharType, utf8Slice("a\udbff\udfff"), true, utf8Slice("b"), false)), false));
+        testSimpleComparison(
+                like(C_VARCHAR, "\u4e2d\udbff\udfff%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\u4e2d\udbff\udfff%"),
+                Domain.create(ValueSet.ofRanges(Range.range(varcharType, utf8Slice("\u4e2d\udbff\udfff"), true, utf8Slice("\u4e2e"), false)), false));
+        testSimpleComparison(
+                like(C_VARCHAR, "\udbff\udfff\udbff\udfff%"),
+                C_VARCHAR,
+                like(C_VARCHAR, "\udbff\udfff\udbff\udfff%"),
+                Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(varcharType, utf8Slice("\udbff\udfff\udbff\udfff"))), false));
 
         // dynamic escape
         assertUnsupportedPredicate(like(C_VARCHAR, new Constant(VARCHAR, utf8Slice("abc\\_def")), C_VARCHAR_1.toSymbolReference()));
@@ -2105,9 +2167,30 @@ public class TestDomainTranslator
                                 varcharType,
                                 utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf0"),
                                 true,
-                                utf8Slice("abc\u0123\ud83d\ude80def\u007f"),
+                                utf8Slice("abc\u0123\ud83d\ude80def~\u007f\u00ff\u0123\uccf1"),
                                 false)),
                         false));
+        testSimpleComparison(
+                startsWith(C_VARCHAR, stringLiteral("\u4e2d\u6587")),
+                C_VARCHAR,
+                startsWith(C_VARCHAR, stringLiteral("\u4e2d\u6587")),
+                Domain.create(
+                        ValueSet.ofRanges(Range.range(
+                                varcharType,
+                                utf8Slice("\u4e2d\u6587"),
+                                true,
+                                utf8Slice("\u4e2d\u6588"),
+                                false)),
+                        false));
+        testSimpleComparison(
+                startsWith(C_VARCHAR, stringLiteral("\udbff\udfff")),
+                C_VARCHAR,
+                startsWith(C_VARCHAR, stringLiteral("\udbff\udfff")),
+                Domain.create(
+                        ValueSet.ofRanges(Range.greaterThanOrEqual(varcharType, utf8Slice("\udbff\udfff"))),
+                        false));
+        // invalid UTF-8
+        assertUnsupportedPredicate(startsWith(C_VARCHAR, new Constant(VARCHAR, Slices.wrappedBuffer((byte) 0xFF))));
     }
 
     @Test
@@ -2367,8 +2450,13 @@ public class TestDomainTranslator
         assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, greaterThan(cast(C_VARCHAR_5, castType), new Constant(castType, utf8Slice("abc"))));
         assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, lessThan(cast(C_VARCHAR_5, castType), new Constant(castType, utf8Slice("abc"))));
 
-        // No range can be derived for an all non-ASCII constant
-        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, equal(cast(C_VARCHAR_5, castType), new Constant(castType, utf8Slice("\u00ff"))));
+        // Non-ASCII constant derives a Unicode code-point range
+        assertPredicateDerives(
+                LEGACY_PREIMAGES_SESSION,
+                equal(cast(C_VARCHAR_5, castType), new Constant(castType, utf8Slice("\u00ff"))),
+                tupleDomain(C_VARCHAR_5, Domain.create(
+                        ValueSet.ofRanges(Range.range(C_VARCHAR_5.type(), utf8Slice("\u00ff"), true, utf8Slice("\u0100"), false)),
+                        false)));
     }
 
     @Test
