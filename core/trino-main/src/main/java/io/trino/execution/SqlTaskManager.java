@@ -460,6 +460,15 @@ public class SqlTaskManager
     }
 
     /**
+     * Gets the info the specified task froze when it finished, without creating a task that does not exist.
+     */
+    public Optional<TaskInfo> getFinalTaskInfo(TaskId taskId)
+    {
+        requireNonNull(taskId, "taskId is null");
+        return Optional.ofNullable(tasks.getIfPresent(taskId)).flatMap(SqlTask::getFinalTaskInfo);
+    }
+
+    /**
      * Gets the status for the specified task.
      */
     public TaskStatus getTaskStatus(TaskId taskId)

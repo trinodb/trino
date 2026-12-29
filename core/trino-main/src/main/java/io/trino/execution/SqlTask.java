@@ -353,6 +353,14 @@ public class SqlTask
         }
     }
 
+    /**
+     * The info frozen when the task finished. The task publishes its done state before it freezes this.
+     */
+    public Optional<TaskInfo> getFinalTaskInfo()
+    {
+        return Optional.ofNullable(taskHolderReference.get().getFinalTaskInfo());
+    }
+
     public Optional<Set<CatalogHandle>> getCatalogs()
     {
         return Optional.ofNullable(catalogs.get());
