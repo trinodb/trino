@@ -1400,6 +1400,30 @@ public class TestMapOperators
 
         assertThat(assertions.operator(IDENTICAL, "MAP(ARRAY[1, 3], ARRAY[MAP(ARRAY['kittens'], ARRAY[1e0]), MAP(ARRAY['puppies'], ARRAY[3e0])])", "MAP(ARRAY[1, 3], ARRAY[MAP(ARRAY['kittens'], ARRAY[1e0]), MAP(ARRAY['puppies'], ARRAY[4e0])])"))
                 .isEqualTo(false);
+
+        assertThat(assertions.operator(IDENTICAL, "MAP(ARRAY[nan()], ARRAY[1])", "MAP(ARRAY[nan()], ARRAY[1])"))
+                .isEqualTo(true);
+
+        assertThat(assertions.operator(IDENTICAL, "MAP(ARRAY[nan()], ARRAY[1])", "MAP(ARRAY[nan()], ARRAY[2])"))
+                .isEqualTo(false);
+
+        assertThat(assertions.operator(
+                IDENTICAL,
+                "map_from_entries(ARRAY[ROW(ARRAY[CAST(NULL AS integer)], 1)])",
+                "map_from_entries(ARRAY[ROW(ARRAY[CAST(NULL AS integer)], 1)])"))
+                .isEqualTo(true);
+
+        assertThat(assertions.operator(
+                IDENTICAL,
+                "map_from_entries(ARRAY[ROW(ARRAY[CAST(NULL AS integer)], 1)])",
+                "map_from_entries(ARRAY[ROW(ARRAY[CAST(NULL AS integer)], 2)])"))
+                .isEqualTo(false);
+
+        assertThat(assertions.operator(
+                IDENTICAL,
+                "map_from_entries(ARRAY[ROW(ARRAY[CAST(NULL AS integer)], 1)])",
+                "map_from_entries(ARRAY[ROW(ARRAY[1], 1)])"))
+                .isEqualTo(false);
     }
 
     @Test
