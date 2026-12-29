@@ -51,6 +51,7 @@ import io.trino.execution.QueryIdGenerator;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TableExecuteContextManager;
+import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskManagementExecutor;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.executor.TaskExecutor;
@@ -60,6 +61,21 @@ import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.v2.V2LocalExecutionPlanner;
 import io.trino.execution.v2.V2SessionProperties;
+import io.trino.execution.v2.control.ControlCodecs;
+import io.trino.execution.v2.control.ControlMessages.CommandRejected;
+import io.trino.execution.v2.control.ControlMessages.CreateTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.EndTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.Heartbeat;
+import io.trino.execution.v2.control.ControlMessages.ReleaseTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.TaskFiltersMessage;
+import io.trino.execution.v2.control.ControlMessages.TaskStatusMessage;
+import io.trino.execution.v2.control.ControlMessages.UpdateTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.Welcome;
+import io.trino.execution.v2.control.ControlledTaskHost;
+import io.trino.execution.v2.control.SqlTaskManagerTaskHost;
+import io.trino.execution.v2.control.V2ControlPlaneConfig;
+import io.trino.execution.v2.control.V2ControlResource;
+import io.trino.execution.v2.control.WorkerControlService;
 import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.jsonpath.ir.IrJsonPath;
@@ -326,6 +342,24 @@ public class ServerMainModule
             binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
             newOptionalBinder(binder, SpillStorage.class).setBinding().to(LocalSpillStorage.class).in(Scopes.SINGLETON);
             newSetBinder(binder, SystemSessionPropertiesProvider.class).addBinding().to(V2SessionProperties.class).in(Scopes.SINGLETON);
+
+            // V2 control plane: every node hosts tasks for the control sessions of the coordinator
+            configBinder(binder).bindConfig(V2ControlPlaneConfig.class);
+            binder.bind(ControlCodecs.class).in(Scopes.SINGLETON);
+            binder.bind(ControlledTaskHost.class).to(SqlTaskManagerTaskHost.class).in(Scopes.SINGLETON);
+            binder.bind(WorkerControlService.class).in(Scopes.SINGLETON);
+            newExporter(binder).export(WorkerControlService.class).withGeneratedName();
+            jaxrsBinder(binder).bind(V2ControlResource.class);
+            jsonCodecBinder(binder).bindJsonCodec(CreateTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(UpdateTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(EndTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(ReleaseTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(Heartbeat.class);
+            jsonCodecBinder(binder).bindJsonCodec(Welcome.class);
+            jsonCodecBinder(binder).bindJsonCodec(TaskStatusMessage.class);
+            jsonCodecBinder(binder).bindJsonCodec(TaskFiltersMessage.class);
+            jsonCodecBinder(binder).bindJsonCodec(CommandRejected.class);
+            jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
         }
 
         if (retryPolicy == TASK) {
