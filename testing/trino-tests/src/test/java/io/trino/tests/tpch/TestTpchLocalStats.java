@@ -142,6 +142,14 @@ public class TestTpchLocalStats
     }
 
     @Test
+    public void testFilterOnDivisionOfRangesStartingAtZero()
+    {
+        statisticsAssertion.check(
+                "SELECT * FROM lineitem WHERE l_tax / l_discount > 0.5",
+                checks -> checks.estimate(OUTPUT_ROW_COUNT, relativeError(-.25, 0)));
+    }
+
+    @Test
     public void testInnerJoinStats()
     {
         // cross join

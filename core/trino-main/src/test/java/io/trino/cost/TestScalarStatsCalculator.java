@@ -118,6 +118,12 @@ public class TestScalarStatsCalculator
                 .highValue(7.5)
                 .nullsFraction(0.0);
 
+        assertCalculate(new Constant(DOUBLE, Double.NaN))
+                .distinctValuesCount(1.0)
+                .lowValueUnknown()
+                .highValueUnknown()
+                .nullsFraction(0.0);
+
         assertCalculate(new Constant(createDecimalType(3, 1), Decimals.valueOfShort(new BigDecimal("75.5"))))
                 .distinctValuesCount(1.0)
                 .lowValue(75.5)
@@ -469,6 +475,17 @@ public class TestScalarStatsCalculator
                 .highValue(50.0)
                 .nullsFraction(0.28)
                 .averageRowSize(2.0);
+
+        // a corner such as -Inf + Inf or 0 * Inf is NaN
+        assertCalculate(new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(NEGATIVE_INFINITY, 5, 3, POSITIVE_INFINITY))
+                .lowValue(NEGATIVE_INFINITY)
+                .highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(MULTIPLY_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(0, 10, 5, POSITIVE_INFINITY))
+                .lowValue(0)
+                .highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(MULTIPLY_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(0, 0, NEGATIVE_INFINITY, POSITIVE_INFINITY))
+                .lowValue(NEGATIVE_INFINITY)
+                .highValue(POSITIVE_INFINITY);
     }
 
     @Test
@@ -527,6 +544,10 @@ public class TestScalarStatsCalculator
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(3, 11, -5, -4)).lowValue(-2.75).highValue(-0.6);
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(3, 11, -5, 4)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(3, 11, 4, 5)).lowValue(0.6).highValue(2.75);
+
+        // divisor range starting at +0.0
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, 0, 5)).lowValue(0.2).highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(0, 10, 0, 5)).lowValue(0).highValue(POSITIVE_INFINITY); // 0 / 0 corner
     }
 
     @Test
@@ -610,8 +631,18 @@ public class TestScalarStatsCalculator
                         .setNullsFraction(0.2)
                         .setAverageRowSize(2.0)
                         .build())
+                .addSymbolStatistics(new Symbol(INTEGER, "all_null"), SymbolStatsEstimate.builder()
+                        .setNullsFraction(1)
+                        .build())
                 .setOutputRowCount(10)
                 .build();
+
+        assertCalculate(new Coalesce(new Reference(INTEGER, "x"), new Reference(INTEGER, "all_null")), relationStats)
+                .distinctValuesCount(4)
+                .lowValue(-1)
+                .highValue(10)
+                .nullsFraction(0.1)
+                .averageRowSize(2.0);
 
         assertCalculate(new Coalesce(new Reference(INTEGER, "x"), new Reference(INTEGER, "y")), relationStats)
                 .distinctValuesCount(5)
