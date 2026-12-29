@@ -425,6 +425,32 @@ public class TestIcebergV2
     }
 
     @Test
+    void testMetadataQueryOptimizationWithEmptyDataFile()
+    {
+        try (TestTable table = newTrinoTable(
+                "test_metadata_query_empty_data_file",
+                "(x integer, p integer) WITH (partitioning = ARRAY['p'])",
+                ImmutableList.of("1, 1", "2, 2"))) {
+            Table icebergTable = loadTable(table.getName());
+            icebergTable.newFastAppend()
+                    .appendFile(DataFiles.builder(icebergTable.spec())
+                            .withPath(icebergTable.location() + "/data/p=9/empty.parquet")
+                            .withFileSizeInBytes(0)
+                            .withRecordCount(0)
+                            .withPartitionPath("p=9")
+                            .withFormat(PARQUET)
+                            .build())
+                    .commit();
+
+            Session session = Session.builder(getSession())
+                    .setSystemProperty("optimize_metadata_queries", "true")
+                    .build();
+            assertQuery(session, "SELECT max(p) FROM " + table.getName(), "VALUES 2");
+            assertQuery(session, "SELECT DISTINCT p FROM " + table.getName(), "VALUES 1, 2");
+        }
+    }
+
+    @Test
     public void testMigratedDataWithAlteredSchemaAndRemovedNameMapping()
             throws Exception
     {

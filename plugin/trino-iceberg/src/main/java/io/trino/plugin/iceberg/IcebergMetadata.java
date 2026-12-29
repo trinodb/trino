@@ -1073,6 +1073,9 @@ public class IcebergMetadata
                         if (!fileScanTask.deletes().isEmpty()) {
                             return Optional.empty();
                         }
+                        if (fileScanTask.file().recordCount() == 0) {
+                            continue;
+                        }
                         PartitionSpec spec = getFileScanPartitionSpec(fileScanTask, specsById);
                         StructLikeWrapperWithFieldIdToIndex structLikeWrapperWithFieldIdToIndex = createStructLikeWrapper(spec, fileScanTask.file().partition());
                         partitions.putIfAbsent(structLikeWrapperWithFieldIdToIndex, spec);
