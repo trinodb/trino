@@ -64,7 +64,9 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
+import java.time.DateTimeException;
 import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
@@ -89,7 +91,6 @@ import static io.trino.plugin.jdbc.StandardColumnMappings.bigintWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.booleanColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.booleanWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.charWriteFunction;
-import static io.trino.plugin.jdbc.StandardColumnMappings.dateReadFunctionUsingLocalDate;
 import static io.trino.plugin.jdbc.StandardColumnMappings.decimalColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.defaultCharColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.defaultVarcharColumnMapping;
@@ -105,10 +106,10 @@ import static io.trino.plugin.jdbc.StandardColumnMappings.shortDecimalWriteFunct
 import static io.trino.plugin.jdbc.StandardColumnMappings.smallintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.smallintWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.timeWriteFunction;
-import static io.trino.plugin.jdbc.StandardColumnMappings.timestampColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.timestampWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.tinyintWriteFunction;
+import static io.trino.plugin.jdbc.StandardColumnMappings.toTrinoTimestamp;
 import static io.trino.plugin.jdbc.StandardColumnMappings.varbinaryColumnMapping;
 import static io.trino.plugin.jdbc.StandardColumnMappings.varbinaryWriteFunction;
 import static io.trino.plugin.jdbc.StandardColumnMappings.varcharWriteFunction;
@@ -341,7 +342,7 @@ public class SingleStoreClient
             case Types.BINARY, Types.VARBINARY, Types.LONGVARBINARY -> Optional.of(checkNullUsingBytes(varbinaryColumnMapping()));
             case Types.DATE -> Optional.of(ColumnMapping.longMapping(
                     DATE,
-                    dateReadFunctionUsingLocalDate(),
+                    singleStoreDateReadFunction(),
                     dateWriteFunction()));
             case Types.TIME -> {
                 TimeType timeType = createTimeType(getTimePrecision(typeHandle.requiredColumnSize()));
@@ -353,7 +354,10 @@ public class SingleStoreClient
             case Types.TIMESTAMP -> {
                 // TODO (https://github.com/trinodb/trino/issues/5450) Fix DST handling
                 TimestampType timestampType = createTimestampType(getTimestampPrecision(typeHandle.requiredColumnSize()));
-                yield Optional.of(timestampColumnMapping(timestampType));
+                yield Optional.of(ColumnMapping.longMapping(
+                        timestampType,
+                        singleStoreTimestampReadFunction(timestampType),
+                        timestampWriteFunction(timestampType)));
             }
             default -> unsupportedTypeMapping;
         };
@@ -728,6 +732,60 @@ public class SingleStoreClient
                 catch (DateTimeParseException e) {
                     throw new IllegalStateException(format("Supported Trino TIME type range is between 00:00:00 and 23:59:59.999999 but got %s", timeString), e);
                 }
+            }
+        };
+    }
+
+    private static LongReadFunction singleStoreTimestampReadFunction(TimestampType timestampType)
+    {
+        return new LongReadFunction()
+        {
+            @Override
+            public boolean isNull(ResultSet resultSet, int columnIndex)
+                    throws SQLException
+            {
+                // Singlestore driver returns null without setting wasNull() for values that are not valid timestamps, e.g. '0000-00-00 00:00:00'
+                // and throws DateTimeException for partially zero values, e.g. '2020-05-00 00:00:00'
+                try {
+                    return resultSet.getObject(columnIndex, LocalDateTime.class) == null || resultSet.wasNull();
+                }
+                catch (DateTimeException e) {
+                    return true;
+                }
+            }
+
+            @Override
+            public long readLong(ResultSet resultSet, int columnIndex)
+                    throws SQLException
+            {
+                return toTrinoTimestamp(timestampType, resultSet.getObject(columnIndex, LocalDateTime.class));
+            }
+        };
+    }
+
+    private static LongReadFunction singleStoreDateReadFunction()
+    {
+        return new LongReadFunction()
+        {
+            @Override
+            public boolean isNull(ResultSet resultSet, int columnIndex)
+                    throws SQLException
+            {
+                // Singlestore driver returns null without setting wasNull() for values that are not valid dates, e.g. '0000-00-00'
+                // and throws DateTimeException for partially zero values, e.g. '2020-05-00'
+                try {
+                    return resultSet.getObject(columnIndex, LocalDate.class) == null || resultSet.wasNull();
+                }
+                catch (DateTimeException e) {
+                    return true;
+                }
+            }
+
+            @Override
+            public long readLong(ResultSet resultSet, int columnIndex)
+                    throws SQLException
+            {
+                return resultSet.getObject(columnIndex, LocalDate.class).toEpochDay();
             }
         };
     }
