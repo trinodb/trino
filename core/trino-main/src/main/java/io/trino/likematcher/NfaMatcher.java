@@ -46,8 +46,10 @@ final class NfaMatcher
             Pattern element = pattern.get(j);
             switch (element) {
                 case Pattern.Literal literal -> {
-                    for (int i = 0; i < literal.value().length(); i++) {
-                        match[state++] = literal.value().charAt(i);
+                    for (int i = 0; i < literal.value().length(); ) {
+                        int codePoint = literal.value().codePointAt(i);
+                        match[state++] = codePoint;
+                        i += Character.charCount(codePoint);
                     }
                 }
                 case Pattern.Any any -> {
@@ -68,7 +70,7 @@ final class NfaMatcher
         for (int i = start; i <= end; i++) {
             Pattern element = pattern.get(i);
             if (element instanceof Pattern.Literal literal) {
-                states += literal.value().length();
+                states += literal.value().codePointCount(0, literal.value().length());
             }
             else if (element instanceof Pattern.Any any) {
                 states += any.length();
