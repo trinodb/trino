@@ -388,8 +388,8 @@ public class DeltaLakePageSourceProvider
         ImmutableMap.Builder<HiveColumnHandle, Domain> predicate = ImmutableMap.builder();
         effectivePredicate.getDomains().get().forEach((columnHandle, domain) -> {
             io.trino.spi.type.Type baseType = columnHandle.baseType();
-            // skip looking up predicates for complex types as Parquet only stores stats for primitives
-            if (!isStructural(baseType)) {
+            // Parquet only stores stats for primitives, and partition and synthesized columns are not read from the file
+            if (!isStructural(baseType) && columnHandle.columnType() == REGULAR) {
                 Optional<HiveColumnHandle> hiveColumnHandle = toHiveColumnHandle(columnHandle, columnMapping, fieldIdToName);
                 hiveColumnHandle.ifPresent(column -> predicate.put(column, domain));
             }

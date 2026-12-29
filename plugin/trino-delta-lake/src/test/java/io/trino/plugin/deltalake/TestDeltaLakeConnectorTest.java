@@ -2229,6 +2229,19 @@ public class TestDeltaLakeConnectorTest
     }
 
     @Test
+    void testFileColumnFiltersWithColumnMappingIdMode()
+    {
+        try (TestTable table = newTrinoTable("test_file_columns_column_mapping_id", "(x int) WITH (column_mapping_mode = 'id')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 1", 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 2", 1);
+            String path = (String) computeScalar("SELECT \"$path\" FROM " + table.getName() + " WHERE x = 1");
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE \"$path\" = '" + path + "' AND \"$file_size\" > 0 AND \"$file_modified_time\" > TIMESTAMP '2000-01-01 00:00:00 UTC'"))
+                    .matches("VALUES 1")
+                    .isFullyPushedDown();
+        }
+    }
+
+    @Test
     public void testSpecialCharacterColumnNamesWithColumnMappingMode()
     {
         testSpecialCharacterColumnNamesWithColumnMappingMode(ColumnMappingMode.ID);
