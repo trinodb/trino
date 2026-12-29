@@ -136,6 +136,18 @@ SELECT NUMBER '1' / NUMBER '0';
 -- ERROR: Division by zero
 ```
 
+Division rounds its result to `max(6, s + p + 1)` fractional digits, unless the
+result would then have more digits than the maximum precision. Here `s` is the
+number of fractional digits of the dividend and `p` is the number of digits of
+the divisor. Leading zeros of the divisor and trailing zeros after the decimal
+point do not count. When the dividend has few digits, the quotient can therefore
+have only a few significant digits:
+
+```sql
+SELECT NUMBER '2' / NUMBER '3e10';
+-- 6.7E-11
+```
+
 `NaN` is not equal to any value, including itself:
 
 ```

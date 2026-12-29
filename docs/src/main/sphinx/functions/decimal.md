@@ -55,11 +55,16 @@ Assuming `x` is of type `DECIMAL(xp, xs)` and `y` is of type `DECIMAL(yp, ys)`.
   -
     ```
     min(38,
-        xp + ys-xs
-        + max(0, ys-xs)
-        )
+        xp - xs + ys +
+        max(6, xs + yp + 1)
+    )
     ```
-  - `max(xs, ys)`
+  -
+    ```
+    min(max(6, xs + yp + 1),
+        max(6, 38 - (xp - xs + ys))
+    )
+    ```
 * - `x % y`
   - ```
     min(xp - xs, yp - ys) +
@@ -68,9 +73,28 @@ Assuming `x` is of type `DECIMAL(xp, xs)` and `y` is of type `DECIMAL(yp, ys)`.
   - `max(xs, ys)`
 :::
 
-If the mathematical result of the operation is not exactly representable with
-the precision and scale of the result data type,
-then an exception condition is raised: `Value is out of range`.
+The result of a division keeps at least 6 fractional digits, and more when the
+dividend has more fractional digits or the divisor has more digits. When the
+result would need more than 38 digits, fractional digits are dropped first, but
+not below 6:
+
+```sql
+SELECT DECIMAL '10.00' / DECIMAL '3';
+-- 3.333333, decimal(8,6)
+
+SELECT DECIMAL '2' / DECIMAL '30000000000';
+-- 0.000000000067, decimal(13,12)
+
+SELECT CAST(1 AS decimal(20, 10)) / DECIMAL '3';
+-- 0.333333333333, decimal(22,12)
+
+SELECT CAST(1 AS decimal(38, 10)) / DECIMAL '3';
+-- 0.3333333333, decimal(38,10)
+```
+
+Division rounds its result to the scale of the result data type. If the
+result of an operation, after any such rounding, does not fit the precision of
+the result data type, an exception condition is raised: `Value is out of range`.
 
 When operating on decimal types with different scale and precision, the values are
 first coerced to a common super type. For types near the largest representable precision (38),
