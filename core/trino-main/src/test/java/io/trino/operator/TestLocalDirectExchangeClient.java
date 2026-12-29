@@ -42,6 +42,7 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.BaseTestSqlTaskManager.MockLocationFactory;
 import io.trino.execution.ScheduledSplit;
 import io.trino.execution.SplitAssignment;
+import io.trino.execution.SqlTask;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskFailureListener;
@@ -74,6 +75,7 @@ import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.net.URI;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -488,6 +490,11 @@ public class TestLocalDirectExchangeClient
         try (DirectExchangeClient client = createClient(failingHttpClient, (_, _) -> {})) {
             // Keep producer RUNNING with no splits so the initial local read hits the 1-2 s timeout
             startLocalTask(taskId, ImmutableSet.of(), false);
+            SqlTask producerTask = sqlTaskManager.getAllTasks().stream()
+                    .filter(task -> task.getTaskId().equals(taskId))
+                    .findFirst()
+                    .orElseThrow();
+            Instant heartbeatAfterStart = producerTask.lastHeartbeat();
             client.addLocation(taskId, taskLocation(taskId), nodeInfo.getInstanceId());
             LocalPageBufferClient localClient = (LocalPageBufferClient) getOnlyElement(client.getAllClients().values());
 
@@ -495,15 +502,19 @@ public class TestLocalDirectExchangeClient
                 assertThat(localClient.getCompletedFetches()).isGreaterThanOrEqualTo(1);
                 assertThat(localClient.getStatus().getState()).isEqualTo("running");
             });
+            // Local buffer read timeouts must not advance the producer task's coordinator heartbeat
+            assertThat(producerTask.lastHeartbeat()).isEqualTo(heartbeatAfterStart);
             assertThat(client.getStatus().getBufferedPages()).isZero();
             assertThat(getOnlyElement(sqlTaskManager.getTaskInfo(taskId).outputBuffers().pipelinedBufferStates().orElseThrow()).pagesSent()).isZero();
 
-            // Delivering a split after the timeout must deliver the page exactly once at token 0
+            // Delivering a split after the timeout must deliver the page exactly once at token 0 without advancing heartbeat
             startLocalTask(taskId, ImmutableSet.of(SPLIT), true);
+            Instant heartbeatAfterSplitUpdate = producerTask.lastHeartbeat();
             client.noMoreLocations();
 
             int pagesReceived = drainPages(client, null);
             assertThat(pagesReceived).isEqualTo(1);
+            assertThat(producerTask.lastHeartbeat()).isEqualTo(heartbeatAfterSplitUpdate);
             assertThat(client.isFinished()).isTrue();
             PageBufferClientStatus clientStatus = getOnlyElement(client.getPageBufferClientStatuses());
             assertThat(clientStatus.getPagesReceived()).isEqualTo(1);

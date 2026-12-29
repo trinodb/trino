@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
+import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -26,6 +27,8 @@ import java.util.concurrent.TimeUnit;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.trino.util.MachineInfo.getAvailablePhysicalProcessorCount;
 import static it.unimi.dsi.fastutil.HashCommon.nextPowerOfTwo;
 import static java.lang.Math.clamp;
@@ -166,5 +169,30 @@ public class TestTaskManagerConfig
                 .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, TimeUnit.MINUTES));
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testClientTimeoutValidation()
+    {
+        assertValidates(new TaskManagerConfig()
+                .setClientTimeout(new Duration(5, TimeUnit.SECONDS))
+                .setStatusRefreshMaxWait(new Duration(2, TimeUnit.SECONDS))
+                .setInfoUpdateInterval(new Duration(3, TimeUnit.SECONDS)));
+
+        assertFailsValidation(
+                new TaskManagerConfig()
+                        .setClientTimeout(new Duration(5, TimeUnit.SECONDS))
+                        .setStatusRefreshMaxWait(new Duration(3, TimeUnit.SECONDS)),
+                "clientTimeoutValid",
+                "task.client.timeout must be at least twice task.status-refresh-max-wait and greater than task.info-update-interval",
+                AssertTrue.class);
+
+        assertFailsValidation(
+                new TaskManagerConfig()
+                        .setClientTimeout(new Duration(5, TimeUnit.SECONDS))
+                        .setInfoUpdateInterval(new Duration(5, TimeUnit.SECONDS)),
+                "clientTimeoutValid",
+                "task.client.timeout must be at least twice task.status-refresh-max-wait and greater than task.info-update-interval",
+                AssertTrue.class);
     }
 }
