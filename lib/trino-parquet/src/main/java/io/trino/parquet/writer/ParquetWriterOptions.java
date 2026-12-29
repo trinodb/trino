@@ -16,12 +16,15 @@ package io.trino.parquet.writer;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Ints;
 import io.airlift.units.DataSize;
+import io.trino.parquet.crypto.FileEncryptionProperties;
 import org.apache.parquet.column.ParquetProperties;
 
+import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static java.util.Objects.requireNonNull;
 
 public class ParquetWriterOptions
 {
@@ -54,6 +57,7 @@ public class ParquetWriterOptions
     // Set of column dot paths to columns written without dictionary encoding
     private final Set<String> dictionaryDisabledColumns;
     private final boolean useDeltaLengthByteArrayEncoding;
+    private final Optional<FileEncryptionProperties> fileEncryptionProperties;
 
     private ParquetWriterOptions(
             DataSize maxBlockSize,
@@ -67,7 +71,8 @@ public class ParquetWriterOptions
             double bloomFilterFpp,
             Set<String> bloomFilterColumns,
             Set<String> dictionaryDisabledColumns,
-            boolean useDeltaLengthByteArrayEncoding)
+            boolean useDeltaLengthByteArrayEncoding,
+            Optional<FileEncryptionProperties> fileEncryptionProperties)
     {
         this.maxRowGroupSize = Ints.saturatedCast(maxBlockSize.toBytes());
         this.maxRowGroupRowCount = maxRowGroupRowCount;
@@ -81,6 +86,7 @@ public class ParquetWriterOptions
         this.bloomFilterColumns = ImmutableSet.copyOf(bloomFilterColumns);
         this.dictionaryDisabledColumns = ImmutableSet.copyOf(dictionaryDisabledColumns);
         this.useDeltaLengthByteArrayEncoding = useDeltaLengthByteArrayEncoding;
+        this.fileEncryptionProperties = requireNonNull(fileEncryptionProperties, "fileEncryptionProperties is null");
         checkArgument(this.maxRowGroupRowCount >= 1, "maxRowGroupRowCount must be at least 1");
         checkArgument(this.maxDictionaryPageSize >= 1, "maxDictionaryPageSize must be at least 1");
         checkArgument(this.bloomFilterFpp > 0.0 && this.bloomFilterFpp < 1.0, "bloomFilterFpp should be > 0.0 & < 1.0");
@@ -146,6 +152,11 @@ public class ParquetWriterOptions
         return useDeltaLengthByteArrayEncoding;
     }
 
+    public Optional<FileEncryptionProperties> getFileEncryptionProperties()
+    {
+        return fileEncryptionProperties;
+    }
+
     public static class Builder
     {
         private DataSize maxBlockSize = DEFAULT_MAX_ROW_GROUP_SIZE;
@@ -160,6 +171,7 @@ public class ParquetWriterOptions
         private Set<String> dictionaryDisabledColumns = ImmutableSet.of();
         private double bloomFilterFpp = DEFAULT_BLOOM_FILTER_FPP;
         private boolean useDeltaLengthByteArrayEncoding = DEFAULT_USE_DELTA_LENGTH_BYTE_ARRAY_ENCODING;
+        private Optional<FileEncryptionProperties> fileEncryptionProperties = Optional.empty();
 
         public Builder setMaxBlockSize(DataSize maxBlockSize)
         {
@@ -221,6 +233,12 @@ public class ParquetWriterOptions
             return this;
         }
 
+        public Builder setFileEncryptionProperties(FileEncryptionProperties fileEncryptionProperties)
+        {
+            this.fileEncryptionProperties = Optional.of(fileEncryptionProperties);
+            return this;
+        }
+
         public ParquetWriterOptions build()
         {
             return new ParquetWriterOptions(
@@ -235,7 +253,8 @@ public class ParquetWriterOptions
                     bloomFilterFpp,
                     bloomFilterColumns,
                     dictionaryDisabledColumns,
-                    useDeltaLengthByteArrayEncoding);
+                    useDeltaLengthByteArrayEncoding,
+                    fileEncryptionProperties);
         }
     }
 }

@@ -17,6 +17,8 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.DynamicSliceOutput;
 import io.trino.parquet.ParquetMetadataConverter;
+import io.trino.parquet.crypto.FileEncryptionContext;
+import io.trino.parquet.crypto.ModuleType;
 import io.trino.parquet.writer.repdef.DefLevelWriterProvider;
 import io.trino.parquet.writer.repdef.DefLevelWriterProvider.DefinitionLevelWriter;
 import io.trino.parquet.writer.repdef.DefLevelWriterProviders;
@@ -47,6 +49,7 @@ import org.apache.parquet.internal.column.columnindex.OffsetIndexBuilder;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -58,8 +61,14 @@ import java.util.Set;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.parquet.ParquetMetadataConverter.convertEncodingStats;
 import static io.trino.parquet.ParquetMetadataConverter.getEncoding;
+import static io.trino.parquet.crypto.AesCipherUtils.createModuleAAD;
+import static io.trino.parquet.crypto.ModuleType.DataPage;
+import static io.trino.parquet.crypto.ModuleType.DataPageHeader;
+import static io.trino.parquet.crypto.ModuleType.DictionaryPage;
+import static io.trino.parquet.crypto.ModuleType.DictionaryPageHeader;
 import static io.trino.parquet.predicate.PredicateUtils.MAX_DICTIONARY_SIZE;
 import static io.trino.parquet.writer.ParquetCompressor.getCompressor;
 import static io.trino.parquet.writer.ParquetDataOutput.createDataOutput;
@@ -109,6 +118,10 @@ public class PrimitiveColumnWriter
     private final Map<org.apache.parquet.format.Encoding, Integer> dictionaryPagesWithEncoding = new HashMap<>();
     private final Statistics<?> columnStatistics;
     private final Optional<FoldingBloomFilter> bloomFilter;
+    private final Optional<FileEncryptionContext> encryptionContext;
+    private final int rowGroupOrdinal;
+    private final int columnOrdinal;
+    private int dataPageCount;
     private long totalCompressedSize;
     private long totalUnCompressedSize;
     private long dictionaryPageCompressedSize;
@@ -139,7 +152,10 @@ public class PrimitiveColumnWriter
             int pageSizeThreshold,
             int pageValueCountLimit,
             boolean pageIndexEnabled,
-            Optional<FoldingBloomFilter> bloomFilter)
+            Optional<FoldingBloomFilter> bloomFilter,
+            Optional<FileEncryptionContext> encryptionContext,
+            int rowGroupOrdinal,
+            int columnOrdinal)
     {
         this.columnDescriptor = requireNonNull(columnDescriptor, "columnDescriptor is null");
         this.maxDefinitionLevel = columnDescriptor.getMaxDefinitionLevel();
@@ -158,6 +174,9 @@ public class PrimitiveColumnWriter
                 : ColumnIndexBuilder.getNoOpBuilder();
         this.compressedOutputStream = new ChunkedSliceOutput(MINIMUM_OUTPUT_BUFFER_CHUNK_SIZE, MAXIMUM_OUTPUT_BUFFER_CHUNK_SIZE);
         this.bloomFilter = requireNonNull(bloomFilter, "bloomFilter is null");
+        this.encryptionContext = requireNonNull(encryptionContext, "encryptionContext is null");
+        this.rowGroupOrdinal = rowGroupOrdinal;
+        this.columnOrdinal = columnOrdinal;
     }
 
     @Override
@@ -263,6 +282,9 @@ public class PrimitiveColumnWriter
         ParquetDataOutput pageData = compressor != null
                 ? compress(bytesInput)
                 : createDataOutput(bytesInput);
+        if (encryptionContext.isPresent()) {
+            pageData = encrypt(pageData, createModuleAAD(encryptionContext.get().getFileAad(), DataPage, rowGroupOrdinal, columnOrdinal, dataPageCount));
+        }
         int compressedSize = pageData.size();
 
         int writtenBytesSoFar = compressedOutputStream.size();
@@ -273,8 +295,9 @@ public class PrimitiveColumnWriter
                 repetitionLevelWriter.getEncoding(),
                 definitionLevelWriter.getEncoding(),
                 primitiveValueWriter.getEncoding());
-        writePageHeader(header, compressedOutputStream);
+        writeHeader(header, compressedOutputStream, DataPageHeader, dataPageCount);
         int pageHeaderSize = compressedOutputStream.size() - writtenBytesSoFar;
+        dataPageCount++;
 
         dataPagesWithEncoding.merge(getEncoding(primitiveValueWriter.getEncoding()), 1, Integer::sum);
 
@@ -363,6 +386,9 @@ public class PrimitiveColumnWriter
             else {
                 pageData = createDataOutput(dictionaryBytes);
             }
+            if (encryptionContext.isPresent()) {
+                pageData = encrypt(pageData, createModuleAAD(encryptionContext.get().getFileAad(), DictionaryPage, rowGroupOrdinal, columnOrdinal, -1));
+            }
             int compressedSize = pageData.size();
 
             ByteArrayOutputStream dictStream = new ByteArrayOutputStream();
@@ -371,7 +397,7 @@ public class PrimitiveColumnWriter
                     compressedSize,
                     dictionaryPage.getDictionarySize(),
                     dictionaryPage.getEncoding());
-            writePageHeader(header, dictStream);
+            writeHeader(header, dictStream, DictionaryPageHeader, -1);
             ParquetDataOutput pageHeader = createDataOutput(dictStream);
             outputs.add(pageHeader);
             outputs.add(pageData);
@@ -388,6 +414,24 @@ public class PrimitiveColumnWriter
 
         outputs.add(createDataOutput(compressedOutputStream));
         return new DataStreams(outputs.build(), dictionaryPageSize, dictionaryValueCount);
+    }
+
+    private void writeHeader(PageHeader header, OutputStream output, ModuleType headerType, int pageOrdinal)
+            throws IOException
+    {
+        if (encryptionContext.isPresent()) {
+            writePageHeader(header, output, encryptionContext.get().getEncryptor(), createModuleAAD(encryptionContext.get().getFileAad(), headerType, rowGroupOrdinal, columnOrdinal, pageOrdinal));
+        }
+        else {
+            writePageHeader(header, output);
+        }
+    }
+
+    private ParquetDataOutput encrypt(ParquetDataOutput data, byte[] aad)
+    {
+        byte[] plaintext = new byte[data.size()];
+        data.writeData(wrappedBuffer(plaintext).getOutput());
+        return createDataOutput(wrappedBuffer(encryptionContext.orElseThrow().getEncryptor().encrypt(plaintext, aad)));
     }
 
     private ParquetDataOutput compress(BytesInput bytesInput)
