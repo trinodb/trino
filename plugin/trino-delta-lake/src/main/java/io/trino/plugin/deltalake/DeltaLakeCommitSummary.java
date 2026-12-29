@@ -42,6 +42,7 @@ public class DeltaLakeCommitSummary
     private final Set<String> removedFilesPaths;
     private final Set<Map<String, Optional<String>>> addedFilesCanonicalPartitionValues;
     private final Optional<Boolean> isBlindAppend;
+    private final Optional<String> queryId;
 
     public DeltaLakeCommitSummary(long version, TransactionLogEntries transactionLogEntries, TrinoFileSystem fileSystem)
     {
@@ -90,6 +91,9 @@ public class DeltaLakeCommitSummary
         removedFilesPaths = removedFilesPathsBuilder.build();
         this.containsRemoveFileWithoutPartitionValues = containsRemoveFileWithoutPartitionValues;
         isBlindAppend = optionalCommitInfo.flatMap(CommitInfoEntry::isBlindAppend);
+        queryId = optionalCommitInfo
+                .map(CommitInfoEntry::operationParameters)
+                .map(operationParameters -> operationParameters.get("queryId"));
     }
 
     public long getVersion()
@@ -133,5 +137,13 @@ public class DeltaLakeCommitSummary
     public Optional<Boolean> getIsBlindAppend()
     {
         return isBlindAppend;
+    }
+
+    /**
+     * ID of the Trino query that wrote this commit, if a Trino query wrote it.
+     */
+    public Optional<String> getQueryId()
+    {
+        return queryId;
     }
 }

@@ -201,6 +201,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.Predicate;
 import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
@@ -1938,10 +1939,10 @@ public class DeltaLakeMetadata
                 .filter(column -> column.columnType() == PARTITION_KEY)
                 .map(DeltaLakeColumnHandle::basePhysicalColumnName)
                 .collect(toImmutableList());
-        boolean writeCommitted = false;
+        long commitVersion = 0;
+        Optional<Long> attemptedVersion = Optional.empty();
         try {
             TransactionLogWriter transactionLogWriter;
-            long commitVersion = 0;
             if (handle.readVersion().isEmpty()) {
                 // For CTAS there is no risk of multiple writers racing. Using writer without transaction isolation so we are not limiting support for CTAS to
                 // filesystems for which we have proper implementations of TransactionLogSynchronizers.
@@ -1985,9 +1986,22 @@ public class DeltaLakeMetadata
                     }
                 }
             }
+            attemptedVersion = Optional.of(commitVersion);
             transactionLogWriter.flush();
-            writeCommitted = true;
-
+        }
+        catch (Exception e) {
+            // CREATE rolls back the whole transaction log, while a replace keeps a commit that landed despite the failure
+            if (handle.readVersion().isPresent()) {
+                commitVersion = recoverOwnCommit(session, location, getTableCredentials(handle.toCredentialsHandle()), attemptedVersion, dataFileInfos, e);
+            }
+            else {
+                // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
+                cleanupFailedWrite(session, location, getTableCredentials(handle.toCredentialsHandle()), dataFileInfos);
+                deleteTransactionLogAfterFailedCreate(session, location);
+                throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
+            }
+        }
+        try {
             Optional<DeltaLakeTableCredentials> tableCredentials = getTableCredentials(handle.toCredentialsHandle());
             if (handle.replace() && handle.readVersion().isPresent()) {
                 writeCheckpointIfNeeded(session, schemaTableName, handle.location(), tableCredentials, handle.readVersion().orElseThrow(), handle.checkpointInterval(), commitVersion, handle.existingColumns(), Optional.of(handle.inputColumns()));
@@ -2031,24 +2045,25 @@ public class DeltaLakeMetadata
         }
         catch (Exception e) {
             // Remove the transaction log entry if the table creation fails
-            if (!writeCommitted) {
-                // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, handle.location(), getTableCredentials(handle.toCredentialsHandle()), dataFileInfos);
-            }
             if (handle.readVersion().isEmpty()) {
-                Location transactionLogDir = Location.of(getTransactionLogDir(location));
-                try {
-                    fileSystemFactory.create(session, location).deleteDirectory(transactionLogDir);
-                }
-                catch (IOException ioException) {
-                    // Nothing to do, the IOException is probably the same reason why the initial write failed
-                    LOG.error(ioException, "Transaction log cleanup failed during CREATE TABLE rollback");
-                }
+                deleteTransactionLogAfterFailedCreate(session, location);
             }
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
 
         return Optional.empty();
+    }
+
+    private void deleteTransactionLogAfterFailedCreate(ConnectorSession session, String location)
+    {
+        Location transactionLogDir = Location.of(getTransactionLogDir(location));
+        try {
+            fileSystemFactory.create(session, location).deleteDirectory(transactionLogDir);
+        }
+        catch (IOException ioException) {
+            // Nothing to do, the IOException is probably the same reason why the initial write failed
+            LOG.error(ioException, "Transaction log cleanup failed during CREATE TABLE rollback");
+        }
     }
 
     @Override
@@ -2547,13 +2562,18 @@ public class DeltaLakeMetadata
                 .map(dataFileInfoCodec::fromJson)
                 .collect(toImmutableList());
 
-        boolean writeCommitted = false;
+        AtomicReference<Long> attemptedVersion = new AtomicReference<>();
+        long commitVersion;
         try {
             IsolationLevel isolationLevel = getIsolationLevel(handle.metadataEntry());
             AtomicReference<Long> readVersion = new AtomicReference<>(handle.readVersion());
-            long commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
-                    .get(context -> commitInsertOperation(session, handle, sourceTableHandles, isolationLevel, dataFileInfos, readVersion, context.getAttemptCount()));
-            writeCommitted = true;
+            commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
+                    .get(context -> commitInsertOperation(session, handle, sourceTableHandles, isolationLevel, dataFileInfos, readVersion, attemptedVersion, context.getAttemptCount()));
+        }
+        catch (Exception e) {
+            commitVersion = recoverOwnCommit(session, handle.location(), tableCredentials, Optional.ofNullable(attemptedVersion.get()), dataFileInfos, e);
+        }
+        try {
             writeCheckpointIfNeeded(session, handle.tableName(), handle.location(), tableCredentials, handle.readVersion(), handle.metadataEntry().getCheckpointInterval(), commitVersion, Optional.empty(), Optional.empty());
             enqueueUpdateInfo(session, handle.tableName().getSchemaName(), handle.tableName().getTableName(), commitVersion, handle.metadataEntry().getSchemaString(), Optional.ofNullable(handle.metadataEntry().getDescription()));
 
@@ -2578,10 +2598,6 @@ public class DeltaLakeMetadata
             }
         }
         catch (Exception e) {
-            if (!writeCommitted) {
-                // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, handle.location(), tableCredentials, dataFileInfos);
-            }
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
 
@@ -2595,6 +2611,7 @@ public class DeltaLakeMetadata
             IsolationLevel isolationLevel,
             List<DataFileInfo> dataFileInfos,
             AtomicReference<Long> readVersion,
+            AtomicReference<Long> attemptedVersion,
             int attemptCount)
             throws IOException
     {
@@ -2605,9 +2622,11 @@ public class DeltaLakeMetadata
         List<TupleDomain<DeltaLakeColumnHandle>> enforcedSourcePartitionConstraints = sameAsTargetSourceTableHandles.stream()
                 .map(DeltaLakeTableHandle::getEnforcedPartitionConstraint)
                 .collect(toImmutableList());
-        checkForConcurrentTransactionConflicts(session, fileSystem, enforcedSourcePartitionConstraints, isolationLevel, currentVersion, readVersion, handle.location(), attemptCount);
+        if (checkForConcurrentTransactionConflicts(session, fileSystem, enforcedSourcePartitionConstraints, isolationLevel, currentVersion, readVersion, Optional.ofNullable(attemptedVersion.get()), handle.location(), attemptCount)) {
+            return attemptedVersion.get();
+        }
         long commitVersion = currentVersion + 1;
-        writeTransactionLogForInsertOperation(session, handle, sameAsTargetSourceTableHandles.isEmpty(), isolationLevel, dataFileInfos, commitVersion, currentVersion);
+        writeTransactionLogForInsertOperation(session, handle, sameAsTargetSourceTableHandles.isEmpty(), isolationLevel, dataFileInfos, commitVersion, currentVersion, attemptedVersion);
         return commitVersion;
     }
 
@@ -2624,13 +2643,18 @@ public class DeltaLakeMetadata
                 .collect(toImmutableList());
     }
 
-    private void checkForConcurrentTransactionConflicts(
+    /**
+     * Fails when a concurrent commit changes the metadata or protocol, adds or removes files in the partitions this operation read,
+     * or, on the serializable isolation level, exists at all. Returns true when the version the last attempt targeted is this query's commit.
+     */
+    private boolean checkForConcurrentTransactionConflicts(
             ConnectorSession session,
             TrinoFileSystem fileSystem,
             List<TupleDomain<DeltaLakeColumnHandle>> enforcedSourcePartitionConstraints,
             IsolationLevel isolationLevel,
             long currentVersion,
             AtomicReference<Long> readVersion,
+            Optional<Long> attemptedVersion,
             String tableLocation,
             int attemptCount)
     {
@@ -2638,6 +2662,9 @@ public class DeltaLakeMetadata
         if (currentVersion > readVersionValue) {
             for (long version = readVersionValue + 1; version <= currentVersion; version++) {
                 DeltaLakeCommitSummary commitSummary = readCommitSummary(fileSystem, tableLocation, version);
+                if (isOwnCommit(session, commitSummary, attemptedVersion)) {
+                    return true;
+                }
                 checkNoMetadataUpdates(commitSummary);
                 checkNoProtocolUpdates(commitSummary);
 
@@ -2659,37 +2686,47 @@ public class DeltaLakeMetadata
             // Avoid re-reading already processed transaction log entries in case of retries
             readVersion.set(currentVersion);
         }
+        return false;
     }
 
     /**
      * Fails when a concurrent commit changes the metadata or protocol, or removes a file this OPTIMIZE rewrote.
+     * Returns true when the version the last attempt targeted is this query's commit.
      */
-    private void checkForConcurrentOptimizeConflicts(
+    private boolean checkForConcurrentOptimizeConflicts(
             ConnectorSession session,
             TrinoFileSystem fileSystem,
             Set<DeltaLakeScannedDataFile> scannedDataFiles,
             long currentVersion,
             AtomicReference<Long> readVersion,
+            Optional<Long> attemptedVersion,
             String tableLocation,
             int attemptCount)
     {
         long readVersionValue = readVersion.get();
         if (currentVersion <= readVersionValue) {
-            return;
+            return false;
         }
-        checkForConcurrentOptimizeConflicts(fileSystem, tableLocation, scannedDataFiles, readVersionValue, currentVersion);
+        if (checkForConcurrentOptimizeConflicts(fileSystem, tableLocation, scannedDataFiles, readVersionValue, currentVersion, commitSummary -> isOwnCommit(session, commitSummary, attemptedVersion))) {
+            return true;
+        }
         LOG.debug("Completed checking for OPTIMIZE conflicts in the query %s for table versions %s to %s. Attempt: %s", session.getQueryId(), readVersionValue + 1, currentVersion, attemptCount);
         // Avoid re-reading already processed transaction log entries in case of retries
         readVersion.set(currentVersion);
+        return false;
     }
 
+    /**
+     * Returns true when the version the last attempt targeted is this query's commit.
+     */
     @VisibleForTesting
-    static void checkForConcurrentOptimizeConflicts(
+    static boolean checkForConcurrentOptimizeConflicts(
             TrinoFileSystem fileSystem,
             String tableLocation,
             Set<DeltaLakeScannedDataFile> scannedDataFiles,
             long readVersion,
-            long currentVersion)
+            long currentVersion,
+            Predicate<DeltaLakeCommitSummary> ownCommit)
     {
         Location tableLocationPath = Location.of(tableLocation);
         Set<String> scannedFilePaths = scannedDataFiles.stream()
@@ -2697,6 +2734,9 @@ public class DeltaLakeMetadata
                 .collect(toImmutableSet());
         for (long version = readVersion + 1; version <= currentVersion; version++) {
             DeltaLakeCommitSummary commitSummary = readCommitSummary(fileSystem, tableLocation, version);
+            if (ownCommit.test(commitSummary)) {
+                return true;
+            }
             checkNoMetadataUpdates(commitSummary);
             checkNoProtocolUpdates(commitSummary);
 
@@ -2706,6 +2746,7 @@ public class DeltaLakeMetadata
                 }
             }
         }
+        return false;
     }
 
     private static DeltaLakeCommitSummary readCommitSummary(TrinoFileSystem fileSystem, String tableLocation, long version)
@@ -2719,6 +2760,64 @@ public class DeltaLakeMetadata
             throw new TrinoException(DELTA_LAKE_FILESYSTEM_ERROR, "Failed to access table metadata", e);
         }
         return new DeltaLakeCommitSummary(version, transactionLogEntries, fileSystem);
+    }
+
+    /**
+     * A commit is this operation's own only if it is at the version the latest write attempt targeted, and this query wrote it.
+     */
+    private static boolean isOwnCommit(ConnectorSession session, DeltaLakeCommitSummary commitSummary, Optional<Long> attemptedVersion)
+    {
+        return attemptedVersion.isPresent()
+                && attemptedVersion.get() == commitSummary.getVersion()
+                && commitSummary.getQueryId().filter(session.getQueryId()::equals).isPresent();
+    }
+
+    /**
+     * Returns the version of this operation's own commit, when the failed write landed anyway.
+     * When no write was attempted, another writer's entry holds the attempted version, or the entry is absent after
+     * the log synchronizer reported a conflict, removes the data files the operation wrote and fails. Otherwise, when
+     * the attempted entry is absent or cannot be read, the outcome is unknown, so it fails without removing them,
+     * as a write still in flight may land and reference them.
+     */
+    private long recoverOwnCommit(
+            ConnectorSession session,
+            String tableLocation,
+            Optional<DeltaLakeTableCredentials> tableCredentials,
+            Optional<Long> attemptedVersion,
+            List<DataFileInfo> dataFiles,
+            Exception failure)
+    {
+        if (attemptedVersion.isPresent()) {
+            long version = attemptedVersion.get();
+            Optional<DeltaLakeCommitSummary> commitSummary;
+            boolean outcomeUnknown;
+            try {
+                TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
+                Location logEntry = getTransactionLogJsonEntryPath(getTransactionLogDir(tableLocation), version);
+                commitSummary = getEntriesFromJson(version, fileSystem.newInputFile(logEntry), DataSize.of(0, BYTE))
+                        .map(transactionLogEntries -> new DeltaLakeCommitSummary(version, transactionLogEntries, fileSystem));
+                // A log synchronizer reports a conflict only when it did not write the entry, or found it already written.
+                // Azure is the exception: it reports any failed rename as a conflict, including a timeout, and when deleting
+                // the temporary file fails too, the rename can still land after this read
+                outcomeUnknown = commitSummary.isEmpty() && Throwables.getCausalChain(failure).stream().noneMatch(TransactionConflictException.class::isInstance);
+            }
+            catch (IOException | RuntimeException e) {
+                failure.addSuppressed(e);
+                commitSummary = Optional.empty();
+                outcomeUnknown = true;
+            }
+            if (outcomeUnknown) {
+                // The commit may still land, so the files stay
+                throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", failure);
+            }
+            if (commitSummary.isPresent() && isOwnCommit(session, commitSummary.get(), attemptedVersion)) {
+                LOG.warn(failure, "Transaction log entry for version %s of table %s was written despite the failure, treating it as committed", version, tableLocation);
+                return version;
+            }
+        }
+        // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
+        cleanupFailedWrite(session, tableLocation, tableCredentials, dataFiles);
+        throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", failure);
     }
 
     private static void checkNoProtocolUpdates(DeltaLakeCommitSummary commitSummary)
@@ -2798,7 +2897,8 @@ public class DeltaLakeMetadata
             IsolationLevel isolationLevel,
             List<DataFileInfo> dataFileInfos,
             long commitVersion,
-            long currentVersion)
+            long currentVersion,
+            AtomicReference<Long> attemptedVersion)
             throws IOException
     {
         // it is not obvious why we need to persist this readVersion
@@ -2813,6 +2913,7 @@ public class DeltaLakeMetadata
         List<String> exactColumnNames = getExactColumnNames(insertTableHandle.metadataEntry());
         appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumns, exactColumnNames, true);
 
+        attemptedVersion.set(commitVersion);
         transactionLogWriter.flush();
     }
 
@@ -2977,13 +3078,18 @@ public class DeltaLakeMetadata
 
         Optional<Long> checkpointInterval = handle.getMetadataEntry().getCheckpointInterval();
 
-        boolean writeCommitted = false;
+        AtomicReference<Long> attemptedVersion = new AtomicReference<>();
+        long commitVersion;
         try {
             IsolationLevel isolationLevel = getIsolationLevel(handle.getMetadataEntry());
             AtomicReference<Long> readVersion = new AtomicReference<>(handle.getReadVersion());
-            long commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
-                    .get(context -> commitMergeOperation(session, mergeHandle, mergeResults, sourceTableHandles, isolationLevel, allFiles, readVersion, context.getAttemptCount()));
-            writeCommitted = true;
+            commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
+                    .get(context -> commitMergeOperation(session, mergeHandle, mergeResults, sourceTableHandles, isolationLevel, allFiles, readVersion, attemptedVersion, context.getAttemptCount()));
+        }
+        catch (RuntimeException e) {
+            commitVersion = recoverOwnCommit(session, handle.getLocation(), tableCredentials, Optional.ofNullable(attemptedVersion.get()), allFiles, e);
+        }
+        try {
             enqueueUpdateInfo(
                     session,
                     handle.getSchemaName(),
@@ -2995,10 +3101,6 @@ public class DeltaLakeMetadata
             writeCheckpointIfNeeded(session, handle.getSchemaTableName(), handle.getLocation(), tableCredentials, handle.getReadVersion(), checkpointInterval, commitVersion, Optional.empty(), Optional.empty());
         }
         catch (RuntimeException e) {
-            if (!writeCommitted) {
-                // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, handle.getLocation(), tableCredentials, allFiles);
-            }
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
         return Optional.empty();
@@ -3012,6 +3114,7 @@ public class DeltaLakeMetadata
             IsolationLevel isolationLevel,
             List<DataFileInfo> allFiles,
             AtomicReference<Long> readVersion,
+            AtomicReference<Long> attemptedVersion,
             int attemptCount)
             throws IOException
     {
@@ -3035,7 +3138,9 @@ public class DeltaLakeMetadata
                 .collect(toImmutableList());
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         long currentVersion = getMandatoryCurrentVersion(fileSystem, tableLocation, readVersion.get());
-        checkForConcurrentTransactionConflicts(session, fileSystem, enforcedSourcePartitionConstraints, isolationLevel, currentVersion, readVersion, handle.getLocation(), attemptCount);
+        if (checkForConcurrentTransactionConflicts(session, fileSystem, enforcedSourcePartitionConstraints, isolationLevel, currentVersion, readVersion, Optional.ofNullable(attemptedVersion.get()), handle.getLocation(), attemptCount)) {
+            return attemptedVersion.get();
+        }
         long commitVersion = currentVersion + 1;
 
         transactionLogWriter.appendCommitInfoEntry(getCommitInfoEntry(session, isolationLevel, commitVersion, createdTime, MERGE_OPERATION, handle.getReadVersion(), sameAsTargetSourceTableHandles.isEmpty()));
@@ -3068,6 +3173,7 @@ public class DeltaLakeMetadata
 
         appendAddFileEntries(transactionLogWriter, newFiles, partitionColumns, getExactColumnNames(handle.getMetadataEntry()), true, cloneSourceTableLocation);
 
+        attemptedVersion.set(commitVersion);
         transactionLogWriter.flush();
         return commitVersion;
     }
@@ -3240,13 +3346,18 @@ public class DeltaLakeMetadata
                 .map(dataFileInfoCodec::fromJson)
                 .collect(toImmutableList());
 
-        boolean writeCommitted = false;
+        AtomicReference<Long> attemptedVersion = new AtomicReference<>();
+        long commitVersion;
         try {
             IsolationLevel isolationLevel = getIsolationLevel(optimizeHandle.getMetadataEntry());
             AtomicReference<Long> readVersion = new AtomicReference<>(optimizeHandle.getCurrentVersion().orElseThrow(() -> new IllegalArgumentException("currentVersion not set")));
-            long commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
-                    .get(context -> commitOptimizeOperation(session, optimizeHandle, tableCredentials, isolationLevel, tableLocation, scannedDataFiles, dataFileInfos, readVersion, context.getAttemptCount()));
-            writeCommitted = true;
+            commitVersion = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
+                    .get(context -> commitOptimizeOperation(session, optimizeHandle, tableCredentials, isolationLevel, tableLocation, scannedDataFiles, dataFileInfos, readVersion, attemptedVersion, context.getAttemptCount()));
+        }
+        catch (Exception e) {
+            commitVersion = recoverOwnCommit(session, tableLocation, tableCredentials, Optional.ofNullable(attemptedVersion.get()), dataFileInfos, e);
+        }
+        try {
             enqueueUpdateInfo(
                     session,
                     executeHandle.schemaTableName().getSchemaName(),
@@ -3267,10 +3378,6 @@ public class DeltaLakeMetadata
                     Optional.empty());
         }
         catch (Exception e) {
-            if (!writeCommitted) {
-                // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
-                cleanupFailedWrite(session, executeHandle.tableLocation(), tableCredentials, dataFileInfos);
-            }
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);
         }
         long removedDeletionVectors = scannedDataFiles.stream()
@@ -3294,6 +3401,7 @@ public class DeltaLakeMetadata
             Set<DeltaLakeScannedDataFile> scannedDataFiles,
             List<DataFileInfo> dataFileInfos,
             AtomicReference<Long> readVersion,
+            AtomicReference<Long> attemptedVersion,
             int attemptCount)
             throws IOException
     {
@@ -3302,7 +3410,9 @@ public class DeltaLakeMetadata
         long createdTime = Instant.now().toEpochMilli();
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         long currentVersion = getMandatoryCurrentVersion(fileSystem, tableLocation, readVersion.get());
-        checkForConcurrentOptimizeConflicts(session, fileSystem, scannedDataFiles, currentVersion, readVersion, tableLocation, attemptCount);
+        if (checkForConcurrentOptimizeConflicts(session, fileSystem, scannedDataFiles, currentVersion, readVersion, Optional.ofNullable(attemptedVersion.get()), tableLocation, attemptCount)) {
+            return attemptedVersion.get();
+        }
         long commitVersion = currentVersion + 1;
         transactionLogWriter.appendCommitInfoEntry(getCommitInfoEntry(
                 session,
@@ -3335,6 +3445,7 @@ public class DeltaLakeMetadata
                 getColumnMappingMode(optimizeHandle.getMetadataEntry(), optimizeHandle.getProtocolEntry()));
         appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumns, getExactColumnNames(optimizeHandle.getMetadataEntry()), false);
 
+        attemptedVersion.set(commitVersion);
         transactionLogWriter.flush();
         return commitVersion;
     }
@@ -4613,12 +4724,21 @@ public class DeltaLakeMetadata
         checkWriteAllowed(session, tableHandle);
         checkWriteSupported(tableHandle);
 
+        AtomicReference<CommitDeleteOperationResult> attemptedCommit = new AtomicReference<>();
+        CommitDeleteOperationResult commitDeleteOperationResult;
         try {
             IsolationLevel isolationLevel = getIsolationLevel(tableHandle.getMetadataEntry());
             AtomicReference<Long> readVersion = new AtomicReference<>(tableHandle.getReadVersion());
-            CommitDeleteOperationResult commitDeleteOperationResult = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
-                    .get(context -> commitDeleteOperation(session, tableHandle, operation, isolationLevel, readVersion, context.getAttemptCount()));
-
+            commitDeleteOperationResult = Failsafe.with(TRANSACTION_CONFLICT_RETRY_POLICY)
+                    .get(context -> commitDeleteOperation(session, tableHandle, operation, isolationLevel, readVersion, attemptedCommit, context.getAttemptCount()));
+        }
+        catch (Exception e) {
+            Optional<Long> attemptedVersion = Optional.ofNullable(attemptedCommit.get()).map(CommitDeleteOperationResult::commitVersion);
+            // Returns only when the landed entry is this query's commit, which is the attempt recorded in attemptedCommit
+            recoverOwnCommit(session, tableHandle.location(), getTableCredentials(tableHandle.toCredentialsHandle()), attemptedVersion, ImmutableList.of(), e);
+            commitDeleteOperationResult = attemptedCommit.get();
+        }
+        try {
             writeCheckpointIfNeeded(
                     session,
                     tableHandle.getSchemaTableName(),
@@ -4649,6 +4769,7 @@ public class DeltaLakeMetadata
             String operation,
             IsolationLevel isolationLevel,
             AtomicReference<Long> readVersion,
+            AtomicReference<CommitDeleteOperationResult> attemptedCommit,
             int attemptCount)
             throws IOException
     {
@@ -4660,7 +4781,10 @@ public class DeltaLakeMetadata
         long writeTimestamp = Instant.now().toEpochMilli();
         TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);
         long currentVersion = getMandatoryCurrentVersion(fileSystem, tableLocation, readVersion.get());
-        checkForConcurrentTransactionConflicts(session, fileSystem, ImmutableList.of(tableHandle.getEnforcedPartitionConstraint()), isolationLevel, currentVersion, readVersion, tableHandle.getLocation(), attemptCount);
+        Optional<Long> attemptedVersion = Optional.ofNullable(attemptedCommit.get()).map(CommitDeleteOperationResult::commitVersion);
+        if (checkForConcurrentTransactionConflicts(session, fileSystem, ImmutableList.of(tableHandle.getEnforcedPartitionConstraint()), isolationLevel, currentVersion, readVersion, attemptedVersion, tableHandle.getLocation(), attemptCount)) {
+            return attemptedCommit.get();
+        }
         long commitVersion = currentVersion + 1;
         transactionLogWriter.appendCommitInfoEntry(getCommitInfoEntry(session, isolationLevel, commitVersion, writeTimestamp, operation, tableHandle.getReadVersion(), false));
 
@@ -4702,8 +4826,9 @@ public class DeltaLakeMetadata
             }
         }
 
+        attemptedCommit.set(new CommitDeleteOperationResult(commitVersion, allDeletedFilesStatsPresent ? OptionalLong.of(deletedRecords) : OptionalLong.empty()));
         transactionLogWriter.flush();
-        return new CommitDeleteOperationResult(commitVersion, allDeletedFilesStatsPresent ? OptionalLong.of(deletedRecords) : OptionalLong.empty());
+        return attemptedCommit.get();
     }
 
     private record CommitDeleteOperationResult(long commitVersion, OptionalLong deletedRecords)
