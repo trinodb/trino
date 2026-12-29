@@ -29,6 +29,7 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
+import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.ProjectNode;
@@ -83,6 +84,7 @@ public abstract class AbstractPredicatePushdownTest
     private static final ResolvedFunction DIVIDE_INTEGER = FUNCTIONS.resolveOperator(OperatorType.DIVIDE, ImmutableList.of(INTEGER, INTEGER));
     private static final ResolvedFunction SUBTRACT_INTEGER = FUNCTIONS.resolveOperator(OperatorType.SUBTRACT, ImmutableList.of(INTEGER, INTEGER));
     private static final ResolvedFunction MULTIPLY_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.MULTIPLY, ImmutableList.of(DOUBLE, DOUBLE));
+    private static final ResolvedFunction DIVIDE_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.DIVIDE, ImmutableList.of(DOUBLE, DOUBLE));
 
     private final boolean enableDynamicFiltering;
 
@@ -521,6 +523,26 @@ public abstract class AbstractPredicatePushdownTest
                                                                         ImmutableMap.of(
                                                                                 "CUST_KEY", "custkey",
                                                                                 "ORDER_KEY", "orderkey")))))))));
+    }
+
+    @Test
+    public void testPredicateTellingEqualGroupingKeysApartStaysAboveAggregation()
+    {
+        // 0.0 and -0.0 share a group, so a predicate that tells them apart, as 1 / totalprice does, stays above the aggregation
+        assertPlan(
+                "SELECT * FROM (" +
+                        "SELECT totalprice, count(*) " +
+                        "FROM orders " +
+                        "GROUP BY totalprice" +
+                        ") WHERE totalprice > 5e0 AND 1 / totalprice > 0",
+                anyTree(
+                        filter(
+                                comparison(GREATER_THAN, new Call(DIVIDE_DOUBLE, ImmutableList.of(new Constant(DOUBLE, 1.0), new Reference(DOUBLE, "TOTAL_PRICE"))), new Constant(DOUBLE, 0.0)),
+                                node(AggregationNode.class,
+                                        anyTree(
+                                                filter(
+                                                        comparison(GREATER_THAN, new Reference(DOUBLE, "TOTAL_PRICE"), new Constant(DOUBLE, 5.0)),
+                                                        tableScan("orders", ImmutableMap.of("TOTAL_PRICE", "totalprice"))))))));
     }
 
     @Test
