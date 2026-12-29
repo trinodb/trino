@@ -48,6 +48,7 @@ import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.gen.columnar.AndFilterEvaluator.createAndExpressionEvaluator;
 import static io.trino.sql.gen.columnar.OrFilterEvaluator.createOrExpressionEvaluator;
+import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.boundsAware;
 import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrUtils.preOrder;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
@@ -62,6 +63,7 @@ public sealed interface FilterEvaluator
                 ColumnarFilterEvaluator,
                 DynamicFilterEvaluator,
                 OrFilterEvaluator,
+                PageBoundsFilterEvaluator,
                 PageFilterEvaluator,
                 SelectAllEvaluator,
                 SelectNoneEvaluator
@@ -117,12 +119,12 @@ public sealed interface FilterEvaluator
                 if (isNotExpression(call)) {
                     yield createNotExpressionEvaluator(charVarcharCoercion, compiler, pageFilterCompiler, call, layout, filterReorderingEnabled, dynamicFilter);
                 }
-                yield createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter);
+                yield wrapBoundsAware(call, layout, createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter), dynamicFilter);
             }
             // A filter does not select null, so replacing null with false changes nothing
             case Coalesce coalesce when isBooleanReferenceOrFalse(coalesce) -> createColumnarFilterEvaluator(charVarcharCoercion, coalesce.operands().getFirst(), layout, compiler, pageFilterCompiler, filterReorderingEnabled, dynamicFilter);
             case IsNull isNull -> createIsNullExpressionEvaluator(charVarcharCoercion, compiler, isNull, layout, dynamicFilter);
-            case Logical logical when SameColumnRange.isFusedRange(logical) -> createReferenceExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, dynamicFilter);
+            case Logical logical when SameColumnRange.isFusedRange(logical) -> wrapBoundsAware(logical, layout, createReferenceExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, dynamicFilter), dynamicFilter);
             // Columnar evaluation reads the column once per term, while row-wise evaluation tests all terms in a single loop.
             // A dynamic filter has no row-wise evaluation and would not be applied at all.
             // TODO the same holds for an OR without NOT, such as x < 1 OR x > 5
@@ -225,6 +227,16 @@ public sealed interface FilterEvaluator
     {
         Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateFilter(charVarcharCoercion, isNull, layout, dynamicFilter);
         return compiledFilter.map(filterSupplier -> () -> createDictionaryAwareEvaluator(filterSupplier.get()));
+    }
+
+    // DynamicPageFilter wraps each column evaluator with its full domain directly
+    private static Optional<Supplier<FilterEvaluator>> wrapBoundsAware(
+            Expression expression,
+            Map<Symbol, Integer> layout,
+            Optional<Supplier<FilterEvaluator>> evaluator,
+            boolean dynamicFilter)
+    {
+        return dynamicFilter ? evaluator : evaluator.map(delegate -> boundsAware(expression, layout, delegate));
     }
 
     private static FilterEvaluator createDictionaryAwareEvaluator(ColumnarFilter filter)

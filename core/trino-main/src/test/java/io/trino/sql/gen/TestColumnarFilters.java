@@ -67,8 +67,8 @@ import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 import io.trino.sql.gen.columnar.ColumnarFilter;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
-import io.trino.sql.gen.columnar.ColumnarFilterEvaluator;
 import io.trino.sql.gen.columnar.FilterEvaluator;
+import io.trino.sql.gen.columnar.PageBoundsFilterEvaluator;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
@@ -734,27 +734,28 @@ public class TestColumnarFilters
         Expression rangeFilter = and(
                 comparison(LESS_THAN_OR_EQUAL, new Constant(INTEGER, CONSTANT - 5), new Reference(INTEGER, COL_INT_A)),
                 comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)));
-        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        // a single evaluator, not a conjunction; it is also decided by page bounds
+        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
         verifyFilter(inputPages, rangeFilter);
 
         // greater-than forms and upper-bound-first order fuse to the same single evaluator
         rangeFilter = and(
                 comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 250L)),
                 comparison(GREATER_THAN, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 10L)));
-        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
         verifyFilter(inputPages, rangeFilter);
 
         // contradictory (low > high) and degenerate (low == high) ranges
         Expression contradictoryRangeFilter = and(
                 comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)),
                 comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT - 5)));
-        assertThat(createFilterEvaluator(contradictoryRangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        assertThat(createFilterEvaluator(contradictoryRangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
         verifyFilter(inputPages, contradictoryRangeFilter);
 
         Expression degenerateRangeFilter = and(
                 comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)),
                 comparison(LESS_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)));
-        assertThat(createFilterEvaluator(degenerateRangeFilter)).isInstanceOf(ColumnarFilterEvaluator.class);
+        assertThat(createFilterEvaluator(degenerateRangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
         verifyFilter(inputPages, degenerateRangeFilter);
 
         // inside a wider conjunction the pair is fused and the other terms keep their own kernels

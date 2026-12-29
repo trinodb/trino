@@ -168,7 +168,7 @@ final class TestVectorizedColumnarFilter
         PageProcessor rowWise = compilePageProcessor(compiler, false);
         PageProcessor vectorized = compilePageProcessor(compiler, true);
         assertThat(vectorized).extracting("filterEvaluator", OPTIONAL).get()
-                .extracting("filter.columnarFilter").isInstanceOf(VectorizedColumnarFilter.class);
+                .extracting("delegate.filter.columnarFilter").isInstanceOf(VectorizedColumnarFilter.class);
 
         Page page = new Page(
                 createLongSequenceBlock(0, POSITION_COUNT),
