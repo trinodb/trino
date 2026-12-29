@@ -19,10 +19,13 @@ import io.trino.metadata.Metadata;
 import io.trino.metadata.TableHandle;
 import io.trino.spi.statistics.TableStatistics;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.function.Supplier;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
 public class CachingTableStatsProvider
@@ -45,6 +48,18 @@ public class CachingTableStatsProvider
     public TableStatistics getTableStatistics(TableHandle tableHandle)
     {
         return cache.computeIfAbsent(tableHandle, this::getTableStatisticsInternal);
+    }
+
+    @Override
+    public void prefetchTableStatistics(Collection<TableHandle> tableHandles)
+    {
+        List<TableHandle> missing = tableHandles.stream()
+                .distinct()
+                .filter(tableHandle -> !cache.containsKey(tableHandle))
+                .collect(toImmutableList());
+        if (missing.size() > 1) {
+            metadata.fetchTableStatisticsConcurrently(session, missing).forEach(cache::putIfAbsent);
+        }
     }
 
     private TableStatistics getTableStatisticsInternal(TableHandle tableHandle)

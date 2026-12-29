@@ -160,6 +160,7 @@ public class MockConnectorFactory
     private final WriterScalingOptions writerScalingOptions;
     private final Supplier<Set<ConnectorCapabilities>> capabilities;
     private final boolean allowSplittingReadIntoMultipleSubQueries;
+    private final boolean concurrentMetadata;
     private final boolean singleStatementWritesOnly;
     private final Supplier<ConnectorTransactionHandle> beginTransaction;
     private final Consumer<ConnectorTransactionHandle> commit;
@@ -225,6 +226,7 @@ public class MockConnectorFactory
             WriterScalingOptions writerScalingOptions,
             Supplier<Set<ConnectorCapabilities>> capabilities,
             boolean allowSplittingReadIntoMultipleSubQueries,
+            boolean concurrentMetadata,
             boolean singleStatementWritesOnly,
             Supplier<ConnectorTransactionHandle> beginTransaction,
             Consumer<ConnectorTransactionHandle> commit,
@@ -289,6 +291,7 @@ public class MockConnectorFactory
         this.writerScalingOptions = requireNonNull(writerScalingOptions, "writerScalingOptions is null");
         this.capabilities = requireNonNull(capabilities, "capabilities is null");
         this.allowSplittingReadIntoMultipleSubQueries = allowSplittingReadIntoMultipleSubQueries;
+        this.concurrentMetadata = concurrentMetadata;
         this.singleStatementWritesOnly = singleStatementWritesOnly;
         this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
         this.commit = requireNonNull(commit, "commit is null");
@@ -363,6 +366,7 @@ public class MockConnectorFactory
                 writerScalingOptions,
                 capabilities,
                 allowSplittingReadIntoMultipleSubQueries,
+                concurrentMetadata,
                 singleStatementWritesOnly,
                 beginTransaction,
                 commit,
@@ -539,6 +543,7 @@ public class MockConnectorFactory
         private WriterScalingOptions writerScalingOptions = WriterScalingOptions.DISABLED;
         private Supplier<Set<ConnectorCapabilities>> capabilities = ImmutableSet::of;
         private boolean allowSplittingReadIntoMultipleSubQueries;
+        private boolean concurrentMetadata;
 
         private boolean singleStatementWritesOnly = true;
         private Supplier<ConnectorTransactionHandle> beginTransaction = () -> MockConnectorTransactionHandle.INSTANCE;
@@ -936,6 +941,12 @@ public class MockConnectorFactory
             return this;
         }
 
+        public Builder withConcurrentMetadata()
+        {
+            this.concurrentMetadata = true;
+            return this;
+        }
+
         public Builder withSingleStatementWritesOnly(boolean singleStatementWritesOnly)
         {
             this.singleStatementWritesOnly = singleStatementWritesOnly;
@@ -1031,6 +1042,7 @@ public class MockConnectorFactory
                     writerScalingOptions,
                     capabilities,
                     allowSplittingReadIntoMultipleSubQueries,
+                    concurrentMetadata,
                     singleStatementWritesOnly,
                     beginTransaction,
                     commit,

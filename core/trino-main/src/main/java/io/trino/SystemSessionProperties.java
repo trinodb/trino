@@ -135,6 +135,8 @@ public final class SystemSessionProperties
     public static final String PREFER_PARTIAL_AGGREGATION = "prefer_partial_aggregation";
     public static final String OPTIMIZE_TOP_N_RANKING = "optimize_top_n_ranking";
     public static final String MAX_GROUPING_SETS = "max_grouping_sets";
+    public static final String CONCURRENT_METADATA_ENABLED = "concurrent_metadata_enabled";
+    public static final String CONCURRENT_METADATA_MAX_CONCURRENCY = "concurrent_metadata_max_concurrency";
     public static final String ENABLE_STATS_CALCULATOR = "enable_stats_calculator";
     public static final String STATISTICS_PRECALCULATION_FOR_PUSHDOWN_ENABLED = "statistics_precalculation_for_pushdown_enabled";
     public static final String COLLECT_PLAN_STATISTICS_FOR_ALL_QUERIES = "collect_plan_statistics_for_all_queries";
@@ -652,6 +654,17 @@ public final class SystemSessionProperties
                         "Maximum number of grouping sets in a GROUP BY",
                         featuresConfig.getMaxGroupingSets(),
                         true),
+                booleanProperty(
+                        CONCURRENT_METADATA_ENABLED,
+                        "Look up the tables of a query and their statistics concurrently, in catalogs that support it",
+                        featuresConfig.isConcurrentMetadataEnabled(),
+                        false),
+                integerProperty(
+                        CONCURRENT_METADATA_MAX_CONCURRENCY,
+                        "Maximum number of concurrent metadata lookups for a query",
+                        featuresConfig.getConcurrentMetadataMaxConcurrency(),
+                        value -> validateIntegerValue(value, CONCURRENT_METADATA_MAX_CONCURRENCY, 1, false),
+                        false),
                 booleanProperty(
                         ENABLE_STATS_CALCULATOR,
                         "Enable statistics calculator",
@@ -1633,6 +1646,16 @@ public final class SystemSessionProperties
     public static int getMaxGroupingSets(Session session)
     {
         return session.getSystemProperty(MAX_GROUPING_SETS, Integer.class);
+    }
+
+    public static boolean isConcurrentMetadataEnabled(Session session)
+    {
+        return session.getSystemProperty(CONCURRENT_METADATA_ENABLED, Boolean.class);
+    }
+
+    public static int getConcurrentMetadataMaxConcurrency(Session session)
+    {
+        return session.getSystemProperty(CONCURRENT_METADATA_MAX_CONCURRENCY, Integer.class);
     }
 
     private static void validateHideInaccessibleColumns(boolean value, boolean defaultValue)

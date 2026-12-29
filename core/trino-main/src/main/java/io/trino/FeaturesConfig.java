@@ -123,6 +123,9 @@ public class FeaturesConfig
     private DataSize filterAndProjectMinOutputPageSize = DataSize.of(500, KILOBYTE);
     private int filterAndProjectMinOutputPageRowCount = 256;
     private int maxGroupingSets = 2048;
+    private boolean concurrentMetadataEnabled = true;
+    private int concurrentMetadataMaxConcurrency = 16;
+    private int concurrentMetadataMaxTotalConcurrency = 64;
 
     private boolean legacyCatalogRoles;
     private boolean incrementalHashArrayLoadFactorEnabled = true;
@@ -492,6 +495,47 @@ public class FeaturesConfig
     public FeaturesConfig setMaxGroupingSets(int maxGroupingSets)
     {
         this.maxGroupingSets = maxGroupingSets;
+        return this;
+    }
+
+    public boolean isConcurrentMetadataEnabled()
+    {
+        return concurrentMetadataEnabled;
+    }
+
+    @Config("concurrent-metadata.enabled")
+    @ConfigDescription("Look up the tables of a query and their statistics concurrently, in catalogs that support it")
+    public FeaturesConfig setConcurrentMetadataEnabled(boolean concurrentMetadataEnabled)
+    {
+        this.concurrentMetadataEnabled = concurrentMetadataEnabled;
+        return this;
+    }
+
+    @Min(1)
+    public int getConcurrentMetadataMaxConcurrency()
+    {
+        return concurrentMetadataMaxConcurrency;
+    }
+
+    @Config("concurrent-metadata.max-concurrency")
+    @ConfigDescription("Maximum number of concurrent metadata lookups for a query")
+    public FeaturesConfig setConcurrentMetadataMaxConcurrency(int concurrentMetadataMaxConcurrency)
+    {
+        this.concurrentMetadataMaxConcurrency = concurrentMetadataMaxConcurrency;
+        return this;
+    }
+
+    @Min(1)
+    public int getConcurrentMetadataMaxTotalConcurrency()
+    {
+        return concurrentMetadataMaxTotalConcurrency;
+    }
+
+    @Config("concurrent-metadata.max-total-concurrency")
+    @ConfigDescription("Maximum number of concurrent metadata lookups across all queries")
+    public FeaturesConfig setConcurrentMetadataMaxTotalConcurrency(int concurrentMetadataMaxTotalConcurrency)
+    {
+        this.concurrentMetadataMaxTotalConcurrency = concurrentMetadataMaxTotalConcurrency;
         return this;
     }
 

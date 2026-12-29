@@ -268,6 +268,7 @@ import io.trino.sql.planner.optimizations.MetadataQueryOptimizer;
 import io.trino.sql.planner.optimizations.OptimizerStats;
 import io.trino.sql.planner.optimizations.PlanOptimizer;
 import io.trino.sql.planner.optimizations.PredicatePushDown;
+import io.trino.sql.planner.optimizations.PrefetchTableStatistics;
 import io.trino.sql.planner.optimizations.StatsRecordingPlanOptimizer;
 import io.trino.sql.planner.optimizations.TransformQuantifiedComparisonApplyToCorrelatedJoin;
 import io.trino.sql.planner.optimizations.UnaliasSymbolReferences;
@@ -817,6 +818,9 @@ public class PlanOptimizers
                                 .addAll(columnPruningRules)
                                 .add(new RemoveRedundantIdentityProjections())
                                 .build()),
+                // Fetch the statistics ReorderJoins and the cost-based rules after it ask for one table at a time,
+                // now that predicates are pushed into the table scans
+                new PrefetchTableStatistics(),
                 // Because ReorderJoins runs only once,
                 // PredicatePushDown, columnPruningOptimizer and RemoveRedundantIdentityProjections
                 // need to run beforehand in order to produce an optimal join order

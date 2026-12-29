@@ -95,6 +95,7 @@ public class Analyzer
         StatementAnalyzer analyzer = statementAnalyzerFactory.createStatementAnalyzer(analysis, session, warningCollector, CorrelationSupport.ALLOWED);
 
         try (var _ = scopedSpan(tracer, "analyze")) {
+            analyzer.prefetchTables(rewrittenStatement);
             analyzer.analyze(rewrittenStatement);
         }
 
