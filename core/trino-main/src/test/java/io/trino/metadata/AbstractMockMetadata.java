@@ -1020,6 +1020,12 @@ public abstract class AbstractMockMetadata
     }
 
     @Override
+    public Optional<TableHandle> applyUnionAll(Session session, List<TableHandle> tables, List<List<ConnectorExpression>> projections, List<Map<String, ColumnHandle>> assignments, List<String> outputNames)
+    {
+        return Optional.empty();
+    }
+
+    @Override
     public Optional<TopNApplicationResult<TableHandle>> applyTopN(Session session, TableHandle handle, long topNFunctions, List<SortItem> sortItems, Map<String, ColumnHandle> assignments)
     {
         return Optional.empty();

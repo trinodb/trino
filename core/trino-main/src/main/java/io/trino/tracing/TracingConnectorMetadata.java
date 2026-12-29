@@ -1338,6 +1338,15 @@ public class TracingConnectorMetadata
     }
 
     @Override
+    public Optional<ConnectorTableHandle> applyUnionAll(ConnectorSession session, List<ConnectorTableHandle> tables, List<List<ConnectorExpression>> projections, List<Map<String, ColumnHandle>> assignments, List<String> outputNames)
+    {
+        Span span = startSpan("applyUnionAll", tables.getFirst());
+        try (var _ = scopedSpan(span)) {
+            return delegate.applyUnionAll(session, tables, projections, assignments, outputNames);
+        }
+    }
+
+    @Override
     public Optional<TopNApplicationResult<ConnectorTableHandle>> applyTopN(ConnectorSession session, ConnectorTableHandle handle, long topNCount, List<SortItem> sortItems, Map<String, ColumnHandle> assignments)
     {
         Span span = startSpan("applyTopN", handle);

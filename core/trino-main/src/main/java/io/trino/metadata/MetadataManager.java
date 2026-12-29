@@ -2220,6 +2220,22 @@ public final class MetadataManager
     }
 
     @Override
+    public Optional<TableHandle> applyUnionAll(Session session, List<TableHandle> tables, List<List<ConnectorExpression>> projections, List<Map<String, ColumnHandle>> assignments, List<String> outputNames)
+    {
+        TableHandle first = tables.getFirst();
+        if (tables.stream().anyMatch(table -> !first.catalogHandle().equals(table.catalogHandle()) || !first.transaction().equals(table.transaction()))) {
+            return Optional.empty();
+        }
+        return getMetadata(session, first.catalogHandle()).applyUnionAll(
+                        session.toConnectorSession(first.catalogHandle()),
+                        tables.stream().map(TableHandle::connectorHandle).toList(),
+                        projections,
+                        assignments,
+                        outputNames)
+                .map(first::withConnectorHandle);
+    }
+
+    @Override
     public Optional<TopNApplicationResult<TableHandle>> applyTopN(
             Session session,
             TableHandle table,

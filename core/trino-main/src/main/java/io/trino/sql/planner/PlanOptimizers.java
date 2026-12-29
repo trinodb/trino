@@ -188,6 +188,7 @@ import io.trino.sql.planner.iterative.rule.PushTopNIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughOuterJoin;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughProject;
 import io.trino.sql.planner.iterative.rule.PushTopNThroughUnion;
+import io.trino.sql.planner.iterative.rule.PushUnionAllIntoTableScan;
 import io.trino.sql.planner.iterative.rule.PushdownFilterIntoRowNumber;
 import io.trino.sql.planner.iterative.rule.PushdownFilterIntoWindow;
 import io.trino.sql.planner.iterative.rule.PushdownLimitIntoRowNumber;
@@ -652,6 +653,7 @@ public class PlanOptimizers
                 .add(new PushSampleIntoTableScan(metadata))
                 // Disjoint with PushSampleIntoTableScan (matches BERNOULLI, while PushSampleIntoTableScan matches SYSTEM).
                 .add(new ImplementBernoulliSampleAsFilter(metadata))
+                .add(new PushUnionAllIntoTableScan(metadata))
                 .add(new PushAggregationIntoTableScan(plannerContext))
                 .add(new PushDistinctLimitIntoTableScan(plannerContext))
                 .add(new PushTopNIntoTableScan(metadata))
