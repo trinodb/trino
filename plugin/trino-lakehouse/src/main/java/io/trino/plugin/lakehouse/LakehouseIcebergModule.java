@@ -68,6 +68,7 @@ import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.configuration.ConfigBinder.configBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
 import static io.trino.plugin.lakehouse.TableType.ICEBERG;
+import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
 public class LakehouseIcebergModule
         extends AbstractConfigurationAwareModule
@@ -91,6 +92,7 @@ public class LakehouseIcebergModule
         binder.bind(IcebergMetadataFactory.class).in(Scopes.SINGLETON);
         binder.bind(IcebergFileWriterFactory.class).in(Scopes.SINGLETON);
         binder.bind(TableStatisticsReader.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(TableStatisticsReader.class).withGeneratedName();
         binder.bind(TableStatisticsWriter.class).in(Scopes.SINGLETON);
         binder.bind(IcebergFileSystemFactory.class).to(DefaultIcebergFileSystemFactory.class).in(Scopes.SINGLETON);
         binder.bind(IcebergFileNameProvider.class).to(DefaultIcebergFileNameProvider.class).in(Scopes.SINGLETON);

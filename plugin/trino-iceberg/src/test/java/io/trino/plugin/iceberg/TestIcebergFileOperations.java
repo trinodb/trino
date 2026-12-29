@@ -121,8 +121,9 @@ public class TestIcebergFileOperations
         queryRunner.installPlugin(new TestingIcebergPlugin(dataDirectory));
         queryRunner.createCatalog(ICEBERG_CATALOG, "iceberg", ImmutableMap.<String, String>builder()
                 .put("iceberg.split-manager-threads", "0")
-                // FS accesses with metadata cache are tested separately in io.trino.plugin.iceberg.TestIcebergMemoryCacheFileOperations
+                // FS accesses with metadata cache and table statistics cache are tested separately in io.trino.plugin.iceberg.TestIcebergMemoryCacheFileOperations
                 .put("iceberg.metadata-cache.enabled", "false")
+                .put("iceberg.table-statistics.cache-ttl", "0s")
                 .buildOrThrow());
 
         metastore = getHiveMetastore(queryRunner);

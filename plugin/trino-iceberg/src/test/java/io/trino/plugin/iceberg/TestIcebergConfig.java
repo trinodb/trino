@@ -48,6 +48,7 @@ import static io.trino.plugin.iceberg.ParquetFooterCacheType.MEMORY;
 import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
 import static java.util.concurrent.TimeUnit.DAYS;
 import static java.util.concurrent.TimeUnit.HOURS;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class TestIcebergConfig
@@ -67,6 +68,8 @@ public class TestIcebergConfig
                 .setCatalogType(HIVE_METASTORE)
                 .setDynamicFilteringWaitTimeout(new Duration(1, SECONDS))
                 .setTableStatisticsEnabled(true)
+                .setTableStatisticsCacheTtl(new Duration(1, HOURS))
+                .setTableStatisticsCacheMaxRetainedSize(DataSize.of(128, MEGABYTE))
                 .setCollectExtendedStatisticsOnWrite(true)
                 .setNdvSketchAlgorithm(THETA)
                 .setProjectionPushdownEnabled(true)
@@ -124,6 +127,8 @@ public class TestIcebergConfig
                 .put("iceberg.catalog.type", "GLUE")
                 .put("iceberg.dynamic-filtering.wait-timeout", "1h")
                 .put("iceberg.table-statistics-enabled", "false")
+                .put("iceberg.table-statistics.cache-ttl", "10m")
+                .put("iceberg.table-statistics.cache-max-retained-size", "64MB")
                 .put("iceberg.extended-statistics.collect-on-write", "false")
                 .put("iceberg.extended-statistics.ndv-sketch-algorithm", "HLL")
                 .put("iceberg.projection-pushdown-enabled", "false")
@@ -178,6 +183,8 @@ public class TestIcebergConfig
                 .setCatalogType(GLUE)
                 .setDynamicFilteringWaitTimeout(Duration.valueOf("1h"))
                 .setTableStatisticsEnabled(false)
+                .setTableStatisticsCacheTtl(new Duration(10, MINUTES))
+                .setTableStatisticsCacheMaxRetainedSize(DataSize.of(64, MEGABYTE))
                 .setCollectExtendedStatisticsOnWrite(false)
                 .setNdvSketchAlgorithm(HLL)
                 .setProjectionPushdownEnabled(false)

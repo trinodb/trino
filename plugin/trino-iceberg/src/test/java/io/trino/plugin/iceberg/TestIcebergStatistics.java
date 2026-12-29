@@ -962,6 +962,38 @@ public class TestIcebergStatistics
     }
 
     @Test
+    public void testShowStatsWithoutProjectionPushdown()
+    {
+        String tableName = "test_show_stats_without_projection_pushdown_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + " AS SELECT nationkey, regionkey FROM tpch.tiny.nation", 25);
+        Session withoutProjectionPushdown = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "projection_pushdown_enabled", "false")
+                .build();
+        String withoutColumnStatistics =
+                """
+                VALUES
+                  ('nationkey', null, null, null, null, null, null),
+                  ('regionkey', null, null, null, null, null, null),
+                  (null, null, null, null, 25, null, null)
+                """;
+
+        assertQuery(withoutProjectionPushdown, "SHOW STATS FOR " + tableName, withoutColumnStatistics);
+
+        // Column statistics another query read do not change the estimates of a query that requests none
+        assertQuery(
+                "SHOW STATS FOR " + tableName,
+                """
+                VALUES
+                  ('nationkey', null, 25, 0, null, '0', '24'),
+                  ('regionkey', null, 5, 0, null, '0', '4'),
+                  (null, null, null, null, 25, null, null)
+                """);
+        assertQuery(withoutProjectionPushdown, "SHOW STATS FOR " + tableName, withoutColumnStatistics);
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
     public void testShowStatsAsOf()
     {
         Session writeSession = withStatsOnWrite(getSession(), false);

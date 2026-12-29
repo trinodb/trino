@@ -117,7 +117,8 @@ public final class IcebergTestUtils
 
     public static final TableStatisticsReader TABLE_STATISTICS_READER = new TableStatisticsReader(
             TESTING_TYPE_MANAGER,
-            newDirectExecutorService());
+            newDirectExecutorService(),
+            new IcebergConfig());
 
     public static final ForwardingFileIoFactory FILE_IO_FACTORY = new ForwardingFileIoFactory(newDirectExecutorService());
 
