@@ -13,6 +13,8 @@
  */
 package io.trino.blob.cache.local;
 
+import com.google.common.hash.HashCode;
+
 import java.nio.ByteBuffer;
 
 /**
@@ -30,6 +32,12 @@ interface PageProtection
      * End of the name of all files. Files with another suffix can not be read and are deleted.
      */
     String fileSuffix();
+
+    /**
+     * Returns the hash to use in place of the given one, so that file names do not reveal more than
+     * the content of the files does.
+     */
+    HashCode protectHash(String purpose, HashCode hash);
 
     /**
      * Returns the sealer for a single write of the given page.

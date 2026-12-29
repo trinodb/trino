@@ -13,6 +13,8 @@
  */
 package io.trino.blob.cache.local;
 
+import com.google.common.hash.HashCode;
+
 import java.nio.ByteBuffer;
 import java.util.zip.CRC32C;
 
@@ -35,6 +37,12 @@ final class ChecksumProtection
     public String fileSuffix()
     {
         return ".crc";
+    }
+
+    @Override
+    public HashCode protectHash(String purpose, HashCode hash)
+    {
+        return hash;
     }
 
     @Override

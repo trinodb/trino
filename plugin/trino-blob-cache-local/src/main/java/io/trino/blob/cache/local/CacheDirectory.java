@@ -166,7 +166,7 @@ final class CacheDirectory
             Files.createDirectories(catalogDirectory);
             Files.createDirectories(temporaryDirectory);
             deleteFiles(temporaryDirectory, _ -> true);
-            // Of another protection. The sweeper deletes the pages.
+            // Of another protection or key. The sweeper deletes the pages.
             deleteFiles(catalogDirectory, name -> !isReadable(name));
             CatalogSalt.forceDirectory(catalogDirectory);
             deleteFiles(directory, name -> name.startsWith(SKETCH_NAME) && !name.equals(sketchFile.getFileName().toString()));
@@ -750,7 +750,7 @@ final class CacheDirectory
 
     private record StoredPage(PageId page, long charge, int accesses, long writeTimeMillis) {}
 
-    // Written with another protection
+    // Written with a key that no longer exists, or with another protection
     private record UnreadableFile(Path path, long charge) {}
 
     private record DirectoryLock(Path directory, FileChannel channel)

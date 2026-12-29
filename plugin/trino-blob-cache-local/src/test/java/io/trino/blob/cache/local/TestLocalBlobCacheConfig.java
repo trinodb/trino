@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 
@@ -30,13 +31,17 @@ import static io.airlift.configuration.testing.ConfigAssertions.assertFullMappin
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.blob.cache.local.PageProtectionMode.CHECKSUM;
+import static io.trino.blob.cache.local.PageProtectionMode.ENCRYPTED;
 import static io.trino.blob.cache.local.PageProtectionMode.NONE;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestLocalBlobCacheConfig
 {
+    private static final String KEY = Base64.getEncoder().encodeToString(new byte[32]);
+
     @Test
     void testDefaults()
     {
@@ -46,7 +51,8 @@ final class TestLocalBlobCacheConfig
                 .setMaxCacheDiskUsagePercentages(ImmutableList.of())
                 .setCacheTtl(Duration.valueOf("7d"))
                 .setCachePageSize(DataSize.valueOf("1MB"))
-                .setPageProtection(NONE));
+                .setPageProtection(NONE)
+                .setEncryptionKey(null));
     }
 
     @Test
@@ -57,7 +63,8 @@ final class TestLocalBlobCacheConfig
                 .put("fs.cache.max-sizes", "1GB,2GB")
                 .put("fs.cache.ttl", "1d")
                 .put("fs.cache.page-size", "7MB")
-                .put("fs.cache.page-protection", "CHECKSUM")
+                .put("fs.cache.page-protection", "ENCRYPTED")
+                .put("fs.cache.encryption-key", KEY)
                 .buildOrThrow();
 
         LocalBlobCacheConfig expected = new LocalBlobCacheConfig()
@@ -65,7 +72,8 @@ final class TestLocalBlobCacheConfig
                 .setMaxCacheSizes(ImmutableList.of(DataSize.valueOf("1GB"), DataSize.valueOf("2GB")))
                 .setCacheTtl(Duration.valueOf("1d"))
                 .setCachePageSize(DataSize.valueOf("7MB"))
-                .setPageProtection(CHECKSUM);
+                .setPageProtection(ENCRYPTED)
+                .setEncryptionKey(KEY);
 
         assertFullMapping(properties, expected, ImmutableSet.of("fs.cache.max-disk-usage-percentages"));
     }
@@ -85,7 +93,27 @@ final class TestLocalBlobCacheConfig
                 "fs.cache.max-sizes",
                 "fs.cache.ttl",
                 "fs.cache.page-size",
-                "fs.cache.page-protection"));
+                "fs.cache.page-protection",
+                "fs.cache.encryption-key"));
+    }
+
+    @Test
+    void testEncryptionKey()
+    {
+        assertValidates(new LocalBlobCacheConfig()
+                .setCacheDirectories(ImmutableList.of("/cache"))
+                .setMaxCacheSizes(ImmutableList.of(DataSize.valueOf("1GB")))
+                .setPageProtection(ENCRYPTED));
+        assertFailsValidation(
+                new LocalBlobCacheConfig().setPageProtection(ENCRYPTED).setEncryptionKey(Base64.getEncoder().encodeToString(new byte[16])),
+                "encryptionKeyAes256",
+                "fs.cache.encryption-key must be 256 bits long",
+                AssertTrue.class);
+        assertFailsValidation(
+                new LocalBlobCacheConfig().setPageProtection(CHECKSUM).setEncryptionKey(KEY),
+                "encryptionKeyUsed",
+                "fs.cache.encryption-key can only be used when fs.cache.page-protection is ENCRYPTED",
+                AssertTrue.class);
     }
 
     @Test

@@ -46,6 +46,9 @@ import java.nio.file.attribute.PosixFilePermissions;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashSet;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -60,11 +63,13 @@ import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.blob.cache.local.PageProtectionMode.CHECKSUM;
+import static io.trino.blob.cache.local.PageProtectionMode.ENCRYPTED;
 import static io.trino.blob.cache.local.PageProtectionMode.NONE;
 import static io.trino.spi.cache.CacheCapability.CAN_EXCEED_HEAP_SIZE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.lang.management.ManagementFactory.getPlatformMBeanServer;
+import static java.nio.charset.StandardCharsets.ISO_8859_1;
 import static java.util.concurrent.Executors.newVirtualThreadPerTaskExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -299,7 +304,7 @@ final class TestLocalBlobCache
 
             // The high bits of the length of the blob
             byte[] damagedLength = valid.clone();
-            damagedLength[4080] ^= 0x40;
+            damagedLength[protection == ENCRYPTED ? 4052 : 4080] ^= 0x40;
             damagedContents.add(damagedLength);
             // Invalidating the blob would otherwise go through trillions of pages
             Files.write(page, damagedLength);
@@ -319,9 +324,45 @@ final class TestLocalBlobCache
     }
 
     @Test
-    void testChangedProtection()
+    void testEncryption()
             throws IOException
     {
+        LocalBlobCacheConfig config = config().setPageProtection(ENCRYPTED).setEncryptionKey(key(1));
+        TestingSource source = new TestingSource("blob", 20 * PAGE_SIZE);
+        Arrays.fill(source.content, (byte) 'x');
+        Set<String> salts = new HashSet<>();
+        // Every write of a page has another salt, and therefore key, also after a restart
+        for (int round = 0; round < 2; round++) {
+            try (TestingCache cache = new TestingCache(config)) {
+                cache.awaitInitialized();
+                cache.assertRead(source, 0, source.content.length);
+                assertThat(source.takeLoads()).isNotEmpty();
+                cache.assertRead(source, 1, source.content.length - 2);
+                assertThat(source.takeLoads()).isEmpty();
+
+                assertThat(storedPages()).hasSize(20);
+                for (Path page : storedPages()) {
+                    byte[] file = Files.readAllBytes(page);
+                    assertThat(new String(file, ISO_8859_1)).doesNotContain("xxxxxxxx");
+                    assertThat(salts.add(HexFormat.of().formatHex(file, file.length - 16, file.length))).isTrue();
+                }
+                cache.cache.tryInvalidate(source.key, cache.salt);
+                assertThat(storedPages()).isEmpty();
+            }
+        }
+    }
+
+    @Test
+    void testRestartWithEncryption()
+            throws IOException
+    {
+        // Changing the key or protection makes the existing pages unreadable, and so does a restart without a configured key
+        assertUsedAfterRestart(config().setPageProtection(ENCRYPTED).setEncryptionKey(key(1)), false);
+        assertUsedAfterRestart(config().setPageProtection(ENCRYPTED).setEncryptionKey(key(1)), true);
+        assertUsedAfterRestart(config().setPageProtection(ENCRYPTED).setEncryptionKey(key(2)), false);
+        assertUsedAfterRestart(config().setPageProtection(ENCRYPTED).setEncryptionKey(key(1)), false);
+        assertUsedAfterRestart(config().setPageProtection(ENCRYPTED), false);
+        assertUsedAfterRestart(config().setPageProtection(ENCRYPTED), false);
         assertUsedAfterRestart(config().setPageProtection(CHECKSUM), false);
         assertUsedAfterRestart(config().setPageProtection(CHECKSUM), true);
         assertUsedAfterRestart(config().setPageProtection(NONE), false);
@@ -342,10 +383,17 @@ final class TestLocalBlobCache
             assertThat(sources).allMatch(source -> source.loads.isEmpty());
             assertThat(cache.cache.getDiskStats().getCorruptPages()).isEqualTo(0);
         }
-        // Nothing else remains of another protection either
+        // Nothing else remains of other keys either
         try (Stream<Path> catalogs = Files.list(directory.resolve("v1/catalogs"))) {
             assertThat(catalogs).hasSize(1);
         }
+    }
+
+    private static String key(int seed)
+    {
+        byte[] key = new byte[32];
+        new Random(seed).nextBytes(key);
+        return Base64.getEncoder().encodeToString(key);
     }
 
     @Test

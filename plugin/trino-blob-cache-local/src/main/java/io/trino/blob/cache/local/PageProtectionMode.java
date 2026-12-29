@@ -14,7 +14,7 @@
 package io.trino.blob.cache.local;
 
 /**
- * How pages are protected on disk.
+ * How pages are protected on disk. Exactly one applies, as encryption also detects all damage.
  */
 public enum PageProtectionMode
 {
@@ -27,4 +27,8 @@ public enum PageProtectionMode
      * Detects all accidental damage.
      */
     CHECKSUM,
+    /**
+     * Makes pages unreadable without the key, and detects all damage and manipulation.
+     */
+    ENCRYPTED,
 }
