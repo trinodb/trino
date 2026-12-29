@@ -362,6 +362,10 @@ public class TestStringFunctions
         assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "'%s'".formatted("x".repeat(1001)), "'%s'".formatted("x".repeat(1001)))::evaluate)
                 .hasMessage("The combined inputs for Levenshtein distance are too large");
 
+        // Test for lengths whose product overflows an int
+        assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "'%s'".formatted("x".repeat(46_342)), "'%s'".formatted("x".repeat(46_342)))::evaluate)
+                .hasMessage("The combined inputs for Levenshtein distance are too large");
+
         assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "'hello'", "'%s'".formatted("x".repeat(500_000)))::evaluate)
                 .hasMessage("The combined inputs for Levenshtein distance are too large");
 
