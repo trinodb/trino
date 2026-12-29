@@ -2518,6 +2518,26 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    public void testUpdateWithCheckConstraint()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_update_check_constraint_",
+                "(a INT, b INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 10)", 1);
+            appendCheckConstraints(tableName, ImmutableMap.of("delta.constraints.a_positive", "a > 0"));
+
+            // SET expressions read the values from before the update
+            assertUpdate("UPDATE " + tableName + " SET a = a + 1, b = a", 1);
+            assertQuery("SELECT * FROM " + tableName, "VALUES (2, 1)");
+
+            assertQueryFails("UPDATE " + tableName + " SET a = a - 2", "\\QCheck constraint violation: (\"a\" > 0)");
+            assertQuery("SELECT * FROM " + tableName, "VALUES (2, 1)");
+        }
+    }
+
+    @Test
     public void testUnsupportedCheckConstraintDmlAndDdl()
             throws Exception
     {
