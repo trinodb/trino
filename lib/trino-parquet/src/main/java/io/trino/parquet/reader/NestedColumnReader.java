@@ -69,7 +69,8 @@ public class NestedColumnReader<BufferType>
                 field.getDefinitionLevel(),
                 field.getRepetitionLevel(),
                 levelsDecoderProvider,
-                memoryContext);
+                memoryContext,
+                true);
     }
 
     @Override

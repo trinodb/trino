@@ -40,6 +40,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.parquet.ParquetEncoding.RLE;
 import static io.trino.parquet.ParquetReaderUtils.castToByte;
+import static io.trino.parquet.reader.AbstractColumnReader.throwEndOfBatchException;
 import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -91,6 +92,7 @@ final class NestedLevelReader
     private final int maxRepetitionLevel;
     private final LevelsDecoderProvider levelsDecoderProvider;
     private final LocalMemoryContext memoryContext;
+    private final boolean trackAllValuesDefined;
 
     private PageReader pageReader;
     private RowRangesIterator rowRanges;
@@ -114,13 +116,22 @@ final class NestedLevelReader
             int maxDefinitionLevel,
             int maxRepetitionLevel,
             LevelsDecoderProvider levelsDecoderProvider,
-            LocalMemoryContext memoryContext)
+            LocalMemoryContext memoryContext,
+            boolean trackAllValuesDefined)
     {
         this.descriptor = requireNonNull(descriptor, "descriptor is null");
         this.maxDefinitionLevel = maxDefinitionLevel;
         this.maxRepetitionLevel = maxRepetitionLevel;
         this.levelsDecoderProvider = requireNonNull(levelsDecoderProvider, "levelsDecoderProvider is null");
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
+        this.trackAllValuesDefined = trackAllValuesDefined;
+    }
+
+    void close()
+    {
+        if (pageReader != null) {
+            pageReader.close();
+        }
     }
 
     boolean hasPageReader()
@@ -204,6 +215,68 @@ final class NestedLevelReader
     void skipDefinitionLevels(int valueCount)
     {
         definitionLevelDecoder.skip(valueCount);
+    }
+
+    ColumnLevels readLevels()
+    {
+        seek(() -> readNextPage(0), this::skipDefinitionLevels, 0);
+
+        IntegersBuffer outputRepetitionLevels = new IntegersBuffer();
+        IntegersBuffer outputDefinitionLevels = new IntegersBuffer();
+        int remainingInBatch = nextBatchSize;
+        while (remainingInBatch > 0) {
+            if (remainingPageValueCount == 0) {
+                if (!readNextPage(0)) {
+                    if (pageLastRowUnfinished && remainingInBatch == 1) {
+                        break;
+                    }
+                    throwEndOfBatchException(remainingInBatch);
+                }
+
+                if (pageLastRowUnfinished) {
+                    int pageIndex = readUnfinishedRow();
+                    if (pageLastRowSkipped) {
+                        remainingPageValueCount -= pageIndex;
+                        definitionLevelDecoder.skip(pageIndex);
+                        if (pageIndex == pageValueCount) {
+                            continue;
+                        }
+                    }
+                    else {
+                        if (pageIndex > 0) {
+                            int[] definitionLevels = new int[pageIndex];
+                            definitionLevelDecoder.read(definitionLevels, 0, definitionLevels.length);
+                            outputDefinitionLevels.add(definitionLevels);
+                            addRepetitionLevels(outputRepetitionLevels, 0, pageIndex);
+                            remainingPageValueCount -= pageIndex;
+                        }
+                        if (pageIndex == pageValueCount) {
+                            continue;
+                        }
+                        remainingInBatch--;
+                    }
+                }
+            }
+
+            if (skip(this::skipDefinitionLevels)) {
+                continue;
+            }
+            ValueCount valueCount = nextBatchPositions(remainingInBatch);
+            int pageValuesIndex = getPageValuesIndex();
+            int[] definitionLevels = new int[valueCount.values()];
+            definitionLevelDecoder.read(definitionLevels, 0, definitionLevels.length);
+            outputDefinitionLevels.add(definitionLevels);
+            addRepetitionLevels(outputRepetitionLevels, pageValuesIndex, valueCount.values());
+            remainingPageValueCount -= valueCount.values();
+
+            remainingInBatch -= valueCount.rows();
+        }
+
+        finishRead();
+
+        int[] definitionLevels = outputDefinitionLevels.getMergedBuffer();
+        int[] repetitionLevels = hasRepetitionLevels() ? outputRepetitionLevels.getMergedBuffer() : new int[definitionLevels.length];
+        return new ColumnLevels(definitionLevels, repetitionLevels);
     }
 
     void seek(BooleanSupplier readNextPage, IntConsumer skipValues, long extraRetainedBytes)
@@ -375,6 +448,11 @@ final class NestedLevelReader
         output.add(Arrays.copyOfRange(repetitionBuffer, pageValuesIndex, pageValuesIndex + valueCount));
     }
 
+    private boolean readNextPage(long extraRetainedBytes)
+    {
+        return readNextPage(extraRetainedBytes, (_, _) -> {});
+    }
+
     boolean readNextPage(long extraRetainedBytes, BiConsumer<ParquetEncoding, Slice> valueDecoderInitializer)
     {
         DataPage page = pageReader.readPage();
@@ -441,7 +519,9 @@ final class NestedLevelReader
             int bufferSize = buffer.getInt(0); // We need to read the size even if there is no definition
             Slice definitionLevels = buffer.slice(Integer.BYTES, bufferSize);
             definitionLevelDecoder.init(new SimpleSliceInputStream(definitionLevels));
-            pageAllValuesDefined = RleBitPackingHybridDecoder.isSingleRleRun(definitionLevels, maxDefinitionLevel, page.getValueCount());
+            if (trackAllValuesDefined) {
+                pageAllValuesDefined = RleBitPackingHybridDecoder.isSingleRleRun(definitionLevels, maxDefinitionLevel, page.getValueCount());
+            }
             buffer = buffer.slice(bufferSize + Integer.BYTES, buffer.length() - bufferSize - Integer.BYTES);
         }
 
@@ -452,7 +532,8 @@ final class NestedLevelReader
     {
         definitionLevelDecoder = levelsDecoderProvider.create(maxDefinitionLevel);
         definitionLevelDecoder.init(new SimpleSliceInputStream(page.getDefinitionLevels()));
-        pageAllValuesDefined = maxDefinitionLevel > 0
+        pageAllValuesDefined = trackAllValuesDefined
+                && maxDefinitionLevel > 0
                 && RleBitPackingHybridDecoder.isSingleRleRun(page.getDefinitionLevels(), maxDefinitionLevel, page.getValueCount());
 
         repetitionLevelDecoder = levelsDecoderProvider.create(maxRepetitionLevel);
