@@ -159,6 +159,7 @@ public class PlainByteArrayDecoders
                 currentInputOffset += positionLength + Integer.BYTES;
             }
 
+            input.checkAvailable(currentInputOffset);
             values.addChunk(createOutputBuffer(values.getOffsets(), offset, length, inputSlice, outputBufferSize));
             input.skip(currentInputOffset);
         }
