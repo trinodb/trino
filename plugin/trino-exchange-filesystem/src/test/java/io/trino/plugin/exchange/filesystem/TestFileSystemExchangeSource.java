@@ -181,6 +181,26 @@ public class TestFileSystemExchangeSource
         }
     }
 
+    @Test
+    public void testCloseUnblocksSourceBlockedOnFiles()
+    {
+        ExchangeId exchangeId = new ExchangeId("exchange");
+        FileSystemExchangeSource source = new FileSystemExchangeSource(new TestingExchangeStorage(), new FileSystemExchangeStats(), 1024, 2, 1);
+        source.setOutputSelector(ExchangeSourceOutputSelector.builder(ImmutableSet.of(exchangeId))
+                .include(exchangeId, 0, 0)
+                .setPartitionCount(exchangeId, 1)
+                .setFinal()
+                .build());
+
+        // more source handles may still arrive, so the source must be blocked
+        CompletableFuture<Void> blocked = source.isBlocked();
+        assertThat(blocked).isNotDone();
+
+        source.close();
+        assertThat(blocked).isDone();
+        assertThat(source.isFinished()).isTrue();
+    }
+
     private static class TestingExchangeStorage
             implements FileSystemExchangeStorage
     {
