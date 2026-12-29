@@ -20,11 +20,10 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.parquet.reader.flat.ColumnAdapter.checkValidityWord;
 import static java.lang.Math.toIntExact;
 
 public class ShortColumnAdapter
-        implements ColumnAdapter<short[]>
+        extends FixedWidthColumnAdapter<short[]>
 {
     public static final ShortColumnAdapter SHORT_ADAPTER = new ShortColumnAdapter();
 
@@ -47,19 +46,19 @@ public class ShortColumnAdapter
     }
 
     @Override
-    public void copyValue(short[] source, int sourceIndex, short[] destination, int destinationIndex)
+    protected void copyValue(short[] source, int sourceIndex, short[] destination, int destinationIndex)
     {
         destination[destinationIndex] = source[sourceIndex];
     }
 
     @Override
-    public void copyValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, int length)
+    protected void copyValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex, destination, destinationIndex, length);
     }
 
     @Override
-    public void copyScatteredValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, long validBits, int length)
+    protected void copyScatteredValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, long validBits, int length)
     {
         checkValidityWord(validBits, length);
         int validCount = Long.bitCount(validBits);
@@ -85,7 +84,7 @@ public class ShortColumnAdapter
     }
 
     @Override
-    public void decodeScatteredDictionaryIds(short[] values, int offset, long validBits, int[] ids, int idsOffset, short[] dictionary)
+    protected void decodeScatteredDictionaryIds(short[] values, int offset, long validBits, int[] ids, int idsOffset, short[] dictionary)
     {
         int count = Long.bitCount(validBits);
         for (int i = 0; i < count; i++) {

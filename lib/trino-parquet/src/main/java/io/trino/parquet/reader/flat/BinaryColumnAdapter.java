@@ -47,30 +47,9 @@ public class BinaryColumnAdapter
     }
 
     @Override
-    public void copyValue(BinaryBuffer source, int sourceIndex, BinaryBuffer destination, int destinationIndex)
-    {
-        // ignore as unpackNullValues is overridden
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
     public Block createNullableBlock(long[] valueIsValid, BinaryBuffer values)
     {
         return createBlock(values, Optional.of(valueIsValid));
-    }
-
-    @Override
-    public void copyValues(BinaryBuffer source, int sourceIndex, BinaryBuffer destination, int destinationIndex, int length)
-    {
-        // ignore as unpackNullValues is overridden
-        throw new UnsupportedOperationException();
-    }
-
-    @Override
-    public void copyScatteredValues(BinaryBuffer source, int sourceIndex, BinaryBuffer destination, int destinationIndex, long validBits, int length)
-    {
-        // ignore as unpackNullValues is overridden
-        throw new UnsupportedOperationException();
     }
 
     @Override
@@ -192,13 +171,6 @@ public class BinaryColumnAdapter
         }
 
         values.addChunk(Slices.wrappedBuffer(outputChunk));
-    }
-
-    @Override
-    public void decodeScatteredDictionaryIds(BinaryBuffer values, int offset, long validBits, int[] ids, int idsOffset, BinaryBuffer dictionary)
-    {
-        // ignore as decodeNullableDictionaryIds is overridden
-        throw new UnsupportedOperationException();
     }
 
     @Override

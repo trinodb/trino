@@ -20,10 +20,9 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.parquet.reader.flat.ColumnAdapter.checkValidityWord;
 
 public class Int128ColumnAdapter
-        implements ColumnAdapter<long[]>
+        extends FixedWidthColumnAdapter<long[]>
 {
     public static final Int128ColumnAdapter INT128_ADAPTER = new Int128ColumnAdapter();
 
@@ -46,20 +45,20 @@ public class Int128ColumnAdapter
     }
 
     @Override
-    public void copyValue(long[] source, int sourceIndex, long[] destination, int destinationIndex)
+    protected void copyValue(long[] source, int sourceIndex, long[] destination, int destinationIndex)
     {
         destination[destinationIndex * 2] = source[sourceIndex * 2];
         destination[(destinationIndex * 2) + 1] = source[(sourceIndex * 2) + 1];
     }
 
     @Override
-    public void copyValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, int length)
+    protected void copyValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex * 2, destination, destinationIndex * 2, length * 2);
     }
 
     @Override
-    public void copyScatteredValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, long validBits, int length)
+    protected void copyScatteredValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, long validBits, int length)
     {
         checkValidityWord(validBits, length);
         int validCount = Long.bitCount(validBits);
@@ -92,7 +91,7 @@ public class Int128ColumnAdapter
     }
 
     @Override
-    public void decodeScatteredDictionaryIds(long[] values, int offset, long validBits, int[] ids, int idsOffset, long[] dictionary)
+    protected void decodeScatteredDictionaryIds(long[] values, int offset, long validBits, int[] ids, int idsOffset, long[] dictionary)
     {
         int count = Long.bitCount(validBits);
         for (int i = 0; i < count; i++) {
