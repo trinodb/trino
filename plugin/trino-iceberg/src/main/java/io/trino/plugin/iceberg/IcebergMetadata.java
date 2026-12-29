@@ -38,6 +38,7 @@ import io.trino.metastore.Column;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.TableInfo;
+import io.trino.metastore.TableInfo.ExtendedRelationType;
 import io.trino.orc.OrcReaderOptions;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.plugin.base.classloader.ClassLoaderSafeSystemTable;
@@ -114,6 +115,7 @@ import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.DiscretePredicates;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.MaterializedViewFreshness;
+import io.trino.spi.connector.MaterializedViewNotFoundException;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RelationCommentMetadata;
@@ -249,6 +251,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
+import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -460,6 +464,7 @@ import static java.lang.Boolean.parseBoolean;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.max;
 import static java.lang.String.format;
+import static java.util.Comparator.comparingInt;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
@@ -1323,24 +1328,18 @@ public class IcebergMetadata
     @Override
     public Iterator<TableColumnsMetadata> streamTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
     {
-        requireNonNull(prefix, "prefix is null");
-        List<SchemaTableName> schemaTableNames;
-        if (prefix.getTable().isEmpty()) {
-            schemaTableNames = catalog.listTables(session, prefix.getSchema()).stream()
-                    .map(TableInfo::tableName)
-                    .collect(toImmutableList());
-        }
-        else {
-            schemaTableNames = ImmutableList.of(prefix.toSchemaTableName());
-        }
+        throw new UnsupportedOperationException("The deprecated streamTableColumns is not supported because streamRelationColumns is implemented instead");
+    }
 
+    private Stream<RelationColumnsMetadata> streamTableRelationColumns(ConnectorSession session, List<SchemaTableName> schemaTableNames)
+    {
         return Lists.partition(schemaTableNames, GET_METADATA_BATCH_SIZE).stream()
                 .map(tableBatch -> {
-                    ImmutableList.Builder<TableColumnsMetadata> tableMetadatas = ImmutableList.builderWithExpectedSize(tableBatch.size());
+                    ImmutableList.Builder<RelationColumnsMetadata> tableMetadatas = ImmutableList.builderWithExpectedSize(tableBatch.size());
                     Set<SchemaTableName> remainingTables = new HashSet<>(tableBatch.size());
                     for (SchemaTableName tableName : tableBatch) {
                         if (redirectTable(session, tableName).isPresent()) {
-                            tableMetadatas.add(TableColumnsMetadata.forRedirectedTable(tableName));
+                            tableMetadatas.add(RelationColumnsMetadata.forRedirectedTable(tableName));
                         }
                         else {
                             remainingTables.add(tableName);
@@ -1350,15 +1349,15 @@ public class IcebergMetadata
                     Map<SchemaTableName, List<ColumnMetadata>> loaded = catalog.tryGetColumnMetadata(session, ImmutableList.copyOf(remainingTables));
                     loaded.forEach((tableName, columns) -> {
                         remainingTables.remove(tableName);
-                        tableMetadatas.add(TableColumnsMetadata.forTable(tableName, columns));
+                        tableMetadatas.add(RelationColumnsMetadata.forTable(tableName, columns));
                     });
 
-                    List<Callable<Optional<TableColumnsMetadata>>> tasks = remainingTables.stream()
-                            .map(tableName -> (Callable<Optional<TableColumnsMetadata>>) () -> {
+                    List<Callable<Optional<RelationColumnsMetadata>>> tasks = remainingTables.stream()
+                            .map(tableName -> (Callable<Optional<RelationColumnsMetadata>>) () -> {
                                 try {
                                     Table icebergTable = catalog.loadTable(session, tableName);
                                     List<ColumnMetadata> columns = getColumnMetadatas(icebergTable.schema(), getPartitionColumn(icebergTable, typeManager), typeManager, formatVersion(icebergTable));
-                                    return Optional.of(TableColumnsMetadata.forTable(tableName, columns));
+                                    return Optional.of(RelationColumnsMetadata.forTable(tableName, columns));
                                 }
                                 catch (TableNotFoundException e) {
                                     // Table disappeared during listing operation
@@ -1370,14 +1369,14 @@ public class IcebergMetadata
                                 }
                                 catch (RuntimeException e) {
                                     // Table can be being removed and this may cause all sorts of exceptions. Log, because we're catching broadly.
-                                    log.warn(e, "Failed to access metadata of table %s during streaming table columns for %s", tableName, prefix);
+                                    log.warn(e, "Failed to access metadata of table %s during listing columns", tableName);
                                     return Optional.empty();
                                 }
                             })
                             .collect(toImmutableList());
 
                     try {
-                        List<TableColumnsMetadata> taskResults = processWithAdditionalThreads(tasks, metadataFetchingExecutor).stream()
+                        List<RelationColumnsMetadata> taskResults = processWithAdditionalThreads(tasks, metadataFetchingExecutor).stream()
                                 .flatMap(Optional::stream) // Flatten the Optionals into a stream
                                 .collect(toImmutableList());
 
@@ -1390,28 +1389,256 @@ public class IcebergMetadata
 
                     return tableMetadatas.build();
                 })
-                .flatMap(List::stream)
-                .iterator();
+                .flatMap(List::stream);
     }
 
     @Override
     public Iterator<RelationColumnsMetadata> streamRelationColumns(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
         return catalog.streamRelationColumns(session, schemaName, relationFilter, tableName -> redirectTable(session, tableName).isPresent())
-                .orElseGet(() -> {
-                    // Catalog does not support streamRelationColumns
-                    return ConnectorMetadata.super.streamRelationColumns(session, schemaName, relationFilter);
-                });
+                .orElseGet(() -> streamRelationColumnsFromCatalog(session, schemaName, relationFilter));
+    }
+
+    private Iterator<RelationColumnsMetadata> streamRelationColumnsFromCatalog(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<SchemaTableName, ExtendedRelationType> allowedRelations = listAllowedRelations(session, schemaName, relationFilter);
+
+        ImmutableList.Builder<SchemaTableName> tables = ImmutableList.builder();
+        ImmutableList.Builder<Entry<SchemaTableName, ExtendedRelationType>> nonTableRelations = ImmutableList.builder();
+        for (Entry<SchemaTableName, ExtendedRelationType> entry : allowedRelations.entrySet()) {
+            if (entry.getValue() == ExtendedRelationType.TABLE) {
+                tables.add(entry.getKey());
+            }
+            else {
+                nonTableRelations.add(entry);
+            }
+        }
+
+        Stream<RelationColumnsMetadata> tableColumns = streamTableRelationColumns(session, tables.build());
+        Stream<RelationColumnsMetadata> nonTableColumns = Lists.partition(nonTableRelations.build(), GET_METADATA_BATCH_SIZE).stream()
+                .flatMap(batch -> loadInParallel(batch, (name, relationType) -> loadNonTableRelationColumns(session, name, relationType)).stream());
+
+        return Stream.concat(tableColumns, nonTableColumns).iterator();
+    }
+
+    private Optional<RelationColumnsMetadata> loadNonTableRelationColumns(ConnectorSession session, SchemaTableName name, ExtendedRelationType relationType)
+    {
+        return switch (loadNonTableRelation(session, name, relationType)) {
+            case LoadedNonTableRelation.View(ConnectorViewDefinition definition) -> Optional.of(RelationColumnsMetadata.forView(name, definition.getColumns()));
+            case LoadedNonTableRelation.MaterializedView(ConnectorMaterializedViewDefinition definition) -> Optional.of(RelationColumnsMetadata.forMaterializedView(name, definition.getColumns()));
+            case LoadedNonTableRelation.Redirected _ -> Optional.of(RelationColumnsMetadata.forRedirectedTable(name));
+            case LoadedNonTableRelation.Unreadable _, LoadedNonTableRelation.Gone _ -> Optional.empty();
+        };
     }
 
     @Override
     public Iterator<RelationCommentMetadata> streamRelationComments(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
         return catalog.streamRelationComments(session, schemaName, relationFilter, tableName -> redirectTable(session, tableName).isPresent())
-                .orElseGet(() -> {
-                    // Catalog does not support streamRelationComments
-                    return ConnectorMetadata.super.streamRelationComments(session, schemaName, relationFilter);
-                });
+                .orElseGet(() -> streamRelationCommentsFromCatalog(session, schemaName, relationFilter));
+    }
+
+    private Iterator<RelationCommentMetadata> streamRelationCommentsFromCatalog(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<SchemaTableName, ExtendedRelationType> allowedRelations = listAllowedRelations(session, schemaName, relationFilter);
+
+        return Lists.partition(ImmutableList.copyOf(allowedRelations.entrySet()), GET_METADATA_BATCH_SIZE).stream()
+                .flatMap(batch -> loadInParallel(batch, (name, relationType) -> loadRelationComment(session, name, relationType)).stream())
+                .iterator();
+    }
+
+    private <T> List<T> loadInParallel(List<Entry<SchemaTableName, ExtendedRelationType>> relations, BiFunction<SchemaTableName, ExtendedRelationType, Optional<T>> loader)
+    {
+        List<Callable<Optional<T>>> tasks = relations.stream()
+                .map(entry -> (Callable<Optional<T>>) () -> loader.apply(entry.getKey(), entry.getValue()))
+                .collect(toImmutableList());
+        try {
+            return processWithAdditionalThreads(tasks, metadataFetchingExecutor).stream()
+                    .flatMap(Optional::stream)
+                    .collect(toImmutableList());
+        }
+        catch (ExecutionException e) {
+            throwIfUnchecked(e.getCause());
+            throw new RuntimeException(e.getCause());
+        }
+    }
+
+    private Optional<RelationCommentMetadata> loadRelationComment(ConnectorSession session, SchemaTableName name, ExtendedRelationType relationType)
+    {
+        if (relationType == ExtendedRelationType.TABLE) {
+            return loadTableCommentForListing(session, name);
+        }
+        return switch (loadNonTableRelation(session, name, relationType)) {
+            case LoadedNonTableRelation.View(ConnectorViewDefinition definition) -> Optional.of(RelationCommentMetadata.forRelation(name, definition.getComment()));
+            case LoadedNonTableRelation.MaterializedView(ConnectorMaterializedViewDefinition definition) -> Optional.of(RelationCommentMetadata.forRelation(name, definition.getComment()));
+            case LoadedNonTableRelation.Redirected _ -> Optional.of(RelationCommentMetadata.forRedirectedTable(name));
+            case LoadedNonTableRelation.Unreadable _ -> Optional.of(RelationCommentMetadata.forRelation(name, Optional.empty()));
+            case LoadedNonTableRelation.Gone _ -> Optional.empty();
+        };
+    }
+
+    private Optional<RelationCommentMetadata> loadTableCommentForListing(ConnectorSession session, SchemaTableName tableName)
+    {
+        if (redirectTable(session, tableName).isPresent()) {
+            return Optional.of(RelationCommentMetadata.forRedirectedTable(tableName));
+        }
+        if (!isIcebergTableName(tableName.getTableName()) || !isDataTable(tableName.getTableName())) {
+            return Optional.empty();
+        }
+        try {
+            BaseTable icebergTable = catalog.loadTable(session, tableName);
+            return Optional.of(RelationCommentMetadata.forRelation(tableName, getTableComment(icebergTable)));
+        }
+        catch (TableNotFoundException e) {
+            // Table disappeared during listing operation
+            return Optional.empty();
+        }
+        catch (UnknownTableTypeException e) {
+            // Non-Iceberg table when table redirects are not enabled; still returned by listTables
+            return Optional.of(RelationCommentMetadata.forRelation(tableName, Optional.empty()));
+        }
+        catch (RuntimeException e) {
+            // Table may have corrupted metadata or fail to load; still returned by listTables
+            log.warn(e, "Failed to access metadata of table %s during listing comments", tableName);
+            return Optional.of(RelationCommentMetadata.forRelation(tableName, Optional.empty()));
+        }
+    }
+
+    private Map<SchemaTableName, ExtendedRelationType> listAllowedRelations(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<SchemaTableName, ExtendedRelationType> relations = deduplicateRelations(catalog.listTables(session, schemaName));
+        Set<SchemaTableName> allowedNames = relationFilter.apply(relations.keySet());
+        if (allowedNames.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        ImmutableMap.Builder<SchemaTableName, ExtendedRelationType> allowedRelations = ImmutableMap.builderWithExpectedSize(allowedNames.size());
+        for (Entry<SchemaTableName, ExtendedRelationType> entry : relations.entrySet()) {
+            if (allowedNames.contains(entry.getKey())) {
+                allowedRelations.put(entry);
+            }
+        }
+        return allowedRelations.buildOrThrow();
+    }
+
+    private static Map<SchemaTableName, ExtendedRelationType> deduplicateRelations(List<TableInfo> tables)
+    {
+        // Catalogs like REST list tables and views separately, so a name can appear more than once.
+        // Precedence mirrors the ConnectorMetadata SPI default: materialized view > view > table.
+        BinaryOperator<ExtendedRelationType> higherPrecedence = BinaryOperator.maxBy(comparingInt(IcebergMetadata::relationTypePrecedence));
+        Map<SchemaTableName, ExtendedRelationType> relations = new LinkedHashMap<>(tables.size());
+        for (TableInfo tableInfo : tables) {
+            relations.merge(tableInfo.tableName(), tableInfo.extendedRelationType(), higherPrecedence);
+        }
+        return relations;
+    }
+
+    private static int relationTypePrecedence(ExtendedRelationType type)
+    {
+        return switch (type) {
+            case TABLE -> 0;
+            case OTHER_MATERIALIZED_VIEW -> 1;
+            case OTHER_VIEW -> 2;
+            case TRINO_VIEW -> 3;
+            case TRINO_MATERIALIZED_VIEW -> 4;
+        };
+    }
+
+    private LoadedNonTableRelation loadNonTableRelation(ConnectorSession session, SchemaTableName name, ExtendedRelationType relationType)
+    {
+        return switch (relationType) {
+            case TRINO_MATERIALIZED_VIEW -> loadMaterializedViewForListing(session, name);
+            case TRINO_VIEW -> loadViewForListing(session, name, false);
+            case OTHER_VIEW -> loadViewForListing(session, name, true);
+            case OTHER_MATERIALIZED_VIEW -> redirectOrUnreadable(session, name);
+            case TABLE -> throw new IllegalStateException("Unexpected relation type: " + relationType);
+        };
+    }
+
+    private LoadedNonTableRelation redirectOrUnreadable(ConnectorSession session, SchemaTableName name)
+    {
+        if (redirectTable(session, name).isPresent()) {
+            return new LoadedNonTableRelation.Redirected();
+        }
+        return new LoadedNonTableRelation.Unreadable();
+    }
+
+    private LoadedNonTableRelation loadViewForListing(ConnectorSession session, SchemaTableName name, boolean checkRedirectWhenEmpty)
+    {
+        try {
+            Optional<ConnectorViewDefinition> view = catalog.getView(session, name);
+            if (view.isPresent()) {
+                return new LoadedNonTableRelation.View(view.get());
+            }
+            if (checkRedirectWhenEmpty) {
+                return redirectOrUnreadable(session, name);
+            }
+            return new LoadedNonTableRelation.Gone();
+        }
+        catch (TableNotFoundException | ViewNotFoundException e) {
+            return new LoadedNonTableRelation.Gone();
+        }
+        catch (TrinoException e) {
+            if (e.getErrorCode().equals(ICEBERG_UNSUPPORTED_VIEW_DIALECT.toErrorCode())) {
+                log.debug(e, "Skip unsupported view dialect: %s", name);
+                return new LoadedNonTableRelation.Unreadable();
+            }
+            if (e.getErrorCode().equals(TABLE_NOT_FOUND.toErrorCode())) {
+                return new LoadedNonTableRelation.Gone();
+            }
+            log.warn(e, "Failed to access metadata of view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Failed to access metadata of view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+    }
+
+    private LoadedNonTableRelation loadMaterializedViewForListing(ConnectorSession session, SchemaTableName name)
+    {
+        try {
+            return getMaterializedView(session, name)
+                    .<LoadedNonTableRelation>map(LoadedNonTableRelation.MaterializedView::new)
+                    .orElseGet(LoadedNonTableRelation.Gone::new);
+        }
+        catch (TableNotFoundException | MaterializedViewNotFoundException e) {
+            return new LoadedNonTableRelation.Gone();
+        }
+        catch (TrinoException e) {
+            if (e.getErrorCode().equals(TABLE_NOT_FOUND.toErrorCode())) {
+                return new LoadedNonTableRelation.Gone();
+            }
+            log.warn(e, "Failed to access metadata of materialized view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+        catch (RuntimeException e) {
+            // Materialized view can be being removed and this may cause all sorts of exceptions. Log, because we're catching broadly.
+            log.warn(e, "Failed to access metadata of materialized view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+    }
+
+    private sealed interface LoadedNonTableRelation
+            permits LoadedNonTableRelation.Gone,
+                    LoadedNonTableRelation.MaterializedView,
+                    LoadedNonTableRelation.Redirected,
+                    LoadedNonTableRelation.Unreadable,
+                    LoadedNonTableRelation.View
+    {
+        record View(ConnectorViewDefinition definition)
+                implements LoadedNonTableRelation {}
+
+        record MaterializedView(ConnectorMaterializedViewDefinition definition)
+                implements LoadedNonTableRelation {}
+
+        record Redirected()
+                implements LoadedNonTableRelation {}
+
+        record Unreadable()
+                implements LoadedNonTableRelation {}
+
+        record Gone()
+                implements LoadedNonTableRelation {}
     }
 
     @Override
