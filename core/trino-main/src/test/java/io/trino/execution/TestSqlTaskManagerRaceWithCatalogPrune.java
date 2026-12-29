@@ -226,13 +226,10 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
                 CatalogHandle catalogHandle = createRootCatalogHandle(catalogName, new CatalogVersion(UUID.randomUUID().toString()));
                 TaskId taskId = newTaskId();
                 workerTaskManager.updateTask(
-                        TestingSession.testSession(),
+                        Optional.of(new TaskInitialization(TestingSession.testSession(), Span.getInvalid(), fragmentWithCatalog(catalogHandle), ImmutableMap.of())),
                         taskId,
-                        Span.getInvalid(),
-                        Optional.of(fragmentWithCatalog(catalogHandle)),
-                        ImmutableMap.of(),
                         ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
-                        PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                        Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                         ImmutableMap.of(),
                         Optional.empty(),
                         false,

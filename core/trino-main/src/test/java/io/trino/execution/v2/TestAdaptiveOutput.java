@@ -33,6 +33,7 @@ import io.trino.execution.SqlTask;
 import io.trino.execution.SqlTaskExecutionFactory;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.execution.TaskInitialization;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
@@ -734,7 +735,7 @@ final class TestAdaptiveOutput
 
         private void update(Optional<PlanFragment> fragment, List<SplitAssignment> splitAssignments, OutputBuffers outputBuffers)
         {
-            task.updateTask(session, Span.getInvalid(), fragment, ImmutableMap.of(), splitAssignments, outputBuffers, ImmutableMap.of(), Optional.empty(), false, ImmutableList.of(), Optional.empty(), 0, false);
+            task.updateTask(fragment.map(present -> new TaskInitialization(session, Span.getInvalid(), present, ImmutableMap.of())), splitAssignments, Optional.of(outputBuffers), ImmutableMap.of(), Optional.empty(), false, ImmutableList.of(), Optional.empty(), 0, false);
         }
 
         private void addSplits()

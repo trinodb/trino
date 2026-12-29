@@ -76,6 +76,7 @@ import io.trino.server.FailTaskRequest;
 import io.trino.server.InstallJoinKeyResponse;
 import io.trino.server.RuntimeConstraintService;
 import io.trino.server.TaskUpdateRequest;
+import io.trino.server.TaskUpdateRequest.InitialState;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
 import io.trino.spi.TrinoTransportException;
@@ -175,6 +176,7 @@ public final class HttpRemoteTask
 {
     private static final Logger log = Logger.get(HttpRemoteTask.class);
     private static final int MAX_RUNTIME_CONSTRAINTS_PER_UPDATE = 128;
+    private static final long NO_ACKNOWLEDGED_OUTPUT_BUFFERS_VERSION = -1;
 
     // The worker waits up to 10 seconds, and 5 more when it is busy, for the join to have the key ready
     private static final Duration EXTRACT_JOIN_KEY_TIMEOUT = new Duration(20, SECONDS);
@@ -263,6 +265,8 @@ public final class HttpRemoteTask
 
     private final AtomicInteger pendingRequestsCounter = new AtomicInteger(0);
     private final AtomicBoolean sendPlan = new AtomicBoolean(true);
+    // The version of output buffers that has been successfully acknowledged by the worker
+    private final AtomicLong acknowledgedOutputBuffersVersion = new AtomicLong(NO_ACKNOWLEDGED_OUTPUT_BUFFERS_VERSION);
 
     private final PartitionedSplitCountTracker partitionedSplitCountTracker;
 
@@ -1080,18 +1084,24 @@ public final class HttpRemoteTask
         Optional<SaltedKeys> newSaltedKeys = Optional.ofNullable(saltedKeys.get())
                 .filter(keys -> keys.version() > sentSaltedKeysVersion.get());
 
-        Optional<PlanFragment> fragment = sendPlan.get() ? Optional.of(planFragment) : Optional.empty();
+        Optional<InitialState> initialState = sendPlan.get() ?
+                Optional.of(new InitialState(
+                        sessionRepresentation,
+                        session.getIdentity().getExtraCredentials(),
+                        session.getExchangeEncryptionKey(),
+                        stageSpan,
+                        planFragment,
+                        tableCredentials)) :
+                Optional.empty();
+        OutputBuffers currentOutputBuffers = outputBuffers.get();
+        boolean includeOutputBuffers = initialState.isPresent() || currentOutputBuffers.getVersion() != acknowledgedOutputBuffersVersion.get();
+
         TaskUpdateRequest updateRequest = new TaskUpdateRequest(
-                sessionRepresentation,
-                session.getIdentity().getExtraCredentials(),
-                stageSpan,
-                fragment,
-                tableCredentials,
+                initialState,
                 splitAssignments,
-                outputBuffers.get(),
+                includeOutputBuffers ? Optional.of(currentOutputBuffers) : Optional.empty(),
                 dynamicFilterDomains.getDynamicFilterDomains(),
                 newSaltedKeys,
-                session.getExchangeEncryptionKey(),
                 speculative.get(),
                 runtimeConstraintWiringRequests,
                 runtimeConstraintUpdates,
@@ -1104,7 +1114,7 @@ public final class HttpRemoteTask
             return;
         }
 
-        if (fragment.isPresent()) {
+        if (initialState.isPresent()) {
             stats.updateWithPlanBytes(taskUpdateRequestJson.length);
         }
         if (!dynamicFilterDomains.getDynamicFilterDomains().isEmpty()) {
@@ -1139,6 +1149,7 @@ public final class HttpRemoteTask
                                 dynamicFilterDomains.getVersion(),
                                 newSaltedKeys.map(SaltedKeys::version),
                                 runtimeConstraintBatch.map(Batch::hasMore).orElse(false),
+                                currentOutputBuffers.getVersion(),
                                 System.nanoTime(),
                                 currentPendingRequestsCounter),
                         request.getUri(),
@@ -1717,6 +1728,7 @@ public final class HttpRemoteTask
         private final long currentRequestDynamicFiltersVersion;
         private final Optional<Long> currentRequestSaltedKeysVersion;
         private final boolean runtimeConstraintsRemaining;
+        private final long currentRequestOutputBuffersVersion;
         private final long currentRequestStartNanos;
         private final int currentPendingRequestsCounter;
 
@@ -1725,6 +1737,7 @@ public final class HttpRemoteTask
                 long currentRequestDynamicFiltersVersion,
                 Optional<Long> currentRequestSaltedKeysVersion,
                 boolean runtimeConstraintsRemaining,
+                long currentRequestOutputBuffersVersion,
                 long currentRequestStartNanos,
                 int currentPendingRequestsCounter)
         {
@@ -1732,6 +1745,7 @@ public final class HttpRemoteTask
             this.currentRequestDynamicFiltersVersion = currentRequestDynamicFiltersVersion;
             this.currentRequestSaltedKeysVersion = requireNonNull(currentRequestSaltedKeysVersion, "currentRequestSaltedKeysVersion is null");
             this.runtimeConstraintsRemaining = runtimeConstraintsRemaining;
+            this.currentRequestOutputBuffersVersion = currentRequestOutputBuffersVersion;
             this.currentRequestStartNanos = currentRequestStartNanos;
             this.currentPendingRequestsCounter = currentPendingRequestsCounter;
         }
@@ -1746,6 +1760,9 @@ public final class HttpRemoteTask
                 currentRequestSaltedKeysVersion.ifPresent(sentSaltedKeysVersion::set);
                 outboundRuntimeConstraints.ifPresent(outbound -> outbound.acknowledge(value.taskStatus().runtimeConstraintUpdateAcknowledgement()));
                 sendPlan.set(value.needsPlan());
+                if (!value.needsPlan()) {
+                    acknowledgedOutputBuffersVersion.set(currentRequestOutputBuffersVersion);
+                }
                 currentRequest.set(null);
                 updateStats();
                 nodeInstance.taskUpdateSucceeded();

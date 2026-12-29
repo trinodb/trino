@@ -24,6 +24,7 @@ import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
+import io.trino.execution.TaskInitialization;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
 import io.trino.execution.V2WorkerTask;
@@ -372,8 +373,9 @@ public final class V2WorkerTaskHost
         private void create(CreateTaskCommand create)
         {
             TaskUpdateRequest request = create.request();
-            PlanFragment fragment = request.fragment().orElseThrow();
-            Session session = request.session().toSession(sessionPropertyManager, request.extraCredentials(), request.exchangeEncryptionKey());
+            TaskInitialization initialization = request.initialState().orElseThrow().toTaskInitialization(sessionPropertyManager);
+            PlanFragment fragment = initialization.fragment();
+            Session session = initialization.session();
             // the coordinator admitted the query because every fragment runs on V2, so a worker that disagrees fails the task rather than run it on another engine
             Prepared prepared;
             switch (taskManager.prepareV2Task(session, fragment)) {
@@ -391,12 +393,12 @@ public final class V2WorkerTaskHost
             task = taskManager.createV2Task(
                     session,
                     taskId,
-                    request.stageSpan(),
+                    initialization.stageSpan(),
                     fragment,
                     prepared,
-                    request.tableCredentials(),
+                    initialization.tableCredentials(),
                     request.splitAssignments(),
-                    request.outputIds(),
+                    request.outputIds().orElseThrow(),
                     request.dynamicFilterDomains(),
                     this);
             appliedSequence = create.sequence();

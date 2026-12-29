@@ -25,7 +25,6 @@ import io.airlift.slice.Slices;
 import io.airlift.stats.TimeStat;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
-import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.execution.FailureInjector;
 import io.trino.execution.FailureInjector.InjectedFailure;
@@ -35,6 +34,7 @@ import io.trino.execution.SqlTaskManager.SqlTaskOutput;
 import io.trino.execution.SqlTaskManager.SqlTaskWithResults;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
+import io.trino.execution.TaskInitialization;
 import io.trino.execution.TaskStatus;
 import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.ExchangeStreamProducer;
@@ -189,18 +189,19 @@ public class TaskResource
             return;
         }
 
-        Session session = taskUpdateRequest.session().toSession(sessionPropertyManager, taskUpdateRequest.extraCredentials(), taskUpdateRequest.exchangeEncryptionKey());
+        Optional<TaskInitialization> initialization = taskUpdateRequest.initialState()
+                .map(initialState -> initialState.toTaskInitialization(sessionPropertyManager));
+        Optional<String> traceToken = initialization.isPresent()
+                ? initialization.get().session().getTraceToken()
+                : taskManager.getTraceToken(taskId);
 
-        if (injectFailure(session.getTraceToken(), taskId, RequestType.CREATE_OR_UPDATE_TASK, asyncResponse)) {
+        if (injectFailure(traceToken, taskId, RequestType.CREATE_OR_UPDATE_TASK, asyncResponse)) {
             return;
         }
 
         TaskInfo taskInfo = taskManager.updateTask(
-                session,
+                initialization,
                 taskId,
-                taskUpdateRequest.stageSpan(),
-                taskUpdateRequest.fragment(),
-                taskUpdateRequest.tableCredentials(),
                 taskUpdateRequest.splitAssignments(),
                 taskUpdateRequest.outputIds(),
                 taskUpdateRequest.dynamicFilterDomains(),

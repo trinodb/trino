@@ -74,6 +74,7 @@ import io.trino.node.InternalNode;
 import io.trino.operator.TaskStats;
 import io.trino.server.DynamicFilterService;
 import io.trino.server.TaskUpdateRequest;
+import io.trino.server.TaskUpdateRequest.InitialState;
 import io.trino.spi.HostAddress;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorTableCredentials;
@@ -1352,18 +1353,19 @@ public final class V2QueryScheduler
         {
             channel.register(taskId, this);
             TaskUpdateRequest request = new TaskUpdateRequest(
-                    session.toSessionRepresentation(),
-                    session.getIdentity().getExtraCredentials(),
-                    stage.stateMachine.getStageSpan(),
-                    // as the default scheduler does, the worker needs no statistics or costs
-                    Optional.of(stage.plan.fragment().withoutStatsAndCosts()),
-                    stage.tableCredentials,
+                    Optional.of(new InitialState(
+                            session.toSessionRepresentation(),
+                            session.getIdentity().getExtraCredentials(),
+                            session.getExchangeEncryptionKey(),
+                            stage.stateMachine.getStageSpan(),
+                            // as the default scheduler does, the worker needs no statistics or costs
+                            stage.plan.fragment().withoutStatsAndCosts(),
+                            stage.tableCredentials)),
                     ImmutableList.of(),
-                    stage.outputBuffers,
+                    Optional.of(stage.outputBuffers),
                     // a task added after the stage started gets the dynamic filters the others already have
                     ImmutableMap.copyOf(stage.sentFilters),
                     Optional.empty(),
-                    session.getExchangeEncryptionKey(),
                     false,
                     ImmutableList.of(),
                     Optional.empty(),

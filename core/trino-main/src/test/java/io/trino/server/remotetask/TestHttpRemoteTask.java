@@ -34,12 +34,14 @@ import io.airlift.jaxrs.testing.JaxrsTestingHttpProcessor;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonModule;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.airlift.tracing.SpanSerialization.SpanDeserializer;
 import io.airlift.tracing.SpanSerialization.SpanSerializer;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
 import io.trino.Session;
+import io.trino.SessionRepresentation;
 import io.trino.block.BlockJsonSerde;
 import io.trino.connector.TestingColumnHandle;
 import io.trino.execution.BaseTestSqlTaskManager;
@@ -64,6 +66,7 @@ import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
 import io.trino.execution.TaskTestUtils;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.metadata.BlockEncodingManager;
 import io.trino.metadata.HandleJsonModule;
 import io.trino.metadata.InternalBlockEncodingSerde;
@@ -80,6 +83,7 @@ import io.trino.server.RuntimeConstraintService;
 import io.trino.server.SliceSerialization.SliceDeserializer;
 import io.trino.server.SliceSerialization.SliceSerializer;
 import io.trino.server.TaskUpdateRequest;
+import io.trino.server.TaskUpdateRequest.InitialState;
 import io.trino.simd.BlockEncodingSimdSupport;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.NodeVersion;
@@ -87,9 +91,11 @@ import io.trino.spi.QueryId;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.security.Identity;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
@@ -156,6 +162,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -198,6 +205,7 @@ import static io.trino.execution.TaskState.CANCELING;
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BROADCAST_PARTITION_ID;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
@@ -1654,13 +1662,226 @@ public class TestHttpRemoteTask
 
         List<TaskUpdateRequest> receivedRequests = testingTaskResource.getTaskUpdateRequests();
         assertThat(receivedRequests)
-                .extracting(request -> request.fragment().isPresent())
+                .extracting(request -> request.initialState().isPresent())
                 .containsExactly(true, false, false);
-        for (TaskUpdateRequest request : receivedRequests) {
-            assertThat(request.session().getPreparedStatements()).isEmpty();
-            assertThat(request.session().getCatalogProperties()).isEqualTo(session.getCatalogProperties());
-            assertThat(request.session().getSystemProperties()).isEqualTo(session.getSystemProperties());
-            assertThat(request.session().getUser()).isEqualTo(session.getUser());
+        SessionRepresentation receivedSession = receivedRequests.getFirst().initialState().orElseThrow().session();
+        assertThat(receivedSession.getPreparedStatements()).isEmpty();
+        assertThat(receivedSession.getCatalogProperties()).isEqualTo(session.getCatalogProperties());
+        assertThat(receivedSession.getSystemProperties()).isEqualTo(session.getSystemProperties());
+        assertThat(receivedSession.getUser()).isEqualTo(session.getUser());
+    }
+
+    @Test
+    @Timeout(30)
+    public void testDeltaTaskUpdatesOmitUnchangedFields()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+
+        Session session = testSessionBuilder()
+                .setIdentity(Identity.forUser("delta-user")
+                        .withExtraCredentials(ImmutableMap.of("token", "secret"))
+                        .build())
+                .build()
+                .withExchangeEncryption(Slices.utf8Slice("0123456789abcdef"));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource);
+        try {
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials = ImmutableMap.of(TABLE_SCAN_NODE_ID, new TestingTableCredentials("table-secret"));
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(), session, new TaskId(new StageId("test", 1), 2, 0), tableCredentials);
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+            remoteTask.start();
+            poll(() -> !remoteTask.getTaskInfo().needsPlan());
+
+            // The first update carries the initial state and the output buffers
+            TaskUpdateRequest initialUpdate = testingTaskResource.getTaskUpdateRequests().get(0);
+            InitialState initialState = initialUpdate.initialState().orElseThrow();
+            assertThat(initialState.extraCredentials()).containsEntry("token", "secret");
+            assertThat(initialState.exchangeEncryptionKey()).isEqualTo(session.getExchangeEncryptionKey());
+            assertThat(initialState.tableCredentials()).isEqualTo(tableCredentials);
+            assertThat(initialUpdate.outputIds()).isPresent();
+
+            // A split update carries neither
+            addSplit(remoteTask, testingTaskResource, 1);
+            TaskUpdateRequest splitUpdate = testingTaskResource.getTaskUpdateRequests().get(1);
+            assertThat(splitUpdate.initialState()).isEmpty();
+            assertThat(splitUpdate.outputIds()).isEmpty();
+            assertThat(splitUpdate.splitAssignments()).hasSize(1);
+
+            // New output buffers are sent without the initial state
+            PipelinedOutputBuffers updatedBuffers = PipelinedOutputBuffers.createInitial(BROADCAST)
+                    .withBuffer(new OutputBufferId(0), BROADCAST_PARTITION_ID)
+                    .withNoMoreBufferIds();
+            remoteTask.setOutputBuffers(updatedBuffers);
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 3);
+            TaskUpdateRequest buffersUpdate = testingTaskResource.getTaskUpdateRequests().get(2);
+            assertThat(buffersUpdate.initialState()).isEmpty();
+            assertThat(buffersUpdate.outputIds()).contains(updatedBuffers);
+
+            // Once acknowledged, they are not sent again
+            remoteTask.noMoreSplits(TABLE_SCAN_NODE_ID);
+            poll(() -> testingTaskResource.getTaskSplitAssignment(TABLE_SCAN_NODE_ID).isNoMoreSplits());
+            TaskUpdateRequest noMoreSplitsUpdate = testingTaskResource.getTaskUpdateRequests().get(3);
+            assertThat(noMoreSplitsUpdate.initialState()).isEmpty();
+            assertThat(noMoreSplitsUpdate.outputIds()).isEmpty();
+
+            remoteTask.cancel();
+            poll(() -> remoteTask.getTaskStatus().state().isDone());
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testFailedOutputBuffersUpdateRetriesWithOutputBuffers()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        testingTaskResource.loseOutputBuffersUpdateResponse();
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        RuntimeConstraintPayloadStore payloadStore = new RuntimeConstraintPayloadStore(new BaseTestSqlTaskManager.MockLocationFactory());
+        RuntimeConstraintService runtimeConstraintService = new RuntimeConstraintService(new DynamicFilterConfig(), payloadStore);
+
+        DynamicFilterId filterId = new DynamicFilterId("df");
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol symbol = symbolAllocator.newSymbol("DF_SYMBOL", BIGINT);
+        ColumnHandle columnHandle = new TestingColumnHandle("column");
+        Session session = bloomFilterSession();
+        QueryId queryId = session.getQueryId();
+        dynamicFilterService.registerQuery(
+                queryId,
+                session,
+                ImmutableSet.of(filterId),
+                ImmutableSet.of(filterId),
+                ImmutableSet.of());
+        dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
+        DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                queryId,
+                new PlanNodeId("scan"),
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, symbol.toSymbolReference())),
+                ImmutableMap.of(symbol, columnHandle));
+        runtimeConstraintService.registerQuery(session, ImmutableSet.of());
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
+                testingTaskResource,
+                dynamicFilterService,
+                new QueryManagerConfig(),
+                TASK_MANAGER_CONFIG,
+                new RemoteTaskStats(),
+                Optional.empty(),
+                runtimeConstraintService,
+                payloadStore);
+        try {
+            HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of(filterId), session);
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+            remoteTask.start();
+            poll(() -> !remoteTask.getTaskInfo().needsPlan());
+
+            PipelinedOutputBuffers updatedBuffers = PipelinedOutputBuffers.createInitial(BROADCAST)
+                    .withBuffer(new OutputBufferId(0), BROADCAST_PARTITION_ID)
+                    .withNoMoreBufferIds();
+            remoteTask.setOutputBuffers(updatedBuffers);
+
+            // Wait for both the failed attempt and the retry to reach the worker
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 3);
+            List<TaskUpdateRequest> updates = testingTaskResource.getTaskUpdateRequests();
+            assertThat(updates.get(1).outputIds()).contains(updatedBuffers);
+            assertThat(updates.get(2).outputIds()).contains(updatedBuffers);
+            assertThat(updates.get(2).initialState()).isEmpty();
+
+            // Fail connection on the next delta carrying a dynamic filter and runtime constraint snapshot so neither reaches the worker until retry
+            testingTaskResource.setConnectFailures(1);
+            CompletableFuture<?> blocked = dynamicFilter.isBlocked();
+            Domain expectedDomain = Domain.singleValue(BIGINT, 7L);
+            dynamicFilterService.addTaskDynamicFilters(new TaskId(new StageId(queryId.id(), 1), 1, 0), ImmutableMap.of(filterId, expectedDomain));
+            blocked.get();
+            RuntimeConstraintSnapshot snapshot = RuntimeConstraintSnapshot.terminal(new RuntimeConstraintId("join"), 0, 1, DISABLED);
+            remoteTask.addRuntimeConstraintSnapshots(ImmutableList.of(snapshot));
+
+            poll(() -> testingTaskResource.getConnectFailures() == 0);
+            assertEventually(new Duration(10, SECONDS), () -> {
+                assertThat(testingTaskResource.getLatestDynamicFilterFromCoordinator()).isEqualTo(ImmutableMap.of(filterId, expectedDomain));
+                assertThat(testingTaskResource.getRuntimeConstraintUpdates()).hasSize(1);
+            });
+
+            // Once acknowledged, a subsequent split delta omits outputIds, dynamicFilterDomains, and runtimeConstraintUpdates
+            addSplit(remoteTask, testingTaskResource, 1);
+            TaskUpdateRequest finalDelta = testingTaskResource.getTaskUpdateRequests().getLast();
+            assertThat(finalDelta.outputIds()).isEmpty();
+            assertThat(finalDelta.dynamicFilterDomains()).isEmpty();
+            assertThat(finalDelta.runtimeConstraintUpdates()).isEmpty();
+
+            remoteTask.cancel();
+            poll(() -> remoteTask.getTaskStatus().state().isDone());
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testConcurrentOutputBuffersUpdateWhileUpdateInFlight()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        CountDownLatch firstBufferUpdateInFlight = new CountDownLatch(1);
+        CountDownLatch releaseFirstBufferUpdate = new CountDownLatch(1);
+        testingTaskResource.holdOutputBuffersUpdateResponse(firstBufferUpdateInFlight, releaseFirstBufferUpdate);
+        ExecutorService httpClientExecutor = newCachedThreadPool(daemonThreadsNamed("test-http-remote-task-%s"));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
+                testingTaskResource,
+                createDynamicFilterService(),
+                new QueryManagerConfig(),
+                TASK_MANAGER_CONFIG,
+                new RemoteTaskStats(),
+                Optional.of(httpClientExecutor));
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+            remoteTask.start();
+            poll(() -> !remoteTask.getTaskInfo().needsPlan());
+
+            PipelinedOutputBuffers firstUpdatedBuffers = PipelinedOutputBuffers.createInitial(BROADCAST)
+                    .withBuffer(new OutputBufferId(0), BROADCAST_PARTITION_ID);
+            PipelinedOutputBuffers secondUpdatedBuffers = firstUpdatedBuffers
+                    .withBuffer(new OutputBufferId(1), BROADCAST_PARTITION_ID)
+                    .withNoMoreBufferIds();
+
+            remoteTask.setOutputBuffers(firstUpdatedBuffers);
+            assertThat(firstBufferUpdateInFlight.await(10, SECONDS)).isTrue();
+
+            // Advance outputBuffers again while the first delta response is still in flight;
+            // the callback must only acknowledge firstUpdatedBuffers's version so secondUpdatedBuffers is sent next.
+            remoteTask.setOutputBuffers(secondUpdatedBuffers);
+            releaseFirstBufferUpdate.countDown();
+
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 3);
+            List<TaskUpdateRequest> updates = testingTaskResource.getTaskUpdateRequests();
+            assertThat(updates.get(1).initialState()).isEmpty();
+            assertThat(updates.get(1).outputIds()).contains(firstUpdatedBuffers);
+            assertThat(updates.get(2).initialState()).isEmpty();
+            assertThat(updates.get(2).outputIds()).contains(secondUpdatedBuffers);
+
+            // Once secondUpdatedBuffers is acknowledged, the next delta omits outputIds
+            addSplit(remoteTask, testingTaskResource, 1);
+            assertThat(testingTaskResource.getTaskUpdateRequests().get(3).outputIds()).isEmpty();
+
+            remoteTask.cancel();
+            poll(() -> remoteTask.getTaskStatus().state().isDone());
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+            httpClientExecutor.shutdownNow();
         }
     }
 
@@ -1740,6 +1961,16 @@ public class TestHttpRemoteTask
 
     private HttpRemoteTask createRemoteTask(HttpRemoteTaskFactory httpRemoteTaskFactory, Set<DynamicFilterId> outboundDynamicFilterIds, Session session, TaskId taskId)
     {
+        return createRemoteTask(httpRemoteTaskFactory, outboundDynamicFilterIds, session, taskId, ImmutableMap.of());
+    }
+
+    private HttpRemoteTask createRemoteTask(
+            HttpRemoteTaskFactory httpRemoteTaskFactory,
+            Set<DynamicFilterId> outboundDynamicFilterIds,
+            Session session,
+            TaskId taskId,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials)
+    {
         return httpRemoteTaskFactory.createRemoteTask(
                 session,
                 Span.getInvalid(),
@@ -1747,7 +1978,7 @@ public class TestHttpRemoteTask
                 new InternalNode("node-id", NODE_INSTANCE_ID, URI.create("http://fake.invalid/"), NodeVersion.UNKNOWN, false),
                 false,
                 TaskTestUtils.PLAN_FRAGMENT,
-                ImmutableMap.of(),
+                tableCredentials,
                 ImmutableMultimap.of(),
                 PipelinedOutputBuffers.createInitial(BROADCAST),
                 new NodeTaskMap.PartitionedSplitCountTracker(_ -> {}),
@@ -1908,8 +2139,14 @@ public class TestHttpRemoteTask
                             if (replacedResponse != null) {
                                 return replacedResponse;
                             }
-                            if (request.getMethod().equals("POST") && !isFailRequest && testingTaskResource.takeTaskUpdateResponseLost()) {
-                                throw new EOFException("Connection closed before the response was received");
+                            if (request.getMethod().equals("POST") && !isFailRequest) {
+                                CountDownLatch heldResponse = testingTaskResource.takeHeldTaskUpdateResponse();
+                                if (heldResponse != null) {
+                                    assertThat(heldResponse.await(10, SECONDS)).isTrue();
+                                }
+                                if (testingTaskResource.takeTaskUpdateResponseLost()) {
+                                    throw new EOFException("Connection closed before the response was received");
+                                }
                             }
                             return response;
                         };
@@ -1991,6 +2228,9 @@ public class TestHttpRemoteTask
         }
     }
 
+    public record TestingTableCredentials(String token)
+            implements ConnectorTableCredentials {}
+
     private enum FailureScenario
     {
         NO_FAILURE,
@@ -2037,6 +2277,11 @@ public class TestHttpRemoteTask
         private boolean taskUpdateResponseLost;
         // Returns null for a request that keeps its response
         private TestingHttpClient.Processor replacedResponse = _ -> null;
+        // These apply to the first update that carries output buffers without the initial state
+        private boolean loseOutputBuffersUpdateResponse;
+        private CountDownLatch outputBuffersUpdateReceived;
+        private CountDownLatch outputBuffersUpdateRelease;
+        private CountDownLatch heldTaskUpdateResponse;
         private int connectFailures;
         private int deleteFailures;
         private int failFailures;
@@ -2095,8 +2340,19 @@ public class TestHttpRemoteTask
         {
             checkNodeInstance(expectedNodeInstanceId);
             taskUpdateRequests.add(taskUpdateRequest);
-            if (taskUpdateRequest.fragment().isPresent()) {
+            if (taskUpdateRequest.initialState().isPresent()) {
                 planReceived = true;
+            }
+            else if (taskUpdateRequest.outputIds().isPresent()) {
+                if (loseOutputBuffersUpdateResponse) {
+                    loseOutputBuffersUpdateResponse = false;
+                    taskUpdateResponseLost = true;
+                }
+                if (outputBuffersUpdateReceived != null) {
+                    heldTaskUpdateResponse = outputBuffersUpdateRelease;
+                    outputBuffersUpdateReceived.countDown();
+                    outputBuffersUpdateReceived = null;
+                }
             }
             for (SplitAssignment splitAssignment : taskUpdateRequest.splitAssignments()) {
                 taskSplitAssignmentMap.compute(splitAssignment.getPlanNodeId(), (_, taskSplitAssignment) -> taskSplitAssignment == null ? splitAssignment : taskSplitAssignment.update(splitAssignment));
@@ -2193,6 +2449,24 @@ public class TestHttpRemoteTask
         public synchronized boolean isPlanReceived()
         {
             return planReceived;
+        }
+
+        public synchronized void loseOutputBuffersUpdateResponse()
+        {
+            loseOutputBuffersUpdateResponse = true;
+        }
+
+        public synchronized void holdOutputBuffersUpdateResponse(CountDownLatch received, CountDownLatch release)
+        {
+            outputBuffersUpdateReceived = requireNonNull(received, "received is null");
+            outputBuffersUpdateRelease = requireNonNull(release, "release is null");
+        }
+
+        public synchronized CountDownLatch takeHeldTaskUpdateResponse()
+        {
+            CountDownLatch held = heldTaskUpdateResponse;
+            heldTaskUpdateResponse = null;
+            return held;
         }
 
         public synchronized List<String> getDeletedNodeInstanceIds()

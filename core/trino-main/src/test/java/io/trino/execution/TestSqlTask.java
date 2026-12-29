@@ -114,6 +114,7 @@ import static io.trino.execution.TaskTestUtils.updateTask;
 import static io.trino.execution.TestingV2Tasks.v2SessionPropertyManager;
 import static io.trino.execution.buffer.OutputBufferInfo.SPILLED_SEGMENTS_METRIC_NAME;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.v2.TestingV2LocalExecutionPlanner.createTestingV2Planner;
 import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
@@ -203,13 +204,10 @@ public class TestSqlTask
         SqlTask sqlTask = createInitialTask();
 
         TaskInfo taskInfo = sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(),
-                PipelinedOutputBuffers.createInitial(PARTITIONED)
-                        .withNoMoreBufferIds(),
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED)
+                        .withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -225,13 +223,10 @@ public class TestSqlTask
         assertThat(taskInfo.taskStatus().version()).isEqualTo(STARTING_VERSION);
 
         taskInfo = sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
-                PipelinedOutputBuffers.createInitial(PARTITIONED)
-                        .withNoMoreBufferIds(),
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED)
+                        .withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -255,12 +250,9 @@ public class TestSqlTask
         assertThat(sqlTask.getTaskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(sqlTask.getTaskStatus().version()).isEqualTo(STARTING_VERSION);
         sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
-                PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -308,7 +300,7 @@ public class TestSqlTask
     {
         SqlTask sqlTask = createInitialTask();
         OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withNoMoreBufferIds();
-        sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), Optional.empty(), false, ImmutableList.of(), Optional.empty(), 0, false);
+        sqlTask.updateTask(Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())), ImmutableList.of(), Optional.of(outputBuffers), ImmutableMap.of(), Optional.empty(), false, ImmutableList.of(), Optional.empty(), 0, false);
         TaskContext taskContext = sqlTask.getTaskContext().orElseThrow();
         // a task creates no manager until it exchanges a runtime constraint
         assertThat(taskContext.getRuntimeConstraintManagerIfCreated()).isEmpty();
@@ -326,7 +318,7 @@ public class TestSqlTask
                 ImmutableList.of(RuntimeConstraintSnapshotReference.finalSnapshot(constraintId, manager.getGeneration(), 1, URI.create("http://coordinator/v1/runtimeconstraint/query/constraint/1"), 1024)));
         // the task's output consumes no constraint, so it rejects the coordinator's request, and reports that it did
         RuntimeConstraintRequest request = RuntimeConstraintRequest.bloomFilter(new PlanNodeId("join"), ImmutableList.of(0));
-        TaskInfo taskInfo = sqlTask.updateTask(TEST_SESSION, Span.getInvalid(), Optional.of(PLAN_FRAGMENT), ImmutableMap.of(), ImmutableList.of(), outputBuffers, ImmutableMap.of(), Optional.empty(), false, ImmutableList.of(request), Optional.of(updates), 0, false);
+        TaskInfo taskInfo = sqlTask.updateTask(Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())), ImmutableList.of(), Optional.of(outputBuffers), ImmutableMap.of(), Optional.empty(), false, ImmutableList.of(request), Optional.of(updates), 0, false);
         assertThat(taskInfo.runtimeConstraintWiringReport().rejectedOutputRequests()).containsExactly(request);
         assertThat(taskInfo.taskStatus().runtimeConstraintUpdateAcknowledgement()).isEqualTo(1);
         assertThat(manager.getSnapshot(constraintId).orElseThrow().state()).isEqualTo(FINAL);
@@ -337,12 +329,9 @@ public class TestSqlTask
 
         // close the sources, which finishes the task
         taskInfo = sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -373,14 +362,11 @@ public class TestSqlTask
         SqlTask sqlTask = createInitialTask();
 
         TaskInfo taskInfo = sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(),
-                PipelinedOutputBuffers.createInitial(PARTITIONED)
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED)
                         .withBuffer(OUT, 0)
-                        .withNoMoreBufferIds(),
+                        .withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -469,12 +455,9 @@ public class TestSqlTask
         assertThat(sqlTask.getTaskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(sqlTask.getTaskStatus().version()).isEqualTo(STARTING_VERSION);
         sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
-                PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -581,14 +564,11 @@ public class TestSqlTask
     {
         SqlTask sqlTask = createInitialTask();
         sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE, ImmutableMap.of())),
                 EMPTY_SPLIT_ASSIGNMENTS,
-                PipelinedOutputBuffers.createInitial(PARTITIONED)
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED)
                         .withBuffer(OUT, 0)
-                        .withNoMoreBufferIds(),
+                        .withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -619,12 +599,9 @@ public class TestSqlTask
         SqlTask sqlTask = createInitialTask();
         OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds();
         sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE, ImmutableMap.of())),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), false)),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -661,13 +638,10 @@ public class TestSqlTask
     {
         SqlTask sqlTask = createInitialTask();
         sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT_WITH_DYNAMIC_FILTER_SOURCE, ImmutableMap.of())),
                 // no split, so the task terminates before any driver of the dynamic filter source exists
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), false)),
-                PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -809,12 +783,9 @@ public class TestSqlTask
         // Update with summarize=true while running
         OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds();
         TaskInfo runningSummarized = sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), false)),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -842,12 +813,9 @@ public class TestSqlTask
 
         // Complete the split assignment so task transitions to FLUSHING (still not done)
         sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -890,12 +858,9 @@ public class TestSqlTask
 
         // Updating an already finished task with summarize=true must still return final summarized TaskInfo
         TaskInfo updateAfterDoneSummarized = sqlTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 ImmutableList.of(),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -935,15 +900,12 @@ public class TestSqlTask
         assertThat(failSummarized.taskStatus().state().isTerminatingOrDone()).isTrue();
         assertThat(failSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
 
-        // Missing fragment after installing output buffers throws in updateTask and exercises failed(e, summarize)
+        // Missing initialization after installing output buffers throws in updateTask and exercises failed(e, summarize)
         SqlTask failedOnUpdateTask = createInitialTask();
         TaskInfo failedOnUpdate = failedOnUpdateTask.updateTask(
-                TEST_SESSION,
-                Span.getInvalid(),
                 Optional.empty(),
-                ImmutableMap.of(),
-                EMPTY_SPLIT_ASSIGNMENTS,
-                outputBuffers,
+                ImmutableList.of(),
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -997,12 +959,9 @@ public class TestSqlTask
     private static void updateV2TestTask(SqlTask sqlTask, List<SplitAssignment> splitAssignments)
     {
         sqlTask.updateTask(
-                testSessionBuilder(v2SessionPropertyManager()).setSystemProperty(V2_EXECUTION_ENABLED, "true").build(),
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
+                Optional.of(new TaskInitialization(testSessionBuilder(v2SessionPropertyManager()).setSystemProperty(V2_EXECUTION_ENABLED, "true").build(), Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 splitAssignments,
-                PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -1086,6 +1045,77 @@ public class TestSqlTask
                 .satisfies(info -> assertThat(info.message()).isEqualTo("disk is broken"));
         // The client must not see the end of the output.
         assertThat(result.isDone()).isEqualTo(failWrite);
+    }
+
+    @Test
+    @Timeout(30)
+    public void testUpdateWithoutInitializationAddsSplitsAndOutputBuffers()
+            throws Exception
+    {
+        SqlTask sqlTask = createInitialTask();
+        PipelinedOutputBuffers initialBuffers = PipelinedOutputBuffers.createInitial(BROADCAST).withBuffer(OUT, 0);
+
+        TaskInfo taskInfo = sqlTask.updateTask(
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
+                ImmutableList.of(),
+                Optional.of(initialBuffers),
+                ImmutableMap.of(),
+                Optional.empty(),
+                false,
+                ImmutableList.of(),
+                Optional.empty(),
+                0,
+                false);
+        assertThat(taskInfo.needsPlan()).isFalse();
+        assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
+        assertThat(taskInfo.taskStatus().outputBufferStatus().outputBuffersVersion()).hasValue(initialBuffers.getVersion());
+
+        // an update can carry only newer output buffers
+        PipelinedOutputBuffers sealedBuffers = initialBuffers.withNoMoreBufferIds();
+        taskInfo = sqlTask.updateTask(
+                Optional.empty(),
+                ImmutableList.of(),
+                Optional.of(sealedBuffers),
+                ImmutableMap.of(),
+                Optional.empty(),
+                false,
+                ImmutableList.of(),
+                Optional.empty(),
+                0,
+                false);
+        assertThat(taskInfo.needsPlan()).isFalse();
+        assertThat(taskInfo.taskStatus().outputBufferStatus().outputBuffersVersion()).hasValue(sealedBuffers.getVersion());
+
+        // or only splits
+        taskInfo = sqlTask.updateTask(
+                Optional.empty(),
+                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty(),
+                false,
+                ImmutableList.of(),
+                Optional.empty(),
+                0,
+                false);
+        assertThat(taskInfo.needsPlan()).isFalse();
+
+        taskInfo = sqlTask.getTaskInfo(STARTING_VERSION).get();
+        while (taskInfo.taskStatus().state() == TaskState.RUNNING) {
+            taskInfo = sqlTask.getTaskInfo(taskInfo.taskStatus().version()).get();
+        }
+        assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FLUSHING);
+
+        BufferResult results = sqlTask.getTaskResults(OUT, 0, DataSize.of(1, MEGABYTE)).get();
+        assertThat(results.serializedPages()).hasSize(1);
+        assertThat(getSerializedPagePositionCount(results.serializedPages().getFirst())).isEqualTo(1);
+
+        sqlTask.destroyTaskResults(OUT);
+        taskInfo = sqlTask.getTaskInfo(taskInfo.taskStatus().version()).get();
+        while (taskInfo.taskStatus().state() == TaskState.FLUSHING) {
+            taskInfo = sqlTask.getTaskInfo(taskInfo.taskStatus().version()).get();
+        }
+        assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FINISHED);
     }
 
     private SqlTask createInitialTask()
