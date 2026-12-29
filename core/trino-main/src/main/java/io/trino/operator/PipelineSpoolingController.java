@@ -32,6 +32,7 @@ public class PipelineSpoolingController
     private final long inlinedSize;
 
     private final ActionMetrics inlined = new ActionMetrics();
+    private boolean inliningExhausted;
 
     public PipelineSpoolingController(PipelineContext context, SpoolingController next)
     {
@@ -46,6 +47,7 @@ public class PipelineSpoolingController
     PipelineSpoolingController(AtomicLong totalInlinedPositions, AtomicLong totalInlinedSize, boolean inliningEnabled, long inlinedPositions, long inlinedSize, SpoolingController next)
     {
         this.inliningEnabled = inliningEnabled;
+        this.inliningExhausted = !inliningEnabled;
         this.inlinedPositions = inlinedPositions;
         this.inlinedSize = inlinedSize;
         this.totalInlinedPositions = requireNonNull(totalInlinedPositions, "totalInlinedPositions is null");
@@ -56,15 +58,17 @@ public class PipelineSpoolingController
     @Override
     public Mode nextMode(int positions, long size)
     {
-        if (!inliningEnabled) {
+        if (inliningExhausted) {
             return next.nextMode(positions, size);
         }
 
         if (totalInlinedPositions.addAndGet(positions) > inlinedPositions) {
+            inliningExhausted = true;
             return next.nextMode(positions, size);
         }
 
         if (totalInlinedSize.addAndGet(size) > inlinedSize) {
+            inliningExhausted = true;
             return next.nextMode(positions, size);
         }
 
