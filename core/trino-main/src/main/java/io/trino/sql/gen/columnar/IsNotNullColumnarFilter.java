@@ -24,8 +24,8 @@ import io.trino.sql.ir.Reference;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.trino.sql.gen.columnar.ColumnarFilterUtils.filterSetBitsRange;
 import static io.trino.sql.gen.columnar.ColumnarFilterUtils.isValid;
+import static io.trino.util.Bitmaps.filterSetBitsRange;
 import static java.lang.System.arraycopy;
 import static java.util.Objects.requireNonNull;
 

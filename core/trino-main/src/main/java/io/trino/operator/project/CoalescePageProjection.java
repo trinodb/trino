@@ -38,7 +38,7 @@ import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.trino.sql.gen.columnar.ColumnarFilterUtils.filterUnsetBitsRange;
+import static io.trino.util.Bitmaps.filterUnsetBitsRange;
 import static java.util.Objects.requireNonNull;
 
 public final class CoalescePageProjection

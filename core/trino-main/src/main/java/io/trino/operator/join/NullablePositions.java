@@ -26,7 +26,7 @@ import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.isSet;
-import static io.trino.sql.gen.columnar.ColumnarFilterUtils.filterSetBitsRange;
+import static io.trino.util.Bitmaps.filterSetBitsRange;
 import static java.lang.Math.min;
 
 public final class NullablePositions
