@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
@@ -57,6 +58,12 @@ public class SimplifyComplementaryLogicalTerms
     public SimplifyComplementaryLogicalTerms(PlannerContext context)
     {
         this.metadata = context.getMetadata();
+    }
+
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Logical.class);
     }
 
     @Override

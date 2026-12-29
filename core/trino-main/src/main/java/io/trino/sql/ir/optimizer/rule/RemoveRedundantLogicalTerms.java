@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Logical;
@@ -44,6 +45,12 @@ import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 public class RemoveRedundantLogicalTerms
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Logical.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {

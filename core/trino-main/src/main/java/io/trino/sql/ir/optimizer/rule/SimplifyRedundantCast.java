@@ -13,6 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.Cast;
@@ -23,6 +24,7 @@ import io.trino.sql.planner.SymbolAllocator;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Remove casts where the target type matches the type of the input expression. E.g,
@@ -33,6 +35,12 @@ import java.util.Optional;
 public class SimplifyRedundantCast
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Cast.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {

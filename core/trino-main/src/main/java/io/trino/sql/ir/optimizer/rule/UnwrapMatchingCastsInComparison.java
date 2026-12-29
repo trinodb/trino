@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.spi.type.BigintType;
@@ -25,6 +26,7 @@ import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Expression;
@@ -39,6 +41,7 @@ import io.trino.sql.planner.SymbolAllocator;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
@@ -64,6 +67,12 @@ public class UnwrapMatchingCastsInComparison
     public UnwrapMatchingCastsInComparison(PlannerContext context)
     {
         this.metadata = context.getMetadata();
+    }
+
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Call.class, Let.class);
     }
 
     @Override
