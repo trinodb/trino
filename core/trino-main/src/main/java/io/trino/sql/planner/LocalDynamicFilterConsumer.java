@@ -153,10 +153,26 @@ public class LocalDynamicFilterConsumer
     }
 
     /**
-     * Stops collecting and publishes a filter that matches no rows. Used when the build stops before all
-     * partitions were added, because no more probe rows are read, so that the filter does not stay incomplete forever.
+     * Stops collecting and publishes a filter that matches no rows. Used when the build of a partitioned join stops
+     * before all partitions were added, because this task reads no more probe rows, so that the filter does not stay
+     * incomplete forever.
      */
     public void abandonCollection()
+    {
+        abandonCollection(TupleDomain.none());
+    }
+
+    /**
+     * Stops collecting and publishes a filter that matches all rows. Used when the build of a replicated join stops
+     * before all partitions were added. One task reports the filter for the probe of every task, and the build values
+     * are unknown, so the filter must not prune any rows.
+     */
+    public void abandonCollectionMatchingAll()
+    {
+        abandonCollection(TupleDomain.all());
+    }
+
+    private void abandonCollection(TupleDomain<DynamicFilterId> result)
     {
         synchronized (this) {
             if (collected) {
@@ -165,7 +181,7 @@ public class LocalDynamicFilterConsumer
             clearSummaryDomains();
             collected = true;
         }
-        collectors.forEach(collector -> collector.accept(convertTupleDomain(TupleDomain.none())));
+        collectors.forEach(collector -> collector.accept(convertTupleDomain(result)));
     }
 
     @Override

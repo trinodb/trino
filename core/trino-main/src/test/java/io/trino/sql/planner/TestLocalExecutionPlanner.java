@@ -16,12 +16,16 @@ package io.trino.sql.planner;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.execution.QueryInfo;
+import io.trino.execution.SplitAssignment;
 import io.trino.memory.MemoryPool;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.Driver;
+import io.trino.operator.DriverFactory;
 import io.trino.operator.HashAggregationOperator;
 import io.trino.operator.OperatorStats;
 import io.trino.operator.RetryPolicy;
@@ -32,13 +36,18 @@ import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.Signature;
+import io.trino.spi.predicate.Domain;
+import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
+import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.FrameBoundType;
 import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.planner.plan.WindowNode.Frame;
@@ -58,34 +67,42 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.LocalExecutionPlanner.shouldUseMinMaxWindowFunction;
 import static io.trino.sql.planner.SchedulingOrderVisitor.scheduleOrder;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
@@ -96,6 +113,7 @@ import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.entry;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -106,6 +124,8 @@ public class TestLocalExecutionPlanner
     private static final Session BLOOM_SESSION = Session.builder(TEST_SESSION)
             .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
             .build();
+
+    private static final DynamicFilterId DYNAMIC_FILTER_ID = new DynamicFilterId("filter");
 
     private QueryRunner runner;
 
@@ -303,6 +323,91 @@ public class TestLocalExecutionPlanner
             // the request leaves the task, so the build, whose pipeline is wired before the probe's, registers its filter
             assertThat(report.sources()).extracting(Source::sourceId).containsExactly(join.getId());
         }
+    }
+
+    @Test
+    public void testReplicatedJoinReportsDynamicFilterWhenProbeFinishesFirst()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        Symbol probeKey = builder.symbol("probe", BIGINT);
+        PlanNode probe = builder.filter(
+                createDynamicFilterExpression(PLANNER_CONTEXT.getMetadata(), getCharVarcharCoercion(TEST_SESSION), DYNAMIC_FILTER_ID, BIGINT, probeKey.toSymbolReference()),
+                builder.tableScan(ImmutableList.of(probeKey), false));
+
+        // the probe of this task consumes the filter, has no rows and finishes before the build input arrives, so the build stops early
+        ProbeFinishedFirst result = finishProbeOfReplicatedJoinFirst(builder, probe, probeKey);
+        assertThat(result.buildFinished()).isTrue();
+        // the build values are unknown, so the filter must not prune any rows
+        assertThat(result.dynamicFilterDomains()).containsExactly(entry(DYNAMIC_FILTER_ID, Domain.all(BIGINT)));
+    }
+
+    @Test
+    public void testReplicatedJoinKeepsBuildForRemoteProbe()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        Symbol probeKey = builder.symbol("probe", BIGINT);
+        RemoteSourceNode probe = builder.remoteSource(ImmutableList.of(new PlanFragmentId("probe")), ImmutableList.of(probeKey), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+
+        // other tasks still read probe rows from the stage that the filter prunes, so this task keeps its build to report the filter
+        ProbeFinishedFirst result = finishProbeOfReplicatedJoinFirst(builder, probe, probeKey);
+        assertThat(result.buildFinished()).isFalse();
+        assertThat(result.dynamicFilterDomains()).isEmpty();
+
+        // a table scan that does not consume the filter leaves it pruning only scans in other stages, so this task also keeps its build
+        TableScanNode scan = builder.tableScan(ImmutableList.of(probeKey), false);
+        result = finishProbeOfReplicatedJoinFirst(builder, scan, probeKey);
+        assertThat(result.buildFinished()).isFalse();
+        assertThat(result.dynamicFilterDomains()).isEmpty();
+    }
+
+    /**
+     * Plans a replicated join with a dynamic filter as the first task of its stage, the only one that reports a replicated
+     * filter to the coordinator, and finishes its probe with no rows before the build input arrives.
+     */
+    private static ProbeFinishedFirst finishProbeOfReplicatedJoinFirst(PlanBuilder builder, PlanNode probe, Symbol probeKey)
+    {
+        PlanNodeId probeSourceId = searchFrom(probe).where(node -> node.getSources().isEmpty()).findOnlyElement().getId();
+        Symbol buildKey = builder.symbol("build", BIGINT);
+        RemoteSourceNode build = builder.remoteSource(ImmutableList.of(new PlanFragmentId("build")), ImmutableList.of(buildKey), Optional.empty(), REPLICATE, RetryPolicy.NONE);
+        JoinNode join = builder.join(
+                INNER,
+                probe,
+                build,
+                ImmutableList.of(new JoinNode.EquiJoinClause(probeKey, buildKey)),
+                ImmutableList.of(probeKey),
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.of(REPLICATED),
+                ImmutableMap.of(DYNAMIC_FILTER_ID, buildKey));
+        // one build driver, so the remote source pipeline feeds the build directly
+        Session session = Session.builder(TEST_SESSION)
+                .setSystemProperty(TASK_CONCURRENCY, "1")
+                .build();
+
+        try (ScheduledExecutorService executor = newSingleThreadScheduledExecutor()) {
+            TaskContext taskContext = createTaskContext(executor, executor, session);
+            LocalExecutionPlan plan = createTestingPlanner().plan(taskContext, join, join.getOutputSymbols(), scheduleOrder(join), new NullOutputFactory());
+            try (Driver probeDriver = createDriver(taskContext, plan, probeSourceId);
+                    Driver buildDriver = createDriver(taskContext, plan, build.getId())) {
+                probeDriver.updateSplitAssignment(new SplitAssignment(probeSourceId, ImmutableSet.of(), true));
+                probeDriver.processUntilBlocked();
+                assertThat(probeDriver.isFinished()).isTrue();
+                buildDriver.processUntilBlocked();
+                return new ProbeFinishedFirst(buildDriver.isFinished(), taskContext.getCurrentDynamicFilterDomains().getDynamicFilterDomains());
+            }
+        }
+    }
+
+    private record ProbeFinishedFirst(boolean buildFinished, Map<DynamicFilterId, Domain> dynamicFilterDomains) {}
+
+    private static Driver createDriver(TaskContext taskContext, LocalExecutionPlan plan, PlanNodeId sourceId)
+    {
+        DriverFactory driverFactory = plan.getDriverFactories().stream()
+                .filter(factory -> factory.getSourceId().equals(Optional.of(sourceId)))
+                .collect(onlyElement());
+        Driver driver = driverFactory.createDriver(taskContext.addPipelineContext(driverFactory.getPipelineId(), driverFactory.isInputDriver(), driverFactory.isOutputDriver(), true).addDriverContext());
+        driverFactory.noMoreDrivers();
+        return driver;
     }
 
     @Test

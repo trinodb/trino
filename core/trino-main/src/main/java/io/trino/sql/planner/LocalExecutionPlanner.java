@@ -2231,7 +2231,7 @@ public class LocalExecutionPlanner
 
             JoinBridgeManager<NestedLoopJoinBridge> nestedLoopJoinBridgeManager = new JoinBridgeManager<>(
                     false,
-                    isJoinShortCircuitEnabled(session),
+                    isJoinShortCircuitEnabled(session) && !reportsDynamicFilterForRemoteProbe(node, localDynamicFilters, context),
                     new NestedLoopJoinPagesSupplier(),
                     buildSource.getTypes());
             NestedLoopBuildOperatorFactory nestedLoopBuildOperatorFactory = new NestedLoopBuildOperatorFactory(
@@ -2501,7 +2501,7 @@ public class LocalExecutionPlanner
             if (spillEnabled || isForceSpillingOperator(session)) {
                 JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
-                        isJoinShortCircuitEnabled(session),
+                        isJoinShortCircuitEnabled(session) && !reportsDynamicFilterForRemoteProbe(node, localDynamicFilters, context),
                         new PartitionedLookupSourceFactory(
                                 buildTypes,
                                 buildOutputTypes,
@@ -2559,7 +2559,7 @@ public class LocalExecutionPlanner
                         .collect(toImmutableList());
                 JoinBridgeManager<io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
-                        isJoinShortCircuitEnabled(session),
+                        isJoinShortCircuitEnabled(session) && !reportsDynamicFilterForRemoteProbe(node, localDynamicFilters, context),
                         new io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory(
                                 buildTypes,
                                 buildOutputTypes,
@@ -2695,13 +2695,29 @@ public class LocalExecutionPlanner
 
         private void abandonDynamicFilterWhenBuildNotNeeded(LocalDynamicFilterConsumer dynamicFilter, boolean partitioned, JoinBridgeManager<?> joinBridgeManager)
         {
-            // A partitioned dynamic filter needs the domain of every task. When the build of this task stops early,
-            // because the probe finished, this task reads no more probe rows, so it contributes no values. A retried
-            // task could read probe rows again, but with task retries the filters are collected by the build source.
-            if (partitioned && joinBridgeManager.isBuildNotNeededAfterProbe()) {
+            // When the build of this task stops early, because the probe finished, its dynamic filter is never computed.
+            // A partitioned dynamic filter needs the domain of every task, and this task reads no more probe rows, so it
+            // contributes no values. A replicated dynamic filter is reported by the first task alone and filters the probe
+            // of every task, so with its build values unknown it matches all rows instead of leaving its consumers waiting.
+            // The first task keeps its build when none of its filters is consumed by its own probe, see reportsDynamicFilterForRemoteProbe.
+            // A retried task could read probe rows again, but with task retries the filters are collected by the build source.
+            if (joinBridgeManager.isBuildNotNeededAfterProbe()) {
                 verify(getRetryPolicy(session) != TASK, "Join collects dynamic filters with task retries");
-                joinBridgeManager.whenDestroyed().addListener(dynamicFilter::abandonCollection, directExecutor());
+                Runnable abandon = partitioned ? dynamicFilter::abandonCollection : dynamicFilter::abandonCollectionMatchingAll;
+                joinBridgeManager.whenDestroyed().addListener(abandon, directExecutor());
             }
+        }
+
+        private static boolean reportsDynamicFilterForRemoteProbe(JoinNode node, Set<DynamicFilterId> localDynamicFilters, LocalExecutionPlanContext context)
+        {
+            // The first task alone reports a replicated dynamic filter. When none of its filters is consumed by this task's
+            // probe, they prune only scans in other stages, which can still produce probe rows for other tasks after this
+            // task finishes its probe, so this task keeps its build.
+            // TODO: when some filters are consumed by this task's probe and others only in other stages, the build still
+            //  stops early, and the filters consumed only in other stages match all rows, losing their pruning
+            return isBuildSideReplicated(node)
+                    && !getCoordinatorDynamicFilters(node.getDynamicFilters().keySet(), node, context.getTaskId()).isEmpty()
+                    && localDynamicFilters.isEmpty();
         }
 
         private Optional<LocalDynamicFilterConsumer> createDynamicFilter(
