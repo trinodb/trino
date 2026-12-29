@@ -233,7 +233,7 @@ public class TestParquetWriter
         BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
         ColumnChunkMetadata column = getOnlyElement(block.columns());
         Set<ColumnPath> paths = ImmutableSet.of(column.getPath());
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty(), Optional.empty());
         OffsetIndex offsets = indexes.getOffsetIndex(column.getPath());
         assertThat(offsets.getPageCount()).isEqualTo(3);
         long offset = column.getFirstDataPageOffset();
@@ -286,7 +286,7 @@ public class TestParquetWriter
                 ParquetReaderOptions.defaultOptions());
         BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
         ColumnPath path = getOnlyElement(block.columns()).getPath();
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty(), Optional.empty());
         OffsetIndex offsets = indexes.getOffsetIndex(path);
         assertThat(offsets.getPageCount()).isEqualTo(3);
         assertThat(offsets.getFirstRowIndex(1)).isEqualTo(100);
@@ -316,7 +316,7 @@ public class TestParquetWriter
         Set<ColumnPath> paths = block.columns().stream()
                 .map(ColumnChunkMetadata::getPath)
                 .collect(toImmutableSet());
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, paths, paths, Optional.empty(), Optional.empty());
         assertThat(paths).hasSize(2);
         for (ColumnPath path : paths) {
             OffsetIndex offsets = indexes.getOffsetIndex(path);
@@ -499,7 +499,7 @@ public class TestParquetWriter
         BlockMetadata block = getOnlyElement(MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks());
         ColumnChunkMetadata column = getOnlyElement(block.columns());
         ColumnPath path = column.getPath();
-        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty());
+        TrinoColumnIndexStore indexes = new TrinoColumnIndexStore(dataSource, block, ImmutableSet.of(path), ImmutableSet.of(path), Optional.empty(), Optional.empty());
         assertThat(indexes.getOffsetIndex(path).getPageCount()).isEqualTo(2);
         assertThat(indexes.getColumnIndex(path) == null).isEqualTo(hasNaN);
     }

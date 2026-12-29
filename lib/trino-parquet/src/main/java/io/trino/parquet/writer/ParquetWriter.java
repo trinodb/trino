@@ -358,7 +358,7 @@ public class ParquetWriter
             rowGroupInfoBuilder.add(new RowGroupInfo(
                     createPrunedColumnsMetadata(block, input.getId(), descriptorsByPath),
                     nextStart,
-                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), Optional.empty()))));
+                    Optional.of(new TrinoColumnIndexStore(input, block, columnsRead, ImmutableSet.of(), Optional.empty(), Optional.empty()))));
             nextStart += block.rowCount();
         }
         return new ParquetReader(

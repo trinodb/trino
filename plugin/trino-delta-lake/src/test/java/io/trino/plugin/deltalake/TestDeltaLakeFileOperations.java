@@ -139,13 +139,8 @@ public class TestDeltaLakeFileOperations
                         .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
                         .map(SpanData::getName)
                         .toList();
-                if (useColumnIndex) {
-                    // Column and offset indexes share one additional range read.
-                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully", "Input.readFully");
-                }
-                else {
-                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
-                }
+                // Page indexes sit directly before the footer and are already covered by Input.readTail.
+                assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
             }
         }
     }

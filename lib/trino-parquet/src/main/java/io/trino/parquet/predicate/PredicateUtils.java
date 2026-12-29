@@ -217,7 +217,13 @@ public final class PredicateUtils
             List<TupleDomain<ColumnDescriptor>> rowGroupTupleDomains = hasGuardedDomains
                     ? rowGroupPredicates.stream().map(TupleDomainParquetPredicate::getEffectivePredicate).collect(toImmutableList())
                     : parquetTupleDomains;
-            Supplier<Optional<ColumnIndexStore>> indexStore = memoize(() -> getColumnIndexStore(dataSource, block, columnsRead, getFilteredColumns(rowGroupTupleDomains), parquetMetadata.getDecryptionContext()));
+            Supplier<Optional<ColumnIndexStore>> indexStore = memoize(() -> getColumnIndexStore(
+                    dataSource,
+                    block,
+                    columnsRead,
+                    getFilteredColumns(rowGroupTupleDomains),
+                    parquetMetadata.getDecryptionContext(),
+                    parquetMetadata.getPrefetchedPageIndexes()));
             for (int i = 0; i < rowGroupTupleDomains.size(); i++) {
                 TupleDomain<ColumnDescriptor> parquetTupleDomain = rowGroupTupleDomains.get(i);
                 Optional<List<ColumnDescriptor>> candidateColumns = rowGroupPredicates.get(i).getIndexLookupCandidates(columnValueCounts, columnStatistics, dataSource.getId());

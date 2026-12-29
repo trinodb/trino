@@ -325,7 +325,7 @@ public class ParquetReader
             long rowGroupRowCount = blockMetadata.getRowCount();
             // Reads the offset indexes of the large column chunks together when the first of them is needed
             List<ColumnChunkMetadata> largeChunks = new ArrayList<>();
-            ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, ImmutableSet.of(), Optional.empty());
+            ColumnIndexStore largeChunkOffsetIndexes = new TrinoColumnIndexStore(dataSource, new BlockMetadata(0, rowGroupRowCount, largeChunks), readPaths, ImmutableSet.of(), Optional.empty(), Optional.empty());
             for (PhysicalColumn field : physicalColumns) {
                 int columnId = field.id();
                 ColumnChunkMetadata chunkMetadata = blockMetadata.getColumnChunkMetaData(field.descriptor());

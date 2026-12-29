@@ -1036,7 +1036,13 @@ public class TestParquetReader
         List<Type> types = ImmutableList.of(DATE, DATE);
         ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
         File file = new File(Resources.getResource("lineitem_sorted_by_shipdate/data.parquet").toURI());
-        ParquetMetadata parquetMetadata = MetadataReader.readFooter(new FileParquetDataSource(file, options), Optional.empty());
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(
+                new FileParquetDataSource(file, options),
+                DataSize.ofBytes(8),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+        assertThat(parquetMetadata.getPrefetchedPageIndexes()).isEmpty();
         assertThat(parquetMetadata.getBlocks()).hasSize(2);
         long rowCount = parquetMetadata.getBlocks().stream()
                 .mapToLong(BlockMetadata::rowCount)
