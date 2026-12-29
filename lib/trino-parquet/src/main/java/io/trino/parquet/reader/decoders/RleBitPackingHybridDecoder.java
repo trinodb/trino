@@ -103,6 +103,7 @@ public final class RleBitPackingHybridDecoder
                 length -= chunkSize;
             }
             else { // bit-packed
+                // TODO (https://github.com/trinodb/trino/issues/33395) In a truncated page, this reads past the end of the page
                 // At this point we have only full batches to read and valuesLeftInGroup is a multiplication of 8
                 int chunkSize = min(length, valuesLeftInGroup);
                 int leftToRead = chunkSize % EXTRACT_BATCH_SIZE;

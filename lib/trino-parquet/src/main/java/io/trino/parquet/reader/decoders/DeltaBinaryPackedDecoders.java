@@ -416,6 +416,7 @@ public final class DeltaBinaryPackedDecoders
 
         private void unpackNext(ValuesType output, int outputOffset, int length, byte bitWidth)
         {
+            // TODO (https://github.com/trinodb/trino/issues/33395) In a truncated page, this reads past the end of the page
             previousValue = unpack(output, outputOffset, length, input, blockMinDelta, bitWidth, min(deltasRemaining, length));
             deltasRemaining -= length;
         }
