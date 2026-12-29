@@ -3816,6 +3816,9 @@ public final class V2LocalExecutionPlanner
                     .collect(toImmutableList());
             List<Integer> partitionChannels = input.layout.channels(node.getPartitionBy());
             List<Integer> preGroupedChannels = input.layout.channels(ImmutableList.copyOf(node.getPrePartitionedInputs()));
+            List<Integer> unGroupedPartitions = partitionChannels.stream()
+                    .filter(channel -> !preGroupedChannels.contains(channel))
+                    .collect(toImmutableList());
             input.builder.add(WindowOperator.createOperatorFactory(
                     input.nextOperatorId++,
                     node.getId(),
@@ -3827,8 +3830,30 @@ public final class V2LocalExecutionPlanner
                     node.getPreSortedOrderPrefix(),
                     functions,
                     pagesIndexFactory,
-                    windowSpillPlan(partitionChannels, preGroupedChannels, sortChannels, sortOrders, input.layout.types())));
+                    windowFlatSort(unGroupedPartitions, node.getPreSortedOrderPrefix(), sortChannels, sortOrders, input.layout.types()),
+                    windowSpillPlan(unGroupedPartitions, sortChannels, sortOrders, input.layout.types())));
             input.layout = new ChannelLayout(node.getOutputSymbols());
+        }
+
+        // A window with ungrouped partition keys and no pre-sorted ORDER BY prefix sorts its rows in a flat
+        // sort buffer under the same conditions as a sort, and otherwise in a pages index. It evaluates the
+        // buffer's sorted rows a batch of partitions at a time, which needs ungrouped partition keys.
+        private Optional<CompiledSort> windowFlatSort(
+                List<Integer> unGroupedPartitions,
+                int preSortedOrderPrefix,
+                List<Integer> sortChannels,
+                List<SortOrder> sortOrders,
+                List<Type> types)
+        {
+            if (unGroupedPartitions.isEmpty() || preSortedOrderPrefix > 0) {
+                return Optional.empty();
+            }
+            List<Integer> keyChannels = WindowOperator.sortKeyChannels(unGroupedPartitions, sortChannels);
+            List<SortOrder> keyOrders = WindowOperator.sortKeyOrders(unGroupedPartitions, sortOrders);
+            List<Type> keyTypes = keyChannels.stream().map(types::get).collect(toImmutableList());
+            return isFlatSortBufferEnabled(session) && usesFlatSort(keyTypes)
+                    ? flatSortCodecCompiler.compile(types, keyChannels, keyOrders)
+                    : Optional.empty();
         }
 
         private void patternRecognition(PatternRecognitionNode node, Pipeline input)
@@ -3841,6 +3866,9 @@ public final class V2LocalExecutionPlanner
                     .collect(toImmutableList());
             List<Integer> partitionChannels = input.layout.channels(node.getPartitionBy());
             List<Integer> preGroupedChannels = input.layout.channels(ImmutableList.copyOf(node.getPrePartitionedInputs()));
+            List<Integer> unGroupedPartitions = partitionChannels.stream()
+                    .filter(channel -> !preGroupedChannels.contains(channel))
+                    .collect(toImmutableList());
             List<Integer> outputChannels = node.getRowsPerMatch() == ONE
                     ? partitionChannels
                     : input.layout.channels(node.getSource().getOutputSymbols());
@@ -3868,22 +3896,19 @@ public final class V2LocalExecutionPlanner
                     measureTypes,
                     partitionerSupplier,
                     pagesIndexFactory,
-                    windowSpillPlan(partitionChannels, preGroupedChannels, sortChannels, sortOrders, input.layout.types())));
+                    windowFlatSort(unGroupedPartitions, node.getPreSortedOrderPrefix(), sortChannels, sortOrders, input.layout.types()),
+                    windowSpillPlan(unGroupedPartitions, sortChannels, sortOrders, input.layout.types())));
             input.layout = new ChannelLayout(node.getOutputSymbols());
         }
 
         // A window without ungrouped partition keys buffers one partition at a time, which spilling cannot split.
         // A window that never spills never compiles the comparator that merges its runs.
         private Optional<OrderByOperator.SpillPlan> windowSpillPlan(
-                List<Integer> partitionChannels,
-                List<Integer> preGroupedChannels,
+                List<Integer> unGroupedPartitions,
                 List<Integer> sortChannels,
                 List<SortOrder> sortOrders,
                 List<Type> types)
         {
-            List<Integer> unGroupedPartitions = partitionChannels.stream()
-                    .filter(channel -> !preGroupedChannels.contains(channel))
-                    .collect(toImmutableList());
             if (unGroupedPartitions.isEmpty()) {
                 return Optional.empty();
             }

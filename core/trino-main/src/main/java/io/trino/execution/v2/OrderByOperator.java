@@ -81,8 +81,6 @@ public final class OrderByOperator
     // A delivered output page keeps its builder's spare capacity, up to half
     // again its size, so the drain leaves room for two pages.
     private static final long OUTPUT_BYTES = 2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
-    // The flat sort buffer's own row cap. The buffer, like a pages index, holds fewer rows than this.
-    private static final long MAX_BUFFER_ROWS = 2_000_000_000L;
     // With fewer rows, the buffer's fixed first allocations dominate its bytes per row
     private static final int MIN_ESTIMATE_ROWS = 1024;
 
@@ -291,7 +289,7 @@ public final class OrderByOperator
             if (bufferedRows >= MIN_ESTIMATE_ROWS) {
                 incomingBytes = max(multiplyExact(bufferedBytes / bufferedRows, rows), incomingBytes);
             }
-            if (bufferedRows + (long) rows >= MAX_BUFFER_ROWS || !storage.tryReserve(addExact(bufferedBytes, incomingBytes))) {
+            if (bufferedRows + (long) rows >= FlatSortBuffer.MAX_ROWS || !storage.tryReserve(addExact(bufferedBytes, incomingBytes))) {
                 spillRows(false);
             }
         }
@@ -613,13 +611,13 @@ public final class OrderByOperator
 
     // Working memory the storage charge already holds. A sort that takes more
     // than its bound fails here rather than charge the query.
-    private static final class FundedScratch
+    static final class FundedScratch
             implements LocalMemoryContext
     {
         private final long fundedBytes;
         private long bytes;
 
-        private FundedScratch(long fundedBytes)
+        FundedScratch(long fundedBytes)
         {
             this.fundedBytes = fundedBytes;
         }

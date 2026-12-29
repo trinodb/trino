@@ -80,7 +80,10 @@ public final class FlatSortBuffer
     private static final int INSTANCE_SIZE = instanceSize(FlatSortBuffer.class);
 
     static final int TILE_ROWS = 128;
-    private static final int MAX_ROWS = 2_000_000_000;
+    /**
+     * A buffer, like a pages index, holds fewer rows than this.
+     */
+    public static final int MAX_ROWS = 2_000_000_000;
 
     private final FlatSortRowLayout rowLayout;
     private final FlatSortCodec codec;
@@ -159,7 +162,7 @@ public final class FlatSortBuffer
         if (count == 0) {
             return;
         }
-        // like a pages index, cap the rows at a round number, well below the limits of the row and entry indexes
+        // the cap is a round number, well below the limits of the row and entry indexes
         if ((long) rowCount + count >= MAX_ROWS) {
             throw new TrinoException(GENERIC_INSUFFICIENT_RESOURCES, "Size of flat sort buffer cannot exceed 2 billion rows");
         }

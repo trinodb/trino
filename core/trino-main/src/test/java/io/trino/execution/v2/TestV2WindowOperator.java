@@ -24,6 +24,9 @@ import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.DriverContext;
+import io.trino.operator.FlatSortBuffer;
+import io.trino.operator.FlatSortCodecCompiler;
+import io.trino.operator.FlatSortCodecCompiler.CompiledSort;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.PagesIndex;
@@ -60,6 +63,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -67,6 +71,7 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -142,6 +147,7 @@ final class TestV2WindowOperator
     private static final PlanNodeId ID = new PlanNodeId("window");
     private static final PagesIndex.Factory INDEX_FACTORY = new PagesIndex.TestingFactory(false);
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
+    private static final FlatSortCodecCompiler FLAT_SORTS = new FlatSortCodecCompiler(new TypeOperators());
     private static final FrameInfo DEFAULT_FRAME = new FrameInfo(
             RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty(), NO_OTHERS);
 
@@ -231,6 +237,7 @@ final class TestV2WindowOperator
                         aggregate("sum", BIGINT, excludeGroup),
                         aggregate("sum", BIGINT, excludeTies)),
                 INDEX_FACTORY,
+                Optional.empty(),
                 Optional.empty());
         List<Type> resultTypes = ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT);
         assertSameDataInOrder(
@@ -263,6 +270,7 @@ final class TestV2WindowOperator
                 0,
                 ImmutableList.of(aggregate("sum", BIGINT, frame)),
                 INDEX_FACTORY,
+                Optional.empty(),
                 Optional.empty());
         RowPagesBuilder input = rowPagesBuilder(PREFIX_TYPES);
         RowPagesBuilder expected = rowPagesBuilder(PREFIX_RESULT_TYPES);
@@ -295,6 +303,7 @@ final class TestV2WindowOperator
                 0,
                 ImmutableList.of(aggregate("sum", BIGINT, DEFAULT_FRAME)),
                 INDEX_FACTORY,
+                Optional.empty(),
                 Optional.empty());
         List<Type> globalTypes = ImmutableList.of(BIGINT, BIGINT);
         assertSameDataInOrder(
@@ -319,6 +328,7 @@ final class TestV2WindowOperator
                 1,
                 ImmutableList.of(aggregate("sum", BIGINT, new FrameInfo(ROWS, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(1), Optional.of(ASC_NULLS_LAST), NO_OTHERS))),
                 INDEX_FACTORY,
+                Optional.empty(),
                 Optional.empty());
         // Two presorted sortKey values (10 then 15) inside partition 2 ensure the prefix is respected.
         List<Page> prefixExpected = rowPagesBuilder(PREFIX_RESULT_TYPES)
@@ -331,8 +341,9 @@ final class TestV2WindowOperator
         assertSameDataInOrder(PREFIX_RESULT_TYPES, run(PRE_SORTED_PAGES, partialPrefix), prefixExpected);
     }
 
-    @Test
-    void testPartialPreGrouping()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPartialPreGrouping(boolean flat)
             throws Exception
     {
         List<Page> multiBatchExpected = rowPagesBuilder(PREFIX_RESULT_TYPES)
@@ -342,17 +353,14 @@ final class TestV2WindowOperator
                 .row(1L, 10L, 4L, 1L)
                 .row(1L, 10L, 5L, 2L)
                 .build();
-        assertSameDataInOrder(PREFIX_RESULT_TYPES, run(MULTI_BATCH_PAGES, partialPreGroupedSum()), multiBatchExpected);
-        List<Page> borrowedOut = new ArrayList<>();
-        harness.submit(
-                source(_ -> output -> {
-                    for (Page page : MULTI_BATCH_PAGES) {
-                        output.emitFinal(fromPage(page));
-                    }
-                }),
-                ImmutableList.of(partialPreGroupedSum()),
-                sink(2, _ -> collectPages(borrowedOut))).awaitSuccess();
-        assertSameDataInOrder(PREFIX_RESULT_TYPES, borrowedOut, multiBatchExpected);
+        assertSameDataInOrder(PREFIX_RESULT_TYPES, run(MULTI_BATCH_PAGES, partialPreGroupedSum(flat)), multiBatchExpected);
+        // Group 2 continues in the second batch, after the run-length encoded key of the first is overwritten.
+        Page first = MULTI_BATCH_PAGES.getFirst();
+        List<Page> borrowed = ImmutableList.<Page>builder()
+                .add(new Page(RunLengthEncodedBlock.create(BIGINT, 2L, first.getPositionCount()), first.getBlock(1), first.getBlock(2)))
+                .addAll(MULTI_BATCH_PAGES.subList(1, MULTI_BATCH_PAGES.size()))
+                .build();
+        assertSameDataInOrder(PREFIX_RESULT_TYPES, runBorrowed(borrowed, partialPreGroupedSum(flat)), multiBatchExpected);
     }
 
     @Test
@@ -361,7 +369,7 @@ final class TestV2WindowOperator
     {
         // The first column is pre-grouped, so each of its two values gets its own index
         DriverContext driver = harness.task().addPipelineContext(0, true, true, false).addDriverContext();
-        harness.submit(driver, values(MULTI_BATCH_PAGES), ImmutableList.of(partialPreGroupedSum()), collect(2, new ArrayList<>()), Optional.empty()).awaitSuccess();
+        harness.submit(driver, values(MULTI_BATCH_PAGES), ImmutableList.of(partialPreGroupedSum(false)), collect(2, new ArrayList<>()), Optional.empty()).awaitSuccess();
 
         Map<String, Metric<?>> metrics = driver.getOperatorStats().get(1).getMetrics().getMetrics();
         assertThat(((TDigestHistogram) metrics.get("Index size distribution (bytes)")).getTotal()).isEqualTo(2);
@@ -378,8 +386,9 @@ final class TestV2WindowOperator
         assertThat(distribution.getMax()).isEqualTo(max);
     }
 
-    @Test
-    void testStopDuringPreGroupedFlush()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testStopDuringPreGroupedFlush(boolean flat)
             throws Exception
     {
         // Downstream stop during a mid-input pre-grouped flush stops before the third page and frees inputCopy.
@@ -394,7 +403,7 @@ final class TestV2WindowOperator
                         }
                     }
                 }),
-                ImmutableList.of(partialPreGroupedSum()),
+                ImmutableList.of(partialPreGroupedSum(flat)),
                 sink(2, _ -> batch -> {
                     collectPages(stoppedOut).emit(batch);
                     return false;
@@ -447,6 +456,7 @@ final class TestV2WindowOperator
                 ImmutableList.of(BIGINT),
                 customPartitioner,
                 INDEX_FACTORY,
+                Optional.empty(),
                 Optional.empty());
         assertSameDataInOrder(
                 ImmutableList.of(BIGINT, BIGINT),
@@ -697,6 +707,7 @@ final class TestV2WindowOperator
                 0,
                 ImmutableList.of(aggregate("sum", BIGINT, DEFAULT_FRAME)),
                 capturingFactory,
+                Optional.empty(),
                 Optional.empty());
 
         int rows = 1024;
@@ -787,8 +798,9 @@ final class TestV2WindowOperator
         assertThat(results.stream().mapToInt(Page::getPositionCount).sum()).isEqualTo(rows);
     }
 
-    @Test
-    void testSpillUnderTightBudgetMergesInPasses()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testSpillUnderTightBudgetMergesInPasses(boolean flat)
             throws Exception
     {
         // The budget holds about a third of the input, so most partitions with a few rows, and every
@@ -797,7 +809,7 @@ final class TestV2WindowOperator
         TaskContext budgeted = harness.budgetedTask(DataSize.of(7680, KILOBYTE), DataSize.of(64, MEGABYTE), headroom, spillSpace);
         DriverContext spilling = budgeted.addPipelineContext(0, true, true, false).addDriverContext();
         List<Page> output = new ArrayList<>();
-        harness.submit(spilling, values(input), ImmutableList.of(spillingWindow(2)), collect(2, output), Optional.empty()).awaitSuccess();
+        harness.submit(spilling, values(input), ImmutableList.of(spillingWindow(2, flat)), collect(2, output), Optional.empty()).awaitSuccess();
 
         assertEqualsIgnoreOrder(rows(output), rows(inMemory(input)));
         Map<String, Metric<?>> metrics = spilling.getOperatorStats().get(1).getMetrics().getMetrics();
@@ -811,26 +823,42 @@ final class TestV2WindowOperator
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {true, false})
-    void testDrainWithinShare(boolean withinShare)
+    @CsvSource({"true, false", "false, false", "true, true", "false, true"})
+    void testDrainWithinShare(boolean withinShare, boolean flat)
             throws Exception
     {
-        // The input fits the budget without spilling. Nothing can reclaim the index while it drains, so it
-        // drains in memory only when it fits the driver's share next to its output. Otherwise, though the
-        // budget holds it, it becomes one run, which funds the final merge and room to evaluate partitions.
+        // The input fits the budget without spilling. Nothing can reclaim the rows while they drain, so they
+        // drain in memory only when they fit the driver's share next to their evaluation. Otherwise, though the
+        // budget holds them, they become one run, which funds the final merge and room to evaluate partitions.
+        // An index evaluates in place next to two output pages. A flat sort buffer stays in memory while
+        // a partition, which can hold all rows, is evaluated from a copy next to two output pages.
         List<Page> input = partitionedRows(5_500);
-        PagesIndex reference = INDEX_FACTORY.newPagesIndex(SPILL_TYPES, 10_000);
-        input.forEach(reference::addPage);
-        long indexBytes = reference.getEstimatedSize().toBytes();
-        reference.clear();
-        assertThat(indexBytes).isBetween(DataSize.of(6, MEGABYTE).toBytes(), DataSize.of(8, MEGABYTE).toBytes());
-        long drainBytes = indexBytes + 2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+        long drainBytes;
+        if (flat) {
+            FlatSortBuffer reference = new FlatSortBuffer(spillFlatSort());
+            input.forEach(reference::addPage);
+            long rowBytes = reference.retainedSizeInBytes();
+            long scratchBytes = reference.maxSortScratchBytes();
+            long copyBytes = reference.estimateCopyBytes();
+            reference.release();
+            assertThat(rowBytes).isBetween(DataSize.of(6, MEGABYTE).toBytes(), DataSize.of(10, MEGABYTE).toBytes());
+            long evaluationBytes = copyBytes + 2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+            drainBytes = rowBytes + Math.max(scratchBytes, evaluationBytes);
+        }
+        else {
+            PagesIndex reference = INDEX_FACTORY.newPagesIndex(SPILL_TYPES, 10_000);
+            input.forEach(reference::addPage);
+            long indexBytes = reference.getEstimatedSize().toBytes();
+            reference.clear();
+            assertThat(indexBytes).isBetween(DataSize.of(6, MEGABYTE).toBytes(), DataSize.of(8, MEGABYTE).toBytes());
+            drainBytes = indexBytes + 2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+        }
         // A lone driver's share is half the budget.
-        long budget = withinShare ? 2 * drainBytes : drainBytes + DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+        long budget = 2 * (withinShare ? drainBytes : drainBytes - DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         TaskContext budgeted = harness.budgetedTask(DataSize.ofBytes(budget), DataSize.of(64, MEGABYTE), headroom, spillSpace);
         DriverContext spilling = budgeted.addPipelineContext(0, true, true, false).addDriverContext();
         List<Page> output = new ArrayList<>();
-        harness.submit(spilling, values(input), ImmutableList.of(spillingWindow(2)), collect(2, output), Optional.empty()).awaitSuccess();
+        harness.submit(spilling, values(input), ImmutableList.of(spillingWindow(2, flat)), collect(2, output), Optional.empty()).awaitSuccess();
 
         assertEqualsIgnoreOrder(rows(output), rows(inMemory(input)));
         Map<String, Metric<?>> metrics = spilling.getOperatorStats().get(1).getMetrics().getMetrics();
@@ -839,7 +867,24 @@ final class TestV2WindowOperator
     }
 
     @Test
-    void testBudgetShrinkEvacuatesAndGrowthResumes()
+    void testOneRowFirstPageStaysInMemory()
+            throws Exception
+    {
+        // The budget holds both pages. The buffer's first allocations are not the cost of the one row they hold.
+        TaskContext budgeted = harness.budgetedTask(DataSize.of(16, MEGABYTE), DataSize.of(64, MEGABYTE), headroom, spillSpace);
+        DriverContext spilling = budgeted.addPipelineContext(0, true, true, false).addDriverContext();
+        List<Page> input = ImmutableList.of(page(ImmutableList.of(new long[] {0, 0, 0})), partitionedRows(5_500).getFirst());
+        List<Page> output = new ArrayList<>();
+        harness.submit(spilling, values(input), ImmutableList.of(spillingWindow(2, true)), collect(2, output), Optional.empty()).awaitSuccess();
+
+        assertEqualsIgnoreOrder(rows(output), rows(inMemory(input)));
+        assertThat(count(spilling.getOperatorStats().get(1).getMetrics().getMetrics(), "Spill runs written")).isZero();
+        assertSpillReleased(budgeted);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testBudgetShrinkEvacuatesAndGrowthResumes(boolean flat)
             throws Exception
     {
         TaskContext budgeted = harness.budgetedTask(DataSize.of(32, MEGABYTE), DataSize.of(64, MEGABYTE), headroom, spillSpace);
@@ -858,7 +903,7 @@ final class TestV2WindowOperator
             }
         });
         List<Page> output = new ArrayList<>();
-        TestingExchangeDriver running = harness.submit(spilling, source, ImmutableList.of(spillingWindow(2)), collect(2, output), Optional.empty());
+        TestingExchangeDriver running = harness.submit(spilling, source, ImmutableList.of(spillingWindow(2, flat)), collect(2, output), Optional.empty());
 
         running.assertBlocked(SOURCE);
         assertThat(budget.usedBytes()).isPositive();
@@ -891,15 +936,15 @@ final class TestV2WindowOperator
     }
 
     @ParameterizedTest
-    @EnumSource(Ending.class)
-    void testEndDuringSpilledFinalMerge(Ending ending)
+    @CsvSource({"CANCEL, false", "FAIL, false", "STOP, false", "CANCEL, true", "FAIL, true", "STOP, true"})
+    void testEndDuringSpilledFinalMerge(Ending ending, boolean flat)
             throws Exception
     {
         TaskContext budgeted = harness.budgetedTask(DataSize.of(7680, KILOBYTE), DataSize.of(64, MEGABYTE), headroom, spillSpace);
         DriverContext spilling = budgeted.addPipelineContext(0, true, true, false).addDriverContext();
         RuntimeException failure = new RuntimeException("Failed downstream");
         AtomicInteger batches = new AtomicInteger();
-        TestingExchangeDriver running = harness.submit(spilling, values(partitionedRows(22_000)), ImmutableList.of(spillingWindow(2)), sink(2, context -> _ -> {
+        TestingExchangeDriver running = harness.submit(spilling, values(partitionedRows(22_000)), ImmutableList.of(spillingWindow(2, flat)), sink(2, context -> _ -> {
             batches.incrementAndGet();
             assertThat(spillSpace.getCurrentBytes()).isPositive();
             return switch (ending) {
@@ -948,7 +993,7 @@ final class TestV2WindowOperator
             }
         }));
         List<Page> output = new ArrayList<>();
-        harness.submit(spilling, source, ImmutableList.of(spillingWindow(2)), collect(2, output), Optional.empty()).awaitSuccess();
+        harness.submit(spilling, source, ImmutableList.of(spillingWindow(2, false)), collect(2, output), Optional.empty()).awaitSuccess();
 
         assertEqualsIgnoreOrder(rows(output), rows(inMemory(input)));
         Map<String, Metric<?>> metrics = spilling.getOperatorStats().get(1).getMetrics().getMetrics();
@@ -970,7 +1015,7 @@ final class TestV2WindowOperator
                 MergedStreams merged = V2DriverHarness.mergedStreams(2, drivers, 2, 1)) {
             TaskContext budgeted = parallel.budgetedTask(DataSize.of(40, MEGABYTE), DataSize.of(64, MEGABYTE), headroom, spillSpace);
             PipelineContext pipeline = budgeted.addPipelineContext(0, true, true, false);
-            OperatorFactory window = spillingWindow(2);
+            OperatorFactory window = spillingWindow(2, false);
             SettableFuture<Void> end = SettableFuture.create();
             List<TestingExchangeDriver> running = new ArrayList<>();
             for (List<Page> pages : inputs) {
@@ -1002,8 +1047,9 @@ final class TestV2WindowOperator
         }
     }
 
-    @Test
-    void testPreGroupedPartialPartitionSpill()
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testPreGroupedPartialPartitionSpill(boolean flat)
             throws Exception
     {
         // Two coarse pre-groups (2 then 1), each with ungrouped sub-partitions that spill mid-chunk
@@ -1039,6 +1085,7 @@ final class TestV2WindowOperator
                 0,
                 functions,
                 INDEX_FACTORY,
+                flat ? Optional.of(spillFlatSort()) : Optional.empty(),
                 Optional.of(new SpillPlan(storage, () -> SPILL_COMPARATOR, 2)));
         OperatorFactory memoryOnly = WindowOperator.createOperatorFactory(
                 1,
@@ -1051,6 +1098,7 @@ final class TestV2WindowOperator
                 0,
                 functions,
                 INDEX_FACTORY,
+                Optional.empty(),
                 Optional.empty());
 
         TaskContext budgeted = harness.budgetedTask(DataSize.of(6, MEGABYTE), DataSize.of(64, MEGABYTE), headroom, spillSpace);
@@ -1071,8 +1119,9 @@ final class TestV2WindowOperator
         assertSpillReleased(budgeted);
     }
 
-    // A running sum over partitions of the first two channels, whose input is grouped on the first
-    private static OperatorFactory partialPreGroupedSum()
+    // A running sum over partitions of the first two channels, whose input is grouped on the first,
+    // with the rows of each pre-group in a flat sort buffer or a pages index
+    private static OperatorFactory partialPreGroupedSum(boolean flat)
     {
         return WindowOperator.createOperatorFactory(
                 5,
@@ -1085,11 +1134,13 @@ final class TestV2WindowOperator
                 0,
                 ImmutableList.of(aggregate("sum", BIGINT, DEFAULT_FRAME)),
                 INDEX_FACTORY,
+                flat ? FLAT_SORTS.compile(PREFIX_TYPES, ImmutableList.of(1, 2), ImmutableList.of(ASC_NULLS_LAST, ASC_NULLS_LAST)) : Optional.empty(),
                 Optional.empty());
     }
 
-    // rank() and a running sum of the first channel, over partitions of the second channel ordered by the third
-    private static OperatorFactory rankAndSum(Optional<SpillPlan> spill)
+    // rank() and a running sum of the first channel, over partitions of the second channel ordered by the third,
+    // sorted in a flat sort buffer or a pages index
+    private static OperatorFactory rankAndSum(Optional<SpillPlan> spill, boolean flat)
     {
         FrameInfo frame = new FrameInfo(
                 RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(2), Optional.of(ASC_NULLS_LAST), NO_OTHERS);
@@ -1106,13 +1157,20 @@ final class TestV2WindowOperator
                 0,
                 ImmutableList.of(window(supplier, BIGINT, frame, false, ImmutableList.of()), aggregate("sum", BIGINT, frame)),
                 INDEX_FACTORY,
+                flat ? Optional.of(spillFlatSort()) : Optional.empty(),
                 spill);
     }
 
-    private OperatorFactory spillingWindow(int maxMergeFanIn)
+    // Sorts the spill rows as the window merges its runs
+    private static CompiledSort spillFlatSort()
+    {
+        return FLAT_SORTS.compile(SPILL_TYPES, WindowOperator.sortKeyChannels(SPILL_PARTITIONS, SPILL_ORDER), WindowOperator.sortKeyOrders(SPILL_PARTITIONS, ImmutableList.of(ASC_NULLS_LAST))).orElseThrow();
+    }
+
+    private OperatorFactory spillingWindow(int maxMergeFanIn, boolean flat)
     {
         LocalSpillStorage storage = new LocalSpillStorage(newDirectExecutorService(), TESTING_BLOCK_ENCODING_SERDE, new SpillerStats(), ImmutableList.of(spillPath), 1.0, NONE, false);
-        return rankAndSum(Optional.of(new SpillPlan(storage, () -> SPILL_COMPARATOR, maxMergeFanIn)));
+        return rankAndSum(Optional.of(new SpillPlan(storage, () -> SPILL_COMPARATOR, maxMergeFanIn)), flat);
     }
 
     // The same window over the same input, in memory under a budget it never reaches
@@ -1122,7 +1180,7 @@ final class TestV2WindowOperator
         TaskContext roomy = harness.budgetedTask(DataSize.of(256, MEGABYTE), DataSize.of(512, MEGABYTE), headroom, spillSpace);
         DriverContext driver = roomy.addPipelineContext(0, true, true, false).addDriverContext();
         List<Page> output = new ArrayList<>();
-        harness.submit(driver, values(input), ImmutableList.of(rankAndSum(Optional.empty())), collect(2, output), Optional.empty()).awaitSuccess();
+        harness.submit(driver, values(input), ImmutableList.of(rankAndSum(Optional.empty(), false)), collect(2, output), Optional.empty()).awaitSuccess();
         return output;
     }
 
@@ -1203,6 +1261,36 @@ final class TestV2WindowOperator
         return output;
     }
 
+    // Runs over borrowed batches whose long and double values are overwritten once each batch is released
+    private List<Page> runBorrowed(List<Page> input, OperatorFactory operator)
+            throws Exception
+    {
+        List<Page> copies = input.stream().map(TestV2WindowOperator::detach).collect(toImmutableList());
+        Iterator<Page> released = copies.iterator();
+        var source = batches(TestingBatchSource.of(copies).onRelease(() -> {
+            Page page = released.next();
+            for (int channel = 0; channel < page.getChannelCount(); channel++) {
+                if (page.getBlock(channel).getUnderlyingValueBlock() instanceof LongArrayBlock values) {
+                    fill(values.getRawValues(), -1);
+                }
+            }
+        }));
+        List<Page> output = new ArrayList<>();
+        harness.submit(source, ImmutableList.of(operator), sink(2, _ -> collectPages(output))).awaitSuccess();
+        return output;
+    }
+
+    // A copy that shares no array with the page, not even the value of a run-length encoded block
+    private static Page detach(Page page)
+    {
+        int[] positions = IntStream.range(0, page.getPositionCount()).toArray();
+        Block[] blocks = new Block[page.getChannelCount()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            blocks[channel] = BatchCopy.copy(page.getBlock(channel), positions, 0, positions.length);
+        }
+        return new Page(positions.length, blocks);
+    }
+
     private static OperatorFactory globalRank(int operatorId, List<Type> types, int sortChannel)
     {
         return rank(operatorId, types, ImmutableList.of(), sortChannel, ASC_NULLS_LAST);
@@ -1226,7 +1314,7 @@ final class TestV2WindowOperator
                 RANGE, UNBOUNDED_PRECEDING, Optional.empty(), Optional.empty(), CURRENT_ROW, Optional.empty(), Optional.empty(), Optional.of(sortChannel), Optional.of(order), NO_OTHERS);
         var rank = window(supplier, BIGINT, frame, false, ImmutableList.of());
         return WindowOperator.createOperatorFactory(
-                operatorId, ID, types, partitions, ImmutableList.of(), ImmutableList.of(sortChannel), ImmutableList.of(order), 0, ImmutableList.of(rank), pagesIndexFactory, Optional.empty());
+                operatorId, ID, types, partitions, ImmutableList.of(), ImmutableList.of(sortChannel), ImmutableList.of(order), 0, ImmutableList.of(rank), pagesIndexFactory, Optional.empty(), Optional.empty());
     }
 
     private static OperatorFactory aggregates(List<Type> types)
@@ -1242,6 +1330,7 @@ final class TestV2WindowOperator
                 0,
                 ImmutableList.of(aggregate("sum", types.getFirst(), DEFAULT_FRAME), aggregate("avg", types.getFirst(), DEFAULT_FRAME)),
                 INDEX_FACTORY,
+                Optional.empty(),
                 Optional.empty());
     }
 

@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Ints;
 import io.airlift.stats.TDigest;
+import io.trino.execution.v2.OrderByOperator.FundedScratch;
 import io.trino.execution.v2.OrderByOperator.SpillPlan;
 import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.memory.SpillableOwner;
@@ -27,6 +28,8 @@ import io.trino.execution.v2.spill.SpillRunMetrics;
 import io.trino.execution.v2.spill.SpillRunWriter;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.operator.FlatSortBuffer;
+import io.trino.operator.FlatSortCodecCompiler.CompiledSort;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexComparator;
@@ -55,6 +58,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.LongConsumer;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
@@ -76,6 +80,7 @@ import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static java.lang.Math.addExact;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.lang.Math.multiplyExact;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 
@@ -90,12 +95,21 @@ import static java.util.Objects.requireNonNull;
  * pre-grouped key changes, preserving pre-grouped and pre-sorted arrival order.
  * Within a chunk (or across the whole stream when ungrouped), the window sorts
  * by the remaining partition keys and ORDER BY keys. When the query spills at
- * its budget and the index does not fit, or the budget asks for memory back,
- * the sorted index becomes a run in spill storage and the window continues with
- * an empty index. At the end of the chunk, the runs and what remains in memory
+ * its budget and the rows do not fit, or the budget asks for memory back,
+ * the sorted rows become a run in spill storage and the window continues with
+ * no rows in memory. At the end of the chunk, the runs and what remains in memory
  * merge into one sorted stream, which the window loads and evaluates a few
  * partitions at a time. Each partition is still loaded whole, so one larger
  * than the budget waits for memory or fails at the budget.
+ *
+ * <p>With a compiled flat sort, the rows are copied into a {@link FlatSortBuffer}
+ * and radix sorted, rather than indexed in place. The
+ * sorted rows are then loaded and evaluated a few partitions at a time, as after
+ * a merge, so a partition is held twice while it is evaluated: once in the buffer
+ * and once in the index that evaluates it. When the query spills at its budget,
+ * rows that leave no room for a second copy become a run instead. A flat sort
+ * requires ungrouped partition keys, which split the rows into batches, and no
+ * pre-sorted ORDER BY prefix.
  */
 public final class WindowOperator
         implements Operator
@@ -112,6 +126,8 @@ public final class WindowOperator
     // that completes it, a copy of them while the last one moves, and the
     // output page being built. The partitions are charged as they load.
     private static final long EVALUATION_BYTES = 2 * (PARTITION_BATCH_BYTES + DEFAULT_MAX_PAGE_SIZE_IN_BYTES) + DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
+    // With fewer rows, the buffer's fixed first allocations dominate its bytes per row
+    private static final int MIN_ESTIMATE_ROWS = 1024;
 
     /**
      * The channels a window sorts its rows by, and so merges its runs on:
@@ -142,6 +158,7 @@ public final class WindowOperator
             int preSortedChannelPrefix,
             List<WindowFunctionDefinition> functions,
             PagesIndex.Factory pagesIndexFactory,
+            Optional<CompiledSort> compiledSort,
             Optional<SpillPlan> spill)
     {
         return createOperatorFactory(
@@ -158,12 +175,15 @@ public final class WindowOperator
                 ImmutableList.of(),
                 new RegularPartitionerSupplier(),
                 pagesIndexFactory,
+                compiledSort,
                 spill);
     }
 
     /**
      * Full factory accepting custom {@code outputChannels}, {@code measureTypes}, and a
      * {@link PartitionerSupplier} (for example, {@code PatternRecognitionPartitionerSupplier}).
+     * A {@code compiledSort} sorts every input channel by {@link #sortKeyChannels} in
+     * {@link #sortKeyOrders}, and requires ungrouped partition keys and no pre-sorted prefix.
      */
     public static OperatorFactory createOperatorFactory(
             int operatorId,
@@ -179,6 +199,7 @@ public final class WindowOperator
             List<Type> measureTypes,
             PartitionerSupplier partitionerSupplier,
             PagesIndex.Factory pagesIndexFactory,
+            Optional<CompiledSort> compiledSort,
             Optional<SpillPlan> spill)
     {
         requireNonNull(outputChannels, "outputChannels is null");
@@ -194,6 +215,7 @@ public final class WindowOperator
         requireNonNull(measureTypes, "measureTypes is null");
         requireNonNull(partitionerSupplier, "partitionerSupplier is null");
         requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
+        requireNonNull(compiledSort, "compiledSort is null");
         requireNonNull(spill, "spill is null");
 
         boolean regular = partitionerSupplier instanceof RegularPartitionerSupplier;
@@ -205,6 +227,8 @@ public final class WindowOperator
                 .collect(toImmutableList());
         // Without ungrouped partition keys, each buffered chunk is one partition, so spilling cannot split it.
         checkArgument(spill.isEmpty() || !unGroupedPartitions.isEmpty(), "A window without ungrouped partition keys cannot spill");
+        // Each flat sorted chunk is evaluated a batch of partitions at a time, next to the buffer.
+        checkArgument(compiledSort.isEmpty() || (!unGroupedPartitions.isEmpty() && preSortedChannelPrefix == 0), "A flat sort requires ungrouped partition keys and no pre-sorted prefix");
 
         List<Type> sourceTypes = ImmutableList.copyOf(types);
         boolean anyFrame = functions.stream().anyMatch(function -> function.getFrameInfo().isPresent());
@@ -253,7 +277,8 @@ public final class WindowOperator
                 frames,
                 Ints.toArray(outputChannels),
                 sourceTypes,
-                outputTypes.build());
+                outputTypes.build(),
+                compiledSort.orElse(null));
         Supplier<PagesIndex> indexFactory = () -> pagesIndexFactory.newPagesIndex(sourceTypes, 10_000);
         AtomicInteger liveOperators = new AtomicInteger();
         return new OperatorFactory(
@@ -277,7 +302,9 @@ public final class WindowOperator
             List<FrameInfo> frames,
             int[] outputChannels,
             List<Type> sourceTypes,
-            List<Type> outputTypes) {}
+            List<Type> outputTypes,
+            // Sorts every source channel by the spill sort keys; absent to sort in a pages index
+            @Nullable CompiledSort compiledSort) {}
 
     private final ExecutionContext context;
     private final OperatorMemory memory;
@@ -289,7 +316,8 @@ public final class WindowOperator
     private final boolean scopedPartitionMemory;
     private final Layout layout;
     private final Supplier<PagesIndex> indexFactory;
-    // Compares pre-grouped keys across incoming rows and saved spill group rows
+    private final int[] allChannels;
+    // Compares pre-grouped keys across incoming rows and the key of the current chunk
     @Nullable
     private final PagesHashStrategy rowPreGroupedStrategy;
     // Absent unless this query spills at its budget and headroom funds a merge pass
@@ -297,11 +325,13 @@ public final class WindowOperator
     private final SpillPlan spill;
     // Operators of this factory that have started and not yet closed
     private final AtomicInteger liveOperators;
+    // Exactly one of buffer and index holds the rows, as the layout has a compiled sort or not.
+    // The buffer holds at least one row.
+    @Nullable
+    private FlatSortBuffer buffer;
     @Nullable
     private PagesIndex index;
-    @Nullable
-    private PagesHashStrategy indexPreGroupedStrategy;
-    // Single-row page of preGroupedChannels retained when the current pre-grouped chunk spilled
+    // Single-row page of preGroupedChannels, kept from the start of a pre-grouped chunk until it is evaluated
     @Nullable
     private Page currentPreGroupRow;
     private long sharedLeafOverlap;
@@ -315,12 +345,12 @@ public final class WindowOperator
     private final OperatorMemory.Allocation mergeBuffers;
     // The final merge's share of the merge buffers
     private long mergeBytes;
-    // Merged rows waiting for their partitions to end
+    // Sorted rows waiting for their partitions to end
     @Nullable
     private PagesIndex pending;
     // Read by the query budget on any thread; maintained on the driver thread
     private volatile long reclaimable;
-    // A reclaim frees nothing while the index is spilling or draining
+    // A reclaim frees nothing while the rows are spilling or draining
     private boolean spilling;
     private boolean finishing;
     private boolean closed;
@@ -349,6 +379,7 @@ public final class WindowOperator
         scopedPartitionMemory = !(partitionerSupplier instanceof RegularPartitionerSupplier) || layout.frames().stream().anyMatch(FrameInfo::hasGroupsOffset);
         this.layout = layout;
         this.indexFactory = indexFactory;
+        allChannels = IntStream.range(0, layout.sourceTypes().size()).toArray();
         this.rowPreGroupedStrategy = layout.preGroupedPartitions().isEmpty()
                 ? null
                 : indexFactory.get().createPagesHashStrategy(layout.preGroupedPartitions());
@@ -369,10 +400,10 @@ public final class WindowOperator
                 @Override
                 public long reclaim(long targetBytes)
                 {
-                    if (spilling || finishing || index == null || index.getPositionCount() == 0) {
+                    if (spilling || finishing || !hasRows()) {
                         return 0;
                     }
-                    return spillIndex(true);
+                    return spillRows(true);
                 }
             });
         }
@@ -394,17 +425,22 @@ public final class WindowOperator
             return true;
         }
         if (layout.preGroupedPartitions().isEmpty()) {
-            appendToIndex(input);
+            appendRows(input);
             return true;
         }
         return processPreGrouped(input, output);
     }
 
-    private void appendToIndex(Batch input)
+    private void appendRows(Batch input)
     {
-        ensureIndex();
-
         Page stable = input.stablePage();
+        if (layout.compiledSort() != null) {
+            // The buffer copies the rows, so a borrowed batch is read in place and never retained.
+            addToBuffer(stable != null ? stable : new Page(input.positionCount(), input.blocks(allChannels)));
+            return;
+        }
+
+        ensureIndex();
         if (stable != null) {
             index.addPage(compactExcessSlack(stable));
             chargeIndex();
@@ -425,9 +461,6 @@ public final class WindowOperator
     {
         if (index == null) {
             index = indexFactory.get();
-            if (!layout.preGroupedPartitions().isEmpty()) {
-                indexPreGroupedStrategy = index.createPagesHashStrategy(layout.preGroupedPartitions());
-            }
         }
     }
 
@@ -439,31 +472,49 @@ public final class WindowOperator
                 ? stable.getColumns(layout.preGroupedChannels())
                 : preGroupedColumns(input, count);
         int firstGroupEnd = findEndPosition(0, count, (left, right) -> rowPreGroupedStrategy.rowIdenticalToRow(left, preGroupedPage, right, preGroupedPage));
-        if (firstGroupEnd == count) {
-            if (!matchesCurrentPreGroup(0, preGroupedPage) && !flushGroup(output)) {
-                return false;
-            }
-            appendToIndex(input);
-            return true;
-        }
-
-        if (!matchesCurrentPreGroup(0, preGroupedPage) && !flushGroup(output)) {
+        if (!matchesCurrentPreGroup(preGroupedPage) && !flushGroup(output)) {
             return false;
         }
-        Page page = stable != null ? stable : input.retainFinal(inputCopy::setAndWait).page();
+        if (currentPreGroupRow == null) {
+            startPreGroup(preGroupedPage, 0);
+        }
+        if (firstGroupEnd == count) {
+            appendRows(input);
+            return true;
+        }
+        boolean flat = layout.compiledSort() != null;
+        Page page;
+        if (stable != null) {
+            page = stable;
+        }
+        else if (flat) {
+            // The buffer copies each group as it is added, so the batch is read in place.
+            page = new Page(count, input.blocks(allChannels));
+        }
+        else {
+            page = input.retainFinal(inputCopy::setAndWait).page();
+        }
         try {
             Page splitPreGrouped = page.getColumns(layout.preGroupedChannels());
             int position = 0;
             while (position < count) {
-                if (position > 0 && !flushGroup(output)) {
-                    return false;
+                if (position > 0) {
+                    if (!flushGroup(output)) {
+                        return false;
+                    }
+                    startPreGroup(splitPreGrouped, position);
                 }
                 int groupEnd = position == 0
                         ? firstGroupEnd
                         : findEndPosition(position, count, (left, right) -> rowPreGroupedStrategy.rowIdenticalToRow(left, splitPreGrouped, right, splitPreGrouped));
-                ensureIndex();
-                index.addPage(compactExcessSlack(page.getRegion(position, groupEnd - position)));
-                chargeIndex();
+                if (flat) {
+                    addToBuffer(page.getRegion(position, groupEnd - position));
+                }
+                else {
+                    ensureIndex();
+                    index.addPage(compactExcessSlack(page.getRegion(position, groupEnd - position)));
+                    chargeIndex();
+                }
                 position = groupEnd;
             }
             return true;
@@ -483,17 +534,26 @@ public final class WindowOperator
         return new Page(count, blocks);
     }
 
-    private boolean matchesCurrentPreGroup(int position, Page preGroupedPage)
+    // Whether the first row continues the current pre-grouped chunk, or there is none
+    private boolean matchesCurrentPreGroup(Page preGroupedPage)
     {
-        if ((index == null || index.getPositionCount() == 0) && runs.isEmpty()) {
-            return true;
-        }
-        return currentPreGroupRow != null
-                ? rowPreGroupedStrategy.rowIdenticalToRow(0, currentPreGroupRow, position, preGroupedPage)
-                : index.positionIdenticalToRow(indexPreGroupedStrategy, 0, position, preGroupedPage);
+        return currentPreGroupRow == null || rowPreGroupedStrategy.rowIdenticalToRow(0, currentPreGroupRow, 0, preGroupedPage);
     }
 
-    // TODO: Move the index charging, run writing and merging shared with OrderByOperator into one helper
+    // Keep the key of the pre-grouped chunk that starts at this row. Its rows can become a run, and a buffer
+    // cannot compare them in place. The page can be borrowed, so the key is a copy, even of the value of a
+    // run-length encoded block.
+    private void startPreGroup(Page preGroupedPage, int position)
+    {
+        int[] positions = {position};
+        Block[] blocks = new Block[preGroupedPage.getChannelCount()];
+        for (int i = 0; i < blocks.length; i++) {
+            blocks[i] = BatchCopy.copy(preGroupedPage.getBlock(i), positions, 0, 1);
+        }
+        currentPreGroupRow = new Page(1, blocks);
+    }
+
+    // TODO: Move the index charging, buffer handling, run writing and merging shared with OrderByOperator into one helper
     // Charge the index after it grew. Where the query spills at its budget,
     // an index the budget refuses becomes a run; otherwise the charge waits
     // for memory or fails at the budget.
@@ -509,7 +569,7 @@ public final class WindowOperator
                 storage.reserve(bytes);
             }
             else {
-                spillIndex(false);
+                spillRows(false);
             }
         }
         if (spill != null) {
@@ -517,36 +577,126 @@ public final class WindowOperator
         }
     }
 
+    // Add rows of one pre-grouped chunk to the buffer. The flat sort's working memory has no
+    // smaller fallback, so the storage charge holds it: where the query spills, as the rows
+    // arrive, so a reclaim sorts without growing the query's memory; otherwise once the chunk is
+    // evaluated, which waits for memory or fails at the limit.
+    private void addToBuffer(Page page)
+    {
+        if (spill != null && buffer != null) {
+            // A buffer the page may not fit next to becomes a run first, while the storage charge
+            // still holds its sort's working memory. The page's bytes are estimated from the bytes
+            // per row already buffered, because the buffer grows in slabs and chunks. A buffer that
+            // holds few rows has no such rate yet, and a page past its own size spills once added.
+            int rows = page.getPositionCount();
+            int bufferedRows = buffer.positionCount();
+            long bufferedBytes = bufferBytes();
+            long incomingBytes = page.getSizeInBytes();
+            if (bufferedRows >= MIN_ESTIMATE_ROWS) {
+                incomingBytes = max(multiplyExact(bufferedBytes / bufferedRows, rows), incomingBytes);
+            }
+            if (bufferedRows + (long) rows >= FlatSortBuffer.MAX_ROWS || !storage.tryReserve(addExact(bufferedBytes, incomingBytes))) {
+                spillRows(false);
+            }
+        }
+        if (buffer == null) {
+            buffer = new FlatSortBuffer(layout.compiledSort());
+        }
+        buffer.addPage(page);
+        if (spill == null) {
+            storage.reserve(buffer.retainedSizeInBytes());
+            return;
+        }
+        long bytes = bufferBytes();
+        if (bytes <= storage.bytes()) {
+            storage.set(bytes);
+            reclaimable = bytes;
+            context.waitForMemory();
+        }
+        else if (storage.tryReserve(bytes)) {
+            reclaimable = bytes;
+        }
+        else {
+            // The page outgrew its estimate, or alone does not fit. The rows become a run now,
+            // and the spill charges the working memory its sort needs.
+            spillRows(false);
+        }
+    }
+
+    // The rows of the flat sort buffer and the working memory of its sort
+    private long bufferBytes()
+    {
+        return addExact(buffer.retainedSizeInBytes(), buffer.maxSortScratchBytes());
+    }
+
+    private boolean hasRows()
+    {
+        return buffer != null || (index != null && index.getPositionCount() > 0);
+    }
+
     private long retainedBytes()
     {
+        if (buffer != null) {
+            return buffer.retainedSizeInBytes();
+        }
         return index == null ? 0 : index.getEstimatedSize().toBytes() - sharedLeafOverlap;
     }
 
-    // Sort the index, write it as a run and drop it, returning the charge released.
-    private long spillIndex(boolean reclaim)
+    // Sort the rows by the spill sort keys. The flat sort takes its working memory from the
+    // storage charge, which already holds it, so it neither grows the query's memory nor waits
+    // for it, and its working memory is released once it ends. The pages index sort may reserve
+    // query memory for key prefixes, which a driver holding headroom cannot.
+    private void sortRows()
     {
-        verify(spill != null && index != null, "Nothing to spill");
+        if (buffer == null) {
+            index.sort(layout.spillSortChannels(), layout.spillSortOrders(), context.localMemoryContext());
+            return;
+        }
+        long scratchBytes = buffer.maxSortScratchBytes();
+        long chargedScratchBytes = storage.bytes() - buffer.retainedSizeInBytes();
+        verify(chargedScratchBytes >= scratchBytes, "Storage charge funds %s bytes of sort working memory, less than the %s bytes the sort may take", chargedScratchBytes, scratchBytes);
+        buffer.sort(new FundedScratch(scratchBytes));
+    }
+
+    private Iterator<Page> sortedPages()
+    {
+        return buffer != null ? buffer.sortedPages() : index.getSortedPages();
+    }
+
+    private void releaseRows()
+    {
+        if (buffer != null) {
+            buffer.release();
+            buffer = null;
+        }
+        index = null;
+        sharedLeafOverlap = 0;
+    }
+
+    // Sort the rows, write them as a run and drop them, returning the charge released.
+    private long spillRows(boolean reclaim)
+    {
+        verify(spill != null && hasRows(), "Nothing to spill");
         spilling = true;
         try {
             return memory.spill(() -> {
                 reclaimable = 0;
-                long startNanos = System.nanoTime();
-                // Remember the current pre-grouped key before dropping the index so incoming rows can detect a boundary.
-                if (!layout.preGroupedPartitions().isEmpty() && currentPreGroupRow == null) {
-                    Block[] blocks = new Block[layout.preGroupedChannels().length];
-                    for (int i = 0; i < blocks.length; i++) {
-                        blocks[i] = index.getSingleValueBlock(layout.preGroupedChannels()[i], 0);
+                // The flat sort's working memory is charged under the spill mark, before any
+                // headroom ticket is held.
+                if (buffer != null) {
+                    long bytes = bufferBytes();
+                    if (storage.bytes() < bytes) {
+                        storage.set(bytes);
                     }
-                    currentPreGroupRow = new Page(1, blocks);
                 }
-                // The sort may reserve query memory for key prefixes, which a driver holding headroom cannot.
-                index.sort(layout.spillSortChannels(), layout.spillSortOrders(), context.localMemoryContext());
+                long startNanos = System.nanoTime();
+                sortRows();
                 writeRun(startNanos);
                 if (reclaim) {
                     metrics.recordReclaim(context.control().reclaimPriority());
                 }
                 context.setLatestMetrics(metrics.getMetrics());
-                return dropIndex();
+                return dropRows();
             });
         }
         finally {
@@ -554,7 +704,7 @@ public final class WindowOperator
         }
     }
 
-    // Until the run is sealed the index stays intact, so an unwind aborts
+    // Until the run is sealed the rows stay intact, so an unwind aborts
     // only the partial run.
     private void writeRun(long startNanos)
     {
@@ -562,7 +712,7 @@ public final class WindowOperator
         try (MaintenanceHeadroom.Ticket ticket = memory.acquireHeadroom(MIN_SPILL_BYTES + serdeBytes, PREFERRED_SPILL_BYTES + serdeBytes);
                 SpillRunWriter writer = spill.storage().createRun(layout.sourceTypes(), ticket.bytes() - DEFAULT_MAX_PAGE_SIZE_IN_BYTES - serdeBytes, context)) {
             // The ticket also funds the sorted page being built.
-            Iterator<Page> pages = index.getSortedPages();
+            Iterator<Page> pages = sortedPages();
             while (pages.hasNext()) {
                 writer.append(pages.next());
                 context.checkpoint();
@@ -573,14 +723,13 @@ public final class WindowOperator
         }
     }
 
-    // Keep the charge of an input copy still in progress.
-    private long dropIndex()
+    // Drop the rows, keeping the charge of an input copy still in progress.
+    private long dropRows()
     {
         long before = storage.bytes();
-        long remaining = max(0, before - retainedBytes());
-        index = null;
-        indexPreGroupedStrategy = null;
-        sharedLeafOverlap = 0;
+        // The buffer copied each page when it was added, so no input copy is in progress.
+        long remaining = buffer != null ? 0 : max(0, before - retainedBytes());
+        releaseRows();
         if (remaining == 0) {
             storage.release();
         }
@@ -603,12 +752,12 @@ public final class WindowOperator
 
     private boolean flushGroup(OperatorOutput output)
     {
-        if (spill != null && runs.isEmpty() && index != null && !fundsOutputPage()) {
-            // Nothing can reclaim the index while it drains, so an output page past
-            // this driver's share, or one the budget cannot fund next to it, would
+        if (spill != null && runs.isEmpty() && hasRows() && !fundsEvaluation()) {
+            // Nothing can reclaim the rows while they drain, so output past this
+            // driver's share, or output the budget cannot fund next to them, would
             // starve the consumers downstream, fail at the hard cap, or park at a
-            // budget of zero. The index becomes a run that streams back instead.
-            spillIndex(false);
+            // budget of zero. The rows become a run that streams back instead.
+            spillRows(false);
         }
         finishing = true;
         if (spill != null) {
@@ -618,18 +767,30 @@ public final class WindowOperator
             if (!runs.isEmpty()) {
                 return mergeRuns(output);
             }
-            if (index == null || index.getPositionCount() == 0) {
+            if (!hasRows()) {
                 return true;
+            }
+            if (buffer != null) {
+                if (spill == null) {
+                    // Wait for the sort's working memory, or fail at the limit.
+                    storage.reserve(bufferBytes());
+                }
+                sortRows();
+                long rowBytes = buffer.retainedSizeInBytes();
+                storage.set(rowBytes);
+                context.checkpoint();
+                Iterator<Page> pages = buffer.sortedPages();
+                return evaluateSorted(() -> pages.hasNext() ? pages.next() : null, bytes -> storage.setAndWait(addExact(rowBytes, bytes)), output);
             }
             sortIndex(index);
             context.checkpoint();
             return drain(index, output);
         }
         finally {
-            index = null;
-            indexPreGroupedStrategy = null;
-            sharedLeafOverlap = 0;
+            releaseRows();
             currentPreGroupRow = null;
+            // The sorted rows' last batch is released with the charge that funds it.
+            pending = null;
             storage.release();
             finishing = false;
         }
@@ -651,16 +812,35 @@ public final class WindowOperator
         }
     }
 
-    // Whether an output page next to the index fits this driver's share of the
-    // query budget, and the budget funds it now.
-    private boolean fundsOutputPage()
+    // Whether evaluating the rows in memory fits this driver's share of the query budget, and
+    // the budget funds it now. The charge of a buffer keeps the sort's working memory until the
+    // sort, which releases it.
+    private boolean fundsEvaluation()
     {
         long bytes = retainedBytes();
-        if (addExact(bytes, OUTPUT_BYTES) > finalPhaseShare() || !storage.tryReserve(addExact(bytes, OUTPUT_BYTES))) {
+        long evaluationBytes = evaluationBytes();
+        long transientBytes = buffer == null ? evaluationBytes : max(buffer.maxSortScratchBytes(), evaluationBytes);
+        if (addExact(bytes, evaluationBytes) > finalPhaseShare() || !storage.tryReserve(addExact(bytes, transientBytes))) {
             return false;
         }
-        storage.set(bytes);
+        if (buffer == null) {
+            storage.set(bytes);
+        }
         return true;
+    }
+
+    // The memory that evaluating the rows needs next to them. An index evaluates in place next to
+    // an output page. A buffer evaluates its sorted rows a batch of partitions at a time, as after
+    // a merge, but all rows can be in one partition, and the buffer stays while a copy of that
+    // partition is evaluated.
+    // TODO: Require only what the largest partition needs instead of a copy of all rows, so that inputs
+    //  with small partitions do not spill once they exceed about half the driver's share
+    private long evaluationBytes()
+    {
+        if (buffer == null) {
+            return OUTPUT_BYTES;
+        }
+        return max(EVALUATION_BYTES, addExact(buffer.estimateCopyBytes(), OUTPUT_BYTES));
     }
 
     // TODO: Reuse the output builder, index and functions across pre-grouped chunks, so small groups share
@@ -737,7 +917,7 @@ public final class WindowOperator
         return context.emitOwned(output, page);
     }
 
-    // Merge the runs and the sorted index into one stream in window order,
+    // Merge the runs and the sorted rows into one stream in window order,
     // then evaluate it partition by partition. The final merge emits, so it
     // and the partitions it loads come from the query budget, planned within
     // this driver's share of it; merging runs into fewer runs before it uses
@@ -748,19 +928,23 @@ public final class WindowOperator
         try {
             // The merge leaves room within the share to evaluate partitions next to it.
             long room = finalPhaseShare() - EVALUATION_BYTES;
-            if (index != null && index.getPositionCount() > 0 && addExact(retainedBytes(), finalMergeBytes(spill.storage(), 1, true)) > room) {
-                // Nothing can reclaim the index while it merges, so an index that leaves
-                // the smallest merge no room within the share becomes one more run.
-                spillIndex(false);
+            if (hasRows() && addExact(retainedBytes(), finalMergeBytes(spill.storage(), 1, true)) > room) {
+                // Nothing can reclaim the rows while they merge, so rows that leave
+                // the smallest merge no room within the share become one more run.
+                spillRows(false);
             }
-            if (index != null && index.getPositionCount() > 0) {
-                index.sort(layout.spillSortChannels(), layout.spillSortOrders(), context.localMemoryContext());
+            if (hasRows()) {
+                sortRows();
+                if (buffer != null) {
+                    // Release the flat sort's working memory before the merge.
+                    storage.set(buffer.retainedSizeInBytes());
+                }
             }
             else {
-                dropIndex();
+                dropRows();
             }
-            boolean inMemoryInput = index != null;
-            // The largest final merge that fits the room next to the index. When even
+            boolean inMemoryInput = hasRows();
+            // The largest final merge that fits the room next to the rows. When even
             // the smallest does not, it streams one run, and its reservation waits or
             // fails at the budget.
             int fanIn = finalFanIn(spill.storage(), room - retainedBytes(), min(spill.maxMergeFanIn(), runs.size()), inMemoryInput);
@@ -776,15 +960,13 @@ public final class WindowOperator
             // Reserve the buffers only now, so they are not held idle through the passes.
             mergeBytes = finalMergeBytes(spill.storage(), merger.runCount(), inMemoryInput);
             mergeBuffers.reserve(mergeBytes);
-            merger.startFinalMerge(inMemoryInput ? Optional.of(index.getSortedPages()) : Optional.empty(), mergeBytes);
-            return evaluateMerged(output);
+            merger.startFinalMerge(inMemoryInput ? Optional.of(sortedPages()) : Optional.empty(), mergeBytes);
+            return evaluateSorted(merger::nextPage, this::chargeMerged, output);
         }
         finally {
             SortedRunMerger finished = merger;
             merger = null;
-            index = null;
-            indexPreGroupedStrategy = null;
-            sharedLeafOverlap = 0;
+            releaseRows();
             pending = null;
             try {
                 if (finished != null) {
@@ -806,26 +988,30 @@ public final class WindowOperator
         return context.dynamicQueryBudget().orElseThrow().finalPhaseShareBytes(liveOperators.get());
     }
 
-    // Load the merged rows into an index and evaluate its complete partitions
-    // once a batch of them has loaded. The last partition may continue in the
-    // next merged page, so it moves to a fresh index. A partition moves at
-    // most once: once it starts an index, it is evaluated in place when it ends.
-    private boolean evaluateMerged(OperatorOutput output)
+    // Load the sorted rows, from a merge or a sorted buffer, into an index and
+    // evaluate its complete partitions once a batch of them has loaded. The
+    // last partition may continue in the next sorted page, so it moves to a
+    // fresh index. A partition moves at most once: once it starts an index, it
+    // is evaluated in place when it ends. The charge receives the bytes of the
+    // loaded partitions and output, next to what funds the sorted pages; past
+    // the budget it waits for memory or fails at the budget.
+    private boolean evaluateSorted(Supplier<Page> sortedPages, LongConsumer charge, OperatorOutput output)
     {
         var builder = new PageBuilder(layout.outputTypes());
-        Predicate<PageBuilder> emit = full -> emitMerged(full, output);
+        Predicate<PageBuilder> emit = full -> emitSorted(full, charge, output);
         pending = indexFactory.get();
         PagesHashStrategy keys = pending.createPagesHashStrategy(layout.unGroupedPartitions());
         int lastStart = 0;
         while (true) {
             context.checkpoint();
-            Page page = merger.nextPage();
+            // Null once the rows end
+            Page page = sortedPages.get();
             if (page == null) {
                 break;
             }
             int previousCount = pending.getPositionCount();
             pending.addPage(page);
-            chargeMerged(addExact(pending.getEstimatedSize().toBytes(), builder.getRetainedSizeInBytes()));
+            charge.accept(addExact(pending.getEstimatedSize().toBytes(), builder.getRetainedSizeInBytes()));
             lastStart = lastPartitionStart(pending, keys, previousCount, lastStart);
             if (lastStart == 0 || pending.getEstimatedSize().toBytes() < PARTITION_BATCH_BYTES) {
                 continue;
@@ -837,17 +1023,17 @@ public final class WindowOperator
             Iterator<Page> rows = pending.getSortedPages(lastStart, pending.getPositionCount());
             while (rows.hasNext()) {
                 last.addPage(rows.next());
-                chargeMerged(addExact(pending.getEstimatedSize().toBytes(), last.getEstimatedSize().toBytes() + builder.getRetainedSizeInBytes()));
+                charge.accept(addExact(pending.getEstimatedSize().toBytes(), last.getEstimatedSize().toBytes() + builder.getRetainedSizeInBytes()));
             }
             pending = last;
             keys = pending.createPagesHashStrategy(layout.unGroupedPartitions());
             lastStart = 0;
-            chargeMerged(addExact(pending.getEstimatedSize().toBytes(), builder.getRetainedSizeInBytes()));
+            charge.accept(addExact(pending.getEstimatedSize().toBytes(), builder.getRetainedSizeInBytes()));
         }
         if (!evaluate(pending, pending.getPositionCount(), builder, emit)) {
             return false;
         }
-        return builder.isEmpty() || emitMerged(builder, output);
+        return builder.isEmpty() || emitSorted(builder, charge, output);
     }
 
     // Start of the last partition in a sorted index that grew from
@@ -873,12 +1059,12 @@ public final class WindowOperator
         return high;
     }
 
-    // The merge buffers fund the page being delivered, as they fund a merged page.
-    private boolean emitMerged(PageBuilder builder, OperatorOutput output)
+    // The charge funds the page being delivered, as it funds a sorted page.
+    private boolean emitSorted(PageBuilder builder, LongConsumer charge, OperatorOutput output)
     {
         Page page = builder.build();
         builder.reset();
-        chargeMerged(addExact(pending.getEstimatedSize().toBytes(), builder.getRetainedSizeInBytes() + page.getRetainedSizeInBytes()));
+        charge.accept(addExact(pending.getEstimatedSize().toBytes(), builder.getRetainedSizeInBytes() + page.getRetainedSizeInBytes()));
         return output.emitPage(page);
     }
 
@@ -918,10 +1104,8 @@ public final class WindowOperator
         if (spill != null) {
             reclaimable = 0;
         }
-        index = null;
-        indexPreGroupedStrategy = null;
+        releaseRows();
         currentPreGroupRow = null;
-        sharedLeafOverlap = 0;
         pending = null;
         try (UncheckedCloser closer = UncheckedCloser.create()) {
             closer.register(partitionerMemory::close);
