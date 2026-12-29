@@ -16,6 +16,7 @@ package io.trino.blob.cache.local;
 import com.google.common.collect.ImmutableList;
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
+import io.airlift.configuration.ConfigSecuritySensitive;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.airlift.units.MaxDataSize;
@@ -27,7 +28,13 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 
+import javax.crypto.SecretKey;
+import javax.crypto.spec.SecretKeySpec;
+
 import java.util.List;
+import java.util.Optional;
+
+import static java.util.Base64.getDecoder;
 
 public class LocalBlobCacheConfig
 {
@@ -41,6 +48,7 @@ public class LocalBlobCacheConfig
     private Duration cacheTtl = Duration.valueOf("7d");
     private DataSize cachePageSize = DataSize.valueOf("1MB");
     private PageProtectionMode pageProtection = PageProtectionMode.NONE;
+    private Optional<SecretKey> encryptionKey = Optional.empty();
 
     @NotEmpty
     public List<String> getCacheDirectories()
@@ -120,10 +128,26 @@ public class LocalBlobCacheConfig
     }
 
     @Config("fs.cache.page-protection")
-    @ConfigDescription("Protection of cached data on disk: NONE or CHECKSUM")
+    @ConfigDescription("Protection of cached data on disk: NONE, CHECKSUM, or ENCRYPTED")
     public LocalBlobCacheConfig setPageProtection(PageProtectionMode pageProtection)
     {
         this.pageProtection = pageProtection;
+        return this;
+    }
+
+    @NotNull
+    public Optional<SecretKey> getEncryptionKey()
+    {
+        return encryptionKey;
+    }
+
+    @Config("fs.cache.encryption-key")
+    @ConfigDescription("256 bit, base64-encoded secret key used to encrypt cached data. Without it, encrypted data can not be used after a restart.")
+    @ConfigSecuritySensitive
+    public LocalBlobCacheConfig setEncryptionKey(String encryptionKey)
+    {
+        this.encryptionKey = Optional.ofNullable(encryptionKey)
+                .map(key -> new SecretKeySpec(getDecoder().decode(key), "AES"));
         return this;
     }
 
@@ -143,5 +167,17 @@ public class LocalBlobCacheConfig
     public boolean isMaxCacheDiskUsagePercentageSpecifiedForEveryDirectory()
     {
         return maxCacheDiskUsagePercentages.isEmpty() || maxCacheDiskUsagePercentages.size() == cacheDirectories.size();
+    }
+
+    @AssertTrue(message = "fs.cache.encryption-key must be 256 bits long")
+    public boolean isEncryptionKeyAes256()
+    {
+        return encryptionKey.isEmpty() || encryptionKey.get().getEncoded().length == EncryptionProtection.KEY_SIZE;
+    }
+
+    @AssertTrue(message = "fs.cache.encryption-key can only be used when fs.cache.page-protection is ENCRYPTED")
+    public boolean isEncryptionKeyUsed()
+    {
+        return encryptionKey.isEmpty() || pageProtection == PageProtectionMode.ENCRYPTED;
     }
 }

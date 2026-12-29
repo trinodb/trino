@@ -55,6 +55,7 @@ final class CatalogSalt
 
     private final CatalogName catalog;
     private final List<Path> files;
+    private final PageProtection protection;
     // Shared by all catalogs, as a new catalog has the files of a dropped one of the same name
     private final Set<Path> undeletedFiles;
     // null until the first use after creation or reset
@@ -64,8 +65,9 @@ final class CatalogSalt
     CatalogSalt(CatalogName catalog, List<Path> directories, PageProtection protection, Set<Path> undeletedFiles)
     {
         this.catalog = requireNonNull(catalog, "catalog is null");
+        this.protection = requireNonNull(protection, "protection is null");
         this.undeletedFiles = requireNonNull(undeletedFiles, "undeletedFiles is null");
-        String fileName = Hashing.sha256().hashUnencodedChars(catalog.toString()) + protection.fileSuffix();
+        String fileName = protection.protectHash("catalog name", Hashing.sha256().hashUnencodedChars(catalog.toString())) + protection.fileSuffix();
         this.files = directories.stream()
                 .map(directory -> directory.resolve(fileName))
                 .collect(toImmutableList());
@@ -79,7 +81,7 @@ final class CatalogSalt
         }
         synchronized (this) {
             if (value == null) {
-                value = load().orElseGet(this::generate);
+                value = protection.protectHash("catalog salt", load().orElseGet(this::generate));
             }
             return value;
         }

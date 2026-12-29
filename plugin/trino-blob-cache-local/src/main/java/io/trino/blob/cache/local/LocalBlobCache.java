@@ -72,6 +72,9 @@ public final class LocalBlobCache
         this.protection = switch (config.getPageProtection()) {
             case NONE -> new PositionProtection();
             case CHECKSUM -> new ChecksumProtection();
+            case ENCRYPTED -> config.getEncryptionKey()
+                    .map(EncryptionProtection::new)
+                    .orElseGet(EncryptionProtection::withRandomKey);
         };
         List<Long> maxSizes = maxSizes(config);
         this.directories = openDirectories(config.getCacheDirectories(), maxSizes, pageSize, config.getCacheTtl(), protection, diskStats);

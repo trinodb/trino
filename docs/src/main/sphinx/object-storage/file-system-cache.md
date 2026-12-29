@@ -200,12 +200,21 @@ The `local` cache manager uses the same properties and default values as the
     detect these.
   * `CHECKSUM` detects any accidental damage of cached data, at the cost of
     computing a checksum for every read.
+  * `ENCRYPTED` encrypts cached data with AES-256-GCM, which also detects any
+    damage or manipulation. The number, size, and age of the cached files remain
+    visible.
 
   Damaged data is retrieved from object storage again. Changing the property
   deletes the previously cached data, but does not overwrite it on the disks.
-* Cached data is kept when Trino restarts. After changing the page size, or the
-  number, order, or relative sizes of several directories, previously cached data
-  is no longer used and is removed over time.
+* The additional property `fs.cache.encryption-key` sets the key for `ENCRYPTED`,
+  a 256 bit, base64-encoded secret. Create a suitable value with the command
+  `openssl rand -base64 32`, and use [secrets](/security/secrets) to keep it out
+  of the properties file. After changing the key, previously cached data is
+  deleted. Without a configured key, every server uses a random key that only
+  exists in memory, and its cache is empty after a restart.
+* Cached data is otherwise kept when Trino restarts. After changing the page
+  size, or the number, order, or relative sizes of several directories, previously
+  cached data is no longer used and is removed over time.
 * Trino does not remember the length of cached files. Opening a file whose length
   is not known sends a request to object storage, even when all of its data is
   cached.

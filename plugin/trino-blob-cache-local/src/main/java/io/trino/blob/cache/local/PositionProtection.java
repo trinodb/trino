@@ -13,6 +13,8 @@
  */
 package io.trino.blob.cache.local;
 
+import com.google.common.hash.HashCode;
+
 import java.nio.ByteBuffer;
 
 /**
@@ -35,6 +37,12 @@ final class PositionProtection
     public String fileSuffix()
     {
         return "";
+    }
+
+    @Override
+    public HashCode protectHash(String purpose, HashCode hash)
+    {
+        return hash;
     }
 
     @Override
