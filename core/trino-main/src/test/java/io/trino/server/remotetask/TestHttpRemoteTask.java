@@ -19,6 +19,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Multimap;
+import com.google.common.util.concurrent.MoreExecutors;
 import com.google.inject.Binder;
 import com.google.inject.Injector;
 import com.google.inject.Module;
@@ -1667,7 +1668,11 @@ public class TestHttpRemoteTask
                     {
                         JaxrsTestingHttpProcessor jaxrsTestingHttpProcessor = new JaxrsTestingHttpProcessor(URI.create("http://fake.invalid/"), testingTaskResource, jsonMapper)
                                 .setTrace(TRACE_HTTP);
+                        AtomicBoolean closed = new AtomicBoolean();
                         TestingHttpClient.Processor processor = request -> {
+                            if (closed.get()) {
+                                throw new RejectedExecutionException("client is closed");
+                            }
                             boolean isFailRequest = request.getMethod().equals("POST") && request.getUri().getPath().endsWith("/fail");
                             if (request.getMethod().equals("POST") && !isFailRequest && testingTaskResource.takeConnectFailure()) {
                                 throw new ConnectException("Connection refused");
@@ -1687,9 +1692,22 @@ public class TestHttpRemoteTask
                             }
                             return response;
                         };
-                        TestingHttpClient testingHttpClient = httpClientExecutor
-                                .map(executor -> new TestingHttpClient(processor, executor))
-                                .orElseGet(() -> new TestingHttpClient(processor));
+                        // like the real client, a closed client fails each request with a rejection instead of throwing when it is sent,
+                        // so close does not reach the base client's closed check
+                        TestingHttpClient testingHttpClient = new TestingHttpClient(processor, httpClientExecutor.orElseGet(MoreExecutors::newDirectExecutorService))
+                        {
+                            @Override
+                            public void close()
+                            {
+                                closed.set(true);
+                            }
+
+                            @Override
+                            public boolean isClosed()
+                            {
+                                return closed.get();
+                            }
+                        };
                         testingTaskResource.setHttpClient(testingHttpClient);
                         return new HttpRemoteTaskFactory(
                                 config,
@@ -2233,9 +2251,9 @@ public class TestHttpRemoteTask
                     }
                 }
                 case REJECTED_EXECUTION -> {
-                    if (statusFetchCounter >= 10) {
+                    // close the client while answering this request, which still succeeds, so whichever request comes next is rejected
+                    if (statusFetchCounter == 10) {
                         httpClient.get().close();
-                        throw new RejectedExecutionException();
                     }
                 }
                 case NODE_RESTARTED_BEFORE_TASK_CREATED, NODE_RESTARTED_BEFORE_FIRST_RESPONSE, STUCK_TERMINATING, NO_FAILURE -> {}
