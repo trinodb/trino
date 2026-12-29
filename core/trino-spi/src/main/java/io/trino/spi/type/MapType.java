@@ -45,7 +45,6 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
-import static io.trino.spi.type.TypeOperatorDeclaration.NO_TYPE_OPERATOR_DECLARATION;
 import static io.trino.spi.type.TypeUtils.NULL_HASH_CODE;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -159,16 +158,13 @@ public class MapType
         if (typeOperatorDeclaration != null) {
             return;
         }
-        if (!valueType.isComparable()) {
-            typeOperatorDeclaration = NO_TYPE_OPERATOR_DECLARATION;
-        }
         typeOperatorDeclaration = TypeOperatorDeclaration.builder(getJavaType())
                 .addReadValueOperators(getReadValueOperatorMethodHandles(typeOperators, this))
-                .addEqualOperator(getEqualOperatorMethodHandle(typeOperators, keyType, valueType))
-                .addHashCodeOperator(getHashCodeOperatorMethodHandle(typeOperators, keyType, valueType))
-                .addXxHash64Operator(getXxHash64OperatorMethodHandle(typeOperators, keyType, valueType))
-                .addIdenticalOperator(getIdenticalOperator(typeOperators, keyType, valueType))
-                .addIndeterminateOperator(getIndeterminateOperatorInvoker(typeOperators, valueType))
+                .addEqualOperators(getEqualOperatorMethodHandles(typeOperators, keyType, valueType))
+                .addHashCodeOperators(getHashCodeOperatorMethodHandles(typeOperators, keyType, valueType))
+                .addXxHash64Operators(getXxHash64OperatorMethodHandles(typeOperators, keyType, valueType))
+                .addIdenticalOperators(getIdenticalOperatorInvokers(typeOperators, keyType, valueType))
+                .addIndeterminateOperators(getIndeterminateOperatorInvokers(typeOperators, valueType))
                 .build();
     }
 
@@ -217,33 +213,45 @@ public class MapType
                 new OperatorMethodHandle(WRITE_FLAT_CONVENTION, writeFlat));
     }
 
-    private static OperatorMethodHandle getHashCodeOperatorMethodHandle(TypeOperators typeOperators, Type keyType, Type valueType)
+    private static List<OperatorMethodHandle> getHashCodeOperatorMethodHandles(TypeOperators typeOperators, Type keyType, Type valueType)
     {
+        if (!valueType.isComparable()) {
+            return List.of();
+        }
         MethodHandle keyHashCodeOperator = typeOperators.getHashCodeOperator(keyType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
         MethodHandle valueHashCodeOperator = typeOperators.getHashCodeOperator(valueType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
-        return new OperatorMethodHandle(HASH_CODE_CONVENTION, HASH_CODE.bindTo(keyHashCodeOperator).bindTo(valueHashCodeOperator));
+        return List.of(new OperatorMethodHandle(HASH_CODE_CONVENTION, HASH_CODE.bindTo(keyHashCodeOperator).bindTo(valueHashCodeOperator)));
     }
 
-    private static OperatorMethodHandle getXxHash64OperatorMethodHandle(TypeOperators typeOperators, Type keyType, Type valueType)
+    private static List<OperatorMethodHandle> getXxHash64OperatorMethodHandles(TypeOperators typeOperators, Type keyType, Type valueType)
     {
+        if (!valueType.isComparable()) {
+            return List.of();
+        }
         MethodHandle keyHashCodeOperator = typeOperators.getXxHash64Operator(keyType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
         MethodHandle valueHashCodeOperator = typeOperators.getXxHash64Operator(valueType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
-        return new OperatorMethodHandle(HASH_CODE_CONVENTION, HASH_CODE.bindTo(keyHashCodeOperator).bindTo(valueHashCodeOperator));
+        return List.of(new OperatorMethodHandle(HASH_CODE_CONVENTION, HASH_CODE.bindTo(keyHashCodeOperator).bindTo(valueHashCodeOperator)));
     }
 
-    private static OperatorMethodHandle getEqualOperatorMethodHandle(TypeOperators typeOperators, Type keyType, Type valueType)
+    private static List<OperatorMethodHandle> getEqualOperatorMethodHandles(TypeOperators typeOperators, Type keyType, Type valueType)
     {
+        if (!valueType.isComparable()) {
+            return List.of();
+        }
         MethodHandle seekKey = insertArguments(
                 SEEK_KEY,
                 1,
                 typeOperators.getEqualOperator(keyType, simpleConvention(NULLABLE_RETURN, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL)),
                 typeOperators.getHashCodeOperator(keyType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL)));
         MethodHandle valueEqualOperator = typeOperators.getEqualOperator(valueType, simpleConvention(NULLABLE_RETURN, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL));
-        return new OperatorMethodHandle(EQUAL_CONVENTION, EQUAL.bindTo(seekKey).bindTo(valueEqualOperator));
+        return List.of(new OperatorMethodHandle(EQUAL_CONVENTION, EQUAL.bindTo(seekKey).bindTo(valueEqualOperator)));
     }
 
-    private static OperatorMethodHandle getIdenticalOperator(TypeOperators typeOperators, Type keyType, Type valueType)
+    private static List<OperatorMethodHandle> getIdenticalOperatorInvokers(TypeOperators typeOperators, Type keyType, Type valueType)
     {
+        if (!valueType.isComparable()) {
+            return List.of();
+        }
         MethodHandle seekKey = insertArguments(
                 SEEK_KEY_IDENTICAL,
                 1,
@@ -252,13 +260,16 @@ public class MapType
 
         MethodHandle valueIdenticalOperator = typeOperators.getIdenticalOperator(valueType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION));
         MethodHandle methodHandle = IDENTICAL.bindTo(seekKey).bindTo(valueIdenticalOperator);
-        return new OperatorMethodHandle(IDENTICAL_CONVENTION, methodHandle);
+        return List.of(new OperatorMethodHandle(IDENTICAL_CONVENTION, methodHandle));
     }
 
-    private static OperatorMethodHandle getIndeterminateOperatorInvoker(TypeOperators typeOperators, Type valueType)
+    private static List<OperatorMethodHandle> getIndeterminateOperatorInvokers(TypeOperators typeOperators, Type valueType)
     {
+        if (!valueType.isComparable()) {
+            return List.of();
+        }
         MethodHandle valueIndeterminateOperator = typeOperators.getIndeterminateOperator(valueType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
-        return new OperatorMethodHandle(INDETERMINATE_CONVENTION, INDETERMINATE.bindTo(valueIndeterminateOperator));
+        return List.of(new OperatorMethodHandle(INDETERMINATE_CONVENTION, INDETERMINATE.bindTo(valueIndeterminateOperator)));
     }
 
     @Override
