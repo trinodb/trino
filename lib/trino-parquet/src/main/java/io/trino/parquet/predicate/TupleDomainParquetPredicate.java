@@ -69,12 +69,14 @@ import java.util.function.Function;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.math.LongMath.saturatedMultiply;
 import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
 import static io.trino.parquet.ParquetTimestampUtils.decodeInt64Timestamp;
 import static io.trino.parquet.ParquetTimestampUtils.decodeInt96Timestamp;
 import static io.trino.parquet.ParquetTypeUtils.getShortDecimalValue;
 import static io.trino.parquet.predicate.PredicateUtils.isStatisticsOverflow;
 import static io.trino.parquet.reader.ColumnReaderFactory.isDecimalRescaled;
+import static io.trino.parquet.reader.ColumnReaderFactory.isIntegerAnnotationAndPrimitive;
 import static io.trino.plugin.base.type.TrinoTimestampEncoderFactory.createTimestampEncoder;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -398,6 +400,12 @@ public class TupleDomainParquetPredicate
         }
 
         if (type instanceof DecimalType decimalType) {
+            // Hive can coerce an integer column to a long decimal even though the reader cannot read it directly.
+            // Skip these bounds because scaling them to a long decimal has no overflow check.
+            if (!decimalType.isShort() && decimalType.getScale() > 0 && isIntegerColumn(column)) {
+                return Domain.create(ValueSet.all(type), hasNullValue);
+            }
+
             SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             if (decimalType.isShort()) {
                 for (int i = 0; i < minimums.size(); i++) {
@@ -559,7 +567,18 @@ public class TupleDomainParquetPredicate
                         columnType.getScale());
             }
         }
+        if (isIntegerColumn(column)) {
+            // An integer column stores the number itself. Scale the bound by 10^scale just as the reader and Hive
+            // coercions do when converting the number to a decimal. The caller's overflow check rejects saturated bounds.
+            return saturatedMultiply(asLong(value), longTenToNth(columnType.getScale()));
+        }
         return value instanceof Slice slice ? getShortDecimalValue(slice.getBytes()) : asLong(value);
+    }
+
+    private static boolean isIntegerColumn(ColumnDescriptor column)
+    {
+        PrimitiveType primitiveType = column.getPrimitiveType();
+        return isIntegerAnnotationAndPrimitive(primitiveType.getLogicalTypeAnnotation(), primitiveType.getPrimitiveTypeName());
     }
 
     private static Int128 getLongDecimal(Object value, DecimalType columnType, ColumnDescriptor column)
