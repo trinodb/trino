@@ -282,32 +282,107 @@ public final class TupleDomain<T>
             return TupleDomain.<T>upcast(domains.get(0)).intersect(domains.get(1));
         }
 
-        if (domains.stream().anyMatch(TupleDomain::isNone)) {
-            return none();
+        for (TupleDomain<? extends T> domain : domains) {
+            if (domain.isNone()) {
+                return none();
+            }
         }
 
-        if (domains.stream().allMatch(domain -> domain.equals(domains.get(0)))) {
-            return upcast(domains.get(0));
+        TupleDomain<? extends T> first = domains.getFirst();
+        boolean allEqual = true;
+        int nonAllCount = 0;
+        int firstNonAllIndex = -1;
+        TupleDomain<? extends T> firstNonAll = null;
+        TupleDomain<? extends T> secondNonAll = null;
+
+        for (int i = 0; i < domains.size(); i++) {
+            TupleDomain<? extends T> domain = domains.get(i);
+            if (allEqual && i > 0 && !domain.equals(first)) {
+                allEqual = false;
+            }
+            if (!domain.isAll()) {
+                if (nonAllCount == 0) {
+                    firstNonAll = domain;
+                    firstNonAllIndex = i;
+                }
+                else if (nonAllCount == 1) {
+                    secondNonAll = domain;
+                }
+                nonAllCount++;
+            }
         }
 
-        List<TupleDomain<? extends T>> candidates = domains.stream()
-                .filter(domain -> !domain.isAll())
-                .collect(toList());
-
-        if (candidates.isEmpty()) {
-            return all();
+        if (allEqual) {
+            return upcast(first);
         }
 
-        if (candidates.size() == 1) {
-            return upcast(candidates.get(0));
+        if (nonAllCount == 1) {
+            return upcast(firstNonAll);
         }
 
-        Map<T, Domain> intersected = new LinkedHashMap<>(candidates.get(0).getDomains().get());
-        for (int i = 1; i < candidates.size(); i++) {
-            for (Entry<? extends T, Domain> entry : candidates.get(i).getDomains().get().entrySet()) {
-                if (intersected.merge(entry.getKey(), entry.getValue(), Domain::intersect).isNone()) {
+        if (nonAllCount == 2) {
+            return TupleDomain.<T>upcast(firstNonAll).intersect(secondNonAll);
+        }
+
+        Map<T, Domain> intersected = new LinkedHashMap<>(firstNonAll.getDomains().orElseThrow());
+        Set<T> pairwiseMergedColumns = null;
+        Map<T, List<Domain>> batchedByColumn = null;
+        for (int i = firstNonAllIndex + 1; i < domains.size(); i++) {
+            TupleDomain<? extends T> tupleDomain = domains.get(i);
+            if (tupleDomain.isAll()) {
+                continue;
+            }
+            for (Entry<? extends T, Domain> entry : tupleDomain.getDomains().orElseThrow().entrySet()) {
+                T key = entry.getKey();
+                Domain domain = entry.getValue();
+                if (batchedByColumn != null) {
+                    List<Domain> batched = batchedByColumn.get(key);
+                    if (batched != null) {
+                        batched.add(domain);
+                        continue;
+                    }
+                }
+                Domain existing = intersected.get(key);
+                if (existing == null) {
+                    intersected.put(key, domain);
+                    continue;
+                }
+                boolean multiRangeOrEquatable = !existing.isSingleRangeOrAllOrNone() || !domain.isSingleRangeOrAllOrNone();
+                if (multiRangeOrEquatable
+                        && i < domains.size() - 1
+                        && pairwiseMergedColumns != null
+                        && pairwiseMergedColumns.contains(key)) {
+                    if (batchedByColumn == null) {
+                        batchedByColumn = new HashMap<>();
+                    }
+                    List<Domain> batched = new ArrayList<>();
+                    batched.add(existing);
+                    batched.add(domain);
+                    batchedByColumn.put(key, batched);
+                    continue;
+                }
+                // Intersect pairwise on the second occurrence to detect none early; batch from the third.
+                Domain merged = existing.intersect(domain);
+                if (merged.isNone()) {
                     return none();
                 }
+                intersected.put(key, merged);
+                if (multiRangeOrEquatable && i < domains.size() - 1) {
+                    if (pairwiseMergedColumns == null) {
+                        pairwiseMergedColumns = new HashSet<>();
+                    }
+                    pairwiseMergedColumns.add(key);
+                }
+            }
+        }
+
+        if (batchedByColumn != null) {
+            for (Entry<T, List<Domain>> entry : batchedByColumn.entrySet()) {
+                Domain merged = Domain.intersect(entry.getValue());
+                if (merged.isNone()) {
+                    return none();
+                }
+                intersected.put(entry.getKey(), merged);
             }
         }
 

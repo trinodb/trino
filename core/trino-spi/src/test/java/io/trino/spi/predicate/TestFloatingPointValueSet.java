@@ -372,4 +372,45 @@ public class TestFloatingPointValueSet
         assertThat(ValueSet.of(DOUBLE, -0.0).subtract(ValueSet.of(DOUBLE, 0.0))).isEqualTo(ValueSet.none(DOUBLE));
         assertThat(ValueSet.of(DOUBLE, 0.0, 1.0).subtract(ValueSet.of(DOUBLE, -0.0))).isEqualTo(ValueSet.of(DOUBLE, 1.0));
     }
+
+    @Test
+    public void testIntersectAllPreservesNaNAndInfinities()
+    {
+        for (Type type : List.of(DOUBLE, REAL, NUMBER)) {
+            IntFunction<Object> value = finiteValue(type);
+            Object nan = nanValue(type);
+            Range orderedSpan = FloatingPointValueSet.allOrderedValues(type).getSpan();
+            Object negativeInfinity = orderedSpan.getLowBoundedValue();
+            Object positiveInfinity = orderedSpan.getHighBoundedValue();
+            List<FloatingPointValueSet> notEquals = new ArrayList<>();
+            for (int i = 0; i < 50; i++) {
+                notEquals.add((FloatingPointValueSet) ValueSet.of(type, value.apply(i)).complement());
+            }
+            FloatingPointValueSet expected = notEquals.getFirst();
+            for (int i = 1; i < notEquals.size(); i++) {
+                expected = expected.intersect(notEquals.get(i));
+            }
+            FloatingPointValueSet actual = FloatingPointValueSet.intersectAll(notEquals);
+            assertThat(actual).isEqualTo(expected);
+            assertThat(actual.containsValue(nan)).isTrue();
+            assertThat(actual.containsValue(negativeInfinity)).isTrue();
+            assertThat(actual.containsValue(positiveInfinity)).isTrue();
+            assertThat(actual.containsValue(value.apply(0))).isFalse();
+            assertThat(actual.containsValue(value.apply(50))).isTrue();
+
+            // Intersecting disjoint ordered sets that all allow NaN preserves NaN
+            List<FloatingPointValueSet> onlyNaNOverlap = List.of(
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(1), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(2), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(3), nan));
+            assertThat(FloatingPointValueSet.intersectAll(onlyNaNOverlap)).isEqualTo(ValueSet.of(type, nan));
+
+            // Last operand without NaN clears NaN membership
+            List<FloatingPointValueSet> clearedNaN = List.of(
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(1), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(2), nan),
+                    (FloatingPointValueSet) ValueSet.of(type, value.apply(3)));
+            assertThat(FloatingPointValueSet.intersectAll(clearedNaN)).isEqualTo(ValueSet.none(type));
+        }
+    }
 }

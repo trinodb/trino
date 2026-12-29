@@ -1227,6 +1227,63 @@ public class TestSortedRangeSet
         }
     }
 
+    @Test
+    public void testIntersectRanges()
+    {
+        // Unbounded single-point exclusions
+        List<SortedRangeSet> notEquals = LongStream.range(0, 200)
+                .mapToObj(i -> SortedRangeSet.of(Range.lessThan(BIGINT, i), Range.greaterThan(BIGINT, i)))
+                .toList();
+        SortedRangeSet expected = SortedRangeSet.of(BIGINT, LongStream.range(0, 200).boxed().toList()).complement();
+        assertThat(SortedRangeSet.intersectRanges(notEquals)).isEqualTo(expected);
+
+        // Mixed single-range bounds + single-point exclusions + bounded gaps + general multi-range sets
+        List<SortedRangeSet> mixed = List.of(
+                SortedRangeSet.of(Range.greaterThanOrEqual(BIGINT, 4L)),
+                SortedRangeSet.of(Range.lessThanOrEqual(BIGINT, 20L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 5L), Range.greaterThan(BIGINT, 5L)),
+                SortedRangeSet.of(Range.range(BIGINT, 2L, true, 10L, false), Range.range(BIGINT, 10L, false, 18L, true)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 7L), Range.greaterThan(BIGINT, 9L)),
+                SortedRangeSet.of(Range.range(BIGINT, 3L, true, 15L, true), Range.range(BIGINT, 17L, true, 25L, true)));
+        SortedRangeSet expectedMixed = SortedRangeSet.of(
+                Range.range(BIGINT, 4L, true, 5L, false),
+                Range.range(BIGINT, 5L, false, 7L, false),
+                Range.range(BIGINT, 9L, false, 10L, false),
+                Range.range(BIGINT, 10L, false, 15L, true),
+                Range.range(BIGINT, 17L, true, 18L, true));
+        SortedRangeSet sequential = mixed.getFirst();
+        for (int i = 1; i < mixed.size(); i++) {
+            sequential = sequential.intersect(mixed.get(i));
+        }
+        assertThat(SortedRangeSet.intersectRanges(mixed))
+                .isEqualTo(expectedMixed)
+                .isEqualTo(sequential);
+
+        // Discrete set mixed with exclusions and multi-range sets
+        List<SortedRangeSet> withDiscrete = List.of(
+                SortedRangeSet.of(BIGINT, 1L, 2L, 3L, 5L, 8L, 10L),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 2L), Range.greaterThan(BIGINT, 2L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 8L), Range.greaterThan(BIGINT, 8L)),
+                SortedRangeSet.of(Range.range(BIGINT, 1L, true, 4L, true), Range.range(BIGINT, 6L, true, 12L, true)));
+        assertThat(SortedRangeSet.intersectRanges(withDiscrete)).isEqualTo(SortedRangeSet.of(BIGINT, 1L, 3L, 10L));
+
+        // Large discrete set combined with multiple NOT BETWEENs: no-op preserves input identity, and removing points matches sequential
+        SortedRangeSet largeDiscrete = SortedRangeSet.of(BIGINT, LongStream.range(0, 200).map(i -> i * 10).boxed().toList());
+        SortedRangeSet nonMatchingNotBetween = SortedRangeSet.of(Range.lessThan(BIGINT, 251L), Range.greaterThan(BIGINT, 259L));
+        assertThat(largeDiscrete.intersect(nonMatchingNotBetween)).isSameAs(largeDiscrete);
+
+        List<SortedRangeSet> discreteWithNotBetweens = List.of(
+                largeDiscrete,
+                SortedRangeSet.of(Range.lessThan(BIGINT, 50L), Range.greaterThan(BIGINT, 80L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 500L), Range.greaterThan(BIGINT, 550L)),
+                SortedRangeSet.of(Range.lessThan(BIGINT, 1_500L), Range.greaterThan(BIGINT, 1_530L)));
+        SortedRangeSet expectedDiscrete = discreteWithNotBetweens.getFirst();
+        for (int i = 1; i < discreteWithNotBetweens.size(); i++) {
+            expectedDiscrete = expectedDiscrete.intersect(discreteWithNotBetweens.get(i));
+        }
+        assertThat(SortedRangeSet.intersectRanges(discreteWithNotBetweens)).isEqualTo(expectedDiscrete);
+    }
+
     private static void assertSubtractMatchesOracle(SortedRangeSet left, SortedRangeSet right)
     {
         assertSubtractMatchesOracle(left, right, "%s - %s".formatted(left, right));
