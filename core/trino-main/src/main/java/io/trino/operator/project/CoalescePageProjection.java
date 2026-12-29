@@ -235,11 +235,12 @@ public final class CoalescePageProjection
                 int idsOffset = dictionaryBlock.getRawIdsOffset();
                 if (selectedPositions.isList()) {
                     int[] positions = selectedPositions.getPositions();
-                    int[] selectedIds = new int[length];
+                    // The ids can share the array with the null rows, because all values are copied before the first
+                    // null row is written, and each null row then replaces an id that was already read
                     for (int row = 0; row < length; row++) {
-                        selectedIds[row] = ids[idsOffset + positions[offset + row]];
+                        nullRows[row] = ids[idsOffset + positions[offset + row]];
                     }
-                    yield copyRawPositions(dictionary, selectedIds, 0, length, nullRows, output);
+                    yield copyRawPositions(dictionary, nullRows, 0, length, nullRows, output);
                 }
                 yield copyRawPositions(dictionary, ids, idsOffset + offset, length, nullRows, output);
             }
@@ -293,6 +294,7 @@ public final class CoalescePageProjection
     {
         int nullCount = 0;
         for (int row = 0; row < length; row++) {
+            // The positions can be the same array as the null rows, so this reads the position before it writes the row
             int bitIndex = offset + positions[start + row];
             nullRows[nullCount] = row;
             nullCount += nullBit(valueIsValid, bitIndex);
