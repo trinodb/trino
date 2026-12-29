@@ -23,6 +23,7 @@ import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockEncodingSerde;
+import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 
 import javax.crypto.Cipher;
@@ -72,11 +73,19 @@ public class CompressingEncryptingPageSerializer
 
     private final BlockEncodingSerde blockEncodingSerde;
     private final Optional<PackedBlockEncodingSerde> packedBlockEncodingSerde;
+    private final boolean adaptiveCompression;
     private final SerializedPageOutput output;
 
+    /// Creates a serializer that tries the compressor, when there is one, on every block of a page, apart from blocks
+    /// that packed block encodings mostly handled, and stores a block that does not compress as is. With
+    /// `adaptiveCompression`, the serializer backs off for each block position within a page, as the position mostly
+    /// decides which columns a block holds: after a block fails, it stores the block at that position of the next page
+    /// without trying, and of twice as many pages after each further failure in a row, up to a limit, so data that does
+    /// not compress costs little, while the blocks of the same pages that compress are still compressed.
     public CompressingEncryptingPageSerializer(
             BlockEncodingSerde blockEncodingSerde,
             Optional<Compressor> compressor,
+            boolean adaptiveCompression,
             Optional<SecretKey> encryptionKey,
             int blockSizeInBytes)
     {
@@ -86,8 +95,12 @@ public class CompressingEncryptingPageSerializer
                 .map(PackedBlockEncodingSerde.class::cast);
         requireNonNull(encryptionKey, "encryptionKey is null");
         encryptionKey.ifPresent(secretKey -> checkArgument(is256BitSecretKeySpec(secretKey), "encryptionKey is expected to be an instance of SecretKeySpec containing a 256bit key"));
+        requireNonNull(compressor, "compressor is null");
+        checkArgument(compressor.isPresent() || !adaptiveCompression, "adaptive compression needs a compressor");
+        this.adaptiveCompression = adaptiveCompression;
         output = new SerializedPageOutput(
-                requireNonNull(compressor, "compressor is null"),
+                compressor,
+                adaptiveCompression,
                 encryptionKey,
                 blockSizeInBytes);
     }
@@ -121,21 +134,22 @@ public class CompressingEncryptingPageSerializer
         inputBytes = 0;
         outputBytes = 0;
         packedBlockEncodingSerde.ifPresent(PackedBlockEncodingSerde::resetPackedBlockCount);
+        output.resetSkippedBlocks();
         return finalMetrics;
     }
 
     @Override
     public Metrics getMetrics()
     {
-        if (packedBlockEncodingSerde.isPresent()) {
-            return new Metrics(ImmutableMap.of(
-                    "exchangeSerializerInputBytes", new LongCount(inputBytes),
-                    "exchangeSerializerOutputBytes", new LongCount(outputBytes),
-                    "exchangeSerializerPackedBlocks", new LongCount(packedBlockEncodingSerde.get().packedBlockCount())));
+        ImmutableMap.Builder<String, Metric<?>> metrics = ImmutableMap.<String, Metric<?>>builder()
+                .put("exchangeSerializerInputBytes", new LongCount(inputBytes))
+                .put("exchangeSerializerOutputBytes", new LongCount(outputBytes));
+        packedBlockEncodingSerde.ifPresent(serde -> metrics.put("exchangeSerializerPackedBlocks", new LongCount(serde.packedBlockCount())));
+        if (adaptiveCompression) {
+            // blocks adaptive compression stored without trying the compressor
+            metrics.put("exchangeSerializerSkippedBlocks", new LongCount(output.skippedBlocks()));
         }
-        return new Metrics(ImmutableMap.of(
-                "exchangeSerializerInputBytes", new LongCount(inputBytes),
-                "exchangeSerializerOutputBytes", new LongCount(outputBytes)));
+        return new Metrics(metrics.buildOrThrow());
     }
 
     private static class SerializedPageOutput
@@ -150,8 +164,12 @@ public class CompressingEncryptingPageSerializer
         private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
         private static final double MINIMUM_COMPRESSION_RATIO = 0.8;
+        // adaptive compression backs off for each of the first block positions of a page; the rare blocks past them,
+        // such as in pages of very large rows, share the state of the last one
+        private static final int MAX_ADAPTIVE_BLOCK_POSITIONS = 16;
 
         private final Optional<Compressor> compressor;
+        private final boolean adaptiveCompression;
         private final Optional<SecretKey> encryptionKey;
         private final Optional<Cipher> cipher;
         private final int noncePrefix;
@@ -169,15 +187,23 @@ public class CompressingEncryptingPageSerializer
         // of the open range, or -1; only meaningful, and only read, when the page has a compressor
         private int handledBytes;
         private int handledStart = -1;
+        // position of the next compression block within the page
+        private int blockPosition;
+        // adaptive compression state, which spans pages, for each block position, created on first use
+        private final AdaptiveCompressionState[] adaptiveCompressionStates;
+        private long skippedBlocks;
 
         private SerializedPageOutput(
                 Optional<Compressor> compressor,
+                boolean adaptiveCompression,
                 Optional<SecretKey> encryptionKey,
                 int blockSizeInBytes)
         {
             this.compressor = requireNonNull(compressor, "compressor is null");
+            this.adaptiveCompression = adaptiveCompression;
             this.encryptionKey = requireNonNull(encryptionKey, "encryptionKey is null");
             this.blockSizeInBytes = blockSizeInBytes;
+            adaptiveCompressionStates = new AdaptiveCompressionState[adaptiveCompression ? MAX_ADAPTIVE_BLOCK_POSITIONS : 0];
 
             buffers = new WriteBuffer[
                     (compressor.isPresent() ? 1 : 0) // compression buffer
@@ -217,6 +243,7 @@ public class CompressingEncryptingPageSerializer
             this.positionCount = positionCount;
             uncompressedSize = 0;
             chunkIndex = 0;
+            blockPosition = 0;
             handledBytes = 0;
             handledStart = -1;
 
@@ -497,9 +524,19 @@ public class CompressingEncryptingPageSerializer
 
             // packed block encodings already compressed the bytes they handled, or chose not to; a block with too few
             // other bytes to reach the ratio even if they compressed away is stored without trying
+            boolean tryCompression = uncompressedSize - blockHandledBytes >= uncompressedSize * (1 - MINIMUM_COMPRESSION_RATIO);
+            AdaptiveCompressionState adaptiveCompressionState = null;
+            if (tryCompression && adaptiveCompression) {
+                adaptiveCompressionState = adaptiveCompressionState(blockPosition);
+                if (adaptiveCompressionState.skipBlock()) {
+                    skippedBlocks++;
+                    tryCompression = false;
+                }
+            }
+            blockPosition++;
             boolean compressed = false;
             int compressedSize = 0;
-            if (uncompressedSize - blockHandledBytes >= uncompressedSize * (1 - MINIMUM_COMPRESSION_RATIO)) {
+            if (tryCompression) {
                 compressedSize = compressor.compress(
                         sourceBuffer.getSlice().byteArray(),
                         sourceBuffer.getSlice().byteArrayOffset(),
@@ -508,6 +545,9 @@ public class CompressingEncryptingPageSerializer
                         sinkBuffer.getSlice().byteArrayOffset() + sinkBuffer.getPosition() + Integer.BYTES,
                         maxCompressedLength);
                 compressed = uncompressedSize * MINIMUM_COMPRESSION_RATIO > compressedSize;
+                if (adaptiveCompressionState != null) {
+                    adaptiveCompressionState.recordResult(compressed);
+                }
             }
             int blockSize;
             if (!compressed) {
@@ -522,6 +562,27 @@ public class CompressingEncryptingPageSerializer
             sinkBuffer.skip(blockSize);
 
             sourceBuffer.reset();
+        }
+
+        private AdaptiveCompressionState adaptiveCompressionState(int blockPosition)
+        {
+            int index = min(blockPosition, adaptiveCompressionStates.length - 1);
+            AdaptiveCompressionState state = adaptiveCompressionStates[index];
+            if (state == null) {
+                state = new AdaptiveCompressionState();
+                adaptiveCompressionStates[index] = state;
+            }
+            return state;
+        }
+
+        public long skippedBlocks()
+        {
+            return skippedBlocks;
+        }
+
+        public void resetSkippedBlocks()
+        {
+            skippedBlocks = 0;
         }
 
         private static int createBlockMarker(boolean compressed, int size)
@@ -594,6 +655,12 @@ public class CompressingEncryptingPageSerializer
             long size = INSTANCE_SIZE;
             size += sizeOf(compressor, compressor -> instanceSize(compressor.getClass())
                     + compressor.getRetainedSizeInBytes(blockSizeInBytes));
+            size += sizeOf(adaptiveCompressionStates);
+            for (AdaptiveCompressionState state : adaptiveCompressionStates) {
+                if (state != null) {
+                    size += AdaptiveCompressionState.INSTANCE_SIZE;
+                }
+            }
             size += sizeOf(encryptionKey, _ -> ENCRYPTION_KEY_RETAINED_SIZE);
             size += sizeOf(cipher, _ -> ESTIMATED_AES_CIPHER_RETAINED_SIZE + associatedData.getRetainedSize());
             for (WriteBuffer buffer : buffers) {
@@ -722,6 +789,37 @@ public class CompressingEncryptingPageSerializer
         {
             writeBytes(slice);
             return this;
+        }
+    }
+
+    private static class AdaptiveCompressionState
+    {
+        private static final int INSTANCE_SIZE = instanceSize(AdaptiveCompressionState.class);
+        // a block position that keeps failing is still tried once in every MAX_BLOCKS_SKIPPED_AFTER_FAILURE + 1 pages,
+        // so it compresses again within that many pages once its data does
+        private static final int MAX_BLOCKS_SKIPPED_AFTER_FAILURE = 60;
+
+        private int blocksToSkip;
+        private int blocksToSkipAfterFailure = 1;
+
+        /// Returns true when the block is to be stored without trying, and counts it.
+        public boolean skipBlock()
+        {
+            if (blocksToSkip == 0) {
+                return false;
+            }
+            blocksToSkip--;
+            return true;
+        }
+
+        public void recordResult(boolean compressed)
+        {
+            if (compressed) {
+                blocksToSkipAfterFailure = 1;
+                return;
+            }
+            blocksToSkip = blocksToSkipAfterFailure;
+            blocksToSkipAfterFailure = min(blocksToSkipAfterFailure * 2, MAX_BLOCKS_SKIPPED_AFTER_FAILURE);
         }
     }
 

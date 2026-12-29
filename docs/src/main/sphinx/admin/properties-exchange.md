@@ -6,6 +6,23 @@ communication issues or improve network utilization.
 
 Additionally, you can configure the exchange [HTTP client usage](/admin/properties-http-client).
 
+## `exchange.adaptive-compression-enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+- **Session property:** `exchange_adaptive_compression_enabled`
+
+Spend less CPU compressing exchange data that does not compress, with
+[](prop-exchange-compression-codec) set to `LZ4` or `ZSTD`. Pages are
+compressed in parts of 256 KiB. After a part fails to compress, the part at the
+same position of a growing number of following pages is sent uncompressed
+without trying, up to 60 pages. Data that always compresses is compressed as
+without this property, but data that changes from incompressible to
+compressible can be sent uncompressed for up to 60 pages after the change. The
+`exchangeSerializerSkippedBlocks` operator metric counts the parts sent without
+trying. The property only changes the writer, so nodes with different settings
+can exchange data.
+
 ## `exchange.client-threads`
 
 - **Type:** {ref}`prop-type-integer`
