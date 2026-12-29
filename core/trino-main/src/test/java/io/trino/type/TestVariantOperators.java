@@ -387,6 +387,7 @@ class TestVariantOperators
 
         assertCastFromVariant(Variant.ofDouble(1.5d), "DECIMAL(20,4)", new SqlDecimal(BigInteger.valueOf(15_000), precision, scale));
         assertCastFromVariant(Variant.ofFloat(1.5f), "DECIMAL(20,4)", new SqlDecimal(BigInteger.valueOf(15_000), precision, scale));
+        assertCastFromVariant(Variant.ofFloat(0.1f), "DECIMAL(20,15)", new SqlDecimal(BigInteger.valueOf(100_000_000_000_000L), 20, 15));
 
         assertCastFromVariant(Variant.NULL_VALUE, "DECIMAL(20,4)", null);
     }
@@ -411,6 +412,7 @@ class TestVariantOperators
         assertCastFromVariant(Variant.ofDecimal(decimal), "VARCHAR", "1234.50");
 
         assertCastFromVariant(Variant.ofFloat(1.5f), "VARCHAR", "1.5E0");
+        assertCastFromVariant(Variant.ofFloat(0.1f), "VARCHAR", "1.0E-1");
         assertCastFromVariant(Variant.ofDouble(1.5d), "VARCHAR", "1.5E0");
 
         LocalDate date = LocalDate.of(2024, 10, 24);
