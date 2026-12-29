@@ -1014,10 +1014,12 @@ public final class StringFunctions
         }
 
         // preallocate the result
-        int bufferSize = text.length();
+        long resultBytes = text.length();
         for (int i = 0; i < resultLength - textLength; ++i) {
-            bufferSize += padStringCounts[i % padStringLength];
+            resultBytes += padStringCounts[i % padStringLength];
         }
+        checkCondition(resultBytes <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "Padded string is too large");
+        int bufferSize = (int) resultBytes;
 
         Slice buffer = Slices.allocate(bufferSize);
 

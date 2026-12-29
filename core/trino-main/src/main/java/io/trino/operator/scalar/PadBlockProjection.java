@@ -29,13 +29,14 @@ import static io.airlift.slice.SliceUtf8.lengthOfCodePointSafe;
 import static io.trino.operator.scalar.BlockProjectionUtil.constantSlice;
 import static io.trino.operator.scalar.BlockProjectionUtil.isNonNullRun;
 import static io.trino.operator.scalar.BlockProjectionUtil.isNullRun;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.clear;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static java.lang.Math.toIntExact;
+import static io.trino.util.Failures.checkCondition;
 
 final class PadBlockProjection
 {
@@ -162,8 +163,9 @@ final class PadBlockProjection
                         padByteLength = (long) (padNeeded / padCodePointCount) * prefixBytes[padCodePointCount] + prefixBytes[padNeeded % padCodePointCount];
                     }
 
-                    int padBytes = toIntExact(padByteLength);
-                    int rowBytes = toIntExact(valueLength + padByteLength);
+                    checkCondition(valueLength + padByteLength <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "Padded string is too large");
+                    int padBytes = (int) padByteLength;
+                    int rowBytes = (int) (valueLength + padByteLength);
                     byte[] result = buffer.ensureWritable(rowBytes);
                     int size = buffer.size();
                     int textDestination = left ? size + padBytes : size;

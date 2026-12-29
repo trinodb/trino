@@ -2457,6 +2457,11 @@ public class TestStringFunctions
         assertTrinoExceptionThrownBy(assertions.function("lpad", "'abc'", Long.toString(maxSize + 1), "''")::evaluate)
                 .hasMessage("Target length must be in the range [0.." + maxSize + "]");
 
+        // the result needs more than 2^31 bytes
+        assertTrinoExceptionThrownBy(assertions.function("lpad", "'a'", "1073741826", "U&'\\+01F600'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Padded string is too large");
+
         assertThat(assertions.function("lpad", "CHAR 'abc   '", "6", "'def'"))
                 .matches("VARCHAR 'abc   '");
         assertThat(assertions.function("lpad", "CHAR 'abc   '", "4", "'def'"))
@@ -2536,6 +2541,11 @@ public class TestStringFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("rpad", "'abc'", Long.toString(maxSize + 1), "''")::evaluate)
                 .hasMessage("Target length must be in the range [0.." + maxSize + "]");
+
+        // the result needs more than 2^31 bytes
+        assertTrinoExceptionThrownBy(assertions.function("rpad", "'a'", "1073741826", "U&'\\+01F600'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Padded string is too large");
     }
 
     @Test
