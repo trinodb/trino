@@ -197,9 +197,10 @@ final class LocalPageBufferClient
             taskWithResults = sqlTaskManager.getTaskResults(remoteTaskId, bufferId, requestToken, maxResponseSize);
             resultFuture = taskWithResults.getResultsFuture();
 
-            // Match TaskResource.getResults bounded wait so a parked read wakes up to refresh heartbeats
-            // and re-check task state. Attach the callback only to the timeout future so a timeout and
-            // a real result cannot both deliver.
+            // Match TaskResource.getResults long-poll pacing and wake parked reads if a canceled/completed
+            // producer is evicted and recreated under a new taskInstanceId (which the initial task instance's
+            // failure listener does not observe). Attach the callback only to the timeout future so a timeout
+            // and a real result cannot both deliver.
             if (!resultFuture.isDone()) {
                 BufferResult emptyTimeoutResult = emptyResults(taskWithResults.getTaskInstanceId(), requestToken, false);
                 resultFuture = addTimeout(
@@ -292,8 +293,6 @@ final class LocalPageBufferClient
                 }
             }
         }
-
-        taskWithResults.recordHeartbeat();
 
         if (taskFailed) {
             clientCallback.clientFailed(this, remoteTaskFailed());

@@ -24,6 +24,7 @@ import io.airlift.units.MaxDuration;
 import io.airlift.units.MinDuration;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.util.PowerOfTwo;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
@@ -435,6 +436,13 @@ public class TaskManagerConfig
     {
         this.clientTimeout = clientTimeout;
         return this;
+    }
+
+    @AssertTrue(message = "task.client.timeout must be at least twice task.status-refresh-max-wait and greater than task.info-update-interval")
+    public boolean isClientTimeoutValid()
+    {
+        return clientTimeout.toMillis() >= 2 * statusRefreshMaxWait.toMillis() &&
+                clientTimeout.compareTo(infoUpdateInterval) > 0;
     }
 
     @NotNull

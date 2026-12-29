@@ -28,6 +28,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.time.Instant;
 import java.util.Optional;
 
 import static io.airlift.http.client.HttpStatus.NO_CONTENT;
@@ -129,6 +130,26 @@ final class TestTaskResource
         assertThat(getTaskResults(taskId).getStatusCode()).isEqualTo(NO_CONTENT.code());
         // the request is recorded once the response is written, which may complete after the client reads it
         assertEventually(() -> assertThat(taskResource.getResultsRequestTime().getAllTime().getCount()).isGreaterThan(requestCount));
+    }
+
+    @Test
+    void testResultsReadDoesNotRefreshHeartbeat()
+    {
+        TaskId taskId = new TaskId(new StageId("results_no_heartbeat_refresh", 0), 0, 0);
+
+        assertThat(getTaskStatus(taskId, Optional.empty()).getStatusCode()).isEqualTo(OK.code());
+        SqlTask sqlTask = server.getTaskManager().getAllTasks().stream()
+                .filter(task -> task.getTaskId().equals(taskId))
+                .findFirst()
+                .orElseThrow();
+        Instant heartbeatBeforeResultsRead = sqlTask.lastHeartbeat();
+
+        // An uninitialized buffer read waits 1-2s before returning 204 NO_CONTENT and must not advance lastHeartbeat
+        assertThat(getTaskResults(taskId).getStatusCode()).isEqualTo(NO_CONTENT.code());
+        assertThat(sqlTask.lastHeartbeat()).isEqualTo(heartbeatBeforeResultsRead);
+
+        assertThat(getTaskStatus(taskId, Optional.empty()).getStatusCode()).isEqualTo(OK.code());
+        assertThat(sqlTask.lastHeartbeat()).isAfter(heartbeatBeforeResultsRead);
     }
 
     private StatusResponse getTaskStatus(TaskId taskId, Optional<String> nodeInstanceId)

@@ -669,7 +669,8 @@ public class SqlTaskManager
                 });
     }
 
-    private void failAbandonedTasks()
+    @VisibleForTesting
+    void failAbandonedTasks()
     {
         Instant now = Instant.now();
         Instant oldestAllowedHeartbeat = now.minusMillis(clientTimeout.toMillis());
@@ -683,7 +684,7 @@ public class SqlTaskManager
                 Instant lastHeartbeat = sqlTask.lastHeartbeat();
                 if (lastHeartbeat != null && lastHeartbeat.isBefore(oldestAllowedHeartbeat)) {
                     log.info("Failing abandoned task %s", taskId);
-                    sqlTask.failed(new TrinoException(ABANDONED_TASK, format("Task %s has not been accessed since %s: currentTime %s", taskId, lastHeartbeat, now)));
+                    sqlTask.failed(new TrinoException(ABANDONED_TASK, format("Task %s has had no coordinator heartbeat since %s: currentTime %s", taskId, lastHeartbeat, now)));
                 }
             }
             catch (RuntimeException e) {
@@ -853,11 +854,6 @@ public class SqlTaskManager
         {
             this.task = requireNonNull(task, "task is null");
             this.resultsFuture = requireNonNull(resultsFuture, "resultsFuture is null");
-        }
-
-        public void recordHeartbeat()
-        {
-            task.recordHeartbeat();
         }
 
         public long getTaskInstanceId()
