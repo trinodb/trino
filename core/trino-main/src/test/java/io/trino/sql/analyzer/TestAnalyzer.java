@@ -2995,6 +2995,15 @@ public class TestAnalyzer
                 "          )" +
                 "          SELECT * from t")
                 .hasErrorCode(INVALID_LIMIT_CLAUSE);
+
+        // CORRESPONDING in recursive query
+        assertFails("WITH RECURSIVE t(a, b) AS (" +
+                "          SELECT 1 AS a, 100 AS b" +
+                "          UNION ALL CORRESPONDING" +
+                "          SELECT b + 1 AS b, a + 1 AS a FROM t WHERE a < 3" +
+                "          )" +
+                "          SELECT * from t")
+                .hasErrorCode(NOT_SUPPORTED);
     }
 
     @Test
