@@ -362,11 +362,7 @@ public final class SystemSessionProperties
                         TASK_SCALE_WRITERS_MAX_WRITER_MEMORY_PERCENTAGE,
                         "Maximum percentage of memory per node that can be used by concurrent writers within a task before stopping writer scaling",
                         taskManagerConfig.getScaleWritersMaxWriterMemoryPercentage(),
-                        value -> {
-                            if (value < 0.0 || value > 100.0) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be between 0.0 and 100.0: %s", TASK_SCALE_WRITERS_MAX_WRITER_MEMORY_PERCENTAGE, value));
-                            }
-                        },
+                        value -> validateDoubleRange(value, TASK_SCALE_WRITERS_MAX_WRITER_MEMORY_PERCENTAGE, 0.0, 100.0),
                         false),
                 dataSizeProperty(
                         WRITER_SCALING_MIN_DATA_PROCESSED,
@@ -737,11 +733,7 @@ public final class SystemSessionProperties
                         DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD,
                         "Avoid using dynamic row filters when fraction of rows selected is above threshold",
                         dynamicFilterConfig.getDynamicRowFilterSelectivityThreshold().toDouble(),
-                        value -> {
-                            if (value < 0 || value > 1) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be in the range [0, 1]: %s", DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, value));
-                            }
-                        },
+                        value -> validateDoubleRange(value, DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, 0.0, 1.0),
                         false),
                 enumProperty(
                         DYNAMIC_FILTERING_WAIT_POLICY,
@@ -911,13 +903,7 @@ public final class SystemSessionProperties
                         RETRY_DELAY_SCALE_FACTOR,
                         "Maximum delay before initiating a retry attempt. Delay increases exponentially for each subsequent attempt starting from 'retry_initial_delay'",
                         queryManagerConfig.getRetryDelayScaleFactor(),
-                        value -> {
-                            if (value < 1.0) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0", RETRY_DELAY_SCALE_FACTOR));
-                            }
-                        },
+                        value -> validateDoubleMinimum(value, RETRY_DELAY_SCALE_FACTOR, 1.0),
                         false),
                 booleanProperty(
                         HIDE_INACCESSIBLE_COLUMNS,
@@ -1075,13 +1061,7 @@ public final class SystemSessionProperties
                         FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER,
                         "Multiplier used for heuristic estimation is stage is small; the bigger the more conservative estimation is",
                         queryManagerConfig.getFaultTolerantExecutionSmallStageSourceSizeMultiplier(),
-                        value -> {
-                            if (value < 1.0) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER, value));
-                            }
-                        },
+                        value -> validateDoubleMinimum(value, FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER, 1.0),
                         true),
                 booleanProperty(
                         FAULT_TOLERANT_EXECUTION_SMALL_STAGE_REQUIRE_NO_MORE_PARTITIONS,
@@ -1107,13 +1087,7 @@ public final class SystemSessionProperties
                         FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO,
                         "The ratio of difference in estimated size of right and left side of join to consider reordering",
                         queryManagerConfig.getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio().toDouble(),
-                        value -> {
-                            if (value < 1.0) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO, value));
-                            }
-                        },
+                        value -> validateDoubleMinimum(value, FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO, 1.0),
                         true),
                 dataSizeProperty(
                         FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_MIN_SIZE_THRESHOLD,
@@ -1704,9 +1678,18 @@ public final class SystemSessionProperties
         if (!Double.isFinite(doubleValue) || doubleValue < lowerBoundIncluded || doubleValue > upperBoundIncluded) {
             throw new TrinoException(
                     INVALID_SESSION_PROPERTY,
-                    format("%s must be in the range [%.2f, %.2f]: %.2f", property, lowerBoundIncluded, upperBoundIncluded, doubleValue));
+                    format("%s must be in the range [%s, %s]: %s", property, lowerBoundIncluded, upperBoundIncluded, doubleValue));
         }
         return doubleValue;
+    }
+
+    private static void validateDoubleMinimum(double value, String property, double lowerBoundIncluded)
+    {
+        if (Double.isNaN(value) || value < lowerBoundIncluded) {
+            throw new TrinoException(
+                    INVALID_SESSION_PROPERTY,
+                    format("%s must be greater than or equal to %s: %s", property, lowerBoundIncluded, value));
+        }
     }
 
     public static boolean isEnableStatsCalculator(Session session)
