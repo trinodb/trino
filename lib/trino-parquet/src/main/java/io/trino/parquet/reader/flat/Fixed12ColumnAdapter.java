@@ -20,10 +20,9 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.parquet.reader.flat.ColumnAdapter.checkValidityWord;
 
 public class Fixed12ColumnAdapter
-        implements ColumnAdapter<int[]>
+        extends FixedWidthColumnAdapter<int[]>
 {
     public static final Fixed12ColumnAdapter FIXED12_ADAPTER = new Fixed12ColumnAdapter();
 
@@ -46,7 +45,7 @@ public class Fixed12ColumnAdapter
     }
 
     @Override
-    public void copyValue(int[] source, int sourceIndex, int[] destination, int destinationIndex)
+    protected void copyValue(int[] source, int sourceIndex, int[] destination, int destinationIndex)
     {
         destination[destinationIndex * 3] = source[sourceIndex * 3];
         destination[(destinationIndex * 3) + 1] = source[(sourceIndex * 3) + 1];
@@ -54,13 +53,13 @@ public class Fixed12ColumnAdapter
     }
 
     @Override
-    public void copyValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, int length)
+    protected void copyValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex * 3, destination, destinationIndex * 3, length * 3);
     }
 
     @Override
-    public void copyScatteredValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, long validBits, int length)
+    protected void copyScatteredValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, long validBits, int length)
     {
         checkValidityWord(validBits, length);
         int validCount = Long.bitCount(validBits);
@@ -96,7 +95,7 @@ public class Fixed12ColumnAdapter
     }
 
     @Override
-    public void decodeScatteredDictionaryIds(int[] values, int offset, long validBits, int[] ids, int idsOffset, int[] dictionary)
+    protected void decodeScatteredDictionaryIds(int[] values, int offset, long validBits, int[] ids, int idsOffset, int[] dictionary)
     {
         int count = Long.bitCount(validBits);
         for (int i = 0; i < count; i++) {

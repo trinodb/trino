@@ -43,9 +43,9 @@ import static io.trino.spi.block.Bitmap.wordsForBits;
 ///
 /// A server reads columns of many types and null patterns with the same code, so the JIT cannot tell which adapter that
 /// code calls, and code compiled for the first types stays in use for later ones. With `mixedTypes`, the setup reproduces
-/// that. It runs INT and LONG with every null pattern through the measured call, then every type that shares the scalar
-/// loop of [ColumnAdapter] with every null pattern. Without `mixedTypes`, the JVM has only seen the measured type and null
-/// pattern.
+/// that. It runs INT and LONG with every null pattern through the measured call, then every type that shares the loop of
+/// [FixedWidthColumnAdapter] with every null pattern. Without `mixedTypes`, the JVM has only seen the measured type and
+/// null pattern.
 @State(Scope.Thread)
 @OutputTimeUnit(TimeUnit.NANOSECONDS)
 @BenchmarkMode(Mode.AverageTime)

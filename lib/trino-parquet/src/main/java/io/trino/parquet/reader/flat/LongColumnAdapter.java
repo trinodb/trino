@@ -20,11 +20,10 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.parquet.reader.flat.ColumnAdapter.checkValidityWord;
 import static java.lang.Math.toIntExact;
 
 public class LongColumnAdapter
-        implements ColumnAdapter<long[]>
+        extends FixedWidthColumnAdapter<long[]>
 {
     public static final LongColumnAdapter LONG_ADAPTER = new LongColumnAdapter();
 
@@ -47,19 +46,19 @@ public class LongColumnAdapter
     }
 
     @Override
-    public void copyValue(long[] source, int sourceIndex, long[] destination, int destinationIndex)
+    protected void copyValue(long[] source, int sourceIndex, long[] destination, int destinationIndex)
     {
         destination[destinationIndex] = source[sourceIndex];
     }
 
     @Override
-    public void copyValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, int length)
+    protected void copyValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex, destination, destinationIndex, length);
     }
 
     @Override
-    public void copyScatteredValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, long validBits, int length)
+    protected void copyScatteredValues(long[] source, int sourceIndex, long[] destination, int destinationIndex, long validBits, int length)
     {
         checkValidityWord(validBits, length);
         int validCount = Long.bitCount(validBits);
@@ -85,7 +84,7 @@ public class LongColumnAdapter
     }
 
     @Override
-    public void decodeScatteredDictionaryIds(long[] values, int offset, long validBits, int[] ids, int idsOffset, long[] dictionary)
+    protected void decodeScatteredDictionaryIds(long[] values, int offset, long validBits, int[] ids, int idsOffset, long[] dictionary)
     {
         int count = Long.bitCount(validBits);
         for (int i = 0; i < count; i++) {

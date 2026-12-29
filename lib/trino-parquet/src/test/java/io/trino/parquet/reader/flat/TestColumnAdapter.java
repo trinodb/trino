@@ -43,8 +43,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 final class TestColumnAdapter
 {
-    // The adapters that share the default unpackNullValues
-    private static final List<ColumnAdapter<?>> FIXED_WIDTH_ADAPTERS = List.of(BYTE_ADAPTER, SHORT_ADAPTER, INT_ADAPTER, LONG_ADAPTER, INT128_ADAPTER, FIXED12_ADAPTER);
+    private static final List<FixedWidthColumnAdapter<?>> FIXED_WIDTH_ADAPTERS = List.of(BYTE_ADAPTER, SHORT_ADAPTER, INT_ADAPTER, LONG_ADAPTER, INT128_ADAPTER, FIXED12_ADAPTER);
     private static final long[] VALIDITY_WORDS = {
             // Zero, one, two, and three transitions, each starting once with nulls and once with values
             0L,
@@ -89,13 +88,13 @@ final class TestColumnAdapter
     @Test
     void testUnpackNullValues()
     {
-        for (ColumnAdapter<?> adapter : FIXED_WIDTH_ADAPTERS) {
+        for (FixedWidthColumnAdapter<?> adapter : FIXED_WIDTH_ADAPTERS) {
             assertUnpackNullValues(adapter, 0);
             assertUnpackNullValues(adapter, 3);
         }
     }
 
-    private static <T> void assertUnpackNullValues(ColumnAdapter<T> adapter, int destinationOffset)
+    private static <T> void assertUnpackNullValues(FixedWidthColumnAdapter<T> adapter, int destinationOffset)
     {
         int maxPositionCount = VALIDITY_WORDS.length * Long.SIZE;
         long[] valueIsValid = allocateWords(destinationOffset + maxPositionCount, false);
@@ -119,7 +118,7 @@ final class TestColumnAdapter
     @Test
     void testCopyScatteredValues()
     {
-        for (ColumnAdapter<?> adapter : FIXED_WIDTH_ADAPTERS) {
+        for (FixedWidthColumnAdapter<?> adapter : FIXED_WIDTH_ADAPTERS) {
             for (int sourceIndex : new int[] {0, 7}) {
                 assertCopyScatteredValues(adapter, sourceIndex, 0, 0);
                 for (long validBits : VALIDITY_WORDS) {
@@ -131,14 +130,9 @@ final class TestColumnAdapter
             assertCopyScatteredValuesRejected(adapter, 1, 0);
             assertCopyScatteredValuesRejected(adapter, 1L << 10, 10);
         }
-
-        assertThatThrownBy(() -> BINARY_ADAPTER.copyScatteredValues(new BinaryBuffer(1), 0, new BinaryBuffer(1), 0, 1, 1))
-                .isInstanceOf(UnsupportedOperationException.class);
-        assertThatThrownBy(() -> BIT_ADAPTER.copyScatteredValues(new BitBuffer(1), 0, new BitBuffer(1), 0, 1, 1))
-                .isInstanceOf(UnsupportedOperationException.class);
     }
 
-    private static <T> void assertCopyScatteredValues(ColumnAdapter<T> adapter, int sourceIndex, long validBits, int length)
+    private static <T> void assertCopyScatteredValues(FixedWidthColumnAdapter<T> adapter, int sourceIndex, long validBits, int length)
     {
         T destination = createUnwrittenBuffer(adapter, length);
         T source = adapter.createTemporaryBuffer(0, sourceIndex + Long.bitCount(validBits), destination);
@@ -149,7 +143,7 @@ final class TestColumnAdapter
         assertExpanded(adapter, source, sourceIndex, destination, new long[] {validBits}, 0, length);
     }
 
-    private static <T> void assertCopyScatteredValuesRejected(ColumnAdapter<T> adapter, long validBits, int length)
+    private static <T> void assertCopyScatteredValuesRejected(FixedWidthColumnAdapter<T> adapter, long validBits, int length)
     {
         // Large enough that only the validity word is wrong
         T buffer = adapter.createBuffer(2 * Long.SIZE);
@@ -158,7 +152,7 @@ final class TestColumnAdapter
                 .isInstanceOf(IllegalArgumentException.class);
     }
 
-    private static <T> void assertExpanded(ColumnAdapter<T> adapter, T source, int sourceIndex, T destination, long[] valueIsValid, int destinationOffset, int positionCount)
+    private static <T> void assertExpanded(FixedWidthColumnAdapter<T> adapter, T source, int sourceIndex, T destination, long[] valueIsValid, int destinationOffset, int positionCount)
     {
         T expected = createUnwrittenBuffer(adapter, destinationOffset + positionCount);
         for (int position = destinationOffset; position < destinationOffset + positionCount; position++) {
@@ -284,21 +278,32 @@ final class TestColumnAdapter
         int[] ids = createIds(nonNullCount);
         // A boolean is the lowest bit of the value, so both a set and a clear bit are tested as the initial value
         for (int initialValue : new int[] {-1, -2}) {
+            // Null positions are not written, except that booleans clear them when the batch has a non-null value
+            int nullValue = initialValue;
+            if (adapter instanceof BitColumnAdapter && nonNullCount > 0) {
+                nullValue = 0;
+            }
             T values = bufferFactory.apply(pattern.createInitialValues(offset, initialValue));
             adapter.decodeNullableDictionaryIds(values, pattern.valueIsValid(offset), offset, nonNullCount, pattern.length(), ids, dictionary);
             assertThat(values)
                     .as("%s, %s, offset %s, initial value %s", adapter.getClass().getSimpleName(), pattern.name(), offset, initialValue)
                     .usingRecursiveComparison()
-                    .isEqualTo(bufferFactory.apply(pattern.createExpectedValues(offset, initialValue, ids, initialValue)));
+                    .isEqualTo(bufferFactory.apply(pattern.createExpectedValues(offset, initialValue, ids, nullValue)));
         }
     }
 
     @Test
     void testDecodeNullableDictionaryIdsWithWrongNonNullCount()
     {
+        assertWrongNonNullCountRejected(LONG_ADAPTER);
+        assertWrongNonNullCountRejected(BIT_ADAPTER);
+    }
+
+    private static <T> void assertWrongNonNullCountRejected(ColumnAdapter<T> adapter)
+    {
         long[] valueIsValid = allocateWords(128, true);
         for (int nonNullCount : new int[] {64, 127, 129}) {
-            assertThatThrownBy(() -> LONG_ADAPTER.decodeNullableDictionaryIds(new long[128], valueIsValid, 0, nonNullCount, 128, new int[200], new long[1]))
+            assertThatThrownBy(() -> adapter.decodeNullableDictionaryIds(adapter.createBuffer(128), valueIsValid, 0, nonNullCount, 128, new int[200], adapter.createBuffer(1)))
                     .isInstanceOf(IllegalArgumentException.class)
                     .hasMessage("Validity bitmap has 128 non-null values, but nonNullCount is %s", nonNullCount);
         }
