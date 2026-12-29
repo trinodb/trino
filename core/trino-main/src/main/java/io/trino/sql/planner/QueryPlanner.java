@@ -172,6 +172,7 @@ import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.cast;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.ifExpression;
@@ -902,7 +903,7 @@ class QueryPlanner
                     idAllocator.getNextId(),
                     subPlanBuilder.getRoot(),
                     assignments.build()));
-            subPlanBuilder = addCheckConstraints(constraints, subPlanBuilder);
+            subPlanBuilder = addCheckConstraints(constraints, subPlanBuilder, TRUE);
         }
 
         // Build the page, containing:
@@ -937,24 +938,22 @@ class QueryPlanner
         return createMergePipeline(table, relationPlan, projectNode, rowIdSymbol, mergeRowSymbol);
     }
 
-    private PlanBuilder addCheckConstraints(List<io.trino.sql.tree.Expression> constraints, PlanBuilder subPlanBuilder)
+    /// Fails the query when a row for which `checkCondition` is TRUE violates a constraint.
+    private PlanBuilder addCheckConstraints(List<io.trino.sql.tree.Expression> constraints, PlanBuilder subPlanBuilder, Expression checkCondition)
     {
-        PlanBuilder constraintBuilder = subPlanBuilder.appendProjections(constraints, symbolAllocator, idAllocator);
-
         List<Expression> predicates = new ArrayList<>();
         for (io.trino.sql.tree.Expression constraint : constraints) {
-            Expression symbol = constraintBuilder.translate(constraint).toSymbolReference();
-
             Expression predicate = ifExpression(
                     // When predicate evaluates to UNKNOWN (e.g. NULL > 100), it should not violate the check constraint.
-                    new Coalesce(coerceIfNecessary(plannerContext, getCharVarcharCoercion(session), analysis, constraint, symbol), TRUE),
+                    new Coalesce(coerceIfNecessary(plannerContext, getCharVarcharCoercion(session), analysis, constraint, subPlanBuilder.rewrite(constraint)), TRUE),
                     TRUE,
                     new Cast(failFunction(plannerContext.getMetadata(), getCharVarcharCoercion(session), CONSTRAINT_VIOLATION, "Check constraint violation: " + constraint), BOOLEAN));
 
             predicates.add(predicate);
         }
 
-        return subPlanBuilder.withNewRoot(new FilterNode(idAllocator.getNextId(), constraintBuilder.getRoot(), and(predicates)));
+        // Evaluate the constraints inside the IF rather than projecting them below the filter, so they never run on a row that is not checked
+        return subPlanBuilder.withNewRoot(new FilterNode(idAllocator.getNextId(), subPlanBuilder.getRoot(), ifExpression(checkCondition, and(predicates), TRUE)));
     }
 
     public MergeWriterNode plan(Merge merge)
@@ -1024,7 +1023,6 @@ class QueryPlanner
             }
 
             ImmutableList.Builder<Expression> rowBuilder = ImmutableList.builder();
-            Assignments.Builder assignments = Assignments.builder();
             List<ColumnHandle> mergeCaseSetColumns = mergeCaseColumnsHandles.get(caseNumber);
             for (ColumnHandle dataColumnHandle : mergeAnalysis.getDataColumnHandles()) {
                 int index = mergeCaseSetColumns.indexOf(dataColumnHandle);
@@ -1041,7 +1039,6 @@ class QueryPlanner
                         rewritten = new Coalesce(rewritten, new Cast(failFunction(metadata, getCharVarcharCoercion(session), CONSTRAINT_VIOLATION, "NULL value not allowed for NOT NULL column: " + columnName), columnSchema.getType()));
                     }
                     rowBuilder.add(rewritten);
-                    assignments.put(field, rewritten);
                 }
                 else {
                     Expression expression = field.toSymbolReference();
@@ -1059,7 +1056,6 @@ class QueryPlanner
                     }
 
                     rowBuilder.add(expression);
-                    assignments.put(field, expression);
                 }
             }
 
@@ -1086,20 +1082,6 @@ class QueryPlanner
             }
 
             whenClauses.add(new WhenClause(condition, new Row(rowBuilder.build())));
-
-            List<io.trino.sql.tree.Expression> constraints = analysis.getCheckConstraints(mergeAnalysis.getTargetTable());
-            if (!constraints.isEmpty()) {
-                assignments.putIdentity(targetUniqueIdSymbol);
-                assignments.putIdentity(sourceUniqueIdSymbol);
-                assignments.putIdentity(presentColumn);
-                assignments.putIdentity(rowIdSymbol);
-                assignments.putIdentities(sourcePlanWithUniqueId.getFieldMappings());
-                subPlan = subPlan.withNewRoot(new ProjectNode(
-                        idAllocator.getNextId(),
-                        subPlan.getRoot(),
-                        assignments.build()));
-                subPlan = addCheckConstraints(constraints, subPlan.withScope(targetTablePlan.getScope(), targetTablePlan.getFieldMappings()));
-            }
         }
 
         Expression caseExpression = new Case(
@@ -1140,10 +1122,46 @@ class QueryPlanner
                 subPlan.getRoot(),
                 projectionAssignmentsBuilder.build());
 
+        PlanNode checkedPlan = subPlanProject;
+        List<io.trino.sql.tree.Expression> constraints = analysis.getCheckConstraints(mergeAnalysis.getTargetTable());
+        if (!constraints.isEmpty()) {
+            // Check the constraints against the row the merge writes, so read each column value from the merge_row
+            List<ColumnHandle> dataColumnHandles = mergeAnalysis.getDataColumnHandles();
+            Assignments.Builder columnAssignments = Assignments.builder();
+            columnAssignments.putIdentities(subPlanProject.getOutputSymbols());
+            // Keep the target table field layout, and replace the data column fields with the written values
+            List<Symbol> columnFields = new ArrayList<>(targetTablePlan.getFieldMappings());
+            for (int columnIndex = 0; columnIndex < dataColumnHandles.size(); columnIndex++) {
+                ColumnSchema columnSchema = dataColumnSchemas.get(columnIndex);
+                Symbol column = symbolAllocator.newSymbol(columnSchema.getName(), columnSchema.getType());
+                columnAssignments.put(column, new FieldReference(mergeRowSymbol.toSymbolReference(), columnIndex));
+                columnFields.set(mergeAnalysis.getColumnHandleFieldNumbers().get(dataColumnHandles.get(columnIndex)), column);
+            }
+            ProjectNode columnProject = new ProjectNode(idAllocator.getNextId(), subPlanProject, columnAssignments.build());
+            PlanBuilder columnPlan = newPlanBuilder(
+                    new RelationPlan(columnProject, targetTablePlan.getScope(), columnFields, outerContext),
+                    analysis,
+                    lambdaDeclarationToSymbolMap,
+                    session,
+                    plannerContext,
+                    symbolAllocator);
+
+            // Deleting a row never violates a constraint, and a row no merge case applies to is not written:
+            // its merge_row is NULL, so the comparison is NULL and the row is not checked.
+            // The operation number follows the data columns and the present flag in the merge_row.
+            Expression isInsertOrUpdate = comparison(
+                    metadata,
+                    getCharVarcharCoercion(session),
+                    NOT_EQUAL,
+                    new FieldReference(mergeRowSymbol.toSymbolReference(), dataColumnHandles.size() + 1),
+                    new Constant(TINYINT, (long) DELETE_OPERATION_NUMBER));
+            checkedPlan = addCheckConstraints(constraints, columnPlan, isInsertOrUpdate).getRoot();
+        }
+
         // Now add a column for the case_number, gotten from the merge_row
         ProjectNode project = new ProjectNode(
                 idAllocator.getNextId(),
-                subPlanProject,
+                checkedPlan,
                 Assignments.builder()
                         .putIdentities(subPlanProject.getOutputSymbols())
                         .put(caseNumberSymbol, new FieldReference(mergeRowSymbol.toSymbolReference(), mergeAnalysis.getMergeRowType().getFields().size() - 1))

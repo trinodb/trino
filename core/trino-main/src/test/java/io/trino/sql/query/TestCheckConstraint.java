@@ -69,6 +69,9 @@ public class TestCheckConstraint
                     if (schemaTableName.equals(new SchemaTableName("tiny", "nation_multiple_column_constraint"))) {
                         return TPCH_NATION_SCHEMA;
                     }
+                    if (schemaTableName.equals(new SchemaTableName("tiny", "nation_violated"))) {
+                        return TPCH_NATION_SCHEMA;
+                    }
                     if (schemaTableName.equals(new SchemaTableName("tiny", "nation_invalid_function"))) {
                         return TPCH_NATION_SCHEMA;
                     }
@@ -108,6 +111,11 @@ public class TestCheckConstraint
                     if (schemaTableName.equals(new SchemaTableName("tiny", "nation_multiple_column_constraint"))) {
                         return ImmutableList.of("nationkey < 100 AND regionkey < 50");
                     }
+                    if (schemaTableName.equals(new SchemaTableName("tiny", "nation_violated"))) {
+                        // Most rows violate the first constraint, and IS NOT NULL also fails the NULL values of a row no merge case applies to.
+                        // The second one divides by zero for regionkey 3 and for NULL, so evaluating it eagerly and ignoring the result also fails.
+                        return ImmutableList.of("regionkey IS NOT NULL AND regionkey < 2", "1 / (coalesce(regionkey, 3) - 3) > 0");
+                    }
                     if (schemaTableName.equals(new SchemaTableName("tiny", "nation_invalid_function"))) {
                         return ImmutableList.of("invalid_function(nationkey) > 100");
                     }
@@ -145,6 +153,9 @@ public class TestCheckConstraint
                         return TPCH_NATION_DATA;
                     }
                     if (schemaTableName.equals(new SchemaTableName("tiny", "nation_multiple_column_constraint"))) {
+                        return TPCH_NATION_DATA;
+                    }
+                    if (schemaTableName.equals(new SchemaTableName("tiny", "nation_violated"))) {
                         return TPCH_NATION_DATA;
                     }
                     throw new UnsupportedOperationException();
@@ -385,6 +396,22 @@ public class TestCheckConstraint
                 WHEN MATCHED THEN DELETE
                 """))
                 .matches("SELECT BIGINT '2'");
+
+        // Deleting rows that already violate the check constraint
+        assertThat(assertions.query(
+                """
+                MERGE INTO mock.tiny.nation_violated USING (VALUES 3) t(x) ON regionkey = x
+                WHEN MATCHED THEN DELETE
+                """))
+                .matches("SELECT BIGINT '5'");
+
+        // Rows that no case applies to are not checked
+        assertThat(assertions.query(
+                """
+                MERGE INTO mock.tiny.nation_violated USING (VALUES 3) t(x) ON regionkey = x
+                WHEN MATCHED AND x = 99 THEN DELETE
+                """))
+                .matches("SELECT BIGINT '0'");
     }
 
     /**
@@ -622,6 +649,24 @@ public class TestCheckConstraint
                 WHEN NOT MATCHED THEN INSERT VALUES (101, 'POLAND', 10, 'No comment')
                 """))
                 .failure().hasMessage("Check constraint violation: (regionkey < 10)");
+
+        // A case that does not apply to a row is not checked against it
+        assertThat(assertions.query(
+                """
+                MERGE INTO mock.tiny.nation USING (VALUES 1) t(x) ON nationkey = x
+                WHEN MATCHED AND x = 2 THEN UPDATE SET regionkey = 99
+                WHEN MATCHED THEN DELETE
+                """))
+                .matches("SELECT BIGINT '1'");
+
+        // A later case can reference the source columns
+        assertThat(assertions.query(
+                """
+                MERGE INTO mock.tiny.nation USING (VALUES 1, 100) t(x) ON nationkey = x
+                WHEN MATCHED AND x = 2 THEN UPDATE SET regionkey = 99
+                WHEN NOT MATCHED THEN INSERT VALUES (x, 'X', 1, 'c')
+                """))
+                .matches("SELECT BIGINT '1'");
     }
 
     @Test
