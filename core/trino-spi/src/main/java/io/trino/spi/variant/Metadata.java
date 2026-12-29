@@ -32,6 +32,7 @@ import static io.trino.spi.variant.Header.metadataIsSorted;
 import static io.trino.spi.variant.Header.metadataOffsetSize;
 import static io.trino.spi.variant.Header.metadataVersion;
 import static io.trino.spi.variant.VariantUtils.checkArgument;
+import static io.trino.spi.variant.VariantUtils.checkEncodedRange;
 import static io.trino.spi.variant.VariantUtils.checkState;
 import static io.trino.spi.variant.VariantUtils.getOffsetSize;
 import static io.trino.spi.variant.VariantUtils.readOffset;
@@ -237,6 +238,7 @@ public final class Metadata
 
         for (int id = 0; id < dictionarySize; id++) {
             int end = readOffset(metadata, position, offsetSize);
+            checkEncodedNameRange(start, end);
             if (metadata.equals(dictionaryStart + start, end - start, name, 0, name.length())) {
                 return id;
             }
@@ -264,6 +266,7 @@ public final class Metadata
             int midOffsetPos = offsetsBase + (mid * offsetSize);
             int start = readOffset(metadata, midOffsetPos, offsetSize);
             int end = readOffset(metadata, midOffsetPos + offsetSize, offsetSize);
+            checkEncodedNameRange(start, end);
 
             int compare = metadata.compareTo(dictionaryStart + start, end - start, target, 0, target.length());
             if (compare < 0) {
@@ -286,7 +289,24 @@ public final class Metadata
     public Slice get(int id)
     {
         checkIndex(id, dictionarySize);
+        return fieldName(id);
+    }
 
+    /// Returns the field name for an ID read from an encoded variant object.
+    ///
+    /// @throws IllegalArgumentException if the id is not in the dictionary, or its name is outside the dictionary
+    Slice encodedFieldName(int id)
+    {
+        checkEncodedFieldId(id);
+        int offsetPosition = 1 + offsetSize + (id * offsetSize);
+        int start = readOffset(metadata, offsetPosition, offsetSize);
+        int end = readOffset(metadata, offsetPosition + offsetSize, offsetSize);
+        checkEncodedNameRange(start, end);
+        return metadata.slice(dictionaryStart + start, end - start);
+    }
+
+    private Slice fieldName(int id)
+    {
         int offsetPosition = 1 + offsetSize + (id * offsetSize);
         int start = readOffset(metadata, offsetPosition, offsetSize);
         int end = readOffset(metadata, offsetPosition + offsetSize, offsetSize);
@@ -299,6 +319,20 @@ public final class Metadata
     public int getFieldNameOffset(int id)
     {
         checkIndex(id, dictionarySize);
+        return fieldNameOffset(id);
+    }
+
+    /// Returns the starting byte offset in [#toSlice()] of the field name for an ID read from an encoded variant object.
+    ///
+    /// @throws IllegalArgumentException if the id is not in the dictionary
+    int encodedFieldNameOffset(int id)
+    {
+        checkEncodedFieldId(id);
+        return fieldNameOffset(id);
+    }
+
+    private int fieldNameOffset(int id)
+    {
         int offsetPosition = 1 + offsetSize + (id * offsetSize);
         return dictionaryStart + readOffset(metadata, offsetPosition, offsetSize);
     }
@@ -309,8 +343,44 @@ public final class Metadata
     public int getFieldNameEndOffset(int id)
     {
         checkIndex(id, dictionarySize);
+        return fieldNameEndOffset(id);
+    }
+
+    /// Returns the exclusive ending byte offset in [#toSlice()] of the field name for an ID read from an encoded variant object.
+    ///
+    /// @throws IllegalArgumentException if the id is not in the dictionary, or its name is outside the dictionary
+    int encodedFieldNameEndOffset(int id)
+    {
+        checkEncodedFieldId(id);
+        int offsetPosition = 1 + offsetSize + (id * offsetSize);
+        int start = readOffset(metadata, offsetPosition, offsetSize);
+        int end = readOffset(metadata, offsetPosition + offsetSize, offsetSize);
+        checkEncodedNameRange(start, end);
+        return dictionaryStart + end;
+    }
+
+    private void checkEncodedNameRange(int start, int end)
+    {
+        // Dictionary offsets are not validated when metadata is loaded
+        checkEncodedRange(start, end - start, metadata.length() - dictionaryStart);
+    }
+
+    private int fieldNameEndOffset(int id)
+    {
         int offsetPosition = 1 + offsetSize + ((id + 1) * offsetSize);
         return dictionaryStart + readOffset(metadata, offsetPosition, offsetSize);
+    }
+
+    private void checkEncodedFieldId(int id)
+    {
+        if (id < 0 || id >= dictionarySize) {
+            throw unknownFieldId(id, dictionarySize);
+        }
+    }
+
+    private static IllegalArgumentException unknownFieldId(int id, int dictionarySize)
+    {
+        return new IllegalArgumentException("Corrupt variant field id: %d, dictionary size is %d".formatted(id, dictionarySize));
     }
 
     /// Returns the size of the metadata dictionary.

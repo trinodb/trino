@@ -39,6 +39,7 @@ import static io.trino.spi.variant.VariantEncoder.ENCODED_DATE_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_TIME_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_UUID_SIZE;
+import static io.trino.spi.variant.VariantUtils.checkEncodedRange;
 import static io.trino.spi.variant.VariantUtils.readOffset;
 import static java.lang.Double.doubleToLongBits;
 import static java.util.Objects.checkFromIndexSize;
@@ -78,7 +79,7 @@ final class VariantHashing
 
         public void hashVariant(Metadata metadata, Slice slice, int offset, int endOffset)
         {
-            checkFromIndexSize(offset, 1, endOffset);
+            checkEncodedRange(offset, 1, endOffset);
             byte header = slice.getByte(offset);
             ValueClass valueClass = ValueClass.classify(header);
             addInt(valueClass.hashTag());
@@ -87,15 +88,15 @@ final class VariantHashing
                 case BOOLEAN -> addLong(getPrimitiveType(header) == PrimitiveType.BOOLEAN_TRUE ? 1 : 2);
                 case NUMERIC -> hashNumeric(getPrimitiveType(header), slice, offset, endOffset);
                 case DATE -> {
-                    checkFromIndexSize(offset, ENCODED_DATE_SIZE, endOffset);
+                    checkEncodedRange(offset, ENCODED_DATE_SIZE, endOffset);
                     addInt(slice.getInt(offset + 1));
                 }
                 case TIME_NTZ -> {
-                    checkFromIndexSize(offset, ENCODED_TIME_SIZE, endOffset);
+                    checkEncodedRange(offset, ENCODED_TIME_SIZE, endOffset);
                     addLong(slice.getLong(offset + 1));
                 }
                 case TIMESTAMP_UTC, TIMESTAMP_NTZ -> {
-                    checkFromIndexSize(offset, ENCODED_TIMESTAMP_SIZE, endOffset);
+                    checkEncodedRange(offset, ENCODED_TIMESTAMP_SIZE, endOffset);
                     hashTimestamp(header, slice, offset);
                 }
                 case BINARY -> {
@@ -108,7 +109,7 @@ final class VariantHashing
                     addBytesHash(slice, dataOffset, stringLength);
                 }
                 case UUID -> {
-                    checkFromIndexSize(offset, ENCODED_UUID_SIZE, endOffset);
+                    checkEncodedRange(offset, ENCODED_UUID_SIZE, endOffset);
                     addBytesHash(slice, offset + 1, 16);
                 }
                 case OBJECT -> hashObject(metadata, slice, offset, endOffset);
@@ -118,7 +119,7 @@ final class VariantHashing
 
         private void hashNumeric(PrimitiveType primitiveType, Slice slice, int offset, int endOffset)
         {
-            checkFromIndexSize(offset, numericEncodedSize(primitiveType), endOffset);
+            checkEncodedRange(offset, numericEncodedSize(primitiveType), endOffset);
 
             if (VariantUtils.isExactNumeric(primitiveType)) {
                 hashCanonicalDecimal(VariantUtils.decodeExactNumericCanonical(primitiveType, slice, offset));
@@ -236,7 +237,7 @@ final class VariantHashing
             addInt(count);
             for (int index = 0; index < count; index++) {
                 int fieldId = readOffset(slice, idsStart + index * idSize, idSize);
-                Slice key = metadata.get(fieldId);
+                Slice key = metadata.encodedFieldName(fieldId);
 
                 int relativeOffset = readOffset(slice, offsetsStart + index * fieldOffsetSize, fieldOffsetSize);
                 int valueStart = checkElementOffset(valuesStart, relativeOffset, endOffset, "object field");

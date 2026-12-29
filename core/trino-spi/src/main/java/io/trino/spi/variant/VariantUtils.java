@@ -159,8 +159,8 @@ public final class VariantUtils
         Slice dictionary = metadata.toSlice();
         for (int fieldIndex = 0; fieldIndex < fieldCount; fieldIndex++) {
             int fieldId = readOffset(object, fieldIdsOffset + fieldIndex * fieldIdSize, fieldIdSize);
-            int nameStart = metadata.getFieldNameOffset(fieldId);
-            int nameLength = metadata.getFieldNameEndOffset(fieldId) - nameStart;
+            int nameStart = metadata.encodedFieldNameOffset(fieldId);
+            int nameLength = metadata.encodedFieldNameEndOffset(fieldId) - nameStart;
             if (dictionary.equals(nameStart, nameLength, fieldName, 0, fieldName.length())) {
                 return fieldIndex;
             }
@@ -212,8 +212,8 @@ public final class VariantUtils
         while (low <= high) {
             int mid = (low + high) >>> 1;
             int midFieldId = readOffset(object, fieldIdsOffset + mid * fieldIdSize, fieldIdSize);
-            int nameStart = metadata.getFieldNameOffset(midFieldId);
-            int nameLength = metadata.getFieldNameEndOffset(midFieldId) - nameStart;
+            int nameStart = metadata.encodedFieldNameOffset(midFieldId);
+            int nameLength = metadata.encodedFieldNameEndOffset(midFieldId) - nameStart;
             int compare = dictionary.compareTo(nameStart, nameLength, fieldName, 0, fieldName.length());
             if (compare < 0) {
                 low = mid + 1;
@@ -474,6 +474,22 @@ public final class VariantUtils
         if (!test) {
             throw new IllegalArgumentException(message.get());
         }
+    }
+
+    /// Checks that the encoded range {@code [fromIndex, fromIndex + size)} lies within {@code [0, length)},
+    /// like [java.util.Objects#checkFromIndexSize(int,int,int)], but reports malformed data.
+    ///
+    /// @throws IllegalArgumentException if the range is out of bounds
+    static void checkEncodedRange(int fromIndex, int size, int length)
+    {
+        if ((length | fromIndex | size) < 0 || size > length - fromIndex) {
+            throw encodedRangeOutOfBounds(fromIndex, size, length);
+        }
+    }
+
+    private static IllegalArgumentException encodedRangeOutOfBounds(int fromIndex, int size, int length)
+    {
+        return new IllegalArgumentException("Corrupt variant range [%d, %<d + %d) out of bounds for length %d".formatted(fromIndex, size, length));
     }
 
     static void checkState(boolean test, String message)

@@ -57,7 +57,7 @@ public final class VariantFunctions
         }
         int valueOffset = block.getValueOffset(position);
         if (block.getValueLength(position) < 1) {
-            throw new IndexOutOfBoundsException("Empty variant value");
+            throw new IllegalArgumentException("Empty variant value");
         }
         return VariantDecoder.isNull(block.getRawValueSlice(), valueOffset);
     }

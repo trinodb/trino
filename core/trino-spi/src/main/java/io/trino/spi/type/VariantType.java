@@ -47,7 +47,6 @@ import static java.lang.Math.abs;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.invoke.MethodHandles.lookup;
-import static java.util.Objects.checkFromIndexSize;
 
 public final class VariantType
         extends AbstractType
@@ -276,7 +275,9 @@ public final class VariantType
         Slice valueSlice = block.getRawValueSlice();
         int valueOffset = block.getValueOffset(position);
         int valueLength = block.getValueLength(position);
-        checkFromIndexSize(0, 1, valueLength);
+        if (valueLength < 1) {
+            throw new IllegalArgumentException("Empty variant value");
+        }
         if (!Header.getBasicType(valueSlice.getByte(valueOffset)).isContainer()) {
             writeFlatPrimitive(valueSlice, valueOffset, valueLength, fixedSizeSlice, fixedSizeOffset, variableSizeSlice, variableSizeOffset);
             return;

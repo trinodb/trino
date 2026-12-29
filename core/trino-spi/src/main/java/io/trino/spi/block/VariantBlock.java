@@ -819,6 +819,10 @@ public final class VariantBlock
         Slice valueRawSlice = valueBlock.getRawSlice();
         int valueOffset = valueBlock.getRawSliceOffset(valuePosition);
         int valueLength = valueBlock.getSliceLength(valuePosition);
+        // A row is returned unchecked, so reject an empty one before its header is read
+        if (valueLength == 0) {
+            throw new IllegalArgumentException("Empty variant value");
+        }
 
         Metadata parsedMetadata = getCachedMetadata(rawPosition, valueRawSlice, valueOffset, valueLength);
         return Variant.from(parsedMetadata, valueRawSlice.slice(valueOffset, valueLength));

@@ -1425,8 +1425,9 @@ class TestVariant
                 wrappedBuffer(objectHeader(1, 1, false), (byte) 0),
                 wrappedBuffer(objectHeader(1, 1, false), (byte) 1, (byte) 0, (byte) 0, (byte) 5, nullValue));
         for (Slice object : objects) {
-            assertThatThrownBy(() -> VariantDecoder.decode(object, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-            assertThatThrownBy(() -> VariantDecoder.decodeObjectHeader(object, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> VariantDecoder.decode(object, 0)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> VariantDecoder.decodeObjectHeader(object, 0)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, object, 0, utf8Slice("a"))).isInstanceOf(IllegalArgumentException.class);
         }
         assertThatThrownBy(() -> VariantDecoder.decode(objects.getFirst(), 0)).hasMessageStartingWith("Object header end ");
         assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, objects.getFirst(), 0, 0)).hasMessageStartingWith("Object header end ");
@@ -1437,8 +1438,8 @@ class TestVariant
                 wrappedBuffer(arrayHeader(1, false), (byte) 0),
                 wrappedBuffer(arrayHeader(1, false), (byte) 1, (byte) 0, (byte) 5, nullValue));
         for (Slice array : arrays) {
-            assertThatThrownBy(() -> VariantDecoder.decode(array, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-            assertThatThrownBy(() -> VariantDecoder.decodeArray(array, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+            assertThatThrownBy(() -> VariantDecoder.decode(array, 0)).isInstanceOf(IllegalArgumentException.class);
+            assertThatThrownBy(() -> VariantDecoder.decodeArray(array, 0)).isInstanceOf(IllegalArgumentException.class);
         }
         assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(arrays.getFirst(), 0, 0)).hasMessageStartingWith("Array header end ");
     }
@@ -1454,18 +1455,17 @@ class TestVariant
         for (int fieldOffset : new int[] {-1, 1, 2, Integer.MAX_VALUE}) {
             Slice object = singleNullObject(fieldOffset);
             Slice array = singleNullArray(fieldOffset);
-            Class<? extends RuntimeException> expected = fieldOffset < 0 ? IllegalStateException.class : IndexOutOfBoundsException.class;
             assertThatThrownBy(() -> VariantDecoder.decode(object, 0))
-                    .isInstanceOf(expected)
+                    .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageStartingWith("Corrupt object field offset");
             assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, object, 0, 0))
-                    .isInstanceOf(expected)
+                    .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageStartingWith("Corrupt object field offset");
             assertThatThrownBy(() -> VariantDecoder.getObjectFieldOffset(metadata, object, 0, utf8Slice("a")))
-                    .isInstanceOf(expected)
+                    .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageStartingWith("Corrupt object field offset");
             assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(array, 0, 0))
-                    .isInstanceOf(expected)
+                    .isInstanceOf(IllegalArgumentException.class)
                     .hasMessageStartingWith("Corrupt array element offset");
         }
 
@@ -1478,7 +1478,7 @@ class TestVariant
         array.setByte(4, 1);
         array.setByte(5, primitiveHeader(PrimitiveType.NULL));
         assertThatThrownBy(() -> VariantDecoder.decodeArray(array, 0).elementEndOffset(0))
-                .isInstanceOf(IndexOutOfBoundsException.class)
+                .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Corrupt array element end offset 14 exceeds value end 6");
     }
 
@@ -1489,7 +1489,7 @@ class TestVariant
         byte nullValue = primitiveHeader(PrimitiveType.NULL);
         Slice object = wrappedBuffer(objectHeader(1, 1, false), (byte) 2, (byte) 0, (byte) 1, (byte) 0, (byte) 0, (byte) 2, nullValue, nullValue);
         assertThatThrownBy(() -> VariantDecoder.decode(object, 0))
-                .isInstanceOf(IllegalStateException.class)
+                .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Corrupt object field offset 0 is shared by more than one field");
     }
 
@@ -1715,16 +1715,16 @@ class TestVariant
 
         // Truncated short string: header declares 5 bytes, only 2 payload bytes present
         Slice truncatedShort = wrappedBuffer(shortStringHeader(5), (byte) 'a', (byte) 'b');
-        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedShort, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getString(truncatedShort, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedShort, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedShort, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(truncatedShort, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedShort, 0)).isInstanceOf(IllegalArgumentException.class);
 
         // Truncated long string header (< 5 bytes)
         Slice truncatedLongHeader = wrappedBuffer(primitiveHeader(Header.PrimitiveType.STRING), (byte) 1, (byte) 0);
-        assertThatThrownBy(() -> VariantDecoder.getStringOffset(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getString(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedLongHeader, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringOffset(truncatedLongHeader, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedLongHeader, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(truncatedLongHeader, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedLongHeader, 0)).isInstanceOf(IllegalArgumentException.class);
 
         // Long string with negative length (-1)
         Slice negativeLongLength = wrappedBuffer(
@@ -1733,9 +1733,9 @@ class TestVariant
                 (byte) 0xFF,
                 (byte) 0xFF,
                 (byte) 0xFF);
-        assertThatThrownBy(() -> VariantDecoder.getStringLength(negativeLongLength, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getString(negativeLongLength, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(negativeLongLength, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(negativeLongLength, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(negativeLongLength, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(negativeLongLength, 0)).isInstanceOf(IllegalArgumentException.class);
 
         // Long string with length exceeding slice size
         Slice truncatedLongPayload = wrappedBuffer(
@@ -1746,9 +1746,9 @@ class TestVariant
                 (byte) 0,
                 (byte) 'a',
                 (byte) 'b');
-        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedLongPayload, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getString(truncatedLongPayload, 0)).isInstanceOf(IndexOutOfBoundsException.class);
-        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedLongPayload, 0)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringLength(truncatedLongPayload, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getString(truncatedLongPayload, 0)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> VariantDecoder.getStringUtf8(truncatedLongPayload, 0)).isInstanceOf(IllegalArgumentException.class);
     }
 
     private static void assertOffsetString(Slice data, int offset, String expected, int expectedHeaderSize)
@@ -2371,7 +2371,6 @@ class TestVariant
                 Metadata metadata,
                 Slice malformedBytes,
                 Variant matchingValid,
-                Class<? extends RuntimeException> expectedException,
                 boolean testValueSize,
                 boolean testSelfEqualityOnly) {}
 
@@ -2436,33 +2435,41 @@ class TestVariant
                 Header.primitiveHeader(PrimitiveType.INT8),
                 (byte) 1);
 
+        // Dictionary with one entry whose name range [0, 1) has no bytes
+        Metadata nameOutsideDictionaryMetadata = Metadata.from(wrappedBuffer(Header.metadataHeader(false, 1), (byte) 1, (byte) 0, (byte) 1));
+        Slice nameOutsideDictionaryObject = wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 0, (byte) 0, (byte) 1, Header.primitiveHeader(PrimitiveType.NULL));
+
+        // Primitive type id 21 is one past UUID, the highest defined id
         List<MalformedCase> cases = List.of(
-                new MalformedCase("empty", EMPTY_METADATA, Slices.EMPTY_SLICE, validInt, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated int32", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.INT32), (byte) 1), validInt, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated int64", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.INT64), (byte) 1, (byte) 2), validInt, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated double", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.DOUBLE), (byte) 1), validInt, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated date", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.DATE), (byte) 1), validDate, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated time", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.TIME_NTZ_MICROS), (byte) 1), validTime, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated timestamp", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.TIMESTAMP_UTC_MICROS), (byte) 1), validTimestamp, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated uuid", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.UUID), (byte) 1), validUuid, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated short string", EMPTY_METADATA, wrappedBuffer(Header.shortStringHeader(6), (byte) 'a', (byte) 'b'), validString, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated long string header", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.STRING), (byte) 1), validString, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated long string payload", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.STRING), (byte) 10, (byte) 0, (byte) 0, (byte) 0, (byte) 'a'), validString, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated binary payload", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.BINARY), (byte) 10, (byte) 0, (byte) 0, (byte) 0, (byte) 1), validBinary, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated array header", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false)), validArray, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated array offsets", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false), (byte) 1, (byte) 0), validArray, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated array total size", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false), (byte) 1, (byte) 0, (byte) 10, (byte) 1), validArray, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("overflow array count", EMPTY_METADATA, largeArrayOverflowCount, validArray, IndexOutOfBoundsException.class, true, true),
-                new MalformedCase("negative array count", EMPTY_METADATA, largeArrayNegativeCount, validArray, IllegalStateException.class, true, false),
-                new MalformedCase("negative array element offset", EMPTY_METADATA, arrayNegativeElementOffset, validArray, IllegalStateException.class, false, false),
-                new MalformedCase("out-of-bounds array element offset", EMPTY_METADATA, arrayOutOfBoundsElementOffset, validArray, IndexOutOfBoundsException.class, false, false),
-                new MalformedCase("truncated object header", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false)), validObject, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated object offsets", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 0), validObject, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("truncated object total size", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 0, (byte) 0, (byte) 10, (byte) 1), validObject, IndexOutOfBoundsException.class, true, false),
-                new MalformedCase("overflow object count", singleFieldMetadata, largeObjectOverflowCount, validObject, IndexOutOfBoundsException.class, true, true),
-                new MalformedCase("negative object count", singleFieldMetadata, largeObjectNegativeCount, validObject, IllegalStateException.class, true, false),
-                new MalformedCase("negative object field offset", singleFieldMetadata, objectNegativeFieldOffset, validObject, IllegalStateException.class, false, false),
-                new MalformedCase("out-of-bounds object field offset", singleFieldMetadata, objectOutOfBoundsFieldOffset, validObject, IndexOutOfBoundsException.class, false, false));
+                new MalformedCase("empty", EMPTY_METADATA, Slices.EMPTY_SLICE, validInt, true, false),
+                new MalformedCase("unknown primitive type id", EMPTY_METADATA, wrappedBuffer((byte) (21 << 2), (byte) 1), validInt, true, false),
+                new MalformedCase("truncated int32", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.INT32), (byte) 1), validInt, true, false),
+                new MalformedCase("truncated int64", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.INT64), (byte) 1, (byte) 2), validInt, true, false),
+                new MalformedCase("truncated double", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.DOUBLE), (byte) 1), validInt, true, false),
+                new MalformedCase("truncated date", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.DATE), (byte) 1), validDate, true, false),
+                new MalformedCase("truncated time", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.TIME_NTZ_MICROS), (byte) 1), validTime, true, false),
+                new MalformedCase("truncated timestamp", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.TIMESTAMP_UTC_MICROS), (byte) 1), validTimestamp, true, false),
+                new MalformedCase("truncated uuid", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.UUID), (byte) 1), validUuid, true, false),
+                new MalformedCase("truncated short string", EMPTY_METADATA, wrappedBuffer(Header.shortStringHeader(6), (byte) 'a', (byte) 'b'), validString, true, false),
+                new MalformedCase("truncated long string header", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.STRING), (byte) 1), validString, true, false),
+                new MalformedCase("truncated long string payload", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.STRING), (byte) 10, (byte) 0, (byte) 0, (byte) 0, (byte) 'a'), validString, true, false),
+                new MalformedCase("truncated binary payload", EMPTY_METADATA, wrappedBuffer(Header.primitiveHeader(PrimitiveType.BINARY), (byte) 10, (byte) 0, (byte) 0, (byte) 0, (byte) 1), validBinary, true, false),
+                new MalformedCase("truncated array header", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false)), validArray, true, false),
+                new MalformedCase("truncated array offsets", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false), (byte) 1, (byte) 0), validArray, true, false),
+                new MalformedCase("truncated array total size", EMPTY_METADATA, wrappedBuffer(Header.arrayHeader(1, false), (byte) 1, (byte) 0, (byte) 10, (byte) 1), validArray, true, false),
+                new MalformedCase("overflow array count", EMPTY_METADATA, largeArrayOverflowCount, validArray, true, true),
+                new MalformedCase("negative array count", EMPTY_METADATA, largeArrayNegativeCount, validArray, true, false),
+                new MalformedCase("negative array element offset", EMPTY_METADATA, arrayNegativeElementOffset, validArray, false, false),
+                new MalformedCase("out-of-bounds array element offset", EMPTY_METADATA, arrayOutOfBoundsElementOffset, validArray, false, false),
+                new MalformedCase("truncated object header", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false)), validObject, true, false),
+                new MalformedCase("truncated object offsets", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 0), validObject, true, false),
+                new MalformedCase("truncated object total size", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 0, (byte) 0, (byte) 10, (byte) 1), validObject, true, false),
+                new MalformedCase("overflow object count", singleFieldMetadata, largeObjectOverflowCount, validObject, true, true),
+                new MalformedCase("negative object count", singleFieldMetadata, largeObjectNegativeCount, validObject, true, false),
+                new MalformedCase("negative object field offset", singleFieldMetadata, objectNegativeFieldOffset, validObject, false, false),
+                new MalformedCase("out-of-bounds object field offset", singleFieldMetadata, objectOutOfBoundsFieldOffset, validObject, false, false),
+                new MalformedCase("dangling field id", singleFieldMetadata, wrappedBuffer(Header.objectHeader(1, 1, false), (byte) 1, (byte) 1, (byte) 0, (byte) 1, Header.primitiveHeader(PrimitiveType.NULL)), validObject, false, false),
+                new MalformedCase("field name outside dictionary", nameOutsideDictionaryMetadata, nameOutsideDictionaryObject, validObject, false, false));
 
         Slice padding = Slices.allocate(64);
         for (MalformedCase testCase : cases) {
@@ -2475,12 +2482,12 @@ class TestVariant
             if (testCase.testValueSize()) {
                 assertThatThrownBy(() -> VariantDecoder.valueSize(pageSlice, rowOffset, rowLength))
                         .as("valueSize: %s", testCase.name())
-                        .isInstanceOf(testCase.expectedException());
+                        .isInstanceOf(IllegalArgumentException.class);
             }
 
             assertThatThrownBy(() -> VariantUtils.hashCode(testCase.metadata(), pageSlice, rowOffset, rowLength))
                     .as("hashCode: %s", testCase.name())
-                    .isInstanceOf(testCase.expectedException());
+                    .isInstanceOf(IllegalArgumentException.class);
 
             if (testCase.testSelfEqualityOnly()) {
                 assertThatThrownBy(() -> VariantUtils.equals(
@@ -2493,7 +2500,7 @@ class TestVariant
                         rowOffset,
                         rowLength))
                         .as("equals(malformed, malformed): %s", testCase.name())
-                        .isInstanceOf(testCase.expectedException());
+                        .isInstanceOf(IllegalArgumentException.class);
             }
             else {
                 Variant valid = testCase.matchingValid();
@@ -2507,7 +2514,7 @@ class TestVariant
                         0,
                         valid.data().length()))
                         .as("equals(malformed, valid): %s", testCase.name())
-                        .isInstanceOf(testCase.expectedException());
+                        .isInstanceOf(IllegalArgumentException.class);
 
                 assertThatThrownBy(() -> VariantUtils.equals(
                         valid.metadata(),
@@ -2519,13 +2526,33 @@ class TestVariant
                         rowOffset,
                         rowLength))
                         .as("equals(valid, malformed): %s", testCase.name())
-                        .isInstanceOf(testCase.expectedException());
+                        .isInstanceOf(IllegalArgumentException.class);
             }
         }
 
+        // Field lookup by name must also reject a field name outside the dictionary
+        assertThatThrownBy(() -> Variant.from(nameOutsideDictionaryMetadata, nameOutsideDictionaryObject).getObjectField(utf8Slice("a")))
+                .isInstanceOf(IllegalArgumentException.class);
+
+        // Field lookup in an object over 64 fields searches the sorted dictionary by name, which must reject
+        // a dictionary whose name bytes are cut off, even when the bytes after it hold the missing names
+        Map<Slice, Variant> largeFields = new HashMap<>();
+        for (int i = 0; i < 65; i++) {
+            largeFields.put(utf8Slice("f%03d".formatted(i)), Variant.ofInt(i));
+        }
+        Variant largeObject = Variant.ofObject(largeFields);
+        Slice largeMetadata = largeObject.metadata().toSlice();
+        int largeDictionaryStart = largeMetadata.length() - largeFields.keySet().stream().mapToInt(Slice::length).sum();
+        Slice largeMetadataPage = Slices.allocate(largeMetadata.length() + padding.length());
+        largeMetadataPage.setBytes(0, largeMetadata);
+        Metadata namesCutOffMetadata = Metadata.from(largeMetadataPage.slice(0, largeDictionaryStart));
+        assertThat(namesCutOffMetadata.isSorted()).isTrue();
+        assertThatThrownBy(() -> Variant.from(namesCutOffMetadata, largeObject.data()).getObjectField(utf8Slice("f010")))
+                .isInstanceOf(IllegalArgumentException.class);
+
         // getArrayElementOffset must also reject a negative 4-byte offset
         assertThatThrownBy(() -> VariantDecoder.getArrayElementOffset(arrayNegativeElementOffset, 0, 0))
-                .isInstanceOf(IllegalStateException.class)
+                .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Corrupt array element offset");
     }
 

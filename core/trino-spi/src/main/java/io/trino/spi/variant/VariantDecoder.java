@@ -78,6 +78,7 @@ import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_TIME_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_UUID_SIZE;
 import static io.trino.spi.variant.VariantUtils.checkArgument;
+import static io.trino.spi.variant.VariantUtils.checkEncodedRange;
 import static io.trino.spi.variant.VariantUtils.checkState;
 import static io.trino.spi.variant.VariantUtils.findFieldIndex;
 import static io.trino.spi.variant.VariantUtils.readOffset;
@@ -101,12 +102,11 @@ public final class VariantDecoder
     /// Returns the encoded byte length of the variant value at {@code offset}, validating that the
     /// value's header and payload fit within {@code length} bytes.
     ///
-    /// @throws IndexOutOfBoundsException if the encoded value extends past {@code offset + length}
-    /// @throws IllegalStateException if a container has a negative element or field count
+    /// @throws IllegalArgumentException if the encoded value is malformed or extends past {@code offset + length}
     public static int valueSize(Slice data, int offset, int length)
     {
         checkFromIndexSize(offset, length, data.length());
-        checkFromIndexSize(0, 1, length);
+        checkEncodedRange(0, 1, length);
         int endOffset = offset + length;
         byte header = data.getByte(offset);
         int size = switch (Header.getBasicType(header)) {
@@ -124,7 +124,7 @@ public final class VariantDecoder
             case ARRAY -> arraySize(data, offset, endOffset, header);
             case OBJECT -> objectSize(data, offset, endOffset, header);
         };
-        checkFromIndexSize(0, size, length);
+        checkEncodedRange(0, size, length);
         return size;
     }
 
@@ -146,9 +146,9 @@ public final class VariantDecoder
 
     static int readLengthPrefixedPayloadLength(Slice data, int offset, int endOffset)
     {
-        checkFromIndexSize(offset, 5, endOffset);
+        checkEncodedRange(offset, 5, endOffset);
         int payloadLength = data.getInt(offset + 1);
-        checkFromIndexSize(offset + 5, payloadLength, endOffset);
+        checkEncodedRange(offset + 5, payloadLength, endOffset);
         return payloadLength;
     }
 
@@ -161,7 +161,7 @@ public final class VariantDecoder
     {
         if (getBasicType(header) == SHORT_STRING) {
             int length = shortStringLength(header);
-            checkFromIndexSize(offset + 1, length, endOffset);
+            checkEncodedRange(offset + 1, length, endOffset);
             return length;
         }
         return readLengthPrefixedPayloadLength(data, offset, endOffset);
@@ -170,10 +170,10 @@ public final class VariantDecoder
     static int checkContainerCount(Slice data, int offset, int endOffset, boolean large, String kind)
     {
         int headerPrefix = 1 + (large ? 4 : 1);
-        checkFromIndexSize(offset, headerPrefix, endOffset);
+        checkEncodedRange(offset, headerPrefix, endOffset);
         int count = large ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
         if (count < 0) {
-            throw new IllegalStateException("Corrupt " + kind + " count: " + count);
+            throw new IllegalArgumentException("Corrupt " + kind + " count: " + count);
         }
         return count;
     }
@@ -196,7 +196,7 @@ public final class VariantDecoder
     {
         long valuesStartLong = (long) offset + headerPrefix + (count + 1L) * offsetSize;
         if (valuesStartLong > endOffset) {
-            throw new IndexOutOfBoundsException("Array header end %d exceeds value end %d".formatted(valuesStartLong, endOffset));
+            throw new IllegalArgumentException("Array header end %d exceeds value end %d".formatted(valuesStartLong, endOffset));
         }
         return (int) valuesStartLong;
     }
@@ -206,7 +206,7 @@ public final class VariantDecoder
         long offsetsStartLong = (long) offset + headerPrefix + (long) count * idSize;
         long valuesStartLong = offsetsStartLong + (count + 1L) * offsetSize;
         if (valuesStartLong > endOffset) {
-            throw new IndexOutOfBoundsException("Object header end %d exceeds value end %d".formatted(valuesStartLong, endOffset));
+            throw new IllegalArgumentException("Object header end %d exceeds value end %d".formatted(valuesStartLong, endOffset));
         }
         return (int) valuesStartLong;
     }
@@ -214,18 +214,18 @@ public final class VariantDecoder
     private static int checkContainerTotalValuesSize(Slice data, int offsetsStart, int valuesStart, int endOffset, int count, int offsetSize)
     {
         int totalValuesSize = readOffset(data, offsetsStart + count * offsetSize, offsetSize);
-        checkFromIndexSize(valuesStart, totalValuesSize, endOffset);
+        checkEncodedRange(valuesStart, totalValuesSize, endOffset);
         return totalValuesSize;
     }
 
     static int checkElementOffset(int valuesStart, int relativeOffset, int endOffset, String kind)
     {
         if (relativeOffset < 0) {
-            throw new IllegalStateException("Corrupt " + kind + " offset: " + relativeOffset);
+            throw new IllegalArgumentException("Corrupt " + kind + " offset: " + relativeOffset);
         }
         long elementStart = (long) valuesStart + relativeOffset;
         if (elementStart >= endOffset) {
-            throw new IndexOutOfBoundsException("Corrupt %s offset %d is not before value end %d".formatted(kind, elementStart, endOffset));
+            throw new IllegalArgumentException("Corrupt %s offset %d is not before value end %d".formatted(kind, elementStart, endOffset));
         }
         return (int) elementStart;
     }
@@ -303,7 +303,7 @@ public final class VariantDecoder
                 () -> "Expected DECIMAL primitive but got %s".formatted(typeName(header)));
 
         int scale = data.getByte(offset + 1);
-        checkState(scale >= 0 && scale <= 38, () -> "Corrupt DECIMAL scale: %s".formatted(scale));
+        checkArgument(scale >= 0 && scale <= 38, () -> "Corrupt DECIMAL scale: %s".formatted(scale));
 
         return switch (primitiveType) {
             case DECIMAL4 -> BigDecimal.valueOf(data.getInt(offset + 2), scale);
@@ -429,6 +429,7 @@ public final class VariantDecoder
     /// Returns the starting byte offset in {@code data} of the UTF-8 string bytes for the string value at {@code offset}.
     ///
     /// @throws IllegalStateException if the value at {@code offset} is not a string
+    /// @throws IllegalArgumentException if the encoded string header does not fit in {@code data}
     public static int getStringOffset(Slice data, int offset)
     {
         byte header = data.getByte(offset);
@@ -437,26 +438,27 @@ public final class VariantDecoder
         }
 
         verifyPrimitiveType(header, STRING);
-        checkFromIndexSize(offset, 5, data.length());
+        checkEncodedRange(offset, 5, data.length());
         return offset + 5;
     }
 
     /// Returns the UTF-8 byte length of the string value at {@code offset}, validating that the string bytes fit in {@code data}.
     ///
     /// @throws IllegalStateException if the value at {@code offset} is not a string
-    /// @throws IndexOutOfBoundsException if the encoded string bytes do not fit in {@code data}
+    /// @throws IllegalArgumentException if the encoded string bytes do not fit in {@code data}
     public static int getStringLength(Slice data, int offset)
     {
         byte header = data.getByte(offset);
         if (getBasicType(header) == SHORT_STRING) {
             int length = shortStringLength(header);
-            checkFromIndexSize(offset + 1, length, data.length());
+            checkEncodedRange(offset + 1, length, data.length());
             return length;
         }
 
         verifyPrimitiveType(header, STRING);
+        checkEncodedRange(offset, 5, data.length());
         int length = data.getInt(offset + 1);
-        checkFromIndexSize(offset + 5, length, data.length());
+        checkEncodedRange(offset + 5, length, data.length());
         return length;
     }
 
@@ -505,14 +507,13 @@ public final class VariantDecoder
     {
         byte header = data.getByte(offset);
         checkState(getBasicType(header) == ARRAY, () -> "Expected ARRAY but got " + getBasicType(header));
-        int count = arrayIsLarge(header) ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        checkState(count >= 0, () -> "Corrupt array count: " + count);
-        return count;
+        return checkContainerCount(data, offset, data.length(), arrayIsLarge(header), "array");
     }
 
     /// Returns the absolute starting byte offset in {@code data} of the array element at {@code index}.
     ///
     /// @throws IndexOutOfBoundsException if {@code index} is out of range
+    /// @throws IllegalArgumentException if the encoded array is malformed or truncated
     public static int getArrayElementOffset(Slice data, int offset, int index)
     {
         return decodeArray(data, offset).elementOffset(index);
@@ -524,6 +525,9 @@ public final class VariantDecoder
         checkIndex(index, layout.count());
         int start = layout.elementStart(index);
         int end = layout.elementEnd(index);
+        if (end <= start) {
+            throw new IllegalArgumentException("Corrupt array element end offset %d is not after element offset %d".formatted(end, start));
+        }
         return data.slice(start, end - start);
     }
 
@@ -531,14 +535,13 @@ public final class VariantDecoder
     {
         byte header = data.getByte(offset);
         checkState(getBasicType(header) == OBJECT, () -> "Expected OBJECT but got " + getBasicType(header));
-        int count = objectIsLarge(header) ? data.getInt(offset + 1) : (data.getByte(offset + 1) & 0xFF);
-        checkState(count >= 0, () -> "Corrupt object field count: " + count);
-        return count;
+        return checkContainerCount(data, offset, data.length(), objectIsLarge(header), "object field");
     }
 
     /// Returns the starting byte offset in {@code data} of the object field with {@code fieldId}, or -1 if absent.
     ///
-    /// @throws IllegalArgumentException if {@code fieldId} is out of range for {@code metadata}
+    /// @throws IllegalArgumentException if {@code fieldId} is out of range for {@code metadata},
+    ///         or if the encoded object is malformed or truncated
     public static int getObjectFieldOffset(Metadata metadata, Slice data, int offset, int fieldId)
     {
         byte header = data.getByte(offset);
@@ -548,6 +551,8 @@ public final class VariantDecoder
     }
 
     /// Returns the starting byte offset in {@code data} of the object field named {@code fieldName}, or -1 if absent.
+    ///
+    /// @throws IllegalArgumentException if the encoded object is malformed or truncated
     public static int getObjectFieldOffset(Metadata metadata, Slice data, int offset, Slice fieldName)
     {
         byte header = data.getByte(offset);
@@ -557,10 +562,10 @@ public final class VariantDecoder
 
     private static int getObjectFieldOffset(Metadata metadata, Slice data, int offset, byte header, int fieldId, Slice fieldName)
     {
-        if (checkContainerCount(data, offset, data.length(), objectIsLarge(header), "object field") == 0) {
+        ObjectHeader object = decodeObjectHeader(data, offset, header);
+        if (object.count() == 0) {
             return -1;
         }
-        ObjectHeader object = decodeObjectHeader(data, offset, header);
         int fieldIndex = fieldId >= 0
                 ? findFieldIndex(fieldId, metadata, data, object.count(), object.idsStart(), object.idSize())
                 : findFieldIndex(fieldName, metadata, data, object.count(), object.idsStart(), object.idSize());
@@ -591,6 +596,9 @@ public final class VariantDecoder
         verifyPrimitiveType(data.getByte(offset), expected);
     }
 
+    /// Decodes the header of the object at {@code offset}, validating that it fits within {@code data}.
+    ///
+    /// @throws IllegalArgumentException if the encoded object header is malformed or truncated
     public static ObjectHeader decodeObjectHeader(Slice data, int offset)
     {
         byte header = data.getByte(offset);
@@ -612,6 +620,9 @@ public final class VariantDecoder
         return new ObjectHeader(data, count, idSize, offsetSize, idsStart, offsetsStart, valuesStart);
     }
 
+    /// Decodes the layout of the array at {@code offset}, validating that its header fits within {@code data}.
+    ///
+    /// @throws IllegalArgumentException if the encoded array header is malformed or truncated
     public static ArrayLayout decodeArray(Slice data, int offset)
     {
         byte header = data.getByte(offset);
@@ -634,6 +645,10 @@ public final class VariantDecoder
             return readOffset(data, idsStart + position * idSize, idSize);
         }
 
+        /// Returns the absolute starting byte offset in {@code data} of the field value at {@code position}.
+        ///
+        /// @throws IndexOutOfBoundsException if {@code position} is out of range
+        /// @throws IllegalArgumentException if the encoded field offset is malformed
         public int valueOffset(int position)
         {
             checkIndex(position, count);
@@ -647,6 +662,9 @@ public final class VariantDecoder
         }
     }
 
+    /// Decodes the layout of the value at {@code offset}; containers are validated against {@code data}.
+    ///
+    /// @throws IllegalArgumentException if the encoded array or object header is malformed or truncated
     public static VariantLayout decode(Slice data, int offset)
     {
         byte header = data.getByte(offset);
@@ -717,11 +735,11 @@ public final class VariantDecoder
         int elementEnd(int index)
         {
             int relativeOffset = readOffset(data, offsetsStart + (index + 1) * offsetSize, offsetSize);
-            checkState(relativeOffset >= 0, () -> "Corrupt array element end offset: " + relativeOffset);
+            checkArgument(relativeOffset >= 0, () -> "Corrupt array element end offset: " + relativeOffset);
             long end = (long) valuesStart + relativeOffset;
             int valuesEnd = valuesStart + totalValuesSize();
             if (end > valuesEnd) {
-                throw new IndexOutOfBoundsException("Corrupt array element end offset %d exceeds value end %d".formatted(end, valuesEnd));
+                throw new IllegalArgumentException("Corrupt array element end offset %d exceeds value end %d".formatted(end, valuesEnd));
             }
             return (int) end;
         }
@@ -781,7 +799,7 @@ public final class VariantDecoder
                 int start = (int) (pair >>> Integer.SIZE);
                 int originalIndex = (int) pair;
                 if (start == nextOffset) {
-                    throw new IllegalStateException("Corrupt object field offset %d is shared by more than one field".formatted(start));
+                    throw new IllegalArgumentException("Corrupt object field offset %d is shared by more than one field".formatted(start));
                 }
                 valueLengths[originalIndex] = nextOffset - start;
                 nextOffset = start;

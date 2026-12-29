@@ -736,15 +736,15 @@ class TestVariantBlock
                 hugeObject)) {
             PrimitiveNode truncatedNode = new PrimitiveNode(Optional.of(RunLengthEncodedBlock.create(VARBINARY, truncatedValue, 1)), createIntsBlock((Integer) null));
             VariantBlock objectBlock = shreddedRow(metadata, objectSchema, new ObjectNode(1, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {truncatedNode, sibling}));
-            assertOutOfBounds(() -> objectBlock.getVariant(0));
-            assertOutOfBounds(objectBlock::getValues);
-            assertOutOfBounds(() -> objectBlock.getShreddedObjectField(0, a));
+            assertMalformed(() -> objectBlock.getVariant(0));
+            assertMalformed(objectBlock::getValues);
+            assertMalformed(() -> objectBlock.getShreddedObjectField(0, a));
             assertThat(objectBlock.getShreddedObjectField(0, b)).contains(Variant.ofInt(7));
             // The value is only checked when it is read
             assertThat(objectBlock.getShreddedObjectFieldBlock(0).isNull(0)).isFalse();
 
             VariantBlock arrayBlock = shreddedRow(metadata, new ArraySchema(integerSchema, true), new ArrayNode(1, Optional.empty(), Optional.empty(), new int[] {0, 1}, truncatedNode));
-            assertOutOfBounds(() -> arrayBlock.getVariant(0));
+            assertMalformed(() -> arrayBlock.getVariant(0));
         }
 
         // The residual object {"a": <short string of 6 bytes>, "c": "y"}, where the value of "a" has only one byte
@@ -776,8 +776,8 @@ class TestVariantBlock
                 (byte) '!');
         for (Slice truncatedResidual : List.of(truncatedObject, truncatedEmptyObject, objectTruncatedValues, hugeObject, residualTruncatedField, residualTruncatedLastField)) {
             VariantBlock objectBlock = shreddedRow(metadata, onlyB, new ObjectNode(1, Optional.of(RunLengthEncodedBlock.create(VARBINARY, truncatedResidual, 1)), Optional.empty(), new ShreddedVariantNode[] {sibling}));
-            assertOutOfBounds(() -> objectBlock.getVariant(0));
-            assertOutOfBounds(() -> objectBlock.getShreddedObjectField(0, a));
+            assertMalformed(() -> objectBlock.getVariant(0));
+            assertMalformed(() -> objectBlock.getShreddedObjectField(0, a));
         }
 
         // Bytes after a complete value are ignored
@@ -791,9 +791,9 @@ class TestVariantBlock
         return VariantBlock.createShredded(1, RunLengthEncodedBlock.create(VARBINARY, metadata, 1), schema, root, Optional.empty());
     }
 
-    private static void assertOutOfBounds(ThrowingCallable read)
+    private static void assertMalformed(ThrowingCallable read)
     {
-        assertThatThrownBy(read).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThatThrownBy(read).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
