@@ -86,6 +86,8 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.SystemSessionProperties.isPredicatePushdownUseTableProperties;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
@@ -103,6 +105,7 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.planner.EqualityInference.extractDistinguishingSymbols;
 import static io.trino.sql.planner.EqualityInference.isInferenceCandidate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
@@ -1418,9 +1421,23 @@ public class PredicatePushDown
 
             Set<Symbol> groupingKeys = ImmutableSet.copyOf(node.getGroupingKeys());
 
+            // 0.0 and -0.0 share a group, so a conjunct that tells them apart, as 1 / k does,
+            // must see the key of the group rather than the key of each input row.
+            // Other types whose equal values differ are left as they were.
+            Predicate<Expression> isPushable = conjunct -> extractDistinguishingSymbols(conjunct).stream()
+                    .filter(groupingKeys::contains)
+                    .noneMatch(symbol -> symbol.type().equals(DOUBLE) || symbol.type().equals(REAL));
+
             // Add the equality predicates back in
             EqualityInference.EqualityPartition equalityPartition = equalityInference.generateEqualitiesPartitionedBy(groupingKeys);
-            pushdownConjuncts.addAll(equalityPartition.scopeEqualities());
+            for (Expression equality : equalityPartition.scopeEqualities()) {
+                if (isPushable.test(equality)) {
+                    pushdownConjuncts.add(equality);
+                }
+                else {
+                    postAggregationConjuncts.add(equality);
+                }
+            }
             postAggregationConjuncts.addAll(equalityPartition.scopeComplementEqualities());
             postAggregationConjuncts.addAll(equalityPartition.scopeStraddlingEqualities());
 
@@ -1435,7 +1452,7 @@ public class PredicatePushDown
                 }
                 else {
                     Expression rewrittenConjunct = equalityInference.rewrite(conjunct, groupingKeys);
-                    if (rewrittenConjunct != null) {
+                    if (rewrittenConjunct != null && isPushable.test(rewrittenConjunct)) {
                         pushdownConjuncts.add(rewrittenConjunct);
                     }
                     else {
