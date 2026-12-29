@@ -410,7 +410,7 @@ public class RowType
 
         List<MethodHandle> fieldWriteFlatMethods = fields.stream()
                 .map(Field::getType)
-                .map(type -> typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, BLOCK_POSITION)))
+                .map(type -> typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, BLOCK_POSITION_NOT_NULL)))
                 .toList();
         MethodHandle writeFlat = insertArguments(WRITE_FLAT, 0, this, fieldWriteFlatMethods);
 

@@ -1434,6 +1434,13 @@ public class TestMapOperators
     }
 
     @Test
+    public void testArrayAggOfTDigestValues()
+    {
+        assertThat(assertions.query("SELECT value_at_quantile(array_agg(m)[1]['a'], 0.5) FROM (SELECT MAP(ARRAY['a'], ARRAY[tdigest_agg(DOUBLE '1')]) m)"))
+                .matches("VALUES DOUBLE '1'");
+    }
+
+    @Test
     public void testMapConcat()
     {
         assertThat(assertions.function("map_concat", "map(ARRAY[TRUE], ARRAY[1])", "map(CAST(ARRAY[] AS ARRAY(BOOLEAN)), CAST(ARRAY[] AS ARRAY(INTEGER)))"))
