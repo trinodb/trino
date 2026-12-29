@@ -59,4 +59,25 @@ record QueryResultsResponse(
         requireNonNull(queryResults, "queryResults is null");
         requireNonNull(queryDataEncoding, "queryDataEncoding is null");
     }
+
+    public QueryResultsResponse withQueryResults(QueryResults queryResults)
+    {
+        return new QueryResultsResponse(
+                setCatalog,
+                setSchema,
+                setPath,
+                setAuthorizationUser,
+                resetAuthorizationUser,
+                setOriginalRoles,
+                setSessionProperties,
+                resetSessionProperties,
+                setRoles,
+                addedPreparedStatements,
+                deallocatedPreparedStatements,
+                startedTransactionId,
+                clearTransactionId,
+                protocolHeaders,
+                queryResults,
+                queryDataEncoding);
+    }
 }

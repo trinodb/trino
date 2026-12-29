@@ -20,6 +20,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Streams;
 import io.airlift.http.client.HeaderName;
 import io.airlift.http.client.HttpClient;
+import io.airlift.http.client.HttpClient.HttpResponseFuture;
 import io.airlift.http.client.HttpUriBuilder;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.StatusResponseHandler.StatusResponse;
@@ -28,6 +29,7 @@ import io.trino.client.QueryError;
 import io.trino.client.QueryResults;
 import io.trino.client.ResultRowsDecoder;
 import io.trino.client.TrinoJsonCodec;
+import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.plugin.memory.MemoryPlugin;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.server.BasicQueryInfo;
@@ -41,6 +43,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.net.URI;
@@ -57,6 +60,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.getStackTraceAsString;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HeaderNames.LOCATION;
 import static io.airlift.http.client.HeaderNames.X_FORWARDED_HOST;
@@ -74,15 +78,21 @@ import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY;
 import static io.trino.client.ClientCapabilities.PATH;
 import static io.trino.client.ClientCapabilities.SESSION_AUTHORIZATION;
 import static io.trino.client.ProtocolHeaders.TRINO_HEADERS;
+import static io.trino.execution.QueryState.RUNNING;
 import static io.trino.server.TrinoJsonResponseHandler.createFullTrinoJsonResponseHandler;
 import static io.trino.spi.StandardErrorCode.INCOMPATIBLE_CLIENT;
+import static io.trino.spi.StandardErrorCode.TRANSACTION_ALREADY_ABORTED;
+import static io.trino.spi.StandardErrorCode.USER_CANCELED;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
+import static jakarta.ws.rs.core.Response.Status.BAD_REQUEST;
 import static jakarta.ws.rs.core.Response.Status.OK;
 import static jakarta.ws.rs.core.Response.Status.SEE_OTHER;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -106,10 +116,19 @@ public class TestServer
                 .setProperties(ImmutableMap.of("http-server.process-forwarded", "true"))
                 .build();
 
+        server.installPlugin(new BlackHolePlugin());
         server.installPlugin(new MemoryPlugin());
         server.installPlugin(new TpchPlugin());
+        server.createCatalog("blackhole", "blackhole");
         server.createCatalog("memory", "memory");
         server.createCatalog("tpch", "tpch");
+
+        try (TestingTrinoClient trinoClient = new TestingTrinoClient(server, testSessionBuilder().build())) {
+            trinoClient.execute("CREATE TABLE blackhole.default.slow (key bigint) WITH (split_count = 1, pages_per_split = 1, rows_per_page = 1, page_processing_delay = '3s')");
+            trinoClient.execute("CREATE TABLE blackhole.default.endless (key bigint) WITH (split_count = 1, pages_per_split = 1, rows_per_page = 1, page_processing_delay = '1h')");
+            // the first run of a query on a fresh server can take most of a wait for results
+            trinoClient.execute("SHOW CATALOGS");
+        }
 
         client = new JettyHttpClient();
     }
@@ -169,7 +188,7 @@ public class TestServer
 
         assertThat(last.getColumns()).hasSize(1);
         assertThat(getOnlyElement(last.getColumns()).getName()).isEqualTo("Catalog");
-        assertThat(getOnlyElement(last.getColumns()).getType()).isEqualTo("varchar(6)");
+        assertThat(getOnlyElement(last.getColumns()).getType()).isEqualTo("varchar(9)");
         assertThat(last.getStats().getState()).isEqualTo("FINISHED");
 
         assertThat(data).isPresent();
@@ -177,7 +196,7 @@ public class TestServer
         QueryResults results = data.orElseThrow();
 
         try (ResultRowsDecoder decoder = new ResultRowsDecoder()) {
-            assertThat(decoder.toRows(results)).containsOnly(ImmutableList.of("memory"), ImmutableList.of("system"), ImmutableList.of("tpch"));
+            assertThat(decoder.toRows(results)).containsOnly(ImmutableList.of("blackhole"), ImmutableList.of("memory"), ImmutableList.of("system"), ImmutableList.of("tpch"));
         }
     }
 
@@ -235,7 +254,7 @@ public class TestServer
         assertThat(queryInfo.getSession().getPreparedStatements()).isEqualTo(ImmutableMap.of("foo", "select * from bar"));
 
         List<List<Object>> rows = data.build();
-        assertThat(rows).isEqualTo(ImmutableList.of(ImmutableList.of("memory"), ImmutableList.of("system"), ImmutableList.of("tpch")));
+        assertThat(rows).isEqualTo(ImmutableList.of(ImmutableList.of("blackhole"), ImmutableList.of("memory"), ImmutableList.of("system"), ImmutableList.of("tpch")));
     }
 
     @Test
@@ -421,6 +440,145 @@ public class TestServer
         assertThat(queryResults)
                 .extracting(QueryResults::getInfoUri)
                 .containsOnly(URI.create(server.getBaseUrl() + "/ui#/queries/" + queryResults.getFirst().getId()));
+    }
+
+    @Test
+    public void testWaitForResults()
+            throws Exception
+    {
+        // the request that submits a short query answers with all of its rows and its final state
+        QueryResults results = postQueryWaitingForResults("show catalogs", "1s", request -> request).collect(onlyElement()).value();
+        assertThat(results.getNextUri()).isNull();
+        assertThat(results.getStats().getState()).isEqualTo("FINISHED");
+        assertThat(getOnlyElement(results.getColumns()).getName()).isEqualTo("Catalog");
+        assertThat(rows(ImmutableList.of(results))).containsOnly(ImmutableList.of("blackhole"), ImmutableList.of("memory"), ImmutableList.of("system"), ImmutableList.of("tpch"));
+
+        // and with the error of a query that fails
+        for (String failingQuery : ImmutableList.of("SELECT query that fails parsing", "SELECT 1 / 0")) {
+            results = postQueryWaitingForResults(failingQuery, "1s", request -> request).collect(onlyElement()).value();
+            assertThat(results.getNextUri()).isNull();
+            assertThat(results.getStats().getState()).isEqualTo("FAILED");
+            assertThat(results.getError()).isNotNull();
+        }
+
+        // and with the session changes the query makes
+        TrinoJsonResponse<QueryResults> response = postQueryWaitingForResults("START TRANSACTION", "1s", request -> request
+                .setHeader(HeaderName.of(TRINO_HEADERS.requestTransactionId()), "none")).collect(onlyElement());
+        String transactionId = response.getHeader(HeaderName.of(TRINO_HEADERS.responseStartedTransactionId()));
+        assertThat(transactionId).isNotNull();
+        response = postQueryWaitingForResults("SET SESSION query_max_memory = '1GB'", "1s", request -> request).collect(onlyElement());
+        assertThat(response.getHeader(HeaderName.of(TRINO_HEADERS.responseSetSession()))).isEqualTo(QUERY_MAX_MEMORY + "=1GB");
+
+        // even when the query fails as it starts, such as the commit of a transaction that a failed query aborted
+        results = postQuery(request -> request
+                .setBodyGenerator(createStaticBodyGenerator("SELECT 1 / 0", UTF_8))
+                .setHeader(HeaderName.of(TRINO_HEADERS.requestTransactionId()), transactionId))
+                .map(TrinoJsonResponse::value)
+                .collect(last());
+        assertThat(results.getStats().getState()).isEqualTo("FAILED");
+        response = postQueryWaitingForResults("COMMIT", "1s", request -> request
+                .setHeader(HeaderName.of(TRINO_HEADERS.requestTransactionId()), transactionId)).collect(onlyElement());
+        assertThat(response.value().getError().getErrorName()).isEqualTo(TRANSACTION_ALREADY_ABORTED.name());
+        assertThat(response.getHeader(HeaderName.of(TRINO_HEADERS.responseClearTransactionId()))).isEqualTo("true");
+
+        // a query with more rows than one response holds answers with its first rows and a next URI to the rest
+        List<QueryResults> queryResults = postQueryWaitingForResults("SELECT orderkey, linenumber, comment FROM tpch.tiny.lineitem", "1s", request -> request)
+                .map(TrinoJsonResponse::value)
+                .collect(toImmutableList());
+        QueryResults first = queryResults.getFirst();
+        assertThat(first.getStats().getState()).isNotEqualTo("QUEUED");
+        assertThat(rows(ImmutableList.of(first))).isNotEmpty();
+        assertThat(first.getNextUri()).isNotNull();
+        List<List<Object>> rows = rows(queryResults);
+        assertThat(rows).hasSize(60175);
+        assertThat(rows.stream().map(row -> row.subList(0, 2)).distinct()).hasSize(60175);
+
+        StatusResponse invalidWait = client.execute(
+                preparePost()
+                        .setUri(uriFor("/v1/statement"))
+                        .setHeader(HeaderName.of(TRINO_HEADERS.requestUser()), "user")
+                        .setHeader(HeaderName.of(TRINO_HEADERS.requestWaitForResults()), "soon")
+                        .setBodyGenerator(createStaticBodyGenerator("SELECT 1", UTF_8))
+                        .build(),
+                createStatusResponseHandler());
+        assertThat(invalidWait.getStatusCode()).isEqualTo(BAD_REQUEST.getStatusCode());
+    }
+
+    @Test
+    public void testWaitForResultsTimeout()
+            throws Exception
+    {
+        // a query still running when the wait runs out answers with its progress and a next URI to follow
+        List<QueryResults> queryResults = postQueryWaitingForResults("SELECT count(*) FROM blackhole.default.slow", "1s", request -> request)
+                .map(TrinoJsonResponse::value)
+                .collect(toImmutableList());
+        QueryResults first = queryResults.getFirst();
+        assertThat(first.getStats().getState()).isNotEqualTo("QUEUED");
+        assertThat(first.getNextUri().getPath()).startsWith("/v1/statement/executing/");
+        assertThat(queryResults.getLast().getStats().getState()).isEqualTo("FINISHED");
+        assertThat(rows(queryResults)).containsExactly(ImmutableList.of(1L));
+    }
+
+    @Test
+    @Timeout(60)
+    public void testWaitForResultsCanceled()
+            throws Exception
+    {
+        String query = "SELECT count(*) FROM blackhole.default.endless";
+        HttpResponseFuture<TrinoJsonResponse<QueryResults>> response = client.executeAsync(
+                preparePost()
+                        .setUri(uriFor("/v1/statement"))
+                        .setHeader(HeaderName.of(TRINO_HEADERS.requestUser()), "user")
+                        .setHeader(HeaderName.of(TRINO_HEADERS.requestWaitForResults()), "1s")
+                        .setBodyGenerator(createStaticBodyGenerator(query, UTF_8))
+                        .build(),
+                createFullTrinoJsonResponseHandler(QUERY_RESULTS_CODEC));
+        try {
+            // a query canceled while the request that submitted it waits answers with the cancellation
+            long deadline = System.nanoTime() + SECONDS.toNanos(10);
+            Optional<BasicQueryInfo> running = Optional.empty();
+            while (running.isEmpty()) {
+                // the query starts running well within the wait
+                assertThat(response).isNotDone();
+                assertThat(System.nanoTime() - deadline).isNegative();
+                MILLISECONDS.sleep(10);
+                running = server.getQueryManager().getQueries().stream()
+                        .filter(queryInfo -> queryInfo.getQuery().equals(query) && queryInfo.getState() == RUNNING)
+                        .findFirst();
+            }
+            assertThat(response).isNotDone();
+            server.getQueryManager().cancelQuery(running.get().getQueryId());
+
+            TrinoJsonResponse<QueryResults> canceled = response.get(10, SECONDS);
+            assertThat(canceled.statusCode()).isEqualTo(OK.getStatusCode());
+            assertThat(canceled.value().getNextUri()).isNull();
+            assertThat(canceled.value().getStats().getState()).isEqualTo("FAILED");
+            assertThat(canceled.value().getError().getErrorName()).isEqualTo(USER_CANCELED.name());
+            // only the response of the executing query reports its stages
+            assertThat(canceled.value().getStats().getRootStage()).isNotNull();
+        }
+        finally {
+            response.cancel(true);
+        }
+    }
+
+    private Stream<TrinoJsonResponse<QueryResults>> postQueryWaitingForResults(@Language("SQL") String query, String wait, Function<Request.Builder, Request.Builder> requestConfigurer)
+    {
+        return postQuery(request -> requestConfigurer.apply(request
+                .setBodyGenerator(createStaticBodyGenerator(query, UTF_8))
+                .setHeader(HeaderName.of(TRINO_HEADERS.requestWaitForResults()), wait)));
+    }
+
+    private static List<List<Object>> rows(List<QueryResults> queryResults)
+            throws Exception
+    {
+        ImmutableList.Builder<List<Object>> rows = ImmutableList.builder();
+        try (ResultRowsDecoder decoder = new ResultRowsDecoder()) {
+            for (QueryResults results : queryResults) {
+                rows.addAll(decoder.toRows(results));
+            }
+        }
+        return rows.build();
     }
 
     private Stream<TrinoJsonResponse<QueryResults>> postQuery(Function<Request.Builder, Request.Builder> requestConfigurer)

@@ -108,6 +108,7 @@ import static io.trino.util.Failures.toFailure;
 import static io.trino.util.MoreLists.mappedCopy;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 @ThreadSafe
 class Query
@@ -335,6 +336,93 @@ class Query
         }
         // when state changes, fetch the next result
         return Futures.transform(futureStateChange, _ -> getNextResult(token, externalUriInfo), resultsProcessorExecutor);
+    }
+
+    /**
+     * Waits up to the given time for the query to finish, so a short query is answered by a single response
+     * that holds all of its rows and its final state. The response has a next URI whenever the client must
+     * fetch more data, or the wait ran out before the query finished.
+     */
+    public ListenableFuture<QueryResultsResponse> waitForCompletedResults(ExternalUriInfo externalUriInfo, Duration wait)
+    {
+        long deadline = System.nanoTime() + wait.roundTo(NANOSECONDS);
+        // Once the query is finishing, the exchange has pulled all the output, so one response can drain it
+        ListenableFuture<Void> finishing = Futures.catching(queryFinishingFuture(), NoSuchElementException.class, _ -> null, directExecutor());
+        if (!finishing.isDone()) {
+            finishing = addTimeout(finishing, () -> null, wait, timeoutExecutor);
+        }
+        return Futures.transformAsync(
+                finishing,
+                _ -> Futures.transformAsync(
+                        waitForResults(0, externalUriInfo, remainingWait(deadline)),
+                        response -> continueUntilCompleted(0, response, externalUriInfo, deadline),
+                        directExecutor()),
+                directExecutor());
+    }
+
+    private ListenableFuture<Void> queryFinishingFuture()
+    {
+        try {
+            return queryFinishingFuture(queryManager.getQueryState(queryId));
+        }
+        catch (NoSuchElementException e) {
+            return immediateVoidFuture();
+        }
+    }
+
+    private ListenableFuture<Void> queryFinishingFuture(QueryState currentState)
+    {
+        if (currentState == FINISHING || currentState.isDone()) {
+            return immediateVoidFuture();
+        }
+        return Futures.transformAsync(queryManager.getStateChange(queryId, currentState), this::queryFinishingFuture, directExecutor());
+    }
+
+    private ListenableFuture<QueryResultsResponse> continueUntilCompleted(long token, QueryResultsResponse response, ExternalUriInfo externalUriInfo, long deadline)
+    {
+        QueryResults results = response.queryResults();
+        Duration remainingWait = remainingWait(deadline);
+        // Moving past results with rows is only safe once they hold all the output, because the
+        // following results have no rows and can carry these rows in their place
+        if (results.getNextUri() == null || remainingWait.roundTo(NANOSECONDS) == 0 || (hasRows(results) && !resultsConsumed)) {
+            return immediateFuture(response);
+        }
+        long nextToken = token + 1;
+        return Futures.transformAsync(
+                waitForResults(nextToken, externalUriInfo, remainingWait),
+                nextResponse -> continueUntilCompleted(nextToken, withRowsOf(results, nextResponse), externalUriInfo, deadline),
+                directExecutor());
+    }
+
+    private static Duration remainingWait(long deadline)
+    {
+        return new Duration(Math.max(deadline - System.nanoTime(), 0), NANOSECONDS);
+    }
+
+    private static QueryResultsResponse withRowsOf(QueryResults previous, QueryResultsResponse response)
+    {
+        if (!hasRows(previous)) {
+            return response;
+        }
+        QueryResults results = response.queryResults();
+        verify(!hasRows(results), "Results after the final rows have rows");
+        return response.withQueryResults(new QueryResults(
+                results.getId(),
+                results.getInfoUri(),
+                results.getPartialCancelUri(),
+                results.getNextUri(),
+                previous.getColumns(),
+                previous.getData(),
+                results.getStats(),
+                results.getError(),
+                results.getWarnings(),
+                results.getUpdateType(),
+                results.getUpdateCount()));
+    }
+
+    private static boolean hasRows(QueryResults results)
+    {
+        return results.getData() != null && !results.getData().isNull();
     }
 
     public void markResultsConsumedIfReady()

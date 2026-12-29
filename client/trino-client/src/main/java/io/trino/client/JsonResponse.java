@@ -38,16 +38,18 @@ public final class JsonResponse<T>
 
     private final int statusCode;
     private final Headers headers;
+    private final boolean followUp;
     @Nullable
     private final String responseBody;
     private final boolean hasValue;
     private final T value;
     private final IllegalArgumentException exception;
 
-    private JsonResponse(int statusCode, Headers headers, String responseBody)
+    private JsonResponse(int statusCode, Headers headers, boolean followUp, String responseBody)
     {
         this.statusCode = statusCode;
         this.headers = requireNonNull(headers, "headers is null");
+        this.followUp = followUp;
         this.responseBody = requireNonNull(responseBody, "responseBody is null");
 
         this.hasValue = false;
@@ -55,10 +57,11 @@ public final class JsonResponse<T>
         this.exception = null;
     }
 
-    private JsonResponse(int statusCode, Headers headers, @Nullable String responseBody, @Nullable T value, @Nullable IllegalArgumentException exception)
+    private JsonResponse(int statusCode, Headers headers, boolean followUp, @Nullable String responseBody, @Nullable T value, @Nullable IllegalArgumentException exception)
     {
         this.statusCode = statusCode;
         this.headers = requireNonNull(headers, "headers is null");
+        this.followUp = followUp;
         this.responseBody = responseBody;
         this.value = value;
         this.exception = exception;
@@ -73,6 +76,15 @@ public final class JsonResponse<T>
     public Headers getHeaders()
     {
         return headers;
+    }
+
+    /**
+     * Whether the response answers a request the HTTP client sent in place of the original one,
+     * such as the request that follows a redirect.
+     */
+    public boolean isFollowUp()
+    {
+        return followUp;
     }
 
     public boolean hasValue()
@@ -119,12 +131,13 @@ public final class JsonResponse<T>
                 MaterializingInputStream stream = new MaterializingInputStream(responseBody.byteStream(), MATERIALIZED_BUFFER_SIZE);
                 try {
                     T value = codec.fromJson(stream);
-                    return new JsonResponse<>(response.code(), response.headers(), stream.getHeadString(responseBody.contentType().charset()), value, null);
+                    return new JsonResponse<>(response.code(), response.headers(), response.priorResponse() != null, stream.getHeadString(responseBody.contentType().charset()), value, null);
                 }
                 catch (JsonProcessingException e) {
                     return new JsonResponse<>(
                             response.code(),
                             response.headers(),
+                            response.priorResponse() != null,
                             stream.getHeadString(),
                             null,
                             new IllegalArgumentException(format("Unable to create %s from JSON response:\n[%s]", codec.getType(), stream.getHeadString()), e));
@@ -133,7 +146,7 @@ public final class JsonResponse<T>
                     stream.close();
                 }
             }
-            return new JsonResponse<>(response.code(), response.headers(), responseBody.string());
+            return new JsonResponse<>(response.code(), response.headers(), response.priorResponse() != null, responseBody.string());
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);

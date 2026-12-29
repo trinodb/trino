@@ -195,6 +195,16 @@ public class ExecutingStatementResource
         bindAsyncResponse(asyncResponse, response, responseExecutor);
     }
 
+    /**
+     * Answers the request that submitted a query with its results, once the query is dispatched to this
+     * coordinator. See {@link Query#waitForCompletedResults}.
+     */
+    public ListenableFuture<Response> waitForCompletedResults(QueryId queryId, Slug slug, ExternalUriInfo externalUriInfo, Duration wait)
+    {
+        Query query = getQuery(queryId, slug.makeSlug(EXECUTING_QUERY, 0), 0);
+        return Futures.transform(query.waitForCompletedResults(externalUriInfo, wait), this::toResponse, directExecutor());
+    }
+
     private Response toResponse(QueryResultsResponse resultsResponse)
     {
         ResponseBuilder response = Response.ok(resultsResponse.queryResults());
