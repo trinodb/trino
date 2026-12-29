@@ -24,6 +24,7 @@ import io.trino.parquet.writer.repdef.RepLevelWriterProvider;
 import io.trino.parquet.writer.repdef.RepLevelWriterProvider.RepetitionLevelWriter;
 import io.trino.parquet.writer.repdef.RepLevelWriterProviders;
 import io.trino.parquet.writer.valuewriter.ColumnDescriptorValuesWriter;
+import io.trino.parquet.writer.valuewriter.GeometryValueWriter;
 import io.trino.parquet.writer.valuewriter.PrimitiveValueWriter;
 import io.trino.plugin.base.io.ChunkedSliceOutput;
 import jakarta.annotation.Nullable;
@@ -237,6 +238,9 @@ public class PrimitiveColumnWriter
                 totalCompressedSize,
                 -1);
         columnMetaData.setStatistics(ParquetMetadataConverter.toParquetStatistics(columnStatistics, MAX_STATISTICS_LENGTH_IN_BYTES));
+        if (primitiveValueWriter instanceof GeometryValueWriter geometryValueWriter) {
+            columnMetaData.setGeospatial_statistics(geometryValueWriter.getGeospatialStatistics());
+        }
         ImmutableList.Builder<PageEncodingStats> pageEncodingStats = ImmutableList.builder();
         dataPagesWithEncoding.entrySet().stream()
                 .map(encodingAndCount -> new PageEncodingStats(PageType.DATA_PAGE, encodingAndCount.getKey(), encodingAndCount.getValue()))

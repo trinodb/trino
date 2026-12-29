@@ -19,6 +19,7 @@ import io.trino.plugin.base.util.JsonUtils;
 import io.trino.plugin.iceberg.IcebergPartitionColumn;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TypeManager;
+import jakarta.annotation.Nullable;
 import org.apache.iceberg.MetricsUtil;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
@@ -43,6 +44,7 @@ import java.util.Set;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.plugin.iceberg.IcebergTypes.isIcebergGeospatialType;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
 
 public final class SystemTableUtil
@@ -188,10 +190,10 @@ public final class SystemTableUtil
             }
 
             generator.writeName("lower_bound");
-            generator.writeRawValue(SingleValueParser.toJson(field.type(), columnMetrics.get(4, Object.class)));
+            writeBound(generator, field.type(), columnMetrics.get(4, Object.class));
 
             generator.writeName("upper_bound");
-            generator.writeRawValue(SingleValueParser.toJson(field.type(), columnMetrics.get(5, Object.class)));
+            writeBound(generator, field.type(), columnMetrics.get(5, Object.class));
 
             generator.writeEndObject();
         }
@@ -199,5 +201,15 @@ public final class SystemTableUtil
         generator.writeEndObject();
         generator.flush();
         return writer.toString();
+    }
+
+    private static void writeBound(JsonGenerator generator, Type type, @Nullable Object bound)
+    {
+        // Spatial bounds describe a bounding box, not a value of the column
+        if (isIcebergGeospatialType(type)) {
+            generator.writeNull();
+            return;
+        }
+        generator.writeRawValue(SingleValueParser.toJson(type, bound));
     }
 }

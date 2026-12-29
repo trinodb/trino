@@ -21,6 +21,7 @@ import io.trino.parquet.writer.valuewriter.BooleanValueWriter;
 import io.trino.parquet.writer.valuewriter.DoubleValueWriter;
 import io.trino.parquet.writer.valuewriter.FixedLenByteArrayLongDecimalValueWriter;
 import io.trino.parquet.writer.valuewriter.FixedLenByteArrayShortDecimalValueWriter;
+import io.trino.parquet.writer.valuewriter.GeometryValueWriter;
 import io.trino.parquet.writer.valuewriter.Int32ShortDecimalValueWriter;
 import io.trino.parquet.writer.valuewriter.Int96TimestampValueWriter;
 import io.trino.parquet.writer.valuewriter.IntegerValueWriter;
@@ -50,6 +51,7 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
+import org.apache.parquet.schema.LogicalTypeAnnotation.GeometryLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
@@ -165,6 +167,9 @@ final class ParquetWriters
         }
         if (REAL.equals(type)) {
             return new RealValueWriter(valuesWriter, parquetType);
+        }
+        if (type instanceof VarbinaryType && parquetType.getLogicalTypeAnnotation() instanceof GeometryLogicalTypeAnnotation) {
+            return new GeometryValueWriter(valuesWriter, parquetType);
         }
         if (type instanceof VarcharType || type instanceof CharType || type instanceof VarbinaryType) {
             // Binary writer is suitable also for char data, as UTF-8 encoding is used on both sides.

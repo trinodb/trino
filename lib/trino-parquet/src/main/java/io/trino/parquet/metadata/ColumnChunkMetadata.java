@@ -13,9 +13,11 @@
  */
 package io.trino.parquet.metadata;
 
+import jakarta.annotation.Nullable;
 import org.apache.parquet.column.Encoding;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.column.statistics.geospatial.GeospatialStatistics;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
 import org.apache.parquet.schema.PrimitiveType;
@@ -122,6 +124,9 @@ public abstract class ColumnChunkMetadata
     private long bloomFilterOffset = -1;
     private int bloomFilterLength = -1;
 
+    @Nullable
+    private GeospatialStatistics geospatialStatistics;
+
     protected ColumnChunkMetadata(EncodingStats encodingStats, ColumnChunkProperties columnChunkProperties)
     {
         this.encodingStats = encodingStats;
@@ -210,6 +215,22 @@ public abstract class ColumnChunkMetadata
     {
         decryptIfNeeded();
         return bloomFilterLength;
+    }
+
+    public void setGeospatialStatistics(@Nullable GeospatialStatistics geospatialStatistics)
+    {
+        this.geospatialStatistics = geospatialStatistics;
+    }
+
+    /**
+     * Geospatial statistics of a geometry or geography column, or null when the writer did not record them.
+     * The bounding box and the geometry types are each optional, independently of the other.
+     */
+    @Nullable
+    public GeospatialStatistics getGeospatialStatistics()
+    {
+        decryptIfNeeded();
+        return geospatialStatistics;
     }
 
     public Set<Encoding> getEncodings()

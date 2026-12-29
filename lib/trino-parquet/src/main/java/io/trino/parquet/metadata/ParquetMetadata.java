@@ -57,6 +57,7 @@ import java.util.Set;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.parquet.ParquetMetadataConverter.convertEncodingStats;
+import static io.trino.parquet.ParquetMetadataConverter.fromParquetGeospatialStatistics;
 import static io.trino.parquet.ParquetMetadataConverter.getEncoding;
 import static io.trino.parquet.ParquetMetadataConverter.getLogicalTypeAnnotation;
 import static io.trino.parquet.ParquetMetadataConverter.getPrimitive;
@@ -194,6 +195,7 @@ public class ParquetMetadata
                     if (metaData.isSetBloom_filter_length()) {
                         column.setBloomFilterLength(metaData.bloom_filter_length);
                     }
+                    column.setGeospatialStatistics(fromParquetGeospatialStatistics(metaData.geospatial_statistics));
                     if (rowGroup.isSetOrdinal()) {
                         column.setRowGroupOrdinal(rowGroup.getOrdinal());
                     }

@@ -121,7 +121,8 @@ public record IcebergStatistics(
                         }
                     }
                 }
-                else {
+                else if (trinoType.isOrderable()) {
+                    // Spatial bounds describe a bounding box and cannot form a range of column values
                     Object lowerBound = convertIcebergValueToTrino(
                             column.type(),
                             Conversions.fromByteBuffer(column.type(), Optional.ofNullable(dataFile.lowerBounds()).map(a -> a.get(id)).orElse(null)));

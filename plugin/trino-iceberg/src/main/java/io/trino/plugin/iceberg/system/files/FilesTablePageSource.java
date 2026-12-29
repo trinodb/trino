@@ -60,6 +60,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Streams.mapWithIndex;
 import static io.trino.plugin.iceberg.IcebergTypes.convertIcebergValueToTrino;
+import static io.trino.plugin.iceberg.IcebergTypes.isIcebergGeospatialType;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionFieldValues;
 import static io.trino.plugin.iceberg.IcebergUtil.primitiveFieldTypes;
 import static io.trino.plugin.iceberg.IcebergUtil.readerForManifest;
@@ -348,7 +349,8 @@ public final class FilesTablePageSource
             int fieldId = Integer.parseInt(fieldIdRowField.getName().orElseThrow());
             PrimitiveType icebergType = idToTypeMapping.get(fieldId);
             io.trino.spi.type.Type trinoType = fieldIdRowField.getType();
-            if (icebergType == null || !bounds.containsKey(fieldId)) {
+            // Spatial bounds describe a bounding box, not a value of the column
+            if (icebergType == null || !bounds.containsKey(fieldId) || isIcebergGeospatialType(icebergType)) {
                 fieldIdBlockBuilder.appendNull();
                 continue;
             }

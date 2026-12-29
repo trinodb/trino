@@ -17,6 +17,7 @@ package io.trino.plugin.iceberg.util;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
+import jakarta.annotation.Nullable;
 import org.apache.iceberg.FieldMetrics;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.MetricsConfig;
@@ -25,14 +26,18 @@ import org.apache.iceberg.MetricsModes.MetricsMode;
 import org.apache.iceberg.MetricsUtil;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.expressions.Literal;
-import org.apache.iceberg.mapping.NameMapping;
+import org.apache.iceberg.geospatial.GeospatialBound;
+import org.apache.iceberg.mapping.MappingUtil;
 import org.apache.iceberg.parquet.ParquetSchemaUtil;
 import org.apache.iceberg.types.Conversions;
 import org.apache.iceberg.types.Type;
 import org.apache.iceberg.types.Types;
+import org.apache.iceberg.types.Types.GeometryType;
 import org.apache.iceberg.util.BinaryUtil;
 import org.apache.iceberg.util.UnicodeUtil;
 import org.apache.parquet.column.statistics.Statistics;
+import org.apache.parquet.column.statistics.geospatial.BoundingBox;
+import org.apache.parquet.column.statistics.geospatial.GeospatialStatistics;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
@@ -51,12 +56,18 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.plugin.iceberg.IcebergTypes.isIcebergGeospatialType;
+import static java.lang.Double.NEGATIVE_INFINITY;
+import static java.lang.Double.POSITIVE_INFINITY;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 import static org.apache.iceberg.MetricsUtil.createNanValueCounts;
@@ -70,14 +81,22 @@ public final class ParquetUtil
     public static Metrics footerMetrics(ParquetMetadata metadata, Stream<FieldMetrics<?>> fieldMetrics, MetricsConfig metricsConfig)
             throws IOException
     {
-        return footerMetrics(metadata, fieldMetrics, metricsConfig, null);
+        // the file is written for the table, so its schema is the table schema
+        return footerMetrics(metadata, fieldMetrics, metricsConfig, Optional.empty());
     }
 
-    public static Metrics footerMetrics(
+    /// Returns the metrics of a file written elsewhere, whose columns are mapped to the fields of the table by name unless the file has field IDs
+    public static Metrics footerMetrics(ParquetMetadata metadata, Stream<FieldMetrics<?>> fieldMetrics, MetricsConfig metricsConfig, Schema tableSchema)
+            throws IOException
+    {
+        return footerMetrics(metadata, fieldMetrics, metricsConfig, Optional.of(tableSchema));
+    }
+
+    private static Metrics footerMetrics(
             ParquetMetadata metadata,
             Stream<FieldMetrics<?>> fieldMetrics,
             MetricsConfig metricsConfig,
-            NameMapping nameMapping)
+            Optional<Schema> tableSchema)
             throws IOException
     {
         requireNonNull(fieldMetrics, "fieldMetrics should not be null");
@@ -89,10 +108,14 @@ public final class ParquetUtil
         Map<Integer, Literal<?>> lowerBounds = new HashMap<>();
         Map<Integer, Literal<?>> upperBounds = new HashMap<>();
         Set<Integer> missingStats = new HashSet<>();
+        Map<Integer, SpatialBounds> spatialBounds = new HashMap<>();
+        Set<Integer> missingSpatialBounds = new HashSet<>();
 
         // ignore metrics for fields we failed to determine reliable IDs
-        MessageType parquetTypeWithIds = getParquetTypeWithIds(metadata, nameMapping);
+        MessageType parquetTypeWithIds = getParquetTypeWithIds(metadata, tableSchema);
         Schema fileSchema = ParquetSchemaUtil.convertAndPrune(parquetTypeWithIds);
+        // a file imported into the table may annotate a column differently from the type of its field, and the bounds must be of the field's type
+        Schema tableOrFileSchema = tableSchema.orElse(fileSchema);
 
         Map<Integer, FieldMetrics<?>> fieldMetricsMap = fieldMetrics.collect(toImmutableMap(FieldMetrics::id, identity()));
 
@@ -115,6 +138,13 @@ public final class ParquetUtil
                 }
                 increment(valueCounts, fieldId, column.getValueCount());
 
+                Type fileType = null;
+                Type tableOrFileType = null;
+                if (metricsMode != MetricsModes.Counts.get()) {
+                    fileType = structFieldType(column.getPath(), fileSchema);
+                    tableOrFileType = tableOrFileSchema.findType(fieldId);
+                }
+
                 Statistics stats = column.getStatistics();
                 if (stats != null && !stats.isEmpty()) {
                     increment(nullValueCounts, fieldId, stats.getNumNulls());
@@ -123,7 +153,7 @@ public final class ParquetUtil
                     // of the ones from Parquet
                     if (metricsMode != MetricsModes.Counts.get() && !fieldMetricsMap.containsKey(fieldId)) {
                         Types.NestedField field = fileSchema.findField(fieldId);
-                        if (field != null && stats.hasNonNullValue() && shouldStoreBounds(column, fileSchema)) {
+                        if (field != null && stats.hasNonNullValue() && shouldStoreBounds(column, fileType, tableOrFileType)) {
                             Literal<?> min = fromParquetPrimitive(field.type(), column.getPrimitiveType(), stats.genericGetMin());
                             updateMin(lowerBounds, fieldId, field.type(), min, metricsMode);
                             Literal<?> max = fromParquetPrimitive(field.type(), column.getPrimitiveType(), stats.genericGetMax());
@@ -133,6 +163,11 @@ public final class ParquetUtil
                 }
                 else {
                     missingStats.add(fieldId);
+                }
+
+                // TODO https://github.com/trinodb/trino/issues/30077 Store bounds for geography columns
+                if (tableOrFileType instanceof GeometryType && fileType instanceof GeometryType) {
+                    updateSpatialBounds(spatialBounds, missingSpatialBounds, fieldId, column);
                 }
             }
         }
@@ -146,14 +181,51 @@ public final class ParquetUtil
 
         updateFromFieldMetrics(fieldMetricsMap, metricsConfig, fileSchema, lowerBounds, upperBounds);
 
+        Map<Integer, ByteBuffer> lowerBoundBuffers = toBufferMap(fileSchema, lowerBounds);
+        Map<Integer, ByteBuffer> upperBoundBuffers = toBufferMap(fileSchema, upperBounds);
+        for (Entry<Integer, SpatialBounds> entry : spatialBounds.entrySet()) {
+            lowerBoundBuffers.put(entry.getKey(), entry.getValue().lowerBound());
+            upperBoundBuffers.put(entry.getKey(), entry.getValue().upperBound());
+        }
+
         return new Metrics(
                 rowCount,
                 columnSizes,
                 valueCounts,
                 nullValueCounts,
                 createNanValueCounts(fieldMetricsMap.values().stream(), metricsConfig, fileSchema),
-                toBufferMap(fileSchema, lowerBounds),
-                toBufferMap(fileSchema, upperBounds));
+                lowerBoundBuffers,
+                upperBoundBuffers);
+    }
+
+    private static void updateSpatialBounds(
+            Map<Integer, SpatialBounds> spatialBounds,
+            Set<Integer> missingSpatialBounds,
+            int fieldId,
+            ColumnChunkMetadata column)
+    {
+        if (missingSpatialBounds.contains(fieldId)) {
+            return;
+        }
+
+        // a column chunk holding only nulls has nothing to add to the bounds
+        Statistics<?> statistics = column.getStatistics();
+        if (statistics != null && statistics.isNumNullsSet() && statistics.getNumNulls() == column.getValueCount()) {
+            return;
+        }
+
+        // the bounds must cover every value in the file, so a column chunk without a valid bounding box drops them
+        GeospatialStatistics geospatialStatistics = column.getGeospatialStatistics();
+        BoundingBox boundingBox = geospatialStatistics == null ? null : geospatialStatistics.getBoundingBox();
+        if (boundingBox == null
+                || !isValidRange(boundingBox.getXMin(), boundingBox.getXMax())
+                || !isValidRange(boundingBox.getYMin(), boundingBox.getYMax())) {
+            missingSpatialBounds.add(fieldId);
+            spatialBounds.remove(fieldId);
+            return;
+        }
+
+        spatialBounds.computeIfAbsent(fieldId, _ -> new SpatialBounds()).add(boundingBox);
     }
 
     private static void updateFromFieldMetrics(
@@ -192,7 +264,7 @@ public final class ParquetUtil
                         });
     }
 
-    private static MessageType getParquetTypeWithIds(ParquetMetadata metadata, NameMapping nameMapping)
+    private static MessageType getParquetTypeWithIds(ParquetMetadata metadata, Optional<Schema> tableSchema)
     {
         MessageType type = metadata.getFileMetaData().getSchema();
 
@@ -200,37 +272,75 @@ public final class ParquetUtil
             return type;
         }
 
-        if (nameMapping != null) {
-            return ParquetSchemaUtil.applyNameMapping(type, nameMapping);
+        if (tableSchema.isPresent()) {
+            return ParquetSchemaUtil.applyNameMapping(type, MappingUtil.create(tableSchema.get()));
         }
 
         return ParquetSchemaUtil.addFallbackIds(type);
     }
 
-    // we allow struct nesting, but not maps or arrays
-    private static boolean shouldStoreBounds(ColumnChunkMetadata column, Schema schema)
+    // a geometry bounding box never wraps around, and infinite bounds are allowed, but a NaN bound fails the comparison
+    private static boolean isValidRange(double min, double max)
+    {
+        return min <= max;
+    }
+
+    private static boolean shouldStoreBounds(ColumnChunkMetadata column, @Nullable Type fileType, @Nullable Type tableOrFileType)
     {
         if (column.getPrimitiveType().getPrimitiveTypeName() == PrimitiveType.PrimitiveTypeName.INT96) {
             // stats for INT96 are not reliable
             return false;
         }
 
-        ColumnPath columnPath = column.getPath();
+        return fileType != null
+                && fileType.isPrimitiveType()
+                // spatial bounds are bounding boxes, see updateSpatialBounds
+                && !isIcebergGeospatialType(fileType)
+                && !isIcebergGeospatialType(tableOrFileType);
+    }
+
+    // we allow struct nesting, but not maps or arrays
+    @Nullable
+    private static Type structFieldType(ColumnPath columnPath, Schema schema)
+    {
         Iterator<String> pathIterator = columnPath.iterator();
         Type currentType = schema.asStruct();
 
         while (pathIterator.hasNext()) {
             if (currentType == null || !currentType.isStructType()) {
-                return false;
+                return null;
             }
             String fieldName = pathIterator.next();
             currentType = currentType.asStructType().fieldType(fieldName);
         }
+        return currentType;
+    }
 
-        return currentType != null
-                && currentType.isPrimitiveType()
-                // TODO https://github.com/trinodb/trino/issues/30077 Store bounds for geometry and geography types
-                && !(currentType instanceof Types.GeometryType || currentType instanceof Types.GeographyType);
+    // the bounding box of the values of a geometry column in a file, in X and Y, so any Z and M ranges are left out
+    private static final class SpatialBounds
+    {
+        private double xMin = POSITIVE_INFINITY;
+        private double xMax = NEGATIVE_INFINITY;
+        private double yMin = POSITIVE_INFINITY;
+        private double yMax = NEGATIVE_INFINITY;
+
+        public void add(BoundingBox boundingBox)
+        {
+            xMin = min(xMin, boundingBox.getXMin());
+            xMax = max(xMax, boundingBox.getXMax());
+            yMin = min(yMin, boundingBox.getYMin());
+            yMax = max(yMax, boundingBox.getYMax());
+        }
+
+        public ByteBuffer lowerBound()
+        {
+            return GeospatialBound.createXY(xMin, yMin).toByteBuffer();
+        }
+
+        public ByteBuffer upperBound()
+        {
+            return GeospatialBound.createXY(xMax, yMax).toByteBuffer();
+        }
     }
 
     private static void increment(Map<Integer, Long> columns, int fieldId, long amount)

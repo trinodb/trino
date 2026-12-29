@@ -15,8 +15,12 @@ package io.trino.parquet;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.parquet.metadata.IndexReference;
+import jakarta.annotation.Nullable;
 import org.apache.parquet.column.EncodingStats;
 import org.apache.parquet.column.statistics.BinaryStatistics;
+import org.apache.parquet.column.statistics.geospatial.BoundingBox;
+import org.apache.parquet.column.statistics.geospatial.GeospatialStatistics;
+import org.apache.parquet.column.statistics.geospatial.GeospatialTypes;
 import org.apache.parquet.format.BoundaryOrder;
 import org.apache.parquet.format.BsonType;
 import org.apache.parquet.format.ColumnChunk;
@@ -77,9 +81,12 @@ import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.apache.parquet.schema.Types;
 
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Optional;
 
+import static java.lang.Double.NEGATIVE_INFINITY;
+import static java.lang.Double.POSITIVE_INFINITY;
 import static java.util.Objects.requireNonNullElse;
 import static org.apache.parquet.CorruptStatistics.shouldIgnoreStatistics;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.bsonType;
@@ -430,6 +437,37 @@ public final class ParquetMetadataConverter
             }
         }
         return statsBuilder.build();
+    }
+
+    @Nullable
+    public static GeospatialStatistics fromParquetGeospatialStatistics(@Nullable org.apache.parquet.format.GeospatialStatistics formatStats)
+    {
+        if (formatStats == null) {
+            return null;
+        }
+
+        BoundingBox boundingBox = null;
+        if (formatStats.isSetBbox()) {
+            var formatBoundingBox = formatStats.getBbox();
+            // parquet-column BoundingBox marks an absent dimension with +/-Infinity, see isZEmpty() and isMEmpty().
+            // NaN would mark the dimension as invalid instead, which is the wrong signal for Z or M being unset.
+            boundingBox = new BoundingBox(
+                    formatBoundingBox.isSetXmin() ? formatBoundingBox.getXmin() : POSITIVE_INFINITY,
+                    formatBoundingBox.isSetXmax() ? formatBoundingBox.getXmax() : NEGATIVE_INFINITY,
+                    formatBoundingBox.isSetYmin() ? formatBoundingBox.getYmin() : POSITIVE_INFINITY,
+                    formatBoundingBox.isSetYmax() ? formatBoundingBox.getYmax() : NEGATIVE_INFINITY,
+                    formatBoundingBox.isSetZmin() ? formatBoundingBox.getZmin() : POSITIVE_INFINITY,
+                    formatBoundingBox.isSetZmax() ? formatBoundingBox.getZmax() : NEGATIVE_INFINITY,
+                    formatBoundingBox.isSetMmin() ? formatBoundingBox.getMmin() : POSITIVE_INFINITY,
+                    formatBoundingBox.isSetMmax() ? formatBoundingBox.getMmax() : NEGATIVE_INFINITY);
+        }
+
+        GeospatialTypes geospatialTypes = null;
+        if (formatStats.isSetGeospatial_types()) {
+            geospatialTypes = new GeospatialTypes(new HashSet<>(formatStats.getGeospatial_types()));
+        }
+
+        return new GeospatialStatistics(boundingBox, geospatialTypes);
     }
 
     public static IndexReference toColumnIndexReference(ColumnChunk columnChunk)

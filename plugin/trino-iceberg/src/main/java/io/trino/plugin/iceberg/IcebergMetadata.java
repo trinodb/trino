@@ -3475,7 +3475,7 @@ public class IcebergMetadata
                 .filter(column -> !column.isHidden())
                 .filter(column -> {
                     io.trino.spi.type.Type type = column.getType();
-                    // Geometry and Geography are excluded because Iceberg doesn't support geospatial statistics
+                    // Geometry and Geography are excluded because NDV statistics are not collected for them
                     return !(isStructural(type) || isGeospatialType(type));
                 })
                 .filter(column -> column.getType() != VARIANT) // variant does not support NDV statistics

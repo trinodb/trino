@@ -151,17 +151,17 @@ public final class MigrationUtils
     {
         return switch (storageFormat) {
             case ORC -> OrcMetrics.fileMetrics(file, orcReaderOptions, METRICS_CONFIG, schema);
-            case PARQUET -> parquetMetrics(file, parquetReaderOptions, METRICS_CONFIG, MappingUtil.create(schema));
+            case PARQUET -> parquetMetrics(file, parquetReaderOptions, METRICS_CONFIG, schema);
             case AVRO -> new Metrics(Avro.rowCount(new ForwardingInputFile(file)), null, null, null, null);
             default -> throw new TrinoException(NOT_SUPPORTED, "Unsupported storage format: " + storageFormat);
         };
     }
 
-    private static Metrics parquetMetrics(TrinoInputFile file, ParquetReaderOptions options, MetricsConfig metricsConfig, NameMapping nameMapping)
+    private static Metrics parquetMetrics(TrinoInputFile file, ParquetReaderOptions options, MetricsConfig metricsConfig, Schema schema)
     {
         try (ParquetDataSource dataSource = new TrinoParquetDataSource(file, options, new FileFormatDataSourceStats())) {
             ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
-            return ParquetUtil.footerMetrics(metadata, Stream.empty(), metricsConfig, nameMapping);
+            return ParquetUtil.footerMetrics(metadata, Stream.empty(), metricsConfig, schema);
         }
         catch (IOException e) {
             throw new UncheckedIOException("Failed to read file footer: " + file.location(), e);

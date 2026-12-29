@@ -104,7 +104,8 @@ public class BinaryValueWriter
         }
     }
 
-    private void updateStatistics(byte[] bytes, int offset, int length)
+    // called with each non-null value written, though a run of one value repeated is passed once
+    void updateStatistics(byte[] bytes, int offset, int length)
     {
         boolean belowMinimum = minimum == null || Arrays.compareUnsigned(bytes, offset, offset + length, minimum, 0, minimum.length) < 0;
         if (!belowMinimum && Arrays.compareUnsigned(bytes, offset, offset + length, maximum, 0, maximum.length) <= 0) {
