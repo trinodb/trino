@@ -1143,6 +1143,22 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    void testCheckpointWithoutColumnBounds()
+    {
+        // Statistics for boolean and varbinary columns have no minimum or maximum
+        try (TestTable table = newTrinoTable("test_checkpoint_without_bounds", "(b boolean, v varbinary) WITH (checkpoint_interval = 1)")) {
+            Path tableLocation = Path.of(URI.create(getTableLocation(table.getName())));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (true, X'01')", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000001.checkpoint.parquet")).exists();
+            // The checkpoint at version 2 carries over the file from the checkpoint at version 1
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (false, X'02')", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000002.checkpoint.parquet")).exists();
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            assertThat(query("TABLE " + table.getName())).matches("VALUES (true, X'01'), (false, X'02')");
+        }
+    }
+
+    @Test
     void testWriteCheckpointOnSchemaChangeCTAS()
     {
         try (TestTable table = newTrinoTable("test_write_checkpoint_on_schema_change", "(x int) WITH (checkpoint_interval = 2)")) {
