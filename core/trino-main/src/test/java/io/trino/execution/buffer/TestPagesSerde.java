@@ -52,6 +52,7 @@ import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.foreign.MemorySegment;
 import java.security.GeneralSecurityException;
 import java.util.Iterator;
@@ -969,6 +970,61 @@ public class TestPagesSerde
         assertThat(pageIterator.hasNext()).isFalse();
 
         return slice.length();
+    }
+
+    @Test
+    public void testSerializedPageInputReadAndUnsupportedReadBytes()
+    {
+        byte[] expectedBytes = new byte[256];
+        for (int i = 0; i < expectedBytes.length; i++) {
+            expectedBytes[i] = (byte) i;
+        }
+        Block originalBlock = new VariableWidthBlock(1, Slices.wrappedBuffer(expectedBytes), new int[] {0, expectedBytes.length}, Optional.empty());
+        Page page = new Page(originalBlock);
+        BlockEncodingSerde rawByteSerde = new BlockEncodingSerde()
+        {
+            @Override
+            public Block readBlock(SliceInput input)
+            {
+                assertThatThrownBy(() -> input.readBytes(new ByteArrayOutputStream(), 1))
+                        .isInstanceOf(UnsupportedOperationException.class);
+                int length = input.readInt();
+                assertThat(length).isEqualTo(expectedBytes.length);
+                for (int i = 0; i < length; i++) {
+                    assertThat(input.read()).isEqualTo(i);
+                }
+                assertThat(input.read()).isEqualTo(-1);
+                return originalBlock;
+            }
+
+            @Override
+            public void writeBlock(SliceOutput output, Block block)
+            {
+                Slice slice = ((VariableWidthBlock) block).getSlice(0);
+                output.writeInt(slice.length());
+                output.writeBytes(slice);
+            }
+
+            @Override
+            public Type readType(SliceInput sliceInput)
+            {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public void writeType(SliceOutput sliceOutput, Type type)
+            {
+                throw new UnsupportedOperationException();
+            }
+        };
+
+        for (Optional<SecretKey> encryptionKey : ImmutableList.of(Optional.<SecretKey>empty(), Optional.of(createRandomAesEncryptionKey()))) {
+            for (CompressionCodec compressionCodec : CompressionCodec.values()) {
+                PagesSerdeFactory serdeFactory = new PagesSerdeFactory(rawByteSerde, compressionCodec, 107);
+                Slice serialized = serdeFactory.createSerializer(encryptionKey).serialize(page);
+                serdeFactory.createDeserializer(encryptionKey).deserialize(serialized);
+            }
+        }
     }
 
     @Test
