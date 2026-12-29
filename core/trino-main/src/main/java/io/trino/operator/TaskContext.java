@@ -53,6 +53,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -118,6 +119,7 @@ public class TaskContext
     private final Runnable notifyStatusChanged;
     private final Set<PlanNodeId> abandonedRemoteSources = ConcurrentHashMap.newKeySet();
     private volatile boolean noMorePartitionedSplits;
+    private final AtomicBoolean outputBufferFull = new AtomicBoolean();
 
     // The collector is shared for dynamic filters collected from coordinator
     // as well as from local build-side of replicated joins. It is also shared
@@ -503,6 +505,18 @@ public class TaskContext
     public void partitionedSplitQueueDrained()
     {
         if (!noMorePartitionedSplits) {
+            notifyStatusChanged.run();
+        }
+    }
+
+    /**
+     * Records that the task waits for room in its full output buffer for the first time, so that a coordinator
+     * that starts the readers of a stage only once its output buffer fills learns of it from the task status.
+     * Only the first fill matters, since the readers stay started.
+     */
+    public void outputBufferFull()
+    {
+        if (outputBufferFull.compareAndSet(false, true)) {
             notifyStatusChanged.run();
         }
     }

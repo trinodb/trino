@@ -23,14 +23,18 @@ import io.trino.execution.LocationFactory;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryStateMachine;
 import io.trino.execution.scheduler.NodeScheduler;
+import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.execution.scheduler.NodeSelector;
 import io.trino.execution.scheduler.QueryScheduler;
 import io.trino.execution.scheduler.SplitSchedulerStats;
+import io.trino.execution.scheduler.StableHostAddressProvider;
+import io.trino.execution.scheduler.policy.ExecutionPolicy;
 import io.trino.execution.v2.control.V2Admission.Admission;
 import io.trino.execution.v2.control.V2Admission.Admitted;
 import io.trino.execution.v2.control.V2Admission.Rejected;
 import io.trino.execution.v2.control.V2Admission.RejectionCategory;
 import io.trino.metadata.Metadata;
+import io.trino.node.InternalNodeManager;
 import io.trino.operator.ForScheduler;
 import io.trino.server.DynamicFilterService;
 import io.trino.spi.SplitWeight;
@@ -59,6 +63,9 @@ public final class V2ControlPlane
     private final WorkerChannels channels;
     private final NodePartitioningManager nodePartitioningManager;
     private final NodeScheduler nodeScheduler;
+    private final InternalNodeManager nodeManager;
+    private final StableHostAddressProvider stableHostAddressProvider;
+    private final boolean optimizedLocalScheduling;
     private final SplitSourceFactory splitSourceFactory;
     private final DynamicFilterService dynamicFilterService;
     private final Metadata metadata;
@@ -82,6 +89,9 @@ public final class V2ControlPlane
             WorkerChannels channels,
             NodePartitioningManager nodePartitioningManager,
             NodeScheduler nodeScheduler,
+            InternalNodeManager nodeManager,
+            StableHostAddressProvider stableHostAddressProvider,
+            NodeSchedulerConfig nodeSchedulerConfig,
             SplitSourceFactory splitSourceFactory,
             DynamicFilterService dynamicFilterService,
             Metadata metadata,
@@ -95,6 +105,9 @@ public final class V2ControlPlane
         this.channels = requireNonNull(channels, "channels is null");
         this.nodePartitioningManager = requireNonNull(nodePartitioningManager, "nodePartitioningManager is null");
         this.nodeScheduler = requireNonNull(nodeScheduler, "nodeScheduler is null");
+        this.nodeManager = requireNonNull(nodeManager, "nodeManager is null");
+        this.stableHostAddressProvider = requireNonNull(stableHostAddressProvider, "stableHostAddressProvider is null");
+        this.optimizedLocalScheduling = nodeSchedulerConfig.getOptimizedLocalScheduling();
         this.splitSourceFactory = requireNonNull(splitSourceFactory, "splitSourceFactory is null");
         this.dynamicFilterService = requireNonNull(dynamicFilterService, "dynamicFilterService is null");
         this.metadata = requireNonNull(metadata, "metadata is null");
@@ -111,9 +124,10 @@ public final class V2ControlPlane
 
     /**
      * Returns the scheduler of the query, if the control plane admits it. A query it does not
-     * admit runs on the default scheduler, unless the session is strict.
+     * admit runs on the default scheduler, unless the session is strict. The execution policy of the
+     * query decides when each stage starts, as it does for the default scheduler.
      */
-    public Optional<QueryScheduler> createScheduler(QueryStateMachine queryStateMachine, SubPlan plan, boolean summarizeTaskInfo)
+    public Optional<QueryScheduler> createScheduler(QueryStateMachine queryStateMachine, SubPlan plan, boolean summarizeTaskInfo, ExecutionPolicy executionPolicy)
     {
         Session session = queryStateMachine.getSession();
         if (!isV2ControlPlaneEnabled(session)) {
@@ -150,7 +164,11 @@ public final class V2ControlPlane
                         queryStateMachine,
                         queryPlan,
                         summarizeTaskInfo,
+                        executionPolicy,
                         channels,
+                        () -> nodeManager.getAllNodes().activeNodes(),
+                        stableHostAddressProvider,
+                        optimizedLocalScheduling,
                         splitSourceFactory,
                         dynamicFilterService,
                         metadata,

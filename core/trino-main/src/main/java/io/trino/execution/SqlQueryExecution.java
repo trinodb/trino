@@ -595,7 +595,7 @@ public class SqlQueryExecution
                 rootFragment.getTypes());
 
         RetryPolicy retryPolicy = getRetryPolicy(getSession());
-        Optional<QueryScheduler> v2Scheduler = v2ControlPlane.flatMap(controlPlane -> controlPlane.createScheduler(stateMachine, plan.getRoot(), plan.isSummarizeTaskInfos()));
+        Optional<QueryScheduler> v2Scheduler = v2ControlPlane.flatMap(controlPlane -> controlPlane.createScheduler(stateMachine, plan.getRoot(), plan.isSummarizeTaskInfos(), executionPolicy));
         QueryScheduler scheduler = v2Scheduler.isPresent() ? v2Scheduler.get() : switch (retryPolicy) {
             case QUERY, NONE -> new PipelinedQueryScheduler(
                     stateMachine,

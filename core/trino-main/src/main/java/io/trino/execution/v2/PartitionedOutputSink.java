@@ -472,6 +472,10 @@ final class PartitionedOutputSink
             }
             ListenableFuture<Void> full = outputBuffer.isFull();
             if (full.state() != Future.State.SUCCESS) {
+                // the buffer also blocks while the memory pool does, which says nothing about its readers
+                if (!full.isDone() && outputBuffer.getStatus().overutilized()) {
+                    context.taskContext().outputBufferFull();
+                }
                 context.await(full, OUTPUT);
                 continue;
             }
