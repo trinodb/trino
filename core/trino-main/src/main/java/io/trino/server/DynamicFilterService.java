@@ -32,7 +32,6 @@ import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.metadata.FunctionManager;
-import io.trino.metadata.FunctionPreimages;
 import io.trino.metadata.Metadata;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.join.JoinUtils;
@@ -41,7 +40,6 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.planner.PlanFragment;
@@ -56,7 +54,6 @@ import io.trino.sql.planner.plan.SemiJoinNode;
 import org.roaringbitmap.RoaringBitmap;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -88,16 +85,14 @@ import static io.airlift.concurrent.MoreFutures.toCompletableFuture;
 import static io.airlift.concurrent.MoreFutures.unmodifiableFuture;
 import static io.airlift.concurrent.MoreFutures.whenAnyComplete;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
-import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.spi.connector.DynamicFilter.EMPTY;
 import static io.trino.spi.predicate.Domain.union;
 import static io.trino.sql.DynamicFilters.collapseConsecutiveValues;
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.DynamicFilters.extractSourceSymbols;
-import static io.trino.sql.planner.DomainCoercer.applySaturatedCasts;
+import static io.trino.sql.DynamicFilters.translateSummaryToTupleDomain;
 import static io.trino.sql.planner.ExpressionExtractor.extractExpressions;
 import static io.trino.sql.planner.SystemPartitioningHandle.SOURCE_DISTRIBUTION;
-import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
@@ -358,7 +353,7 @@ public class DynamicFilterService
 
                 TupleDomain<ColumnHandle> dynamicFilter = TupleDomain.intersect(
                         completedDynamicFilters.entrySet().stream()
-                                .map(filter -> translateSummaryToTupleDomain(context.getSession(), filter.getKey(), filter.getValue(), symbolsMap, columnHandles))
+                                .map(filter -> translateSummaryToTupleDomain(context.getSession(), metadata, functionManager, typeManager, symbolsMap.get(filter.getKey()), filter.getValue(), columnHandles))
                                 .collect(toImmutableList()));
 
                 // It could happen that two threads update currentDynamicFilter concurrently.
@@ -431,36 +426,6 @@ public class DynamicFilterService
     Optional<Domain> getSummary(QueryId queryId, DynamicFilterId filterId)
     {
         return dynamicFilterContexts.get(queryId).getDynamicFilterSummary(filterId);
-    }
-
-    private TupleDomain<ColumnHandle> translateSummaryToTupleDomain(
-            Session session,
-            DynamicFilterId filterId,
-            Domain summary,
-            Multimap<DynamicFilterId, DynamicFilters.Descriptor> descriptorMultimap,
-            Map<Symbol, ColumnHandle> columnHandles)
-    {
-        Collection<DynamicFilters.Descriptor> descriptors = descriptorMultimap.get(filterId);
-        FunctionPreimages preimages = new FunctionPreimages(metadata, functionManager, typeManager);
-        return TupleDomain.withColumnDomains(descriptors.stream()
-                .collect(toImmutableMap(
-                        descriptor -> {
-                            Symbol probeSymbol = Symbol.from(descriptor.getInput());
-                            return requireNonNull(columnHandles.get(probeSymbol), () -> format("Missing probe column for %s", probeSymbol));
-                        },
-                        descriptor -> {
-                            Symbol symbol = Symbol.from(descriptor.getInput());
-                            Type targetType = symbol.type();
-                            Domain updatedSummary = descriptor.applyComparison(summary);
-                            if (!updatedSummary.getType().equals(targetType)) {
-                                if (isFunctionPreimagesEnabled(session)) {
-                                    return preimages.castPreimage(session, updatedSummary, targetType);
-                                }
-                                return applySaturatedCasts(metadata, functionManager, typeManager.getTypeOperators(), session, updatedSummary, targetType);
-                            }
-                            return updatedSummary;
-                        },
-                        Domain::intersect)));
     }
 
     @VisibleForTesting
