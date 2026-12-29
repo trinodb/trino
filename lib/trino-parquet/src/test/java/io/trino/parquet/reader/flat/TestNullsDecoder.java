@@ -16,6 +16,7 @@ package io.trino.parquet.reader.flat;
 import io.airlift.slice.Slices;
 import org.apache.parquet.bytes.HeapByteBufferAllocator;
 import org.apache.parquet.column.values.rle.RunLengthBitPackingHybridEncoder;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -169,6 +170,29 @@ public class TestNullsDecoder
         assertThatThrownBy(() -> decoder.readNext(new long[wordsForBits(N)], 0, N))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Corrupted Parquet file");
+    }
+
+    @Test
+    public void testBitPackedRunLengthLimit()
+    {
+        // The most groups of 8 values that fit in the limit of 2^31 - 1 values per run
+        FlatDefinitionLevelDecoder longestRunDecoder = createNullsDecoder();
+        longestRunDecoder.init(Slices.wrappedBuffer(new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x01, (byte) 0xFF}));
+        assertThat(longestRunDecoder.readNext(new long[1], 0, 8)).isEqualTo(8);
+
+        // One more group
+        assertRunTooLong(new byte[] {(byte) 0x81, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x02, (byte) 0xFF}, 268_435_456);
+        // The number of values overflows to 8
+        assertRunTooLong(new byte[] {(byte) 0x83, (byte) 0x80, (byte) 0x80, (byte) 0x80, 0x04, (byte) 0xFF}, 536_870_913);
+    }
+
+    private static void assertRunTooLong(byte[] encoded, int groupCount)
+    {
+        FlatDefinitionLevelDecoder decoder = createNullsDecoder();
+        decoder.init(Slices.wrappedBuffer(encoded));
+        assertThatThrownBy(() -> decoder.readNext(new long[1], 0, 8))
+                .isInstanceOf(ParquetDecodingException.class)
+                .hasMessage("Corrupted Parquet file: bit-packed run of %s groups of 8 values is too long", groupCount);
     }
 
     private enum NullValuesProvider

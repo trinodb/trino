@@ -13,6 +13,7 @@
  */
 package io.trino.parquet.reader;
 
+import com.google.common.base.VerifyException;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -41,6 +42,7 @@ import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
 import static io.trino.parquet.reader.TestingColumnReader.getDictionaryPage;
 import static io.trino.parquet.reader.decoders.RleBitPackingHybridDecoder.isSingleRleRun;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.joda.time.DateTimeZone.UTC;
 
 public class TestNestedColumnReader
@@ -171,8 +173,9 @@ public class TestNestedColumnReader
         assertThat(isSingleRleRun(levels.slice(0, 2), 3, 8096)).isFalse();
         // Bit-packed group of eight values of level 3
         assertThat(isSingleRleRun(Slices.wrappedBuffer((byte) 3, (byte) 0xFF, (byte) 0xFF), 3, 8)).isFalse();
-        // Five byte header with bits above 32 set, the decoder drops them so the run covers a single value only
-        assertThat(isSingleRleRun(Slices.wrappedBuffer((byte) 0x82, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x10, (byte) 2), 2, 2)).isFalse();
+        // Five byte header with bits above 32 set, which the decoder rejects
+        assertThatThrownBy(() -> isSingleRleRun(Slices.wrappedBuffer((byte) 0x82, (byte) 0x80, (byte) 0x80, (byte) 0x80, (byte) 0x10, (byte) 2), 2, 2))
+                .isInstanceOf(VerifyException.class);
     }
 
     @ParameterizedTest

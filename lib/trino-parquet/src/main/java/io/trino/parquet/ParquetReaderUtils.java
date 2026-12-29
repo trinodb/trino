@@ -66,7 +66,7 @@ public final class ParquetReaderUtils
             return value;
         }
         inputByte = inputBytes[offset + 4];
-        verify((inputByte & 0x80) == 0, "ULEB128 variable-width integer should not be longer than 5 bytes");
+        verify((inputByte & 0xF0) == 0, "ULEB128 variable-width integer should fit in 32 bits");
         input.skip(5);
         return value | inputByte << 28;
     }

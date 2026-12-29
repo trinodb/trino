@@ -13,6 +13,7 @@
  */
 package io.trino.parquet.reader;
 
+import com.google.common.base.VerifyException;
 import io.airlift.slice.Slices;
 import org.apache.parquet.bytes.BytesUtils;
 import org.junit.jupiter.api.Test;
@@ -29,6 +30,7 @@ import static io.trino.parquet.reader.TestData.randomLong;
 import static io.trino.parquet.reader.TestData.randomUnsignedInt;
 import static org.apache.parquet.bytes.BytesUtils.writeIntLittleEndianPaddedOnBitWidth;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestParquetReaderUtils
 {
@@ -47,6 +49,12 @@ public class TestParquetReaderUtils
                         .isEqualTo(0);
             }
         }
+
+        // The smallest value that does not fit in 32 bits
+        SimpleSliceInputStream wideInput = getSliceInputStream(BytesUtils::writeUnsignedVarLong, 1L << 32);
+        assertThatThrownBy(() -> readUleb128Int(wideInput))
+                .isInstanceOf(VerifyException.class)
+                .hasMessage("ULEB128 variable-width integer should fit in 32 bits");
     }
 
     @Test
