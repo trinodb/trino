@@ -141,6 +141,15 @@ public class TestTrinoNessieCatalog
 
     @Test
     @Override
+    public void testSupportsConcurrentMetadata()
+            throws IOException
+    {
+        // all transactions share one Nessie client, which is not safe for concurrent use
+        assertThat(createTrinoCatalog(false).supportsConcurrentMetadata()).isFalse();
+    }
+
+    @Test
+    @Override
     public void testView()
     {
         assertThatThrownBy(super::testView)

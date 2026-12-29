@@ -211,6 +211,13 @@ public class TrinoNessieCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        // Every transaction shares one Nessie client, and loading a table updates its reference without synchronization
+        return false;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName table)
     {
         TableMetadata metadata;

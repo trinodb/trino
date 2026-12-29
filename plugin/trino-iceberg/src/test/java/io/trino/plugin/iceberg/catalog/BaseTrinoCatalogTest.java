@@ -109,6 +109,13 @@ public abstract class BaseTrinoCatalogTest
     }
 
     @Test
+    public void testSupportsConcurrentMetadata()
+            throws Exception
+    {
+        assertThat(createTrinoCatalog(false).supportsConcurrentMetadata()).isTrue();
+    }
+
+    @Test
     public void testCreateNamespaceWithLocation()
             throws Exception
     {

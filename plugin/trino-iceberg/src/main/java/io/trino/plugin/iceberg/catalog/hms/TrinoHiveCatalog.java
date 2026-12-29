@@ -489,6 +489,12 @@ public class TrinoHiveCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        return true;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
         TableMetadata metadata;

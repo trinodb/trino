@@ -89,6 +89,7 @@ import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
+import io.trino.spi.connector.ConcurrentConnectorMetadata;
 import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorAnalyzeMetadata;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
@@ -106,6 +107,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableLayout;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableProperties;
+import io.trino.spi.connector.ConnectorTableSchema;
 import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.ConnectorWritableTableHandle;
@@ -269,6 +271,7 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Iterables.size;
 import static com.google.common.collect.Maps.transformValues;
 import static com.google.common.collect.Sets.difference;
+import static com.google.common.collect.Sets.union;
 import static io.airlift.units.Duration.ZERO;
 import static io.trino.filesystem.Locations.isS3Tables;
 import static io.trino.plugin.base.filter.UtcConstraintExtractor.extractTupleDomain;
@@ -569,6 +572,8 @@ public class IcebergMetadata
     private final int materializedViewRefreshMaxSnapshotsToExpire;
     private final Duration materializedViewRefreshSnapshotRetentionPeriod;
     private final Map<IcebergTableHandle, AtomicReference<TableStatistics>> tableStatisticsCache = new ConcurrentHashMap<>();
+    // Columns of every handle of a table whose statistics are about to be fetched concurrently, by statistics cache key
+    private final Map<IcebergTableHandle, Set<IcebergColumnHandle>> preparedStatisticsColumns = new ConcurrentHashMap<>();
     private final IcebergTableCredentialsProvider tableCredentialsProvider;
     private final DeletionVectorWriter deletionVectorWriter;
     private final ConnectorExpressionEvaluator evaluator;
@@ -720,6 +725,15 @@ public class IcebergMetadata
     public Optional<TrinoPrincipal> getSchemaOwner(ConnectorSession session, String schemaName)
     {
         return catalog.getNamespacePrincipal(session, schemaName);
+    }
+
+    @Override
+    public Optional<ConcurrentConnectorMetadata> getConcurrentMetadata()
+    {
+        if (!catalog.supportsConcurrentMetadata()) {
+            return Optional.empty();
+        }
+        return Optional.of(new IcebergConcurrentMetadata());
     }
 
     @Override
@@ -4252,7 +4266,44 @@ public class IcebergMetadata
         // If this changes, the caching logic may here may need to be revised.
         checkArgument(originalHandle.getMaxScannedFileSize().isEmpty(), "Unexpected max scanned file size set");
 
-        IcebergTableHandle cacheKey = new IcebergTableHandle(
+        IcebergTableHandle cacheKey = statisticsCacheKey(originalHandle);
+        // Read the statistics of the columns other handles of the table need in the same pass
+        Set<IcebergColumnHandle> columns = ImmutableSet.<IcebergColumnHandle>builder()
+                .addAll(originalHandle.getProjectedColumns())
+                .addAll(preparedStatisticsColumns.getOrDefault(cacheKey, ImmutableSet.of()))
+                .build();
+        return getIncrementally(
+                tableStatisticsCache,
+                cacheKey,
+                currentStatistics -> currentStatistics.getColumnStatistics().keySet().containsAll(originalHandle.getProjectedColumns()),
+                projectedColumns -> {
+                    Table icebergTable = catalog.loadTable(session, originalHandle.getSchemaTableName());
+                    return tableStatisticsReader.getTableStatistics(
+                            originalHandle,
+                            projectedColumns,
+                            icebergTable);
+                },
+                columns);
+    }
+
+    private void prepareTableStatistics(ConnectorSession session, Collection<ConnectorTableHandle> tableHandles)
+    {
+        if (!isStatisticsEnabled(session)) {
+            return;
+        }
+        for (ConnectorTableHandle tableHandle : tableHandles) {
+            if (tableHandle instanceof IcebergTableHandle handle && !handle.isRecordScannedFiles() && handle.getMaxScannedFileSize().isEmpty()) {
+                preparedStatisticsColumns.merge(
+                        statisticsCacheKey(handle),
+                        handle.getProjectedColumns(),
+                        (existing, added) -> ImmutableSet.copyOf(union(existing, added)));
+            }
+        }
+    }
+
+    private static IcebergTableHandle statisticsCacheKey(IcebergTableHandle originalHandle)
+    {
+        return new IcebergTableHandle(
                 originalHandle.getSchemaName(),
                 originalHandle.getTableName(),
                 originalHandle.getTableType(),
@@ -4275,18 +4326,6 @@ public class IcebergMetadata
                 originalHandle.getMaxScannedFileSize(),
                 ImmutableSet.of(), // constraintColumns do not affect stats
                 Optional.empty()); // forAnalyze does not affect stats
-        return getIncrementally(
-                tableStatisticsCache,
-                cacheKey,
-                currentStatistics -> currentStatistics.getColumnStatistics().keySet().containsAll(originalHandle.getProjectedColumns()),
-                projectedColumns -> {
-                    Table icebergTable = catalog.loadTable(session, originalHandle.getSchemaTableName());
-                    return tableStatisticsReader.getTableStatistics(
-                            originalHandle,
-                            projectedColumns,
-                            icebergTable);
-                },
-                originalHandle.getProjectedColumns());
     }
 
     @Override
@@ -4883,28 +4922,29 @@ public class IcebergMetadata
             Set<IcebergColumnHandle> projectedColumns)
     {
         AtomicReference<TableStatistics> valueHolder = cache.computeIfAbsent(key, _ -> new AtomicReference<>());
-        TableStatistics oldValue = valueHolder.get();
-        if (oldValue != null && isSufficient.test(oldValue)) {
-            return oldValue;
-        }
+        // Concurrent lookups of the same table, such as both sides of a self join, wait for one load
+        // and reuse its statistics, instead of each reading the manifests
+        synchronized (valueHolder) {
+            TableStatistics oldValue = valueHolder.get();
+            if (oldValue != null && isSufficient.test(oldValue)) {
+                return oldValue;
+            }
 
-        TableStatistics newValue;
-        if (oldValue == null) {
-            newValue = columnStatisticsLoader.apply(projectedColumns);
-        }
-        else {
-            Sets.SetView<IcebergColumnHandle> missingColumns = difference(projectedColumns, oldValue.getColumnStatistics().keySet());
-            newValue = columnStatisticsLoader.apply(missingColumns);
-        }
+            TableStatistics newValue;
+            if (oldValue == null) {
+                newValue = columnStatisticsLoader.apply(projectedColumns);
+            }
+            else {
+                Sets.SetView<IcebergColumnHandle> missingColumns = difference(projectedColumns, oldValue.getColumnStatistics().keySet());
+                newValue = columnStatisticsLoader.apply(missingColumns);
+            }
 
-        verifyNotNull(newValue, "loader returned null for %s", key);
+            verifyNotNull(newValue, "loader returned null for %s", key);
 
-        TableStatistics merged = mergeColumnStatistics(oldValue, newValue);
-        if (!valueHolder.compareAndSet(oldValue, merged)) {
-            // if the value changed in the valueHolder, we only add newly loaded value to be sure we have up-to-date value
-            valueHolder.accumulateAndGet(newValue, IcebergMetadata::mergeColumnStatistics);
+            TableStatistics merged = mergeColumnStatistics(oldValue, newValue);
+            valueHolder.set(merged);
+            return merged;
         }
-        return merged;
     }
 
     private static TableStatistics mergeColumnStatistics(TableStatistics currentStats, TableStatistics newStats)
@@ -4935,5 +4975,59 @@ public class IcebergMetadata
     {
         return targetLocation == null || // True iff the namespace location is null, in which case the catalog internally assigns a unique location
                 isS3Tables(finalLocation.toString()); // S3 Tables internally assigns a unique location for each table too
+    }
+
+    // These methods only read the catalog's table caches and the statistics cache, which are safe for
+    // concurrent use, and never the fields of the transaction's writes
+    private class IcebergConcurrentMetadata
+            implements ConcurrentConnectorMetadata
+    {
+        @Override
+        public Optional<ConnectorMaterializedViewDefinition> getMaterializedView(ConnectorSession session, SchemaTableName viewName)
+        {
+            return IcebergMetadata.this.getMaterializedView(session, viewName);
+        }
+
+        @Override
+        public Optional<CatalogSchemaTableName> redirectTable(ConnectorSession session, SchemaTableName tableName)
+        {
+            return IcebergMetadata.this.redirectTable(session, tableName);
+        }
+
+        @Override
+        public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
+        {
+            return IcebergMetadata.this.getView(session, viewName);
+        }
+
+        @Override
+        public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName, Optional<ConnectorTableVersion> startVersion, Optional<ConnectorTableVersion> endVersion)
+        {
+            return IcebergMetadata.this.getTableHandle(session, tableName, startVersion, endVersion);
+        }
+
+        @Override
+        public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle table)
+        {
+            return IcebergMetadata.this.getTableSchema(session, table);
+        }
+
+        @Override
+        public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return IcebergMetadata.this.getColumnHandles(session, tableHandle);
+        }
+
+        @Override
+        public void prepareTableStatistics(ConnectorSession session, Collection<ConnectorTableHandle> tableHandles)
+        {
+            IcebergMetadata.this.prepareTableStatistics(session, tableHandles);
+        }
+
+        @Override
+        public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return IcebergMetadata.this.getTableStatistics(session, tableHandle);
+        }
     }
 }

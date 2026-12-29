@@ -187,6 +187,14 @@ public class TestTrinoSnowflakeCatalog
 
     @Test
     @Override
+    public void testSupportsConcurrentMetadata()
+    {
+        // loading a table registers its file IO with the Snowflake catalog, which is not safe for concurrent use
+        assertThat(createTrinoCatalog(false).supportsConcurrentMetadata()).isFalse();
+    }
+
+    @Test
+    @Override
     public void testCreateNamespaceWithLocation()
     {
         assertThatThrownBy(super::testCreateNamespaceWithLocation)
