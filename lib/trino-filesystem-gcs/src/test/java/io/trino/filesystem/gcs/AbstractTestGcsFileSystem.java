@@ -163,6 +163,12 @@ public abstract class AbstractTestGcsFileSystem
     }
 
     @Override
+    protected boolean isCreateExclusiveProvenanceKnown()
+    {
+        return false;
+    }
+
+    @Override
     protected final boolean supportsRenameFile()
     {
         return false;
