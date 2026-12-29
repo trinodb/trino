@@ -275,8 +275,8 @@ implementation is used:
   -  Number of threads to use for reading manifests during planning.
   -  Double the number of processors on the coordinator node.
 * - `iceberg.metadata.parallelism`
-  - Number of threads used for retrieving metadata. Currently, only table loading 
-    is parallelized.
+  - Number of threads used for retrieving metadata when loading tables, views,
+    materialized views, and relation comments.
   - `8`
 * - `iceberg.file-delete-threads`
   - Number of threads to use for deleting files when running the `expire_snapshots`
