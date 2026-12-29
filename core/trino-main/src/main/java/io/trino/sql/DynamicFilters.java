@@ -18,7 +18,11 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Multimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.Session;
+import io.trino.metadata.FunctionManager;
+import io.trino.metadata.FunctionPreimages;
 import io.trino.metadata.Metadata;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.IsNull;
 import io.trino.spi.function.ScalarFunction;
@@ -28,9 +32,11 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.SortedRangeSet;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
@@ -43,7 +49,9 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.type.CharVarcharCoercion;
 
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -51,6 +59,8 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableListMultimap.toImmutableListMultimap;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.type.StandardTypes.BOOLEAN;
 import static io.trino.spi.type.StandardTypes.VARCHAR;
@@ -58,7 +68,9 @@ import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.planner.DomainCoercer.applySaturatedCasts;
 import static io.trino.type.TypeUtils.isDirectLongComparisonValidForContinuousValues;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public final class DynamicFilters
@@ -130,6 +142,37 @@ public final class DynamicFilters
                                 extractSourceSymbol(descriptor).toSymbolReference(),
                                 descriptor.getOperator(),
                                 descriptor.isNullAllowed())));
+    }
+
+    public static TupleDomain<ColumnHandle> translateSummaryToTupleDomain(
+            Session session,
+            Metadata metadata,
+            FunctionManager functionManager,
+            TypeManager typeManager,
+            Collection<Descriptor> descriptors,
+            Domain summary,
+            Map<Symbol, ColumnHandle> columnHandles)
+    {
+        FunctionPreimages preimages = new FunctionPreimages(metadata, functionManager, typeManager);
+        return TupleDomain.withColumnDomains(descriptors.stream()
+                .collect(toImmutableMap(
+                        descriptor -> {
+                            Symbol probeSymbol = Symbol.from(descriptor.getInput());
+                            return requireNonNull(columnHandles.get(probeSymbol), () -> format("Missing probe column for %s", probeSymbol));
+                        },
+                        descriptor -> {
+                            Symbol symbol = Symbol.from(descriptor.getInput());
+                            Type targetType = symbol.type();
+                            Domain updatedSummary = descriptor.applyComparison(summary);
+                            if (!updatedSummary.getType().equals(targetType)) {
+                                if (isFunctionPreimagesEnabled(session)) {
+                                    return preimages.castPreimage(session, updatedSummary, targetType);
+                                }
+                                return applySaturatedCasts(metadata, functionManager, typeManager.getTypeOperators(), session, updatedSummary, targetType);
+                            }
+                            return updatedSummary;
+                        },
+                        Domain::intersect)));
     }
 
     private static Symbol extractSourceSymbol(DynamicFilters.Descriptor descriptor)
