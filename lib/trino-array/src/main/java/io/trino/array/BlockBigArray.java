@@ -192,17 +192,7 @@ public final class BlockBigArray
     @Override
     Object backing(Block block)
     {
-        return switch (block) {
-            case BitArrayBlock value -> value.getRawValues();
-            case ByteArrayBlock value -> value.getRawValues();
-            case ShortArrayBlock value -> value.getRawValues();
-            case IntArrayBlock value -> value.getRawValues();
-            case LongArrayBlock value -> value.getRawValues();
-            case Fixed12Block value -> value.getRawValues();
-            case Int128ArrayBlock value -> value.getRawValues();
-            case VariableWidthBlock value -> value.getRawSlice();
-            case null, default -> null;
-        };
+        return backingFor(block);
     }
 
     @Override
@@ -320,6 +310,26 @@ public final class BlockBigArray
                 offset += length;
             }
         }
+    }
+
+    static boolean isFlatValueBlock(Block block)
+    {
+        return backingFor(block) != null;
+    }
+
+    private static Object backingFor(Block block)
+    {
+        return switch (block) {
+            case BitArrayBlock value -> value.getRawValues();
+            case ByteArrayBlock value -> value.getRawValues();
+            case ShortArrayBlock value -> value.getRawValues();
+            case IntArrayBlock value -> value.getRawValues();
+            case LongArrayBlock value -> value.getRawValues();
+            case Fixed12Block value -> value.getRawValues();
+            case Int128ArrayBlock value -> value.getRawValues();
+            case VariableWidthBlock value -> value.getRawSlice();
+            case null, default -> null;
+        };
     }
 
     private static long sizeOfCopy(Block block)

@@ -31,6 +31,8 @@ import io.trino.spi.block.BlockBuilderStatus;
 import io.trino.spi.block.Int128ArrayBlock;
 import io.trino.spi.block.Int128ArrayBlockBuilder;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.MapBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.function.AccumulatorState;
@@ -296,6 +298,10 @@ public class TestStateCompiler
                 .isInstanceOf(CompactableGroupedState.class);
         assertThat(StateCompiler.generateInOutStateFactory(new ArrayType(BIGINT)).createGroupedState())
                 .isInstanceOf(CompactableGroupedState.class);
+        assertThat(StateCompiler.generateInOutStateFactory(mapType(BIGINT, VARCHAR)).createGroupedState())
+                .isInstanceOf(CompactableGroupedState.class);
+        assertThat(StateCompiler.generateInOutStateFactory(RowType.anonymousRow(BIGINT, VARCHAR)).createGroupedState())
+                .isInstanceOf(CompactableGroupedState.class);
         assertThat(StateCompiler.generateStateFactory(TestSimpleState.class).createGroupedState())
                 .isNotInstanceOf(CompactableGroupedState.class);
     }
@@ -321,8 +327,32 @@ public class TestStateCompiler
         long[] values = new long[1 << 20];
         values[1] = 7;
         state.setBlock(new LongArrayBlock(2, Optional.empty(), values).getRegion(1, 1));
+
+        long[] rowLongs = new long[1 << 20];
+        rowLongs[1] = 19;
+        RowBlock sparseRowBlock = RowBlock.fromFieldBlocks(
+                rowLongs.length,
+                new Block[] {
+                        new LongArrayBlock(rowLongs.length, Optional.empty(), rowLongs),
+                });
+        state.setSqlRow(sparseRowBlock.getRow(1));
+
+        long[] mapKeys = new long[1 << 20];
+        mapKeys[0] = 3;
+        long[] mapValues = new long[1 << 20];
+        mapValues[0] = 33;
+        MapBlock sparseMapBlock = MapBlock.fromKeyValueBlock(
+                Optional.empty(),
+                new int[] {0, 1, mapKeys.length},
+                new LongArrayBlock(mapKeys.length, Optional.empty(), mapKeys),
+                new LongArrayBlock(mapValues.length, Optional.empty(), mapValues),
+                mapType(BIGINT, BIGINT));
+        state.setSqlMap(sparseMapBlock.getMap(0));
+
         grouped.setGroupId(1);
         state.setBlock(null);
+        state.setSqlRow(null);
+        state.setSqlMap(null);
 
         LocalMemoryContext memory = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
         grouped.compactIfNecessary(memory);
@@ -335,6 +365,11 @@ public class TestStateCompiler
         assertThat(state.getYetAnotherSlice()).isNull();
         assertThat(state.getBlock().getRetainedSizeInBytes()).isLessThan(1024);
         assertThat(BIGINT.getLong(state.getBlock(), 0)).isEqualTo(7);
+        assertThat(state.getSqlRow().getRetainedSizeInBytes()).isLessThan(1024);
+        assertThat(BIGINT.getLong(state.getSqlRow().getRawFieldBlock(0), state.getSqlRow().getRawIndex())).isEqualTo(19);
+        assertThat(state.getSqlMap().getRetainedSizeInBytes()).isLessThan(1024);
+        assertThat(state.getSqlMap().seekKeyExact(3L)).isZero();
+        assertThat(BIGINT.getLong(state.getSqlMap().getRawValueBlock(), state.getSqlMap().getRawOffset())).isEqualTo(33);
         grouped.setGroupId(1);
         assertThat(state.getLong()).isEqualTo(1);
     }

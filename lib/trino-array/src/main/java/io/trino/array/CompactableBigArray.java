@@ -31,7 +31,10 @@ import static java.lang.Math.toIntExact;
  * input buffers, and each bucket is re-validated against the live array before copying.
  */
 public abstract sealed class CompactableBigArray<T>
-        permits BlockBigArray, SliceBigArray
+        permits BlockBigArray,
+                SliceBigArray,
+                SqlMapBigArray,
+                SqlRowBigArray
 {
     // Amortize scans over several input pages and at least 64 bytes of growth per slot.
     private static final long MIN_COMPACTION_GROWTH = 4 * 1024 * 1024;
@@ -47,8 +50,9 @@ public abstract sealed class CompactableBigArray<T>
     final ObjectBigArray<T> array;
     final ReferenceCountMap trackedObjects = new ReferenceCountMap();
     long sizeOfValues;
-    // Estimated compact copy bytes maintained by each subclass (all non-null values for
-    // SliceBigArray; flat value blocks only for BlockBigArray).
+    // Estimated compact copy bytes maintained by each subclass: all non-null slices; flat
+    // blocks; non-empty rows whose fields are all flat; and maps whose key and value blocks
+    // are both flat. Zero-field rows count as zero.
     long sizeOfCopies;
 
     private long lowestCompactableSizeSincePass;
