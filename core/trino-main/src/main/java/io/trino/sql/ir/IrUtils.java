@@ -22,9 +22,11 @@ import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.Deque;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -62,28 +64,57 @@ public final class IrUtils
         return extractPredicates(Logical.Operator.OR, expression);
     }
 
+    /// Returns {@code expression.terms()} itself when {@code expression} has no nested child
+    /// with the same operator; callers such as {@code FlattenLogical} rely on reference equality
+    /// to detect no-ops.
     public static List<Expression> extractPredicates(Logical expression)
     {
         return extractPredicates(expression.operator(), expression);
     }
 
+    /// Returns {@code logical.terms()} itself when {@code expression} is already flat for
+    /// {@code operator}; callers such as {@code FlattenLogical} rely on reference equality to
+    /// detect no-ops.
     public static List<Expression> extractPredicates(Logical.Operator operator, Expression expression)
     {
+        if (!(expression instanceof Logical logical && logical.operator() == operator)) {
+            return ImmutableList.of(expression);
+        }
+
+        if (!hasSameOperatorChild(logical)) {
+            return logical.terms();
+        }
+
+        Deque<Expression> stack = new ArrayDeque<>();
+        List<Expression> terms = logical.terms();
+        for (int i = terms.size() - 1; i >= 0; i--) {
+            stack.push(terms.get(i));
+        }
+
         ImmutableList.Builder<Expression> resultBuilder = ImmutableList.builder();
-        extractPredicates(operator, expression, resultBuilder);
+        while (!stack.isEmpty()) {
+            Expression current = stack.pop();
+            if (current instanceof Logical nested && nested.operator() == operator) {
+                List<Expression> nestedTerms = nested.terms();
+                for (int i = nestedTerms.size() - 1; i >= 0; i--) {
+                    stack.push(nestedTerms.get(i));
+                }
+            }
+            else {
+                resultBuilder.add(current);
+            }
+        }
         return resultBuilder.build();
     }
 
-    private static void extractPredicates(Logical.Operator operator, Expression expression, ImmutableList.Builder<Expression> resultBuilder)
+    private static boolean hasSameOperatorChild(Logical logical)
     {
-        if (expression instanceof Logical logical && logical.operator() == operator) {
-            for (Expression term : logical.terms()) {
-                extractPredicates(operator, term, resultBuilder);
+        for (Expression term : logical.terms()) {
+            if (term instanceof Logical child && child.operator() == logical.operator()) {
+                return true;
             }
         }
-        else {
-            resultBuilder.add(expression);
-        }
+        return false;
     }
 
     public static Expression and(Expression... expressions)
