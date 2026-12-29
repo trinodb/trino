@@ -25,10 +25,13 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
 import io.trino.parquet.Column;
 import io.trino.parquet.DiskRange;
+import io.trino.parquet.GroupField;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.PresenceField;
+import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
@@ -55,6 +58,7 @@ import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -1898,6 +1902,223 @@ public class TestParquetReader
         public List<Integer> getTailReadLengths()
         {
             return tailReadLengths;
+        }
+    }
+
+    @Test
+    public void testPresenceOnlyStructInLargeArrayShrinksBatchSize(@TempDir Path tempDir)
+            throws IOException
+    {
+        int rowCount = 32;
+        int elementsPerRow = 512;
+        MessageType fileSchema = MessageTypeParser.parseMessageType(
+                """
+                message test {
+                  optional group items (LIST) {
+                    repeated group list {
+                      optional group element {
+                        optional int32 old;
+                      }
+                    }
+                  }
+                }
+                """);
+        Path file = tempDir.resolve("presence_large_array.parquet");
+        SimpleGroupFactory factory = new SimpleGroupFactory(fileSchema);
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withType(fileSchema)
+                .build()) {
+            for (int row = 0; row < rowCount; row++) {
+                Group group = factory.newGroup();
+                Group items = group.addGroup("items");
+                for (int i = 0; i < elementsPerRow; i++) {
+                    items.addGroup("list").addGroup("element").append("old", i);
+                }
+                writer.write(group);
+            }
+        }
+
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(rowCount)
+                .withMaxReadBlockSize(DataSize.ofBytes(16 * 1024))
+                .build();
+        ParquetDataSource dataSource = new FileParquetDataSource(file.toFile(), options);
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        ColumnDescriptor presenceDescriptor = metadata.getFileMetaData().getSchema()
+                .getColumnDescription(new String[] {"items", "list", "element", "old"});
+        RowType elementType = RowType.from(List.of(RowType.field("x", INTEGER)));
+        ArrayType arrayType = new ArrayType(elementType);
+        GroupField elementField = new GroupField(
+                elementType,
+                1,
+                3,
+                false,
+                ImmutableList.of(Optional.empty()),
+                Optional.of(new PresenceField(1, presenceDescriptor)));
+        GroupField listGroupField = new GroupField(
+                arrayType,
+                0,
+                1,
+                false,
+                ImmutableList.of(Optional.of(elementField)));
+        Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(metadata.getFileMetaData().getSchema(), metadata.getFileMetaData().getSchema());
+        TupleDomainParquetPredicate predicate = buildPredicate(metadata.getFileMetaData().getSchema(), TupleDomain.all(), descriptorsByPath, UTC);
+        List<RowGroupInfo> rowGroups = getFilteredRowGroups(
+                0,
+                dataSource.getEstimatedSize(),
+                dataSource,
+                metadata,
+                ImmutableList.of(TupleDomain.all()),
+                ImmutableList.of(predicate),
+                descriptorsByPath,
+                UTC,
+                1000,
+                options);
+
+        try (ParquetReader reader = new ParquetReader(
+                Optional.ofNullable(metadata.getFileMetaData().getCreatedBy()),
+                ImmutableList.of(new Column("items", listGroupField)),
+                false,
+                rowGroups,
+                dataSource,
+                UTC,
+                newSimpleAggregatedMemoryContext(),
+                options,
+                RuntimeException::new,
+                ImmutableList.of(),
+                Optional.empty(),
+                Optional.empty())) {
+            int totalRows = 0;
+            int maxObservedBatchSize = 0;
+            int batchCount = 0;
+            SourcePage page;
+            while ((page = reader.nextPage()) != null) {
+                totalRows += page.getPositionCount();
+                maxObservedBatchSize = max(maxObservedBatchSize, page.getPositionCount());
+                batchCount++;
+                ArrayBlock arrays = (ArrayBlock) page.getBlock(0);
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    assertThat(arrays.isNull(position)).isFalse();
+                    assertThat(arrays.getArray(position).getPositionCount()).isEqualTo(elementsPerRow);
+                }
+            }
+            assertThat(totalRows).isEqualTo(rowCount);
+            // Without presence-level size accounting, batches double up to rowCount (1, 2, 4, 8, 16).
+            assertThat(maxObservedBatchSize).isLessThan(16);
+            assertThat(batchCount).isGreaterThan(5);
+        }
+    }
+
+    @Test
+    public void testPresenceOnlyStructAcrossRowGroupsWithPredicate(@TempDir Path tempDir)
+            throws IOException
+    {
+        int rowsPerRowGroup = 200;
+        int totalRowCount = rowsPerRowGroup * 2;
+        int pageRowCount = 50;
+        int minId = 100;
+        MessageType fileSchema = MessageTypeParser.parseMessageType(
+                """
+                message test {
+                  required int32 id;
+                  optional group meta {
+                    optional int32 old;
+                  }
+                }
+                """);
+        Path file = tempDir.resolve("presence_row_groups.parquet");
+        SimpleGroupFactory factory = new SimpleGroupFactory(fileSchema);
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withType(fileSchema)
+                .withRowGroupRowCountLimit(rowsPerRowGroup)
+                .withPageRowCountLimit(pageRowCount)
+                .withDictionaryEncoding(false)
+                .build()) {
+            for (int row = 0; row < totalRowCount; row++) {
+                Group group = factory.newGroup().append("id", row);
+                if (row % 3 != 0) {
+                    group.addGroup("meta").append("old", row);
+                }
+                writer.write(group);
+            }
+        }
+
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(32)
+                .build();
+        ParquetDataSource dataSource = new FileParquetDataSource(file.toFile(), options);
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        assertThat(metadata.getBlocks()).hasSize(2);
+        MessageType schema = metadata.getFileMetaData().getSchema();
+        ColumnDescriptor idDescriptor = schema.getColumnDescription(new String[] {"id"});
+        ColumnDescriptor presenceDescriptor = schema.getColumnDescription(new String[] {"meta", "old"});
+        Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(schema, schema);
+        TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(ImmutableMap.of(
+                idDescriptor, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(INTEGER, (long) minId)), false)));
+        TupleDomainParquetPredicate predicate = buildPredicate(schema, domain, descriptorsByPath, UTC);
+        List<RowGroupInfo> rowGroups = getFilteredRowGroups(
+                0,
+                dataSource.getEstimatedSize(),
+                dataSource,
+                metadata,
+                ImmutableList.of(domain),
+                ImmutableList.of(predicate),
+                descriptorsByPath,
+                UTC,
+                1000,
+                options);
+        assertThat(rowGroups).hasSize(2);
+
+        PrimitiveField idField = new PrimitiveField(INTEGER, true, idDescriptor, 1);
+        RowType metaType = RowType.from(List.of(RowType.field("x", INTEGER)));
+        GroupField metaField = new GroupField(
+                metaType,
+                0,
+                1,
+                false,
+                ImmutableList.of(Optional.empty()),
+                Optional.of(new PresenceField(2, presenceDescriptor)));
+
+        try (ParquetReader reader = new ParquetReader(
+                Optional.ofNullable(metadata.getFileMetaData().getCreatedBy()),
+                ImmutableList.of(new Column("id", idField), new Column("meta", metaField)),
+                false,
+                rowGroups,
+                dataSource,
+                UTC,
+                newSimpleAggregatedMemoryContext(),
+                options,
+                RuntimeException::new,
+                ImmutableList.of(predicate),
+                Optional.empty(),
+                Optional.empty())) {
+            List<Integer> seenIds = new ArrayList<>();
+            int batchIndex = 0;
+            int loadedBatches = 0;
+            int skippedBatches = 0;
+            SourcePage page;
+            while ((page = reader.nextPage()) != null) {
+                Block idBlock = page.getBlock(0);
+                // Intentionally skip loading meta on every second batch to exercise skipped batches on the levels-only reader.
+                boolean loadMeta = (batchIndex++ % 2 == 0);
+                RowBlock metaBlock = loadMeta ? (RowBlock) page.getBlock(1) : null;
+                if (loadMeta) {
+                    loadedBatches++;
+                }
+                else {
+                    skippedBatches++;
+                }
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    int id = INTEGER.getInt(idBlock, position);
+                    seenIds.add(id);
+                    if (loadMeta) {
+                        assertThat(metaBlock.isNull(position)).isEqualTo(id % 3 == 0);
+                    }
+                }
+            }
+            assertThat(loadedBatches).isGreaterThan(1);
+            assertThat(skippedBatches).isGreaterThan(0);
+            assertThat(seenIds).containsExactlyElementsOf(IntStream.range(minId, totalRowCount).boxed().toList());
         }
     }
 }

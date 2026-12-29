@@ -341,10 +341,25 @@ public final class PageReader
         }
     }
 
-    public DictionaryPage readDictionaryPage()
+    private void checkDictionaryCanBeRead()
     {
         checkState(!dictionaryAlreadyRead, "Dictionary was already read");
         checkState(dataPageReadCount == 0, "Dictionary has to be read first but %s was read already", dataPageReadCount);
+    }
+
+    void skipDictionaryPage()
+    {
+        checkDictionaryCanBeRead();
+        dictionaryAlreadyRead = true;
+        if (peekCompressedPage() instanceof DictionaryPage) {
+            nextCompressedPage();
+            releaseCurrentPage();
+        }
+    }
+
+    public DictionaryPage readDictionaryPage()
+    {
+        checkDictionaryCanBeRead();
         dictionaryAlreadyRead = true;
         if (!(peekCompressedPage() instanceof DictionaryPage)) {
             return null;

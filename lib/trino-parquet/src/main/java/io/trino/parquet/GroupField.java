@@ -31,8 +31,20 @@ public class GroupField
         extends Field
 {
     private final List<Optional<Field>> children;
+    private final Optional<PresenceField> presenceField;
 
     public GroupField(Type type, int repetitionLevel, int definitionLevel, boolean required, List<Optional<Field>> children)
+    {
+        this(type, repetitionLevel, definitionLevel, required, children, Optional.empty());
+    }
+
+    public GroupField(
+            Type type,
+            int repetitionLevel,
+            int definitionLevel,
+            boolean required,
+            List<Optional<Field>> children,
+            Optional<PresenceField> presenceField)
     {
         super(type, repetitionLevel, definitionLevel, required);
 
@@ -44,11 +56,19 @@ public class GroupField
         }
 
         this.children = ImmutableList.copyOf(requireNonNull(children, "children is null"));
+        this.presenceField = requireNonNull(presenceField, "presenceField is null");
+        checkArgument(presenceField.isEmpty() || type instanceof RowType, "presenceField is only supported for RowType");
+        checkArgument(presenceField.isEmpty() || this.children.stream().allMatch(Optional::isEmpty), "presenceField is only valid when all children are absent");
     }
 
     public List<Optional<Field>> getChildren()
     {
         return children;
+    }
+
+    public Optional<PresenceField> getPresenceField()
+    {
+        return presenceField;
     }
 
     @Override
@@ -62,6 +82,7 @@ public class GroupField
                 .add("children", getChildren().stream()
                         .map(field -> field.orElse(null))
                         .collect(toList()))
+                .add("presenceField", presenceField.orElse(null))
                 .toString();
     }
 }

@@ -16,6 +16,7 @@ package io.trino.parquet.reader;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.PresenceField;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.decoders.ValueDecoders;
@@ -34,6 +35,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
@@ -94,6 +96,15 @@ public final class ColumnReaderFactory
     {
         this.timeZone = requireNonNull(timeZone, "dateTimeZone is null");
         this.vectorizedDecodingEnabled = readerOptions.isVectorizedDecodingEnabled() && isVectorizedDecodingSupported();
+    }
+
+    LevelsReader createLevelsReader(PresenceField field, AggregatedMemoryContext aggregatedMemoryContext)
+    {
+        LocalMemoryContext memoryContext = aggregatedMemoryContext.newLocalMemoryContext(LevelsReader.class.getSimpleName());
+        return new LevelsOnlyColumnReader(
+                field,
+                maxLevel -> createLevelsDecoder(maxLevel, vectorizedDecodingEnabled),
+                memoryContext);
     }
 
     public ColumnReader create(PrimitiveField field, AggregatedMemoryContext aggregatedMemoryContext)
@@ -298,7 +309,7 @@ public final class ColumnReaderFactory
                 decodersProvider.create(PLAIN),
                 isNonNull,
                 vectorizedDecodingEnabled);
-        if (isFlatColumn(field)) {
+        if (isFlatColumn(field.getDescriptor())) {
             return new FlatColumnReader<>(
                     field,
                     decodersProvider,
@@ -315,9 +326,9 @@ public final class ColumnReaderFactory
                 memoryContext);
     }
 
-    static boolean isFlatColumn(PrimitiveField field)
+    static boolean isFlatColumn(ColumnDescriptor descriptor)
     {
-        return field.getDescriptor().getPath().length == 1 && field.getRepetitionLevel() == 0;
+        return descriptor.getPath().length == 1 && descriptor.getMaxRepetitionLevel() == 0;
     }
 
     private static boolean isLogicalUuid(LogicalTypeAnnotation annotation)
