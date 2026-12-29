@@ -332,7 +332,9 @@ public class DeltaByteArrayDecoders
             System.arraycopy(inputBytes, inputOffset, output, outputOffset, outputLength);
             inputOffset += outputLength;
             outputOffset += outputLength;
-            input.skip(inputOffset - inputOffsetStart);
+            int consumedLength = inputOffset - inputOffsetStart;
+            input.checkAvailable(consumedLength);
+            input.skip(consumedLength);
 
             if (inputLengthsOffset + length < prefixLengths.length) {
                 // Prepare prefix for next read if end of input has not been reached
