@@ -445,7 +445,7 @@ final class TestVariableWidthBlockBuilder
             // every other long value, and the short values
             int[] positions = IntStream.concat(IntStream.range(0, 20).map(position -> 2 * position), IntStream.range(40, 44)).toArray();
 
-            assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 0, positions.length)).isFalse();
+            assertThat(VariableWidthValueCopy.isNearlyRange(positions, 0, positions.length)).isFalse();
             assertThat(ChunkedValueCopy.chunkedCopyLength(positions.length, 20 * valueLengths[i] + 6, valueLengths[i])).isEqualTo(chunkedCopyLengths[i]);
             assertAppendPositions(block, positions);
             assertAppendPositions(atEndOfArray(block), positions);
@@ -477,15 +477,15 @@ final class TestVariableWidthBlockBuilder
     @Test
     public void testIsNearlyRange()
     {
-        assertThat(VariableWidthBlockBuilder.isNearlyRange(new int[] {7}, 0, 1)).isTrue();
-        assertThat(VariableWidthBlockBuilder.isNearlyRange(IntStream.range(5, 15).toArray(), 0, 10)).isTrue();
-        assertThat(VariableWidthBlockBuilder.isNearlyRange(new int[] {5, 7}, 0, 2)).isFalse();
+        assertThat(VariableWidthValueCopy.isNearlyRange(new int[] {7}, 0, 1)).isTrue();
+        assertThat(VariableWidthValueCopy.isNearlyRange(IntStream.range(5, 15).toArray(), 0, 10)).isTrue();
+        assertThat(VariableWidthValueCopy.isNearlyRange(new int[] {5, 7}, 0, 2)).isFalse();
         // 64 positions that leave out two positions, which is one for every 32 that they include, and three
         int[] positions = IntStream.range(0, 67).filter(position -> position != 10 && position != 40).toArray();
-        assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 0, 64)).isTrue();
-        assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 1, 64)).isTrue();
+        assertThat(VariableWidthValueCopy.isNearlyRange(positions, 0, 64)).isTrue();
+        assertThat(VariableWidthValueCopy.isNearlyRange(positions, 1, 64)).isTrue();
         positions[63] = 66;
-        assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 0, 64)).isFalse();
+        assertThat(VariableWidthValueCopy.isNearlyRange(positions, 0, 64)).isFalse();
     }
 
     private static BlockBuilder blockBuilder()
@@ -527,7 +527,7 @@ final class TestVariableWidthBlockBuilder
 
             // increasing positions that leave out most positions, which are copied in chunks where the lengths allow it
             int[] sparse = random.ints(0, positionCount - 1).distinct().limit(60).sorted().toArray();
-            assertThat(VariableWidthBlockBuilder.isNearlyRange(sparse, 0, sparse.length)).isFalse();
+            assertThat(VariableWidthValueCopy.isNearlyRange(sparse, 0, sparse.length)).isFalse();
             assertAppendPositions(source, sparse);
             // the same up to the last position, whose value is at the end of the array
             int[] sparseToEnd = Arrays.copyOf(sparse, sparse.length + 1);
@@ -542,7 +542,7 @@ final class TestVariableWidthBlockBuilder
 
             // positions that follow each other, whose values are copied as one range
             int[] range = IntStream.range(1, positionCount).toArray();
-            assertThat(VariableWidthBlockBuilder.isNearlyRange(range, 0, range.length)).isTrue();
+            assertThat(VariableWidthValueCopy.isNearlyRange(range, 0, range.length)).isTrue();
             assertAppendPositions(source, range);
         }
     }
@@ -587,7 +587,7 @@ final class TestVariableWidthBlockBuilder
         Slice rawSlice = source.getRawSlice();
         for (boolean copyInChunks : new boolean[] {true, false}) {
             byte[] copied = new byte[size];
-            VariableWidthBlockBuilder.copyValues(rawSlice.byteArray(), rawSlice.byteArrayOffset(), source.getRawOffsets(), source.getRawArrayBase(), positions, 0, positions.length, copied, targetOffsets, 0, size, maxLength, copyInChunks);
+            VariableWidthValueCopy.copyValues(rawSlice.byteArray(), rawSlice.byteArrayOffset(), source.getRawOffsets(), source.getRawArrayBase(), positions, 0, positions.length, copied, targetOffsets, 0, size, maxLength, copyInChunks);
             assertThat(copied).isEqualTo(expectedBytes);
         }
     }
