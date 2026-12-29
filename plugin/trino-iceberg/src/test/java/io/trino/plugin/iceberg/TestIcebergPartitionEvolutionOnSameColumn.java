@@ -21,6 +21,8 @@ import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 
+import java.util.List;
+
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.Floci.FLOCI_ACCESS_KEY;
@@ -145,6 +147,15 @@ public class TestIcebergPartitionEvolutionOnSameColumn
         // $files must still read it. See https://github.com/trinodb/trino/issues/31435
         assertQuerySucceeds("SELECT partition FROM \"" + tableName + "$files\"");
         assertThat(query("SELECT count(*) FROM \"" + tableName + "$files\"")).matches("VALUES BIGINT '2'");
+
+        // $entries and $all_entries must read it as well
+        for (String entriesTable : List.of("entries", "all_entries")) {
+            assertThat(query("SELECT count(*) FROM \"" + tableName + "$" + entriesTable + "\"")).matches("VALUES BIGINT '2'");
+            assertThat(query("SELECT data_file.partition FROM \"" + tableName + "$" + entriesTable + "\""))
+                    .matches("VALUES " +
+                            "ROW(CAST(ROW('a', null) AS ROW(a_trunc_1000 varchar, a_trunc varchar))), " +
+                            "ROW(CAST(ROW(null, 'abcd') AS ROW(a_trunc_1000 varchar, a_trunc varchar)))");
+        }
 
         // Fix partition evolution by setting the partitioning to use the same truncation level as the current configuration
         assertUpdate("ALTER TABLE " + tableName + " SET PROPERTIES partitioning = ARRAY['truncate(a, 10)']");
