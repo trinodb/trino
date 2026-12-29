@@ -190,6 +190,21 @@ public interface Metadata
     TableStatistics getTableStatistics(Session session, TableHandle tableHandle);
 
     /**
+     * Looks up the relations concurrently, for the relations in catalogs that support concurrent
+     * metadata access, and keeps the results for the rest of the query. Later calls that resolve
+     * one of these relations in the same session use the kept results instead of calling the
+     * connector. Failed lookups are not kept, so the later call repeats them and reports the failure.
+     */
+    void prefetchRelations(Session session, Collection<QualifiedObjectName> relations);
+
+    /**
+     * Return statistics for the specified tables, fetched concurrently. Tables in catalogs that do
+     * not support concurrent metadata access, and tables whose statistics could not be fetched,
+     * are omitted.
+     */
+    Map<TableHandle, TableStatistics> fetchTableStatisticsConcurrently(Session session, Collection<TableHandle> tableHandles);
+
+    /**
      * Get the relation names that match the specified table prefix (never null).
      * This includes all relations (e.g. tables, views, materialized views).
      */

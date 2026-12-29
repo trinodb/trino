@@ -47,7 +47,8 @@ public interface Connector
 
     /**
      * Guaranteed to be called at most once per transaction. The returned metadata will only be accessed
-     * in a single threaded context.
+     * in a single threaded context, except for the methods it returns from
+     * {@link ConnectorMetadata#getConcurrentMetadata()}.
      */
     default ConnectorMetadata getMetadata(ConnectorSession session, ConnectorTransactionHandle transactionHandle)
     {

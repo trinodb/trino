@@ -16,7 +16,14 @@ package io.trino.cost;
 import io.trino.metadata.TableHandle;
 import io.trino.spi.statistics.TableStatistics;
 
+import java.util.Collection;
+
 public interface TableStatsProvider
 {
     TableStatistics getTableStatistics(TableHandle tableHandle);
+
+    /**
+     * Fetches the statistics of the tables ahead of their use, concurrently where the catalogs support it.
+     */
+    default void prefetchTableStatistics(Collection<TableHandle> tableHandles) {}
 }

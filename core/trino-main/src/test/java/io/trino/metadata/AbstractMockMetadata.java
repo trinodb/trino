@@ -254,6 +254,15 @@ public abstract class AbstractMockMetadata
     }
 
     @Override
+    public void prefetchRelations(Session session, Collection<QualifiedObjectName> relations) {}
+
+    @Override
+    public Map<TableHandle, TableStatistics> fetchTableStatisticsConcurrently(Session session, Collection<TableHandle> tableHandles)
+    {
+        return ImmutableMap.of();
+    }
+
+    @Override
     public List<QualifiedObjectName> listTables(Session session, QualifiedTablePrefix prefix)
     {
         throw new UnsupportedOperationException();
