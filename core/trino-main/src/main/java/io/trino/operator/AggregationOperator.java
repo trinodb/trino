@@ -92,6 +92,7 @@ public class AggregationOperator
         this.userMemoryContext = operatorContext.localUserMemoryContext();
 
         aggregates = aggregatorFactories.stream()
+                .map(AggregatorFactory::duplicate)
                 .map(AggregatorFactory::createAggregator)
                 .collect(toImmutableList());
     }

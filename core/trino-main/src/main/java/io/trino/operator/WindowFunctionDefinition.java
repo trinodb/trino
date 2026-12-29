@@ -24,6 +24,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Supplier;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
 public class WindowFunctionDefinition
@@ -33,16 +34,16 @@ public class WindowFunctionDefinition
     private final Optional<FrameInfo> frameInfo;
     private final List<Integer> argumentChannels;
     private final boolean ignoreNulls;
-    private final List<Supplier<Object>> lambdaProviders;
+    private final List<Supplier<Supplier<Object>>> lambdaProviderFactories;
 
-    public static WindowFunctionDefinition window(WindowFunctionSupplier functionSupplier, Type type, FrameInfo frameInfo, boolean ignoreNulls, List<Supplier<Object>> lambdaProviders, List<Integer> inputs)
+    public static WindowFunctionDefinition window(WindowFunctionSupplier functionSupplier, Type type, FrameInfo frameInfo, boolean ignoreNulls, List<Supplier<Supplier<Object>>> lambdaProviderFactories, List<Integer> inputs)
     {
-        return new WindowFunctionDefinition(functionSupplier, type, Optional.of(frameInfo), ignoreNulls, lambdaProviders, inputs);
+        return new WindowFunctionDefinition(functionSupplier, type, Optional.of(frameInfo), ignoreNulls, lambdaProviderFactories, inputs);
     }
 
-    public static WindowFunctionDefinition window(WindowFunctionSupplier functionSupplier, Type type, FrameInfo frameInfo, boolean ignoreNulls, List<Supplier<Object>> lambdaProviders, Integer... inputs)
+    public static WindowFunctionDefinition window(WindowFunctionSupplier functionSupplier, Type type, FrameInfo frameInfo, boolean ignoreNulls, List<Supplier<Supplier<Object>>> lambdaProviderFactories, Integer... inputs)
     {
-        return window(functionSupplier, type, frameInfo, ignoreNulls, lambdaProviders, Arrays.asList(inputs));
+        return window(functionSupplier, type, frameInfo, ignoreNulls, lambdaProviderFactories, Arrays.asList(inputs));
     }
 
     /**
@@ -51,9 +52,9 @@ public class WindowFunctionDefinition
      * The corresponding FrameInfo is common to all window functions, and it is
      * a property of PatternRecognitionPartition.
      */
-    public static WindowFunctionDefinition window(WindowFunctionSupplier functionSupplier, Type type, boolean ignoreNulls, List<Supplier<Object>> lambdaProviders, List<Integer> inputs)
+    public static WindowFunctionDefinition window(WindowFunctionSupplier functionSupplier, Type type, boolean ignoreNulls, List<Supplier<Supplier<Object>>> lambdaProviderFactories, List<Integer> inputs)
     {
-        return new WindowFunctionDefinition(functionSupplier, type, Optional.empty(), ignoreNulls, lambdaProviders, inputs);
+        return new WindowFunctionDefinition(functionSupplier, type, Optional.empty(), ignoreNulls, lambdaProviderFactories, inputs);
     }
 
     private WindowFunctionDefinition(
@@ -61,20 +62,20 @@ public class WindowFunctionDefinition
             Type type,
             Optional<FrameInfo> frameInfo,
             boolean ignoreNulls,
-            List<Supplier<Object>> lambdaProviders,
+            List<Supplier<Supplier<Object>>> lambdaProviderFactories,
             List<Integer> argumentChannels)
     {
         requireNonNull(functionSupplier, "functionSupplier is null");
         requireNonNull(type, "type is null");
         requireNonNull(frameInfo, "frameInfo is null");
-        requireNonNull(lambdaProviders, "lambdaProviders is null");
+        requireNonNull(lambdaProviderFactories, "lambdaProviderFactories is null");
         requireNonNull(argumentChannels, "argumentChannels is null");
 
         this.functionSupplier = functionSupplier;
         this.type = type;
         this.frameInfo = frameInfo;
         this.ignoreNulls = ignoreNulls;
-        this.lambdaProviders = lambdaProviders;
+        this.lambdaProviderFactories = ImmutableList.copyOf(lambdaProviderFactories);
         this.argumentChannels = ImmutableList.copyOf(argumentChannels);
     }
 
@@ -88,8 +89,14 @@ public class WindowFunctionDefinition
         return type;
     }
 
+    /**
+     * Creates the window function for one operator, with its own lambda providers.
+     */
     public MappedWindowFunction createWindowFunction()
     {
+        List<Supplier<Object>> lambdaProviders = lambdaProviderFactories.stream()
+                .map(Supplier::get)
+                .collect(toImmutableList());
         return new MappedWindowFunction(functionSupplier.createWindowFunction(ignoreNulls, lambdaProviders), argumentChannels);
     }
 }

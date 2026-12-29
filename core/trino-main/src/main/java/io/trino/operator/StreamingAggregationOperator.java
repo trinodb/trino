@@ -206,6 +206,7 @@ public class StreamingAggregationOperator
             this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
 
             this.aggregates = requireNonNull(aggregatorFactories, "aggregatorFactories is null").stream()
+                    .map(AggregatorFactory::duplicate)
                     .map(AggregatorFactory::createAggregator)
                     .collect(toImmutableList());
             this.pageBuilder = new PageBuilder(toTypes(groupByTypes, aggregates));

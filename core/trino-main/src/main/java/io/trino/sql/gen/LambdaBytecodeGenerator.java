@@ -260,9 +260,9 @@ public final class LambdaBytecodeGenerator
         MethodDefinition get = definition.method("get", Object.class).access(PUBLIC);
         get.body().ret(get.thisVariable().getField(lambdaField));
 
-        // Do not route through generateLambda: a single LambdaProvider instance is shared across
-        // driver threads that construct accumulators from it, whereas generateLambda's capture-free
-        // cache uses unsynchronized field writes that are only safe for single-threaded instances.
+        // Cached function instances, such as array_distinct's, can hold mutable state, so each
+        // operator creates its own LambdaProvider. The lambda is built once here rather than
+        // through generateLambda, whose capture-free cache is checked each time the lambda is evaluated.
         Parameter session = arg("session", ConnectorSession.class);
         MethodDefinition constructor = definition.constructor(session).access(PUBLIC);
         constructor.body().invokeSuperConstructor();
