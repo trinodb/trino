@@ -16,6 +16,8 @@ package io.trino.sql.gen;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Test;
 
+import static org.assertj.core.api.Assertions.assertThat;
+
 public class TestBenchmarkColumnarFilter
 {
     @Test
@@ -26,6 +28,23 @@ public class TestBenchmarkColumnarFilter
             benchmark.columnarEvaluationEnabled = columnarEvaluationEnabled;
             benchmark.setup();
             benchmark.compiled();
+        }
+    }
+
+    @Test
+    public void testBenchmarkVarcharContains()
+    {
+        for (BenchmarkVarcharContains.Literal literal : BenchmarkVarcharContains.Literal.values()) {
+            long[] selected = new long[2];
+            for (boolean vectorized : ImmutableList.of(false, true)) {
+                BenchmarkVarcharContains benchmark = new BenchmarkVarcharContains();
+                benchmark.literal = literal;
+                benchmark.matchRate = 0.1;
+                benchmark.vectorized = vectorized;
+                benchmark.setup();
+                selected[vectorized ? 1 : 0] = benchmark.filter();
+            }
+            assertThat(selected[1]).as(literal.name()).isPositive().isEqualTo(selected[0]);
         }
     }
 
