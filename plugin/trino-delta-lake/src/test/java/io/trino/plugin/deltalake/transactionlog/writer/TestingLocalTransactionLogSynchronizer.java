@@ -26,6 +26,7 @@ import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static java.nio.file.StandardCopyOption.ATOMIC_MOVE;
@@ -37,14 +38,52 @@ public class TestingLocalTransactionLogSynchronizer
         implements TransactionLogSynchronizer
 {
     private final DeltaLakeFileSystemFactory fileSystemFactory;
+    private final AtomicReference<Runnable> beforeNextWrite = new AtomicReference<>();
+    private final AtomicReference<RuntimeException> failureAfterNextWrite = new AtomicReference<>();
 
     public TestingLocalTransactionLogSynchronizer(DeltaLakeFileSystemFactory fileSystemFactory)
     {
         this.fileSystemFactory = requireNonNull(fileSystemFactory, "fileSystemFactory is null");
     }
 
+    /**
+     * Runs the action before the next write, for example to commit a concurrent change.
+     * An action that throws fails the write without writing its entry.
+     */
+    public void beforeNextWrite(Runnable action)
+    {
+        beforeNextWrite.set(requireNonNull(action, "action is null"));
+    }
+
+    /**
+     * Fails the next write after its entry is written, as when the storage applies a write but the response is lost.
+     */
+    public void failAfterNextWrite(RuntimeException failure)
+    {
+        failureAfterNextWrite.set(requireNonNull(failure, "failure is null"));
+    }
+
+    public void clearInjectedActions()
+    {
+        beforeNextWrite.set(null);
+        failureAfterNextWrite.set(null);
+    }
+
     @Override
     public void write(ConnectorSession session, Optional<DeltaLakeTableCredentials> tableCredentials, String clusterId, Location newLogEntryPath, byte[] entryContents)
+    {
+        Runnable action = beforeNextWrite.getAndSet(null);
+        if (action != null) {
+            action.run();
+        }
+        writeEntry(session, tableCredentials, newLogEntryPath, entryContents);
+        RuntimeException failure = failureAfterNextWrite.getAndSet(null);
+        if (failure != null) {
+            throw failure;
+        }
+    }
+
+    private void writeEntry(ConnectorSession session, Optional<DeltaLakeTableCredentials> tableCredentials, Location newLogEntryPath, byte[] entryContents)
     {
         try {
             TrinoFileSystem fileSystem = fileSystemFactory.create(session, tableCredentials);

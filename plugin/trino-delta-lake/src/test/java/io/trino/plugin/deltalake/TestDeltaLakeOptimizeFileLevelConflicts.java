@@ -240,7 +240,7 @@ public class TestDeltaLakeOptimizeFileLevelConflicts
         Set<DeltaLakeScannedDataFile> scannedDataFiles = scannedFiles.stream()
                 .map(path -> new DeltaLakeScannedDataFile(path, ImmutableMap.of(), Optional.empty()))
                 .collect(toImmutableSet());
-        checkForConcurrentOptimizeConflicts(fileSystem(), table.location, scannedDataFiles, table.readVersion, currentVersion);
+        checkForConcurrentOptimizeConflicts(fileSystem(), table.location, scannedDataFiles, table.readVersion, currentVersion, _ -> false);
     }
 
     private TrinoFileSystem fileSystem()
