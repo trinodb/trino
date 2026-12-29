@@ -137,6 +137,49 @@ class TestRemoveRedundantLogicalTerms
                         new IsNull(new Call(RANDOM, ImmutableList.of()))))));
     }
 
+    @Test
+    void testBinaryFastPath()
+    {
+        Expression nestedOr = new Logical(OR, ImmutableList.of(new Reference(BOOLEAN, "b"), new Reference(BOOLEAN, "c")));
+        Expression nestedAnd = new Logical(AND, ImmutableList.of(new Reference(BOOLEAN, "b"), new Reference(BOOLEAN, "c")));
+        Reference referenceA = new Reference(BOOLEAN, "a");
+
+        assertThat(optimize(new Logical(AND, ImmutableList.of(referenceA, nestedOr))))
+                .isEqualTo(Optional.empty());
+        assertThat(optimize(new Logical(AND, ImmutableList.of(TRUE, nestedOr))))
+                .isEqualTo(Optional.of(nestedOr));
+        assertThat(optimize(new Logical(AND, ImmutableList.of(nestedOr, TRUE))))
+                .isEqualTo(Optional.of(nestedOr));
+        assertThat(optimize(new Logical(AND, ImmutableList.of(nestedOr, nestedOr))))
+                .isEqualTo(Optional.of(nestedOr));
+        assertThat(optimize(new Logical(AND, ImmutableList.of(referenceA, referenceA))))
+                .isEqualTo(Optional.of(referenceA));
+
+        assertThat(optimize(new Logical(OR, ImmutableList.of(referenceA, nestedAnd))))
+                .isEqualTo(Optional.empty());
+        assertThat(optimize(new Logical(OR, ImmutableList.of(FALSE, nestedAnd))))
+                .isEqualTo(Optional.of(nestedAnd));
+        assertThat(optimize(new Logical(OR, ImmutableList.of(nestedAnd, FALSE))))
+                .isEqualTo(Optional.of(nestedAnd));
+        assertThat(optimize(new Logical(OR, ImmutableList.of(nestedAnd, nestedAnd))))
+                .isEqualTo(Optional.of(nestedAnd));
+        assertThat(optimize(new Logical(OR, ImmutableList.of(referenceA, referenceA))))
+                .isEqualTo(Optional.of(referenceA));
+    }
+
+    @Test
+    void testTrailingNestedLogical()
+    {
+        Expression nestedOr = new Logical(OR, ImmutableList.of(new Reference(BOOLEAN, "b"), new Reference(BOOLEAN, "c")));
+        Reference referenceA = new Reference(BOOLEAN, "a");
+        Reference referenceB = new Reference(BOOLEAN, "b");
+
+        assertThat(optimize(new Logical(AND, ImmutableList.of(referenceA, referenceB, nestedOr))))
+                .isEqualTo(Optional.empty());
+        assertThat(optimize(new Logical(AND, ImmutableList.of(referenceA, referenceA, nestedOr))))
+                .isEqualTo(Optional.of(new Logical(AND, ImmutableList.of(referenceA, nestedOr))));
+    }
+
     private Optional<Expression> optimize(Expression expression)
     {
         return new RemoveRedundantLogicalTerms().apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());

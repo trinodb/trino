@@ -117,6 +117,39 @@ class TestSimplifyComplementaryLogicalTerms
                 .isEqualTo(Optional.empty());
     }
 
+    @Test
+    void testReversedBinaryComplementary()
+    {
+        Reference a = new Reference(BOOLEAN, "a");
+        Expression notA = not(FUNCTIONS.getMetadata(), CHAR_VARCHAR_COERCION, a);
+        Expression nestedOr = new Logical(OR, ImmutableList.of(new Reference(BOOLEAN, "b"), new Reference(BOOLEAN, "c")));
+
+        assertThat(optimize(new Logical(AND, ImmutableList.of(notA, a))))
+                .isEqualTo(Optional.of(new Logical(AND, ImmutableList.of(a, new IsNull(a)))));
+        assertThat(optimize(new Logical(OR, ImmutableList.of(notA, a))))
+                .isEqualTo(Optional.of(new Logical(OR, ImmutableList.of(a, not(FUNCTIONS.getMetadata(), CHAR_VARCHAR_COERCION, new IsNull(a))))));
+        assertThat(optimize(new Logical(AND, ImmutableList.of(notA, nestedOr))))
+                .isEqualTo(Optional.empty());
+    }
+
+    @Test
+    void testMultiTermWithNestedLogical()
+    {
+        Reference a = new Reference(BOOLEAN, "a");
+        Reference b = new Reference(BOOLEAN, "b");
+        Expression notA = not(FUNCTIONS.getMetadata(), CHAR_VARCHAR_COERCION, a);
+        Expression notB = not(FUNCTIONS.getMetadata(), CHAR_VARCHAR_COERCION, b);
+        Expression nestedOr = new Logical(OR, ImmutableList.of(b, new Reference(BOOLEAN, "c")));
+
+        assertThat(optimize(new Logical(AND, ImmutableList.of(notA, notB, nestedOr))))
+                .isEqualTo(Optional.empty());
+        assertThat(optimize(new Logical(AND, ImmutableList.of(notA, notB, a, nestedOr))))
+                .isEqualTo(Optional.of(new Logical(AND, ImmutableList.of(
+                        new Logical(AND, ImmutableList.of(a, new IsNull(a))),
+                        notB,
+                        nestedOr))));
+    }
+
     private Optional<Expression> optimize(Expression expression)
     {
         return new SimplifyComplementaryLogicalTerms(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());
