@@ -363,7 +363,7 @@ public class CompressingEncryptingPageSerializer
             int currentIndex = sourceIndex;
             int shortsRemaining = length;
             while (shortsRemaining > 0) {
-                ensureCapacityFor(min(Long.BYTES, shortsRemaining * Short.BYTES));
+                ensureCapacityFor(min(shortsRemaining, Long.BYTES / Short.BYTES) * Short.BYTES);
                 int bufferCapacity = buffer.remainingCapacity();
                 int shortsToCopy = min(shortsRemaining, bufferCapacity / Short.BYTES);
                 buffer.writeShorts(source, currentIndex, shortsToCopy);
@@ -380,7 +380,7 @@ public class CompressingEncryptingPageSerializer
             int currentIndex = sourceIndex;
             int intsRemaining = length;
             while (intsRemaining > 0) {
-                ensureCapacityFor(min(Long.BYTES, intsRemaining * Integer.BYTES));
+                ensureCapacityFor(min(intsRemaining, Long.BYTES / Integer.BYTES) * Integer.BYTES);
                 int bufferCapacity = buffer.remainingCapacity();
                 int intsToCopy = min(intsRemaining, bufferCapacity / Integer.BYTES);
                 buffer.writeInts(source, currentIndex, intsToCopy);
@@ -397,7 +397,7 @@ public class CompressingEncryptingPageSerializer
             int currentIndex = sourceIndex;
             int longsRemaining = length;
             while (longsRemaining > 0) {
-                ensureCapacityFor(min(Long.BYTES, longsRemaining * Long.BYTES));
+                ensureCapacityFor(Long.BYTES);
                 int bufferCapacity = buffer.remainingCapacity();
                 int longsToCopy = min(longsRemaining, bufferCapacity / Long.BYTES);
                 buffer.writeLongs(source, currentIndex, longsToCopy);
@@ -414,7 +414,7 @@ public class CompressingEncryptingPageSerializer
             int currentIndex = sourceIndex;
             int floatsRemaining = length;
             while (floatsRemaining > 0) {
-                ensureCapacityFor(min(Long.BYTES, floatsRemaining * Float.BYTES));
+                ensureCapacityFor(min(floatsRemaining, Long.BYTES / Float.BYTES) * Float.BYTES);
                 int bufferCapacity = buffer.remainingCapacity();
                 int floatsToCopy = min(floatsRemaining, bufferCapacity / Float.BYTES);
                 buffer.writeFloats(source, currentIndex, floatsToCopy);
@@ -431,7 +431,7 @@ public class CompressingEncryptingPageSerializer
             int currentIndex = sourceIndex;
             int doublesRemaining = length;
             while (doublesRemaining > 0) {
-                ensureCapacityFor(min(Long.BYTES, doublesRemaining * Double.BYTES));
+                ensureCapacityFor(Double.BYTES);
                 int bufferCapacity = buffer.remainingCapacity();
                 int doublesToCopy = min(doublesRemaining, bufferCapacity / Double.BYTES);
                 buffer.writeDoubles(source, currentIndex, doublesToCopy);
