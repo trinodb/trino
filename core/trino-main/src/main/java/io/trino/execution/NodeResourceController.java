@@ -106,7 +106,7 @@ public class NodeResourceController
             NodeMemoryConfig nodeMemoryConfig)
     {
         this(localMemoryManager.getMemoryPool(),
-                () -> activeV2Queries(sqlTaskManager.getAllTasks()),
+                () -> activeV2Queries(sqlTaskManager.getAllTasks(), sqlTaskManager.getAllV2Tasks()),
                 sqlTaskManager::setV2TaskBoundListener,
                 taskManagementExecutor.getExecutor(),
                 nodeMemoryConfig.getV2PressureAction(),
@@ -577,24 +577,22 @@ public class NodeResourceController
         }
     }
 
+    /**
+     * The queries with a dynamic budget, each with every task it has on this node, whichever engine runs the task.
+     */
     @VisibleForTesting
-    static Collection<ManagedQuery> activeV2Queries(Collection<SqlTask> allTasks)
+    static Collection<ManagedQuery> activeV2Queries(Collection<SqlTask> allTasks, Collection<V2WorkerTask> v2Tasks)
     {
         Map<QueryId, ActiveQueryAccumulator> byQuery = new LinkedHashMap<>();
         for (SqlTask task : allTasks) {
-            if (task.getTaskState().isDone()) {
-                continue;
+            if (!task.getTaskState().isDone()) {
+                accumulate(byQuery, task.getTaskId().queryId(), task.getQueryContext(), task.getTaskCreatedTime(), task::failed);
             }
-            QueryContext queryContext = task.getQueryContext();
-            Optional<DynamicQueryBudget> budget = queryContext.getDynamicQueryBudget();
-            if (budget.isEmpty()) {
-                continue;
+        }
+        for (V2WorkerTask task : v2Tasks) {
+            if (!task.getTaskState().isDone()) {
+                accumulate(byQuery, task.getTaskId().queryId(), task.getQueryContext(), task.getTaskCreatedTime(), task::fail);
             }
-            QueryId queryId = task.getTaskId().queryId();
-            ActiveQueryAccumulator accumulator = byQuery.computeIfAbsent(
-                    queryId,
-                    _ -> new ActiveQueryAccumulator(queryId, budget.orElseThrow(), task.getTaskCreatedTime()));
-            accumulator.addTask(task);
         }
         List<ManagedQuery> result = new ArrayList<>(byQuery.size());
         for (ActiveQueryAccumulator accumulator : byQuery.values()) {
@@ -603,11 +601,21 @@ public class NodeResourceController
         return result;
     }
 
+    private static void accumulate(Map<QueryId, ActiveQueryAccumulator> byQuery, QueryId queryId, QueryContext queryContext, Instant createdTime, Consumer<Throwable> failTask)
+    {
+        Optional<DynamicQueryBudget> budget = queryContext.getDynamicQueryBudget();
+        if (budget.isEmpty()) {
+            return;
+        }
+        byQuery.computeIfAbsent(queryId, _ -> new ActiveQueryAccumulator(queryId, budget.orElseThrow(), createdTime))
+                .addTask(createdTime, failTask);
+    }
+
     private static final class ActiveQueryAccumulator
     {
         private final QueryId queryId;
         private final DynamicQueryBudget budget;
-        private final List<SqlTask> tasks = new ArrayList<>();
+        private final List<Consumer<Throwable>> failTasks = new ArrayList<>();
         private Instant earliestCreatedTime;
 
         private ActiveQueryAccumulator(QueryId queryId, DynamicQueryBudget budget, Instant createdTime)
@@ -617,10 +625,9 @@ public class NodeResourceController
             this.earliestCreatedTime = createdTime;
         }
 
-        private void addTask(SqlTask task)
+        private void addTask(Instant created, Consumer<Throwable> failTask)
         {
-            tasks.add(task);
-            Instant created = task.getTaskCreatedTime();
+            failTasks.add(failTask);
             if (created.isBefore(earliestCreatedTime)) {
                 earliestCreatedTime = created;
             }
@@ -628,10 +635,10 @@ public class NodeResourceController
 
         private ManagedQuery toManagedQuery()
         {
-            List<SqlTask> taskSnapshot = ImmutableList.copyOf(tasks);
+            List<Consumer<Throwable>> taskSnapshot = ImmutableList.copyOf(failTasks);
             return new ManagedQuery(queryId, budget, earliestCreatedTime, cause -> {
-                for (SqlTask task : taskSnapshot) {
-                    task.failed(cause);
+                for (Consumer<Throwable> failTask : taskSnapshot) {
+                    failTask.accept(cause);
                 }
             });
         }

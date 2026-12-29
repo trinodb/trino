@@ -47,8 +47,8 @@ import io.trino.execution.v2.control.ControlMessages.UpdateTaskCommand;
 import io.trino.execution.v2.control.ControlledTaskHost;
 import io.trino.execution.v2.control.ForV2ControlPlane;
 import io.trino.execution.v2.control.HttpWorkerChannel;
-import io.trino.execution.v2.control.SqlTaskManagerTaskHost;
 import io.trino.execution.v2.control.V2ControlPlane;
+import io.trino.execution.v2.control.V2WorkerTaskHost;
 import io.trino.execution.v2.control.WorkerChannels;
 import io.trino.execution.v2.control.WorkerControlService;
 import io.trino.execution.v2.control.WorkerControlService.LocalEvents;
@@ -162,6 +162,11 @@ public class TestV2ControlPlane
                 .map(task -> task.taskStatus().nodeId())
                 .collect(toImmutableSet());
         assertThat(nodes).hasSize(3);
+        // the worker runs controlled tasks without the task objects of the default scheduler
+        for (TestingTrinoServer server : getDistributedQueryRunner().getServers()) {
+            assertThat(server.getTaskManager().getAllTasks()).noneMatch(task -> task.getTaskId().queryId().equals(result.queryId()));
+            assertThat(server.getTaskManager().getAllV2Tasks()).anyMatch(task -> task.getTaskId().queryId().equals(result.queryId()));
+        }
 
         StageInfo root = queryInfo.getStages().orElseThrow().getOutputStage();
         String coordinatorNodeId = getDistributedQueryRunner().getCoordinator().getInstance(Key.get(NodeInfo.class)).getNodeId();
@@ -428,7 +433,7 @@ public class TestV2ControlPlane
             // every task ended, and its worker forgot it
             assertEventually(() -> {
                 for (TestingTrinoServer server : queryRunner.getServers()) {
-                    assertThat(((SqlTaskManagerTaskHost) server.getInstance(Key.get(ControlledTaskHost.class))).hostedTasks()).isEmpty();
+                    assertThat(((V2WorkerTaskHost) server.getInstance(Key.get(ControlledTaskHost.class))).hostedTasks()).isEmpty();
                     assertThat(server.getTaskManager().getAllTaskInfo())
                             .allSatisfy(task -> assertThat(task.taskStatus().state().isDone()).isTrue());
                 }
@@ -555,7 +560,7 @@ public class TestV2ControlPlane
     private Set<String> hostedTasks()
     {
         return getDistributedQueryRunner().getServers().stream()
-                .flatMap(server -> ((SqlTaskManagerTaskHost) server.getInstance(Key.get(ControlledTaskHost.class))).hostedTasks().stream())
+                .flatMap(server -> ((V2WorkerTaskHost) server.getInstance(Key.get(ControlledTaskHost.class))).hostedTasks().stream())
                 .map(Object::toString)
                 .collect(toImmutableSet());
     }

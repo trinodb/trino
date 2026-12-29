@@ -23,7 +23,6 @@ import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
@@ -33,7 +32,6 @@ public class V2ControlPlaneConfig
     private Duration leaseDuration = new Duration(2, MINUTES);
     private Duration maxErrorDuration = new Duration(1, MINUTES);
     private Duration sessionRotationInterval = new Duration(3, MINUTES);
-    private Duration creditRefreshInterval = new Duration(50, MILLISECONDS);
     private Duration taskInfoUpdateInterval = new Duration(3, SECONDS);
     private Duration tombstoneDuration = new Duration(15, MINUTES);
     private int splitsPerTask = 16;
@@ -104,21 +102,6 @@ public class V2ControlPlaneConfig
     public V2ControlPlaneConfig setSessionRotationInterval(Duration sessionRotationInterval)
     {
         this.sessionRotationInterval = sessionRotationInterval;
-        return this;
-    }
-
-    @NotNull
-    @MinDuration("1ms")
-    public Duration getCreditRefreshInterval()
-    {
-        return creditRefreshInterval;
-    }
-
-    @Config("experimental.v2-control-plane-credit-refresh-interval")
-    @ConfigDescription("Interval at which a worker checks whether a task can take more splits")
-    public V2ControlPlaneConfig setCreditRefreshInterval(Duration creditRefreshInterval)
-    {
-        this.creditRefreshInterval = creditRefreshInterval;
         return this;
     }
 

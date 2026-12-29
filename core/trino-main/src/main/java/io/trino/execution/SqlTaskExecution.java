@@ -216,7 +216,7 @@ public class SqlTaskExecution
     }
 
     // this is a separate method to ensure that the `this` reference is not leaked during construction
-    private static TaskHandle createTaskHandle(
+    static TaskHandle createTaskHandle(
             TaskStateMachine taskStateMachine,
             TaskContext taskContext,
             OutputBuffer outputBuffer,
@@ -246,7 +246,7 @@ public class SqlTaskExecution
         return taskHandle;
     }
 
-    private static void registerPipelineCleanup(UncheckedCloser closer, List<? extends TaskPipeline> pipelines, DriverAndTaskTerminationTracker driverAndTaskTerminationTracker)
+    static void registerPipelineCleanup(UncheckedCloser closer, List<? extends TaskPipeline> pipelines, DriverAndTaskTerminationTracker driverAndTaskTerminationTracker)
     {
         // The closer runs steps in reverse, so register completion first to run it after every pipeline has had its chance to close,
         // and the factories in reverse to close them in plan order
@@ -277,7 +277,7 @@ public class SqlTaskExecution
         }
     };
 
-    private static TaskMemory createTaskMemory(TaskContext taskContext, List<PipelineContext> leafPipelineContexts)
+    static TaskMemory createTaskMemory(TaskContext taskContext, List<PipelineContext> leafPipelineContexts)
     {
         QueryContext queryContext = taskContext.getQueryContext();
         return new TaskMemory()

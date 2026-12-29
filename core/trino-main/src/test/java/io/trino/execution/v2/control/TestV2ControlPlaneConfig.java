@@ -27,7 +27,6 @@ import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
 import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
 import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
@@ -41,7 +40,6 @@ public class TestV2ControlPlaneConfig
                 .setLeaseDuration(new Duration(2, MINUTES))
                 .setMaxErrorDuration(new Duration(1, MINUTES))
                 .setSessionRotationInterval(new Duration(3, MINUTES))
-                .setCreditRefreshInterval(new Duration(50, MILLISECONDS))
                 .setTaskInfoUpdateInterval(new Duration(3, SECONDS))
                 .setTombstoneDuration(new Duration(15, MINUTES))
                 .setSplitsPerTask(16)
@@ -57,7 +55,6 @@ public class TestV2ControlPlaneConfig
                 .put("experimental.v2-control-plane-lease-duration", "1m")
                 .put("experimental.v2-control-plane-max-error-duration", "2m")
                 .put("experimental.v2-control-plane-session-rotation-interval", "4m")
-                .put("experimental.v2-control-plane-credit-refresh-interval", "20ms")
                 .put("experimental.v2-control-plane-task-info-update-interval", "5s")
                 .put("experimental.v2-control-plane-tombstone-duration", "30m")
                 .put("experimental.v2-control-plane-splits-per-task", "32")
@@ -70,7 +67,6 @@ public class TestV2ControlPlaneConfig
                 .setLeaseDuration(new Duration(1, MINUTES))
                 .setMaxErrorDuration(new Duration(2, MINUTES))
                 .setSessionRotationInterval(new Duration(4, MINUTES))
-                .setCreditRefreshInterval(new Duration(20, MILLISECONDS))
                 .setTaskInfoUpdateInterval(new Duration(5, SECONDS))
                 .setTombstoneDuration(new Duration(30, MINUTES))
                 .setSplitsPerTask(32)
