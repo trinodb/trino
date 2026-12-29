@@ -43,6 +43,7 @@ import static io.trino.spi.type.Timestamps.round;
 import static io.trino.type.DateTimes.longTimestampWithTimeZone;
 import static io.trino.type.DateTimes.parsePlainDateTime;
 import static io.trino.type.DateTimes.rescale;
+import static java.lang.Math.multiplyExact;
 
 // fallible
 @ScalarOperator(CAST)
@@ -94,14 +95,15 @@ public final class VarcharToTimestampWithTimeZoneCast
         }
 
         ZoneId zone;
-        long epochSecond;
+        long epochMillis;
         try {
             // the value carries no time zone, which is what the pattern based path reports as null
             zone = zoneId.apply(null);
-            epochSecond = ZonedDateTime.of(parsed.year(), parsed.month(), parsed.day(), parsed.hour(), parsed.minute(), parsed.second(), 0, zone)
+            long epochSecond = ZonedDateTime.of(parsed.year(), parsed.month(), parsed.day(), parsed.hour(), parsed.minute(), parsed.second(), 0, zone)
                     .toEpochSecond();
+            epochMillis = multiplyExact(epochSecond, MILLISECONDS_PER_SECOND);
         }
-        catch (DateTimeException e) {
+        catch (DateTimeException | ArithmeticException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value.toStringUtf8(), e);
         }
 
@@ -112,7 +114,7 @@ public final class VarcharToTimestampWithTimeZoneCast
         }
 
         return packDateTimeWithZone(
-                epochSecond * MILLISECONDS_PER_SECOND + rescale(fractionValue, actualPrecision, MAX_SHORT_PRECISION),
+                epochMillis + rescale(fractionValue, actualPrecision, MAX_SHORT_PRECISION),
                 getTimeZoneKey(zone.getId()));
     }
 
@@ -135,11 +137,11 @@ public final class VarcharToTimestampWithTimeZoneCast
         String timezone = matcher.group("timezone");
 
         ZoneId zone;
-        long epochSecond;
+        long epochMillis;
 
         try {
             zone = zoneId.apply(timezone);
-            epochSecond = ZonedDateTime.of(
+            long epochSecond = ZonedDateTime.of(
                             Integer.parseInt(year),
                             Integer.parseInt(month),
                             Integer.parseInt(day),
@@ -149,8 +151,9 @@ public final class VarcharToTimestampWithTimeZoneCast
                             0,
                             zone)
                     .toEpochSecond();
+            epochMillis = multiplyExact(epochSecond, MILLISECONDS_PER_SECOND);
         }
-        catch (DateTimeException e) {
+        catch (DateTimeException | ArithmeticException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value, e);
         }
 
@@ -166,7 +169,7 @@ public final class VarcharToTimestampWithTimeZoneCast
         }
 
         long millisOfSecond = rescale(fractionValue, actualPrecision, MAX_SHORT_PRECISION);
-        return packDateTimeWithZone(epochSecond * MILLISECONDS_PER_SECOND + millisOfSecond, getTimeZoneKey(zone.getId()));
+        return packDateTimeWithZone(epochMillis + millisOfSecond, getTimeZoneKey(zone.getId()));
     }
 
     public static LongTimestampWithTimeZone toLong(int precision, Slice value, Function<String, ZoneId> zoneId)
@@ -196,7 +199,12 @@ public final class VarcharToTimestampWithTimeZoneCast
             fractionValue = round(fractionValue, actualPrecision - precision);
         }
 
-        return longTimestampWithTimeZone(epochSecond, rescale(fractionValue, actualPrecision, MAX_PRECISION), zone);
+        try {
+            return longTimestampWithTimeZone(epochSecond, rescale(fractionValue, actualPrecision, MAX_PRECISION), zone);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value.toStringUtf8(), e);
+        }
     }
 
     public static LongTimestampWithTimeZone toLong(int precision, String value, Function<String, ZoneId> zoneId)
@@ -249,6 +257,11 @@ public final class VarcharToTimestampWithTimeZoneCast
         }
 
         long fractionInPicos = rescale(fractionValue, actualPrecision, MAX_PRECISION);
-        return longTimestampWithTimeZone(epochSecond, fractionInPicos, zone);
+        try {
+            return longTimestampWithTimeZone(epochSecond, fractionInPicos, zone);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value, e);
+        }
     }
 }

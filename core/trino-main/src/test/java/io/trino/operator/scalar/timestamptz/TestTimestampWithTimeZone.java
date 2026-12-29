@@ -433,6 +433,10 @@ public class TestTimestampWithTimeZone
                 .isEqualTo(timestampWithTimeZone(0, 2001, 1, 2, 0, 0, 0, 0, getTimeZoneKey("Europe/Berlin")));
 
         // Overflow
+        assertTrinoExceptionThrownBy(assertions.expression("TIMESTAMP '584556019-04-03 14:25:51 UTC'")::evaluate)
+                .hasErrorCode(INVALID_LITERAL)
+                .hasMessage("line 1:12: '584556019-04-03 14:25:51 UTC' is not a valid TIMESTAMP literal");
+
         assertTrinoExceptionThrownBy(assertions.expression("TIMESTAMP '123001-01-02 03:04:05.321 Europe/Berlin'")::evaluate)
                 .hasErrorCode(INVALID_LITERAL)
                 .hasMessage("line 1:12: '123001-01-02 03:04:05.321 Europe/Berlin' is not a valid TIMESTAMP literal");
@@ -3092,6 +3096,20 @@ public class TestTimestampWithTimeZone
                 .hasMessage("Value cannot be cast to timestamp: 2022-01-01 00:00:61 UTC");
         assertThatThrownBy(assertions.expression("CAST('2022-01-01 00:00:00 ABC' AS TIMESTAMP(12) WITH TIME ZONE)")::evaluate)
                 .hasMessage("Value cannot be cast to timestamp: 2022-01-01 00:00:00 ABC");
+
+        // beyond the range of epoch milliseconds
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('584556019-04-03 14:25:51 UTC' AS TIMESTAMP(3) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 584556019-04-03 14:25:51 UTC");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('584556019-04-03 14:25:51' AS TIMESTAMP(3) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 584556019-04-03 14:25:51");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('584556019-04-03 14:25:51 UTC' AS TIMESTAMP(6) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 584556019-04-03 14:25:51 UTC");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST('584556019-04-03 14:25:51' AS TIMESTAMP(6) WITH TIME ZONE)")::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage("Value cannot be cast to timestamp: 584556019-04-03 14:25:51");
     }
 
     @Test

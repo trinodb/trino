@@ -570,7 +570,7 @@ public final class DateTimes
             throw new IllegalArgumentException(format("Cannot parse '%s' as short timestamp. Max allowed precision = %s", value, MAX_SHORT_PRECISION));
         }
 
-        long epochMillis = epochSecond * 1000 + rescale(fractionValue, precision, 3);
+        long epochMillis = multiplyExact(epochSecond, MILLISECONDS_PER_SECOND) + rescale(fractionValue, precision, 3);
 
         return DateTimeEncoding.packDateTimeWithZone(epochMillis, timezone);
     }
