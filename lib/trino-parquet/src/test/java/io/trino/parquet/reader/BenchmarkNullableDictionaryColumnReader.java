@@ -110,6 +110,10 @@ public class BenchmarkNullableDictionaryColumnReader
     @Param({"100", "20000"})
     public int dictionarySize;
 
+    // Whether every page of the column chunk is dictionary encoded. Strings are then read as dictionary blocks, and otherwise as values.
+    @Param("true")
+    public boolean onlyDictionaryEncodedPages;
+
     private List<ColumnData> columns;
 
     @Setup
@@ -167,7 +171,7 @@ public class BenchmarkNullableDictionaryColumnReader
                 new ParquetDataSourceId("test"),
                 UNCOMPRESSED,
                 columnData.pages().iterator(),
-                true,
+                onlyDictionaryEncodedPages,
                 false,
                 Optional.empty(),
                 -1,

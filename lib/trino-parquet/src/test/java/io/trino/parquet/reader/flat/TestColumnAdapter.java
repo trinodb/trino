@@ -18,6 +18,7 @@ import com.google.common.primitives.Bytes;
 import com.google.common.primitives.Ints;
 import com.google.common.primitives.Longs;
 import com.google.common.primitives.Shorts;
+import io.airlift.slice.Slice;
 import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
@@ -25,6 +26,9 @@ import java.util.List;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.parquet.reader.flat.BinaryColumnAdapter.BINARY_ADAPTER;
 import static io.trino.parquet.reader.flat.BitColumnAdapter.BIT_ADAPTER;
 import static io.trino.parquet.reader.flat.ByteColumnAdapter.BYTE_ADAPTER;
@@ -89,7 +93,8 @@ final class TestColumnAdapter
             new ValidityPattern("trailing nulls", 192, 0x00FFL, 0x00FFL, 0),
             new ValidityPattern("7 transitions", 128, 0xFF00_FF00_FF00_FF00L, 0x00FF_00FF_00FF_00FFL),
             new ValidityPattern("8 transitions", 128, 0x7F00_FF00_FF00_FF00L, 0x80FF_00FF_00FF_00FFL),
-            new ValidityPattern("scattered values in a partial word", 126, -1L, 0x5555_5555_5555_5555L));
+            new ValidityPattern("scattered values in a partial word", 126, -1L, 0x5555_5555_5555_5555L),
+            new ValidityPattern("scattered nulls at the end", 64, 0x7BDE_7BDE_7BDE_7BDEL));
 
     @Test
     void testUnpackNullValues()
@@ -273,6 +278,7 @@ final class TestColumnAdapter
                 assertDecodeNullableDictionaryIds(LONG_ADAPTER, values -> Longs.toArray(Ints.asList(values)), pattern, offset);
                 assertDecodeNullableDictionaryIds(FIXED12_ADAPTER, values -> IntStream.of(values).flatMap(value -> IntStream.of(value, value + 1000, value + 2000)).toArray(), pattern, offset);
                 assertDecodeNullableDictionaryIds(INT128_ADAPTER, values -> IntStream.of(values).flatMap(value -> IntStream.of(value, value + 1000)).asLongStream().toArray(), pattern, offset);
+                assertDecodeNullableBinaryDictionaryIds(pattern, offset);
             }
         }
     }
@@ -298,11 +304,50 @@ final class TestColumnAdapter
         }
     }
 
+    /// Reads the pattern after `offset` strings that are already in the buffer. Null positions are empty.
+    private static void assertDecodeNullableBinaryDictionaryIds(ValidityPattern pattern, int offset)
+    {
+        // The lengths repeat from 0 to 4, and adjacent values have different characters
+        List<Slice> dictionaryValues = IntStream.range(0, DICTIONARY_SIZE)
+                .mapToObj(id -> utf8Slice(Character.toString('!' + id % 90).repeat(id % 5)))
+                .collect(toImmutableList());
+        BinaryBuffer dictionary = new BinaryBuffer(DICTIONARY_SIZE);
+        for (int id = 0; id < DICTIONARY_SIZE; id++) {
+            dictionary.add(dictionaryValues.get(id), id);
+        }
+
+        int bufferLength = offset + pattern.length() + ValidityPattern.TRAILING_POSITIONS;
+        BinaryBuffer values = new BinaryBuffer(bufferLength);
+        BinaryBuffer expected = new BinaryBuffer(bufferLength);
+        Arrays.fill(values.getOffsets(), 1, bufferLength + 1, -1);
+        Arrays.fill(expected.getOffsets(), 1, bufferLength + 1, -1);
+        for (int position = 0; position < offset; position++) {
+            values.add(dictionaryValues.get(position % DICTIONARY_SIZE), position);
+            expected.add(dictionaryValues.get(position % DICTIONARY_SIZE), position);
+        }
+
+        int[] ids = createIds(pattern.nonNullCount());
+        BINARY_ADAPTER.decodeNullableDictionaryIds(values, pattern.valueIsValid(offset), offset, ids.length, pattern.length(), ids, dictionary);
+
+        int idsIndex = 0;
+        for (int position = 0; position < pattern.length(); position++) {
+            boolean valid = isSet(pattern.words(), 0, position);
+            expected.add(valid ? dictionaryValues.get(ids[idsIndex++]) : EMPTY_SLICE, offset + position);
+        }
+        assertThat(values.getOffsets())
+                .as("%s, offset %s", pattern.name(), offset)
+                .isEqualTo(expected.getOffsets());
+        assertThat(values.asSlice())
+                .as("%s, offset %s", pattern.name(), offset)
+                .isEqualTo(expected.asSlice());
+    }
+
     @Test
     void testDecodeNullableDictionaryIdsWithWrongNonNullCount()
     {
         assertWrongNonNullCountRejected(LONG_ADAPTER);
         assertWrongNonNullCountRejected(BIT_ADAPTER);
+        assertWrongNonNullCountRejected(BINARY_ADAPTER);
     }
 
     private static <T> void assertWrongNonNullCountRejected(ColumnAdapter<T> adapter)
