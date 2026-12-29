@@ -13,6 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -24,6 +25,7 @@ import io.trino.sql.planner.SymbolAllocator;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 
@@ -34,6 +36,12 @@ import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 public class InlineTrivialLet
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Let.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {

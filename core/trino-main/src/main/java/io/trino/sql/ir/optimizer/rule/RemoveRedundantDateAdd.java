@@ -13,6 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.metadata.ResolvedFunction;
@@ -28,6 +29,7 @@ import io.trino.sql.planner.SymbolAllocator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.scalar.DateTimeFunctions.isKnownValidUnit;
@@ -42,6 +44,12 @@ import static io.trino.operator.scalar.DateTimeFunctions.isKnownValidUnit;
 public class RemoveRedundantDateAdd
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Call.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {

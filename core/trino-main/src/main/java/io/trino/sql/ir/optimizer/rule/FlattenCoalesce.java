@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Expression;
@@ -26,6 +27,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Flatten nested coalesce expressions. E.g,
@@ -36,6 +38,12 @@ import java.util.Optional;
 public class FlattenCoalesce
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Coalesce.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {

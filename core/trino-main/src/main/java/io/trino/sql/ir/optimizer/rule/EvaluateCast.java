@@ -13,6 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
@@ -32,6 +33,7 @@ import io.trino.type.RegulatorRegexp;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.Chars.padSpaces;
@@ -51,6 +53,12 @@ public class EvaluateCast
     {
         metadata = context.getMetadata();
         functionInvoker = new InterpretedFunctionInvoker(context.getFunctionManager());
+    }
+
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Cast.class);
     }
 
     @Override

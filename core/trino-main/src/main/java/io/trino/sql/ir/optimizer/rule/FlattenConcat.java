@@ -13,7 +13,9 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
@@ -27,6 +29,7 @@ import io.trino.sql.planner.SymbolAllocator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
@@ -41,13 +44,20 @@ public class FlattenConcat
         implements IrOptimizerRule
 {
     // Keep generated calls within the argument limit enforced by ExpressionAnalyzer.
-    private static final int MAX_ARGUMENTS = 127;
+    @VisibleForTesting
+    public static final int MAX_ARGUMENTS = 127;
 
     private final Metadata metadata;
 
     public FlattenConcat(PlannerContext context)
     {
         metadata = context.getMetadata();
+    }
+
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Call.class);
     }
 
     @Override

@@ -20,8 +20,14 @@ import io.trino.sql.planner.SymbolAllocator;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 public interface IrOptimizerRule
 {
+    /// Returns the exact {@link Expression} classes this rule applies to.
+    /// {@link IrExpressionOptimizer} dispatches the rule only for these classes; omitting a class
+    /// silently disables the rule for it.
+    Set<Class<? extends Expression>> expressionTypes();
+
     Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings);
 }

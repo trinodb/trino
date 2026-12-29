@@ -13,6 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Bind;
@@ -31,6 +32,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 
@@ -48,6 +50,12 @@ public class EvaluateMatch
     public EvaluateMatch(PlannerContext context)
     {
         this.evaluator = new IrExpressionEvaluator(context);
+    }
+
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Match.class);
     }
 
     @Override

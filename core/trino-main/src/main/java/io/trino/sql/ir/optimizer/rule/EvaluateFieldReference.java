@@ -13,6 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.type.RowType;
@@ -27,6 +28,7 @@ import io.trino.sql.planner.SymbolAllocator;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 
@@ -40,6 +42,12 @@ import static io.trino.spi.type.TypeUtils.readNativeValue;
 public class EvaluateFieldReference
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(FieldReference.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {
