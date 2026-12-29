@@ -57,11 +57,16 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.VarcharType;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.GroupType;
+import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.Type;
@@ -80,6 +85,7 @@ import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -94,6 +100,7 @@ import static io.trino.parquet.ParquetTypeUtils.getParquetTypeByName;
 import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
+import static io.trino.parquet.reader.ColumnReaderFactory.isIntegerAnnotationAndPrimitive;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_CANNOT_OPEN_SPLIT;
@@ -106,9 +113,15 @@ import static io.trino.plugin.hive.HiveSessionProperties.isParquetUseColumnIndex
 import static io.trino.plugin.hive.HiveSessionProperties.isParquetVectorizedDecodingEnabled;
 import static io.trino.plugin.hive.HiveSessionProperties.isUseParquetColumnNames;
 import static io.trino.plugin.hive.HiveSessionProperties.useParquetBloomFilter;
+import static io.trino.plugin.hive.coercions.CoercionUtils.narrowerThan;
 import static io.trino.plugin.hive.parquet.ParquetPageSource.handleException;
 import static io.trino.plugin.hive.parquet.ParquetTypeTranslator.createCoercer;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TinyintType.TINYINT;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -128,6 +141,9 @@ public class ParquetPageSourceFactory
             Optional.empty(),
             HiveColumnHandle.ColumnType.SYNTHESIZED,
             Optional.empty());
+
+    // the decimal digits each integral type needs to hold any of its values
+    private static final Map<io.trino.spi.type.Type, Integer> INTEGRAL_DIGITS = ImmutableMap.of(TINYINT, 3, SMALLINT, 5, INTEGER, 10, BIGINT, 19);
 
     private static final Set<String> PARQUET_SERDE_CLASS_NAMES = ImmutableSet.<String>builder()
             .add(PARQUET_HIVE_SERDE_CLASS)
@@ -256,7 +272,8 @@ public class ParquetPageSourceFactory
                 ImmutableList.Builder<TupleDomain<ColumnDescriptor>> parquetTupleDomainsBuilder = ImmutableList.builderWithExpectedSize(disjunctTupleDomains.size());
                 ImmutableList.Builder<TupleDomainParquetPredicate> parquetPredicatesBuilder = ImmutableList.builderWithExpectedSize(disjunctTupleDomains.size());
                 for (TupleDomain<HiveColumnHandle> tupleDomain : disjunctTupleDomains) {
-                    TupleDomain<ColumnDescriptor> parquetTupleDomain = getParquetTupleDomain(descriptorsByPath, tupleDomain, fileSchema, useColumnNames);
+                    TupleDomain<HiveColumnHandle> readTupleDomain = toReadTypes(tupleDomain, columns, fileSchema, useColumnNames);
+                    TupleDomain<ColumnDescriptor> parquetTupleDomain = getParquetTupleDomain(descriptorsByPath, readTupleDomain, fileSchema, useColumnNames);
                     parquetTupleDomainsBuilder.add(parquetTupleDomain);
                     parquetPredicatesBuilder.add(buildPredicate(requestedSchema, parquetTupleDomain, descriptorsByPath, timeZone));
                 }
@@ -354,12 +371,7 @@ public class ParquetPageSourceFactory
         ImmutableBiMap.Builder<DereferenceChain, HiveColumnHandle> dereferenceChainsBuilder = ImmutableBiMap.builder();
 
         for (HiveColumnHandle column : columns) {
-            List<Integer> indices = column.getHiveColumnProjectionInfo()
-                    .map(HiveColumnProjectionInfo::getDereferenceIndices)
-                    .orElse(ImmutableList.of());
-
-            DereferenceChain dereferenceChain = new DereferenceChain(column.getBaseColumnName(), indices);
-            dereferenceChainsBuilder.put(dereferenceChain, column);
+            dereferenceChainsBuilder.put(DereferenceChain.of(column), column);
         }
 
         BiMap<DereferenceChain, HiveColumnHandle> dereferenceChains = dereferenceChainsBuilder.build();
@@ -463,6 +475,157 @@ public class ParquetPageSourceFactory
             }
         }
         return TupleDomain.withColumnDomains(predicate.buildOrThrow());
+    }
+
+    /**
+     * Hive reads a partition whose column type differs from the table's as the partition type and coerces the values
+     * to the table type afterwards, while the predicate carries the table type. The bounds in the file describe the
+     * values before that coercion, so a domain is kept only where the coercion keeps every value the domain can match
+     * and their order, and a varchar domain takes the bound of the partition type, which is the one the reader cuts
+     * values to.
+     */
+    private static TupleDomain<HiveColumnHandle> toReadTypes(TupleDomain<HiveColumnHandle> predicate, List<HiveColumnHandle> columns, MessageType fileSchema, boolean useColumnNames)
+    {
+        if (predicate.isNone() || predicate.isAll()) {
+            return predicate;
+        }
+
+        // a top-level column can have the name of a projected field, such as "r#x" and r.x, so columns are matched by
+        // base column and dereference indices
+        Map<DereferenceChain, HiveColumnHandle> readColumns = new HashMap<>();
+        Map<String, io.trino.spi.type.Type> readBaseTypes = new HashMap<>();
+        for (HiveColumnHandle column : columns) {
+            readColumns.putIfAbsent(DereferenceChain.of(column), column);
+            readBaseTypes.putIfAbsent(column.getBaseColumnName(), column.getBaseType());
+        }
+
+        ImmutableMap.Builder<HiveColumnHandle, Domain> domains = ImmutableMap.builder();
+        for (Entry<HiveColumnHandle, Domain> entry : predicate.getDomains().orElseThrow().entrySet()) {
+            HiveColumnHandle column = entry.getKey();
+            Domain domain = entry.getValue();
+            HiveColumnHandle readColumn = readColumns.get(DereferenceChain.of(column));
+            if (readColumn == null) {
+                // a subfield read only as part of its base column is coerced with it, so its domain holds only when the
+                // base column kept its type
+                io.trino.spi.type.Type readBaseType = readBaseTypes.get(column.getBaseColumnName());
+                if (readBaseType == null || readBaseType.equals(column.getBaseType())) {
+                    domains.put(column, domain);
+                }
+                continue;
+            }
+
+            io.trino.spi.type.Type readType = readColumn.getType();
+            io.trino.spi.type.Type tableType = column.getType();
+            if (readType.equals(tableType) || canKeepDomain(readType, tableType, domain.isNullAllowed(), () -> getPrimitiveType(readColumn, fileSchema, useColumnNames))) {
+                domains.put(column, domain);
+            }
+            else if (readType instanceof VarcharType readVarchar && tableType instanceof VarcharType tableVarchar && !narrowerThan(tableVarchar, readVarchar)) {
+                domains.put(column, withType(domain, readVarchar));
+            }
+            // other coercions are not known to keep every value and its order, so the domain is dropped, which only loses pruning
+        }
+        return TupleDomain.withColumnDomains(domains.buildOrThrow());
+    }
+
+    private static boolean canKeepDomain(io.trino.spi.type.Type readType, io.trino.spi.type.Type tableType, boolean nullAllowed, Supplier<Optional<PrimitiveType>> fileType)
+    {
+        if (readType.equals(REAL)) {
+            return tableType.equals(DOUBLE);
+        }
+        Integer readIntegralDigits = INTEGRAL_DIGITS.get(readType);
+        if (readIntegralDigits != null && INTEGRAL_DIGITS.containsKey(tableType)) {
+            return readIntegralDigits < INTEGRAL_DIGITS.get(tableType);
+        }
+        if (!(tableType instanceof DecimalType tableDecimal)) {
+            return false;
+        }
+
+        int readScale;
+        int readIntegerDigits;
+        if (readType instanceof DecimalType readDecimal) {
+            readScale = readDecimal.getScale();
+            readIntegerDigits = readDecimal.getPrecision() - readDecimal.getScale();
+        }
+        else if (readIntegralDigits != null) {
+            readScale = 0;
+            readIntegerDigits = readIntegralDigits;
+        }
+        else {
+            return false;
+        }
+        if (tableDecimal.getScale() < readScale) {
+            return false;
+        }
+        // Hive turns an integer that overflows the table type into null, which a domain that excludes null never matches,
+        // and the predicate ignores bounds that overflow the decimal, so only a domain that accepts null is dropped
+        if (tableDecimal.getPrecision() - tableDecimal.getScale() < readIntegerDigits && (readIntegralDigits == null || nullAllowed)) {
+            return false;
+        }
+        if (tableDecimal.getScale() == readScale) {
+            return true;
+        }
+        // The reader rounds a file decimal with more fractional digits than the partition type, such as a decimal(10, 5)
+        // file under a decimal(10, 2) partition, while the bounds go straight from the file scale to the table scale, so a
+        // domain at a new scale is kept only when the file holds no more fractional digits than the partition type
+        return fileType.get()
+                .flatMap(ParquetPageSourceFactory::getFractionalDigits)
+                .map(fileScale -> fileScale <= readScale)
+                .orElse(false);
+    }
+
+    private static Optional<Integer> getFractionalDigits(PrimitiveType type)
+    {
+        if (type.getLogicalTypeAnnotation() instanceof DecimalLogicalTypeAnnotation decimalAnnotation) {
+            return Optional.of(decimalAnnotation.getScale());
+        }
+        // An integer column holds none, and the predicate scales its bounds the way the reader and the coercion scale its
+        // values. The predicate leaves the bounds of other columns unscaled, such as those of a timestamp file read as a
+        // bigint partition, which would hold 1 where the table reads 1.0.
+        if (isIntegerAnnotationAndPrimitive(type.getLogicalTypeAnnotation(), type.getPrimitiveTypeName())) {
+            return Optional.of(0);
+        }
+        return Optional.empty();
+    }
+
+    private static Optional<PrimitiveType> getPrimitiveType(HiveColumnHandle column, MessageType fileSchema, boolean useColumnNames)
+    {
+        Optional<Type> type = getBaseColumnParquetType(column, fileSchema, useColumnNames);
+        if (column.getHiveColumnProjectionInfo().isPresent()) {
+            type = type.filter(baseType -> !baseType.isPrimitive())
+                    .flatMap(baseType -> dereferenceSubFieldTypes(baseType.asGroupType(), column.getHiveColumnProjectionInfo().get()))
+                    .map(List::getLast);
+        }
+        return type.filter(Type::isPrimitive).map(Type::asPrimitiveType);
+    }
+
+    private static Domain withType(Domain domain, VarcharType type)
+    {
+        ValueSet values = domain.getValues();
+        if (values.isAll()) {
+            return Domain.create(ValueSet.all(type), domain.isNullAllowed());
+        }
+        // varchar values compare the same whatever the bound, so the ranges carry over unchanged
+        List<Range> ranges = values.getRanges().getOrderedRanges().stream()
+                .map(range -> withType(range, type))
+                .collect(toImmutableList());
+        return Domain.create(ValueSet.copyOfRanges(type, ranges), domain.isNullAllowed());
+    }
+
+    private static Range withType(Range range, VarcharType type)
+    {
+        if (range.isLowUnbounded()) {
+            if (range.isHighInclusive()) {
+                return Range.lessThanOrEqual(type, range.getHighBoundedValue());
+            }
+            return Range.lessThan(type, range.getHighBoundedValue());
+        }
+        if (range.isHighUnbounded()) {
+            if (range.isLowInclusive()) {
+                return Range.greaterThanOrEqual(type, range.getLowBoundedValue());
+            }
+            return Range.greaterThan(type, range.getLowBoundedValue());
+        }
+        return Range.range(type, range.getLowBoundedValue(), range.isLowInclusive(), range.getHighBoundedValue(), range.isHighInclusive());
     }
 
     public interface ParquetReaderProvider
@@ -592,6 +755,14 @@ public class ParquetPageSourceFactory
         {
             requireNonNull(name, "name is null");
             indices = ImmutableList.copyOf(requireNonNull(indices, "indices is null"));
+        }
+
+        static DereferenceChain of(HiveColumnHandle column)
+        {
+            List<Integer> indices = column.getHiveColumnProjectionInfo()
+                    .map(HiveColumnProjectionInfo::getDereferenceIndices)
+                    .orElse(ImmutableList.of());
+            return new DereferenceChain(column.getBaseColumnName(), indices);
         }
 
         /**

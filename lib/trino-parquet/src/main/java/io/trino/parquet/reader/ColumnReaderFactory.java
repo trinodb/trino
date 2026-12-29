@@ -40,14 +40,12 @@ import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.IntLogicalTypeAnnotation;
-import org.apache.parquet.schema.LogicalTypeAnnotation.LogicalTypeAnnotationVisitor;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimeLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.TimestampLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.UUIDLogicalTypeAnnotation;
+import org.apache.parquet.schema.PrimitiveType;
 import org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName;
 import org.joda.time.DateTimeZone;
-
-import java.util.Optional;
 
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.reader.decoders.ValueDecoder.createLevelsDecoder;
@@ -74,8 +72,6 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static java.lang.Boolean.FALSE;
-import static java.lang.Boolean.TRUE;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MICROS;
@@ -110,8 +106,13 @@ public final class ColumnReaderFactory
     public ColumnReader create(PrimitiveField field, AggregatedMemoryContext aggregatedMemoryContext)
     {
         Type type = field.getType();
-        PrimitiveTypeName primitiveType = field.getDescriptor().getPrimitiveType().getPrimitiveTypeName();
-        LogicalTypeAnnotation annotation = field.getDescriptor().getPrimitiveType().getLogicalTypeAnnotation();
+        PrimitiveType parquetType = field.getDescriptor().getPrimitiveType();
+        if (!isSupported(type, parquetType)) {
+            throw unsupportedException(type, field);
+        }
+
+        PrimitiveTypeName primitiveType = parquetType.getPrimitiveTypeName();
+        LogicalTypeAnnotation annotation = parquetType.getLogicalTypeAnnotation();
         LocalMemoryContext memoryContext = aggregatedMemoryContext.newLocalMemoryContext(ColumnReader.class.getSimpleName());
         ValueDecoders valueDecoders = new ValueDecoders(field, vectorizedDecodingEnabled);
         if (BOOLEAN.equals(type) && primitiveType == PrimitiveTypeName.BOOLEAN) {
@@ -121,32 +122,20 @@ public final class ColumnReaderFactory
             if (isZeroScaleShortDecimalAnnotation(annotation)) {
                 return createColumnReader(field, valueDecoders::getShortDecimalToByteDecoder, BYTE_ADAPTER, memoryContext);
             }
-            if (!isIntegerAnnotationAndPrimitive(annotation, primitiveType)) {
-                throw unsupportedException(type, field);
-            }
             return createColumnReader(field, valueDecoders::getByteDecoder, BYTE_ADAPTER, memoryContext);
         }
         if (SMALLINT.equals(type) && isIntegerOrDecimalPrimitive(primitiveType)) {
             if (isZeroScaleShortDecimalAnnotation(annotation)) {
                 return createColumnReader(field, valueDecoders::getShortDecimalToShortDecoder, SHORT_ADAPTER, memoryContext);
             }
-            if (!isIntegerAnnotationAndPrimitive(annotation, primitiveType)) {
-                throw unsupportedException(type, field);
-            }
             return createColumnReader(field, valueDecoders::getShortDecoder, SHORT_ADAPTER, memoryContext);
         }
         if (DATE.equals(type) && primitiveType == INT32) {
-            if (isIntegerAnnotation(annotation) || annotation instanceof DateLogicalTypeAnnotation) {
-                return createColumnReader(field, valueDecoders::getIntDecoder, INT_ADAPTER, memoryContext);
-            }
-            throw unsupportedException(type, field);
+            return createColumnReader(field, valueDecoders::getIntDecoder, INT_ADAPTER, memoryContext);
         }
         if (type instanceof AbstractIntType && isIntegerOrDecimalPrimitive(primitiveType)) {
             if (isZeroScaleShortDecimalAnnotation(annotation)) {
                 return createColumnReader(field, valueDecoders::getShortDecimalToIntDecoder, INT_ADAPTER, memoryContext);
-            }
-            if (!isIntegerAnnotationAndPrimitive(annotation, primitiveType)) {
-                throw unsupportedException(type, field);
             }
             return createColumnReader(field, valueDecoders::getIntDecoder, INT_ADAPTER, memoryContext);
         }
@@ -169,9 +158,6 @@ public final class ColumnReaderFactory
         if (type instanceof AbstractLongType && isIntegerOrDecimalPrimitive(primitiveType)) {
             if (isZeroScaleShortDecimalAnnotation(annotation)) {
                 return createColumnReader(field, valueDecoders::getShortDecimalDecoder, LONG_ADAPTER, memoryContext);
-            }
-            if (!isIntegerAnnotationAndPrimitive(annotation, primitiveType)) {
-                throw unsupportedException(type, field);
             }
             if (primitiveType == INT32) {
                 return createColumnReader(field, valueDecoders::getInt32ToLongDecoder, LONG_ADAPTER, memoryContext);
@@ -282,19 +268,68 @@ public final class ColumnReaderFactory
             return createColumnReader(field, valueDecoders::getBinaryDecoder, BINARY_ADAPTER, memoryContext);
         }
         if ((VARBINARY.equals(type) || VARCHAR.equals(type)) && primitiveType == FIXED_LEN_BYTE_ARRAY) {
-            if (annotation instanceof DecimalLogicalTypeAnnotation) {
-                throw unsupportedException(type, field);
-            }
             return createColumnReader(field, valueDecoders::getFixedWidthBinaryDecoder, BINARY_ADAPTER, memoryContext);
+        }
+        if (UUID.equals(type) && primitiveType == FIXED_LEN_BYTE_ARRAY) {
+            return createColumnReader(field, valueDecoders::getUuidDecoder, INT128_ADAPTER, memoryContext);
+        }
+        throw unsupportedException(type, field);
+    }
+
+    /**
+     * Whether {@link #create} can build a reader for this Trino type over this Parquet column, for callers that
+     * need to know before a reader exists.
+     */
+    public static boolean isSupported(Type type, PrimitiveType parquetType)
+    {
+        PrimitiveTypeName primitiveType = parquetType.getPrimitiveTypeName();
+        LogicalTypeAnnotation annotation = parquetType.getLogicalTypeAnnotation();
+
+        if (BOOLEAN.equals(type) && primitiveType == PrimitiveTypeName.BOOLEAN) {
+            return true;
+        }
+        if (DATE.equals(type) && primitiveType == INT32) {
+            return isIntegerAnnotation(annotation) || annotation instanceof DateLogicalTypeAnnotation;
+        }
+        if (type instanceof TimeType) {
+            if (!(annotation instanceof TimeLogicalTypeAnnotation timeAnnotation)) {
+                return false;
+            }
+            return (primitiveType == INT64 && timeAnnotation.getUnit() == MICROS) || (primitiveType == INT32 && timeAnnotation.getUnit() == MILLIS);
+        }
+        if (BIGINT.equals(type) && primitiveType == INT64 && (annotation instanceof TimestampLogicalTypeAnnotation || annotation instanceof TimeLogicalTypeAnnotation)) {
+            return true;
+        }
+        // DATE, TIME and BIGINT extend the classes below, so their branches stay above this one. REAL extends
+        // AbstractIntType as well, so a real over an integer column is read here, as the float with the stored bits
+        if ((TINYINT.equals(type) || SMALLINT.equals(type) || type instanceof AbstractIntType || type instanceof AbstractLongType) && isIntegerOrDecimalPrimitive(primitiveType)) {
+            return isZeroScaleShortDecimalAnnotation(annotation) || isIntegerAnnotationAndPrimitive(annotation, primitiveType);
+        }
+        if (REAL.equals(type) && primitiveType == FLOAT) {
+            return true;
+        }
+        if (DOUBLE.equals(type)) {
+            return primitiveType == PrimitiveTypeName.DOUBLE || primitiveType == FLOAT;
+        }
+        if (type instanceof TimestampType || type instanceof TimestampWithTimeZoneType) {
+            return primitiveType == INT96 || (primitiveType == INT64 && annotation instanceof TimestampLogicalTypeAnnotation);
+        }
+        if (type instanceof DecimalType decimalType && isIntegerOrDecimalPrimitive(primitiveType)) {
+            return annotation instanceof DecimalLogicalTypeAnnotation || (decimalType.isShort() && primitiveType == INT32 && isIntegerAnnotation(annotation));
+        }
+        // the bounded varchar, char, json and plain binary readers, which would hand back the two's complement bytes of a decimal as the value
+        if ((type instanceof AbstractVariableWidthType || type.getBaseName().equals(JSON)) && primitiveType == BINARY) {
+            return !(annotation instanceof DecimalLogicalTypeAnnotation);
+        }
+        if ((VARBINARY.equals(type) || VARCHAR.equals(type)) && primitiveType == FIXED_LEN_BYTE_ARRAY) {
+            return !(annotation instanceof DecimalLogicalTypeAnnotation);
         }
         if (UUID.equals(type) && primitiveType == FIXED_LEN_BYTE_ARRAY) {
             // Iceberg 0.11.1 writes UUID as FIXED_LEN_BYTE_ARRAY without logical type annotation (see https://github.com/apache/iceberg/pull/2913)
             // To support such files, we bet on the logical type to be UUID based on the Trino UUID type check.
-            if (annotation == null || isLogicalUuid(annotation)) {
-                return createColumnReader(field, valueDecoders::getUuidDecoder, INT128_ADAPTER, memoryContext);
-            }
+            return annotation == null || annotation instanceof UUIDLogicalTypeAnnotation;
         }
-        throw unsupportedException(type, field);
+        return false;
     }
 
     private <T> ColumnReader createColumnReader(
@@ -329,20 +364,6 @@ public final class ColumnReaderFactory
     static boolean isFlatColumn(ColumnDescriptor descriptor)
     {
         return descriptor.getPath().length == 1 && descriptor.getMaxRepetitionLevel() == 0;
-    }
-
-    private static boolean isLogicalUuid(LogicalTypeAnnotation annotation)
-    {
-        return Optional.ofNullable(annotation)
-                .flatMap(logicalTypeAnnotation -> logicalTypeAnnotation.accept(new LogicalTypeAnnotationVisitor<Boolean>()
-                {
-                    @Override
-                    public Optional<Boolean> visit(UUIDLogicalTypeAnnotation uuidLogicalType)
-                    {
-                        return Optional.of(TRUE);
-                    }
-                }))
-                .orElse(FALSE);
     }
 
     public static boolean isDecimalRescaled(DecimalLogicalTypeAnnotation decimalAnnotation, DecimalType trinoType)

@@ -1484,7 +1484,9 @@ public class TestParquetReader
         assertThat(readIntegers(int32File, INTEGER, 3L)).isEmpty();
         assertThat(readIntegers(int64File, BIGINT, 3L)).isEmpty();
 
-        // but a lookup at another width cannot find even a stored value
+        // and for a lookup of a wider or narrower integer, which hashes the value at the width of the column
+        assertThat(readIntegers(int32File, BIGINT, 3L)).isEmpty();
+        assertThat(readIntegers(int64File, INTEGER, 3L)).isEmpty();
         assertThat(readIntegers(int32File, BIGINT, 1L)).containsExactly(1L, 2L, 5L);
         assertThat(readIntegers(int64File, INTEGER, 1L)).containsExactly(1L, 2L, 5L);
     }

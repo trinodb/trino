@@ -10110,10 +10110,7 @@ public abstract class BaseIcebergConnectorTest
         testColumnTypeEvolutionWithStatistics("DECIMAL(5, 3)", "DECIMAL(10, 3)");
         testColumnTypeEvolutionWithStatistics("DECIMAL(5, 3)", "DECIMAL(38, 3)");
         testColumnTypeEvolutionWithStatistics("DECIMAL(28, 3)", "DECIMAL(38, 3)");
-        // The Parquet predicate cannot use the float statistics of an older file yet, see https://github.com/trinodb/trino/issues/30544
-        if (format != PARQUET) {
-            testColumnTypeEvolutionWithStatistics("REAL", "DOUBLE");
-        }
+        testColumnTypeEvolutionWithStatistics("REAL", "DOUBLE");
     }
 
     private void testColumnTypeEvolutionWithStatistics(String initialType, String newType)
