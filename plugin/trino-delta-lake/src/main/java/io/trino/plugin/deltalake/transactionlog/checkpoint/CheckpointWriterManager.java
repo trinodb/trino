@@ -181,7 +181,7 @@ public class CheckpointWriterManager
             TrinoOutputFile checkpointFile = fileSystem.newOutputFile(targetFile);
             long checkpointEntryCount;
             CheckpointWriter checkpointWriter = new CheckpointWriter(typeManager, checkpointSchemaManager, trinoVersion, getParquetWriterOptions(session, useDeltaLengthByteArrayEncoding));
-            try (CheckpointFileWriter checkpointFileWriter = checkpointWriter.createWriter(logTailEntries.metadataEntry(), logTailEntries.protocolEntry(), checkpointFile)) {
+            try (CheckpointFileWriter checkpointFileWriter = checkpointWriter.createWriter(logTailEntries.metadataEntry(), logTailEntries.protocolEntry(), lastCheckpointMetadataAndProtocol, checkpointFile)) {
                 for (TransactionEntry transactionEntry : logTailEntries.transactionEntries()) {
                     checkpointFileWriter.writeTransaction(transactionEntry);
                 }

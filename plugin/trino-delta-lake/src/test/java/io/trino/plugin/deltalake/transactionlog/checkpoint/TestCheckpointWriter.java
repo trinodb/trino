@@ -794,7 +794,7 @@ public class TestCheckpointWriter
 
         CheckpointWriter writer = new CheckpointWriter(typeManager, checkpointSchemaManager, "test");
         String checkpointPath = directory.resolve("streamed.checkpoint.parquet").toUri().toString();
-        try (CheckpointWriter.CheckpointFileWriter checkpointFileWriter = writer.createWriter(metadataEntry, protocolEntry, createOutputFile(checkpointPath))) {
+        try (CheckpointWriter.CheckpointFileWriter checkpointFileWriter = writer.createWriter(metadataEntry, protocolEntry, Optional.empty(), createOutputFile(checkpointPath))) {
             assertThat(checkpointFileWriter.getEntryCount()).isEqualTo(2);
             checkpointFileWriter.writeTransaction(transactionEntry);
             checkpointFileWriter.writeAddFile(firstAdd);

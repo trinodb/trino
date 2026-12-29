@@ -189,7 +189,7 @@ public final class DeltaLakeParquetStatisticsUtils
         }
         if (type instanceof RowType rowType) {
             // Row field names are lowercase, while the statistics keep the original case of the nested field names.
-            // Copy the map with canonical names, the fields are removed from it below
+            // Copy the map with canonical names, and ignore the fields the row no longer has
             Map<String, Object> values = new HashMap<>();
             for (Entry<?, ?> entry : ((Map<?, ?>) jsonValue).entrySet()) {
                 String fieldName = canonicalizeColumnName((String) entry.getKey());
@@ -201,10 +201,9 @@ public final class DeltaLakeParquetStatisticsUtils
                 for (int i = 0; i < fieldTypes.size(); ++i) {
                     Type fieldType = fieldTypes.get(i);
                     String fieldName = rowType.getFields().get(i).getName().orElseThrow(() -> new IllegalArgumentException("Field name must exist"));
-                    Object fieldValue = jsonValueToTrinoValue(fieldType, values.remove(fieldName), upperBound);
+                    Object fieldValue = jsonValueToTrinoValue(fieldType, values.get(fieldName), upperBound);
                     writeNativeValue(fieldType, fields.get(i), fieldValue);
                 }
-                checkState(values.isEmpty(), "All fields must be converted into Trino value: %s", values);
             });
         }
 

@@ -44,6 +44,8 @@ import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntryIterat
 import io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointSchemaManager;
 import io.trino.plugin.deltalake.transactionlog.checkpoint.TransactionLogTail;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
+import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeJsonFileStatistics;
+import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeParquetFileStatistics;
 import io.trino.plugin.hive.parquet.TrinoParquetDataSource;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.SourcePage;
@@ -53,6 +55,7 @@ import io.trino.spi.type.SqlDate;
 import io.trino.spi.type.SqlTimestamp;
 import io.trino.spi.type.SqlTimestampWithTimeZone;
 import io.trino.spi.type.TimeZoneKey;
+import io.trino.spi.type.Type;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
@@ -68,6 +71,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
+import tools.jackson.databind.node.ArrayNode;
 import tools.jackson.databind.node.ObjectNode;
 
 import java.io.File;
@@ -95,12 +99,14 @@ import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterators.getOnlyElement;
 import static com.google.common.collect.MoreCollectors.onlyElement;
@@ -112,7 +118,9 @@ import static io.trino.plugin.deltalake.DeltaLakeConfig.DEFAULT_TRANSACTION_LOG_
 import static io.trino.plugin.deltalake.DeltaLakeErrorCode.DELTA_LAKE_INVALID_SCHEMA;
 import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.TestingDeltaLakeUtils.copyDirectoryContents;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.convertParquetToJsonStatistics;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractPartitionColumns;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnsMetadata;
 import static io.trino.plugin.deltalake.transactionlog.TemporalTimeTravelUtil.findLatestVersionUsingTemporal;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogJsonEntryPath;
@@ -131,6 +139,7 @@ import static java.time.ZoneOffset.UTC;
 import static java.time.temporal.ChronoUnit.HOURS;
 import static java.util.UUID.randomUUID;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.stream.Collectors.joining;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -1155,6 +1164,80 @@ public class TestDeltaLakeBasic
             assertThat(tableLocation.resolve("_delta_log/00000000000000000002.checkpoint.parquet")).exists();
             assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
             assertThat(query("TABLE " + table.getName())).matches("VALUES (true, X'01'), (false, X'02')");
+        }
+    }
+
+    @Test
+    void testCheckpointAfterNestedFieldChanges()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_checkpoint_nested_field_changes", "(x int, r row(a int, b int)) WITH (column_mapping_mode = 'name', checkpoint_interval = 3)")) {
+            Path tableLocation = Path.of(URI.create(getTableLocation(table.getName())));
+            MetadataEntry metadataEntry = loadMetadataEntry(0, tableLocation);
+            DeltaLakeColumnMetadata rowColumn = extractSchema(metadataEntry, loadProtocolEntry(0, tableLocation), TESTING_TYPE_MANAGER).getLast();
+            List<String> fieldNames = ((RowType) rowColumn.physicalColumnType()).getFields().stream()
+                    .map(field -> field.getName().orElseThrow())
+                    .collect(toImmutableList());
+
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, row(1, 1))", 1);
+            addNestedStatistics(1, tableLocation, rowColumn.physicalName(), fieldNames);
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, row(2, 2))", 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, row(3, 3))", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000003.checkpoint.parquet")).exists();
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (4, row(4, 4))", 1);
+            addNestedStatistics(4, tableLocation, rowColumn.physicalName(), fieldNames);
+            List<String> filesWithNestedStatistics = ImmutableList.of(getAddedFiles(1, tableLocation).getFirst().getPath(), getAddedFiles(4, tableLocation).getFirst().getPath());
+
+            // Another engine drops the field a, so b becomes the first field
+            appendRowFieldsChange(5, tableLocation, fields -> fields.remove(0), ImmutableMap.of());
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            // The checkpoint at version 6 carries over the file of version 1 from the checkpoint at version 3 and the file of version 4 from the log, each with statistics for a
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (5, row(5))", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000006.checkpoint.parquet")).exists();
+
+            // Another engine adds the field c
+            int columnId = Integer.parseInt(metadataEntry.getConfiguration().get("delta.columnMapping.maxColumnId")) + 1;
+            appendRowFieldsChange(
+                    7,
+                    tableLocation,
+                    fields -> fields.addObject()
+                            .put("name", "c")
+                            .put("type", "integer")
+                            .put("nullable", true)
+                            .putObject("metadata")
+                            .put("delta.columnMapping.id", columnId)
+                            .put("delta.columnMapping.physicalName", "c"),
+                    ImmutableMap.of("delta.columnMapping.maxColumnId", String.valueOf(columnId)));
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (6, row(6, 6))", 1);
+            // The checkpoint at version 9 carries over the files of versions 1 and 4 from the checkpoint at version 6, whose statistics have no c
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (7, row(7, 7))", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000009.checkpoint.parquet")).exists();
+
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            assertThat(query("SELECT x, r.b, r.c FROM " + table.getName()))
+                    .matches("VALUES (1, 1, NULL), (2, 2, NULL), (3, 3, NULL), (4, 4, NULL), (5, 5, NULL), (6, 6, 6), (7, 7, 7)");
+            assertQuery(
+                    "SHOW STATS FOR " + table.getName(),
+                    """
+                    VALUES
+                    ('x', null, 7.0, 0.0, null, 1, 7),
+                    ('r', null, null, null, null, null, null),
+                    (null, null, null, null, 7.0, null, null)
+                    """);
+
+            // Both checkpoints keep the statistics of b, which moved to the first field, and have none for the added c
+            String fieldB = fieldNames.get(1);
+            for (long checkpointVersion : ImmutableList.of(6L, 9L)) {
+                Map<String, DeltaLakeJsonFileStatistics> checkpointStatistics = readCheckpointStatistics(checkpointVersion, tableLocation);
+                for (String file : filesWithNestedStatistics) {
+                    DeltaLakeJsonFileStatistics statistics = checkpointStatistics.get(file);
+                    assertThat(statistics.getMinValues().orElseThrow()).containsEntry(rowColumn.physicalName(), ImmutableMap.of(fieldB, 11L));
+                    assertThat(statistics.getMaxValues().orElseThrow()).containsEntry(rowColumn.physicalName(), ImmutableMap.of(fieldB, 21L));
+                    assertThat(statistics.getNullCount().orElseThrow()).containsEntry(rowColumn.physicalName(), ImmutableMap.of(fieldB, 1L));
+                }
+            }
         }
     }
 
@@ -4906,6 +4989,84 @@ public class TestDeltaLakeBasic
         Files.writeString(logPath, rewrite.apply(Files.readString(logPath)));
         // Hadoop's local file system fails the read when the log no longer matches its checksum file
         Files.delete(logPath.resolveSibling("." + logPath.getFileName() + ".crc"));
+    }
+
+    /**
+     * Adds statistics for the fields of a row column, which other engines, such as Spark, record and Trino does not.
+     * The field at position i gets the minimum 10 + i, the maximum 20 + i and the null count i.
+     */
+    private static void addNestedStatistics(long version, Path tableLocation, String column, List<String> fields)
+            throws IOException
+    {
+        rewriteTransactionLog(version, tableLocation, log -> log
+                .replace("\\\"minValues\\\":{", "\\\"minValues\\\":{" + nestedStatistics(column, fields, 10))
+                .replace("\\\"maxValues\\\":{", "\\\"maxValues\\\":{" + nestedStatistics(column, fields, 20))
+                .replace("\\\"nullCount\\\":{", "\\\"nullCount\\\":{" + nestedStatistics(column, fields, 0)));
+    }
+
+    private static String nestedStatistics(String column, List<String> fields, int base)
+    {
+        return IntStream.range(0, fields.size())
+                .mapToObj(i -> "\\\"%s\\\":%s".formatted(fields.get(i), base + i))
+                .collect(joining(",", "\\\"%s\\\":{".formatted(column), "},"));
+    }
+
+    /**
+     * Reads the statistics of each file in a checkpoint, with nested statistics keyed by field name.
+     */
+    private static Map<String, DeltaLakeJsonFileStatistics> readCheckpointStatistics(long version, Path tableLocation)
+            throws IOException
+    {
+        MetadataEntry metadataEntry = loadLatestMetadataEntry(version, tableLocation);
+        ProtocolEntry protocolEntry = loadProtocolEntry(0, tableLocation);
+        Map<String, Type> columnTypes = extractSchema(metadataEntry, protocolEntry, TESTING_TYPE_MANAGER).stream()
+                .collect(toImmutableMap(DeltaLakeColumnMetadata::physicalName, DeltaLakeColumnMetadata::physicalColumnType));
+        TrinoInputFile checkpoint = FILE_SYSTEM.newInputFile(Location.of(tableLocation.resolve("_delta_log/%020d.checkpoint.parquet".formatted(version)).toString()));
+        CheckpointEntryIterator iterator = new CheckpointEntryIterator(
+                checkpoint,
+                SESSION,
+                checkpoint.length(),
+                new CheckpointSchemaManager(TESTING_TYPE_MANAGER),
+                TESTING_TYPE_MANAGER,
+                Set.of(CheckpointEntryIterator.EntryType.ADD),
+                Optional.of(metadataEntry),
+                Optional.of(protocolEntry),
+                new FileFormatDataSourceStats(),
+                ParquetReaderOptions.defaultOptions(),
+                true,
+                new DeltaLakeConfig().getDomainCompactionThreshold(),
+                TupleDomain.all(),
+                Optional.of(alwaysTrue()));
+        ImmutableMap.Builder<String, DeltaLakeJsonFileStatistics> statistics = ImmutableMap.builder();
+        iterator.forEachRemaining(entry -> {
+            if (entry.getAdd() != null) {
+                statistics.put(entry.getAdd().getPath(), convertParquetToJsonStatistics(columnTypes, (DeltaLakeParquetFileStatistics) entry.getAdd().getStats().orElseThrow()));
+            }
+        });
+        return statistics.buildOrThrow();
+    }
+
+    /**
+     * Commits a change to the fields of the last column, a row, as another engine would.
+     */
+    private static void appendRowFieldsChange(long version, Path tableLocation, Consumer<ArrayNode> changeFields, Map<String, String> configurationChanges)
+            throws IOException
+    {
+        MetadataEntry metadataEntry = loadLatestMetadataEntry(version - 1, tableLocation);
+        JsonNode schema = JSON_MAPPER.readTree(metadataEntry.getSchemaString());
+        changeFields.accept((ArrayNode) schema.get("fields").get(schema.get("fields").size() - 1).get("type").get("fields"));
+        Map<String, Object> metadataJson = ImmutableMap.<String, Object>builder()
+                .put("id", metadataEntry.getId())
+                .put("format", ImmutableMap.of("provider", "parquet", "options", ImmutableMap.of()))
+                .put("schemaString", JSON_MAPPER.writeValueAsString(schema))
+                .put("partitionColumns", metadataEntry.getOriginalPartitionColumns())
+                .put("configuration", ImmutableMap.<String, String>builder()
+                        .putAll(metadataEntry.getConfiguration())
+                        .putAll(configurationChanges)
+                        .buildKeepingLast())
+                .put("createdTime", metadataEntry.getCreatedTime())
+                .buildOrThrow();
+        Files.writeString(tableLocation.resolve("_delta_log/%020d.json".formatted(version)), JSON_MAPPER.writeValueAsString(ImmutableMap.of("metaData", metadataJson)) + "\n");
     }
 
     private static List<AddFileEntry> getAddedFiles(long version, Path tableLocation)
