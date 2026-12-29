@@ -37,6 +37,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import io.trino.spi.type.VectorType;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
 import io.trino.type.IntervalDayTimeType;
@@ -341,6 +342,11 @@ public class TestingTrinoClient
         if (type instanceof ArrayType arrayType) {
             return ((List<?>) value).stream()
                     .map(element -> convertToRowValue(arrayType.getElementType(), element))
+                    .collect(toList());
+        }
+        if (type instanceof VectorType vectorType) {
+            return ((List<?>) value).stream()
+                    .map(element -> convertToRowValue(vectorType.getCoordinateType(), element))
                     .collect(toList());
         }
         if (type instanceof MapType mapType) {
