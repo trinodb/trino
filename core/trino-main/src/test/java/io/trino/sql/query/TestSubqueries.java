@@ -1739,6 +1739,55 @@ public class TestSubqueries
     }
 
     @Test
+    public void testCorrelatedInPredicateWithNullField()
+    {
+        // ROW(1, NULL) = ROW(1, 2) is unknown, so IN is NULL rather than FALSE
+        assertThat(assertions.query(
+                """
+                SELECT a.k, ROW(a.k, a.v) IN (SELECT b.k, b.v FROM (VALUES (1, 2), (2, 2), (2, NULL), (3, 4), (4, NULL)) b(k, v) WHERE b.k = a.k)
+                FROM (VALUES (1, CAST(NULL AS integer)), (2, 2), (3, 3), (4, 4)) a(k, v)
+                """))
+                .matches("VALUES (1, CAST(NULL AS boolean)), (2, true), (3, false), (4, CAST(NULL AS boolean))");
+
+        assertThat(assertions.query(
+                """
+                SELECT a.k, ROW(a.k, a.v) NOT IN (SELECT b.k, b.v FROM (VALUES (1, 2), (2, 2), (2, NULL), (3, 4), (4, NULL)) b(k, v) WHERE b.k = a.k)
+                FROM (VALUES (1, CAST(NULL AS integer)), (2, 2), (3, 3), (4, 4)) a(k, v)
+                """))
+                .matches("VALUES (1, CAST(NULL AS boolean)), (2, false), (3, true), (4, CAST(NULL AS boolean))");
+
+        // ARRAY[NULL] = ARRAY[NULL] is unknown
+        assertThat(assertions.query("SELECT a IN (SELECT ARRAY[NULL] WHERE b = 2) FROM (SELECT ARRAY[NULL], 2) t(a, b)"))
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        // MAP(ARRAY[1], ARRAY[NULL]) = MAP(ARRAY[1], ARRAY[1]) is unknown
+        assertThat(assertions.query(
+                """
+                SELECT a.k, a.m IN (SELECT b.m FROM (VALUES (1, MAP(ARRAY[1], ARRAY[1])), (2, MAP(ARRAY[1], ARRAY[2])), (3, MAP(ARRAY[2], ARRAY[3]))) b(k, m) WHERE b.k = a.k)
+                FROM (VALUES (1, MAP(ARRAY[1], ARRAY[CAST(NULL AS integer)])), (2, MAP(ARRAY[1], ARRAY[2])), (3, MAP(ARRAY[1], ARRAY[3]))) a(k, m)
+                """))
+                .matches("VALUES (1, CAST(NULL AS boolean)), (2, true), (3, false)");
+
+        // A NULL array is unknown against any row, and IN over no rows is FALSE
+        assertThat(assertions.query(
+                """
+                SELECT a.k,
+                    a.r IN (SELECT b.r FROM (VALUES (1, ARRAY[1]), (3, NULL)) b(k, r) WHERE b.k = a.k),
+                    a.r NOT IN (SELECT b.r FROM (VALUES (1, ARRAY[1]), (3, NULL)) b(k, r) WHERE b.k = a.k)
+                FROM (VALUES (1, CAST(NULL AS array(integer))), (2, NULL), (3, ARRAY[1]), (4, ARRAY[1])) a(k, r)
+                """))
+                .matches("VALUES (1, CAST(NULL AS boolean), CAST(NULL AS boolean)), (2, false, true), (3, NULL, NULL), (4, false, true)");
+
+        // A correlation without an equality
+        assertThat(assertions.query(
+                """
+                SELECT a.k, ROW(a.v, a.v) IN (SELECT b.v, b.w FROM (VALUES (1, 1, 1), (2, 2, NULL), (3, 3, 3)) b(k, v, w) WHERE b.k < a.k)
+                FROM (VALUES (1, 1), (2, 2), (3, 2), (4, 3)) a(k, v)
+                """))
+                .matches("VALUES (1, false), (2, false), (3, CAST(NULL AS boolean)), (4, true)");
+    }
+
+    @Test
     public void testQuantifiedComparisonWithRow()
     {
         assertThat(assertions.query(

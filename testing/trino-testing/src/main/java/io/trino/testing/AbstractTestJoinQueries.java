@@ -2004,6 +2004,29 @@ public abstract class AbstractTestJoinQueries
     }
 
     @Test
+    public void testCorrelatedInPredicateWithNullField()
+    {
+        // ROW(1, NULL) = ROW(1, 2) is unknown, so IN and NOT IN are NULL
+        assertThat(query(
+                """
+                WITH b(k, v) AS (VALUES (1, 2), (2, 2), (2, NULL), (3, 4), (4, NULL))
+                SELECT a.k,
+                    ROW(a.k, a.v) IN (SELECT b.k, b.v FROM b WHERE b.k = a.k),
+                    ROW(a.k, a.v) NOT IN (SELECT b.k, b.v FROM b WHERE b.k = a.k)
+                FROM (VALUES (1, CAST(NULL AS integer)), (2, 2), (3, 3), (4, 4)) a(k, v)
+                """))
+                .matches("VALUES (1, CAST(NULL AS boolean), CAST(NULL AS boolean)), (2, true, false), (3, false, true), (4, CAST(NULL AS boolean), CAST(NULL AS boolean))");
+
+        // A correlation without an equality
+        assertThat(query(
+                """
+                SELECT a.k, ROW(a.v, a.v) IN (SELECT b.v, b.w FROM (VALUES (1, 1, 1), (2, 2, NULL), (3, 3, 3)) b(k, v, w) WHERE b.k < a.k)
+                FROM (VALUES (1, 1), (2, 2), (3, 2), (4, 3)) a(k, v)
+                """))
+                .matches("VALUES (1, false), (2, false), (3, CAST(NULL AS boolean)), (4, true)");
+    }
+
+    @Test
     public void testSemiJoinWithGroupBy()
     {
         // using the same subquery in query

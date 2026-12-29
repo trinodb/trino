@@ -21,6 +21,7 @@ import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.metadata.Metadata;
 import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -57,6 +58,8 @@ import static io.trino.matching.Pattern.nonEmpty;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.ir.Booleans.FALSE;
+import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.IrExpressions.canNonNullValuesCompareNull;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.IrUtils.and;
@@ -81,10 +84,13 @@ import static java.util.Objects.requireNonNull;
  * - Project (output: CASE WHEN (countmatches > 0) THEN true WHEN (countnullmatches > 0) THEN null ELSE false END)
  *   - Aggregate (countmatches=count(*) where a, b not null; countnullmatches where (a is null or b is null) but buildSideKnownNonNull is not null)
  *     grouping by (A'.*)
- *     - LeftJoin on (a = B.b, A and B correlation condition)
+ *     - LeftJoin on ((a is null or a = B.b or B.b is null), A and B correlation condition)
  *       - AssignUniqueId (A')
  *         - A
  * </pre>
+ * For a structural type, a = B.b can be null even when neither value is null, so the join is on
+ * coalesce(a = B.b, true), countmatches counts the rows where a = B.b is true, and countnullmatches
+ * the other joined rows.
  *
  * @see TransformCorrelatedGlobalAggregationWithProjection
  */
@@ -181,20 +187,30 @@ public class TransformCorrelatedInPredicateToJoin
         Symbol probeSideSymbol = inPredicate.value();
         Symbol buildSideSymbol = inPredicate.reference();
 
-        Expression joinExpression = and(
-                or(
-                        new IsNull(probeSideSymbol.toSymbolReference()),
-                        comparison(metadata, getCharVarcharCoercion(session), ComparisonOperator.EQUAL, probeSideSymbol.toSymbolReference(), buildSideSymbol.toSymbolReference()),
-                        new IsNull(buildSideSymbol.toSymbolReference())),
-                correlationCondition);
+        Expression equal = comparison(metadata, getCharVarcharCoercion(session), ComparisonOperator.EQUAL, probeSideSymbol.toSymbolReference(), buildSideSymbol.toSymbolReference());
+        Expression joinCondition;
+        Expression matchCondition;
+        if (canNonNullValuesCompareNull(probeSideSymbol.type())) {
+            // A null field or element makes the values compare as unknown, as for ROW(1, NULL) = ROW(1, 2),
+            // so the comparison itself, and not only whole null values, decides between a match and a null match
+            joinCondition = new Coalesce(equal, TRUE);
+            matchCondition = new Coalesce(equal, FALSE);
+        }
+        else {
+            joinCondition = or(
+                    new IsNull(probeSideSymbol.toSymbolReference()),
+                    equal,
+                    new IsNull(buildSideSymbol.toSymbolReference()));
+            matchCondition = and(
+                    isNotNull(session, probeSideSymbol),
+                    isNotNull(session, buildSideSymbol));
+        }
+
+        Expression joinExpression = and(joinCondition, correlationCondition);
 
         JoinNode leftOuterJoin = leftOuterJoin(idAllocator, probeSide, buildSide, joinExpression);
 
         Symbol matchConditionSymbol = symbolAllocator.newSymbol("matchConditionSymbol", BOOLEAN);
-        Expression matchCondition = and(
-                isNotNull(session, probeSideSymbol),
-                isNotNull(session, buildSideSymbol));
-
         Symbol nullMatchConditionSymbol = symbolAllocator.newSymbol("nullMatchConditionSymbol", BOOLEAN);
         Expression nullMatchCondition = and(
                 isNotNull(session, buildSideKnownNonNull),
