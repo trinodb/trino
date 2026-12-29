@@ -20,6 +20,7 @@ import io.trino.operator.OperatorStats;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.sql.TestTable;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -250,6 +251,17 @@ public class TestSplitPruning
                 "SELECT id FROM test_partitioning WHERE t_varchar LIKE '%a%'",
                 Set.of(1),
                 1);
+
+        // With column mapping, partition values are keyed by physical names that differ from the column names
+        try (TestTable table = newTrinoTable(
+                "test_partitioning_column_mapping",
+                "(id int, t_varchar varchar) WITH (column_mapping_mode = 'name', partitioned_by = ARRAY['t_varchar'])",
+                List.of("1, 'a'", "2, 'b'", "3, 'c'"))) {
+            assertResultAndSplitCount(
+                    "SELECT id FROM " + table.getName() + " WHERE t_varchar LIKE '%a%'",
+                    Set.of(1),
+                    1);
+        }
     }
 
     /**
