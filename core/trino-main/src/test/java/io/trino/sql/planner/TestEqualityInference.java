@@ -43,6 +43,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.Arrays;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
@@ -391,6 +392,145 @@ public class TestEqualityInference
 
         Expression scopedCanonical = inference.getScopedCanonical(new Reference(BIGINT, "e1"), symbolBeginsWith("a"));
         assertThat(scopedCanonical).isEqualTo(new Reference(BIGINT, "a1"));
+    }
+
+    @Test
+    public void testScopedCanonicalTieBreaking()
+    {
+        // Symbol-free expressions beat references and compound expressions; smaller tree size and
+        // lexicographical order break ties among symbol-free expressions.
+        EqualityInference symbolFreeInference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals(new Reference(BIGINT, "a"), add(new Constant(BIGINT, 1L), new Constant(BIGINT, 0L))),
+                equals(new Reference(BIGINT, "a"), new Constant(BIGINT, 2L)),
+                equals(new Reference(BIGINT, "a"), new Constant(BIGINT, 1L)),
+                equals("a", "b"),
+                equals(new Reference(BIGINT, "a"), add("c", "d")));
+
+        assertThat(symbolFreeInference.getScopedCanonical(new Reference(BIGINT, "a"), matchesSymbols("b"))).isEqualTo(new Constant(BIGINT, 1L));
+        // Reference lookup requires at least one Reference in scope even when a constant exists
+        assertThat(symbolFreeInference.getScopedCanonical(new Reference(BIGINT, "a"), matchesSymbols("c", "d"))).isNull();
+        // Non-reference lookup returns the symbol-free canonical even when no Reference is in scope
+        assertThat(symbolFreeInference.getScopedCanonical(add("c", "d"), matchesSymbols("c", "d"))).isEqualTo(new Constant(BIGINT, 1L));
+
+        // Non-constant symbol-free compound expression still beats in-scope Reference
+        Expression zeroSymbolCall = add(new Constant(BIGINT, 1L), new Constant(BIGINT, 2L));
+        EqualityInference compoundConstantInference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals(new Reference(BIGINT, "a"), zeroSymbolCall),
+                equals("a", "b"),
+                equals(new Reference(BIGINT, "a"), add("c", "d")));
+
+        assertThat(compoundConstantInference.getScopedCanonical(new Reference(BIGINT, "a"), matchesSymbols("b"))).isEqualTo(zeroSymbolCall);
+        assertThat(compoundConstantInference.getScopedCanonical(new Reference(BIGINT, "a"), matchesSymbols("c", "d"))).isNull();
+        assertThat(compoundConstantInference.getScopedCanonical(add("c", "d"), matchesSymbols("c", "d"))).isEqualTo(zeroSymbolCall);
+
+        // Without symbol-free members: alphabetical Reference beats compound expressions;
+        // without any in-scope Reference, compound members rank by symbol count, tree size, then toString()
+        Expression oneSymbolSmall = add(new Reference(BIGINT, "x"), new Constant(BIGINT, 1L));
+        Expression oneSymbolSmallTie = add(new Reference(BIGINT, "x"), new Constant(BIGINT, 2L));
+        Expression oneSymbolLarger = add(oneSymbolSmall, new Constant(BIGINT, 0L));
+        EqualityInference compoundInference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals("z", "b"),
+                equals(new Reference(BIGINT, "z"), add("x", "y")),
+                equals(new Reference(BIGINT, "z"), oneSymbolLarger),
+                equals(new Reference(BIGINT, "z"), oneSymbolSmallTie),
+                equals(new Reference(BIGINT, "z"), oneSymbolSmall));
+
+        assertThat(compoundInference.getScopedCanonical(add("x", "y"), matchesSymbols("z", "b", "x", "y"))).isEqualTo(new Reference(BIGINT, "b"));
+        assertThat(compoundInference.getScopedCanonical(new Reference(BIGINT, "z"), matchesSymbols("x", "y"))).isNull();
+        assertThat(compoundInference.getScopedCanonical(add("x", "y"), matchesSymbols("x", "y"))).isEqualTo(oneSymbolSmall);
+
+        // Fewer symbols beats smaller tree size
+        EqualityInference symbolCountInference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals(new Reference(BIGINT, "z"), add("x", "y")),
+                equals(new Reference(BIGINT, "z"), oneSymbolLarger));
+
+        assertThat(symbolCountInference.getScopedCanonical(add("x", "y"), matchesSymbols("x", "y"))).isEqualTo(oneSymbolLarger);
+    }
+
+    @Test
+    public void testCachedScopedCanonicalSeparatesReferenceAndNonReference()
+    {
+        // Both lookups share an ImmutableSet scope cache entry for the same EqualityClass,
+        // but Reference lookup must return null while non-Reference lookup resolves the scoped member.
+        Set<Symbol> scope = symbols("x", "y");
+
+        // Case 1: no symbol-free canonical; query Reference first, then non-Reference
+        EqualityInference compoundInference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals(new Reference(BIGINT, "p"), add("x", "y")),
+                equals(new Reference(BIGINT, "p"), add(new Reference(BIGINT, "x"), new Constant(BIGINT, 1L))));
+
+        assertThat(compoundInference.rewrite(new Reference(BIGINT, "p"), scope)).isNull();
+        assertThat(compoundInference.rewrite(add("x", "y"), scope)).isEqualTo(add(new Reference(BIGINT, "x"), new Constant(BIGINT, 1L)));
+
+        // Case 2: symbol-free canonical; query non-Reference first, then Reference
+        EqualityInference constantInference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals(new Reference(BIGINT, "p"), new Constant(BIGINT, 1L)),
+                equals(new Reference(BIGINT, "p"), add("x", "y")));
+
+        assertThat(constantInference.rewrite(add("x", "y"), scope)).isEqualTo(new Constant(BIGINT, 1L));
+        assertThat(constantInference.rewrite(new Reference(BIGINT, "p"), scope)).isNull();
+
+        // Case 3: successful Reference lookup followed by non-Reference lookup on the same cached scope
+        Set<Symbol> scopeWithReference = symbols("p");
+        assertThat(constantInference.rewrite(new Reference(BIGINT, "p"), scopeWithReference)).isEqualTo(new Constant(BIGINT, 1L));
+        assertThat(constantInference.rewrite(add("x", "y"), scopeWithReference)).isEqualTo(new Constant(BIGINT, 1L));
+        assertThat(compoundInference.rewrite(new Reference(BIGINT, "p"), scopeWithReference)).isEqualTo(new Reference(BIGINT, "p"));
+        assertThat(compoundInference.rewrite(add("x", "y"), scopeWithReference)).isEqualTo(new Reference(BIGINT, "p"));
+    }
+
+    @Test
+    public void testMutableScopeSetIsNotStaleCached()
+    {
+        EqualityInference inference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals("a", "b"),
+                equals("b", "c"),
+                equals("c", "d"));
+
+        Set<Symbol> mutableScope = new HashSet<>();
+        mutableScope.add(new Symbol(BIGINT, "c"));
+
+        assertThat(inference.rewrite(new Reference(BIGINT, "a"), mutableScope)).isEqualTo(new Reference(BIGINT, "c"));
+        assertThat(inference.generateScopeEqualities(mutableScope)).isEmpty();
+
+        // Adding a lexicographically smaller symbol in place must invalidate any prior result
+        mutableScope.add(new Symbol(BIGINT, "b"));
+        assertThat(inference.rewrite(new Reference(BIGINT, "a"), mutableScope)).isEqualTo(new Reference(BIGINT, "b"));
+        assertThat(inference.generateScopeEqualities(mutableScope)).containsExactly(equals("b", "c"));
+
+        // Removing a symbol in place must not reuse a stale canonical
+        mutableScope.remove(new Symbol(BIGINT, "b"));
+        assertThat(inference.rewrite(new Reference(BIGINT, "a"), mutableScope)).isEqualTo(new Reference(BIGINT, "c"));
+        assertThat(inference.generateScopeEqualities(mutableScope)).isEmpty();
+
+        // Compound member ensures generateScopeEqualities performs scoped canonical lookups
+        EqualityInference compoundInference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals("p", "q"),
+                equals(new Reference(BIGINT, "t"), add(new Reference(BIGINT, "p"), new Constant(BIGINT, 1L))));
+
+        Set<Symbol> compoundScope = new HashSet<>();
+        compoundScope.add(new Symbol(BIGINT, "q"));
+        compoundScope.add(new Symbol(BIGINT, "t"));
+        assertThat(compoundInference.generateScopeEqualities(compoundScope)).containsExactly(equals(new Reference(BIGINT, "t"), add(new Reference(BIGINT, "q"), new Constant(BIGINT, 1L))));
+
+        compoundScope.remove(new Symbol(BIGINT, "q"));
+        compoundScope.add(new Symbol(BIGINT, "p"));
+        assertThat(compoundInference.generateScopeEqualities(compoundScope)).containsExactly(equals(new Reference(BIGINT, "t"), add(new Reference(BIGINT, "p"), new Constant(BIGINT, 1L))));
     }
 
     @Test
