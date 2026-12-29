@@ -14,6 +14,8 @@
 package io.trino.parquet.reader.decoders;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Bytes;
+import io.airlift.slice.Slices;
 import io.trino.parquet.ParquetEncoding;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.SimpleSliceInputStream;
@@ -25,9 +27,11 @@ import io.trino.spi.type.UuidType;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.ValuesReader;
 import org.apache.parquet.column.values.ValuesWriter;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
+import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.VarHandle;
@@ -42,6 +46,7 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.ParquetEncoding.BYTE_STREAM_SPLIT;
+import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
 import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
@@ -53,6 +58,7 @@ import static io.trino.parquet.reader.TestData.maxPrecision;
 import static io.trino.parquet.reader.TestData.randomBinaryData;
 import static io.trino.parquet.reader.TestData.randomUtf8;
 import static io.trino.parquet.reader.TestData.unscaledRandomShortDecimalSupplier;
+import static io.trino.parquet.reader.TestingValuesWriters.getValuesWriter;
 import static io.trino.parquet.reader.flat.BinaryColumnAdapter.BINARY_ADAPTER;
 import static io.trino.parquet.reader.flat.Int128ColumnAdapter.INT128_ADAPTER;
 import static io.trino.parquet.reader.flat.LongColumnAdapter.LONG_ADAPTER;
@@ -62,7 +68,9 @@ import static io.trino.testing.DataProviders.concat;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public final class TestFixedWidthByteArrayValueDecoders
         extends AbstractValueDecodersTest
@@ -89,6 +97,53 @@ public final class TestFixedWidthByteArrayValueDecoders
                 generateUuidTests(),
                 generateVarbinaryTests(),
                 generateVarcharTests());
+    }
+
+    @Test
+    public void testDeltaPageWithWrongLengths()
+    {
+        for (TestType<long[]> testType : ImmutableList.of(createShortDecimalTestType(8, maxPrecision(8)), createLongDecimalTestType(13), createUuidTestType())) {
+            int typeLength = testType.field().getDescriptor().getPrimitiveType().getTypeLength();
+            // The total length is that of two values of the declared length
+            assertWrongLengths(testType, new int[] {0, 0}, new int[] {typeLength - 1, typeLength + 1}, 0);
+            // Every value has the declared length, but the second one has a negative suffix or prefix
+            assertWrongLengths(testType, new int[] {0, typeLength + 4, 0}, new int[] {typeLength, -4, typeLength}, 1);
+            assertWrongLengths(testType, new int[] {0, -4, 0}, new int[] {typeLength, typeLength + 4, typeLength}, 1);
+            // One suffix too few, and one too many
+            assertCorruptedPage(testType, new int[] {0, 0}, new int[] {typeLength}, "page with 2 prefix lengths and 1 suffix lengths");
+            assertCorruptedPage(testType, new int[] {0}, new int[] {typeLength, typeLength}, "page with 1 prefix lengths and 2 suffix lengths");
+        }
+    }
+
+    private static void assertWrongLengths(TestType<long[]> testType, int[] prefixLengths, int[] suffixLengths, int wrongPosition)
+    {
+        assertCorruptedPage(
+                testType,
+                prefixLengths,
+                suffixLengths,
+                "value with a prefix of %s bytes and a suffix of %s bytes in a column of fixed_len_byte_array(%s)".formatted(
+                        prefixLengths[wrongPosition],
+                        suffixLengths[wrongPosition],
+                        testType.field().getDescriptor().getPrimitiveType().getTypeLength()));
+    }
+
+    private static void assertCorruptedPage(TestType<long[]> testType, int[] prefixLengths, int[] suffixLengths, String message)
+    {
+        byte[] page = Bytes.concat(writeDeltaLengths(prefixLengths), writeDeltaLengths(suffixLengths), new byte[IntStream.of(suffixLengths).sum()]);
+        ValueDecoder<long[]> decoder = testType.optimizedValuesDecoderProvider().create(DELTA_BYTE_ARRAY);
+        assertThatThrownBy(() -> decoder.init(new SimpleSliceInputStream(Slices.wrappedBuffer(page))))
+                .describedAs(testType.toString())
+                .isInstanceOf(ParquetDecodingException.class)
+                .hasMessage("Corrupted Parquet file: " + message);
+    }
+
+    private static byte[] writeDeltaLengths(int[] lengths)
+    {
+        ValuesWriter valuesWriter = getValuesWriter(DELTA_BINARY_PACKED, INT32, OptionalInt.empty());
+        for (int length : lengths) {
+            valuesWriter.writeInteger(length);
+        }
+        return getWrittenBuffer(valuesWriter).dataPage().getBytes();
     }
 
     private static Object[][] generateShortDecimalTests(ParquetEncoding encoding)

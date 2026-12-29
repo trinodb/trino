@@ -20,6 +20,7 @@ import io.trino.parquet.reader.decoders.DeltaBinaryPackedDecoders.DeltaBinaryPac
 import io.trino.parquet.reader.flat.BinaryBuffer;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.VarcharType;
+import org.apache.parquet.io.ParquetDecodingException;
 
 import java.util.Arrays;
 
@@ -100,7 +101,7 @@ public class DeltaByteArrayDecoders
         }
     }
 
-    public static final class BinaryDeltaByteArrayDecoder
+    public static class BinaryDeltaByteArrayDecoder
             extends AbstractDeltaByteArrayDecoder
     {
         public BinaryDeltaByteArrayDecoder(boolean vectorizedDecodingEnabled)
@@ -119,6 +120,29 @@ public class DeltaByteArrayDecoders
         {
             int totalInputLength = getInputLength(length);
             readUnbounded(values, offset, length, totalInputLength);
+        }
+    }
+
+    /**
+     * Decodes values that all have the same length. The page states a prefix and a suffix length for every value,
+     * and all of them are checked before any value is read or skipped.
+     */
+    public static final class FixedLengthDeltaByteArrayDecoder
+            extends BinaryDeltaByteArrayDecoder
+    {
+        private final int typeLength;
+
+        public FixedLengthDeltaByteArrayDecoder(int typeLength, boolean vectorizedDecodingEnabled)
+        {
+            super(vectorizedDecodingEnabled);
+            this.typeLength = typeLength;
+        }
+
+        @Override
+        public void init(SimpleSliceInputStream input)
+        {
+            super.init(input);
+            checkFixedLengths(typeLength);
         }
     }
 
@@ -247,6 +271,20 @@ public class DeltaByteArrayDecoders
             Slice outputBuffer = Slices.wrappedBuffer(readUnbounded(outputOffsets, offset, length, totalInputLength));
             values.addChunk(outputBuffer);
             inputLengthsOffset += length;
+        }
+
+        protected void checkFixedLengths(int typeLength)
+        {
+            if (prefixLengths.length != suffixLengths.length) {
+                throw new ParquetDecodingException("Corrupted Parquet file: page with %s prefix lengths and %s suffix lengths".formatted(prefixLengths.length, suffixLengths.length));
+            }
+            for (int i = 0; i < prefixLengths.length; i++) {
+                int prefixLength = prefixLengths[i];
+                int suffixLength = suffixLengths[i];
+                if (prefixLength < 0 || suffixLength < 0 || prefixLength + suffixLength != typeLength) {
+                    throw new ParquetDecodingException("Corrupted Parquet file: value with a prefix of %s bytes and a suffix of %s bytes in a column of fixed_len_byte_array(%s)".formatted(prefixLength, suffixLength, typeLength));
+                }
+            }
         }
 
         protected int getSuffixesLength(int length)

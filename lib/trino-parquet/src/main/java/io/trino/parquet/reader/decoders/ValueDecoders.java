@@ -25,6 +25,7 @@ import io.trino.parquet.reader.decoders.DeltaBinaryPackedDecoders.DeltaBinaryPac
 import io.trino.parquet.reader.decoders.DeltaByteArrayDecoders.BinaryDeltaByteArrayDecoder;
 import io.trino.parquet.reader.decoders.DeltaByteArrayDecoders.BoundedVarcharDeltaByteArrayDecoder;
 import io.trino.parquet.reader.decoders.DeltaByteArrayDecoders.CharDeltaByteArrayDecoder;
+import io.trino.parquet.reader.decoders.DeltaByteArrayDecoders.FixedLengthDeltaByteArrayDecoder;
 import io.trino.parquet.reader.decoders.DeltaLengthByteArrayDecoders.BinaryDeltaLengthDecoder;
 import io.trino.parquet.reader.decoders.DeltaLengthByteArrayDecoders.BoundedVarcharDeltaLengthDecoder;
 import io.trino.parquet.reader.decoders.DeltaLengthByteArrayDecoders.CharDeltaLengthDecoder;
@@ -929,8 +930,9 @@ public final class ValueDecoders
                         && decimalAnnotation.getPrecision() > Decimals.MAX_SHORT_PRECISION,
                 "Column %s is not a long decimal",
                 descriptor);
-        ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
-        ValueDecoder<long[]> decimalDecoder = new LongDecimalPlainValueDecoder(descriptor.getPrimitiveType().getTypeLength());
+        int typeLength = descriptor.getPrimitiveType().getTypeLength();
+        ValueDecoder<BinaryBuffer> delegate = new FixedLengthDeltaByteArrayDecoder(typeLength, vectorizedDecodingEnabled);
+        ValueDecoder<long[]> decimalDecoder = new LongDecimalPlainValueDecoder(typeLength);
         return new ValueDecoder<>()
         {
             @Override
@@ -1012,7 +1014,7 @@ public final class ValueDecoders
         checkArgument(typeLength > 0 && typeLength <= 16, "Expected column %s to have type length in range (1-16)", descriptor);
         return new ValueDecoder<>()
         {
-            private final ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
+            private final ValueDecoder<BinaryBuffer> delegate = new FixedLengthDeltaByteArrayDecoder(typeLength, vectorizedDecodingEnabled);
 
             @Override
             public void init(SimpleSliceInputStream input)
@@ -1260,7 +1262,7 @@ public final class ValueDecoders
     public ValueDecoder<long[]> getDeltaUuidDecoder(ParquetEncoding encoding)
     {
         checkArgument(encoding.equals(DELTA_BYTE_ARRAY), "encoding %s is not DELTA_BYTE_ARRAY", encoding);
-        ValueDecoder<BinaryBuffer> delegate = new BinaryDeltaByteArrayDecoder(vectorizedDecodingEnabled);
+        ValueDecoder<BinaryBuffer> delegate = new FixedLengthDeltaByteArrayDecoder(2 * Long.BYTES, vectorizedDecodingEnabled);
         return new ValueDecoder<>()
         {
             @Override
