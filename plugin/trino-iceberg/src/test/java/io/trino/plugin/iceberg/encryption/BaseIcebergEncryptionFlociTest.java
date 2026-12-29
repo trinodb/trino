@@ -147,9 +147,10 @@ abstract class BaseIcebergEncryptionFlociTest
 
             assertThat(computeActual("SELECT bool_and(key_metadata IS NOT NULL) FROM \"" + tableName + "$files\"").getOnlyValue())
                     .isEqualTo(true);
-            assertThat(computeActual("SELECT count(*), min(id), max(id), min(age), max(age) FROM " + tableName)
+            // sum is not answered from the manifests, so the data file must be decrypted
+            assertThat(computeActual("SELECT count(*), min(id), max(id), min(age), max(age), sum(id) FROM " + tableName)
                     .getMaterializedRows().getFirst().getFields())
-                    .containsExactly(100L, 0, 99, 0, 99);
+                    .containsExactly(100L, 0, 99, 0, 99, 4950L);
         }
         finally {
             getQueryRunner().execute("DROP TABLE IF EXISTS tpch." + tableName);
@@ -182,7 +183,8 @@ abstract class BaseIcebergEncryptionFlociTest
             assertQuerySucceeds(session, "ALTER TABLE " + tableName + " EXECUTE REMOVE_ORPHAN_FILES (retention_threshold => '0s')");
 
             assertThat(fileSystem.newInputFile(orphanFile).exists()).isFalse();
-            assertThat(computeScalar("SELECT count(*) FROM " + tableName)).isEqualTo(100L);
+            assertThat(computeActual("SELECT count(*), sum(id) FROM " + tableName).getMaterializedRows().getFirst().getFields())
+                    .containsExactly(100L, 4950L);
         }
         finally {
             assertUpdate("DROP TABLE tpch." + tableName);

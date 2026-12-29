@@ -21,6 +21,7 @@ import io.trino.plugin.hive.HiveSplitManager;
 import io.trino.plugin.hive.HiveTableHandle;
 import io.trino.plugin.hudi.HudiSplitManager;
 import io.trino.plugin.hudi.HudiTableHandle;
+import io.trino.plugin.iceberg.IcebergMetadataAggregationTableHandle;
 import io.trino.plugin.iceberg.IcebergSplitManager;
 import io.trino.plugin.iceberg.IcebergTableHandle;
 import io.trino.plugin.iceberg.functions.tablechanges.TableChangesFunctionHandle;
@@ -74,7 +75,7 @@ public class LakehouseSplitManager
     {
         return switch (handle) {
             case HiveTableHandle _ -> hiveSplitManager;
-            case IcebergTableHandle _ -> icebergSplitManager;
+            case IcebergTableHandle _, IcebergMetadataAggregationTableHandle _ -> icebergSplitManager;
             case DeltaLakeTableHandle _ -> deltaSplitManager;
             case HudiTableHandle _ -> hudiSplitManager;
             default -> throw new IllegalArgumentException("Unsupported table handle: " + handle.getClass().getName());

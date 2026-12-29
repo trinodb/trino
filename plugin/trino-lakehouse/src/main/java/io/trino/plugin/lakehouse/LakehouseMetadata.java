@@ -38,6 +38,7 @@ import io.trino.plugin.hudi.HudiTableHandle;
 import io.trino.plugin.iceberg.CorruptedIcebergTableHandle;
 import io.trino.plugin.iceberg.IcebergMergeTableHandle;
 import io.trino.plugin.iceberg.IcebergMetadata;
+import io.trino.plugin.iceberg.IcebergMetadataAggregationTableHandle;
 import io.trino.plugin.iceberg.IcebergPartitioningHandle;
 import io.trino.plugin.iceberg.IcebergTableHandle;
 import io.trino.plugin.iceberg.IcebergWritableTableHandle;
@@ -1036,7 +1037,7 @@ public class LakehouseMetadata
     {
         return switch (handle) {
             case HiveTableHandle _ -> hiveMetadata;
-            case IcebergTableHandle _, CorruptedIcebergTableHandle _ -> icebergMetadata;
+            case IcebergTableHandle _, IcebergMetadataAggregationTableHandle _, CorruptedIcebergTableHandle _ -> icebergMetadata;
             case DeltaLakeTableHandle _, CorruptedDeltaLakeTableHandle _ -> deltaMetadata;
             case HudiTableHandle _ -> hudiMetadata;
             default -> throw new IllegalArgumentException("Unsupported table handle: " + handle.getClass().getName());
@@ -1145,7 +1146,7 @@ public class LakehouseMetadata
     {
         return switch (handle) {
             case HiveTableHandle _ -> TableType.HIVE;
-            case IcebergTableHandle _, CorruptedIcebergTableHandle _ -> TableType.ICEBERG;
+            case IcebergTableHandle _, IcebergMetadataAggregationTableHandle _, CorruptedIcebergTableHandle _ -> TableType.ICEBERG;
             case DeltaLakeTableHandle _, CorruptedDeltaLakeTableHandle _ -> TableType.DELTA;
             case HudiTableHandle _ -> TableType.HUDI;
             default -> throw new IllegalArgumentException("Unsupported table handle: " + handle.getClass().getName());

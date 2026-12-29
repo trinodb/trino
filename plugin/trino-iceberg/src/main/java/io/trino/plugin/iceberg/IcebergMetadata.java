@@ -84,6 +84,8 @@ import io.trino.spi.RefreshType;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.connector.AggregateFunction;
+import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.Assignment;
 import io.trino.spi.connector.BeginTableExecuteResult;
 import io.trino.spi.connector.CatalogSchemaTableName;
@@ -150,6 +152,7 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.statistics.ColumnStatisticMetadata;
 import io.trino.spi.statistics.ComputedStatistics;
+import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.statistics.TableStatisticsMetadata;
 import io.trino.spi.type.ArrayType;
@@ -277,6 +280,7 @@ import static com.google.common.collect.Maps.transformValues;
 import static com.google.common.collect.Sets.difference;
 import static com.google.common.collect.Sets.union;
 import static io.airlift.units.Duration.ZERO;
+import static io.opentelemetry.context.Context.taskWrapping;
 import static io.trino.filesystem.Locations.isS3Tables;
 import static io.trino.plugin.base.filter.UtcConstraintExtractor.extractTupleDomain;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.extractSupportedProjectedColumns;
@@ -336,6 +340,7 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.getExpireSnapshot
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getHiveCatalogName;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getQueryPartitionFilterRequiredSchemas;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getRemoveOrphanFilesMinRetention;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.isAggregationPushdownEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isBucketExecutionEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isCollectExtendedStatisticsOnWrite;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isIncrementalRefreshEnabled;
@@ -579,6 +584,8 @@ public class IcebergMetadata
     private final Map<IcebergTableHandle, AtomicReference<TableStatistics>> tableStatisticsCache = new ConcurrentHashMap<>();
     // Columns of every handle of a table whose statistics are about to be fetched concurrently, by statistics cache key
     private final Map<IcebergTableHandle, Set<IcebergColumnHandle>> preparedStatisticsColumns = new ConcurrentHashMap<>();
+    // Aggregation pushdown is attempted by several optimizer passes, so keep each outcome, a refusal included
+    private final Map<IcebergMetadataAggregation.EvaluationKey, Optional<List<List<Optional<String>>>>> aggregationPushdownCache = new ConcurrentHashMap<>();
     private final IcebergTableCredentialsProvider tableCredentialsProvider;
     private final DeletionVectorWriter deletionVectorWriter;
     private final ConnectorExpressionEvaluator evaluator;
@@ -642,6 +649,10 @@ public class IcebergMetadata
     @Override
     public Optional<ConnectorTableCredentials> getTableCredentials(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle) {
+            // Answered from the manifests read during planning, so no data file is opened
+            return Optional.empty();
+        }
         return tableCredentialsProvider.getTableCredentials(session, getSchemaTableName(tableHandle));
     }
 
@@ -661,6 +672,9 @@ public class IcebergMetadata
     {
         if (tableHandle instanceof IcebergTableHandle handle) {
             return handle.getSchemaTableName();
+        }
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle handle) {
+            return handle.table().getSchemaTableName();
         }
         throw new IllegalArgumentException("Unsupported ConnectorTableHandle type: " + tableHandle.getClass().getName());
     }
@@ -1054,6 +1068,15 @@ public class IcebergMetadata
     @Override
     public ConnectorTableProperties getTableProperties(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle aggregationHandle) {
+            TupleDomain<IcebergColumnHandle> enforcedPredicate = aggregationHandle.table().getEnforcedPredicate();
+            // A global aggregation over no rows still returns a row
+            if (enforcedPredicate.isNone()) {
+                return new ConnectorTableProperties();
+            }
+            // The predicate is on partition columns, so it also holds for the grouping columns the result returns
+            return new ConnectorTableProperties(enforcedPredicate.transformKeys(ColumnHandle.class::cast), Optional.empty(), Optional.empty(), ImmutableList.of());
+        }
         IcebergTableHandle table = (IcebergTableHandle) tableHandle;
 
         if (table.getSnapshotId().isEmpty()) {
@@ -1152,6 +1175,9 @@ public class IcebergMetadata
     @Override
     public Optional<ConnectorTableHandle> applyPartitioning(ConnectorSession session, ConnectorTableHandle tableHandle, Optional<ConnectorPartitioningHandle> partitioningHandle, List<ColumnHandle> partitioningColumns)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         IcebergTableHandle icebergTableHandle = checkValidTableHandle(tableHandle);
         if (icebergTableHandle.getSpecId().isEmpty()) {
             return Optional.empty();
@@ -1207,7 +1233,7 @@ public class IcebergMetadata
         if (table instanceof CorruptedIcebergTableHandle corruptedTableHandle) {
             return corruptedTableHandle.schemaTableName();
         }
-        return ((IcebergTableHandle) table).getSchemaTableName();
+        return getSchemaTableName(table);
     }
 
     @Override
@@ -1263,7 +1289,7 @@ public class IcebergMetadata
     @Override
     public ColumnMetadata getColumnMetadata(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle columnHandle)
     {
-        IcebergTableHandle icebergTableHandle = (IcebergTableHandle) tableHandle;
+        IcebergTableHandle icebergTableHandle = scannedTable(tableHandle);
         IcebergColumnHandle column = (IcebergColumnHandle) columnHandle;
 
         // Look up write-default from the table schema
@@ -1290,7 +1316,8 @@ public class IcebergMetadata
     @Override
     public void validateScan(ConnectorSession session, ConnectorTableHandle handle)
     {
-        IcebergTableHandle table = (IcebergTableHandle) handle;
+        // An aggregation answered from metadata must satisfy the same partition filter requirement as the scan it replaced
+        IcebergTableHandle table = scannedTable(handle);
         if (isQueryPartitionFilterRequiredForTable(session, table) && table.getEnforcedPredicate().isAll() && !table.getForAnalyze().orElseThrow()) {
             Schema schema = SchemaParser.fromJson(table.getPartitionSpecSchemaJson().orElse(table.getTableSchemaJson()));
             Optional<PartitionSpec> partitionSpec = table.getSpecId().isPresent() ?
@@ -2973,7 +3000,7 @@ public class IcebergMetadata
     @Override
     public Optional<Object> getInfo(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        IcebergTableHandle icebergTableHandle = (IcebergTableHandle) tableHandle;
+        IcebergTableHandle icebergTableHandle = scannedTable(tableHandle);
         List<String> partitionFields = icebergTableHandle.getSpecId().isPresent() ?
                 PartitionSpecParser.fromJson(SchemaParser.fromJson(icebergTableHandle.getTableSchemaJson()), icebergTableHandle.getPartitionSpecJsons().get(icebergTableHandle.getSpecId().orElseThrow()))
                 .fields().stream()
@@ -4208,6 +4235,9 @@ public class IcebergMetadata
     @Override
     public Optional<LimitApplicationResult<ConnectorTableHandle>> applyLimit(ConnectorSession session, ConnectorTableHandle handle, long limit)
     {
+        if (handle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         IcebergTableHandle table = (IcebergTableHandle) handle;
 
         if (table.getLimit().isPresent() && table.getLimit().orElseThrow() <= limit) {
@@ -4246,6 +4276,9 @@ public class IcebergMetadata
     @Override
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle handle, Constraint constraint)
     {
+        if (handle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         IcebergTableHandle table = (IcebergTableHandle) handle;
         UtcConstraintExtractor.ExtractionResult extractionResult = extractTupleDomain(constraint);
         TupleDomain<IcebergColumnHandle> predicate = extractionResult.tupleDomain()
@@ -4385,6 +4418,9 @@ public class IcebergMetadata
             List<ConnectorExpression> projections,
             Map<String, ColumnHandle> assignments)
     {
+        if (handle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         if (!isProjectionPushdownEnabled(session)) {
             return Optional.empty();
         }
@@ -4478,8 +4514,35 @@ public class IcebergMetadata
     }
 
     @Override
+    public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
+            ConnectorSession session,
+            ConnectorTableHandle handle,
+            List<AggregateFunction> aggregates,
+            Map<String, ColumnHandle> assignments,
+            List<List<ColumnHandle>> groupingSets)
+    {
+        if (!isAggregationPushdownEnabled(session) || !(handle instanceof IcebergTableHandle table)) {
+            return Optional.empty();
+        }
+        return IcebergMetadataAggregation.applyAggregation(
+                getIcebergTable(session, table.getSchemaTableName()),
+                table,
+                aggregates,
+                assignments,
+                groupingSets,
+                // The planning pool does not carry the trace context, so wrap it to keep manifest reads in the query trace
+                taskWrapping(icebergPlanningExecutor),
+                aggregationPushdownCache);
+    }
+
+    @Override
     public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle aggregationHandle) {
+            return TableStatistics.builder()
+                    .setRowCount(Estimate.of(aggregationHandle.rows().size()))
+                    .build();
+        }
         if (!isStatisticsEnabled(session)) {
             return TableStatistics.empty();
         }
@@ -5024,6 +5087,9 @@ public class IcebergMetadata
     @Override
     public boolean allowSplittingReadIntoMultipleSubQueries(ConnectorSession session, ConnectorTableHandle connectorTableHandle)
     {
+        if (connectorTableHandle instanceof IcebergMetadataAggregationTableHandle) {
+            return false;
+        }
         IcebergTableHandle tableHandle = (IcebergTableHandle) connectorTableHandle;
         IcebergFileFormat storageFormat = getFileFormat(tableHandle.getStorageProperties());
 
@@ -5106,6 +5172,14 @@ public class IcebergMetadata
         // A failed commit deletes the staged manifests, so a retry must not commit the transaction again
         createTableTransaction = null;
         commitTransaction(transaction, "create table");
+    }
+
+    private static IcebergTableHandle scannedTable(ConnectorTableHandle tableHandle)
+    {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle aggregationHandle) {
+            return aggregationHandle.table();
+        }
+        return (IcebergTableHandle) tableHandle;
     }
 
     private static IcebergTableHandle checkValidTableHandle(ConnectorTableHandle tableHandle)

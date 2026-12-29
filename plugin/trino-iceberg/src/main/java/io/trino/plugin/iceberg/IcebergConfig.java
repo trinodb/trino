@@ -79,6 +79,7 @@ public class IcebergConfig
     private boolean collectExtendedStatisticsOnWrite = true;
     private NdvSketchAlgorithm ndvSketchAlgorithm = NdvSketchAlgorithm.THETA;
     private boolean projectionPushdownEnabled = true;
+    private boolean aggregationPushdownEnabled = true;
     private boolean registerTableProcedureEnabled;
     private boolean addFilesProcedureEnabled;
     private Optional<String> hiveCatalogName = Optional.empty();
@@ -310,6 +311,19 @@ public class IcebergConfig
     public IcebergConfig setProjectionPushdownEnabled(boolean projectionPushdownEnabled)
     {
         this.projectionPushdownEnabled = projectionPushdownEnabled;
+        return this;
+    }
+
+    public boolean isAggregationPushdownEnabled()
+    {
+        return aggregationPushdownEnabled;
+    }
+
+    @Config("iceberg.aggregation-pushdown-enabled")
+    @ConfigDescription("Answer count, min, and max aggregations from table metadata when the file statistics are exact")
+    public IcebergConfig setAggregationPushdownEnabled(boolean aggregationPushdownEnabled)
+    {
+        this.aggregationPushdownEnabled = aggregationPushdownEnabled;
         return this;
     }
 

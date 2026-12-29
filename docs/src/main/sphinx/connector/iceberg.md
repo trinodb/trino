@@ -174,6 +174,10 @@ implementation is used:
 * - `iceberg.projection-pushdown-enabled`
   - Enable [projection pushdown](/optimizer/pushdown)
   - `true`
+* - `iceberg.aggregation-pushdown-enabled`
+  - Enable [aggregation pushdown](iceberg-aggregation-pushdown). The equivalent
+    catalog session property is `aggregation_pushdown_enabled`.
+  - `true`
 * - `iceberg.hive-catalog-name`
   - Catalog to redirect to when a Hive table is referenced.
   -
@@ -2533,6 +2537,61 @@ ORDER BY _change_ordinal ASC;
 
 The connector includes a number of performance improvements, detailed in the
 following sections.
+
+(iceberg-aggregation-pushdown)=
+### Aggregation pushdown
+
+The connector answers `count(*)`, `count(column)`, `min(column)`, and
+`max(column)` at planning time from the file metrics in the table manifests.
+The aggregation can be global or grouped by identity partition columns, and the
+query can filter on partition columns when the filter selects whole partitions.
+Every aggregate in the query must qualify. To check whether a query is answered
+this way, look at its `EXPLAIN` plan as described in
+{ref}`aggregation pushdown <aggregation-pushdown>`.
+
+The results are only as exact as the metrics the writers of the data files
+recorded. Planning reads every manifest that matches the query, unless an
+unfiltered query is declined from the manifest list alone, and a declined
+pushdown is evaluated only once per query. Set
+`iceberg.aggregation-pushdown-enabled` or the `aggregation_pushdown_enabled`
+catalog session property to `false` when a writer of the table may record
+inexact metrics, or when reading the matching manifests during planning costs
+more than the pushdown saves, such as for tables with many manifests whose
+queries are usually declined.
+
+The connector skips aggregation pushdown in the following cases:
+
+- `count(column)`, `min`, or `max` is computed on a column that is not a
+  top-level primitive column, such as a `row`, `array`, or `map` column, or a
+  field of a `row` column.
+- `min` or `max` is computed on a `varchar`, `varbinary`, or `uuid` column,
+  whose statistics may be truncated.
+- `min` or `max` is computed on a column, and a matching file that holds
+  non-null values of the column is not a Parquet file.
+- `min` or `max` is computed on a `real` or `double` column, and a matching
+  file that holds non-null values of the column does not record a zero NaN
+  count, or the lower bound for `min` or the upper bound for `max` is zero.
+  Files written by Trino record no NaN counts, so `min` and `max` on these
+  columns are not pushed down for files Trino wrote.
+- `min` or `max` is computed on a column whose type was widened from `integer`
+  to `bigint` or from `real` to `double` after some of the files were written.
+  Widening the precision of a `decimal` column does not prevent the pushdown.
+- The query uses `count(DISTINCT column)` or an aggregate with a `FILTER`
+  clause.
+- The query groups by a `real` or `double` column, or by a column that is not
+  an identity partition column in the partition spec of every matching file.
+- The query uses `GROUPING SETS`, `CUBE`, or `ROLLUP`.
+- The query filters on a column in a way that does not select whole
+  partitions, or filters on a hidden column such as `$path`.
+- A grouping column or aggregate argument has a non-null initial default
+  value.
+- Any matching data file has delete files, or the query has no filter and the
+  table has delete files.
+- A matching file lacks a statistic the answer needs, such as the null count of
+  the column.
+- The table has a name mapping, as tables migrated from Hive do.
+- The aggregation produces more than 1,000 groups, or a result too large to
+  answer from the metadata.
 
 (iceberg-table-statistics)=
 ### Table statistics
