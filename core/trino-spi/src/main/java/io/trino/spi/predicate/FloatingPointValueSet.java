@@ -357,6 +357,45 @@ public final class FloatingPointValueSet
         return new FloatingPointValueSet(result, includeNaN, true);
     }
 
+    static FloatingPointValueSet intersectAll(List<FloatingPointValueSet> sets)
+    {
+        FloatingPointValueSet first = sets.getFirst();
+        boolean includeNaN = true;
+        boolean orderedNone = false;
+        List<SortedRangeSet> orderedSets = null;
+        for (int i = 0; i < sets.size(); i++) {
+            FloatingPointValueSet set = sets.get(i);
+            includeNaN &= set.nanAllowed;
+            if (!orderedNone) {
+                if (set.orderedValues.isNone()) {
+                    orderedNone = true;
+                    orderedSets = null;
+                }
+                else if (!set.allOrderedValues) {
+                    if (orderedSets == null) {
+                        orderedSets = new ArrayList<>(sets.size() - i);
+                    }
+                    orderedSets.add(set.orderedValues);
+                }
+            }
+            if (orderedNone && !includeNaN) {
+                return new FloatingPointValueSet(SortedRangeSet.none(first.getType()), false, true);
+            }
+        }
+
+        SortedRangeSet intersectedOrdered;
+        if (orderedNone) {
+            intersectedOrdered = SortedRangeSet.none(first.getType());
+        }
+        else if (orderedSets == null) {
+            intersectedOrdered = allOrderedValues(first.getType());
+        }
+        else {
+            intersectedOrdered = SortedRangeSet.intersectRanges(orderedSets);
+        }
+        return new FloatingPointValueSet(intersectedOrdered, includeNaN, true);
+    }
+
     @Override
     public FloatingPointValueSet subtract(ValueSet other)
     {

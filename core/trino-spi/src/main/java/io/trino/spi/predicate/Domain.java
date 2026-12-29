@@ -222,6 +222,88 @@ public final class Domain
         return new Domain(values.intersect(other.getValues()), this.isNullAllowed() && other.isNullAllowed());
     }
 
+    static Domain intersect(List<Domain> domains)
+    {
+        if (domains.isEmpty()) {
+            throw new IllegalArgumentException("domains cannot be empty for intersect");
+        }
+        if (domains.size() == 1) {
+            return domains.get(0);
+        }
+        if (domains.size() == 2) {
+            return domains.get(0).intersect(domains.get(1));
+        }
+
+        Domain first = domains.get(0);
+        boolean nullAllowed = first.nullAllowed;
+        boolean hasNone = first.isNone();
+        for (int i = 1; i < domains.size(); i++) {
+            Domain domain = domains.get(i);
+            first.checkCompatibility(domain);
+            nullAllowed &= domain.nullAllowed;
+            if (domain.isNone()) {
+                hasNone = true;
+            }
+        }
+        if (hasNone) {
+            return none(first.getType());
+        }
+
+        ValueSet firstValues = first.getValues();
+        if (firstValues instanceof SortedRangeSet) {
+            List<SortedRangeSet> rangeSets = new ArrayList<>(domains.size());
+            for (Domain domain : domains) {
+                SortedRangeSet rangeSet = (SortedRangeSet) domain.getValues();
+                if (rangeSet.isNone()) {
+                    return nullAllowed ? onlyNull(first.getType()) : none(first.getType());
+                }
+                if (!rangeSet.isAll()) {
+                    rangeSets.add(rangeSet);
+                }
+            }
+            SortedRangeSet intersected = rangeSets.isEmpty()
+                    ? SortedRangeSet.all(first.getType())
+                    : SortedRangeSet.intersectRanges(rangeSets);
+            return new Domain(intersected, nullAllowed);
+        }
+
+        if (firstValues instanceof FloatingPointValueSet) {
+            List<FloatingPointValueSet> floatingPointSets = new ArrayList<>(domains.size());
+            for (Domain domain : domains) {
+                floatingPointSets.add((FloatingPointValueSet) domain.getValues());
+            }
+            return new Domain(FloatingPointValueSet.intersectAll(floatingPointSets), nullAllowed);
+        }
+
+        if (firstValues instanceof EquatableValueSet) {
+            List<EquatableValueSet> equatableSets = new ArrayList<>(domains.size());
+            for (Domain domain : domains) {
+                equatableSets.add((EquatableValueSet) domain.getValues());
+            }
+            return new Domain(EquatableValueSet.intersectAll(equatableSets), nullAllowed);
+        }
+
+        Domain result = first;
+        for (int i = 1; i < domains.size(); i++) {
+            result = result.intersect(domains.get(i));
+            if (result.isNone()) {
+                return result;
+            }
+        }
+        return result;
+    }
+
+    boolean isSingleRangeOrAllOrNone()
+    {
+        if (values instanceof SortedRangeSet sortedRangeSet) {
+            return sortedRangeSet.getRangeCount() <= 1;
+        }
+        if (values instanceof FloatingPointValueSet floatingPoint) {
+            return floatingPoint.getOrderedValues().getRangeCount() <= 1;
+        }
+        return values instanceof AllOrNoneValueSet;
+    }
+
     public Domain union(Domain other)
     {
         checkCompatibility(other);

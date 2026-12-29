@@ -1145,8 +1145,8 @@ public final class SortedRangeSet
     private static SortedRangeSet binarySearchDiscreteIntersect(SortedRangeSet points, SortedRangeSet ranges)
     {
         BlockBuilder builder = null;
-        int expectedValues = 0;
         boolean multipleChunks = false;
+        int keptPrefix = 0;
         int from = 0;
         int pointCount = points.getRangeCount();
         for (int rangeIndex = 0; rangeIndex < ranges.getRangeCount(); rangeIndex++) {
@@ -1181,12 +1181,16 @@ public final class SortedRangeSet
             if (start == end) {
                 continue;
             }
-            if (start == 0 && end == pointCount) {
-                return points;
+            if (builder == null && start == keptPrefix) {
+                keptPrefix = end;
+                continue;
             }
             if (builder == null) {
-                expectedValues = end - start;
-                builder = points.type.createBlockBuilder(null, expectedValues);
+                builder = points.type.createBlockBuilder(null, keptPrefix + (end - start));
+                if (keptPrefix > 0) {
+                    copyDiscreteValues(points, 0, builder, keptPrefix);
+                    multipleChunks = true;
+                }
             }
             else {
                 multipleChunks = true;
@@ -1194,7 +1198,15 @@ public final class SortedRangeSet
             copyDiscreteValues(points, start, builder, end - start);
         }
         if (builder == null) {
-            return none(points.type);
+            if (keptPrefix == 0) {
+                return none(points.type);
+            }
+            if (keptPrefix == pointCount) {
+                return points;
+            }
+            builder = points.type.createBlockBuilder(null, keptPrefix);
+            copyDiscreteValues(points, 0, builder, keptPrefix);
+            return new SortedRangeSet(points.type, builder.build());
         }
         Block values = builder.build();
         // When multiple chunks grow the builder past the initial chunk size, drop excess backing capacity.
@@ -1830,6 +1842,216 @@ public final class SortedRangeSet
         inclusive[2 * rangeIndex + 1] = highInclusive;
         blockBuilder.append(lowValueBlock.getUnderlyingValueBlock(), lowValueBlock.getUnderlyingValuePosition(lowValuePosition));
         blockBuilder.append(highValueBlock.getUnderlyingValueBlock(), highValueBlock.getUnderlyingValuePosition(highValuePosition));
+    }
+
+    /// Intersects one or more non-empty, non-all range sets of the same type without interpreting NaN membership.
+    static SortedRangeSet intersectRanges(List<SortedRangeSet> rangeSets)
+    {
+        checkArgument(!rangeSets.isEmpty(), "rangeSets is empty");
+        if (rangeSets.size() == 1) {
+            return rangeSets.getFirst();
+        }
+        if (rangeSets.size() == 2) {
+            return rangeSets.get(0).intersect(rangeSets.get(1));
+        }
+
+        SortedRangeSet first = rangeSets.getFirst();
+        Type type = first.type;
+
+        // Fold single-range bounds into one span, collect single-point exclusions (`x <> v`)
+        // to subtract in one pass, and batch the remaining multi-range sets.
+        RangeView singleRangeBound = null;
+        SortedRangeSet singleRangeSource = null;
+        BlockBuilder excludedPointsBuilder = null;
+        List<SortedRangeSet> otherSets = null;
+
+        for (int i = 0; i < rangeSets.size(); i++) {
+            SortedRangeSet rangeSet = first.checkCompatibility(rangeSets.get(i));
+            int rangeCount = rangeSet.getRangeCount();
+            if (rangeCount == 1) {
+                RangeView range = rangeSet.getRangeView(0);
+                if (singleRangeBound == null) {
+                    singleRangeBound = range;
+                    singleRangeSource = rangeSet;
+                }
+                else if (!range.contains(singleRangeBound)) {
+                    if (singleRangeBound.contains(range)) {
+                        singleRangeBound = range;
+                        singleRangeSource = rangeSet;
+                    }
+                    else {
+                        Optional<RangeView> intersected = singleRangeBound.tryIntersect(range);
+                        if (intersected.isEmpty()) {
+                            return none(type);
+                        }
+                        singleRangeBound = intersected.get();
+                        singleRangeSource = null;
+                    }
+                }
+                continue;
+            }
+            if (rangeSet.isSinglePointGap()) {
+                if (!rangeSet.values.isNull(0) || !rangeSet.values.isNull(3)) {
+                    RangeView span = new RangeView(
+                            type,
+                            first.comparisonOperator,
+                            first.rangeComparisonOperator,
+                            rangeSet.inclusive[0],
+                            rangeSet.values,
+                            0,
+                            rangeSet.inclusive[3],
+                            rangeSet.values,
+                            3);
+                    if (singleRangeBound == null) {
+                        singleRangeBound = span;
+                        singleRangeSource = null;
+                    }
+                    else if (!span.contains(singleRangeBound)) {
+                        Optional<RangeView> intersected = singleRangeBound.tryIntersect(span);
+                        if (intersected.isEmpty()) {
+                            return none(type);
+                        }
+                        singleRangeBound = intersected.get();
+                        singleRangeSource = null;
+                    }
+                }
+                if (excludedPointsBuilder == null) {
+                    excludedPointsBuilder = type.createBlockBuilder(null, rangeSets.size() - i);
+                }
+                excludedPointsBuilder.append(rangeSet.values.getUnderlyingValueBlock(), rangeSet.values.getUnderlyingValuePosition(1));
+                continue;
+            }
+            if (otherSets == null) {
+                otherSets = new ArrayList<>();
+            }
+            otherSets.add(rangeSet);
+        }
+
+        SortedRangeSet result = null;
+        if (singleRangeBound != null) {
+            if (singleRangeSource != null) {
+                result = singleRangeSource;
+            }
+            else {
+                boolean[] boundInclusive = new boolean[2];
+                BlockBuilder boundBuilder = type.createBlockBuilder(null, 2);
+                writeRange(boundBuilder, boundInclusive, 0, singleRangeBound);
+                result = new SortedRangeSet(type, boundInclusive, boundBuilder.build(), UNKNOWN);
+            }
+        }
+
+        if (otherSets != null) {
+            result = intersectMultiRangeSets(otherSets, result);
+            if (result.isNone()) {
+                return result;
+            }
+        }
+
+        if (excludedPointsBuilder != null) {
+            SortedRangeSet excludedPoints = copyOfUnorderedValues(type, excludedPointsBuilder.build());
+            if (result == null) {
+                return excludedPoints.complement();
+            }
+            return result.subtractRanges(excludedPoints);
+        }
+
+        return requireNonNull(result, "result is null");
+    }
+
+    // Matches a two-range set with an open hole at a single value, e.g. (-inf, v) U (v, +inf) or [a, v) U (v, b]
+    private boolean isSinglePointGap()
+    {
+        return inclusive != null
+                && inclusive.length == 4
+                && !inclusive[1]
+                && !inclusive[2]
+                && compareValues(comparisonOperator, values, 1, values, 2) == 0;
+    }
+
+    private static SortedRangeSet intersectMultiRangeSets(List<SortedRangeSet> rangeSets, SortedRangeSet singleRangeBound)
+    {
+        int smallestDiscreteIndex = -1;
+        int smallestDiscreteCount = Integer.MAX_VALUE;
+        for (int i = 0; i < rangeSets.size(); i++) {
+            SortedRangeSet set = rangeSets.get(i);
+            if (set.discreteSetMarker == DISCRETE && set.getRangeCount() < smallestDiscreteCount) {
+                smallestDiscreteIndex = i;
+                smallestDiscreteCount = set.getRangeCount();
+            }
+        }
+
+        if (smallestDiscreteIndex >= 0) {
+            SortedRangeSet result = rangeSets.get(smallestDiscreteIndex);
+            if (singleRangeBound != null) {
+                result = result.intersect(singleRangeBound);
+                if (result.isNone()) {
+                    return result;
+                }
+            }
+            List<SortedRangeSet> nonDiscreteSets = null;
+            long totalNonDiscreteRanges = 0;
+            for (int i = 0; i < rangeSets.size(); i++) {
+                if (i == smallestDiscreteIndex) {
+                    continue;
+                }
+                SortedRangeSet set = rangeSets.get(i);
+                if (set.discreteSetMarker == DISCRETE) {
+                    result = result.intersect(set);
+                    if (result.isNone()) {
+                        return result;
+                    }
+                }
+                else {
+                    if (nonDiscreteSets == null) {
+                        nonDiscreteSets = new ArrayList<>();
+                    }
+                    nonDiscreteSets.add(set);
+                    totalNonDiscreteRanges += set.getRangeCount();
+                }
+            }
+            if (nonDiscreteSets != null) {
+                // When a large discrete set is combined with several small non-discrete sets (e.g. NOT BETWEENs),
+                // reduce the non-discrete sets first so the discrete set is only intersected once.
+                if (nonDiscreteSets.size() > 1 && result.getRangeCount() > totalNonDiscreteRanges) {
+                    SortedRangeSet reduced = intersectBalancedTree(nonDiscreteSets);
+                    if (reduced.isNone()) {
+                        return reduced;
+                    }
+                    return result.intersect(reduced);
+                }
+                for (SortedRangeSet set : nonDiscreteSets) {
+                    result = result.intersect(set);
+                    if (result.isNone()) {
+                        return result;
+                    }
+                }
+            }
+            return result;
+        }
+
+        SortedRangeSet result = intersectBalancedTree(rangeSets);
+        return singleRangeBound == null || result.isNone() ? result : result.intersect(singleRangeBound);
+    }
+
+    private static SortedRangeSet intersectBalancedTree(List<SortedRangeSet> rangeSets)
+    {
+        // Intersect non-discrete sets pairwise bottom-up in a balanced binary tree to avoid O(N^2) growth
+        List<SortedRangeSet> toIntersect = rangeSets;
+        while (toIntersect.size() > 1) {
+            List<SortedRangeSet> intersected = new ArrayList<>((toIntersect.size() + 1) / 2);
+            for (int i = 0; i < toIntersect.size() - 1; i += 2) {
+                SortedRangeSet merged = toIntersect.get(i).intersect(toIntersect.get(i + 1));
+                if (merged.isNone()) {
+                    return merged;
+                }
+                intersected.add(merged);
+            }
+            if (toIntersect.size() % 2 != 0) {
+                intersected.add(toIntersect.getLast());
+            }
+            toIntersect = intersected;
+        }
+        return toIntersect.getFirst();
     }
 
     public SortedRangeSet union(SortedRangeSet other)
