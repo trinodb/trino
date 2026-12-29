@@ -104,7 +104,8 @@ public final class OrcMetrics
                         .orElseGet(() -> types.get(id)));
             }
 
-            return computeMetrics(metricsConfig, schema, new ColumnMetadata<>(mappedTypes), footer.getNumberOfRows(), footer.getFileStats());
+            // files written outside the Iceberg connector can hold timestamps finer than microseconds
+            return computeMetrics(metricsConfig, schema, new ColumnMetadata<>(mappedTypes), footer.getNumberOfRows(), footer.getFileStats(), true);
         }
         catch (IOException e) {
             throw new UncheckedIOException("Failed to read file footer: " + file.location(), e);
@@ -131,6 +132,17 @@ public final class OrcMetrics
             ColumnMetadata<OrcType> orcColumns,
             long fileRowCount,
             Optional<ColumnMetadata<ColumnStatistics>> columnStatistics)
+    {
+        return computeMetrics(metricsConfig, icebergSchema, orcColumns, fileRowCount, columnStatistics, false);
+    }
+
+    private static Metrics computeMetrics(
+            MetricsConfig metricsConfig,
+            Schema icebergSchema,
+            ColumnMetadata<OrcType> orcColumns,
+            long fileRowCount,
+            Optional<ColumnMetadata<ColumnStatistics>> columnStatistics,
+            boolean subMicrosecondTimestamps)
     {
         if (columnStatistics.isEmpty()) {
             return new Metrics(fileRowCount, null, null, null, null, null, null);
@@ -171,7 +183,7 @@ public final class OrcMetrics
             }
 
             if (!metricsMode.equals(MetricsModes.Counts.get())) {
-                toIcebergMinMax(orcColumnStats, icebergField.type(), metricsMode).ifPresent(minMax -> {
+                toIcebergMinMax(orcColumnStats, icebergField.type(), metricsMode, subMicrosecondTimestamps).ifPresent(minMax -> {
                     lowerBoundsBuilder.put(icebergId, minMax.getMin());
                     upperBoundsBuilder.put(icebergId, minMax.getMax());
                 });
@@ -234,7 +246,7 @@ public final class OrcMetrics
         return Integer.parseInt(icebergId);
     }
 
-    private static Optional<IcebergMinMax> toIcebergMinMax(ColumnStatistics orcColumnStats, Type icebergType, MetricsModes.MetricsMode metricsModes)
+    private static Optional<IcebergMinMax> toIcebergMinMax(ColumnStatistics orcColumnStats, Type icebergType, MetricsModes.MetricsMode metricsModes, boolean subMicrosecondTimestamps)
     {
         BooleanStatistics booleanStatistics = orcColumnStats.getBooleanStatistics();
         if (booleanStatistics != null) {
@@ -308,18 +320,22 @@ public final class OrcMetrics
             // Since ORC timestamp statistics are truncated to millisecond precision, this can cause some column values to fall outside the stats range.
             // We are appending the max sub-millisecond value to account for the fact that ORC writer truncates timestamps.
             if (icebergType.typeId() == TypeID.TIMESTAMP_NANO) {
-                return timestampMinMax(icebergType, metricsModes, min, max, NANOSECONDS_PER_MILLISECOND);
+                return timestampMinMax(icebergType, metricsModes, min, max, NANOSECONDS_PER_MILLISECOND, NANOSECONDS_PER_MILLISECOND - 1);
             }
-            return timestampMinMax(icebergType, metricsModes, min, max, MICROSECONDS_PER_MILLISECOND);
+            if (subMicrosecondTimestamps) {
+                // nanoseconds are rounded to microseconds on read, which can carry a value into the next millisecond
+                return timestampMinMax(icebergType, metricsModes, min, max, MICROSECONDS_PER_MILLISECOND, MICROSECONDS_PER_MILLISECOND);
+            }
+            return timestampMinMax(icebergType, metricsModes, min, max, MICROSECONDS_PER_MILLISECOND, MICROSECONDS_PER_MILLISECOND - 1);
         }
         return Optional.empty();
     }
 
-    private static Optional<IcebergMinMax> timestampMinMax(Type icebergType, MetricsModes.MetricsMode metricsMode, long min, long max, long unit)
+    private static Optional<IcebergMinMax> timestampMinMax(Type icebergType, MetricsModes.MetricsMode metricsMode, long min, long max, long unit, long maxPadding)
     {
         try {
             long scaledMin = multiplyExact(min, unit);
-            long scaledMax = addExact(multiplyExact(max, unit), unit - 1);
+            long scaledMax = addExact(multiplyExact(max, unit), maxPadding);
             return Optional.of(new IcebergMinMax(icebergType, scaledMin, scaledMax, metricsMode));
         }
         catch (ArithmeticException _) {
