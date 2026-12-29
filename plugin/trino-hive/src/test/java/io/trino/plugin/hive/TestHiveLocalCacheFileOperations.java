@@ -18,7 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
 import io.opentelemetry.sdk.trace.data.SpanData;
-import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
+import io.trino.blob.cache.local.TestingLocalBlobCachePlugin;
 import io.trino.filesystem.tracing.CacheFileSystemTraceUtils.CacheOperation;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
@@ -41,7 +41,7 @@ import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 import static java.util.stream.Collectors.toCollection;
 
 @SequentialMethods
-public class TestHiveAlluxioCacheFileOperations
+public class TestHiveLocalCacheFileOperations
         extends AbstractTestQueryFramework
 {
     @Override
@@ -63,8 +63,8 @@ public class TestHiveAlluxioCacheFileOperations
                 .setCoordinatorProperties(ImmutableMap.of("node-scheduler.include-coordinator", "false"))
                 .setHiveProperties(hiveProperties)
                 .addHiveProperty("fs.hadoop.enabled", "true")
-                .withPlugin(new AlluxioBlobCachePlugin())
-                .withBlobCache("alluxio", ImmutableMap.<String, String>builder()
+                .withPlugin(new TestingLocalBlobCachePlugin())
+                .withBlobCache("local", ImmutableMap.<String, String>builder()
                         .put("fs.cache.directories", cacheDirectory.toAbsolutePath().toString())
                         .put("fs.cache.max-sizes", "100MB")
                         .buildOrThrow())
@@ -82,18 +82,18 @@ public class TestHiveAlluxioCacheFileOperations
         assertFileSystemAccesses(
                 "SELECT * FROM test_cache_file_operations",
                 ImmutableMultiset.<CacheOperation>builder()
-                        .add(new CacheOperation("Alluxio.readCached", "key=p1/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p2/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p1/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p2/"))
                         .add(new CacheOperation("Input.readFully", "key=p1/"))
                         .add(new CacheOperation("Input.readFully", "key=p2/"))
-                        .add(new CacheOperation("Alluxio.writeCache", "key=p1/"))
-                        .add(new CacheOperation("Alluxio.writeCache", "key=p2/"))
+                        .add(new CacheOperation("LocalCache.writeCache", "key=p1/"))
+                        .add(new CacheOperation("LocalCache.writeCache", "key=p2/"))
                         .build());
         assertFileSystemAccesses(
                 "SELECT * FROM test_cache_file_operations",
                 ImmutableMultiset.<CacheOperation>builder()
-                        .add(new CacheOperation("Alluxio.readCached", "key=p1/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p2/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p1/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p2/"))
                         .build());
         assertUpdate("INSERT INTO test_cache_file_operations VALUES ('3-xyz', 'p3')", 1);
         assertUpdate("INSERT INTO test_cache_file_operations VALUES ('4-xyz', 'p4')", 1);
@@ -101,26 +101,26 @@ public class TestHiveAlluxioCacheFileOperations
         assertFileSystemAccesses(
                 "SELECT * FROM test_cache_file_operations",
                 ImmutableMultiset.<CacheOperation>builder()
-                        .add(new CacheOperation("Alluxio.readCached", "key=p1/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p2/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p3/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p4/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p5/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p1/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p2/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p3/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p4/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p5/"))
                         .add(new CacheOperation("Input.readFully", "key=p3/"))
                         .add(new CacheOperation("Input.readFully", "key=p4/"))
                         .add(new CacheOperation("Input.readFully", "key=p5/"))
-                        .add(new CacheOperation("Alluxio.writeCache", "key=p3/"))
-                        .add(new CacheOperation("Alluxio.writeCache", "key=p4/"))
-                        .add(new CacheOperation("Alluxio.writeCache", "key=p5/"))
+                        .add(new CacheOperation("LocalCache.writeCache", "key=p3/"))
+                        .add(new CacheOperation("LocalCache.writeCache", "key=p4/"))
+                        .add(new CacheOperation("LocalCache.writeCache", "key=p5/"))
                         .build());
         assertFileSystemAccesses(
                 "SELECT * FROM test_cache_file_operations",
                 ImmutableMultiset.<CacheOperation>builder()
-                        .add(new CacheOperation("Alluxio.readCached", "key=p1/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p2/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p3/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p4/"))
-                        .add(new CacheOperation("Alluxio.readCached", "key=p5/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p1/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p2/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p3/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p4/"))
+                        .add(new CacheOperation("LocalCache.readCached", "key=p5/"))
                         .build());
     }
 
@@ -135,7 +135,7 @@ public class TestHiveAlluxioCacheFileOperations
     {
         return getCacheOperationSpans(getQueryRunner())
                 .stream()
-                .map(TestHiveAlluxioCacheFileOperations::createCacheOperation)
+                .map(TestHiveLocalCacheFileOperations::createCacheOperation)
                 .collect(toCollection(HashMultiset::create));
     }
 

@@ -35,17 +35,17 @@ import static io.trino.filesystem.tracing.FileSystemAttributes.FILE_READ_SIZE;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toCollection;
 
-public final class DeltaLakeAlluxioCacheTestUtils
+public final class DeltaLakeBlobCacheTestUtils
 {
     private static final Pattern dataFilePattern = Pattern.compile(".*?/(?<partition>((\\w+)=[^/]*/)*)(?<queryId>\\d{8}_\\d{6}_\\d{5}_\\w{5})_(?<uuid>[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})");
 
-    private DeltaLakeAlluxioCacheTestUtils() {}
+    private DeltaLakeBlobCacheTestUtils() {}
 
     public static Multiset<CacheOperation> getCacheOperations(QueryRunner queryRunner)
     {
         return getCacheOperationSpans(queryRunner)
                 .stream()
-                .map(DeltaLakeAlluxioCacheTestUtils::createCacheOperation)
+                .map(DeltaLakeBlobCacheTestUtils::createCacheOperation)
                 .collect(toCollection(HashMultiset::create));
     }
 
@@ -57,15 +57,15 @@ public final class DeltaLakeAlluxioCacheTestUtils
         String fileName = path.replaceFirst(".*/", "");
 
         OptionalLong position = switch (operationName) {
-            case "Alluxio.readCached", "Alluxio.readExternalStream" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_READ_POSITION)));
-            case "Alluxio.writeCache" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_WRITE_POSITION)));
+            case "Alluxio.readCached", "LocalCache.readCached" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_READ_POSITION)));
+            case "Alluxio.writeCache", "LocalCache.writeCache" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_WRITE_POSITION)));
             case "Input.readFully" -> OptionalLong.of(requireNonNull(attributes.get(FILE_READ_POSITION)));
             default -> OptionalLong.empty();
         };
 
         OptionalLong length = switch (operationName) {
-            case "Alluxio.readCached", "Alluxio.readExternalStream" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_READ_SIZE)));
-            case "Alluxio.writeCache" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_WRITE_SIZE)));
+            case "Alluxio.readCached", "LocalCache.readCached" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_READ_SIZE)));
+            case "Alluxio.writeCache", "LocalCache.writeCache" -> OptionalLong.of(requireNonNull(attributes.get(CACHE_FILE_WRITE_SIZE)));
             case "Input.readFully" -> OptionalLong.of(requireNonNull(attributes.get(FILE_READ_SIZE)));
             default -> OptionalLong.empty();
         };

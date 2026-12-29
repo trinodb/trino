@@ -30,7 +30,7 @@ import java.nio.file.Path;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
-import static io.trino.plugin.deltalake.DeltaLakeAlluxioCacheTestUtils.getCacheOperations;
+import static io.trino.plugin.deltalake.DeltaLakeBlobCacheTestUtils.getCacheOperations;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 
 @SequentialMethods

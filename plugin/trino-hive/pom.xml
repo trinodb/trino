@@ -376,7 +376,14 @@
 
         <dependency>
             <groupId>io.trino</groupId>
-            <artifactId>trino-blob-cache-alluxio</artifactId>
+            <artifactId>trino-blob-cache-local</artifactId>
+            <scope>test</scope>
+        </dependency>
+
+        <dependency>
+            <groupId>io.trino</groupId>
+            <artifactId>trino-blob-cache-local</artifactId>
+            <type>test-jar</type>
             <scope>test</scope>
         </dependency>
 
