@@ -20,6 +20,7 @@ import com.google.common.collect.ListMultimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
+import io.trino.connector.system.SystemTableHandle;
 import io.trino.filesystem.ForwardingTrinoFileSystem;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
@@ -51,6 +52,8 @@ import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.plugin.iceberg.delete.DeleteFile;
 import io.trino.plugin.iceberg.encryption.IcebergEncryptionConfig;
+import io.trino.plugin.iceberg.system.files.FilesTableSplit;
+import io.trino.plugin.iceberg.system.files.TrinoManifestFile;
 import io.trino.spi.BlocksHashFactory;
 import io.trino.spi.Page;
 import io.trino.spi.SplitWeight;
@@ -62,6 +65,7 @@ import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.FixedPageSource;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.connector.SystemColumnHandle;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
@@ -72,8 +76,12 @@ import org.apache.avro.SchemaBuilder;
 import org.apache.avro.file.DataFileWriter;
 import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericDatumWriter;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileContent;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestWriter;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
@@ -84,6 +92,7 @@ import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.avro.DataWriter;
 import org.apache.iceberg.inmemory.InMemoryOutputFile;
 import org.apache.iceberg.io.FileAppender;
+import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.FileWriter;
 import org.apache.iceberg.mapping.MappedField;
 import org.apache.iceberg.mapping.MappingUtil;
@@ -101,6 +110,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -110,6 +120,7 @@ import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
 
+import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -128,6 +139,7 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.ENCRYPTION_MANAGER_FACTOR
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnHandle;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
+import static io.trino.plugin.iceberg.system.FilesTable.FILE_PATH_COLUMN_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -137,6 +149,7 @@ import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static org.apache.iceberg.Files.localOutput;
 import static org.apache.iceberg.MetadataColumns.ROW_POSITION;
+import static org.apache.iceberg.MetricsUtil.readableMetricsSchema;
 import static org.apache.iceberg.encryption.EncryptedFiles.plainAsEncryptedOutput;
 import static org.apache.iceberg.formats.FormatModelRegistry.dataWriteBuilder;
 import static org.apache.iceberg.types.Types.NestedField.optional;
@@ -497,6 +510,56 @@ class TestIcebergPageSourceProvider
                 Optional.empty()))
                 .hasErrorCode(ICEBERG_BAD_DATA)
                 .hasMessageContaining("Duplicate Iceberg field ID 1");
+    }
+
+    @Test
+    void testMemoryTrackingForFilesTable(@TempDir Path tempDir)
+            throws IOException
+    {
+        Schema tableSchema = new Schema(optional(1, "regionkey", Types.LongType.get()));
+        PartitionSpec partitionSpec = PartitionSpec.unpartitioned();
+        TestingConnectorSession session = createSession();
+        FileIO fileIo = FILE_IO_FACTORY.create(new HdfsFileSystemFactory(HDFS_ENVIRONMENT, HDFS_FILE_SYSTEM_STATS).create(session));
+        ManifestWriter<DataFile> manifestWriter = ManifestFiles.write(2, partitionSpec, fileIo.newOutputFile(tempDir.toUri().resolve("manifest.avro").toString()), 1L);
+        try (manifestWriter) {
+            for (int i = 0; i < 3; i++) {
+                manifestWriter.add(DataFiles.builder(partitionSpec)
+                        .withPath(tempDir.toUri().resolve("data-%s.parquet".formatted(i)).toString())
+                        .withFormat(FileFormat.PARQUET)
+                        .withFileSizeInBytes(100)
+                        .withRecordCount(1)
+                        .build());
+            }
+        }
+        FilesTableSplit split = new FilesTableSplit(
+                TrinoManifestFile.from(manifestWriter.toManifestFile()),
+                SchemaParser.toJson(tableSchema),
+                SchemaParser.toJson(readableMetricsSchema(tableSchema, tableSchema)),
+                ImmutableMap.of(partitionSpec.specId(), PartitionSpecParser.toJson(partitionSpec)),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+
+        IcebergPageSourceProvider provider = createPageSourceProvider(MemoryContext.NO_LIMIT);
+        List<Long> reportedBytes = new ArrayList<>();
+        try (ConnectorPageSource pageSource = provider.createPageSource(
+                new HiveTransactionHandle(true),
+                session,
+                split,
+                new SystemTableHandle("tpch", "test$files", TupleDomain.all()),
+                Optional.of(new IcebergTableCredentials(ImmutableMap.of(), ImmutableList.of())),
+                ImmutableList.of(new SystemColumnHandle(FILE_PATH_COLUMN_NAME)),
+                DynamicFilter.EMPTY,
+                reportedBytes::add)) {
+            assertThat(pageSource.getNextSourcePage().getPositionCount()).isEqualTo(3);
+            assertThat(reportedBytes).isNotEmpty();
+            // the filled page builder is reported before it is reset for the next page
+            long filledPageBuilderBytes = Collections.max(reportedBytes);
+            long resetPageBuilderBytes = getLast(reportedBytes);
+            assertThat(resetPageBuilderBytes).isPositive();
+            assertThat(filledPageBuilderBytes).isGreaterThan(resetPageBuilderBytes);
+        }
+        assertThat(getLast(reportedBytes)).isZero();
     }
 
     @Test
