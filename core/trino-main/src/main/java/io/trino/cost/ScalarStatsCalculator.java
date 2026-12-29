@@ -72,6 +72,7 @@ import static io.trino.util.MoreMath.minExcludeNaN;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
+import static java.lang.Double.doubleToRawLongBits;
 import static java.lang.Double.isFinite;
 import static java.lang.Double.isNaN;
 import static java.lang.Math.abs;
@@ -306,9 +307,9 @@ public class ScalarStatsCalculator
                 result.setLowValue(NaN)
                         .setHighValue(NaN);
             }
-            else if (node.function().name().equals(builtinFunctionName(DIVIDE)) && rightLow < 0 && rightHigh > 0) {
-                result.setLowValue(Double.NEGATIVE_INFINITY)
-                        .setHighValue(Double.POSITIVE_INFINITY);
+            else if (node.function().name().equals(builtinFunctionName(DIVIDE)) && isQuotientUnbounded(rightLow, rightHigh)) {
+                result.setLowValue(NEGATIVE_INFINITY)
+                        .setHighValue(POSITIVE_INFINITY);
             }
             else if (node.function().name().equals(builtinFunctionName(MODULO))) {
                 double maxDivisor = max(abs(rightLow), abs(rightHigh));
@@ -352,6 +353,15 @@ public class ScalarStatsCalculator
                 case CatalogSchemaFunctionName name when name.equals(builtinFunctionName(MODULO)) -> left % right;
                 default -> throw new IllegalStateException("Unsupported binary arithmetic operation: " + function);
             };
+        }
+
+        // The corners divide by one signed zero, so they cover the quotients near zero only when every
+        // divisor near zero is positive, as in a range starting at +0.0. A range of only zero is unbounded
+        // too: integer division by zero fails, and a double divided by zero is an infinity whose sign
+        // depends on the sign of the zero.
+        private static boolean isQuotientUnbounded(double divisorLow, double divisorHigh)
+        {
+            return divisorLow <= 0 && divisorHigh >= 0 && !(doubleToRawLongBits(divisorLow) == 0 && divisorHigh > 0);
         }
 
         @Override
