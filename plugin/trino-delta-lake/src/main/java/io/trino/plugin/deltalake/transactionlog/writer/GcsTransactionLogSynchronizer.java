@@ -14,6 +14,7 @@
 package io.trino.plugin.deltalake.transactionlog.writer;
 
 import com.google.inject.Inject;
+import io.trino.filesystem.FileMayHaveAlreadyExistedException;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
@@ -47,7 +48,8 @@ public class GcsTransactionLogSynchronizer
         try {
             fileSystem.newOutputFile(newLogEntryPath).createExclusive(entryContents);
         }
-        catch (FileAlreadyExistsException e) {
+        catch (FileAlreadyExistsException | FileMayHaveAlreadyExistedException e) {
+            // TODO (https://github.com/trinodb/trino/issues/19277): the entry may be our own commit when the create was retried, so read it back before reporting a conflict
             throw new TransactionConflictException("Conflict detected while writing Transaction Log entry " + newLogEntryPath + " to GCS", e);
         }
         catch (IOException e) {

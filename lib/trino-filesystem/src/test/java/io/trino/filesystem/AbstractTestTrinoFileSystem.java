@@ -111,6 +111,16 @@ public abstract class AbstractTestTrinoFileSystem
         return true;
     }
 
+    /**
+     * Specifies whether {@link TrinoOutputFile#createExclusive(byte[])} reports a file that existed before the call
+     * with {@link FileAlreadyExistsException}, when the call was not retried. Otherwise, it reports the file
+     * with {@link FileMayHaveAlreadyExistedException}.
+     */
+    protected boolean isCreateExclusiveProvenanceKnown()
+    {
+        return true;
+    }
+
     protected boolean supportsRenameFile()
     {
         return true;
@@ -628,14 +638,15 @@ public abstract class AbstractTestTrinoFileSystem
 
             // re-create exclusive is an error
             if (supportsCreateExclusive()) {
+                Class<? extends IOException> existingFileException = isCreateExclusiveProvenanceKnown() ? FileAlreadyExistsException.class : FileMayHaveAlreadyExistedException.class;
                 assertThatThrownBy(() -> outputFile.createExclusive(new byte[0]))
-                        .isInstanceOf(FileAlreadyExistsException.class)
+                        .isInstanceOf(existingFileException)
                         .hasMessageContaining(tempBlob.location().toString());
 
                 // likely larger than any internal buffering or potential multipart threshold a filesystem may have
                 byte[] largerData = new byte[toIntExact(LARGER_FILE_DATA_SIZE.toBytes())];
                 assertThatThrownBy(() -> outputFile.createExclusive(largerData))
-                        .isInstanceOf(FileAlreadyExistsException.class)
+                        .isInstanceOf(existingFileException)
                         .hasMessageContaining(tempBlob.location().toString());
             }
             else {

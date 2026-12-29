@@ -21,6 +21,7 @@ import com.google.cloud.storage.Storage.BlobWriteOption;
 import com.google.cloud.storage.StorageException;
 import com.google.common.collect.ImmutableCollection;
 import com.google.common.collect.ImmutableList;
+import io.trino.filesystem.FileMayHaveAlreadyExistedException;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.TrinoOutputStream;
@@ -75,7 +76,10 @@ public class GcsOutputFile
             storage.create(blobInfo(), data, blobTargetOptions(true));
         }
         catch (RuntimeException e) {
-            throwIfAlreadyExists(e);
+            // The client retries a create on its own, so the file may have been created by an earlier attempt of this call
+            if (isPreconditionFailed(e)) {
+                throw new FileMayHaveAlreadyExistedException("Create failed for %s but provenance could not be verified".formatted(location), e);
+            }
             throw handleGcsException(e, "writing file", location);
         }
     }
@@ -91,7 +95,9 @@ public class GcsOutputFile
         }
         catch (RuntimeException e) {
             try {
-                throwIfAlreadyExists(e);
+                if (isPreconditionFailed(e)) {
+                    throw new FileAlreadyExistsException(location.toString());
+                }
                 throw handleGcsException(e, "writing file", location);
             }
             catch (Exception finalException) {
@@ -134,12 +140,9 @@ public class GcsOutputFile
         return options.build().toArray(new BlobTargetOption[0]);
     }
 
-    private void throwIfAlreadyExists(RuntimeException e)
-            throws FileAlreadyExistsException
+    private static boolean isPreconditionFailed(RuntimeException e)
     {
         // when `location` already exists, the operation will fail with `412 Precondition Failed`
-        if ((e instanceof StorageException se) && (se.getCode() == HTTP_PRECON_FAILED)) {
-            throw new FileAlreadyExistsException(location.toString());
-        }
+        return (e instanceof StorageException se) && (se.getCode() == HTTP_PRECON_FAILED);
     }
 }
