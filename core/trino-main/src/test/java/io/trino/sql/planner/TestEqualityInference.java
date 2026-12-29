@@ -394,6 +394,32 @@ public class TestEqualityInference
     }
 
     @Test
+    public void testGenerateScopeEqualitiesMatchesPartitionedScopeEqualities()
+    {
+        // Two equality classes that are 3 substitutions apart stay separate after single-step
+        // derivation, yet both rewrite into the same scoped equality; generateScopeEqualities must
+        // deduplicate identically to generateEqualitiesPartitionedBy().scopeEqualities().
+        Expression left1 = add(add("b1", "c1"), new Reference(BIGINT, "d1"));
+        Expression right1 = multiply(multiply(new Reference(BIGINT, "b1"), new Reference(BIGINT, "c1")), new Reference(BIGINT, "d1"));
+        Expression left2 = add(add("b2", "c2"), new Reference(BIGINT, "d2"));
+        Expression right2 = multiply(multiply(new Reference(BIGINT, "b2"), new Reference(BIGINT, "c2")), new Reference(BIGINT, "d2"));
+
+        EqualityInference inference = new EqualityInference(
+                PLANNER_CONTEXT,
+                CHAR_VARCHAR_COERCION,
+                equals("b1", "b2"),
+                equals("c1", "c2"),
+                equals("d1", "d2"),
+                equals(left1, right1),
+                equals(left2, right2));
+
+        Set<Symbol> scope = symbols("b2", "c2", "d2");
+        List<Expression> scopeEqualities = inference.generateScopeEqualities(scope);
+        assertThat(scopeEqualities).containsExactly(equals(left2, right2));
+        assertThat(scopeEqualities).containsExactlyElementsOf(inference.generateEqualitiesPartitionedBy(scope).scopeEqualities());
+    }
+
+    @Test
     public void testExpressionsThatMayReturnNullOnNonNullInput()
     {
         List<Expression> candidates = ImmutableList.of(

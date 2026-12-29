@@ -306,7 +306,7 @@ public class EqualityInference
      */
     public List<Expression> generateScopeEqualities(Set<Symbol> scope)
     {
-        ImmutableList.Builder<Expression> equalities = ImmutableList.builder();
+        ImmutableSet.Builder<Expression> equalities = ImmutableSet.builder();
         for (EqualityClass equalityClass : equalityClasses) {
             Set<Expression> scopeExpressions = new LinkedHashSet<>();
             for (Expression candidate : equalityClass.primary()) {
@@ -325,7 +325,7 @@ public class EqualityInference
                 }
             }
         }
-        return equalities.build();
+        return equalities.build().asList();
     }
 
     /**
