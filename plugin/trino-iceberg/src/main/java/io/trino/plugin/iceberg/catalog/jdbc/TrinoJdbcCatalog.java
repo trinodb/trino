@@ -587,11 +587,12 @@ public class TrinoJdbcCatalog
             return Optional.empty();
         }
 
-        if (!jdbcCatalog.viewExists(toIdentifier(viewIdentifier))) {
+        try {
+            return loadViewDefinition(viewIdentifier);
+        }
+        catch (ViewNotFoundException e) {
             return Optional.empty();
         }
-
-        return loadViewDefinition(viewIdentifier);
     }
 
     private Optional<ConnectorViewDefinition> loadViewDefinition(SchemaTableName viewIdentifier)
