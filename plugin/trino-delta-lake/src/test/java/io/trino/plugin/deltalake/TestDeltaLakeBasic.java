@@ -2501,6 +2501,23 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    public void testMergeWithCheckConstraint()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_merge_check_constraint_",
+                "(a INT, b INT) WITH (column_mapping_mode = 'name')")) {
+            String tableName = table.getName();
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 10)", 1);
+            appendCheckConstraints(tableName, ImmutableMap.of("delta.constraints.a_positive", "a > 0"));
+
+            // SET expressions read the values from before the update
+            assertUpdate("MERGE INTO " + tableName + " t USING (VALUES 1) s(x) ON t.a = s.x WHEN MATCHED THEN UPDATE SET a = t.a + 1, b = t.a", 1);
+            assertQuery("SELECT * FROM " + tableName, "VALUES (2, 1)");
+        }
+    }
+
+    @Test
     public void testUnsupportedCheckConstraintDmlAndDdl()
             throws Exception
     {
