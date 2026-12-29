@@ -92,11 +92,14 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.SqlEnvironmentConfig;
+import io.trino.sql.analyzer.Analysis.SourceColumn;
 import io.trino.sql.parser.ParsingException;
 import io.trino.sql.parser.SqlParser;
 import io.trino.sql.planner.OptimizerConfig;
 import io.trino.sql.rewrite.ShowQueriesRewrite;
 import io.trino.sql.rewrite.StatementRewrite;
+import io.trino.sql.tree.FieldReference;
+import io.trino.sql.tree.NodeRef;
 import io.trino.sql.tree.Statement;
 import io.trino.testing.PlanTester;
 import io.trino.testing.TestingAccessControlManager;
@@ -115,6 +118,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.time.Duration;
+import java.util.Collection;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
@@ -8601,6 +8605,165 @@ public class TestAnalyzer
         assertThat(lineageInfo.get(0).sourceColumns()).hasSize(1);
         assertThat(lineageInfo.get(0).sourceColumns()).contains(
                 new ColumnDetail("tpch", "information_schema", "schemata", "schema_name"));
+    }
+
+    @Test
+    public void testSelectColumnsLineageInfoWithDeepCteChain()
+    {
+        StringBuilder sql = new StringBuilder("WITH cte0 AS (SELECT * FROM t1)");
+        for (int i = 1; i < 25; i++) {
+            sql.append(", cte").append(i).append(" AS (SELECT * FROM cte").append(i - 1).append(")");
+        }
+        sql.append(" SELECT a, b AS b_alias, a + c AS ac FROM cte24");
+
+        Analysis analysis = analyze(sql.toString());
+
+        List<ColumnLineageInfo> lineageInfo = analysis.getSelectColumnsLineageInfo().orElseThrow();
+        assertThat(lineageInfo).hasSize(3);
+        assertThat(lineageInfo.get(0).sourceColumns()).containsExactly(
+                new ColumnDetail("tpch", "s1", "t1", "a"));
+        assertThat(lineageInfo.get(1).sourceColumns()).containsExactly(
+                new ColumnDetail("tpch", "s1", "t1", "b"));
+        assertThat(lineageInfo.get(2).sourceColumns()).containsExactlyInAnyOrder(
+                new ColumnDetail("tpch", "s1", "t1", "a"),
+                new ColumnDetail("tpch", "s1", "t1", "c"));
+    }
+
+    @Test
+    public void testSelectColumnsLineageInfoWithMultiBranchUnionAllAndDiamondCte()
+    {
+        String unionSql =
+                """
+                WITH u AS (
+                    SELECT a, b FROM t1
+                    UNION ALL
+                    SELECT a, b FROM t2
+                    UNION ALL
+                    SELECT a, b FROM t3
+                    UNION ALL
+                    SELECT a, c AS b FROM t6
+                )
+                SELECT * FROM u
+                """;
+
+        Analysis unionAnalysis = analyze(unionSql);
+        List<ColumnLineageInfo> unionLineage = unionAnalysis.getSelectColumnsLineageInfo().orElseThrow();
+        assertThat(unionLineage).hasSize(2);
+        assertThat(unionLineage.get(0).sourceColumns()).containsExactlyInAnyOrder(
+                new ColumnDetail("tpch", "s1", "t1", "a"),
+                new ColumnDetail("tpch", "s1", "t2", "a"),
+                new ColumnDetail("tpch", "s1", "t3", "a"),
+                new ColumnDetail("tpch", "s1", "t6", "a"));
+        assertThat(unionLineage.get(1).sourceColumns()).containsExactlyInAnyOrder(
+                new ColumnDetail("tpch", "s1", "t1", "b"),
+                new ColumnDetail("tpch", "s1", "t2", "b"),
+                new ColumnDetail("tpch", "s1", "t3", "b"),
+                new ColumnDetail("tpch", "s1", "t6", "c"));
+
+        // Verify idempotency after memoization
+        assertThat(unionAnalysis.getSelectColumnsLineageInfo().orElseThrow()).isEqualTo(unionLineage);
+
+        String diamondSql =
+                """
+                WITH u AS (
+                    SELECT a, b FROM t1
+                    UNION ALL
+                    SELECT a, b FROM t2
+                    UNION ALL
+                    SELECT a, b FROM t3
+                    UNION ALL
+                    SELECT a, c AS b FROM t6
+                )
+                SELECT a + 1 AS a_plus, a + b AS ab FROM u
+                """;
+
+        Analysis diamondAnalysis = analyze(diamondSql);
+        List<ColumnLineageInfo> diamondLineage = diamondAnalysis.getSelectColumnsLineageInfo().orElseThrow();
+        assertThat(diamondLineage).hasSize(2);
+        assertThat(diamondLineage.get(0).sourceColumns()).containsExactlyInAnyOrder(
+                new ColumnDetail("tpch", "s1", "t1", "a"),
+                new ColumnDetail("tpch", "s1", "t2", "a"),
+                new ColumnDetail("tpch", "s1", "t3", "a"),
+                new ColumnDetail("tpch", "s1", "t6", "a"));
+        assertThat(diamondLineage.get(1).sourceColumns()).containsExactlyInAnyOrder(
+                new ColumnDetail("tpch", "s1", "t1", "a"),
+                new ColumnDetail("tpch", "s1", "t2", "a"),
+                new ColumnDetail("tpch", "s1", "t3", "a"),
+                new ColumnDetail("tpch", "s1", "t6", "a"),
+                new ColumnDetail("tpch", "s1", "t1", "b"),
+                new ColumnDetail("tpch", "s1", "t2", "b"),
+                new ColumnDetail("tpch", "s1", "t3", "b"),
+                new ColumnDetail("tpch", "s1", "t6", "c"));
+    }
+
+    @Test
+    public void testAnalysisSourceColumnsDagAndCycleSafety()
+    {
+        Analysis analysis = new Analysis(null, ImmutableMap.of(), QueryType.OTHERS);
+        SourceColumn col1 = new SourceColumn(new QualifiedObjectName("tpch", "s1", "t1"), "a");
+        SourceColumn col2 = new SourceColumn(new QualifiedObjectName("tpch", "s1", "t2"), "b");
+        SourceColumn col3 = new SourceColumn(new QualifiedObjectName("tpch", "s1", "t3"), "c");
+
+        Field leaf1 = Field.newUnqualified("a", BIGINT);
+        Field leaf2 = Field.newUnqualified("b", BIGINT);
+        Field merged = Field.newUnqualified("m", BIGINT);
+        Field forwarded = Field.newUnqualified("f", BIGINT);
+
+        analysis.addSourceColumns(leaf1, ImmutableSet.of(col1));
+        analysis.addSourceColumns(leaf2, ImmutableSet.of(col2));
+        analysis.addSourceColumns(merged, leaf1);
+        analysis.addSourceColumns(merged, leaf2);
+        analysis.addSourceColumns(forwarded, merged);
+
+        assertThat(analysis.getSourceColumns(forwarded)).containsExactlyInAnyOrder(col1, col2);
+        assertThat(analysis.getSourceColumns(merged)).containsExactlyInAnyOrder(col1, col2);
+
+        // Appending after resolution preserves existing and new columns
+        analysis.addSourceColumns(merged, ImmutableSet.of(col3));
+        assertThat(analysis.getSourceColumns(merged)).containsExactlyInAnyOrder(col1, col2, col3);
+
+        // Self-reference and cycle terminate cleanly
+        Field cycleA = Field.newUnqualified("ca", BIGINT);
+        Field cycleB = Field.newUnqualified("cb", BIGINT);
+        analysis.addSourceColumns(cycleA, cycleA);
+        assertThat(analysis.getSourceColumns(cycleA)).isEmpty();
+
+        analysis.addSourceColumn(cycleA, col1);
+        analysis.addSourceColumn(cycleB, col2);
+        analysis.addSourceColumns(cycleA, cycleB);
+        analysis.addSourceColumns(cycleB, cycleA);
+        assertThat(analysis.getSourceColumns(cycleA)).containsExactlyInAnyOrder(col1, col2);
+        assertThat(analysis.getSourceColumns(cycleB)).containsExactlyInAnyOrder(col1, col2);
+    }
+
+    @Test
+    public void testFieldReferenceAnalysisSideEffects()
+    {
+        Analysis analysis = analyze("SELECT * FROM t1");
+
+        List<FieldReference> fieldReferences = analysis.getTypes().keySet().stream()
+                .map(NodeRef::getNode)
+                .filter(FieldReference.class::isInstance)
+                .map(FieldReference.class::cast)
+                .toList();
+        // 4 FieldReferences from SELECT * expansion + 4 from outer query descriptorToFields
+        assertThat(fieldReferences).hasSize(8);
+        for (FieldReference reference : fieldReferences) {
+            assertThat(analysis.getType(reference)).isEqualTo(BIGINT);
+            assertThat(analysis.getColumnReferenceFields()).containsKey(NodeRef.of(reference));
+            assertThat(analysis.getPatternInputsAnalysis(reference)).isEmpty();
+        }
+        assertThat(analysis.getTableColumnReferences().values().stream()
+                .flatMap(map -> map.values().stream())
+                .flatMap(Collection::stream))
+                .containsExactlyInAnyOrder("a", "b", "c", "d");
+
+        TestingAccessControlManager accessControlManager = new TestingAccessControlManager(transactionManager, emptyEventListenerManager(), new SecretsResolver(ImmutableMap.of()));
+        accessControlManager.setSystemAccessControls(List.of(AllowAllSystemAccessControl.INSTANCE));
+        accessControlManager.deny(privilege("t1.b", SELECT_COLUMN));
+        assertFails(CLIENT_SESSION, "SELECT * FROM t1", accessControlManager)
+                .hasErrorCode(PERMISSION_DENIED)
+                .hasMessage("Access Denied: Cannot select from columns [a, b, c, d] in table or view tpch.s1.t1");
     }
 
     @BeforeAll

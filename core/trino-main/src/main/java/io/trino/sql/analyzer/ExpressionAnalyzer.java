@@ -13,18 +13,16 @@
  */
 package io.trino.sql.analyzer;
 
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableMultimap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.LinkedHashMultimap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Multimap;
-import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.execution.warnings.WarningCollector;
@@ -212,14 +210,11 @@ import java.util.stream.Collectors;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.SliceUtf8.countCodePoints;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
-import static io.trino.cache.CacheUtils.uncheckedCacheGet;
-import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.operator.scalar.FormatFunction.FORMAT_FUNCTION_NAME;
 import static io.trino.operator.scalar.StringFunctions.OVERLAY_FUNCTION_NAME;
 import static io.trino.operator.scalar.json.JsonArrayFunction.JSON_ARRAY_FUNCTION_NAME;
@@ -358,74 +353,71 @@ public class ExpressionAnalyzer
     private final PlannerContext plannerContext;
     private final AccessControl accessControl;
     private final BiFunction<Node, CorrelationSupport, StatementAnalyzer> statementAnalyzerFactory;
-    private final LiteralInterpreter literalInterpreter;
+    private LiteralInterpreter literalInterpreter;
     private final boolean isDescribe;
 
     // Cache from SQL type name to Type; every Type in the cache has a CAST defined from VARCHAR
-    private final Cache<String, Type> varcharCastableTypeCache = buildNonEvictableCache(CacheBuilder.newBuilder().maximumSize(1000));
+    private Map<String, Type> varcharCastableTypeCache;
 
-    private final Map<NodeRef<Node>, ResolvedFunction> resolvedFunctions = new LinkedHashMap<>();
-    private final Map<NodeRef<FunctionCall>, Identifier> methodCallReceivers = new LinkedHashMap<>();
-    private final Map<NodeRef<Expression>, List<Integer>> argumentBindings = new LinkedHashMap<>();
-    private final Set<NodeRef<SubqueryExpression>> subqueries = new LinkedHashSet<>();
-    private final Set<NodeRef<ExistsPredicate>> existsSubqueries = new LinkedHashSet<>();
-    private final Set<NodeRef<UniquePredicate>> uniquePredicates = new LinkedHashSet<>();
-    private final Map<NodeRef<Expression>, Type> expressionCoercions = new LinkedHashMap<>();
+    private Map<NodeRef<Node>, ResolvedFunction> resolvedFunctions;
+    private Map<NodeRef<FunctionCall>, Identifier> methodCallReceivers;
+    private Map<NodeRef<Expression>, List<Integer>> argumentBindings;
+    private Set<NodeRef<SubqueryExpression>> subqueries;
+    private Set<NodeRef<ExistsPredicate>> existsSubqueries;
+    private Set<NodeRef<UniquePredicate>> uniquePredicates;
+    private Map<NodeRef<Expression>, Type> expressionCoercions;
 
     // Coercions needed for window function frame of type RANGE.
     // These are coercions for the sort key, needed for frame bound calculation, identified by frame range offset expression.
     // Frame definition might contain two different offset expressions (for start and end), each requiring different coercion of the sort key.
-    private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundCalculation = new LinkedHashMap<>();
+    private Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundCalculation;
     // Coercions needed for window function frame of type RANGE.
     // These are coercions for the sort key, needed for comparison of the sort key with precomputed frame bound, identified by frame range offset expression.
-    private final Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundComparison = new LinkedHashMap<>();
+    private Map<NodeRef<Expression>, Type> sortKeyCoercionsForFrameBoundComparison;
     // Functions for calculating frame bounds for frame of type RANGE, identified by frame range offset expression.
-    private final Map<NodeRef<Expression>, ResolvedFunction> frameBoundCalculations = new LinkedHashMap<>();
+    private Map<NodeRef<Expression>, ResolvedFunction> frameBoundCalculations;
 
-    private final List<OperandAndPredicate> subqueryInPredicates = new ArrayList<>();
-    private final Map<NodeRef<Predicate>, PredicateCoercions> predicateCoercions = new LinkedHashMap<>();
-    private final Map<NodeRef<Expression>, ResolvedField> columnReferences = new LinkedHashMap<>();
-    private final Map<NodeRef<Expression>, Type> expressionTypes = new LinkedHashMap<>();
-    private final Map<NodeRef<NullIfExpression>, Type> nullIfComparisonTypes = new LinkedHashMap<>();
-    private final List<OperandAndPredicate> quantifiedComparisons = new ArrayList<>();
-    private final List<OperandAndPredicate> matchPredicates = new ArrayList<>();
+    private List<OperandAndPredicate> subqueryInPredicates;
+    private Map<NodeRef<Predicate>, PredicateCoercions> predicateCoercions;
+    private Map<NodeRef<Expression>, ResolvedField> columnReferences;
+    private Map<NodeRef<Expression>, Type> expressionTypes;
+    private Map<NodeRef<NullIfExpression>, Type> nullIfComparisonTypes;
+    private List<OperandAndPredicate> quantifiedComparisons;
+    private List<OperandAndPredicate> matchPredicates;
     // For lambda argument references, maps each QualifiedNameReference to the referenced LambdaArgumentDeclaration
-    private final Map<NodeRef<Identifier>, LambdaArgumentDeclaration> lambdaArgumentReferences = new LinkedHashMap<>();
-    private final Set<NodeRef<FunctionCall>> windowFunctions = new LinkedHashSet<>();
-    private final Multimap<Analysis.TableAndBranch, String> tableColumnReferences = HashMultimap.create();
-
-    // Track referenced fields from source relation node
-    private final Multimap<NodeRef<Node>, Field> referencedFields = HashMultimap.create();
+    private Map<NodeRef<Identifier>, LambdaArgumentDeclaration> lambdaArgumentReferences;
+    private Set<NodeRef<FunctionCall>> windowFunctions;
+    private Multimap<Analysis.TableAndBranch, String> tableColumnReferences;
 
     // Record fields prefixed with labels in row pattern recognition context
-    private final Map<NodeRef<Expression>, Optional<String>> labels = new HashMap<>();
+    private Map<NodeRef<Expression>, Optional<String>> labels;
     // Record functions specific to row pattern recognition context
-    private final Map<NodeRef<RangeQuantifier>, Range> ranges = new LinkedHashMap<>();
-    private final Map<NodeRef<RowPattern>, Set<String>> undefinedLabels = new LinkedHashMap<>();
-    private final Map<NodeRef<Identifier>, String> resolvedLabels = new LinkedHashMap<>();
-    private final Map<NodeRef<SubsetDefinition>, Set<String>> subsets = new LinkedHashMap<>();
-    private final Map<NodeRef<WindowOperation>, MeasureDefinition> measureDefinitions = new LinkedHashMap<>();
+    private Map<NodeRef<RangeQuantifier>, Range> ranges;
+    private Map<NodeRef<RowPattern>, Set<String>> undefinedLabels;
+    private Map<NodeRef<Identifier>, String> resolvedLabels;
+    private Map<NodeRef<SubsetDefinition>, Set<String>> subsets;
+    private Map<NodeRef<WindowOperation>, MeasureDefinition> measureDefinitions;
 
     // Pattern function analysis (classifier, match_number, aggregations and prev/next/first/last) in the context of the given node
-    private final Map<NodeRef<Expression>, List<PatternInputAnalysis>> patternRecognitionInputs = new LinkedHashMap<>();
+    private Map<NodeRef<Expression>, List<PatternInputAnalysis>> patternRecognitionInputs;
 
-    private final Set<NodeRef<FunctionCall>> patternNavigationFunctions = new LinkedHashSet<>();
+    private Set<NodeRef<FunctionCall>> patternNavigationFunctions;
 
     // for JSON functions
-    private final Map<NodeRef<Node>, JsonPathAnalysis> jsonPathAnalyses = new LinkedHashMap<>();
-    private final Map<NodeRef<Expression>, Analysis.JsonSimplifiedAccessor> jsonSimplifiedAccessors = new LinkedHashMap<>();
-    private final Map<NodeRef<Expression>, ResolvedFunction> jsonInputFunctions = new LinkedHashMap<>();
-    private final Map<NodeRef<Node>, ResolvedFunction> jsonOutputFunctions = new LinkedHashMap<>();
+    private Map<NodeRef<Node>, JsonPathAnalysis> jsonPathAnalyses;
+    private Map<NodeRef<Expression>, Analysis.JsonSimplifiedAccessor> jsonSimplifiedAccessors;
+    private Map<NodeRef<Expression>, ResolvedFunction> jsonInputFunctions;
+    private Map<NodeRef<Node>, ResolvedFunction> jsonOutputFunctions;
 
     private final Session session;
     private final CharVarcharCoercion charVarcharCoercion;
     private final Map<NodeRef<Parameter>, Expression> parameters;
     private final WarningCollector warningCollector;
-    private final TypeCoercion typeCoercion;
+    private TypeCoercion typeCoercion;
     private final Function<Expression, Type> getPreanalyzedType;
     private final Function<Node, ResolvedWindow> getResolvedWindow;
-    private final List<Field> sourceFields = new ArrayList<>();
-    private final FunctionResolver functionResolver;
+    private List<Field> sourceFields;
+    private FunctionResolver functionResolver;
 
     private ExpressionAnalyzer(
             PlannerContext plannerContext,
@@ -464,36 +456,132 @@ public class ExpressionAnalyzer
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.statementAnalyzerFactory = requireNonNull(statementAnalyzerFactory, "statementAnalyzerFactory is null");
-        this.literalInterpreter = new LiteralInterpreter(plannerContext, session);
         this.session = requireNonNull(session, "session is null");
         this.charVarcharCoercion = getCharVarcharCoercion(session);
         this.parameters = requireNonNull(parameters, "parameters is null");
         this.isDescribe = isDescribe;
         this.warningCollector = requireNonNull(warningCollector, "warningCollector is null");
-        this.typeCoercion = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
         this.getPreanalyzedType = requireNonNull(getPreanalyzedType, "getPreanalyzedType is null");
         this.getResolvedWindow = requireNonNull(getResolvedWindow, "getResolvedWindow is null");
-        this.functionResolver = plannerContext.getFunctionResolver(warningCollector);
+    }
+
+    private LiteralInterpreter literalInterpreter()
+    {
+        if (literalInterpreter == null) {
+            literalInterpreter = new LiteralInterpreter(plannerContext, session);
+        }
+        return literalInterpreter;
+    }
+
+    private TypeCoercion typeCoercion()
+    {
+        if (typeCoercion == null) {
+            typeCoercion = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
+        }
+        return typeCoercion;
+    }
+
+    private FunctionResolver functionResolver()
+    {
+        if (functionResolver == null) {
+            functionResolver = plannerContext.getFunctionResolver(warningCollector);
+        }
+        return functionResolver;
+    }
+
+    private Map<NodeRef<Node>, ResolvedFunction> resolvedFunctions()
+    {
+        if (resolvedFunctions == null) {
+            resolvedFunctions = new LinkedHashMap<>();
+        }
+        return resolvedFunctions;
+    }
+
+    private Map<NodeRef<Expression>, List<Integer>> argumentBindings()
+    {
+        if (argumentBindings == null) {
+            argumentBindings = new LinkedHashMap<>();
+        }
+        return argumentBindings;
+    }
+
+    private Map<NodeRef<Expression>, Optional<String>> labels()
+    {
+        if (labels == null) {
+            labels = new HashMap<>();
+        }
+        return labels;
+    }
+
+    private Map<NodeRef<Identifier>, String> resolvedLabels()
+    {
+        if (resolvedLabels == null) {
+            resolvedLabels = new LinkedHashMap<>();
+        }
+        return resolvedLabels;
+    }
+
+    private Set<NodeRef<FunctionCall>> patternNavigationFunctions()
+    {
+        if (patternNavigationFunctions == null) {
+            patternNavigationFunctions = new LinkedHashSet<>();
+        }
+        return patternNavigationFunctions;
+    }
+
+    private Map<NodeRef<Expression>, ResolvedFunction> jsonInputFunctions()
+    {
+        if (jsonInputFunctions == null) {
+            jsonInputFunctions = new LinkedHashMap<>();
+        }
+        return jsonInputFunctions;
+    }
+
+    private Map<NodeRef<Node>, ResolvedFunction> jsonOutputFunctions()
+    {
+        if (jsonOutputFunctions == null) {
+            jsonOutputFunctions = new LinkedHashMap<>();
+        }
+        return jsonOutputFunctions;
+    }
+
+    private List<Field> sourceFields()
+    {
+        if (sourceFields == null) {
+            sourceFields = new ArrayList<>();
+        }
+        return sourceFields;
+    }
+
+    private void recordPatternRecognitionInputs(Expression expression, Visitor visitor)
+    {
+        List<PatternInputAnalysis> inputs = visitor.getPatternRecognitionInputs();
+        if (!inputs.isEmpty()) {
+            if (patternRecognitionInputs == null) {
+                patternRecognitionInputs = new LinkedHashMap<>();
+            }
+            patternRecognitionInputs.put(NodeRef.of(expression), inputs);
+        }
     }
 
     public Map<NodeRef<Node>, ResolvedFunction> getResolvedFunctions()
     {
-        return unmodifiableMap(resolvedFunctions);
+        return resolvedFunctions == null ? ImmutableMap.of() : unmodifiableMap(resolvedFunctions);
     }
 
     public Map<NodeRef<FunctionCall>, Identifier> getMethodCallReceivers()
     {
-        return unmodifiableMap(methodCallReceivers);
+        return methodCallReceivers == null ? ImmutableMap.of() : unmodifiableMap(methodCallReceivers);
     }
 
     public Map<NodeRef<Expression>, List<Integer>> getArgumentBindings()
     {
-        return unmodifiableMap(argumentBindings);
+        return argumentBindings == null ? ImmutableMap.of() : unmodifiableMap(argumentBindings);
     }
 
     public Map<NodeRef<Expression>, Type> getExpressionTypes()
     {
-        return unmodifiableMap(expressionTypes);
+        return expressionTypes == null ? ImmutableMap.of() : unmodifiableMap(expressionTypes);
     }
 
     public Type setExpressionType(Expression expression, Type type)
@@ -501,6 +589,9 @@ public class ExpressionAnalyzer
         requireNonNull(expression, "expression cannot be null");
         requireNonNull(type, "type cannot be null");
 
+        if (expressionTypes == null) {
+            expressionTypes = new LinkedHashMap<>();
+        }
         expressionTypes.put(NodeRef.of(expression), type);
 
         return type;
@@ -510,91 +601,86 @@ public class ExpressionAnalyzer
     {
         requireNonNull(expression, "expression cannot be null");
 
-        Type type = expressionTypes.get(NodeRef.of(expression));
+        Type type = expressionTypes == null ? null : expressionTypes.get(NodeRef.of(expression));
         checkState(type != null, "Expression not yet analyzed: %s", expression);
         return type;
     }
 
     public Map<NodeRef<Expression>, Type> getExpressionCoercions()
     {
-        return unmodifiableMap(expressionCoercions);
+        return expressionCoercions == null ? ImmutableMap.of() : unmodifiableMap(expressionCoercions);
     }
 
     public Map<NodeRef<NullIfExpression>, Type> getNullIfComparisonTypes()
     {
-        return unmodifiableMap(nullIfComparisonTypes);
+        return nullIfComparisonTypes == null ? ImmutableMap.of() : unmodifiableMap(nullIfComparisonTypes);
     }
 
     public Map<NodeRef<Expression>, Type> getSortKeyCoercionsForFrameBoundCalculation()
     {
-        return unmodifiableMap(sortKeyCoercionsForFrameBoundCalculation);
+        return sortKeyCoercionsForFrameBoundCalculation == null ? ImmutableMap.of() : unmodifiableMap(sortKeyCoercionsForFrameBoundCalculation);
     }
 
     public Map<NodeRef<Expression>, Type> getSortKeyCoercionsForFrameBoundComparison()
     {
-        return unmodifiableMap(sortKeyCoercionsForFrameBoundComparison);
+        return sortKeyCoercionsForFrameBoundComparison == null ? ImmutableMap.of() : unmodifiableMap(sortKeyCoercionsForFrameBoundComparison);
     }
 
     public Map<NodeRef<Expression>, ResolvedFunction> getFrameBoundCalculations()
     {
-        return unmodifiableMap(frameBoundCalculations);
+        return frameBoundCalculations == null ? ImmutableMap.of() : unmodifiableMap(frameBoundCalculations);
     }
 
     public List<OperandAndPredicate> getSubqueryInPredicates()
     {
-        return unmodifiableList(subqueryInPredicates);
+        return subqueryInPredicates == null ? ImmutableList.of() : unmodifiableList(subqueryInPredicates);
     }
 
     public Map<NodeRef<Predicate>, PredicateCoercions> getPredicateCoercions()
     {
-        return unmodifiableMap(predicateCoercions);
+        return predicateCoercions == null ? ImmutableMap.of() : unmodifiableMap(predicateCoercions);
     }
 
     public Map<NodeRef<Expression>, ResolvedField> getColumnReferences()
     {
-        return unmodifiableMap(columnReferences);
+        return columnReferences == null ? ImmutableMap.of() : unmodifiableMap(columnReferences);
     }
 
     public Map<NodeRef<Identifier>, LambdaArgumentDeclaration> getLambdaArgumentReferences()
     {
-        return unmodifiableMap(lambdaArgumentReferences);
+        return lambdaArgumentReferences == null ? ImmutableMap.of() : unmodifiableMap(lambdaArgumentReferences);
     }
 
     public Type analyze(Expression expression, Scope scope)
     {
         Visitor visitor = new Visitor(scope, warningCollector);
-
-        patternRecognitionInputs.put(NodeRef.of(expression), visitor.getPatternRecognitionInputs());
-
-        return visitor.process(expression, Context.notInLambda(scope, CorrelationSupport.ALLOWED));
+        Type type = visitor.process(expression, Context.notInLambda(scope, CorrelationSupport.ALLOWED));
+        recordPatternRecognitionInputs(expression, visitor);
+        return type;
     }
 
     public Type analyze(Expression expression, Scope scope, CorrelationSupport correlationSupport)
     {
         Visitor visitor = new Visitor(scope, warningCollector);
-
-        patternRecognitionInputs.put(NodeRef.of(expression), visitor.getPatternRecognitionInputs());
-
-        return visitor.process(expression, Context.notInLambda(scope, correlationSupport));
+        Type type = visitor.process(expression, Context.notInLambda(scope, correlationSupport));
+        recordPatternRecognitionInputs(expression, visitor);
+        return type;
     }
 
     private Type analyze(Expression expression, Scope scope, Set<String> labels, boolean inWindow)
     {
         Visitor visitor = new Visitor(scope, warningCollector);
         Type type = visitor.process(expression, Context.patternRecognition(scope, labels, inWindow));
-
-        patternRecognitionInputs.put(NodeRef.of(expression), visitor.getPatternRecognitionInputs());
-
+        recordPatternRecognitionInputs(expression, visitor);
         return type;
     }
 
     private Type analyze(Expression expression, Scope baseScope, Context context)
     {
         Visitor visitor = new Visitor(baseScope, warningCollector);
-
-        patternRecognitionInputs.put(NodeRef.of(expression), visitor.getPatternRecognitionInputs());
-
-        return visitor.process(expression, context);
+        Type type = visitor.process(expression, context);
+        recordPatternRecognitionInputs(expression, visitor);
+        return type;
     }
 
     public boolean analyzeJsonWildcardTarget(Expression target, Scope scope, CorrelationSupport correlationSupport)
@@ -650,102 +736,102 @@ public class ExpressionAnalyzer
 
     public Set<NodeRef<SubqueryExpression>> getSubqueries()
     {
-        return unmodifiableSet(subqueries);
+        return subqueries == null ? ImmutableSet.of() : unmodifiableSet(subqueries);
     }
 
     public Set<NodeRef<ExistsPredicate>> getExistsSubqueries()
     {
-        return unmodifiableSet(existsSubqueries);
+        return existsSubqueries == null ? ImmutableSet.of() : unmodifiableSet(existsSubqueries);
     }
 
     public Set<NodeRef<UniquePredicate>> getUniquePredicates()
     {
-        return unmodifiableSet(uniquePredicates);
+        return uniquePredicates == null ? ImmutableSet.of() : unmodifiableSet(uniquePredicates);
     }
 
     public List<OperandAndPredicate> getQuantifiedComparisons()
     {
-        return unmodifiableList(quantifiedComparisons);
+        return quantifiedComparisons == null ? ImmutableList.of() : unmodifiableList(quantifiedComparisons);
     }
 
     public List<OperandAndPredicate> getMatchPredicates()
     {
-        return ImmutableList.copyOf(matchPredicates);
+        return matchPredicates == null ? ImmutableList.of() : ImmutableList.copyOf(matchPredicates);
     }
 
     public Set<NodeRef<FunctionCall>> getWindowFunctions()
     {
-        return unmodifiableSet(windowFunctions);
+        return windowFunctions == null ? ImmutableSet.of() : unmodifiableSet(windowFunctions);
     }
 
     public Multimap<Analysis.TableAndBranch, String> getTableColumnReferences()
     {
-        return tableColumnReferences;
+        return tableColumnReferences == null ? ImmutableMultimap.of() : tableColumnReferences;
     }
 
     public List<Field> getSourceFields()
     {
-        return sourceFields;
+        return sourceFields == null ? ImmutableList.of() : sourceFields;
     }
 
     public Map<NodeRef<Expression>, Optional<String>> getLabels()
     {
-        return labels;
+        return labels == null ? ImmutableMap.of() : labels;
     }
 
     public Map<NodeRef<RangeQuantifier>, Range> getRanges()
     {
-        return ranges;
+        return ranges == null ? ImmutableMap.of() : ranges;
     }
 
     public Map<NodeRef<RowPattern>, Set<String>> getUndefinedLabels()
     {
-        return undefinedLabels;
+        return undefinedLabels == null ? ImmutableMap.of() : undefinedLabels;
     }
 
     public Map<NodeRef<Identifier>, String> getResolvedLabels()
     {
-        return resolvedLabels;
+        return resolvedLabels == null ? ImmutableMap.of() : resolvedLabels;
     }
 
     public Map<NodeRef<SubsetDefinition>, Set<String>> getSubsetLabels()
     {
-        return subsets;
+        return subsets == null ? ImmutableMap.of() : subsets;
     }
 
     public Map<NodeRef<WindowOperation>, MeasureDefinition> getMeasureDefinitions()
     {
-        return measureDefinitions;
+        return measureDefinitions == null ? ImmutableMap.of() : measureDefinitions;
     }
 
     public Map<NodeRef<Expression>, List<PatternInputAnalysis>> getPatternRecognitionInputs()
     {
-        return patternRecognitionInputs;
+        return patternRecognitionInputs == null ? ImmutableMap.of() : patternRecognitionInputs;
     }
 
     public Set<NodeRef<FunctionCall>> getPatternNavigationFunctions()
     {
-        return patternNavigationFunctions;
+        return patternNavigationFunctions == null ? ImmutableSet.of() : patternNavigationFunctions;
     }
 
     public Map<NodeRef<Node>, JsonPathAnalysis> getJsonPathAnalyses()
     {
-        return jsonPathAnalyses;
+        return jsonPathAnalyses == null ? ImmutableMap.of() : jsonPathAnalyses;
     }
 
     public Map<NodeRef<Expression>, Analysis.JsonSimplifiedAccessor> getJsonSimplifiedAccessors()
     {
-        return jsonSimplifiedAccessors;
+        return jsonSimplifiedAccessors == null ? ImmutableMap.of() : jsonSimplifiedAccessors;
     }
 
     public Map<NodeRef<Expression>, ResolvedFunction> getJsonInputFunctions()
     {
-        return jsonInputFunctions;
+        return jsonInputFunctions == null ? ImmutableMap.of() : jsonInputFunctions;
     }
 
     public Map<NodeRef<Node>, ResolvedFunction> getJsonOutputFunctions()
     {
-        return jsonOutputFunctions;
+        return jsonOutputFunctions == null ? ImmutableMap.of() : jsonOutputFunctions;
     }
 
     private Set<Field> extractAccessibleFields(List<Field> fields)
@@ -861,7 +947,7 @@ public class ExpressionAnalyzer
         private final Scope baseScope;
         private final WarningCollector warningCollector;
 
-        private final List<PatternInputAnalysis> patternRecognitionInputs = new ArrayList<>();
+        private List<PatternInputAnalysis> patternRecognitionInputs;
 
         public Visitor(Scope baseScope, WarningCollector warningCollector)
         {
@@ -871,12 +957,20 @@ public class ExpressionAnalyzer
 
         public List<PatternInputAnalysis> getPatternRecognitionInputs()
         {
-            return patternRecognitionInputs;
+            return patternRecognitionInputs == null ? ImmutableList.of() : patternRecognitionInputs;
+        }
+
+        private void addPatternRecognitionInput(PatternInputAnalysis input)
+        {
+            if (patternRecognitionInputs == null) {
+                patternRecognitionInputs = new ArrayList<>();
+            }
+            patternRecognitionInputs.add(input);
         }
 
         public Type process(Node node, @Nullable Context context)
         {
-            if (node instanceof Expression expression) {
+            if (node instanceof Expression expression && expressionTypes != null) {
                 // don't double process a node
                 Type type = expressionTypes.get(NodeRef.of(expression));
                 if (type != null) {
@@ -943,8 +1037,8 @@ public class ExpressionAnalyzer
             ResolvedField resolvedField = scope.resolveField(node, QualifiedName.of(node.getValue()), accessibleFields);
 
             if (context.isPatternRecognition()) {
-                labels.put(NodeRef.of(node), Optional.empty());
-                patternRecognitionInputs.add(new PatternInputAnalysis(
+                labels().put(NodeRef.of(node), Optional.empty());
+                addPatternRecognitionInput(new PatternInputAnalysis(
                         node,
                         new ScalarInputDescriptor(Optional.empty(), context.getPatternRecognitionContext().navigation())));
             }
@@ -958,12 +1052,15 @@ public class ExpressionAnalyzer
                 throw semanticException(NOT_SUPPORTED, node, "Reference to column '%s' from outer scope not allowed in this context", node);
             }
 
-            FieldId fieldId = FieldId.from(resolvedField);
             Field field = resolvedField.getField();
             if (context.isInLambda()) {
+                FieldId fieldId = FieldId.from(resolvedField);
                 LambdaArgumentDeclaration lambdaArgumentDeclaration = context.getFieldToLambdaArgumentDeclaration().get(fieldId);
                 if (lambdaArgumentDeclaration != null) {
                     // Lambda argument reference is not a column reference
+                    if (lambdaArgumentReferences == null) {
+                        lambdaArgumentReferences = new LinkedHashMap<>();
+                    }
                     lambdaArgumentReferences.put(NodeRef.of((Identifier) node), lambdaArgumentDeclaration);
                     return setExpressionType(node, field.getType());
                 }
@@ -971,6 +1068,9 @@ public class ExpressionAnalyzer
 
             recordColumnUsage(resolvedField);
 
+            if (columnReferences == null) {
+                columnReferences = new LinkedHashMap<>();
+            }
             ResolvedField previous = columnReferences.put(NodeRef.of(node), resolvedField);
             checkState(previous == null, "%s already known to refer to %s", node, previous);
 
@@ -1003,8 +1103,8 @@ public class ExpressionAnalyzer
                         // Correlation is not allowed in pattern recognition context. Visitor's context for pattern recognition has CorrelationSupport.DISALLOWED,
                         // and so the following call should fail if the field is from outer scope.
 
-                        labels.put(NodeRef.of(node), Optional.of(label));
-                        patternRecognitionInputs.add(new PatternInputAnalysis(
+                        labels().put(NodeRef.of(node), Optional.of(label));
+                        addPatternRecognitionInput(new PatternInputAnalysis(
                                 node,
                                 new ScalarInputDescriptor(Optional.of(label), context.getPatternRecognitionContext().navigation())));
 
@@ -1142,6 +1242,9 @@ public class ExpressionAnalyzer
                 ResolvedField column = resolved.get();
                 registerSimplifiedAccessorColumn(column, chain, prefixLength, expression, context);
                 JsonPathAnalysis pathAnalysis = analyzeSimplifiedAccessorPath(expression, chain, prefixLength, trailingStep);
+                if (jsonSimplifiedAccessors == null) {
+                    jsonSimplifiedAccessors = new LinkedHashMap<>();
+                }
                 jsonSimplifiedAccessors.put(NodeRef.of(expression), recipe.build(column, pathAnalysis));
                 return true;
             }
@@ -1185,12 +1288,12 @@ public class ExpressionAnalyzer
         {
             Field field = resolvedField.getField();
             if (field.getOriginTable().isPresent() && field.getOriginColumnName().isPresent()) {
+                if (tableColumnReferences == null) {
+                    tableColumnReferences = HashMultimap.create();
+                }
                 tableColumnReferences.put(new Analysis.TableAndBranch(field.getOriginTable().get(), field.getOriginBranch()), field.getOriginColumnName().get());
             }
-            sourceFields.add(field);
-            FieldId.from(resolvedField).getRelationId()
-                    .getSourceNode()
-                    .ifPresent(source -> referencedFields.put(NodeRef.of(source), field));
+            sourceFields().add(field);
         }
 
         private Optional<Type> tryAnalyzeJsonItemMethodAccessor(FunctionCall node, Context context)
@@ -1344,8 +1447,8 @@ public class ExpressionAnalyzer
             Type minType = process(predicate.getMin(), context);
             Type maxType = process(predicate.getMax(), context);
 
-            Optional<Type> commonType = typeCoercion.getCommonSuperType(valueType, minType)
-                    .flatMap(type -> typeCoercion.getCommonSuperType(type, maxType));
+            Optional<Type> commonType = typeCoercion().getCommonSuperType(valueType, minType)
+                    .flatMap(type -> typeCoercion().getCommonSuperType(type, maxType));
 
             if (commonType.isEmpty()) {
                 throw semanticException(TYPE_MISMATCH, anchor, "Cannot check if %s is BETWEEN %s and %s", valueType, minType, maxType);
@@ -1399,8 +1502,11 @@ public class ExpressionAnalyzer
             Type firstType = process(node.getFirst(), context);
             Type secondType = process(node.getSecond(), context);
 
-            Type comparisonType = typeCoercion.getCommonSuperType(firstType, secondType)
+            Type comparisonType = typeCoercion().getCommonSuperType(firstType, secondType)
                     .orElseThrow(() -> semanticException(TYPE_MISMATCH, node, "Types are not comparable with NULLIF: %s vs %s", firstType, secondType));
+            if (nullIfComparisonTypes == null) {
+                nullIfComparisonTypes = new LinkedHashMap<>();
+            }
             nullIfComparisonTypes.put(NodeRef.of(node), comparisonType);
 
             return setExpressionType(node, firstType);
@@ -1512,7 +1618,7 @@ public class ExpressionAnalyzer
             for (Expression value : comparedValues) {
                 Type valueType = process(value, context);
                 valueTypes.add(valueType);
-                commonType = typeCoercion.getCommonSuperType(commonType, valueType)
+                commonType = typeCoercion().getCommonSuperType(commonType, valueType)
                         .orElseThrow(() -> semanticException(TYPE_MISMATCH, value, "CASE operand type does not match WHEN clause operand type: %s vs %s", operandType, valueType));
             }
 
@@ -1696,34 +1802,30 @@ public class ExpressionAnalyzer
                         case String value when value.equalsIgnoreCase("TIME") -> processTimeLiteral(node);
                         case String value when value.equalsIgnoreCase("TIMESTAMP") -> processTimestampLiteral(node);
                         default -> {
-                            Type type;
-                            try {
-                                type = uncheckedCacheGet(varcharCastableTypeCache, node.getType(), () -> {
-                                    Type resolvedType;
-                                    try {
-                                        resolvedType = plannerContext.getTypeManager().fromSqlType(node.getType());
-                                    }
-                                    catch (TypeNotFoundException e) {
-                                        throw semanticException(TYPE_NOT_FOUND, node, "Unknown type: %s", node.getType());
-                                    }
+                            if (varcharCastableTypeCache == null) {
+                                varcharCastableTypeCache = new HashMap<>();
+                            }
+                            Type type = varcharCastableTypeCache.computeIfAbsent(node.getType(), typeName -> {
+                                Type resolvedType;
+                                try {
+                                    resolvedType = plannerContext.getTypeManager().fromSqlType(typeName);
+                                }
+                                catch (TypeNotFoundException e) {
+                                    throw semanticException(TYPE_NOT_FOUND, node, "Unknown type: %s", typeName);
+                                }
 
-                                    if (!JSON.equals(resolvedType)) {
-                                        try {
-                                            plannerContext.getMetadata().getCoercion(charVarcharCoercion, VARCHAR, resolvedType);
-                                        }
-                                        catch (IllegalArgumentException e) {
-                                            throw semanticException(INVALID_LITERAL, node, "No literal form for type %s", resolvedType);
-                                        }
+                                if (!JSON.equals(resolvedType)) {
+                                    try {
+                                        plannerContext.getMetadata().getCoercion(charVarcharCoercion, VARCHAR, resolvedType);
                                     }
-                                    return resolvedType;
-                                });
-                            }
-                            catch (UncheckedExecutionException e) {
-                                throwIfUnchecked(e.getCause());
-                                throw new RuntimeException(e.getCause());
-                            }
+                                    catch (IllegalArgumentException e) {
+                                        throw semanticException(INVALID_LITERAL, node, "No literal form for type %s", resolvedType);
+                                    }
+                                }
+                                return resolvedType;
+                            });
                             try {
-                                literalInterpreter.evaluate(node, type);
+                                literalInterpreter().evaluate(node, type);
                             }
                             catch (RuntimeException e) {
                                 throw semanticException(INVALID_LITERAL, node, e, "'%s' is not a valid %s literal", node.getValue(), type.getDisplayName().toUpperCase(ENGLISH));
@@ -1800,7 +1902,7 @@ public class ExpressionAnalyzer
                     descriptor = inferIntervalLeadingPrecision(descriptor, node.getValue(), node.getSign().multiplier());
                 }
                 type = plannerContext.getTypeManager().getType(descriptor);
-                literalInterpreter.evaluate(node, type);
+                literalInterpreter().evaluate(node, type);
             }
             catch (TrinoException e) {
                 throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
@@ -1829,7 +1931,7 @@ public class ExpressionAnalyzer
                 return asMethod.get();
             }
 
-            boolean isAggregation = functionResolver.isAggregationFunction(session, node.getName(), accessControl);
+            boolean isAggregation = functionResolver().isAggregationFunction(session, node.getName(), accessControl);
             boolean isRowPatternCount = context.isPatternRecognition() &&
                     isAggregation &&
                     node.getName().getSuffix().equalsIgnoreCase("count");
@@ -1891,6 +1993,9 @@ public class ExpressionAnalyzer
                 checkState(window != null, "no resolved window for: %s", node);
 
                 analyzeWindow(window, context.inWindow(), (Node) node.getWindow().get());
+                if (windowFunctions == null) {
+                    windowFunctions = new LinkedHashSet<>();
+                }
                 windowFunctions.add(NodeRef.of(node));
             }
             else {
@@ -1931,7 +2036,7 @@ public class ExpressionAnalyzer
 
             ResolvedFunction function;
             try {
-                function = functionResolver.resolveFunction(session, node.getName(), argumentTypes, accessControl);
+                function = functionResolver().resolveFunction(session, node.getName(), argumentTypes, accessControl);
             }
             catch (TrinoException e) {
                 if (e.getLocation().isPresent()) {
@@ -1983,8 +2088,8 @@ public class ExpressionAnalyzer
                     coerceType(expression, actualType, expectedType, format("Function %s argument %d", function, i));
                 }
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
-            argumentBindings.put(NodeRef.<Expression>of(node), argumentBinding);
+            resolvedFunctions().put(NodeRef.of(node), function);
+            argumentBindings().put(NodeRef.<Expression>of(node), argumentBinding);
 
             // must run after arguments are processed and labels are recorded
             if (context.isPatternRecognition() && isAggregation) {
@@ -2270,8 +2375,11 @@ public class ExpressionAnalyzer
             process(receiver, context);
 
             Type result = analyzeInstanceMethodInvocation(node, receiver, receiverType, method.getValue(), argumentValues, resolution, context);
+            if (methodCallReceivers == null) {
+                methodCallReceivers = new LinkedHashMap<>();
+            }
             methodCallReceivers.put(NodeRef.of(node), receiver);
-            argumentBindings.put(NodeRef.<Expression>of(node), binding);
+            argumentBindings().put(NodeRef.<Expression>of(node), binding);
             return Optional.of(result);
         }
 
@@ -2311,7 +2419,7 @@ public class ExpressionAnalyzer
                 throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
             }
 
-            argumentBindings.put(NodeRef.<Expression>of(node), binding);
+            argumentBindings().put(NodeRef.<Expression>of(node), binding);
             return analyzeInstanceMethodInvocation(node, node.getReceiver(), receiverType, methodName, argumentValues, resolution, context);
         }
 
@@ -2321,7 +2429,7 @@ public class ExpressionAnalyzer
                     .add(new TypeDescriptorProvider(receiverType.getTypeDescriptor()))
                     .addAll(getCallArgumentTypes(arguments, context))
                     .build();
-            ResolvedFunction function = functionResolver.resolveInstanceMethod(
+            ResolvedFunction function = functionResolver().resolveInstanceMethod(
                     session,
                     receiverType.getTypeDescriptor(),
                     QualifiedName.of(methodName),
@@ -2359,7 +2467,7 @@ public class ExpressionAnalyzer
                     coerceType(expression, actualType, expectedType, format("Method .%s argument %d", methodName, i));
                 }
             }
-            resolvedFunctions.put(NodeRef.of(node), resolution.function());
+            resolvedFunctions().put(NodeRef.of(node), resolution.function());
             return setExpressionType(node, signature.getReturnType());
         }
 
@@ -2393,7 +2501,7 @@ public class ExpressionAnalyzer
 
             ResolvedFunction function;
             try {
-                function = functionResolver.resolveStaticMethod(
+                function = functionResolver().resolveStaticMethod(
                         session,
                         receiverDescriptor,
                         QualifiedName.of(methodName),
@@ -2424,8 +2532,8 @@ public class ExpressionAnalyzer
                     coerceType(expression, actualType, expectedType, format("Static method %s::%s argument %d", receiver, methodName, i));
                 }
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
-            argumentBindings.put(NodeRef.<Expression>of(node), binding);
+            resolvedFunctions().put(NodeRef.of(node), function);
+            argumentBindings().put(NodeRef.<Expression>of(node), binding);
             return setExpressionType(node, signature.getReturnType());
         }
 
@@ -2497,10 +2605,13 @@ public class ExpressionAnalyzer
 
                     frame.getAfterMatchSkipTo()
                             .flatMap(SkipTo::getIdentifier)
-                            .ifPresent(label -> resolvedLabels.put(NodeRef.of(label), label.getCanonicalValue()));
+                            .ifPresent(label -> resolvedLabels().put(NodeRef.of(label), label.getCanonicalValue()));
 
                     for (SubsetDefinition subset : frame.getSubsets()) {
-                        resolvedLabels.put(NodeRef.of(subset.getName()), subset.getName().getCanonicalValue());
+                        resolvedLabels().put(NodeRef.of(subset.getName()), subset.getName().getCanonicalValue());
+                        if (subsets == null) {
+                            subsets = new LinkedHashMap<>();
+                        }
                         subsets.put(
                                 NodeRef.of(subset),
                                 subset.getIdentifiers().stream()
@@ -2508,7 +2619,15 @@ public class ExpressionAnalyzer
                                         .collect(Collectors.toSet()));
                     }
 
-                    ranges.putAll(analysis.ranges());
+                    if (!analysis.ranges().isEmpty()) {
+                        if (ranges == null) {
+                            ranges = new LinkedHashMap<>();
+                        }
+                        ranges.putAll(analysis.ranges());
+                    }
+                    if (undefinedLabels == null) {
+                        undefinedLabels = new LinkedHashMap<>();
+                    }
                     undefinedLabels.put(NodeRef.of(frame.getPattern().get()), analysis.undefinedLabels());
 
                     PatternRecognitionAnalyzer.validateNoPatternAnchors(frame.getPattern().get());
@@ -2517,7 +2636,7 @@ public class ExpressionAnalyzer
                     for (VariableDefinition variableDefinition : frame.getVariableDefinitions()) {
                         Expression expression = variableDefinition.getExpression();
                         Type type = analyze(expression, context.getScope(), analysis.allLabels(), true);
-                        resolvedLabels.put(NodeRef.of(variableDefinition.getName()), variableDefinition.getName().getCanonicalValue());
+                        resolvedLabels().put(NodeRef.of(variableDefinition.getName()), variableDefinition.getName().getCanonicalValue());
 
                         if (!type.equals(BOOLEAN)) {
                             throw semanticException(TYPE_MISMATCH, expression, "Expression defining a label must be boolean (actual type: %s)", type);
@@ -2526,7 +2645,7 @@ public class ExpressionAnalyzer
                     for (MeasureDefinition measureDefinition : frame.getMeasures()) {
                         Expression expression = measureDefinition.getExpression();
                         analyze(expression, context.getScope(), analysis.allLabels(), true);
-                        resolvedLabels.put(NodeRef.of(measureDefinition.getName()), measureDefinition.getName().getCanonicalValue());
+                        resolvedLabels().put(NodeRef.of(measureDefinition.getName()), measureDefinition.getName().getCanonicalValue());
                     }
 
                     // TODO prohibited nesting: pattern recognition in frame end expression(?)
@@ -2680,8 +2799,11 @@ public class ExpressionAnalyzer
             BoundSignature signature = function.signature();
             Type expectedSortKeyType = signature.getArgumentTypes().getFirst();
             if (!expectedSortKeyType.equals(sortKeyType)) {
-                if (!typeCoercion.canCoerce(sortKeyType, expectedSortKeyType)) {
+                if (!typeCoercion().canCoerce(sortKeyType, expectedSortKeyType)) {
                     throw semanticException(TYPE_MISMATCH, sortKey, "Sort key must evaluate to a %s (actual: %s)", expectedSortKeyType, sortKeyType);
+                }
+                if (sortKeyCoercionsForFrameBoundCalculation == null) {
+                    sortKeyCoercionsForFrameBoundCalculation = new LinkedHashMap<>();
                 }
                 sortKeyCoercionsForFrameBoundCalculation.put(NodeRef.of(offsetValue), expectedSortKeyType);
             }
@@ -2691,12 +2813,18 @@ public class ExpressionAnalyzer
             }
             Type expectedFunctionResultType = signature.getReturnType();
             if (!expectedFunctionResultType.equals(sortKeyType)) {
-                if (!typeCoercion.canCoerce(sortKeyType, expectedFunctionResultType)) {
+                if (!typeCoercion().canCoerce(sortKeyType, expectedFunctionResultType)) {
                     throw semanticException(TYPE_MISMATCH, sortKey, "Sort key must evaluate to a %s (actual: %s)", expectedFunctionResultType, sortKeyType);
+                }
+                if (sortKeyCoercionsForFrameBoundComparison == null) {
+                    sortKeyCoercionsForFrameBoundComparison = new LinkedHashMap<>();
                 }
                 sortKeyCoercionsForFrameBoundComparison.put(NodeRef.of(offsetValue), expectedFunctionResultType);
             }
 
+            if (frameBoundCalculations == null) {
+                frameBoundCalculations = new LinkedHashMap<>();
+            }
             frameBoundCalculations.put(NodeRef.of(offsetValue), function);
         }
 
@@ -2719,6 +2847,9 @@ public class ExpressionAnalyzer
                 throw semanticException(AMBIGUOUS_NAME, node, "Measure %s is defined more than once", node.getName().getValue());
             }
             MeasureDefinition matchingMeasure = getOnlyElement(matchingMeasures);
+            if (measureDefinitions == null) {
+                measureDefinitions = new LinkedHashMap<>();
+            }
             measureDefinitions.put(NodeRef.of(node), matchingMeasure);
 
             analyzeWindow(window, context, (Node) node.getWindow());
@@ -2763,7 +2894,7 @@ public class ExpressionAnalyzer
                         if (!context.getPatternRecognitionContext().labels().contains(label)) {
                             throw semanticException(INVALID_FUNCTION_ARGUMENT, allRowsDereference.getBase(), "%s is not a primary pattern variable or subset name", label);
                         }
-                        labels.put(NodeRef.of(allRowsDereference), Optional.of(label));
+                        labels().put(NodeRef.of(allRowsDereference), Optional.of(label));
                     }
                     else {
                         argumentTypesBuilder.add(new TypeDescriptorProvider(process(argument, context).getTypeDescriptor()));
@@ -2784,7 +2915,7 @@ public class ExpressionAnalyzer
                 throw semanticException(INVALID_FUNCTION_ARGUMENT, node, "MATCH_NUMBER pattern recognition function takes no arguments");
             }
 
-            patternRecognitionInputs.add(new PatternInputAnalysis(node, new MatchNumberDescriptor()));
+            addPatternRecognitionInput(new PatternInputAnalysis(node, new MatchNumberDescriptor()));
 
             return BIGINT;
         }
@@ -2807,7 +2938,7 @@ public class ExpressionAnalyzer
                 }
             }
 
-            patternRecognitionInputs.add(new PatternInputAnalysis(
+            addPatternRecognitionInput(new PatternInputAnalysis(
                     node,
                     new ClassifierDescriptor(label, context.getPatternRecognitionContext().navigation())));
 
@@ -2841,7 +2972,7 @@ public class ExpressionAnalyzer
                 throw semanticException(INVALID_ARGUMENTS, node, "Pattern navigation function '%s' must contain at least one column reference or CLASSIFIER()", name);
             }
 
-            patternNavigationFunctions.add(NodeRef.of(node));
+            patternNavigationFunctions().add(NodeRef.of(node));
 
             return type;
         }
@@ -2873,7 +3004,7 @@ public class ExpressionAnalyzer
                 throw semanticException(INVALID_ARGUMENTS, node, "Pattern navigation function '%s' must contain at least one column reference or CLASSIFIER()", name);
             }
 
-            patternNavigationFunctions.add(NodeRef.of(node));
+            patternNavigationFunctions().add(NodeRef.of(node));
 
             return type;
         }
@@ -3010,7 +3141,7 @@ public class ExpressionAnalyzer
         {
             List<Expression> argumentValues = node.argumentValues();
             Set<Optional<String>> referenceLabels = extractExpressions(argumentValues, Expression.class).stream()
-                    .map(child -> labels.get(NodeRef.of(child)))
+                    .map(child -> getLabels().get(NodeRef.of(child)))
                     .filter(Objects::nonNull)
                     .collect(toImmutableSet());
 
@@ -3093,7 +3224,7 @@ public class ExpressionAnalyzer
                     .filter(this::isClassifierFunction)
                     .collect(toImmutableList());
 
-            patternRecognitionInputs.add(new PatternInputAnalysis(
+            addPatternRecognitionInput(new PatternInputAnalysis(
                     node,
                     new AggregationDescriptor(
                             function,
@@ -3107,7 +3238,7 @@ public class ExpressionAnalyzer
         private void checkNoNestedAggregations(FunctionCall node)
         {
             extractExpressions(node.argumentValues(), FunctionCall.class).stream()
-                    .filter(function -> functionResolver.isAggregationFunction(session, function.getName(), accessControl))
+                    .filter(function -> functionResolver().isAggregationFunction(session, function.getName(), accessControl))
                     .findFirst()
                     .ifPresent(aggregation -> {
                         throw semanticException(
@@ -3171,8 +3302,8 @@ public class ExpressionAnalyzer
             Type rightStart = rightRow.getFields().get(0).getType();
             Type rightEnd = rightRow.getFields().get(1).getType();
 
-            Optional<Type> commonStart = typeCoercion.getCommonSuperType(leftStart, rightStart);
-            Optional<Type> commonEnd = typeCoercion.getCommonSuperType(leftEnd, rightEnd);
+            Optional<Type> commonStart = typeCoercion().getCommonSuperType(leftStart, rightStart);
+            Optional<Type> commonEnd = typeCoercion().getCommonSuperType(leftEnd, rightEnd);
             if (commonStart.isEmpty() || commonEnd.isEmpty()) {
                 throw semanticException(TYPE_MISMATCH, anchor, "Cannot apply OVERLAPS to %s and %s", leftRow, rightRow);
             }
@@ -3189,7 +3320,7 @@ public class ExpressionAnalyzer
             else {
                 effectiveEnd = commonEnd.get();
             }
-            if (typeCoercion.getCommonSuperType(commonStart.get(), effectiveEnd).isEmpty()) {
+            if (typeCoercion().getCommonSuperType(commonStart.get(), effectiveEnd).isEmpty()) {
                 throw semanticException(TYPE_MISMATCH, anchor, "Cannot apply OVERLAPS to %s and %s", leftRow, rightRow);
             }
 
@@ -3257,7 +3388,7 @@ public class ExpressionAnalyzer
                 Type expectedTrimCharType = expectedTypes.get(1);
                 coerceType(node.getTrimCharacter().get(), actualTrimCharType, expectedTrimCharType, "trim character argument of trim function");
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
+            resolvedFunctions().put(NodeRef.of(node), function);
 
             return setExpressionType(node, function.signature().getReturnType());
         }
@@ -3283,7 +3414,7 @@ public class ExpressionAnalyzer
                 coerceType(node.getLength().get(), actualTypes.get(3), expectedTypes.get(3), "length argument of overlay function");
             }
 
-            resolvedFunctions.put(NodeRef.of(node), function);
+            resolvedFunctions().put(NodeRef.of(node), function);
 
             return setExpressionType(node, function.signature().getReturnType());
         }
@@ -3529,7 +3660,7 @@ public class ExpressionAnalyzer
                             }
                         });
 
-                patternRecognitionInputs.add(new PatternInputAnalysis(
+                addPatternRecognitionInput(new PatternInputAnalysis(
                         anchor,
                         new ScalarInputDescriptor(Optional.empty(), context.getPatternRecognitionContext().navigation())));
             }
@@ -3542,6 +3673,9 @@ public class ExpressionAnalyzer
                 setExpressionType(inListExpression, type);
             }
             else if (valueList instanceof SubqueryExpression subqueryExpression) {
+                if (subqueryInPredicates == null) {
+                    subqueryInPredicates = new ArrayList<>();
+                }
                 subqueryInPredicates.add(new OperandAndPredicate(value, predicate));
                 analyzePredicateWithSubquery(predicate, process(value, context), subqueryExpression, context);
             }
@@ -3562,10 +3696,13 @@ public class ExpressionAnalyzer
             }
 
             setExpressionType(node, type);
+            if (subqueries == null) {
+                subqueries = new LinkedHashSet<>();
+            }
             subqueries.add(NodeRef.of(node));
 
             if (context.isPatternRecognition()) {
-                patternRecognitionInputs.add(new PatternInputAnalysis(
+                addPatternRecognitionInput(new PatternInputAnalysis(
                         node,
                         new ScalarInputDescriptor(Optional.empty(), context.getPatternRecognitionContext().navigation())));
             }
@@ -3586,7 +3723,7 @@ public class ExpressionAnalyzer
             Type subqueryType = analyzeSubquery(subquery, context);
             setExpressionType(subquery, subqueryType);
 
-            Optional<Type> commonType = typeCoercion.getCommonSuperType(valueRowType, subqueryType);
+            Optional<Type> commonType = typeCoercion().getCommonSuperType(valueRowType, subqueryType);
 
             if (commonType.isEmpty()) {
                 throw semanticException(TYPE_MISMATCH, predicate, "Value expression and result of subquery must be of the same type: %s vs %s", valueRowType, subqueryType);
@@ -3602,6 +3739,9 @@ public class ExpressionAnalyzer
                 subQueryCoercion = commonType;
             }
 
+            if (predicateCoercions == null) {
+                predicateCoercions = new LinkedHashMap<>();
+            }
             predicateCoercions.put(NodeRef.of(predicate), new PredicateCoercions(valueRowType, valueCoercion, subQueryCoercion));
 
             return commonType.get();
@@ -3631,7 +3771,7 @@ public class ExpressionAnalyzer
                 }
             }
 
-            sourceFields.addAll(queryScope.getRelationType().getVisibleFields());
+            sourceFields().addAll(queryScope.getRelationType().getVisibleFields());
             return RowType.from(fields.build());
         }
 
@@ -3657,10 +3797,13 @@ public class ExpressionAnalyzer
             // TODO: this should be multiset(row(...))
             setExpressionType(node.getSubquery(), RowType.from(fields));
 
+            if (existsSubqueries == null) {
+                existsSubqueries = new LinkedHashSet<>();
+            }
             existsSubqueries.add(NodeRef.of(node));
 
             if (context.isPatternRecognition()) {
-                patternRecognitionInputs.add(new PatternInputAnalysis(
+                addPatternRecognitionInput(new PatternInputAnalysis(
                         node,
                         new ScalarInputDescriptor(Optional.empty(), context.getPatternRecognitionContext().navigation())));
             }
@@ -3691,6 +3834,9 @@ public class ExpressionAnalyzer
 
             setExpressionType(node.getSubquery(), RowType.from(fields));
 
+            if (uniquePredicates == null) {
+                uniquePredicates = new LinkedHashSet<>();
+            }
             uniquePredicates.add(NodeRef.of(node));
 
             return setExpressionType(node, BOOLEAN);
@@ -3698,6 +3844,9 @@ public class ExpressionAnalyzer
 
         private Type analyzeQuantifiedComparison(Expression value, QuantifiedComparisonPredicate predicate, Expression anchor, Context context)
         {
+            if (quantifiedComparisons == null) {
+                quantifiedComparisons = new ArrayList<>();
+            }
             quantifiedComparisons.add(new OperandAndPredicate(value, predicate));
 
             Type declaredValueType = process(value, context);
@@ -3721,6 +3870,9 @@ public class ExpressionAnalyzer
 
         private Type analyzeMatchPredicate(Expression value, MatchPredicate predicate, Expression anchor, Context context)
         {
+            if (matchPredicates == null) {
+                matchPredicates = new ArrayList<>();
+            }
             matchPredicates.add(new OperandAndPredicate(value, predicate));
 
             Type declaredValueType = process(value, context);
@@ -3745,7 +3897,7 @@ public class ExpressionAnalyzer
                 throw semanticException(NOT_SUPPORTED, node, "Lambda expression in pattern recognition context is not yet supported");
             }
 
-            verifyNoAggregateWindowOrGroupingFunctions(session, functionResolver, accessControl, node.getBody(), "Lambda expression");
+            verifyNoAggregateWindowOrGroupingFunctions(session, functionResolver(), accessControl, node.getBody(), "Lambda expression");
             if (!context.isExpectingLambda()) {
                 throw semanticException(TYPE_MISMATCH, node, "Lambda expression should always be used inside a function");
             }
@@ -3831,7 +3983,7 @@ public class ExpressionAnalyzer
                 }
                 throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
+            resolvedFunctions().put(NodeRef.of(node), function);
             Type type = function.signature().getReturnType();
 
             return setExpressionType(node, type);
@@ -3843,7 +3995,7 @@ public class ExpressionAnalyzer
             Type returnedType = analyzeJsonValueExpression(
                     "JSON_VALUE",
                     node,
-                    jsonPathAnalyses.get(NodeRef.of(node)),
+                    getJsonPathAnalyses().get(NodeRef.of(node)),
                     node.getReturnedType(),
                     pathInvocationArgumentTypes,
                     node.getEmptyBehavior(),
@@ -3943,7 +4095,7 @@ public class ExpressionAnalyzer
                 }
                 throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
+            resolvedFunctions().put(NodeRef.of(node), function);
 
             return function.signature().getReturnType();
         }
@@ -3977,10 +4129,10 @@ public class ExpressionAnalyzer
             ResolvedFunction inputFunction = getInputFunction(inputType, node.getFormat(), inputExpression);
             Type expectedType = inputFunction.signature().getArgumentType(0);
             coerceType(inputExpression, inputType, expectedType, "JSON input argument");
-            jsonInputFunctions.put(NodeRef.of(inputExpression), inputFunction);
+            jsonInputFunctions().put(NodeRef.of(inputExpression), inputFunction);
 
             ResolvedFunction outputFunction = getOutputFunction(JSON, JsonFormat.JSON, node);
-            jsonOutputFunctions.put(NodeRef.of(node), outputFunction);
+            jsonOutputFunctions().put(NodeRef.of(node), outputFunction);
 
             return setExpressionType(node, JSON);
         }
@@ -4007,7 +4159,7 @@ public class ExpressionAnalyzer
             ResolvedFunction inputFunction = getInputFunction(inputType, node.getInputFormat(), inputExpression);
             Type expectedType = inputFunction.signature().getArgumentType(0);
             coerceType(inputExpression, inputType, expectedType, "JSON_SERIALIZE input argument");
-            jsonInputFunctions.put(NodeRef.of(inputExpression), inputFunction);
+            jsonInputFunctions().put(NodeRef.of(inputExpression), inputFunction);
 
             Type returnedType = VARCHAR;
             if (node.getReturnedType().isPresent()) {
@@ -4027,7 +4179,7 @@ public class ExpressionAnalyzer
 
             JsonFormat outputFormat = node.getOutputFormat().orElse(JsonFormat.JSON);
             ResolvedFunction outputFunction = getOutputFunction(returnedType, outputFormat, node);
-            jsonOutputFunctions.put(NodeRef.of(node), outputFunction);
+            jsonOutputFunctions().put(NodeRef.of(node), outputFunction);
 
             Type outputType = outputFunction.signature().getReturnType();
             if (!outputType.equals(returnedType)) {
@@ -4076,7 +4228,7 @@ public class ExpressionAnalyzer
                 }
                 throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
+            resolvedFunctions().put(NodeRef.of(node), function);
 
             // analyze returned type and format
             Type returnedType;
@@ -4109,7 +4261,7 @@ public class ExpressionAnalyzer
 
             // resolve function to format output
             ResolvedFunction outputFunction = getOutputFunction(returnedType, outputFormat, node);
-            jsonOutputFunctions.put(NodeRef.of(node), outputFunction);
+            jsonOutputFunctions().put(NodeRef.of(node), outputFunction);
 
             // cast the output value to the declared returned type if necessary
             Type outputType = outputFunction.signature().getReturnType();
@@ -4143,7 +4295,7 @@ public class ExpressionAnalyzer
             ResolvedFunction inputFunction = getInputFunction(inputType, inputFormat, inputExpression);
             Type expectedType = inputFunction.signature().getArgumentType(0);
             coerceType(inputExpression, inputType, expectedType, format("%s function input argument", functionName));
-            jsonInputFunctions.put(NodeRef.of(inputExpression), inputFunction);
+            jsonInputFunctions().put(NodeRef.of(inputExpression), inputFunction);
 
             // ANALYZE JSON PATH PARAMETERS
             // TODO verify parameter count? Is there a limit on Row size?
@@ -4186,7 +4338,7 @@ public class ExpressionAnalyzer
                     ResolvedFunction parameterInputFunction = getInputFunction(parameterType, parameterFormat.get(), parameter);
                     Type expectedParameterType = parameterInputFunction.signature().getArgumentType(0);
                     coerceType(parameter, parameterType, expectedParameterType, format("%s function JSON path parameter", functionName));
-                    jsonInputFunctions.put(NodeRef.of(parameter), parameterInputFunction);
+                    jsonInputFunctions().put(NodeRef.of(parameter), parameterInputFunction);
                     passedType = JSON;
                 }
                 else {
@@ -4230,6 +4382,9 @@ public class ExpressionAnalyzer
                     session,
                     createConstantAnalyzer(plannerContext, accessControl, session, ExpressionAnalyzer.this.parameters, WarningCollector.NOOP))
                     .analyzeJsonPath(jsonPathInvocation.getJsonPath(), typesMap);
+            if (jsonPathAnalyses == null) {
+                jsonPathAnalyses = new LinkedHashMap<>();
+            }
             jsonPathAnalyses.put(NodeRef.of(node), pathAnalysis);
 
             return ImmutableList.of(
@@ -4349,7 +4504,7 @@ public class ExpressionAnalyzer
                     ResolvedFunction inputFunction = getInputFunction(valueType, format.get(), value);
                     Type expectedValueType = inputFunction.signature().getArgumentType(0);
                     coerceType(value, valueType, expectedValueType, "value passed to JSON_OBJECT function");
-                    jsonInputFunctions.put(NodeRef.of(value), inputFunction);
+                    jsonInputFunctions().put(NodeRef.of(value), inputFunction);
                     valueType = JSON;
                 }
                 else {
@@ -4393,7 +4548,7 @@ public class ExpressionAnalyzer
                 }
                 throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
+            resolvedFunctions().put(NodeRef.of(node), function);
 
             // analyze returned type and format
             Type returnedType = VARCHAR; // default
@@ -4409,7 +4564,7 @@ public class ExpressionAnalyzer
 
             // resolve function to format output
             ResolvedFunction outputFunction = getOutputFunction(returnedType, outputFormat, node);
-            jsonOutputFunctions.put(NodeRef.of(node), outputFunction);
+            jsonOutputFunctions().put(NodeRef.of(node), outputFunction);
 
             // cast the output value to the declared returned type if necessary
             Type outputType = outputFunction.signature().getReturnType();
@@ -4457,7 +4612,7 @@ public class ExpressionAnalyzer
                     ResolvedFunction inputFunction = getInputFunction(elementType, format.get(), element);
                     Type expectedElementType = inputFunction.signature().getArgumentType(0);
                     coerceType(element, elementType, expectedElementType, "value passed to JSON_ARRAY function");
-                    jsonInputFunctions.put(NodeRef.of(element), inputFunction);
+                    jsonInputFunctions().put(NodeRef.of(element), inputFunction);
                     elementType = JSON;
                 }
                 else {
@@ -4499,7 +4654,7 @@ public class ExpressionAnalyzer
                 }
                 throw new TrinoException(e::getErrorCode, extractLocation(node), e.getMessage(), e);
             }
-            resolvedFunctions.put(NodeRef.of(node), function);
+            resolvedFunctions().put(NodeRef.of(node), function);
 
             // analyze returned type and format
             Type returnedType = VARCHAR; // default
@@ -4515,7 +4670,7 @@ public class ExpressionAnalyzer
 
             // resolve function to format output
             ResolvedFunction outputFunction = getOutputFunction(returnedType, outputFormat, node);
-            jsonOutputFunctions.put(NodeRef.of(node), outputFunction);
+            jsonOutputFunctions().put(NodeRef.of(node), outputFunction);
 
             // cast the output value to the declared returned type if necessary
             Type outputType = outputFunction.signature().getReturnType();
@@ -4559,7 +4714,7 @@ public class ExpressionAnalyzer
         private void coerceType(Expression expression, Type actualType, Type expectedType, String message)
         {
             if (!actualType.equals(expectedType)) {
-                if (!typeCoercion.canCoerce(actualType, expectedType)) {
+                if (!typeCoercion().canCoerce(actualType, expectedType)) {
                     throw semanticException(TYPE_MISMATCH, expression, "%s must evaluate to a %s (actual: %s)", message, expectedType, actualType);
                 }
                 addOrReplaceExpressionCoercion(expression, expectedType);
@@ -4584,10 +4739,10 @@ public class ExpressionAnalyzer
             }
 
             // coerce types if possible
-            Optional<Type> superTypeOptional = typeCoercion.getCommonSuperType(firstType, secondType);
+            Optional<Type> superTypeOptional = typeCoercion().getCommonSuperType(firstType, secondType);
             if (superTypeOptional.isPresent()
-                    && typeCoercion.canCoerce(firstType, superTypeOptional.get())
-                    && typeCoercion.canCoerce(secondType, superTypeOptional.get())) {
+                    && typeCoercion().canCoerce(firstType, superTypeOptional.get())
+                    && typeCoercion().canCoerce(secondType, superTypeOptional.get())) {
                 Type superType = superTypeOptional.get();
                 if (!firstType.equals(superType)) {
                     addOrReplaceExpressionCoercion(first, superType);
@@ -4617,7 +4772,7 @@ public class ExpressionAnalyzer
             Set<Type> types = typeExpressions.keySet();
 
             for (Type type : types) {
-                Optional<Type> newSuperType = typeCoercion.getCommonSuperType(superType, type);
+                Optional<Type> newSuperType = typeCoercion().getCommonSuperType(superType, type);
                 if (newSuperType.isEmpty()) {
                     throw semanticException(
                             TYPE_MISMATCH,
@@ -4636,7 +4791,7 @@ public class ExpressionAnalyzer
                 Collection<NodeRef<Expression>> coercionCandidates = typeExpressions.get(type);
 
                 if (!type.equals(superType)) {
-                    if (!typeCoercion.canCoerce(type, superType)) {
+                    if (!typeCoercion().canCoerce(type, superType)) {
                         throw semanticException(
                                 TYPE_MISMATCH,
                                 Iterables.get(coercionCandidates, 0).getNode(),
@@ -4660,6 +4815,12 @@ public class ExpressionAnalyzer
 
         private void addOrReplaceExpressionsCoercion(Collection<NodeRef<Expression>> expressions, Type superType)
         {
+            if (expressions.isEmpty()) {
+                return;
+            }
+            if (expressionCoercions == null) {
+                expressionCoercions = new LinkedHashMap<>();
+            }
             expressions.forEach(expression -> expressionCoercions.put(expression, superType));
         }
     }
@@ -4898,11 +5059,40 @@ public class ExpressionAnalyzer
             WarningCollector warningCollector,
             CorrelationSupport correlationSupport)
     {
+        if (expression instanceof FieldReference fieldReference) {
+            ResolvedField resolvedField = scope.getField(fieldReference.getFieldIndex());
+            Field field = resolvedField.getField();
+            Type type = field.getType();
+            NodeRef<Expression> expressionRef = NodeRef.of(fieldReference);
+            analysis.addType(expressionRef, type);
+            analysis.addColumnReference(expressionRef, resolvedField);
+            if (field.getOriginTable().isPresent() && field.getOriginColumnName().isPresent()) {
+                analysis.addTableColumnReference(
+                        accessControl,
+                        session.getIdentity(),
+                        field.getOriginTable().get(),
+                        field.getOriginBranch(),
+                        field.getOriginColumnName().get());
+            }
+            analysis.addExpressionField(expressionRef, field);
+            return new ExpressionAnalysis(
+                    ImmutableMap.of(expressionRef, type),
+                    ImmutableList.of(),
+                    ImmutableSet.of(),
+                    ImmutableSet.of(),
+                    ImmutableList.of(),
+                    ImmutableList.of(),
+                    ImmutableSet.of(),
+                    ImmutableSet.of());
+        }
+
         ExpressionAnalyzer analyzer = new ExpressionAnalyzer(plannerContext, accessControl, statementAnalyzerFactory, analysis, session, warningCollector);
         analyzer.analyze(expression, scope, correlationSupport);
 
         updateAnalysis(analysis, analyzer, session, accessControl);
-        analysis.addExpressionFields(expression, analyzer.getSourceFields());
+        if (analyzer.sourceFields != null) {
+            analysis.addExpressionFields(expression, analyzer.sourceFields);
+        }
 
         return new ExpressionAnalysis(
                 analyzer.getExpressionTypes(),
@@ -5032,7 +5222,9 @@ public class ExpressionAnalyzer
         analyzer.analyze(expression, scope, correlationSupport);
 
         updateAnalysis(analysis, analyzer, session, accessControl);
-        analysis.addExpressionFields(expression, analyzer.getSourceFields());
+        if (analyzer.sourceFields != null) {
+            analysis.addExpressionFields(expression, analyzer.sourceFields);
+        }
     }
 
     public static ExpressionAnalysis analyzeWindow(
@@ -5065,32 +5257,78 @@ public class ExpressionAnalyzer
 
     private static void updateAnalysis(Analysis analysis, ExpressionAnalyzer analyzer, Session session, AccessControl accessControl)
     {
-        analysis.addTypes(analyzer.getExpressionTypes());
-        analysis.addCoercions(
-                analyzer.getExpressionCoercions(),
-                analyzer.getSortKeyCoercionsForFrameBoundCalculation(),
-                analyzer.getSortKeyCoercionsForFrameBoundComparison());
-        analysis.addNullIfComparisonTypes(analyzer.getNullIfComparisonTypes());
-        analysis.addFrameBoundCalculations(analyzer.getFrameBoundCalculations());
-        analyzer.getResolvedFunctions().forEach((key, value) -> analysis.addResolvedFunction(key.getNode(), value, session.getUser()));
-        analyzer.getMethodCallReceivers().forEach((key, value) -> analysis.addMethodCallReceiver(key.getNode(), value));
-        analyzer.getArgumentBindings().forEach((key, value) -> analysis.setArgumentBinding(key.getNode(), value));
-        analysis.addColumnReferences(analyzer.getColumnReferences());
-        analysis.addLambdaArgumentReferences(analyzer.getLambdaArgumentReferences());
-        analysis.addTableColumnReferences(accessControl, session.getIdentity(), analyzer.getTableColumnReferences());
-        analysis.addLabels(analyzer.getLabels());
-        analysis.addPatternRecognitionInputs(analyzer.getPatternRecognitionInputs());
-        analysis.addPatternNavigationFunctions(analyzer.getPatternNavigationFunctions());
-        analysis.setRanges(analyzer.getRanges());
-        analysis.setUndefinedLabels(analyzer.getUndefinedLabels());
-        analysis.addResolvedLabels(analyzer.getResolvedLabels());
-        analysis.addSubsetLabels(analyzer.getSubsetLabels());
-        analysis.setMeasureDefinitions(analyzer.getMeasureDefinitions());
-        analysis.setJsonPathAnalyses(analyzer.getJsonPathAnalyses());
-        analysis.setJsonInputFunctions(analyzer.getJsonInputFunctions());
-        analysis.setJsonOutputFunctions(analyzer.getJsonOutputFunctions());
-        analyzer.getJsonSimplifiedAccessors().forEach((key, value) -> analysis.setJsonSimplifiedAccessor(key.getNode(), value));
-        analysis.addPredicateCoercions(analyzer.getPredicateCoercions());
+        if (analyzer.expressionTypes != null) {
+            analysis.addTypes(analyzer.expressionTypes);
+        }
+        if (analyzer.expressionCoercions != null || analyzer.sortKeyCoercionsForFrameBoundCalculation != null || analyzer.sortKeyCoercionsForFrameBoundComparison != null) {
+            analysis.addCoercions(
+                    analyzer.getExpressionCoercions(),
+                    analyzer.getSortKeyCoercionsForFrameBoundCalculation(),
+                    analyzer.getSortKeyCoercionsForFrameBoundComparison());
+        }
+        if (analyzer.nullIfComparisonTypes != null) {
+            analysis.addNullIfComparisonTypes(analyzer.nullIfComparisonTypes);
+        }
+        if (analyzer.frameBoundCalculations != null) {
+            analysis.addFrameBoundCalculations(analyzer.frameBoundCalculations);
+        }
+        if (analyzer.resolvedFunctions != null) {
+            analyzer.resolvedFunctions.forEach((key, value) -> analysis.addResolvedFunction(key.getNode(), value, session.getUser()));
+        }
+        if (analyzer.methodCallReceivers != null) {
+            analyzer.methodCallReceivers.forEach((key, value) -> analysis.addMethodCallReceiver(key.getNode(), value));
+        }
+        if (analyzer.argumentBindings != null) {
+            analyzer.argumentBindings.forEach((key, value) -> analysis.setArgumentBinding(key.getNode(), value));
+        }
+        if (analyzer.columnReferences != null) {
+            analysis.addColumnReferences(analyzer.columnReferences);
+        }
+        if (analyzer.lambdaArgumentReferences != null) {
+            analysis.addLambdaArgumentReferences(analyzer.lambdaArgumentReferences);
+        }
+        if (analyzer.tableColumnReferences != null) {
+            analysis.addTableColumnReferences(accessControl, session.getIdentity(), analyzer.tableColumnReferences);
+        }
+        if (analyzer.labels != null) {
+            analysis.addLabels(analyzer.labels);
+        }
+        if (analyzer.patternRecognitionInputs != null) {
+            analysis.addPatternRecognitionInputs(analyzer.patternRecognitionInputs);
+        }
+        if (analyzer.patternNavigationFunctions != null) {
+            analysis.addPatternNavigationFunctions(analyzer.patternNavigationFunctions);
+        }
+        if (analyzer.ranges != null) {
+            analysis.setRanges(analyzer.ranges);
+        }
+        if (analyzer.undefinedLabels != null) {
+            analysis.setUndefinedLabels(analyzer.undefinedLabels);
+        }
+        if (analyzer.resolvedLabels != null) {
+            analysis.addResolvedLabels(analyzer.resolvedLabels);
+        }
+        if (analyzer.subsets != null) {
+            analysis.addSubsetLabels(analyzer.subsets);
+        }
+        if (analyzer.measureDefinitions != null) {
+            analysis.setMeasureDefinitions(analyzer.measureDefinitions);
+        }
+        if (analyzer.jsonPathAnalyses != null) {
+            analysis.setJsonPathAnalyses(analyzer.jsonPathAnalyses);
+        }
+        if (analyzer.jsonInputFunctions != null) {
+            analysis.setJsonInputFunctions(analyzer.jsonInputFunctions);
+        }
+        if (analyzer.jsonOutputFunctions != null) {
+            analysis.setJsonOutputFunctions(analyzer.jsonOutputFunctions);
+        }
+        if (analyzer.jsonSimplifiedAccessors != null) {
+            analyzer.jsonSimplifiedAccessors.forEach((key, value) -> analysis.setJsonSimplifiedAccessor(key.getNode(), value));
+        }
+        if (analyzer.predicateCoercions != null) {
+            analysis.addPredicateCoercions(analyzer.predicateCoercions);
+        }
     }
 
     public static ExpressionAnalyzer createConstantAnalyzer(

@@ -15,7 +15,6 @@ package io.trino.sql.analyzer;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
 import com.google.errorprone.annotations.Immutable;
 import io.trino.sql.tree.QualifiedName;
@@ -111,7 +110,7 @@ public class RelationType
      */
     public Collection<Field> getAllFields()
     {
-        return ImmutableSet.copyOf(allFields);
+        return allFields;
     }
 
     /**

@@ -13,12 +13,9 @@
  */
 package io.trino.sql.analyzer;
 
-import com.google.common.cache.Cache;
-import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slices;
 import io.trino.Session;
-import io.trino.cache.CacheUtils;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.type.Decimals;
@@ -46,12 +43,13 @@ import io.trino.type.IntervalDayTimeType;
 import io.trino.type.IntervalYearMonthType;
 import io.trino.type.LongInterval;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
-import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.DateTimes.parseTime;
 import static io.trino.type.DateTimes.parseTimeWithTimeZone;
@@ -69,17 +67,14 @@ public final class LiteralInterpreter
 {
     private final PlannerContext plannerContext;
     private final Session session;
-    private final ConnectorSession connectorSession;
-    private final InterpretedFunctionInvoker functionInvoker;
-
-    private final Cache<Type, Function<GenericLiteral, Object>> genericLiteralEvaluatorCache = buildNonEvictableCache(CacheBuilder.newBuilder().maximumSize(1000));
+    private ConnectorSession connectorSession;
+    private InterpretedFunctionInvoker functionInvoker;
+    private Map<Type, Function<GenericLiteral, Object>> genericLiteralEvaluatorCache;
 
     public LiteralInterpreter(PlannerContext plannerContext, Session session)
     {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
         this.session = requireNonNull(session, "session is null");
-        this.connectorSession = session.toConnectorSession();
-        this.functionInvoker = new InterpretedFunctionInvoker(plannerContext.getFunctionManager());
     }
 
     public Object evaluate(Literal node, Type type)
@@ -119,7 +114,10 @@ public final class LiteralInterpreter
                 case TimestampType value -> parseTimestamp(value.getPrecision(), node.getValue());
                 case TimestampWithTimeZoneType value -> parseTimestampWithTimeZone(value.getPrecision(), node.getValue());
                 default -> {
-                    Function<GenericLiteral, Object> evaluator = CacheUtils.uncheckedCacheGet(genericLiteralEvaluatorCache, type, () -> {
+                    if (genericLiteralEvaluatorCache == null) {
+                        genericLiteralEvaluatorCache = new HashMap<>();
+                    }
+                    Function<GenericLiteral, Object> evaluator = genericLiteralEvaluatorCache.computeIfAbsent(type, _ -> {
                         boolean isJson = JSON.equals(type);
                         ResolvedFunction resolvedFunction;
                         if (isJson) {
@@ -127,6 +125,12 @@ public final class LiteralInterpreter
                         }
                         else {
                             resolvedFunction = plannerContext.getMetadata().getCoercion(getCharVarcharCoercion(session), VARCHAR, type);
+                        }
+                        if (connectorSession == null) {
+                            connectorSession = session.toConnectorSession();
+                        }
+                        if (functionInvoker == null) {
+                            functionInvoker = new InterpretedFunctionInvoker(plannerContext.getFunctionManager());
                         }
                         return evaluatedNode -> functionInvoker.invoke(resolvedFunction, connectorSession, ImmutableList.of(utf8Slice(evaluatedNode.getValue())));
                     });
