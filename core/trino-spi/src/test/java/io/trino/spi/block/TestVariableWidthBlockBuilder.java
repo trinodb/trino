@@ -14,6 +14,7 @@
 package io.trino.spi.block;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
@@ -22,6 +23,9 @@ import org.junit.jupiter.api.Test;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.Random;
+import java.util.stream.IntStream;
 
 import static io.airlift.slice.SizeOf.SIZE_OF_INT;
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -32,6 +36,7 @@ import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.block.BlockUtil.MAX_ARRAY_SIZE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.ceil;
+import static java.lang.Math.max;
 import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -401,6 +406,84 @@ final class TestVariableWidthBlockBuilder
         assertThat(strings).isEqualTo(nCopies(8, "abc"));
     }
 
+    @Test
+    public void testAppendPositionsOfVariousLengths()
+    {
+        Random random = new Random(8473);
+        // lengths around the sizes of the chunks that values are copied in
+        for (int maxLength : new int[] {0, 12, 16, 17, 32, 33, 64, 65, 128, 129, 192, 193, 256, 257, 300}) {
+            // values of any length up to the longest, and the same with a few values that are ten times longer
+            assertAppendPositionsOfBlock(randomBlock(random, 500, 0, maxLength, false), random);
+            assertAppendPositionsOfBlock(randomBlock(random, 500, 0, maxLength, true), random);
+            if (maxLength > 30) {
+                // values close to the longest
+                assertAppendPositionsOfBlock(randomBlock(random, 500, maxLength - 30, maxLength, false), random);
+            }
+        }
+    }
+
+    @Test
+    public void testAppendPositionsOfValuesAtTheEndOfArrays()
+    {
+        Random random = new Random(3391);
+        // For every number of chunks, values of a length that takes that many, followed by short values. The chunks of
+        // the short values would run past the end of the arrays, so they are skipped one after the other.
+        int[] valueLengths = {10, 20, 50, 100, 170, 250};
+        int[] chunkedCopyLengths = {16, 32, 64, 128, 192, 256};
+        for (int i = 0; i < valueLengths.length; i++) {
+            int[] lengths = new int[44];
+            Arrays.fill(lengths, 0, 40, valueLengths[i]);
+            lengths[40] = 3;
+            lengths[41] = 0;
+            lengths[42] = 2;
+            lengths[43] = 1;
+            VariableWidthBlock block = blockOfLengths(random, lengths);
+            // every other long value, and the short values
+            int[] positions = IntStream.concat(IntStream.range(0, 20).map(position -> 2 * position), IntStream.range(40, 44)).toArray();
+
+            assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 0, positions.length)).isFalse();
+            assertThat(ChunkedValueCopy.chunkedCopyLength(positions.length, 20 * valueLengths[i] + 6, valueLengths[i])).isEqualTo(chunkedCopyLengths[i]);
+            assertAppendPositions(block, positions);
+            assertAppendPositions(atEndOfArray(block), positions);
+        }
+    }
+
+    @Test
+    public void testChunkedCopyLength()
+    {
+        // chunks that cover the longest value
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 500, 16)).isEqualTo(16);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 500, 17)).isEqualTo(32);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 500, 33)).isEqualTo(64);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 500, 64)).isEqualTo(64);
+        // long values of similar lengths
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 6400, 65)).isEqualTo(128);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 9600, 129)).isEqualTo(192);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 12800, 256)).isEqualTo(256);
+        // a few long values among short ones: chunks that cover twice the average length
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 800, 256)).isEqualTo(16);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 1700, 257)).isEqualTo(64);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 3200, 1000)).isEqualTo(64);
+        // values that are too long, or whose lengths are too far apart
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 6399, 65)).isEqualTo(0);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 3300, 1000)).isEqualTo(0);
+        assertThat(ChunkedValueCopy.chunkedCopyLength(100, 25700, 257)).isEqualTo(0);
+    }
+
+    @Test
+    public void testIsNearlyRange()
+    {
+        assertThat(VariableWidthBlockBuilder.isNearlyRange(new int[] {7}, 0, 1)).isTrue();
+        assertThat(VariableWidthBlockBuilder.isNearlyRange(IntStream.range(5, 15).toArray(), 0, 10)).isTrue();
+        assertThat(VariableWidthBlockBuilder.isNearlyRange(new int[] {5, 7}, 0, 2)).isFalse();
+        // 64 positions that leave out two positions, which is one for every 32 that they include, and three
+        int[] positions = IntStream.range(0, 67).filter(position -> position != 10 && position != 40).toArray();
+        assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 0, 64)).isTrue();
+        assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 1, 64)).isTrue();
+        positions[63] = 66;
+        assertThat(VariableWidthBlockBuilder.isNearlyRange(positions, 0, 64)).isFalse();
+    }
+
     private static BlockBuilder blockBuilder()
     {
         return new VariableWidthBlockBuilder(null, 10, 0);
@@ -428,6 +511,143 @@ final class TestVariableWidthBlockBuilder
             list.add(VARCHAR.getSlice(block, i).toStringUtf8());
         }
         return list.build();
+    }
+
+    private static void assertAppendPositionsOfBlock(VariableWidthBlock block, Random random)
+    {
+        // the same values in a slice that starts inside its array, and a region that does not start at the first offset
+        for (VariableWidthBlock source : List.of(block, atEndOfArray(block), block.getRegion(100, 300))) {
+            int positionCount = source.getPositionCount();
+            // positions in no order and with repeats, as the ids of a dictionary are
+            assertAppendPositions(source, random.ints(400, 0, positionCount).toArray());
+
+            // increasing positions that leave out most positions, which are copied in chunks where the lengths allow it
+            int[] sparse = random.ints(0, positionCount - 1).distinct().limit(60).sorted().toArray();
+            assertThat(VariableWidthBlockBuilder.isNearlyRange(sparse, 0, sparse.length)).isFalse();
+            assertAppendPositions(source, sparse);
+            // the same up to the last position, whose value is at the end of the array
+            int[] sparseToEnd = Arrays.copyOf(sparse, sparse.length + 1);
+            sparseToEnd[sparse.length] = positionCount - 1;
+            assertAppendPositions(source, sparseToEnd);
+            // the same followed by a lower position, which makes them positions in no order after many that are increasing
+            int[] sparseThenLower = Arrays.copyOf(sparse, sparse.length + 1);
+            sparseThenLower[sparse.length] = sparse[0];
+            assertAppendPositions(source, sparseThenLower);
+            // increasing positions that leave out one position in seven
+            assertAppendPositions(source, IntStream.range(0, positionCount).filter(position -> position % 7 != 3).toArray());
+
+            // positions that follow each other, whose values are copied as one range
+            int[] range = IntStream.range(1, positionCount).toArray();
+            assertThat(VariableWidthBlockBuilder.isNearlyRange(range, 0, range.length)).isTrue();
+            assertAppendPositions(source, range);
+        }
+    }
+
+    private static void assertAppendPositions(VariableWidthBlock source, int[] positions)
+    {
+        List<Slice> expected = new ArrayList<>();
+        int size = 0;
+        int maxLength = 0;
+        boolean increasing = true;
+        for (int i = 0; i < positions.length; i++) {
+            Slice value = null;
+            if (!source.isNull(positions[i])) {
+                value = source.getSlice(positions[i]);
+            }
+            expected.add(value);
+            size += source.getSliceLength(positions[i]);
+            maxLength = max(maxLength, source.getSliceLength(positions[i]));
+            increasing &= i == 0 || positions[i] > positions[i - 1];
+        }
+
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, positions.length, size);
+        builder.appendPositions(source, positions, 0, positions.length);
+        assertThat(toSlices(builder.buildValueBlock())).isEqualTo(expected);
+        // values appended after values that the builder already has
+        builder.appendPositions(source, positions, 1, positions.length - 1);
+        List<Slice> expectedAfterBoth = new ArrayList<>(expected);
+        expectedAfterBoth.addAll(expected.subList(1, positions.length));
+        assertThat(toSlices(builder.buildValueBlock())).isEqualTo(expectedAfterBoth);
+
+        if (!increasing) {
+            return;
+        }
+        // Copying in chunks and copying ranges give the bytes of the values, one after the other. The target has no
+        // room after the values, which the array of a builder has only when it is exactly full.
+        byte[] expectedBytes = new byte[size];
+        int[] targetOffsets = new int[positions.length + 1];
+        for (int i = 0; i < positions.length; i++) {
+            source.getSlice(positions[i]).getBytes(0, expectedBytes, targetOffsets[i], source.getSliceLength(positions[i]));
+            targetOffsets[i + 1] = targetOffsets[i] + source.getSliceLength(positions[i]);
+        }
+        Slice rawSlice = source.getRawSlice();
+        for (boolean copyInChunks : new boolean[] {true, false}) {
+            byte[] copied = new byte[size];
+            VariableWidthBlockBuilder.copyValues(rawSlice.byteArray(), rawSlice.byteArrayOffset(), source.getRawOffsets(), source.getRawArrayBase(), positions, 0, positions.length, copied, targetOffsets, 0, size, maxLength, copyInChunks);
+            assertThat(copied).isEqualTo(expectedBytes);
+        }
+    }
+
+    /// Returns a block of the same values whose slice starts inside its array and ends where the array does, as a
+    /// slice of a buffer that several blocks share can.
+    private static VariableWidthBlock atEndOfArray(VariableWidthBlock block)
+    {
+        Slice values = block.getRawSlice();
+        Slice array = Slices.allocate(13 + values.length());
+        array.setBytes(13, values);
+        return new VariableWidthBlock(block.getPositionCount(), array.slice(13, values.length()), block.getRawOffsets(), Optional.ofNullable(block.getRawValueIsValid()));
+    }
+
+    private static VariableWidthBlock randomBlock(Random random, int positionCount, int minLength, int maxLength, boolean longValues)
+    {
+        int[] lengths = new int[positionCount];
+        boolean[] nulls = new boolean[positionCount];
+        for (int i = 0; i < positionCount; i++) {
+            if (random.nextInt(10) == 0) {
+                nulls[i] = true;
+                continue;
+            }
+            lengths[i] = minLength + random.nextInt(maxLength - minLength + 1);
+            if (longValues && random.nextInt(20) == 0) {
+                lengths[i] *= 10;
+            }
+        }
+        return blockOfLengths(random, lengths, nulls);
+    }
+
+    private static VariableWidthBlock blockOfLengths(Random random, int[] lengths)
+    {
+        return blockOfLengths(random, lengths, new boolean[lengths.length]);
+    }
+
+    private static VariableWidthBlock blockOfLengths(Random random, int[] lengths, boolean[] nulls)
+    {
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, lengths.length, 0);
+        for (int i = 0; i < lengths.length; i++) {
+            if (nulls[i]) {
+                builder.appendNull();
+                continue;
+            }
+            byte[] value = new byte[lengths[i]];
+            random.nextBytes(value);
+            builder.writeEntry(Slices.wrappedBuffer(value));
+        }
+        // a copy, so that the array of the block has no bytes after the values
+        VariableWidthBlock built = builder.buildValueBlock();
+        return new VariableWidthBlock(lengths.length, built.getRawSlice().copy(), built.getRawOffsets(), Optional.ofNullable(built.getRawValueIsValid()));
+    }
+
+    private static List<Slice> toSlices(VariableWidthBlock block)
+    {
+        List<Slice> values = new ArrayList<>();
+        for (int position = 0; position < block.getPositionCount(); position++) {
+            Slice value = null;
+            if (!block.isNull(position)) {
+                value = block.getSlice(position);
+            }
+            values.add(value);
+        }
+        return values;
     }
 
     @Override
