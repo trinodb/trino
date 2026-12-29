@@ -37,6 +37,12 @@ import static java.util.Objects.requireNonNull;
 
 public class TrinoJsonCodec<T>
 {
+    static final StreamReadConstraints UNLIMITED_READ_CONSTRAINTS = StreamReadConstraints.builder()
+            .maxStringLength(Integer.MAX_VALUE)
+            .maxNestingDepth(Integer.MAX_VALUE)
+            .maxNumberLength(Integer.MAX_VALUE)
+            .build();
+
     // copy of https://github.com/airlift/airlift/blob/master/json/src/main/java/io/airlift/json/JsonMapperProvider.java
     static final Supplier<JsonMapper> JSON_MAPPER_SUPPLIER = () -> {
         JsonFactory jsonFactory = JsonFactory.builder()
@@ -53,11 +59,7 @@ public class TrinoJsonCodec<T>
                  * @see <a href="https://github.com/FasterXML/jackson-core/issues/332">Jackson issue on InternCache contention</a>
                  */
                 .disable(INTERN_FIELD_NAMES)
-                .streamReadConstraints(StreamReadConstraints.builder()
-                        .maxStringLength(Integer.MAX_VALUE)
-                        .maxNestingDepth(Integer.MAX_VALUE)
-                        .maxNumberLength(Integer.MAX_VALUE)
-                        .build())
+                .streamReadConstraints(UNLIMITED_READ_CONSTRAINTS)
                 .build();
 
         return JsonMapper.builder(jsonFactory)
