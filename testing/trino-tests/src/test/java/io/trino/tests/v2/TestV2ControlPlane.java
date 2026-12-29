@@ -64,6 +64,7 @@ import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.plugin.memory.MemoryPlugin;
 import io.trino.server.BasicQueryInfo;
 import io.trino.server.TaskUpdateRequest;
+import io.trino.server.TaskUpdateRequest.InitialState;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.HostAddress;
 import io.trino.spi.QueryId;
@@ -466,17 +467,18 @@ public class TestV2ControlPlane
         QueryId queryId = QueryId.valueOf("idempotency_test");
         TaskId taskId = new TaskId(new StageId(queryId, 1), 0, 0);
         TaskUpdateRequest request = new TaskUpdateRequest(
-                Session.builder(getSession()).setQueryId(queryId).build().toSessionRepresentation(),
-                ImmutableMap.of(),
-                Span.getInvalid(),
-                Optional.of(fragment),
-                ImmutableMap.of(),
+                Optional.of(new InitialState(
+                        Session.builder(getSession()).setQueryId(queryId).build().toSessionRepresentation(),
+                        ImmutableMap.of(),
+                        Optional.empty(),
+                        Span.getInvalid(),
+                        fragment,
+                        ImmutableMap.of())),
                 ImmutableList.of(),
-                PipelinedOutputBuffers.createInitial(fragment.getOutputPartitioningScheme().getPartitioning().getHandle())
+                Optional.of(PipelinedOutputBuffers.createInitial(fragment.getOutputPartitioningScheme().getPartitioning().getHandle())
                         .withBuffer(new OutputBufferId(0), 0)
-                        .withNoMoreBufferIds(),
+                        .withNoMoreBufferIds()),
                 ImmutableMap.of(),
-                Optional.empty(),
                 Optional.empty(),
                 false,
                 ImmutableList.of(),

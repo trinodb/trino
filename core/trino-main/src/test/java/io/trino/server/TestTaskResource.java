@@ -41,12 +41,14 @@ import io.trino.execution.SqlTask;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
+import io.trino.execution.TaskInitialization;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.operator.ForExchange;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.TaskRuntimeConstraintManager;
+import io.trino.server.TaskUpdateRequest.InitialState;
 import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.QueryId;
@@ -346,15 +348,16 @@ final class TestTaskResource
             Optional<RuntimeConstraintUpdateBatch> updates)
     {
         return new TaskUpdateRequest(
-                session.toSessionRepresentation(),
-                ImmutableMap.of(),
-                Span.getInvalid(),
-                fragment,
-                ImmutableMap.of(),
+                fragment.map(present -> new InitialState(
+                        session.toSessionRepresentation(),
+                        ImmutableMap.of(),
+                        Optional.empty(),
+                        Span.getInvalid(),
+                        present,
+                        ImmutableMap.of())),
                 ImmutableList.of(),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
-                Optional.empty(),
                 Optional.empty(),
                 false,
                 ImmutableList.of(),
@@ -506,13 +509,10 @@ final class TestTaskResource
                 .withBuffer(new OutputBufferId(0), 0)
                 .withNoMoreBufferIds();
         server.getTaskManager().updateTask(
-                TEST_SESSION,
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), fragment, ImmutableMap.of())),
                 taskId,
-                Span.getInvalid(),
-                Optional.of(fragment),
-                ImmutableMap.of(),
                 ImmutableList.of(),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,

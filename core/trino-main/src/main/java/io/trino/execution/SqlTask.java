@@ -27,7 +27,6 @@ import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Context;
-import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
@@ -51,7 +50,6 @@ import io.trino.operator.TaskContext;
 import io.trino.operator.TaskRuntimeConstraintManager;
 import io.trino.operator.TaskStats;
 import io.trino.plugin.base.util.Lazy;
-import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
@@ -630,12 +628,9 @@ public class SqlTask
     }
 
     public TaskInfo updateTask(
-            Session session,
-            Span stageSpan,
-            Optional<PlanFragment> fragment,
-            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            Optional<TaskInitialization> initialization,
             List<SplitAssignment> splitAssignments,
-            OutputBuffers outputBuffers,
+            Optional<OutputBuffers> outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             Optional<SaltedKeys> saltedKeys,
             boolean speculative,
@@ -646,12 +641,12 @@ public class SqlTask
     {
         try {
             // trace token must be set first to make sure failure injection for getTaskResults requests works as expected
-            session.getTraceToken().ifPresent(traceToken::set);
+            initialization.flatMap(initial -> initial.session().getTraceToken()).ifPresent(traceToken::set);
 
             // The LazyOutput buffer does not support write methods, so the actual
             // output buffer must be established before drivers are created (e.g.
             // a VALUES query).
-            outputBuffer.setOutputBuffers(outputBuffers);
+            outputBuffers.ifPresent(outputBuffer::setOutputBuffers);
 
             // is task already complete?
             TaskHolder taskHolder = taskHolderReference.get();
@@ -662,8 +657,8 @@ public class SqlTask
 
             SqlTaskExecution taskExecution = taskHolder.getTaskExecution();
             if (taskExecution == null) {
-                checkState(fragment.isPresent(), "fragment must be present");
-                taskExecution = tryCreateSqlTaskExecution(session, stageSpan, fragment.get(), tableCredentials, runtimeConstraintWiringRequests);
+                checkState(initialization.isPresent(), "initialization must be present");
+                taskExecution = tryCreateSqlTaskExecution(initialization.get(), runtimeConstraintWiringRequests);
             }
             // taskExecution can still be null if the creation was skipped
             if (taskExecution != null) {
@@ -694,10 +689,7 @@ public class SqlTask
 
     @Nullable
     private SqlTaskExecution tryCreateSqlTaskExecution(
-            Session session,
-            Span stageSpan,
-            PlanFragment fragment,
-            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            TaskInitialization initialization,
             List<RuntimeConstraintRequest> runtimeConstraintWiringRequests)
     {
         SqlTaskExecution execution;
@@ -718,22 +710,22 @@ public class SqlTask
             }
 
             taskSpan.set(tracer.spanBuilder("task")
-                    .setParent(Context.current().with(stageSpan))
+                    .setParent(Context.current().with(initialization.stageSpan()))
                     .setAttribute(TrinoAttributes.QUERY_ID, taskId.queryId().toString())
                     .setAttribute(TrinoAttributes.STAGE_ID, taskId.stageId().toString())
                     .setAttribute(TrinoAttributes.TASK_ID, taskId.toString())
                     .startSpan());
 
             // onPlan never runs after onDone, and repeated calls are safe because registration is idempotent
-            onPlan.accept(fragment);
+            onPlan.accept(initialization.fragment());
             execution = sqlTaskExecutionFactory.create(
-                    session,
+                    initialization.session(),
                     taskSpan.get(),
                     queryContext,
                     taskStateMachine,
                     outputBuffer,
-                    fragment,
-                    tableCredentials,
+                    initialization.fragment(),
+                    initialization.tableCredentials(),
                     this::notifyStatusChanged);
             needsPlan.set(false);
             // the output applies the requests before it produces its first page

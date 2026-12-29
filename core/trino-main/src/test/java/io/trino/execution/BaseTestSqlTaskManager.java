@@ -364,17 +364,33 @@ public abstract class BaseTestSqlTaskManager
             assertThat(attemptsIncreaseContext.isMemoryLimitsInitialized()).isFalse();
             assertThat(attemptsIncreaseContext.getMaxUserMemory()).isEqualTo(memoryConfig.getMaxQueryMemoryPerNode().toBytes());
 
+            // an update without the session does not initialize the limits
+            sqlTaskManager.updateTask(
+                    Optional.empty(),
+                    new TaskId(new StageId("q1", 0), 2, 0),
+                    ImmutableList.of(),
+                    Optional.empty(),
+                    ImmutableMap.of(),
+                    Optional.empty(),
+                    false,
+                    ImmutableList.of(),
+                    Optional.empty(),
+                    0,
+                    false);
+            assertThat(reducesLimitsContext.isMemoryLimitsInitialized()).isFalse();
+
             // memory limits reduced by session properties
             sqlTaskManager.updateTask(
-                    testSessionBuilder()
-                            .setSystemProperty(QUERY_MAX_MEMORY_PER_NODE, "1B")
-                            .build(),
+                    Optional.of(new TaskInitialization(
+                            testSessionBuilder()
+                                    .setSystemProperty(QUERY_MAX_MEMORY_PER_NODE, "1B")
+                                    .build(),
+                            Span.getInvalid(),
+                            PLAN_FRAGMENT,
+                            ImmutableMap.of())),
                     reduceLimitsId,
-                    Span.getInvalid(),
-                    Optional.of(PLAN_FRAGMENT),
-                    ImmutableMap.of(),
                     ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
-                    PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                    Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                     ImmutableMap.of(),
                     Optional.empty(),
                     false,
@@ -387,15 +403,16 @@ public abstract class BaseTestSqlTaskManager
 
             // memory limits not increased by session properties
             sqlTaskManager.updateTask(
-                    testSessionBuilder()
-                            .setSystemProperty(QUERY_MAX_MEMORY_PER_NODE, "10B")
-                            .build(),
+                    Optional.of(new TaskInitialization(
+                            testSessionBuilder()
+                                    .setSystemProperty(QUERY_MAX_MEMORY_PER_NODE, "10B")
+                                    .build(),
+                            Span.getInvalid(),
+                            PLAN_FRAGMENT,
+                            ImmutableMap.of())),
                     increaseLimitsId,
-                    Span.getInvalid(),
-                    Optional.of(PLAN_FRAGMENT),
-                    ImmutableMap.of(),
                     ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
-                    PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                    Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                     ImmutableMap.of(),
                     Optional.empty(),
                     false,
@@ -443,13 +460,10 @@ public abstract class BaseTestSqlTaskManager
     private TaskInfo createTask(SqlTaskManager sqlTaskManager, TaskId taskId, Set<ScheduledSplit> splits, OutputBuffers outputBuffers)
     {
         return sqlTaskManager.updateTask(
-                TEST_SESSION,
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 taskId,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, splits, true)),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,
@@ -469,13 +483,10 @@ public abstract class BaseTestSqlTaskManager
     private static TaskInfo updateTask(SqlTaskManager sqlTaskManager, TaskId taskId, PlanFragment fragment, OutputBuffers outputBuffers)
     {
         return sqlTaskManager.updateTask(
-                TEST_SESSION,
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), fragment, ImmutableMap.of())),
                 taskId,
-                Span.getInvalid(),
-                Optional.of(fragment),
-                ImmutableMap.of(),
                 ImmutableList.of(),
-                outputBuffers,
+                Optional.of(outputBuffers),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,

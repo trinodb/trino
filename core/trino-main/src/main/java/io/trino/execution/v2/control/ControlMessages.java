@@ -74,7 +74,8 @@ public final class ControlMessages
             checkArgument(sequence == 1, "A task is created by its first command: %s", sequence);
             checkArgument(splitWeightTarget > 0, "splitWeightTarget is not positive");
             requireNonNull(request, "request is null");
-            checkArgument(request.fragment().isPresent(), "A create needs the fragment");
+            checkArgument(request.initialState().isPresent(), "A create needs the initial state");
+            checkArgument(request.outputIds().isPresent(), "A create needs the output buffers");
         }
     }
 

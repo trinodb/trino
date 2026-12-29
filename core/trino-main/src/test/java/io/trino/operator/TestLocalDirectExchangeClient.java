@@ -48,6 +48,7 @@ import io.trino.execution.SqlTaskManager;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskFailureListener;
 import io.trino.execution.TaskId;
+import io.trino.execution.TaskInitialization;
 import io.trino.execution.TaskManagementExecutor;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.TaskState;
@@ -1070,15 +1071,12 @@ public class TestLocalDirectExchangeClient
     private void startLocalTask(SqlTaskManager taskManager, TaskId taskId, Set<ScheduledSplit> splits, boolean noMoreSplits)
     {
         taskManager.updateTask(
-                TEST_SESSION,
+                Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                 taskId,
-                Span.getInvalid(),
-                Optional.of(PLAN_FRAGMENT),
-                ImmutableMap.of(),
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, splits, noMoreSplits)),
-                PipelinedOutputBuffers.createInitial(PARTITIONED)
+                Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED)
                         .withBuffer(BUFFER_0, 0)
-                        .withNoMoreBufferIds(),
+                        .withNoMoreBufferIds()),
                 ImmutableMap.of(),
                 Optional.empty(),
                 false,

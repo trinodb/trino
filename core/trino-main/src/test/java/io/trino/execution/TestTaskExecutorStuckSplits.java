@@ -259,13 +259,10 @@ public class TestTaskExecutorStuckSplits
         try (SqlTaskManager sqlTaskManager = createSqlTaskManager(new TaskManagerConfig(), new NodeMemoryConfig(), taskExecutor, taskManagementExecutor, planner, _ -> false)) {
             TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
             sqlTaskManager.updateTask(
-                    TEST_SESSION,
+                    Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                     taskId,
-                    Span.getInvalid(),
-                    Optional.of(PLAN_FRAGMENT),
-                    ImmutableMap.of(),
                     ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
-                    PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                    Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                     ImmutableMap.of(),
                     Optional.empty(),
                     false,
@@ -319,13 +316,10 @@ public class TestTaskExecutorStuckSplits
             try {
                 TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
                 sqlTaskManager.updateTask(
-                        TEST_SESSION,
+                        Optional.of(new TaskInitialization(TEST_SESSION, Span.getInvalid(), PLAN_FRAGMENT, ImmutableMap.of())),
                         taskId,
-                        Span.getInvalid(),
-                        Optional.of(PLAN_FRAGMENT),
-                        ImmutableMap.of(),
                         ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
-                        PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                        Optional.of(PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds()),
                         ImmutableMap.of(),
                         Optional.empty(),
                         false,

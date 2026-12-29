@@ -670,17 +670,14 @@ public class SqlTaskManager
     }
 
     /**
-     * Updates the task plan, splitAssignments and output buffers.  If the task does not
-     * already exist, it is created and then updated.
+     * Updates the splitAssignments and output buffers of a task. The first update of a task carries
+     * its initialization, which creates the task. An update without it fails a task that was not created.
      */
     public TaskInfo updateTask(
-            Session session,
+            Optional<TaskInitialization> initialization,
             TaskId taskId,
-            Span stageSpan,
-            Optional<PlanFragment> fragment,
-            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             List<SplitAssignment> splitAssignments,
-            OutputBuffers outputBuffers,
+            Optional<OutputBuffers> outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             Optional<SaltedKeys> saltedKeys,
             boolean speculative,
@@ -690,7 +687,7 @@ public class SqlTaskManager
             boolean summarize)
     {
         try {
-            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, saltedKeys, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize)).call();
+            return versionEmbedder.embedVersion(() -> doUpdateTask(initialization, taskId, splitAssignments, outputBuffers, dynamicFilterDomains, saltedKeys, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize)).call();
         }
         catch (Exception e) {
             throwIfUnchecked(e);
@@ -700,13 +697,10 @@ public class SqlTaskManager
     }
 
     private TaskInfo doUpdateTask(
-            Session session,
+            Optional<TaskInitialization> initialization,
             TaskId taskId,
-            Span stageSpan,
-            Optional<PlanFragment> fragment,
-            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
             List<SplitAssignment> splitAssignments,
-            OutputBuffers outputBuffers,
+            Optional<OutputBuffers> outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
             Optional<SaltedKeys> saltedKeys,
             boolean speculative,
@@ -715,20 +709,17 @@ public class SqlTaskManager
             long runtimeConstraintContributionAcknowledgement,
             boolean summarize)
     {
-        requireNonNull(session, "session is null");
+        requireNonNull(initialization, "initialization is null");
         requireNonNull(taskId, "taskId is null");
-        requireNonNull(stageSpan, "stageSpan is null");
-        requireNonNull(fragment, "fragment is null");
         requireNonNull(splitAssignments, "splitAssignments is null");
         requireNonNull(outputBuffers, "outputBuffers is null");
         requireNonNull(saltedKeys, "saltedKeys is null");
 
         checkState(!v2Tasks.containsKey(taskId), "Task %s runs on the V2 control plane", taskId);
         SqlTask sqlTask = tasks.getUnchecked(taskId);
-        QueryContext queryContext = sqlTask.getQueryContext();
-        initializeMemoryLimits(session, queryContext);
+        initialization.ifPresent(initial -> initializeMemoryLimits(initial.session(), sqlTask.getQueryContext()));
 
-        fragment.map(PlanFragment::getActiveCatalogs)
+        initialization.map(initial -> initial.fragment().getActiveCatalogs())
                 .ifPresent(activeCatalogs -> {
                     Set<CatalogHandle> catalogHandles = catalogHandles(activeCatalogs);
                     sqlTask.setCatalogs(catalogHandles);
@@ -739,7 +730,7 @@ public class SqlTaskManager
                 });
 
         sqlTask.recordHeartbeat();
-        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, saltedKeys, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize);
+        return sqlTask.updateTask(initialization, splitAssignments, outputBuffers, dynamicFilterDomains, saltedKeys, speculative, runtimeConstraintWiringRequests, runtimeConstraintUpdates, runtimeConstraintContributionAcknowledgement, summarize);
     }
 
     private void initializeMemoryLimits(Session session, QueryContext queryContext)
