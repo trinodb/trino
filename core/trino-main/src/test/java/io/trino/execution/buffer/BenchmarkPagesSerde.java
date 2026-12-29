@@ -44,7 +44,6 @@ import java.util.Random;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
@@ -132,11 +131,6 @@ public class BenchmarkPagesSerde
             serializedPages = createSerializedPages();
         }
 
-        public Page[] getDataPages()
-        {
-            return dataPages;
-        }
-
         private Slice[] createSerializedPages()
         {
             Slice[] result = new Slice[dataPages.length];
@@ -158,63 +152,38 @@ public class BenchmarkPagesSerde
             PageBuilder pageBuilder = new PageBuilder(TYPES);
             while (remainingRows > 0) {
                 int rows = pageSize.minRowsPerPage + random.nextInt(pageSize.maxRowsPerPage - pageSize.minRowsPerPage);
-                List<Object>[] testRows = generateTestRows(random, values, TYPES, rows);
-                remainingRows -= rows;
-                for (int i = 0; i < testRows.length; i++) {
-                    writeRow(testRows[i], pageBuilder.getBlockBuilder(0));
+                BlockBuilder blockBuilder = pageBuilder.getBlockBuilder(0);
+                String previousValue = null;
+                for (int i = 0; i < rows; i++) {
+                    String value;
+                    int mode = random.nextInt(4); // 25% null, 25% repeat previous value
+                    if (mode == 0) {
+                        value = null;
+                    }
+                    else if (i > 0 && mode == 1) {
+                        // Repeat values to make compression more interesting
+                        value = previousValue;
+                    }
+                    else if (!values.isEmpty()) {
+                        value = values.get(random.nextInt(values.size()));
+                    }
+                    else {
+                        value = randomValue(random);
+                    }
+                    if (value == null) {
+                        blockBuilder.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(blockBuilder, value);
+                    }
+                    previousValue = value;
                 }
+                remainingRows -= rows;
                 pageBuilder.declarePositions(rows);
                 pages.add(pageBuilder.build());
                 pageBuilder.reset();
             }
             return pages.toArray(Page[]::new);
-        }
-
-        private void writeRow(List<Object> testRow, BlockBuilder blockBuilder)
-        {
-            for (Object fieldValue : testRow) {
-                if (fieldValue == null) {
-                    blockBuilder.appendNull();
-                }
-                else if (fieldValue instanceof String string) {
-                    VARCHAR.writeSlice(blockBuilder, utf8Slice(string));
-                }
-                else {
-                    throw new UnsupportedOperationException();
-                }
-            }
-        }
-
-        private List<Object>[] generateTestRows(Random random, List<String> values, List<Type> fieldTypes, int numRows)
-        {
-            @SuppressWarnings("unchecked")
-            List<Object>[] testRows = new List[numRows];
-            for (int i = 0; i < numRows; i++) {
-                List<Object> testRow = new ArrayList<>(fieldTypes.size());
-                for (int j = 0; j < fieldTypes.size(); j++) {
-                    if (fieldTypes.get(j) == VARCHAR) {
-                        int mode = random.nextInt(4); // 25% null, 25% repeat previous value
-                        if (mode == 0) {
-                            testRow.add(null);
-                        }
-                        else if (i > 0 && mode == 1) {
-                            // Repeat values to make compression more interesting
-                            testRow.add(testRows[i - 1].get(j));
-                        }
-                        else if (!values.isEmpty()) {
-                            testRow.add(values.get(random.nextInt(values.size())));
-                        }
-                        else {
-                            testRow.add(randomValue(random));
-                        }
-                    }
-                    else {
-                        throw new UnsupportedOperationException();
-                    }
-                }
-                testRows[i] = testRow;
-            }
-            return testRows;
         }
 
         private static String randomValue(Random random)
