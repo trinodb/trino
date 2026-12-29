@@ -65,24 +65,12 @@ public class S3ConditionalWriteLogSynchronizer
         catch (FileMayHaveAlreadyExistedException mayExistException) {
             // Check if the object was actually created by a previous attempt of AWS SDK's implicit retries
             // This is workaround for AWS SDK limitation: https://github.com/aws/aws-sdk-java-v2/issues/6580
-            try {
-                try (TrinoInput trinoInput = fileSystem.newInputFile(newLogEntryPath).newInput()) {
-                    Slice readBack = trinoInput.readFully(0, entryContents.length + 1);
-                    // The contents are unique per query, so if they match, we know we created it
-                    boolean createdByUs = readBack.equals(Slices.wrappedBuffer(entryContents));
-                    if (createdByUs) {
-                        // This should be a rare situation. Since we're masking a potential problem, log so that it surfaces if it becomes frequent.
-                        log.warn(
-                                """
-                                Potential conflict falsely detected while writing Transaction Log entry %s to S3. \
-                                This may happen in rare cases when network retries are involved. \
-                                If this happens frequently, consider inspecting network infrastructure between Trino and S3.""",
-                                newLogEntryPath);
-                    }
-                    else {
-                        throw new TransactionConflictException("Conflict detected while writing Transaction Log entry %s to S3".formatted(newLogEntryPath), mayExistException);
-                    }
-                }
+            boolean createdByUs;
+            try (TrinoInput trinoInput = fileSystem.newInputFile(newLogEntryPath).newInput()) {
+                // Read one byte more than our entry, so a longer object never matches
+                Slice readBack = trinoInput.readTail(entryContents.length + 1);
+                // The contents are unique per query, so if they match, we know we created it
+                createdByUs = readBack.equals(Slices.wrappedBuffer(entryContents));
             }
             catch (IOException | RuntimeException verificationException) {
                 TransactionConflictException conflictException = new TransactionConflictException(
@@ -91,6 +79,16 @@ public class S3ConditionalWriteLogSynchronizer
                 conflictException.addSuppressed(mayExistException);
                 throw conflictException;
             }
+            if (!createdByUs) {
+                throw new TransactionConflictException("Conflict detected while writing Transaction Log entry %s to S3".formatted(newLogEntryPath), mayExistException);
+            }
+            // This should be a rare situation. Since we're masking a potential problem, log so that it surfaces if it becomes frequent.
+            log.warn(
+                    """
+                    Potential conflict falsely detected while writing Transaction Log entry %s to S3. \
+                    This may happen in rare cases when network retries are involved. \
+                    If this happens frequently, consider inspecting network infrastructure between Trino and S3.""",
+                    newLogEntryPath);
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);
