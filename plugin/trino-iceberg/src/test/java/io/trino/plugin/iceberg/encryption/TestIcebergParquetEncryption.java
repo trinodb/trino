@@ -121,9 +121,10 @@ final class TestIcebergParquetEncryption
 
             assertThat(computeActual("SELECT bool_and(key_metadata IS NOT NULL) FROM \"" + tableName + "$files\"").getOnlyValue())
                     .isEqualTo(true);
-            assertThat(computeActual("SELECT count(*), min(id), max(id), min(age), max(age) FROM " + tableName)
+            // sum is not answered from the manifests, so the data file must be decrypted
+            assertThat(computeActual("SELECT count(*), min(id), max(id), min(age), max(age), sum(id) FROM " + tableName)
                     .getMaterializedRows().getFirst().getFields())
-                    .containsExactly(100L, 0, 99, 0, 99);
+                    .containsExactly(100L, 0, 99, 0, 99, 4950L);
         }
         finally {
             getQueryRunner().execute("DROP TABLE IF EXISTS " + tableName);
@@ -509,8 +510,8 @@ final class TestIcebergParquetEncryption
             invalidateTableCache(schemaTableName);
 
             // Both files should be readable — plaintext file has no key_metadata so no decryption is attempted
-            assertThat(computeActual("SELECT count(*) FROM " + tableName).getOnlyValue())
-                    .isEqualTo(100L);
+            assertThat(computeActual("SELECT count(*), sum(id) FROM " + tableName).getMaterializedRows().getFirst().getFields())
+                    .containsExactly(100L, 2450L);
         }
         finally {
             getQueryRunner().execute("DROP TABLE IF EXISTS " + tableName);

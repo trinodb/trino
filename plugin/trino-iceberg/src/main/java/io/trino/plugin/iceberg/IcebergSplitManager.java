@@ -90,6 +90,12 @@ public class IcebergSplitManager
             Set<ColumnHandle> dynamicFilterColumns,
             Constraint constraint)
     {
+        if (handle instanceof IcebergMetadataAggregationTableHandle aggregationHandle) {
+            if (aggregationHandle.rows().isEmpty()) {
+                return emptySplitSource();
+            }
+            return new FixedSplitSource(new IcebergMetadataAggregationSplit(aggregationHandle.rows()));
+        }
         IcebergTableHandle table = (IcebergTableHandle) handle;
 
         if (table.getSnapshotId().isEmpty()) {

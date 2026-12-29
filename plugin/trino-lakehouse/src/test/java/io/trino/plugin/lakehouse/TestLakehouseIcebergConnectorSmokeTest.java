@@ -110,4 +110,10 @@ public class TestLakehouseIcebergConnectorSmokeTest
         assertUpdate("DROP TABLE " + tableName);
         assertThat(query("SHOW TABLES LIKE '" + tableName + "'")).returnsEmptyResult();
     }
+
+    @Test
+    void testAggregationPushdown()
+    {
+        assertThat(query("SELECT count(*), max(regionkey) FROM region")).isFullyPushedDown();
+    }
 }

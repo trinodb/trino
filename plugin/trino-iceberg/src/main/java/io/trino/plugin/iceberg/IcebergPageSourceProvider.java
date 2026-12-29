@@ -322,6 +322,9 @@ public class IcebergPageSourceProvider
             DynamicFilter dynamicFilter,
             MemoryContext memoryContext)
     {
+        if (connectorSplit instanceof IcebergMetadataAggregationSplit split) {
+            return createMetadataAggregationPageSource((IcebergMetadataAggregationTableHandle) connectorTable, split, columns, memoryContext);
+        }
         verify(connectorTableCredentials.isPresent(), "connectorTableCredentials is empty");
         IcebergTableCredentials icebergTableCredentials = connectorTableCredentials.map(IcebergTableCredentials.class::cast).get();
         if (connectorSplit instanceof FilesTableSplit filesTableSplit) {
@@ -374,6 +377,37 @@ public class IcebergPageSourceProvider
                 tableHandle.getNameMappingJson().map(NameMappingParser::fromJson),
                 newAggregatedMemoryContext(memoryContext),
                 split.parquetFileDecryptionData());
+    }
+
+    private static ConnectorPageSource createMetadataAggregationPageSource(
+            IcebergMetadataAggregationTableHandle table,
+            IcebergMetadataAggregationSplit split,
+            List<ColumnHandle> columns,
+            MemoryContext memoryContext)
+    {
+        List<List<Optional<String>>> rows = split.rows();
+        Block[] blocks = new Block[columns.size()];
+        for (int channel = 0; channel < columns.size(); channel++) {
+            IcebergColumnHandle column = (IcebergColumnHandle) columns.get(channel);
+            int index = table.columns().indexOf(column);
+            verify(index >= 0, "Column %s is not in %s", column, table);
+            Type type = column.getType();
+            BlockBuilder blockBuilder = type.createBlockBuilder(null, rows.size());
+            for (List<Optional<String>> row : rows) {
+                Object value = deserializePartitionValue(type, row.get(index).orElse(null), column.getName());
+                writeNativeValue(type, blockBuilder, value);
+            }
+            blocks[channel] = blockBuilder.build();
+        }
+        return new FixedPageSource(ImmutableList.of(new Page(rows.size(), blocks)), memoryContext)
+        {
+            // The rows come from the manifests read during planning, so no input bytes are consumed
+            @Override
+            public long getCompletedBytes()
+            {
+                return 0;
+            }
+        };
     }
 
     public ConnectorPageSource createPageSource(

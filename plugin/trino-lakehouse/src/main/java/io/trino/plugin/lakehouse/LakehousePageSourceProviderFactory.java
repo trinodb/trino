@@ -20,6 +20,7 @@ import io.trino.plugin.hive.HivePageSourceProvider;
 import io.trino.plugin.hive.HiveTableHandle;
 import io.trino.plugin.hudi.HudiPageSourceProvider;
 import io.trino.plugin.hudi.HudiTableHandle;
+import io.trino.plugin.iceberg.IcebergMetadataAggregationTableHandle;
 import io.trino.plugin.iceberg.IcebergPageSourceProviderFactory;
 import io.trino.plugin.iceberg.IcebergTableHandle;
 import io.trino.plugin.iceberg.system.files.FilesTableSplit;
@@ -95,7 +96,7 @@ public class LakehousePageSourceProviderFactory
 
     private ConnectorPageSourceProvider forHandle(ConnectorSplit split, ConnectorTableHandle handle, MemoryContext sharedMemoryContext)
     {
-        if (split instanceof FilesTableSplit || handle instanceof IcebergTableHandle) {
+        if (split instanceof FilesTableSplit || handle instanceof IcebergTableHandle || handle instanceof IcebergMetadataAggregationTableHandle) {
             return icebergPageSourceProviderFactory.createPageSourceProvider(sharedMemoryContext);
         }
         return switch (handle) {

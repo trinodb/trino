@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.trino.Session;
 import io.trino.plugin.iceberg.util.FileOperationUtils.FileType;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
@@ -35,6 +36,7 @@ import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.getFileLocation;
 import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.isTrinoSchemaOrPermissions;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.AGGREGATION_PUSHDOWN_ENABLED;
 import static io.trino.plugin.iceberg.util.FileOperationUtils.FileType.DATA;
 import static io.trino.plugin.iceberg.util.FileOperationUtils.FileType.MANIFEST;
 import static io.trino.plugin.iceberg.util.FileOperationUtils.FileType.METADATA_JSON;
@@ -190,7 +192,11 @@ public class TestIcebergMemoryCacheFileOperations
         assertUpdate("INSERT INTO test_split_generation_tracing VALUES 1", 1);
         assertUpdate("INSERT INTO test_split_generation_tracing VALUES 2", 1);
 
-        getQueryRunner().execute("SELECT count(*) FROM test_split_generation_tracing");
+        // Without aggregation pushdown, the count reads the table through splits
+        Session withoutAggregationPushdown = Session.builder(getSession())
+                .setCatalogSessionProperty(ICEBERG_CATALOG, AGGREGATION_PUSHDOWN_ENABLED, "false")
+                .build();
+        getQueryRunner().execute(withoutAggregationPushdown, "SELECT count(*) FROM test_split_generation_tracing");
         List<SpanData> spans = getQueryRunner().getSpans();
         String queryTraceId = spans.stream()
                 .filter(span -> span.getName().equals("Metadata.beginQuery"))
