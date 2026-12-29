@@ -76,8 +76,10 @@ import static io.trino.type.DateTimes.scaleEpochMillisToMicros;
 import static io.trino.util.DateTimeZoneIndex.getChronology;
 import static io.trino.util.DateTimeZoneIndex.packDateTimeWithZone;
 import static java.lang.Math.abs;
+import static java.lang.Math.addExact;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
+import static java.lang.Math.multiplyExact;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.util.concurrent.TimeUnit.DAYS;
@@ -160,10 +162,10 @@ public final class DateTimeFunctions
     {
         TimeZoneKey timeZoneKey;
         try {
-            timeZoneKey = getTimeZoneKeyForOffset((hoursOffset * 60) + minutesOffset);
+            timeZoneKey = getTimeZoneKeyForOffset(addExact(multiplyExact(hoursOffset, 60), minutesOffset));
             return packDateTimeWithZone(unixTimeToEpochMillis(unixTime), timeZoneKey);
         }
-        catch (IllegalArgumentException e) {
+        catch (IllegalArgumentException | ArithmeticException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
         }
     }
@@ -216,15 +218,15 @@ public final class DateTimeFunctions
             // TODO (https://github.com/trinodb/trino/issues/5781)
             Int128 decimal = rescale(unixTimeNanos, -scale);
             BigInteger unixTimeNanosInt = decimal.toBigInteger();
-            long epochSeconds = unixTimeNanosInt.divide(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValue();
-            long nanosOfSecond = unixTimeNanosInt.remainder(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValue();
-            long picosOfSecond = nanosOfSecond * PICOSECONDS_PER_NANOSECOND;
-            // simulate floorDiv and floorMod as BigInteger does not support those
-            if (picosOfSecond < 0) {
-                epochSeconds -= 1;
-                picosOfSecond += PICOSECONDS_PER_SECOND;
-            }
             try {
+                long epochSeconds = unixTimeNanosInt.divide(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValueExact();
+                long nanosOfSecond = unixTimeNanosInt.remainder(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValue();
+                long picosOfSecond = nanosOfSecond * PICOSECONDS_PER_NANOSECOND;
+                // simulate floorDiv and floorMod as BigInteger does not support those
+                if (picosOfSecond < 0) {
+                    epochSeconds -= 1;
+                    picosOfSecond += PICOSECONDS_PER_SECOND;
+                }
                 return DateTimes.longTimestampWithTimeZone(epochSeconds, picosOfSecond, session.getTimeZoneKey().getZoneId());
             }
             catch (ArithmeticException e) {
