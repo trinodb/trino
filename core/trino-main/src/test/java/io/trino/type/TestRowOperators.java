@@ -830,6 +830,13 @@ public class TestRowOperators
     }
 
     @Test
+    public void testArrayAggOfTDigestField()
+    {
+        assertThat(assertions.query("SELECT value_at_quantile(array_agg(r)[1][1], 0.5) FROM (SELECT ROW(tdigest_agg(DOUBLE '1')) r)"))
+                .matches("VALUES DOUBLE '1'");
+    }
+
+    @Test
     public void testIndeterminate()
     {
         assertThat(assertions.operator(INDETERMINATE, "CAST(null as row(col0 bigint))"))
