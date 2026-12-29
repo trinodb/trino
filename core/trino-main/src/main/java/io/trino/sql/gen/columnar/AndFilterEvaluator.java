@@ -30,8 +30,11 @@ import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.sql.gen.columnar.FilterEvaluator.isReorderingSafe;
 import static io.trino.sql.gen.columnar.LogicalTermEvaluators.createTermEvaluators;
+import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.boundsAwareEvaluators;
+import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.rejectsPage;
 import static java.util.Objects.requireNonNull;
 
 public final class AndFilterEvaluator
@@ -63,12 +66,14 @@ public final class AndFilterEvaluator
     }
 
     private final FilterEvaluator[] subFilterEvaluators;
+    private final PageBoundsFilterEvaluator[] boundsAwareEvaluators;
     private final FilterReorderingProfiler profiler;
 
     private AndFilterEvaluator(FilterEvaluator[] subFilterEvaluators, boolean filterReorderingEnabled)
     {
         checkArgument(subFilterEvaluators.length >= 2, "must have at least 2 subexpressions to AND");
         this.subFilterEvaluators = subFilterEvaluators;
+        this.boundsAwareEvaluators = boundsAwareEvaluators(subFilterEvaluators);
         this.profiler = new FilterReorderingProfiler(subFilterEvaluators.length, filterReorderingEnabled && !hasRowWiseTerm());
     }
 
@@ -81,8 +86,18 @@ public final class AndFilterEvaluator
     @Override
     public SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
     {
-        int inputPositions = activePositions.size();
+        if (activePositions.isEmpty()) {
+            return new SelectionResult(activePositions, 0);
+        }
         long filterTimeNanos = 0;
+        if (boundsAwareEvaluators.length > 0) {
+            long start = System.nanoTime();
+            if (rejectsPage(boundsAwareEvaluators, page)) {
+                return new SelectionResult(positionsRange(0, 0), System.nanoTime() - start);
+            }
+            filterTimeNanos = System.nanoTime() - start;
+        }
+        int inputPositions = activePositions.size();
         for (int filterIndex : profiler.getFilterOrder()) {
             if (activePositions.isEmpty()) {
                 break;

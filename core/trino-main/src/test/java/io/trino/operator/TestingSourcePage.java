@@ -13,11 +13,15 @@
  */
 package io.trino.operator;
 
+import com.google.common.collect.ImmutableMap;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.Domain;
 
 import java.util.Arrays;
+import java.util.Map;
+import java.util.Optional;
 import java.util.function.ObjLongConsumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -33,12 +37,24 @@ public class TestingSourcePage
     private int positionCount;
     private final Block[] blocks;
     private final boolean[] loaded;
+    private final Map<Integer, Domain> valueBounds;
 
     public TestingSourcePage(int positionCount, Block... blocks)
+    {
+        this(positionCount, ImmutableMap.of(), blocks);
+    }
+
+    public static TestingSourcePage withValueBounds(int positionCount, Map<Integer, Domain> valueBounds, Block... blocks)
+    {
+        return new TestingSourcePage(positionCount, valueBounds, blocks);
+    }
+
+    private TestingSourcePage(int positionCount, Map<Integer, Domain> valueBounds, Block... blocks)
     {
         this.positionCount = positionCount;
         this.blocks = requireNonNull(blocks, "blocks is null");
         this.loaded = new boolean[blocks.length];
+        this.valueBounds = ImmutableMap.copyOf(valueBounds);
     }
 
     @Override
@@ -96,6 +112,12 @@ public class TestingSourcePage
     public boolean wasLoaded(int channel)
     {
         return loaded[channel];
+    }
+
+    @Override
+    public Optional<Domain> getValueBounds(int channel)
+    {
+        return Optional.ofNullable(valueBounds.get(channel));
     }
 
     @Override
