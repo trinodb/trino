@@ -284,7 +284,7 @@ public class HashBuilderOperator
             index = pagesIndexFactory.newPagesIndex(lookupSourceFactory.getTypes(), expectedPositions);
         }
 
-        index.addPage(page);
+        index.addPageCompactingSparseBlocks(page);
 
         if (!localUserMemoryContext.trySetBytes(index.getEstimatedSize().toBytes())) {
             index.compact();

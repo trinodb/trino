@@ -1405,8 +1405,10 @@ public class TestHashJoinOperator
                 SINGLE_STREAM_SPILLER_FACTORY,
                 defaultHashArraySizeSupplier(),
                 DEFAULT_GRANULARITY)) {
-            // add page to build index
-            operator.addInput(new Page(new VariableWidthBlock(1, Slices.allocate(100000), new int[] {0, 1}, Optional.empty())));
+            // add pages to build index, each retains less than 4 KB more than its data, so the index does not compact them as they arrive
+            for (int i = 0; i < 100; i++) {
+                operator.addInput(new Page(new VariableWidthBlock(1, Slices.allocate(3000), new int[] {0, 1}, Optional.empty())));
+            }
 
             LocalMemoryContext revocableMemoryContext = operatorContext.localRevocableMemoryContext();
             long beforeBytes = revocableMemoryContext.getBytes();

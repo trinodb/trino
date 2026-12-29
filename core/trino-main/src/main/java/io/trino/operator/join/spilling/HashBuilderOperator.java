@@ -342,7 +342,7 @@ public class HashBuilderOperator
 
     private void updateIndex(Page page)
     {
-        index.addPage(page);
+        index.addPageCompactingSparseBlocks(page);
 
         if (spillEnabled) {
             localRevocableMemoryContext.setBytes(index.getEstimatedSize().toBytes());

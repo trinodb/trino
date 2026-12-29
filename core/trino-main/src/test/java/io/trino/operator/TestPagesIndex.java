@@ -40,6 +40,7 @@ import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.operator.HashArraySizeSupplier.defaultHashArraySizeSupplier;
+import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -111,11 +112,92 @@ public class TestPagesIndex
     }
 
     @Test
+    public void testAddPageCompactingSparseBlocks()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        Page sparsePage = sparsePage(types, 0);
+
+        PagesIndex pagesIndex = newPagesIndex(types, 50, false);
+        pagesIndex.addPageCompactingSparseBlocks(sparsePage);
+
+        for (int channel = 0; channel < types.size(); channel++) {
+            Block sparseBlock = sparsePage.getBlock(channel);
+            Block block = pagesIndex.getChannel(channel).get(0);
+            assertThat(sparseBlock.getRetainedSizeInBytes()).isGreaterThan(10 * COMPACT_BLOCK_MAX_RETAINED_BYTES);
+            assertThat(block.getRetainedSizeInBytes()).isLessThan(COMPACT_BLOCK_MAX_RETAINED_BYTES);
+            assertBlockEquals(types.get(channel), block, sparseBlock);
+        }
+    }
+
+    @Test
+    public void testAddPageCompactingSparseBlocksKeepsCompactBlocks()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        Page compactPage = compactPage(sparsePage(types, 0));
+
+        PagesIndex pagesIndex = newPagesIndex(types, 50, false);
+        pagesIndex.addPageCompactingSparseBlocks(compactPage);
+
+        for (int channel = 0; channel < types.size(); channel++) {
+            assertThat(pagesIndex.getChannel(channel).get(0)).isSameAs(compactPage.getBlock(channel));
+        }
+    }
+
+    @Test
+    public void testAddPageCompactingSparseBlocksKeepsBlocksWithSmallSlack()
+    {
+        List<Type> types = ImmutableList.of(BIGINT);
+        // retains over 4 KB but under 12.5% more than its data
+        Block block = createSequencePage(types, SPARSE_PAGE_RETAINED_POSITIONS).getBlock(0).getRegion(0, 6600);
+        long slackBytes = block.getRetainedSizeInBytes() - block.getSizeInBytes();
+        assertThat(slackBytes).isBetween(4096L, block.getSizeInBytes() / 8);
+
+        PagesIndex pagesIndex = newPagesIndex(types, 50, false);
+        pagesIndex.addPageCompactingSparseBlocks(new Page(block));
+
+        assertThat(pagesIndex.getChannel(0).get(0)).isSameAs(block);
+    }
+
+    @Test
+    public void testAddPageCompactingSparseBlocksCopiesOnlySparseBlocks()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        Page sparsePage = sparsePage(types, 0);
+        Block sparseBlock = sparsePage.getBlock(0);
+        Block compactBlock = compactPage(sparsePage).getBlock(1);
+
+        PagesIndex pagesIndex = newPagesIndex(types, 50, false);
+        pagesIndex.addPageCompactingSparseBlocks(new Page(sparseBlock, compactBlock));
+
+        assertThat(pagesIndex.getChannel(0).get(0)).isNotSameAs(sparseBlock);
+        assertThat(pagesIndex.getChannel(0).get(0).getRetainedSizeInBytes()).isLessThan(COMPACT_BLOCK_MAX_RETAINED_BYTES);
+        assertThat(pagesIndex.getChannel(1).get(0)).isSameAs(compactBlock);
+    }
+
+    @Test
+    public void testAddPageKeepsSparseBlocks()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        Page sparsePage = sparsePage(types, 0);
+
+        PagesIndex pagesIndex = newPagesIndex(types, 50, false);
+        pagesIndex.addPage(sparsePage);
+
+        for (int channel = 0; channel < types.size(); channel++) {
+            assertThat(pagesIndex.getChannel(channel).get(0)).isSameAs(sparsePage.getBlock(channel));
+        }
+    }
+
+    @Test
     public void testCompactSparseDictionaryBlocks()
     {
         List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
         for (boolean uniqueIds : new boolean[] {true, false}) {
             Page dictionaryPage = sparseDictionaryPage(types, uniqueIds);
+
+            PagesIndex pagesIndex = newPagesIndex(types, 50, false);
+            pagesIndex.addPageCompactingSparseBlocks(dictionaryPage);
+            assertCompactBlocks(types, pagesIndex, dictionaryPage);
 
             PagesIndex eagerCompactPagesIndex = newPagesIndex(types, 50, true);
             eagerCompactPagesIndex.addPage(dictionaryPage);
@@ -127,6 +209,30 @@ public class TestPagesIndex
             lazyCompactPagesIndex.compact();
             assertCompactBlocks(types, lazyCompactPagesIndex, dictionaryPage);
         }
+    }
+
+    @Test
+    public void testLookupSourceFromSparseBlocks()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        PagesIndex sparsePagesIndex = newPagesIndex(types, 50, false);
+        PagesIndex compactPagesIndex = newPagesIndex(types, 50, false);
+        for (int i = 0; i < 10; i++) {
+            Page sparsePage = sparsePage(types, i * SPARSE_PAGE_RETAINED_POSITIONS);
+            sparsePagesIndex.addPageCompactingSparseBlocks(sparsePage);
+            compactPagesIndex.addPage(compactPage(sparsePage));
+        }
+        Page dictionaryPage = sparseDictionaryPage(types, false);
+        sparsePagesIndex.addPageCompactingSparseBlocks(dictionaryPage);
+        compactPagesIndex.addPage(compactPage(dictionaryPage));
+
+        // keys of the first, the second and the last sparse page, keys of the dictionary page, and keys that are not in the index
+        Page probe = new Page(createLongsBlock(0, 15, 16, 8192, 8200, 73_728, 73_743, 100_000, 100_007, 100_008, -1));
+        Page sparseMatches = lookup(sparsePagesIndex, types, probe);
+        Page compactMatches = lookup(compactPagesIndex, types, probe);
+
+        assertThat(sparseMatches.getPositionCount()).isEqualTo(10);
+        assertPageEquals(types, sparseMatches, compactMatches);
     }
 
     @Test
@@ -263,6 +369,37 @@ public class TestPagesIndex
         }
     }
 
+    private static Page lookup(PagesIndex pagesIndex, List<Type> types, Page probe)
+    {
+        PageBuilder pageBuilder = new PageBuilder(types);
+        try (LookupSource lookupSource = pagesIndex.createLookupSourceSupplier(
+                TEST_SESSION,
+                ImmutableList.of(0),
+                Optional.empty(),
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                Optional.of(ImmutableList.of(0, 1)),
+                defaultHashArraySizeSupplier()).get()) {
+            for (int position = 0; position < probe.getPositionCount(); position++) {
+                long joinPosition = lookupSource.getJoinPosition(position, probe, probe);
+                while (joinPosition >= 0) {
+                    pageBuilder.declarePosition();
+                    lookupSource.appendTo(joinPosition, pageBuilder, 0);
+                    joinPosition = lookupSource.getNextJoinPosition(joinPosition, position, probe);
+                }
+            }
+        }
+        return pageBuilder.build();
+    }
+
+    // A region of a page keeps the arrays of the whole page reachable
+    private static Page sparsePage(List<Type> types, int initialValue)
+    {
+        int[] initialValues = new int[types.size()];
+        Arrays.fill(initialValues, initialValue);
+        return createSequencePage(types, SPARSE_PAGE_RETAINED_POSITIONS, initialValues).getRegion(0, SPARSE_PAGE_POSITIONS);
+    }
+
     // Dictionary blocks over a few entries of a large dictionary, with an ids array of exactly the position count
     private static Page sparseDictionaryPage(List<Type> types, boolean uniqueIds)
     {
@@ -283,6 +420,22 @@ public class TestPagesIndex
             blocks[channel] = DictionaryBlock.create(ids.length, dictionary.getBlock(channel), ids);
         }
         return new Page(blocks);
+    }
+
+    private static Page compactPage(Page page)
+    {
+        Block[] blocks = new Block[page.getChannelCount()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            blocks[channel] = page.getBlock(channel).copyPositions(positions(page.getPositionCount()), 0, page.getPositionCount());
+        }
+        return new Page(blocks);
+    }
+
+    private static int[] positions(int positionCount)
+    {
+        int[] positions = new int[positionCount];
+        Arrays.setAll(positions, position -> position);
+        return positions;
     }
 
     private static PagesIndex newPagesIndex(List<Type> types, int expectedPositions, boolean eagerCompact)
