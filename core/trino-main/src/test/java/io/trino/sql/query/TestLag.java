@@ -31,6 +31,26 @@ public class TestLag
                     FROM (VALUES (1, 10), (2, 20)) t(k, v)
                     """))
                     .failure().hasMessageMatching("Offset must not be null");
+
+            assertThat(assertions.query(
+                    """
+                    SELECT lag(v, o, -1) IGNORE NULLS OVER (ORDER BY k)
+                    FROM (VALUES (1, 10, 1), (2, 20, 2), (3, 30, CAST(NULL AS BIGINT))) t(k, v, o)
+                    """))
+                    .failure().hasMessageMatching("Offset must not be null");
+        }
+    }
+
+    @Test
+    public void testNegativeOffset()
+    {
+        try (QueryAssertions assertions = new QueryAssertions()) {
+            assertThat(assertions.query(
+                    """
+                    SELECT lag(v, o) IGNORE NULLS OVER (ORDER BY k)
+                    FROM (VALUES (1, 10, 1), (2, 20, 2), (3, 30, -1)) t(k, v, o)
+                    """))
+                    .failure().hasMessageMatching("Offset must be at least 0");
         }
     }
 
@@ -69,6 +89,81 @@ public class TestLag
                     FROM (VALUES (1, 10, 2), (2, 20, 0), (3, null, 2), (4, 40, 2), (5, null, 3), (6, 60, 0), (7, null, 1), (8, 80, 2)) t(k, v, o)
                     """))
                     .matches("VALUES (1, -1), (2, 20), (3, 10), (4, 10), (5, 10), (6, 60), (7, 60), (8, 40)");
+
+            // a single driver processes all partitions with the same function instance
+            Session singleDriver = assertions.sessionBuilder()
+                    .setSystemProperty(TASK_CONCURRENCY, "1")
+                    .build();
+            assertThat(assertions.query(
+                    singleDriver,
+                    """
+                    SELECT
+                        p,
+                        k,
+                        lag(v, o, d) IGNORE NULLS OVER (PARTITION BY p ORDER BY k),
+                        lag(v, o) IGNORE NULLS OVER (PARTITION BY p ORDER BY k),
+                        lag(v, o, d) RESPECT NULLS OVER (PARTITION BY p ORDER BY k)
+                    FROM (VALUES
+                        -- Partition 1: mixed nulls, varying offsets including 0, Long.MAX_VALUE, null/non-null defaults
+                        (1, 1, 10,   BIGINT '1',                   -1),
+                        (1, 2, null, BIGINT '0',                   -2),
+                        (1, 3, 30,   BIGINT '2',                   -3),
+                        (1, 4, null, BIGINT '1',                   -4),
+                        (1, 5, 50,   BIGINT '2',                   -5),
+                        (1, 6, null, BIGINT '9223372036854775807', -6),
+                        (1, 7, 70,   BIGINT '3',                   null),
+                        (1, 8, null, BIGINT '0',                   -8),
+                        -- Partition 2: second varying-offset partition with non-null values to verify reset clears index state
+                        (2, 1, 11,   BIGINT '2',                   -11),
+                        (2, 2, 22,   BIGINT '1',                   -12),
+                        (2, 3, null, BIGINT '2',                   -13),
+                        (2, 4, 44,   BIGINT '1',                   -14),
+                        (2, 5, 55,   BIGINT '3',                   -15),
+                        -- Partition 3: all-null partition with varying offsets
+                        (3, 1, null, BIGINT '1',                   -20),
+                        (3, 2, null, BIGINT '2',                   -21),
+                        (3, 3, null, BIGINT '0',                   -22),
+                        (3, 4, null, BIGINT '9223372036854775807', null),
+                        -- Partition 4: single-row non-null partition
+                        (4, 1, 99,   BIGINT '0',                   -99),
+                        -- Partition 5: single-row null partition with offset 1
+                        (5, 1, null, BIGINT '1',                   -100),
+                        -- Partition 6: constant offset after varying-offset partitions
+                        (6, 1, 100,  BIGINT '2',                   -1),
+                        (6, 2, null, BIGINT '2',                   -1),
+                        (6, 3, 300,  BIGINT '2',                   -1),
+                        (6, 4, null, BIGINT '2',                   -1),
+                        (6, 5, 500,  BIGINT '2',                   -1)
+                    ) AS t(p, k, v, o, d)
+                    """))
+                    .matches(
+                            """
+                            VALUES
+                                (1, 1, -1, null, -1),
+                                (1, 2, null, null, null),
+                                (1, 3, -3, null, 10),
+                                (1, 4, 30, 30, 30),
+                                (1, 5, 10, 10, 30),
+                                (1, 6, -6, null, -6),
+                                (1, 7, 10, 10, null),
+                                (1, 8, null, null, null),
+                                (2, 1, -11, null, -11),
+                                (2, 2, 11, 11, 11),
+                                (2, 3, 11, 11, 11),
+                                (2, 4, 22, 22, null),
+                                (2, 5, 11, 11, 22),
+                                (3, 1, -20, null, -20),
+                                (3, 2, -21, null, -21),
+                                (3, 3, null, null, null),
+                                (3, 4, null, null, null),
+                                (4, 1, 99, 99, 99),
+                                (5, 1, -100, null, -100),
+                                (6, 1, -1, null, -1),
+                                (6, 2, -1, null, -1),
+                                (6, 3, -1, null, 100),
+                                (6, 4, 100, 100, null),
+                                (6, 5, 100, 100, 300)
+                            """);
         }
     }
 }
