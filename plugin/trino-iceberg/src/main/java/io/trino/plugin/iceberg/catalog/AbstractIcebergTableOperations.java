@@ -24,6 +24,7 @@ import io.trino.metastore.HiveType;
 import io.trino.metastore.StorageFormat;
 import io.trino.plugin.iceberg.CreateTableException;
 import io.trino.plugin.iceberg.IcebergExceptions;
+import io.trino.plugin.iceberg.ReplaceTableConflictException;
 import io.trino.plugin.iceberg.UnknownTableTypeException;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
 import io.trino.plugin.iceberg.util.HiveSchemaUtil;
@@ -105,6 +106,9 @@ public abstract class AbstractIcebergTableOperations
     private List<EncryptedKey> encryptionKeys = List.of();
     private EncryptionManager encryptionManager = PlaintextEncryptionManager.instance();
     private FileIO effectiveFileIo;
+    // The metadata a replacement was built from; null unless these operations commit a replacement
+    @Nullable
+    private String replacedMetadataLocation;
 
     protected AbstractIcebergTableOperations(
             FileIO fileIo,
@@ -134,6 +138,14 @@ public abstract class AbstractIcebergTableOperations
         shouldRefresh = false;
         version = OptionalInt.of(parseVersion(Location.of(currentMetadataLocation).fileName()));
         updateEncryptionManager(tableMetadata);
+    }
+
+    @Override
+    public void initializeForReplacement(TableMetadata tableMetadata)
+    {
+        initializeFromMetadata(tableMetadata);
+        // refresh() fixes broken locations, so compare against the fixed form
+        replacedMetadataLocation = fixBrokenMetadataLocation(tableMetadata.metadataFileLocation());
     }
 
     @Override
@@ -171,6 +183,12 @@ public abstract class AbstractIcebergTableOperations
             throw new CommitFailedException("Cannot commit: stale table metadata for %s", getSchemaTableName());
         }
 
+        // Iceberg refreshes the base before each replace commit attempt, but the replacement still holds the
+        // snapshots and references of the metadata it was built from, so committing it would drop newer ones
+        if (replacedMetadataLocation != null && (base == null || !replacedMetadataLocation.equals(base.metadataFileLocation()))) {
+            throw new ReplaceTableConflictException(getSchemaTableName());
+        }
+
         // if the metadata is not changed, return early
         if (Objects.equals(base, metadata)) {
             return;
@@ -197,6 +215,8 @@ public abstract class AbstractIcebergTableOperations
             deleteRemovedMetadataFiles(io(), base, metadata);
         }
 
+        // later commits build on the replacement
+        replacedMetadataLocation = null;
         shouldRefresh = true;
     }
 
@@ -370,7 +390,7 @@ public abstract class AbstractIcebergTableOperations
             return;
         }
 
-        // a table that is replaced doesn't need its metadata reloaded
+        // operations for a new table never reload metadata from the catalog
         if (newLocation == null) {
             shouldRefresh = false;
             return;
