@@ -16,6 +16,7 @@ package io.trino.tests;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
+import io.trino.execution.QueryStats;
 import io.trino.operator.OperatorStats;
 import io.trino.plugin.exchange.filesystem.FileSystemExchangePlugin;
 import io.trino.spi.metrics.Count;
@@ -32,6 +33,7 @@ import java.util.Objects;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
+import static io.trino.SystemSessionProperties.EXCHANGE_ADAPTIVE_COMPRESSION_ENABLED;
 import static io.trino.SystemSessionProperties.EXCHANGE_COMPRESSION_CODEC;
 import static io.trino.SystemSessionProperties.EXCHANGE_PACKED_BLOCK_ENCODINGS_ENABLED;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
@@ -129,6 +131,42 @@ public class TestPackedExchangeQueries
     }
 
     @Test
+    public void testAdaptiveCompression()
+    {
+        // text compresses on its way to the coordinator, and hashes, which do not compress, are sent as they are, mostly
+        // without trying the compressor
+        for (String compressionCodec : ImmutableList.of("LZ4", "ZSTD")) {
+            Session session = Session.builder(packedExchangeSession(false, compressionCodec))
+                    .setSystemProperty(EXCHANGE_ADAPTIVE_COMPRESSION_ENABLED, "true")
+                    .build();
+            assertQueryStats(
+                    session,
+                    "SELECT comment FROM orders",
+                    stats -> {
+                        assertThat(serializerMetric(stats, "exchangeSerializerOutputBytes")).isLessThan(serializerMetric(stats, "exchangeSerializerInputBytes") * 4 / 5);
+                        assertThat(serializerMetric(stats, "exchangeSerializerSkippedBlocks")).isZero();
+                    },
+                    result -> assertThat(result.getRowCount()).isEqualTo(15_000));
+            assertQueryStats(
+                    session,
+                    "SELECT sha256(to_utf8(comment)) FROM lineitem",
+                    stats -> {
+                        long inputBytes = serializerMetric(stats, "exchangeSerializerInputBytes");
+                        assertThat(inputBytes).isPositive();
+                        assertThat(serializerMetric(stats, "exchangeSerializerOutputBytes")).isGreaterThanOrEqualTo(inputBytes);
+                        assertThat(serializerMetric(stats, "exchangeSerializerSkippedBlocks")).isPositive();
+                    },
+                    result -> assertThat(result.getRowCount()).isEqualTo(60_175));
+            // with packed block encodings
+            assertQuery(
+                    Session.builder(packedExchangeSession(true, compressionCodec))
+                            .setSystemProperty(EXCHANGE_ADAPTIVE_COMPRESSION_ENABLED, "true")
+                            .build(),
+                    "SELECT orderkey, custkey, orderstatus, totalprice, orderdate, comment FROM orders");
+        }
+    }
+
+    @Test
     public void testTypesThroughExchanges()
     {
         assertSameResults(
@@ -186,6 +224,16 @@ public class TestPackedExchangeQueries
             MaterializedResult actual = computeActual(packedExchangeSession(true, compressionCodec), sql);
             assertEqualsIgnoreOrder(actual.getMaterializedRows(), expected.getMaterializedRows(), "Rows for query [%s] with %s".formatted(sql, compressionCodec));
         }
+    }
+
+    private static long serializerMetric(QueryStats stats, String metric)
+    {
+        return stats.getOperatorSummaries().stream()
+                .filter(operator -> operator.getOperatorType().equals("TaskOutputOperator"))
+                .map(operator -> operator.getMetrics().getMetrics().get(metric))
+                .filter(Objects::nonNull)
+                .mapToLong(count -> ((Count<?>) count).getTotal())
+                .sum();
     }
 
     private Session packedExchangeSession(boolean enabled, String compressionCodec)

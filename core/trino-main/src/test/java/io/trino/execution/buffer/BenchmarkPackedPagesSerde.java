@@ -58,6 +58,7 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.concurrent.TimeUnit.MICROSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -73,23 +74,28 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 public class BenchmarkPackedPagesSerde
 {
     private static final int ROWS = 4096;
-    // pages serialized before measuring, so the compression backoff of the packed encodings reaches its steady state
+    // pages serialized before measuring, so the compression backoff of the packed encodings and of adaptive compression
+    // reaches its steady state
     private static final int WARMUP_PAGES = 200;
 
     public enum Serde
     {
-        STOCK_NONE(NONE, false),
-        STOCK_LZ4(LZ4, false),
-        STOCK_ZSTD(ZSTD, false),
-        PACKED_NONE(NONE, true),
-        PACKED_LZ4(LZ4, true),
-        PACKED_ZSTD(ZSTD, true);
+        STOCK_NONE(NONE, false, false),
+        STOCK_LZ4(LZ4, false, false),
+        STOCK_LZ4_ADAPTIVE(LZ4, false, true),
+        STOCK_ZSTD(ZSTD, false, false),
+        STOCK_ZSTD_ADAPTIVE(ZSTD, false, true),
+        PACKED_NONE(NONE, true, false),
+        PACKED_LZ4(LZ4, true, false),
+        PACKED_LZ4_ADAPTIVE(LZ4, true, true),
+        PACKED_ZSTD(ZSTD, true, false),
+        PACKED_ZSTD_ADAPTIVE(ZSTD, true, true);
 
         private final PagesSerdeFactory factory;
 
-        Serde(CompressionCodec compressionCodec, boolean packedBlockEncodings)
+        Serde(CompressionCodec compressionCodec, boolean packedBlockEncodings, boolean adaptiveCompression)
         {
-            factory = new PagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, compressionCodec, packedBlockEncodings);
+            factory = new PagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, compressionCodec, packedBlockEncodings, adaptiveCompression);
         }
     }
 
@@ -102,6 +108,8 @@ public class BenchmarkPackedPagesSerde
         WIDE_TEXT_COMPRESSIBLE,
         NULLABLE_INTS_LONGS,
         INCOMPRESSIBLE_VARCHAR,
+        RANDOM_VARBINARY,
+        MIXED_RANDOM_AND_TEXT,
         DOUBLE_LOW_CARDINALITY,
         DOUBLE_PRICES,
         SPARSE_NULL_BIGINT_SMALL,
@@ -287,6 +295,22 @@ public class BenchmarkPackedPagesSerde
                 }
                 yield new ShapedPage(ImmutableList.of(VARCHAR, VARCHAR), new Page(rows, blocks));
             }
+            case RANDOM_VARBINARY -> {
+                // hashes or encrypted values, which no codec compresses
+                VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, rows, rows * 64);
+                byte[] value = new byte[64];
+                for (int row = 0; row < rows; row++) {
+                    random.nextBytes(value);
+                    VARBINARY.writeSlice(builder, Slices.wrappedBuffer(value));
+                }
+                yield new ShapedPage(ImmutableList.of(VARBINARY), new Page(builder.build()));
+            }
+            case MIXED_RANDOM_AND_TEXT -> {
+                // random values fill the first block of the page, and compressible text the next ones
+                Block randomValues = createPage(Shape.RANDOM_VARBINARY, rows, seed).page().getBlock(0);
+                Block text = createPage(Shape.WIDE_TEXT_COMPRESSIBLE, rows, seed).page().getBlock(0);
+                yield new ShapedPage(ImmutableList.of(VARBINARY, VARCHAR), new Page(rows, randomValues, text));
+            }
             case DOUBLE_LOW_CARDINALITY -> {
                 // like the TPC-H discount: 0.00 to 0.10
                 long[] values = new long[rows];
@@ -389,7 +413,7 @@ public class BenchmarkPackedPagesSerde
     {
         StringBuilder sizes = new StringBuilder("%-32s %10s".formatted("shape", "logical"));
         for (Serde serde : Serde.values()) {
-            sizes.append(" %12s".formatted(serde));
+            sizes.append(" %20s".formatted(serde));
         }
         sizes.append("\n");
         for (Shape shape : Shape.values()) {
@@ -400,7 +424,7 @@ public class BenchmarkPackedPagesSerde
                 for (int warmupPage = 0; warmupPage < WARMUP_PAGES; warmupPage++) {
                     serializer.serialize(page);
                 }
-                sizes.append(" %12d".formatted(serializer.serialize(page).length()));
+                sizes.append(" %20d".formatted(serializer.serialize(page).length()));
             }
             sizes.append("\n");
         }

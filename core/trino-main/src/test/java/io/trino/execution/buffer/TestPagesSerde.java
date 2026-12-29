@@ -32,6 +32,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.Type;
@@ -51,6 +52,7 @@ import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
+import java.lang.foreign.MemorySegment;
 import java.security.GeneralSecurityException;
 import java.util.Iterator;
 import java.util.List;
@@ -74,6 +76,7 @@ import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.CompressionCodec.ZSTD;
 import static io.trino.execution.buffer.PageSplitterUtil.estimateSerializedSizeInBytes;
 import static io.trino.execution.buffer.PagesSerdeFactory.SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
+import static io.trino.execution.buffer.PagesSerdeFactory.createCompressor;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_ASSOCIATED_DATA_SIZE;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NAME;
 import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_CIPHER_NONCE_SIZE;
@@ -91,6 +94,8 @@ import static io.trino.operator.PageAssertions.assertPageEquals;
 import static io.trino.spi.StandardErrorCode.CORRUPT_PAGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.PlanTester.TESTING_BLOCK_ENCODING_MANAGER;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
@@ -201,7 +206,7 @@ public class TestPagesSerde
         Optional<SecretKey> encryptionKey = encryptionEnabled ? Optional.of(createRandomAesEncryptionKey()) : Optional.empty();
         for (CompressionCodec compressionCodec : CompressionCodec.values()) {
             for (boolean packedBlockEncodings : ImmutableList.of(false, true)) {
-                PagesSerdeFactory pagesSerdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, packedBlockEncodings, blockSizeInBytes);
+                PagesSerdeFactory pagesSerdeFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, packedBlockEncodings, false, blockSizeInBytes);
                 PageSerializer serializer = pagesSerdeFactory.createSerializer(encryptionKey);
                 PageDeserializer deserializer = pagesSerdeFactory.createDeserializer(encryptionKey);
 
@@ -281,9 +286,158 @@ public class TestPagesSerde
     {
         int blockSizeInBytes = 64 * 1024;
         Compressor compressor = new Lz4JavaCompressor();
-        PageSerializer serializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(compressor), Optional.empty(), blockSizeInBytes);
+        PageSerializer serializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(compressor), false, Optional.empty(), blockSizeInBytes);
         // with no page in progress, the compressor is counted at the size it needs for a full block
         assertThat(serializer.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(compressor.getRetainedSizeInBytes(blockSizeInBytes));
+    }
+
+    @Test
+    public void testAdaptiveCompressionOfCompressibleData()
+    {
+        // a stream that compresses tries every block
+        for (CompressionCodec compressionCodec : ImmutableList.of(LZ4, ZSTD)) {
+            CountingCompressor compressor = new CountingCompressor(createCompressor(compressionCodec).orElseThrow());
+            PageSerializer serializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(compressor), true, Optional.empty(), SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
+            long uncompressedSize = 0;
+            for (int i = 0; i < 4; i++) {
+                // three full blocks and a smaller last one
+                uncompressedSize += getSerializedPageUncompressedSizeInBytes(serializer.serialize(new Page(createLongRepeatBlock(i, 100_000))));
+            }
+            assertThat(compressor.inputBytes()).isEqualTo(uncompressedSize);
+        }
+    }
+
+    @Test
+    public void testAdaptiveCompressionBacksOffFromIncompressibleData()
+    {
+        int blockSizeInBytes = SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
+        for (CompressionCodec compressionCodec : ImmutableList.of(LZ4, ZSTD)) {
+            CountingCompressor compressor = new CountingCompressor(createCompressor(compressionCodec).orElseThrow());
+            PageSerializer serializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(compressor), true, Optional.empty(), blockSizeInBytes);
+            PageDeserializer deserializer = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, blockSizeInBytes).createDeserializer(Optional.empty());
+
+            // random bytes do not compress, so after the first page, the blocks of each position are tried less and less often
+            Random random = new Random(42);
+            long uncompressedSize = 0;
+            for (int i = 0; i < 128; i++) {
+                Page page = randomBytesPage(random, 1024, 1024);
+                Slice serialized = serializer.serialize(page);
+                assertPageEquals(ImmutableList.of(VARBINARY), deserializer.deserialize(serialized), page);
+                uncompressedSize += getSerializedPageUncompressedSizeInBytes(serialized);
+            }
+            assertThat(compressor.inputBytes()).isLessThan(uncompressedSize / 10);
+
+            // each position is still tried at least once in 61 pages, so it compresses again once the data does
+            List<Type> types = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
+            Iterator<LineItem> iterator = new LineItemGenerator(1, 1, 1).iterator();
+            Slice serialized = null;
+            for (int i = 0; i < 61; i++) {
+                // a single block
+                Page page = generatePage(types, 2_000, iterator);
+                serialized = serializer.serialize(page);
+                assertPageEquals(types, deserializer.deserialize(serialized), page);
+            }
+            assertThat(serialized.length()).isLessThan(getSerializedPageUncompressedSizeInBytes(serialized) * 4 / 5);
+        }
+    }
+
+    @Test
+    public void testAdaptiveCompressionOfPagesWithIncompressibleColumns()
+    {
+        // random bytes fill the first blocks of each page, then text, then random integers in the last block; each block
+        // position backs off on its own, so the text compresses as without adaptive compression, and the random bytes
+        // are not compressed on every page
+        int blockSizeInBytes = SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
+        List<Type> types = ImmutableList.of(VARBINARY, VARCHAR, INTEGER);
+        for (CompressionCodec compressionCodec : ImmutableList.of(LZ4, ZSTD)) {
+            CountingCompressor adaptiveCompressor = new CountingCompressor(createCompressor(compressionCodec).orElseThrow());
+            PageSerializer adaptiveSerializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(adaptiveCompressor), true, Optional.empty(), blockSizeInBytes);
+            CountingCompressor compressor = new CountingCompressor(createCompressor(compressionCodec).orElseThrow());
+            PageSerializer serializer = new CompressingEncryptingPageSerializer(blockEncodingSerde, Optional.of(compressor), false, Optional.empty(), blockSizeInBytes);
+            PageDeserializer deserializer = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, blockSizeInBytes).createDeserializer(Optional.empty());
+            Iterator<LineItem> iterator = new LineItemGenerator(1, 1, 1).iterator();
+            Random random = new Random(42);
+            for (int i = 0; i < 20; i++) {
+                int positionCount = 16_000;
+                Page page = new Page(
+                        randomBytesPage(random, positionCount, 64).getBlock(0),
+                        generatePage(ImmutableList.of(VARCHAR), positionCount, iterator).getBlock(0),
+                        new IntArrayBlock(positionCount, Optional.empty(), random.ints(positionCount).toArray()));
+                Slice adaptivePage = adaptiveSerializer.serialize(page);
+                assertPageEquals(types, deserializer.deserialize(adaptivePage), page);
+                assertThat(adaptivePage.length()).isLessThan(serializer.serialize(page).length() * 21 / 20);
+            }
+            assertThat(adaptiveCompressor.inputBytes()).isLessThan(compressor.inputBytes() / 2);
+        }
+    }
+
+    @Test
+    public void testAdaptiveCompressionKeepsPageFormat()
+    {
+        // adaptive compression writes the same format, and the same pages for data that compresses
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, DOUBLE);
+        Page page = generatePage(types, 12_000, new LineItemGenerator(1, 1, 1).iterator());
+        for (CompressionCodec compressionCodec : CompressionCodec.values()) {
+            for (Optional<SecretKey> encryptionKey : ImmutableList.of(Optional.<SecretKey>empty(), Optional.of(createRandomAesEncryptionKey()))) {
+                for (boolean packedBlockEncodings : ImmutableList.of(false, true)) {
+                    PagesSerdeFactory adaptiveFactory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, packedBlockEncodings, true);
+                    PagesSerdeFactory factory = new PagesSerdeFactory(blockEncodingSerde, compressionCodec, packedBlockEncodings, false);
+                    Slice adaptivePage = adaptiveFactory.createSerializer(encryptionKey).serialize(page);
+                    Slice serialized = factory.createSerializer(encryptionKey).serialize(page);
+                    assertThat(adaptivePage.length()).isEqualTo(serialized.length());
+                    assertPageEquals(types, factory.createDeserializer(encryptionKey).deserialize(adaptivePage), page);
+                    assertPageEquals(types, adaptiveFactory.createDeserializer(encryptionKey).deserialize(serialized), page);
+                }
+            }
+        }
+    }
+
+    private static Page randomBytesPage(Random random, int positionCount, int valueLength)
+    {
+        BlockBuilder blockBuilder = VARBINARY.createBlockBuilder(null, positionCount, valueLength);
+        byte[] value = new byte[valueLength];
+        for (int position = 0; position < positionCount; position++) {
+            random.nextBytes(value);
+            VARBINARY.writeSlice(blockBuilder, Slices.wrappedBuffer(value));
+        }
+        return new Page(blockBuilder.build());
+    }
+
+    private static class CountingCompressor
+            implements Compressor
+    {
+        private final Compressor delegate;
+        private long inputBytes;
+
+        public CountingCompressor(Compressor delegate)
+        {
+            this.delegate = delegate;
+        }
+
+        public long inputBytes()
+        {
+            return inputBytes;
+        }
+
+        @Override
+        public int maxCompressedLength(int uncompressedSize)
+        {
+            return delegate.maxCompressedLength(uncompressedSize);
+        }
+
+        @Override
+        public int compress(byte[] input, int inputOffset, int inputLength, byte[] output, int outputOffset, int maxOutputLength)
+        {
+            inputBytes += inputLength;
+            return delegate.compress(input, inputOffset, inputLength, output, outputOffset, maxOutputLength);
+        }
+
+        @Override
+        public int compress(MemorySegment input, MemorySegment output)
+        {
+            inputBytes += input.byteSize();
+            return delegate.compress(input, output);
+        }
     }
 
     @Test

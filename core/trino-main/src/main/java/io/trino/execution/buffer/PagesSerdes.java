@@ -17,6 +17,7 @@ import io.trino.Session;
 import io.trino.spi.block.BlockEncodingSerde;
 
 import static io.trino.SystemSessionProperties.getExchangeCompressionCodec;
+import static io.trino.SystemSessionProperties.isExchangeAdaptiveCompressionEnabled;
 import static io.trino.SystemSessionProperties.isExchangePackedBlockEncodingsEnabled;
 
 public final class PagesSerdes
@@ -25,7 +26,7 @@ public final class PagesSerdes
 
     public static PagesSerdeFactory createExchangePagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, Session session)
     {
-        return new PagesSerdeFactory(blockEncodingSerde, getExchangeCompressionCodec(session), isExchangePackedBlockEncodingsEnabled(session));
+        return new PagesSerdeFactory(blockEncodingSerde, getExchangeCompressionCodec(session), isExchangePackedBlockEncodingsEnabled(session), isExchangeAdaptiveCompressionEnabled(session));
     }
 
     public static PagesSerdeFactory createSpillingPagesSerdeFactory(BlockEncodingSerde blockEncodingSerde, CompressionCodec compressionCodec)
