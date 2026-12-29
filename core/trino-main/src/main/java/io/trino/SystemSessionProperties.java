@@ -41,7 +41,6 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.execution.QueryManagerConfig.FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT_LIMIT;
@@ -55,7 +54,6 @@ import static io.trino.spi.session.PropertyMetadata.enumProperty;
 import static io.trino.spi.session.PropertyMetadata.integerProperty;
 import static io.trino.spi.session.PropertyMetadata.longProperty;
 import static io.trino.spi.session.PropertyMetadata.stringProperty;
-import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.type.CharVarcharCoercion.LEGACY;
@@ -289,15 +287,12 @@ public final class SystemSessionProperties
                         "Maximum estimated size of a table that can be broadcast when using automatic join type selection",
                         optimizerConfig.getJoinMaxBroadcastTableSize(),
                         false),
-                new PropertyMetadata<>(
+                doubleProperty(
                         JOIN_MULTI_CLAUSE_INDEPENDENCE_FACTOR,
                         "Scales the strength of independence assumption for selectivity estimates of multi-clause joins",
-                        DOUBLE,
-                        Double.class,
                         optimizerConfig.getJoinMultiClauseIndependenceFactor().toDouble(),
-                        false,
                         value -> validateDoubleRange(value, JOIN_MULTI_CLAUSE_INDEPENDENCE_FACTOR, 0.0, 1.0),
-                        value -> value),
+                        false),
                 booleanProperty(
                         DETERMINE_PARTITION_COUNT_FOR_WRITE_ENABLED,
                         "Determine the number of partitions based on amount of data read and processed by the query for write queries",
@@ -493,24 +488,19 @@ public final class SystemSessionProperties
                         JoinReorderingStrategy.class,
                         optimizerConfig.getJoinReorderingStrategy(),
                         false),
-                new PropertyMetadata<>(
+                integerProperty(
                         MAX_REORDERED_JOINS,
                         "The maximum number of joins to reorder as one group in cost-based join reordering",
-                        INTEGER,
-                        Integer.class,
                         optimizerConfig.getMaxReorderedJoins(),
-                        false,
                         value -> {
-                            int intValue = (int) value;
-                            if (intValue < 2) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be greater than or equal to 2: %s", MAX_REORDERED_JOINS, intValue));
+                            if (value < 2) {
+                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be greater than or equal to 2: %s", MAX_REORDERED_JOINS, value));
                             }
-                            if (intValue > 62) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be less than or equal to 62: %s", MAX_REORDERED_JOINS, intValue));
+                            if (value > 62) {
+                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be less than or equal to 62: %s", MAX_REORDERED_JOINS, value));
                             }
-                            return intValue;
                         },
-                        value -> value),
+                        false),
                 booleanProperty(
                         COLOCATED_JOIN,
                         "Use a colocated join when possible",
@@ -609,20 +599,16 @@ public final class SystemSessionProperties
                         true,
                         true),
                 booleanProperty(
-                        // Useful to make EXPLAIN or SHOW STATS provide stats for a query involving TopN
                         USE_PARTIAL_DISTINCT_LIMIT,
                         "Use partial Distinct Limit",
                         true,
                         true),
-                new PropertyMetadata<>(
+                integerProperty(
                         MAX_RECURSION_DEPTH,
                         "Maximum recursion depth for recursive common table expression",
-                        INTEGER,
-                        Integer.class,
                         featuresConfig.getMaxRecursionDepth(),
-                        false,
                         value -> validateIntegerValue(value, MAX_RECURSION_DEPTH, 1, false),
-                        object -> object),
+                        false),
                 enumProperty(
                         MARK_DISTINCT_STRATEGY,
                         "Deprecated. Strategy to use for distinct aggregations.",
@@ -672,7 +658,7 @@ public final class SystemSessionProperties
                         Integer.class,
                         null,
                         false,
-                        value -> min(taskManagerConfig.getMaxDriversPerTask(), validateNullablePositiveIntegerValue(value, MAX_DRIVERS_PER_TASK)),
+                        value -> min(taskManagerConfig.getMaxDriversPerTask(), validateIntegerValue(value, MAX_DRIVERS_PER_TASK, 1, true)),
                         object -> object),
                 booleanProperty(
                         IGNORE_STATS_CALCULATOR_FAILURES,
@@ -684,15 +670,12 @@ public final class SystemSessionProperties
                         "use a default filter factor for unknown filters in a filter node",
                         optimizerConfig.isDefaultFilterFactorEnabled(),
                         false),
-                new PropertyMetadata<>(
+                doubleProperty(
                         FILTER_CONJUNCTION_INDEPENDENCE_FACTOR,
                         "Scales the strength of independence assumption for selectivity estimates of the conjunction of multiple filters",
-                        DOUBLE,
-                        Double.class,
                         optimizerConfig.getFilterConjunctionIndependenceFactor().toDouble(),
-                        false,
                         value -> validateDoubleRange(value, FILTER_CONJUNCTION_INDEPENDENCE_FACTOR, 0.0, 1.0),
-                        value -> value),
+                        false),
                 booleanProperty(
                         NON_ESTIMATABLE_PREDICATE_APPROXIMATION_ENABLED,
                         "Approximate the cost of filters which cannot be accurately estimated even with complete statistics",
@@ -802,15 +785,12 @@ public final class SystemSessionProperties
                         "Use legacy window filter pushdown optimizer",
                         optimizerConfig.isUseLegacyWindowFilterPushdown(),
                         false),
-                new PropertyMetadata<>(
+                integerProperty(
                         MAX_UNACKNOWLEDGED_SPLITS_PER_TASK,
                         "Maximum number of leaf splits awaiting delivery to a given task",
-                        INTEGER,
-                        Integer.class,
                         nodeSchedulerConfig.getMaxUnacknowledgedSplitsPerTask(),
-                        false,
                         value -> validateIntegerValue(value, MAX_UNACKNOWLEDGED_SPLITS_PER_TASK, 1, false),
-                        object -> object),
+                        false),
                 booleanProperty(
                         MERGE_PROJECT_WITH_VALUES,
                         "Inline project expressions into values",
@@ -871,13 +851,7 @@ public final class SystemSessionProperties
                         TASK_RETRY_ATTEMPTS_PER_TASK,
                         "Maximum number of task retry attempts per single task",
                         queryManagerConfig.getTaskRetryAttemptsPerTask(),
-                        value -> {
-                            if (value < 0 || value > MAX_TASK_RETRY_ATTEMPTS) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 0 and not greater than %s", TASK_RETRY_ATTEMPTS_PER_TASK, MAX_TASK_RETRY_ATTEMPTS));
-                            }
-                        },
+                        value -> validateIntegerValue(value, TASK_RETRY_ATTEMPTS_PER_TASK, 0, MAX_TASK_RETRY_ATTEMPTS, false),
                         false),
                 integerProperty(
                         MAX_TASKS_WAITING_FOR_EXECUTION_PER_QUERY,
@@ -901,7 +875,7 @@ public final class SystemSessionProperties
                         false),
                 doubleProperty(
                         RETRY_DELAY_SCALE_FACTOR,
-                        "Maximum delay before initiating a retry attempt. Delay increases exponentially for each subsequent attempt starting from 'retry_initial_delay'",
+                        "Factor by which retry delay is scaled on subsequent failures",
                         queryManagerConfig.getRetryDelayScaleFactor(),
                         value -> validateDoubleMinimum(value, RETRY_DELAY_SCALE_FACTOR, 1.0),
                         false),
@@ -1487,9 +1461,7 @@ public final class SystemSessionProperties
 
     public static DataSize getAggregationOperatorUnspillMemoryLimit(Session session)
     {
-        DataSize memoryLimitForMerge = session.getSystemProperty(AGGREGATION_OPERATOR_UNSPILL_MEMORY_LIMIT, DataSize.class);
-        checkArgument(memoryLimitForMerge.toBytes() >= 0, "%s must be positive", AGGREGATION_OPERATOR_UNSPILL_MEMORY_LIMIT);
-        return memoryLimitForMerge;
+        return session.getSystemProperty(AGGREGATION_OPERATOR_UNSPILL_MEMORY_LIMIT, DataSize.class);
     }
 
     public static Duration getOptimizerTimeout(Session session)
@@ -1634,11 +1606,6 @@ public final class SystemSessionProperties
         }
     }
 
-    private static Integer validateNullablePositiveIntegerValue(Object value, String property)
-    {
-        return validateIntegerValue(value, property, 1, true);
-    }
-
     private static Integer validateIntegerValue(Object value, String property, int lowerBoundIncluded, boolean allowNull)
     {
         return validateIntegerValue(value, property, lowerBoundIncluded, Integer.MAX_VALUE, allowNull);
@@ -1672,15 +1639,13 @@ public final class SystemSessionProperties
         }
     }
 
-    private static double validateDoubleRange(Object value, String property, double lowerBoundIncluded, double upperBoundIncluded)
+    private static void validateDoubleRange(double value, String property, double lowerBoundIncluded, double upperBoundIncluded)
     {
-        double doubleValue = (double) value;
-        if (!Double.isFinite(doubleValue) || doubleValue < lowerBoundIncluded || doubleValue > upperBoundIncluded) {
+        if (!Double.isFinite(value) || value < lowerBoundIncluded || value > upperBoundIncluded) {
             throw new TrinoException(
                     INVALID_SESSION_PROPERTY,
-                    format("%s must be in the range [%s, %s]: %s", property, lowerBoundIncluded, upperBoundIncluded, doubleValue));
+                    format("%s must be in the range [%s, %s]: %s", property, lowerBoundIncluded, upperBoundIncluded, value));
         }
-        return doubleValue;
     }
 
     private static void validateDoubleMinimum(double value, String property, double lowerBoundIncluded)
