@@ -14,6 +14,7 @@
 package io.trino.operator.join.nonspilling;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Lists;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
@@ -61,6 +62,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.stream.IntStream;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
@@ -110,6 +112,17 @@ public class BenchmarkHashBuildAndJoinOperators
 
         @Param({"10", "100", "10000", "100000", "1000000", "8000000"})
         protected int buildRowsNumber = 8_000_000;
+
+        // A "compact" page holds only its rows. A "region" or "dictionary" page holds the same rows the way a filter leaves them,
+        // as a view of a larger source page that it retains. A "sharedDictionary" page is a dictionary view of a source page that
+        // it shares with other pages, the way a reader of dictionary encoded data leaves them.
+        // Run those with -p buildPagesLayout=region,dictionary,sharedDictionary
+        @Param("compact")
+        protected String buildPagesLayout = "compact";
+
+        // The percentage of the rows of its source page that a "region", "dictionary" or "sharedDictionary" page keeps
+        @Param("50")
+        protected int keptRowsPercent = 50;
 
         protected ExecutorService executor;
         protected ScheduledExecutorService scheduledExecutor;
@@ -171,7 +184,80 @@ public class BenchmarkHashBuildAndJoinOperators
             }
 
             types = buildPagesBuilder.getTypes();
-            buildPages = buildPagesBuilder.build();
+            List<Page> pages = buildPagesBuilder.build();
+            if (buildPagesLayout.equals("sharedDictionary")) {
+                buildPages = shareSourcePages(pages);
+            }
+            else {
+                buildPages = pages.stream()
+                        .map(this::applyLayout)
+                        .collect(toImmutableList());
+            }
+        }
+
+        private Page applyLayout(Page page)
+        {
+            if (buildPagesLayout.equals("compact")) {
+                return page;
+            }
+
+            int rowCount = page.getPositionCount();
+            int sourceRowCount = rowCount * 100 / keptRowsPercent;
+            // the source row that holds each row of the page
+            int[] keptRows = new int[rowCount];
+            for (int row = 0; row < rowCount; row++) {
+                keptRows[row] = switch (buildPagesLayout) {
+                    // the filter keeps a run of rows
+                    case "region" -> row;
+                    // the filter keeps rows spread evenly over the source page
+                    case "dictionary" -> (int) ((long) row * sourceRowCount / rowCount);
+                    default -> throw new UnsupportedOperationException(format("Unknown buildPagesLayout value [%s]", buildPagesLayout));
+                };
+            }
+            // each source row that the filter drops repeats the kept row before it
+            int[] sourceRows = new int[sourceRowCount];
+            for (int row = 0; row < rowCount; row++) {
+                int nextKeptRow = (row + 1 < rowCount) ? keptRows[row + 1] : sourceRowCount;
+                Arrays.fill(sourceRows, keptRows[row], nextKeptRow, row);
+            }
+
+            Page sourcePage = page.copyPositions(sourceRows, 0, sourceRowCount);
+            if (buildPagesLayout.equals("region")) {
+                return sourcePage.getRegion(0, rowCount);
+            }
+            return sourcePage.getPositions(keptRows, 0, rowCount);
+        }
+
+        private List<Page> shareSourcePages(List<Page> pages)
+        {
+            checkArgument(100 % keptRowsPercent == 0, "keptRowsPercent must divide 100 for the sharedDictionary layout: %s", keptRowsPercent);
+            // each page keeps keptRowsPercent of a source page that holds the rows of all the pages that share it
+            int pagesPerSourcePage = 100 / keptRowsPercent;
+
+            ImmutableList.Builder<Page> result = ImmutableList.builder();
+            for (List<Page> pagesOfSourcePage : Lists.partition(pages, pagesPerSourcePage)) {
+                int sourceRowCount = pagesOfSourcePage.stream()
+                        .mapToInt(Page::getPositionCount)
+                        .sum();
+                PageBuilder sourcePageBuilder = new PageBuilder(sourceRowCount, types);
+                for (Page page : pagesOfSourcePage) {
+                    for (int row = 0; row < page.getPositionCount(); row++) {
+                        appendRow(sourcePageBuilder, types, page, row);
+                    }
+                }
+                Page sourcePage = sourcePageBuilder.build();
+                // drop the unused capacity of the builders, so that the source page retains only its rows
+                sourcePage.compact();
+
+                int firstKeptRow = 0;
+                for (Page page : pagesOfSourcePage) {
+                    int rowCount = page.getPositionCount();
+                    int[] keptRows = IntStream.range(firstKeptRow, firstKeptRow + rowCount).toArray();
+                    result.add(sourcePage.getPositions(keptRows, 0, rowCount));
+                    firstKeptRow += rowCount;
+                }
+            }
+            return result.build();
         }
     }
 
@@ -452,6 +538,18 @@ public class BenchmarkHashBuildAndJoinOperators
         BuildContext buildContext = new BuildContext();
         buildContext.setup();
         benchmarkBuildHash(buildContext);
+    }
+
+    @Test
+    public void testBenchmarkBuildHashFromFilteredPages()
+    {
+        for (String buildPagesLayout : ImmutableList.of("region", "dictionary", "sharedDictionary")) {
+            BuildContext buildContext = new BuildContext();
+            buildContext.buildRowsNumber = 100_000;
+            buildContext.buildPagesLayout = buildPagesLayout;
+            buildContext.setup();
+            benchmarkBuildHash(buildContext);
+        }
     }
 
     static void main()
