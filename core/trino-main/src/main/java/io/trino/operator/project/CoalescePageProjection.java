@@ -403,23 +403,26 @@ public final class CoalescePageProjection
     {
         int[] valuePositions = new int[rowCount];
         int offset = selectedPositions.getOffset();
-        if (selectedPositions.isList()) {
-            int[] positions = selectedPositions.getPositions();
-            for (int index = 0; index < rowCount; index++) {
-                valuePositions[index] = positions[offset + rows[index]];
-            }
-        }
-        else {
-            for (int index = 0; index < rowCount; index++) {
-                valuePositions[index] = offset + rows[index];
-            }
-        }
-
         if (block instanceof DictionaryBlock dictionaryBlock) {
             int[] ids = dictionaryBlock.getRawIds();
             int idsOffset = dictionaryBlock.getRawIdsOffset();
+            if (selectedPositions.isList()) {
+                int[] positions = selectedPositions.getPositions();
+                for (int index = 0; index < rowCount; index++) {
+                    valuePositions[index] = ids[idsOffset + positions[offset + rows[index]]];
+                }
+            }
+            else {
+                for (int index = 0; index < rowCount; index++) {
+                    valuePositions[index] = ids[idsOffset + offset + rows[index]];
+                }
+            }
+        }
+        else {
+            // The selection is a list, because a range of a flat operand uses the rows as the value positions
+            int[] positions = selectedPositions.getPositions();
             for (int index = 0; index < rowCount; index++) {
-                valuePositions[index] = ids[idsOffset + valuePositions[index]];
+                valuePositions[index] = positions[offset + rows[index]];
             }
         }
         return valuePositions;
