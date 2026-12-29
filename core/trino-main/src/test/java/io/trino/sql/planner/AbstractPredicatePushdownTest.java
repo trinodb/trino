@@ -75,7 +75,6 @@ public abstract class AbstractPredicatePushdownTest
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", fromTypes());
-    private static final ResolvedFunction RANDOM_INTEGER = FUNCTIONS.resolveFunction("random", fromTypes(INTEGER));
     private static final ResolvedFunction ROUND = FUNCTIONS.resolveFunction("round", fromTypes(DOUBLE));
     private static final ResolvedFunction LENGTH = FUNCTIONS.resolveFunction("length", fromTypes(createVarcharType(1)));
     private static final ResolvedFunction ADD_BIGINT = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(BIGINT, BIGINT));
@@ -128,7 +127,7 @@ public abstract class AbstractPredicatePushdownTest
     @Test
     public void testNonDeterministicPredicatePropagatesOnlyToSourceSideOfSemiJoin()
     {
-        assertPlan("SELECT * FROM lineitem WHERE orderkey IN (SELECT orderkey FROM orders) AND orderkey = random(5)",
+        assertPlan("SELECT * FROM lineitem WHERE orderkey IN (SELECT orderkey FROM orders) AND random() > 0.5",
                 noSemiJoinRewrite(),
                 anyTree(
                         semiJoin("LINE_ORDER_KEY",
@@ -136,7 +135,7 @@ public abstract class AbstractPredicatePushdownTest
                                 "SEMI_JOIN_RESULT",
                                 enableDynamicFiltering ? dynamicFilter("DF") : noDynamicFilter(),
                                 filter(
-                                        comparison(EQUAL, new Reference(BIGINT, "LINE_ORDER_KEY"), new Cast(new Call(RANDOM_INTEGER, ImmutableList.of(new Constant(INTEGER, 5L))), BIGINT)),
+                                        comparison(GREATER_THAN, new Call(RANDOM, ImmutableList.of()), new Constant(DOUBLE, 0.5)),
                                         dynamicFilters -> {
                                             if (enableDynamicFiltering) {
                                                 dynamicFilters.addConsumer(consumer -> consumer.alias("DF").expression(BIGINT, "LINE_ORDER_KEY"));
@@ -150,13 +149,13 @@ public abstract class AbstractPredicatePushdownTest
                                 node(ExchangeNode.class, // NO filter here
                                         tableScan("orders", ImmutableMap.of("ORDERS_ORDER_KEY", "orderkey"))))));
 
-        assertPlan("SELECT * FROM lineitem WHERE orderkey NOT IN (SELECT orderkey FROM orders) AND orderkey = random(5)",
+        assertPlan("SELECT * FROM lineitem WHERE orderkey NOT IN (SELECT orderkey FROM orders) AND random() > 0.5",
                 anyTree(
                         semiJoin("LINE_ORDER_KEY",
                                 "ORDERS_ORDER_KEY",
                                 "SEMI_JOIN_RESULT",
                                 filter(
-                                        comparison(EQUAL, new Reference(BIGINT, "LINE_ORDER_KEY"), new Cast(new Call(RANDOM_INTEGER, ImmutableList.of(new Constant(INTEGER, 5L))), BIGINT)),
+                                        comparison(GREATER_THAN, new Call(RANDOM, ImmutableList.of()), new Constant(DOUBLE, 0.5)),
                                         tableScan("lineitem", ImmutableMap.of(
                                                 "LINE_ORDER_KEY", "orderkey"))),
                                 anyTree(

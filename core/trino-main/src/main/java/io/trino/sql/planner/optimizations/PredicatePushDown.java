@@ -797,6 +797,14 @@ public class PredicatePushDown
             return symbolAllocator.newSymbol(expression);
         }
 
+        /// Whether a predicate may be evaluated below an outer join or a semi join. There it is evaluated on every row of
+        /// that side, including rows that the join removes or that no row of the other side matches, on which SQL never
+        /// evaluates it. A predicate that may fail is therefore not moved below these joins.
+        private boolean mayEvaluateBelowJoin(Expression predicate)
+        {
+            return allowUnsafePushdown || !mayFail(plannerContext, getCharVarcharCoercion(session), predicate);
+        }
+
         private OuterJoinPushDownResult processLimitedOuterJoin(
                 Expression inheritedPredicate,
                 Expression outerEffectivePredicate,
@@ -841,11 +849,20 @@ public class PredicatePushDown
             // SELECT * FROM nation LEFT OUTER JOIN region ON nation.regionkey = region.regionkey and nation.name = region.name WHERE nation.name = 'blah'
 
             EqualityInference potentialNullSymbolInferenceWithoutInnerInferred = new EqualityInference(plannerContext, getCharVarcharCoercion(session), outerOnlyInheritedEqualities, outerEffectivePredicate, joinPredicate);
-            innerPushdownConjuncts.addAll(potentialNullSymbolInferenceWithoutInnerInferred.generateEqualitiesPartitionedBy(innerScope).scopeEqualities());
+            potentialNullSymbolInferenceWithoutInnerInferred.generateEqualitiesPartitionedBy(innerScope).scopeEqualities().stream()
+                    .filter(this::mayEvaluateBelowJoin)
+                    .forEach(innerPushdownConjuncts::add);
 
             // TODO: we can further improve simplifying the equalities by considering other relationships from the outer side
             EqualityInference.EqualityPartition joinEqualityPartition = new EqualityInference(plannerContext, getCharVarcharCoercion(session), joinPredicate).generateEqualitiesPartitionedBy(innerScope);
-            innerPushdownConjuncts.addAll(joinEqualityPartition.scopeEqualities());
+            for (Expression equality : joinEqualityPartition.scopeEqualities()) {
+                if (mayEvaluateBelowJoin(equality)) {
+                    innerPushdownConjuncts.add(equality);
+                }
+                else {
+                    joinConjuncts.add(equality);
+                }
+            }
             joinConjuncts.addAll(joinEqualityPartition.scopeComplementEqualities())
                     .addAll(joinEqualityPartition.scopeStraddlingEqualities());
 
@@ -862,7 +879,7 @@ public class PredicatePushDown
 
                     // A conjunct can only be pushed down into an inner side if it can be rewritten in terms of the outer side
                     Expression innerRewritten = potentialNullSymbolInference.rewrite(outerRewritten, innerScope);
-                    if (innerRewritten != null) {
+                    if (innerRewritten != null && mayEvaluateBelowJoin(innerRewritten)) {
                         innerPushdownConjuncts.add(innerRewritten);
                     }
                 }
@@ -875,12 +892,13 @@ public class PredicatePushDown
             EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), outerEffectivePredicate)
                     .map(conjunct -> potentialNullSymbolInference.rewrite(conjunct, innerScope))
                     .filter(Objects::nonNull)
+                    .filter(this::mayEvaluateBelowJoin)
                     .forEach(innerPushdownConjuncts::add);
 
             // See if we can push down join predicates to the inner side
             EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), joinPredicate).forEach(conjunct -> {
                 Expression innerRewritten = potentialNullSymbolInference.rewrite(conjunct, innerScope);
-                if (innerRewritten != null) {
+                if (innerRewritten != null && mayEvaluateBelowJoin(innerRewritten)) {
                     innerPushdownConjuncts.add(innerRewritten);
                 }
                 else {
@@ -1020,28 +1038,11 @@ public class PredicatePushDown
                 }
             });
 
-            boolean doNotPush = !combineConjuncts(joinConjuncts.build()).equals(TRUE);
-            // attempt to push down the predicates that may fail
+            // A predicate that may fail stays in the join. Below the join it would be evaluated on every row of one
+            // side, including rows that no row of the other side matches, and on all of them when the other side is
+            // empty. SQL evaluates it only on the rows the join produces.
             for (Expression conjunct : mayFail) {
-                if (doNotPush) {
-                    joinConjuncts.add(allInference.rewrite(conjunct, Sets.union(leftScope, rightScope)));
-                }
-                else {
-                    Expression leftRewrittenConjunct = allInference.rewrite(conjunct, leftScope);
-                    if (leftRewrittenConjunct != null) {
-                        leftPushDownConjuncts.add(leftRewrittenConjunct);
-                    }
-
-                    Expression rightRewrittenConjunct = allInference.rewrite(conjunct, rightScope);
-                    if (rightRewrittenConjunct != null) {
-                        rightPushDownConjuncts.add(rightRewrittenConjunct);
-                    }
-
-                    if (leftRewrittenConjunct == null && rightRewrittenConjunct == null) {
-                        joinConjuncts.add(allInference.rewrite(conjunct, Sets.union(leftScope, rightScope)));
-                        doNotPush = true; // we can't push any of the remaining conjuncts
-                    }
-                }
+                joinConjuncts.add(allInference.rewrite(conjunct, Sets.union(leftScope, rightScope)));
             }
 
             return new InnerJoinPushDownResult(
@@ -1323,7 +1324,7 @@ public class PredicatePushDown
             EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), inheritedPredicate).forEach(conjunct -> {
                 Expression rewrittenConjunct = allInference.rewrite(conjunct, sourceScope);
                 // Since each source row is reflected exactly once in the output, ok to push non-deterministic predicates down
-                if (rewrittenConjunct != null) {
+                if (rewrittenConjunct != null && mayEvaluateBelowJoin(rewrittenConjunct)) {
                     sourceConjuncts.add(rewrittenConjunct);
                 }
                 else {
@@ -1337,7 +1338,7 @@ public class PredicatePushDown
                 Expression rewrittenConjunct = allInference.rewrite(conjunct, filterScope);
                 // We cannot push non-deterministic predicates to filtering side. Each filtering side row have to be
                 // logically reevaluated for each source row.
-                if (rewrittenConjunct != null) {
+                if (rewrittenConjunct != null && mayEvaluateBelowJoin(rewrittenConjunct)) {
                     filteringSourceConjuncts.add(rewrittenConjunct);
                 }
             });
@@ -1347,17 +1348,30 @@ public class PredicatePushDown
             EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), filteringSourceEffectivePredicate)
                     .map(conjunct -> allInference.rewrite(conjunct, sourceScope))
                     .filter(Objects::nonNull)
+                    .filter(this::mayEvaluateBelowJoin)
                     .forEach(sourceConjuncts::add);
 
             // See if we can push the source effective predicate to the filtering source side
             EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), sourceEffectivePredicate)
                     .map(conjunct -> allInference.rewrite(conjunct, filterScope))
                     .filter(Objects::nonNull)
+                    .filter(this::mayEvaluateBelowJoin)
                     .forEach(filteringSourceConjuncts::add);
 
             // Add equalities from the inference back in
-            sourceConjuncts.addAll(allInferenceWithoutSourceInferred.generateEqualitiesPartitionedBy(sourceScope).scopeEqualities());
-            filteringSourceConjuncts.addAll(allInferenceWithoutFilteringSourceInferred.generateEqualitiesPartitionedBy(filterScope).scopeEqualities());
+            // An equality that may fail is evaluated above the semi join instead, which removes the rows that SQL
+            // never evaluates it on
+            for (Expression equality : allInferenceWithoutSourceInferred.generateEqualitiesPartitionedBy(sourceScope).scopeEqualities()) {
+                if (mayEvaluateBelowJoin(equality)) {
+                    sourceConjuncts.add(equality);
+                }
+                else {
+                    postJoinConjuncts.add(equality);
+                }
+            }
+            allInferenceWithoutFilteringSourceInferred.generateEqualitiesPartitionedBy(filterScope).scopeEqualities().stream()
+                    .filter(this::mayEvaluateBelowJoin)
+                    .forEach(filteringSourceConjuncts::add);
 
             // Add dynamic filtering predicate
             Optional<DynamicFilterId> dynamicFilterId = node.getDynamicFilterId();
