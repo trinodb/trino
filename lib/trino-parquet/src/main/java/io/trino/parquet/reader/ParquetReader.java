@@ -60,6 +60,7 @@ import io.trino.spi.block.VariantBlock;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.MapType;
@@ -154,6 +155,8 @@ public class ParquetReader
 
     private int currentRowGroup = -1;
     private PrunedBlockMetadata currentBlockMetadata;
+    @Nullable
+    private RowGroupValueBounds currentGroupValueBounds;
     private long currentGroupRowCount;
     /**
      * Index in the Parquet file of the first row of the current group
@@ -410,6 +413,8 @@ public class ParquetReader
         private final int rowNumberColumnIndex = appendRowNumberColumn ? columnFields.size() : -1;
         private final long batchStartRow = lastBatchStartRow();
         private final long[] batchRowNumbers = currentBatchRowNumbers;
+        @Nullable
+        private final RowGroupValueBounds groupValueBounds = currentGroupValueBounds;
         private SelectedPositions selectedPositions;
         @Nullable
         private SelectedPositionsReadMode[] selectedPositionsReadModes;
@@ -475,6 +480,16 @@ public class ParquetReader
         public int getChannelCount()
         {
             return blocks.length;
+        }
+
+        @Override
+        public Optional<Domain> getValueBounds(int channel)
+        {
+            checkIndex(channel, blocks.length);
+            if (channel == rowNumberColumnIndex || groupValueBounds == null) {
+                return Optional.empty();
+            }
+            return groupValueBounds.forChannel(channel);
         }
 
         @Override
@@ -877,8 +892,7 @@ public class ParquetReader
         if (!(field instanceof PrimitiveField primitiveField)) {
             return SelectedPositionsReadMode.FULL;
         }
-        if (primitiveField.getDescriptor().getPath().length != 1
-                || primitiveField.getRepetitionLevel() != 0
+        if (!isFlatColumn(primitiveField.getDescriptor())
                 || !columnReaders.get(primitiveField.getId()).supportsSelectedPositions()) {
             return SelectedPositionsReadMode.FULL;
         }
@@ -1138,6 +1152,9 @@ public class ParquetReader
             currentGroupRowCount = rowCount;
             currentGroupSelectedRows = currentGroupRowRanges.getParquetRowRanges().iterator();
         }
+        currentGroupValueBounds = options.isIgnoreStatistics()
+                ? null
+                : new RowGroupValueBounds(columnFields, currentBlockMetadata, dataSource.getId());
         nextRowInGroup = 0L;
         initializeColumnReaders();
         return true;

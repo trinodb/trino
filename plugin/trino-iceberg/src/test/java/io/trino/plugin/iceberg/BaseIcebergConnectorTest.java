@@ -6234,13 +6234,15 @@ public abstract class BaseIcebergConnectorTest
                 resultWithPredicatePushdown.result().getMaterializedRows(),
                 resultWithoutPredicatePushdown.result().getMaterializedRows());
 
-        DataSize withPushdownDataSize = getOperatorStats(resultWithPredicatePushdown.queryId()).getInputDataSize();
-        DataSize withoutPushdownDataSize = getOperatorStats(resultWithoutPredicatePushdown.queryId()).getInputDataSize();
+        // Positions are compared rather than data size, because without pushdown the engine skips loading
+        // the columns of a row group that the page value bounds prove to have no matching rows
+        long withPushdownPositions = getOperatorStats(resultWithPredicatePushdown.queryId()).getInputPositions();
+        long withoutPushdownPositions = getOperatorStats(resultWithoutPredicatePushdown.queryId()).getInputPositions();
         if (supportsPushdown) {
-            assertThat(withPushdownDataSize).as("%s", description).isLessThan(withoutPushdownDataSize);
+            assertThat(withPushdownPositions).as("%s", description).isLessThan(withoutPushdownPositions);
         }
         else {
-            assertThat(withPushdownDataSize).as("%s", description).isEqualTo(withoutPushdownDataSize);
+            assertThat(withPushdownPositions).as("%s", description).isEqualTo(withoutPushdownPositions);
         }
     }
 
