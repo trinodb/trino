@@ -17,6 +17,7 @@ import com.google.common.collect.HashMultiset;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableMultiset;
 import com.google.common.collect.Multiset;
+import com.sun.net.httpserver.HttpServer;
 import io.opentelemetry.sdk.trace.data.SpanData;
 import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
 import io.trino.filesystem.tracing.CacheFileSystemTraceUtils.CacheOperation;
@@ -26,6 +27,8 @@ import io.trino.testing.services.junit.SequentialMethods;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
@@ -38,6 +41,7 @@ import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.getCacheOper
 import static io.trino.filesystem.tracing.CacheFileSystemTraceUtils.getFileLocation;
 import static io.trino.plugin.hive.HiveQueryRunner.HIVE_CATALOG;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.stream.Collectors.toCollection;
 
 @SequentialMethods
@@ -122,6 +126,39 @@ public class TestHiveAlluxioCacheFileOperations
                         .add(new CacheOperation("Alluxio.readCached", "key=p4/"))
                         .add(new CacheOperation("Alluxio.readCached", "key=p5/"))
                         .build());
+    }
+
+    @Test
+    public void testAvroHttpSchemaUrl()
+            throws Exception
+    {
+        byte[] schema =
+                """
+                {
+                  "type": "record",
+                  "name": "test_avro_http_schema_url",
+                  "fields": [
+                    {"name": "id", "type": "int"}
+                  ]
+                }
+                """.getBytes(UTF_8);
+        HttpServer server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 0);
+        server.createContext("/schema.avsc", exchange -> {
+            try (exchange) {
+                exchange.sendResponseHeaders(200, schema.length);
+                exchange.getResponseBody().write(schema);
+            }
+        });
+        server.start();
+        try {
+            assertUpdate("CREATE TABLE test_avro_http_schema_url(id integer) WITH (format = 'AVRO', avro_schema_url = 'http://localhost:%s/schema.avsc')".formatted(server.getAddress().getPort()));
+            assertUpdate("INSERT INTO test_avro_http_schema_url VALUES 1", 1);
+            assertQuery("SELECT id FROM test_avro_http_schema_url", "VALUES 1");
+            assertUpdate("DROP TABLE test_avro_http_schema_url");
+        }
+        finally {
+            server.stop(0);
+        }
     }
 
     private void assertFileSystemAccesses(@Language("SQL") String query, Multiset<CacheOperation> expectedCacheAccesses)

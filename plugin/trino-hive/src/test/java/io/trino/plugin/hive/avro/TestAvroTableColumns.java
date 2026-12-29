@@ -199,6 +199,12 @@ final class TestAvroTableColumns
         assertTrinoExceptionThrownBy(() -> withColumnsFromAvroSchema(FILE_SYSTEM, malformedUrl))
                 .hasErrorCode(HIVE_INVALID_METADATA)
                 .hasMessageContaining("No scheme for file system location: not a valid location");
+
+        // An HTTP URL is requested only when the file system supports HTTP
+        Table unsupportedScheme = avroTable(ImmutableMap.of(AVRO_SCHEMA_URL_KEY, "http://localhost:1/schema.avsc"), ImmutableMap.of());
+        assertTrinoExceptionThrownBy(() -> withColumnsFromAvroSchema(FILE_SYSTEM, unsupportedScheme))
+                .hasErrorCode(HIVE_INVALID_METADATA)
+                .hasMessageContaining("Only 'local' and 'file' scheme is supported");
     }
 
     @Test
