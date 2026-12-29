@@ -75,6 +75,7 @@ import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionKeyMetadata;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.FileIO;
@@ -525,6 +526,131 @@ public class TestIcebergV2
                 assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
                 assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
             }
+        }
+    }
+
+    @Test
+    public void testMigratedV3DataWithPartialNameMapping()
+            throws Exception
+    {
+        for (FileFormat fileFormat : List.of(PARQUET, ORC, AVRO)) {
+            String formatName = fileFormat.name();
+            String hiveTableName = "test_hive_v3_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            String icebergTableName = "test_iceberg_v3_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, m MAP(varchar, ROW(z integer)), l ARRAY(ROW(z integer))) WITH (format = '" + formatName + "')");
+                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, MAP(ARRAY['k1', 'k2'], ARRAY[ROW(30), ROW(40)]), ARRAY[ROW(50), ROW(60)])", 1);
+
+                TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, m MAP(varchar, ROW(z integer)), l ARRAY(ROW(z integer))) WITH (format = '" + formatName + "', format_version = 3)");
+                Table icebergTable = loadTable(icebergTableName);
+                icebergTable.newAppend()
+                        .appendFile(DataFiles.builder(icebergTable.spec())
+                                .withPath(dataFile.path())
+                                .withFileSizeInBytes(dataFile.fileSize())
+                                .withRecordCount(1)
+                                .withFormat(fileFormat)
+                                .build())
+                        .commit();
+                icebergTable.updateSchema()
+                        .addColumn("m.value", "w", Types.IntegerType.get(), Expressions.lit(5))
+                        .addColumn("l.element", "w", Types.IntegerType.get(), Expressions.lit(7))
+                        .commit();
+                int aId = icebergTable.schema().findField("a").fieldId();
+                int mId = icebergTable.schema().findField("m").fieldId();
+                int mKeyId = icebergTable.schema().findField("m.key").fieldId();
+                int lId = icebergTable.schema().findField("l").fieldId();
+                icebergTable.updateProperties()
+                        .set(DEFAULT_NAME_MAPPING,
+                                """
+                                [
+                                  {"field-id": %d, "names": ["a"]},
+                                  {"field-id": %d, "names": ["m"], "fields": [
+                                    {"field-id": %d, "names": ["key"]}]},
+                                  {"field-id": %d, "names": ["l"]}
+                                ]""".formatted(aId, mId, mKeyId, lId))
+                        .commit();
+
+                // m.value and l.element have no field ID in the name mapping, so IcebergInitialDefaultPlan stops before
+                // descending into them: Parquet reads map values as NULL (preserving cardinality) and the unmapped list
+                // as NULL; ORC reads ROW(NULL, NULL) for both. Avro resolves defaults in Iceberg's own reader and returns
+                // ROW(NULL, 5) / ROW(NULL, 7).
+                String expectedMap = switch (fileFormat) {
+                    case PARQUET -> "MAP(ARRAY['k1', 'k2'], ARRAY[NULL, NULL])";
+                    case ORC -> "MAP(ARRAY['k1', 'k2'], ARRAY[ROW(NULL, NULL), ROW(NULL, NULL)])";
+                    case AVRO -> "MAP(ARRAY['k1', 'k2'], ARRAY[ROW(NULL, 5), ROW(NULL, 5)])";
+                    default -> throw new IllegalStateException("Unexpected format: " + fileFormat);
+                };
+                String expectedList = switch (fileFormat) {
+                    case PARQUET -> "NULL";
+                    case ORC -> "ARRAY[ROW(NULL, NULL), ROW(NULL, NULL)]";
+                    case AVRO -> "ARRAY[ROW(NULL, 7), ROW(NULL, 7)]";
+                    default -> throw new IllegalStateException("Unexpected format: " + fileFormat);
+                };
+                String expectedListCardinality = fileFormat == PARQUET ? "CAST(NULL AS bigint)" : "BIGINT '2'";
+                assertThat(query("SELECT a, m, cardinality(m), l, cardinality(l) FROM " + icebergTableName))
+                        .matches("SELECT 1, CAST(" + expectedMap + " AS MAP(varchar, ROW(z integer, w integer))), BIGINT '2', CAST(" + expectedList + " AS ARRAY(ROW(z integer, w integer))), " + expectedListCardinality);
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+                assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
+            }
+        }
+    }
+
+    @Test
+    public void testMigratedParquetMapKeyWithPartialNameMappingAndDefault()
+    {
+        String hiveTableName = "test_hive_parquet_map_key_mapping_" + randomNameSuffix();
+        String icebergTableName = "test_iceberg_parquet_map_key_mapping_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (s ROW(id integer, m MAP(ROW(k integer), ROW(z integer)))) WITH (format = 'PARQUET')");
+            assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " SELECT ROW(1, MAP(ARRAY[ROW(1), ROW(2)], ARRAY[ROW(10), ROW(20)]))", 1);
+
+            TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+            assertUpdate("CREATE TABLE " + icebergTableName + " (s ROW(id integer, m MAP(ROW(k integer), ROW(z integer)))) WITH (format = 'PARQUET', format_version = 3)");
+            Table icebergTable = loadTable(icebergTableName);
+            icebergTable.newAppend()
+                    .appendFile(DataFiles.builder(icebergTable.spec())
+                            .withPath(dataFile.path())
+                            .withFileSizeInBytes(dataFile.fileSize())
+                            .withRecordCount(1)
+                            .withFormat(PARQUET)
+                            .build())
+                    .commit();
+            icebergTable.updateSchema()
+                    .addColumn("s.m.value", "y", Types.IntegerType.get(), Expressions.lit(5))
+                    .commit();
+            int sId = icebergTable.schema().findField("s").fieldId();
+            int idFieldId = icebergTable.schema().findField("s.id").fieldId();
+            int mId = icebergTable.schema().findField("s.m").fieldId();
+            int mKeyId = icebergTable.schema().findField("s.m.key").fieldId();
+            int mValueId = icebergTable.schema().findField("s.m.value").fieldId();
+            int mValueZId = icebergTable.schema().findField("s.m.value.z").fieldId();
+            icebergTable.updateProperties()
+                    .set(DEFAULT_NAME_MAPPING,
+                            """
+                            [
+                              {"field-id": %d, "names": ["s"], "fields": [
+                                {"field-id": %d, "names": ["id"]},
+                                {"field-id": %d, "names": ["m"], "fields": [
+                                  {"field-id": %d, "names": ["key"]},
+                                  {"field-id": %d, "names": ["value"], "fields": [
+                                    {"field-id": %d, "names": ["z"]}]}]}]}
+                            ]""".formatted(sId, idFieldId, mId, mKeyId, mValueId, mValueZId))
+                    .commit();
+
+            // key.k has no field ID in the name mapping, so Parquet drops the map and both queries must return NULL instead of failing.
+            assertThat(query("SELECT s.m FROM " + icebergTableName))
+                    .matches("SELECT CAST(NULL AS MAP(ROW(k integer), ROW(z integer, y integer)))");
+            assertThat(query("SELECT s.id, s.m FROM " + icebergTableName))
+                    .matches("SELECT 1, CAST(NULL AS MAP(ROW(k integer), ROW(z integer, y integer)))");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+            assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
         }
     }
 

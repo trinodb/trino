@@ -77,6 +77,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -777,6 +778,348 @@ public class TestIcebergV3
         assertQuery("SELECT id, value FROM " + tableName, "VALUES (1, 42)");
 
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable("v3_nested_defaults", "(id INTEGER, meta ROW(k INTEGER)) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (0, NULL), (1, ROW(10)), (2, ROW(20))", 3);
+            loadTable(name).updateSchema()
+                    .addColumn("def_col", Types.IntegerType.get(), Expressions.lit(42))
+                    .addColumn("meta", "extra", Types.IntegerType.get(), Expressions.lit(77))
+                    .commit();
+            loadTable(name).updateSchema()
+                    .updateColumnDefault("meta.extra", Expressions.lit(91))
+                    .commit();
+            assertUpdate("INSERT INTO " + name + " VALUES (3, ROW(30, 100), 100), (4, ROW(40, NULL), NULL)", 2);
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, def_col, meta.extra FROM " + name,
+                        "VALUES (0, 42, NULL), (1, 42, 77), (2, 42, 77), (3, 100, 100), (4, NULL, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.k, meta.extra FROM " + name,
+                        "VALUES (0, NULL, NULL), (1, 10, 77), (2, 20, 77), (3, 30, 100), (4, 40, NULL)");
+                assertQuery(session, "SELECT id, meta.extra FROM " + name + " WHERE meta.extra = 77", "VALUES (1, 77), (2, 77)");
+                assertQuery(session, "SELECT id, meta.extra FROM " + name + " WHERE meta.extra IS NULL", "VALUES (0, NULL), (4, NULL)");
+                assertThat(query(session, "SELECT id, meta FROM " + name))
+                        .matches(
+                                """
+                                VALUES
+                                    (0, CAST(NULL AS ROW(k integer, extra integer))),
+                                    (1, CAST(ROW(10, 77) AS ROW(k integer, extra integer))),
+                                    (2, CAST(ROW(20, 77) AS ROW(k integer, extra integer))),
+                                    (3, CAST(ROW(30, 100) AS ROW(k integer, extra integer))),
+                                    (4, CAST(ROW(40, NULL) AS ROW(k integer, extra integer)))
+                                """);
+                assertThat(query(session, "SELECT meta, meta.extra FROM " + name + " WHERE meta.extra = 77"))
+                        .matches("VALUES (CAST(ROW(10, 77) AS ROW(k integer, extra integer)), 77), (CAST(ROW(20, 77) AS ROW(k integer, extra integer)), 77)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructMultipleBranchesInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_branches",
+                "(id INTEGER, meta ROW(a ROW(k INTEGER), b ROW(k INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (1, ROW(ROW(1), NULL)), (2, ROW(NULL, ROW(2))), (3, NULL)", 3);
+            loadTable(name).updateSchema()
+                    .addColumn("meta.a", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta.b", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.a.x, meta.b.y FROM " + name, "VALUES (1, 77, NULL), (2, NULL, 88), (3, NULL, NULL)");
+                assertQuery(session, "SELECT id, meta.a.k, meta.b.y FROM " + name, "VALUES (1, 1, NULL), (2, NULL, 88), (3, NULL, NULL)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructDeletedFieldsInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_deleted",
+                "(id INTEGER, meta ROW(old INTEGER, k INTEGER, details ROW(old DATE))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ROW(1, 2, ROW(DATE '2024-01-01'))),
+                        (2, ROW(2, 3, ROW(NULL))),
+                        (3, ROW(3, 4, NULL)),
+                        (4, NULL)
+                    """.formatted(name),
+                    4);
+            loadTable(name).updateSchema()
+                    .deleteColumn("meta.old")
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .deleteColumn("meta.details.old")
+                    .addColumn("meta.details", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .addColumn("meta.details", "z", Types.IntegerType.get())
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.x FROM " + name, "VALUES (1, 77), (2, 77), (3, 77), (4, NULL)");
+                assertQuery(session, "SELECT id, meta.details.y FROM " + name, "VALUES (1, 88), (2, 88), (3, NULL), (4, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.k, meta.details.y, meta.x FROM " + name,
+                        "VALUES (1, 2, 88, 77), (2, 3, 88, 77), (3, 4, NULL, 77), (4, NULL, NULL, NULL)");
+                assertThat(query(session, "SELECT id, meta.details FROM " + name))
+                        .matches(
+                                """
+                                SELECT id, CAST(details AS ROW(y INTEGER, z INTEGER))
+                                FROM (VALUES (1, ROW(88, NULL)), (2, ROW(88, NULL)), (3, NULL), (4, NULL)) t(id, details)
+                                """);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructOnlyChildInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_only_child",
+                "(id INTEGER, a ROW(items ARRAY(INTEGER)), b ROW(tags MAP(VARCHAR, INTEGER)), c ROW(old INTEGER)) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ROW(ARRAY[1, 2]), ROW(MAP(ARRAY['a'], ARRAY[1])), ROW(1)),
+                        (2, ROW(ARRAY[]), ROW(MAP()), ROW(NULL)),
+                        (3, ROW(NULL), ROW(NULL), NULL),
+                        (4, NULL, NULL, NULL)
+                    """.formatted(name),
+                    4);
+            Table icebergTable = loadTable(name);
+            icebergTable.updateSchema()
+                    .addColumn("a", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("b", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .addColumn("c", "z", Types.IntegerType.get(), Expressions.lit(99))
+                    .commit();
+
+            String sql = "SELECT id, a.x, b.y, c.z FROM " + name;
+            String expected = "VALUES (1, 77, 88, 99), (2, 77, 88, 99), (3, 77, 88, NULL), (4, NULL, NULL, NULL)";
+            for (Session session : projectionSessions()) {
+                assertQuery(session, sql, expected);
+            }
+
+            // No field in the current structs remains in the original file.
+            icebergTable.updateSchema()
+                    .deleteColumn("a.items")
+                    .deleteColumn("b.tags")
+                    .deleteColumn("c.old")
+                    .commit();
+            for (Session session : projectionSessions()) {
+                assertQuery(session, sql, expected);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructComplexSiblingsInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_complex_siblings",
+                "(id INTEGER, meta ROW(k INTEGER, items ARRAY(INTEGER), tags MAP(VARCHAR, INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (1, ROW(1, ARRAY[2], MAP(ARRAY['a'], ARRAY[3]))), (2, NULL)", 2);
+            loadTable(name).updateSchema()
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.x, meta.items[1], meta.tags['a'] FROM " + name, "VALUES (1, 77, 2, 3), (2, NULL, NULL, NULL)");
+                assertQuery(session, "SELECT id, meta.items[1], meta.x FROM " + name, "VALUES (1, 2, 77), (2, NULL, NULL)");
+                assertQuery(session, "SELECT id, meta.tags['a'], meta.x FROM " + name, "VALUES (1, 3, 77), (2, NULL, NULL)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructMissingAncestorInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable("v3_nested_missing", "(id INTEGER, meta ROW(k INTEGER)) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (1, ROW(10))", 1);
+            Types.StructType details = Types.StructType.of(Types.NestedField.optional("extra")
+                    .withId(100)
+                    .ofType(Types.IntegerType.get())
+                    .withInitialDefault(Expressions.lit(77))
+                    .build());
+            loadTable(name).updateSchema()
+                    .addColumn("meta", "details", details)
+                    .addColumn("added", details)
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.details.extra, added.extra, meta.details IS NULL, added IS NULL FROM " + name, "VALUES (1, NULL, NULL, true, true)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructInCollectionsInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_collections",
+                "(id INTEGER, items ARRAY(ROW(k INTEGER)), tags MAP(VARCHAR, ROW(k INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ARRAY[ROW(1), NULL, ROW(NULL)], MAP(ARRAY['a', 'b'], ARRAY[ROW(2), NULL])),
+                        (2, ARRAY[], MAP()),
+                        (3, NULL, NULL)
+                    """.formatted(name),
+                    3);
+            loadTable(name).updateSchema()
+                    .addColumn("items.element", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("tags.value", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .deleteColumn("tags.value.k")
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, cardinality(items), cardinality(tags) FROM " + name, "VALUES (1, 3, 2), (2, 0, 0), (3, NULL, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT items[1].k, items[1].x, items[2] IS NULL, items[2].x, items[3].x, tags['a'].y, tags['b'] IS NULL, tags['b'].y FROM " + name + " WHERE id = 1",
+                        "VALUES (1, 77, true, NULL, 77, 88, true, NULL)");
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructRequiredParquetParent()
+            throws IOException
+    {
+        String name = "v3_required_struct_" + randomNameSuffix();
+        Types.StructType meta = Types.StructType.of(Types.NestedField.optional(2, "old", Types.IntegerType.get()));
+        Table table = createV3Table(name, new Schema(Types.NestedField.required(1, "meta", meta)));
+        try {
+            Record record = GenericRecord.create(table.schema());
+            record.setField("meta", GenericRecord.create(meta));
+            appendDataFile(table, FileFormat.PARQUET, List.of(record, record, record), null);
+            table.updateSchema()
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .deleteColumn("meta.old")
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT meta.y, meta.x FROM " + name, "VALUES (88, 77), (88, 77), (88, 77)");
+            }
+        }
+        finally {
+            catalog.dropTable(SESSION, new SchemaTableName("tpch", name));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructSiblingWithAbsentSubfieldInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_absent_sibling",
+                "(id INTEGER, meta ROW(inner_struct ROW(k INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO %s VALUES (1, ROW(ROW(10))), (2, ROW(NULL)), (3, NULL)".formatted(name), 3);
+            loadTable(name).updateSchema()
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta.inner_struct", "y", Types.IntegerType.get())
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, meta.x, meta.inner_struct.y FROM " + name,
+                        "VALUES (1, 77, NULL), (2, 77, NULL), (3, NULL, NULL)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructDefaultWithAbsentNestedSubfield(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_default_absent_sub",
+                "(id INTEGER, meta ROW(k INTEGER, details ROW(sub ROW(a INTEGER)))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    "INSERT INTO %s VALUES (1, ROW(10, ROW(ROW(100)))), (2, ROW(20, ROW(NULL))), (3, ROW(30, NULL)), (4, NULL)".formatted(name),
+                    4);
+            loadTable(name).updateSchema()
+                    .addColumn("meta.details", "y", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta.details.sub", "z", Types.IntegerType.get())
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, meta.k, meta.details.y, meta.details.sub.z FROM " + name,
+                        "VALUES (1, 10, 77, NULL), (2, 20, 77, NULL), (3, 30, NULL, NULL), (4, NULL, NULL, NULL)");
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructDroppedParquetLogicalTypes()
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_dropped_types",
+                "(id INTEGER, a ROW(d DECIMAL(9, 2)), b ROW(t TIMESTAMP(6)), c ROW(nested ROW(s VARCHAR, i INTEGER)), g ROW(geom GEOMETRY)) WITH (format = 'PARQUET')")) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ROW(DECIMAL '1.23'), ROW(TIMESTAMP '2020-01-01 00:00:00'), ROW(ROW('abc', 10)), ROW(ST_Point(1, 2))),
+                        (2, ROW(NULL), ROW(NULL), ROW(NULL), ROW(NULL)),
+                        (3, NULL, NULL, NULL, NULL)
+                    """.formatted(name),
+                    3);
+            loadTable(name).updateSchema()
+                    .addColumn("a", "x", Types.StringType.get(), Expressions.lit("new"))
+                    .addColumn("b", "y", Types.LongType.get(), Expressions.lit(42L))
+                    .addColumn("c", "z", Types.BooleanType.get(), Expressions.lit(true))
+                    .addColumn("g", "w", Types.IntegerType.get(), Expressions.lit(99))
+                    .deleteColumn("a.d")
+                    .deleteColumn("b.t")
+                    .deleteColumn("c.nested")
+                    .deleteColumn("g.geom")
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, a.x, b.y, c.z, g.w, \"$row_id\" FROM " + name,
+                        "VALUES (1, 'new', 42, true, 99, 0), (2, 'new', 42, true, 99, 1), (3, NULL, NULL, NULL, NULL, 2)");
+            }
+        }
+    }
+
+    private List<Session> projectionSessions()
+    {
+        return Stream.of(true, false)
+                .map(enabled -> Session.builder(getSession())
+                        .setCatalogSessionProperty(ICEBERG_CATALOG, "projection_pushdown_enabled", enabled.toString())
+                        .build())
+                .collect(toImmutableList());
     }
 
     @Test
@@ -2533,6 +2876,12 @@ public class TestIcebergV3
     private static void appendDataFile(Table table, FileFormat format, Record record, StructLike partition)
             throws IOException
     {
+        appendDataFile(table, format, List.of(record), partition);
+    }
+
+    private static void appendDataFile(Table table, FileFormat format, List<Record> records, StructLike partition)
+            throws IOException
+    {
         String dataPath = Path.of(table.location()).resolve("data")
                 .resolve(UUID.randomUUID() + "." + format.name().toLowerCase(ENGLISH))
                 .toString();
@@ -2542,7 +2891,9 @@ public class TestIcebergV3
                 .spec(table.spec())
                 .partition(partition)
                 .build()) {
-            writer.write(record);
+            for (Record record : records) {
+                writer.write(record);
+            }
             writer.close();
             table.newFastAppend().appendFile(writer.toDataFile()).commit();
         }
