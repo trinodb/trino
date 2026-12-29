@@ -71,6 +71,7 @@ import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.HttpStatus.INTERNAL_SERVER_ERROR;
 import static io.airlift.http.client.HttpStatus.OK;
 import static io.airlift.tracing.Tracing.noopTracer;
+import static io.trino.execution.TaskState.ABORTING;
 import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.TaskState.RUNNING;
 import static io.trino.execution.TaskStatus.STARTING_VERSION;
@@ -402,6 +403,36 @@ public class TestTaskInfoFetcher
 
         backoffFetcher.updateTaskInfo(createTaskInfo(42L, STARTING_VERSION + 1, FINISHED));
         assertThat(errorBackoffFuture).isCancelled();
+    }
+
+    @Test
+    public void testTerminatingStateIsNotReplacedByRunning()
+    {
+        // A worker reports a terminating state at the same version as its last running report,
+        // so a running report applied afterward must not revert the task to running
+        TaskInfo running = createTaskInfo(42L, STARTING_VERSION, RUNNING);
+        TaskInfo aborting = createTaskInfo(42L, STARTING_VERSION, ABORTING);
+        TestingTicker ticker = new TestingTicker();
+        ManualScheduledExecutorService executor = new ManualScheduledExecutorService(ticker);
+        TaskInfoFetcher fetcher = createFetcher(
+                running,
+                _ -> {},
+                new TestingHttpClient(_ -> { throw new UnsupportedOperationException(); }),
+                new Duration(3, SECONDS),
+                directExecutor(),
+                executor,
+                executor,
+                ticker);
+
+        fetcher.updateTaskInfo(aborting);
+        fetcher.updateTaskInfo(running);
+        assertThat(fetcher.getTaskInfo().taskStatus().state()).isEqualTo(ABORTING);
+
+        // The status fetcher applies the same rule
+        ContinuousTaskStatusFetcher statusFetcher = createStatusFetcher(running.taskStatus(), _ -> {}, directExecutor(), executor);
+        statusFetcher.updateTaskStatus(aborting.taskStatus());
+        statusFetcher.updateTaskStatus(running.taskStatus());
+        assertThat(statusFetcher.getTaskStatus().state()).isEqualTo(ABORTING);
     }
 
     @Test

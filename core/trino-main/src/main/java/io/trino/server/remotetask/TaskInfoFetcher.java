@@ -414,6 +414,10 @@ public class TaskInfoFetcher
                 // never update if the task has reached a terminal state
                 return false;
             }
+            if (oldTaskStatus.state().isTerminating() && !newTaskStatus.state().isTerminatingOrDone()) {
+                // never update a terminating task to a state that is neither terminating nor done, since a task never resumes running
+                return false;
+            }
             // don't update to an older version (same version is ok)
             return newTaskStatus.version() >= oldTaskStatus.version();
         });
