@@ -227,6 +227,52 @@ public class SqlMap
         }
     }
 
+    public int seekKeyIdentical(MethodHandle keyIdenticalOperator, MethodHandle keyHashOperator, Block targetKeyBlock, int targetKeyPosition)
+    {
+        if (size == 0) {
+            return -1;
+        }
+
+        int[] hashTable = hashTablesSupplier.getHashTables();
+
+        checkKeyNotNull(targetKeyBlock, targetKeyPosition);
+        long hashCode;
+        try {
+            hashCode = (long) keyHashOperator.invoke(targetKeyBlock, targetKeyPosition);
+        }
+        catch (Throwable throwable) {
+            throw handleThrowable(throwable);
+        }
+
+        int hashTableOffset = offset * HASH_MULTIPLIER;
+        int hashTableSize = size * HASH_MULTIPLIER;
+        int position = computePosition(hashCode, hashTableSize);
+        while (true) {
+            int keyPosition = hashTable[hashTableOffset + position];
+            if (keyPosition == -1) {
+                return -1;
+            }
+
+            int rawKeyPosition = offset + keyPosition;
+            checkKeyNotNull(rawKeyBlock, rawKeyPosition);
+
+            boolean match;
+            try {
+                match = (boolean) keyIdenticalOperator.invoke(rawKeyBlock, rawKeyPosition, targetKeyBlock, targetKeyPosition);
+            }
+            catch (Throwable throwable) {
+                throw handleThrowable(throwable);
+            }
+            if (match) {
+                return keyPosition;
+            }
+            position++;
+            if (position == hashTableSize) {
+                position = 0;
+            }
+        }
+    }
+
     // The next 5 seekKeyExact functions are the same as seekKey
     // except MethodHandle.invoke is replaced with invokeExact.
 

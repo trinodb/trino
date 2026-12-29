@@ -74,6 +74,7 @@ public class MapType
     private static final MethodHandle HASH_CODE;
 
     private static final MethodHandle SEEK_KEY;
+    private static final MethodHandle SEEK_KEY_IDENTICAL;
     private static final MethodHandle IDENTICAL;
     private static final MethodHandle INDETERMINATE;
 
@@ -90,6 +91,10 @@ public class MapType
             SEEK_KEY = lookup.findVirtual(
                     SqlMap.class,
                     "seekKey",
+                    methodType(int.class, MethodHandle.class, MethodHandle.class, Block.class, int.class));
+            SEEK_KEY_IDENTICAL = lookup.findVirtual(
+                    SqlMap.class,
+                    "seekKeyIdentical",
                     methodType(int.class, MethodHandle.class, MethodHandle.class, Block.class, int.class));
         }
         catch (NoSuchMethodException | IllegalAccessException e) {
@@ -240,9 +245,9 @@ public class MapType
     private static OperatorMethodHandle getIdenticalOperator(TypeOperators typeOperators, Type keyType, Type valueType)
     {
         MethodHandle seekKey = insertArguments(
-                SEEK_KEY,
+                SEEK_KEY_IDENTICAL,
                 1,
-                typeOperators.getEqualOperator(keyType, simpleConvention(NULLABLE_RETURN, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL)),
+                typeOperators.getIdenticalOperator(keyType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL, BLOCK_POSITION_NOT_NULL)),
                 typeOperators.getHashCodeOperator(keyType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL)));
 
         MethodHandle valueIdenticalOperator = typeOperators.getIdenticalOperator(valueType, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION));
