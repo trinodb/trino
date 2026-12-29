@@ -69,6 +69,7 @@ import io.trino.type.DecimalCasts;
 import io.trino.type.DoubleOperators;
 import io.trino.type.IntegerOperators;
 import io.trino.type.JsonType;
+import io.trino.type.RealOperators;
 import io.trino.type.SmallintOperators;
 import io.trino.type.TinyintOperators;
 import io.trino.type.UnknownType;
@@ -278,7 +279,7 @@ public final class VariantUtil
                     case INT32 -> utf8Slice(String.valueOf(VariantDecoder.getInt(data, offset)));
                     case INT64 -> utf8Slice(String.valueOf(VariantDecoder.getLong(data, offset)));
                     case DECIMAL4, DECIMAL8, DECIMAL16 -> utf8Slice(VariantDecoder.getDecimal(data, offset).toString());
-                    case FLOAT -> DoubleOperators.castToVarchar(UNBOUNDED_LENGTH, VariantDecoder.getFloat(data, offset));
+                    case FLOAT -> RealOperators.castToVarchar(UNBOUNDED_LENGTH, floatToRawIntBits(VariantDecoder.getFloat(data, offset)));
                     case DOUBLE -> DoubleOperators.castToVarchar(UNBOUNDED_LENGTH, VariantDecoder.getDouble(data, offset));
                     case DATE -> DateOperators.castToVarchar(UNBOUNDED_LENGTH, VariantDecoder.getDate(data, offset));
                     case TIME_NTZ_MICROS -> TimeOperators.castToVarchar(UNBOUNDED_LENGTH, 6, VariantDecoder.getTimeMicros(data, offset) * PICOSECONDS_PER_MICROSECOND);
@@ -627,7 +628,7 @@ public final class VariantUtil
                         case INT32 -> BigDecimal.valueOf(VariantDecoder.getInt(data, offset));
                         case INT64 -> BigDecimal.valueOf(VariantDecoder.getLong(data, offset));
                         case DECIMAL4, DECIMAL8, DECIMAL16 -> VariantDecoder.getDecimal(data, offset);
-                        case FLOAT -> BigDecimal.valueOf(VariantDecoder.getFloat(data, offset));
+                        case FLOAT -> new BigDecimal(Float.toString(VariantDecoder.getFloat(data, offset)));
                         case DOUBLE -> BigDecimal.valueOf(VariantDecoder.getDouble(data, offset));
                         case BINARY, DATE, TIME_NTZ_MICROS,
                              TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS, TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS,
