@@ -16,6 +16,7 @@ package io.trino.execution.buffer;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableListMultimap;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ListMultimap;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
@@ -23,6 +24,7 @@ import io.airlift.units.Duration;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.util.Lazy;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
@@ -30,6 +32,7 @@ import io.trino.spi.QueryId;
 import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.exchange.ExchangeSink;
 import io.trino.spi.exchange.ExchangeSinkInstanceHandle;
+import io.trino.spi.metrics.Metrics;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
@@ -39,6 +42,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.LongSupplier;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
@@ -76,6 +80,31 @@ public class TestSpoolingExchangeOutputBuffer
 
         blocked.complete(null);
         assertNotBlocked(full);
+    }
+
+    @Test
+    public void testSummarizedInfoParityAndSkipsSinkMetrics()
+    {
+        AtomicInteger metricsCalls = new AtomicInteger();
+        TestingExchangeSink exchangeSink = new TestingExchangeSink()
+        {
+            @Override
+            public Optional<Metrics> getMetrics()
+            {
+                metricsCalls.incrementAndGet();
+                return Optional.of(new Metrics(ImmutableMap.of("sinkMetric", new LongCount(1))));
+            }
+        };
+        OutputBuffer outputBuffer = createSpoolingExchangeOutputBuffer(exchangeSink, 2);
+        outputBuffer.enqueue(0, ImmutableList.of(createPage("a"), createPage("b")));
+
+        OutputBufferInfo actual = outputBuffer.getSummarizedInfo();
+        assertThat(metricsCalls.get()).isZero();
+
+        OutputBufferInfo full = outputBuffer.getInfo();
+        assertThat(metricsCalls.get()).isEqualTo(1);
+        assertThat(full.metrics()).isPresent();
+        assertThat(actual).isEqualTo(full.summarize());
     }
 
     @Test

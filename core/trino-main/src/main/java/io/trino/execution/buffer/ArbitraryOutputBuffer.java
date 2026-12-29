@@ -159,6 +159,36 @@ public class ArbitraryOutputBuffer
     }
 
     @Override
+    public OutputBufferInfo getSummarizedInfo()
+    {
+        //
+        // NOTE: this code must be lock free so we do not hang for state machine updates
+        //
+
+        // always get the state first before any other stats
+        BufferState state = stateMachine.getState();
+
+        int totalBufferedPages = masterBuffer.getBufferedPages();
+        for (ClientBuffer buffer : this.buffers.values()) {
+            totalBufferedPages += buffer.getBufferedPages();
+        }
+
+        return new OutputBufferInfo(
+                "ARBITRARY",
+                state,
+                state.canAddBuffers(),
+                state.canAddPages(),
+                memoryManager.getBufferedBytes(),
+                totalBufferedPages,
+                totalRowsAdded.sum(),
+                totalPagesAdded.sum(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+    }
+
+    @Override
     public BufferState getState()
     {
         return stateMachine.getState();

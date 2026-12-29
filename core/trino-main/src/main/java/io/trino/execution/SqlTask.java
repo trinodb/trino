@@ -36,6 +36,7 @@ import io.trino.execution.buffer.BufferResult;
 import io.trino.execution.buffer.BufferState;
 import io.trino.execution.buffer.LazyOutputBuffer;
 import io.trino.execution.buffer.OutputBuffer;
+import io.trino.execution.buffer.OutputBufferInfo;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.memory.QueryContext;
@@ -219,7 +220,7 @@ public class SqlTask
                         TaskHolder taskHolder = taskHolderReference.get();
                         if (!taskHolder.isFinished()) {
                             TaskHolder newHolder = new TaskHolder(
-                                    createTaskInfo(taskHolder),
+                                    createTaskInfo(taskHolder, false),
                                     taskHolder.getIoTotals(),
                                     taskHolder.getDynamicFilterDomains(),
                                     taskHolder.getAbandonedRemoteSources());
@@ -315,8 +316,13 @@ public class SqlTask
 
     public TaskInfo getTaskInfo()
     {
+        return getTaskInfo(false);
+    }
+
+    public TaskInfo getTaskInfo(boolean summarize)
+    {
         try (SetThreadName _ = new SetThreadName("Task-" + taskId)) {
-            return createTaskInfo(taskHolderReference.get());
+            return createTaskInfo(taskHolderReference.get(), summarize);
         }
     }
 
@@ -462,7 +468,7 @@ public class SqlTask
                 taskHolder.getAbandonedRemoteSources());
     }
 
-    private TaskStats getTaskStats(TaskHolder taskHolder)
+    private TaskStats getTaskStats(TaskHolder taskHolder, boolean summarizeRunning)
     {
         TaskInfo finalTaskInfo = taskHolder.getFinalTaskInfo();
         if (finalTaskInfo != null) {
@@ -470,7 +476,8 @@ public class SqlTask
         }
         SqlTaskExecution taskExecution = taskHolder.getTaskExecution();
         if (taskExecution != null) {
-            return taskExecution.getTaskContext().getTaskStats();
+            TaskContext taskContext = taskExecution.getTaskContext();
+            return summarizeRunning ? taskContext.getSummarizedTaskStats() : taskContext.getTaskStats();
         }
         // if the task completed without creation, set end time
         Instant endTime = taskStateMachine.getState().isDone() ? Instant.now() : null;
@@ -490,21 +497,24 @@ public class SqlTask
         return ImmutableSet.of();
     }
 
-    private TaskInfo createTaskInfo(TaskHolder taskHolder)
+    private TaskInfo createTaskInfo(TaskHolder taskHolder, boolean summarize)
     {
         // create task status first to prevent potentially seeing incomplete stats for a done task state
         TaskStatus taskStatus = createTaskStatus(taskHolder);
-        TaskStats taskStats = getTaskStats(taskHolder);
+        boolean summarizeRunning = summarize && !taskStatus.state().isDone();
+        TaskStats taskStats = getTaskStats(taskHolder, summarizeRunning);
+        OutputBufferInfo outputBufferInfo = summarizeRunning ? outputBuffer.getSummarizedInfo() : outputBuffer.getInfo();
         Set<PlanNodeId> noMoreSplits = getNoMoreSplits(taskHolder);
 
-        return new TaskInfo(
+        TaskInfo taskInfo = new TaskInfo(
                 taskStatus,
                 lastHeartbeat.get(),
-                outputBuffer.getInfo(),
+                outputBufferInfo,
                 noMoreSplits,
                 taskStats,
                 Optional.empty(),
                 needsPlan.get());
+        return summarize && !summarizeRunning ? taskInfo.summarize() : taskInfo;
     }
 
     public synchronized ListenableFuture<TaskStatus> getTaskStatus(long callersCurrentVersion)
@@ -521,14 +531,19 @@ public class SqlTask
 
     public synchronized ListenableFuture<TaskInfo> getTaskInfo(long callersCurrentVersion)
     {
+        return getTaskInfo(callersCurrentVersion, false);
+    }
+
+    public synchronized ListenableFuture<TaskInfo> getTaskInfo(long callersCurrentVersion, boolean summarize)
+    {
         if (callersCurrentVersion < taskStatusVersion.get() || taskHolderReference.get().isFinished()) {
             // return immediately if caller has older task status version or final task info is available
-            return immediateFuture(getTaskInfo());
+            return immediateFuture(getTaskInfo(summarize));
         }
 
         // At this point taskHolderReference.get().isFinished() might become true. However notifyStatusChanged()
         // is synchronized therefore notification for new listener won't be lost.
-        return Futures.transform(taskStatusVersionChange.createNewListener(), _ -> getTaskInfo(), directExecutor());
+        return Futures.transform(taskStatusVersionChange.createNewListener(), _ -> getTaskInfo(summarize), directExecutor());
     }
 
     public TaskInfo updateTask(
@@ -539,7 +554,8 @@ public class SqlTask
             List<SplitAssignment> splitAssignments,
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
-            boolean speculative)
+            boolean speculative,
+            boolean summarize)
     {
         try {
             // trace token must be set first to make sure failure injection for getTaskResults requests works as expected
@@ -553,7 +569,8 @@ public class SqlTask
             // is task already complete?
             TaskHolder taskHolder = taskHolderReference.get();
             if (taskHolder.isFinished()) {
-                return taskHolder.getFinalTaskInfo();
+                TaskInfo finalTaskInfo = taskHolder.getFinalTaskInfo();
+                return summarize ? finalTaskInfo.summarize() : finalTaskInfo;
             }
 
             SqlTaskExecution taskExecution = taskHolder.getTaskExecution();
@@ -575,10 +592,10 @@ public class SqlTask
             throw e;
         }
         catch (RuntimeException e) {
-            return failed(e);
+            return failed(e, summarize);
         }
 
-        return getTaskInfo();
+        return getTaskInfo(summarize);
     }
 
     @Nullable
@@ -659,13 +676,23 @@ public class SqlTask
 
     public TaskInfo failed(Throwable cause)
     {
+        return failed(cause, false);
+    }
+
+    public TaskInfo failed(Throwable cause, boolean summarize)
+    {
         requireNonNull(cause, "cause is null");
 
         taskStateMachine.failed(cause);
-        return getTaskInfo();
+        return getTaskInfo(summarize);
     }
 
     public TaskInfo cancel()
+    {
+        return cancel(false);
+    }
+
+    public TaskInfo cancel(boolean summarize)
     {
         // The output buffer can finish before its listener checks whether the task is complete.
         // Check now, so a task that has finished all of its work is not canceled.
@@ -674,13 +701,18 @@ public class SqlTask
             taskExecution.checkTaskCompletion();
         }
         taskStateMachine.cancel();
-        return getTaskInfo();
+        return getTaskInfo(summarize);
     }
 
     public TaskInfo abort()
     {
+        return abort(false);
+    }
+
+    public TaskInfo abort(boolean summarize)
+    {
         taskStateMachine.abort();
-        return getTaskInfo();
+        return getTaskInfo(summarize);
     }
 
     @Override

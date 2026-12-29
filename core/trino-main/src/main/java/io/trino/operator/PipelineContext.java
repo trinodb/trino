@@ -28,6 +28,7 @@ import io.trino.execution.TaskId;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.MemoryTrackingContext;
+import io.trino.operator.TaskContext.TaskStatsAccumulator;
 import io.trino.spi.metrics.Metrics;
 
 import java.time.Instant;
@@ -51,6 +52,7 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.units.DataSize.succinctBytes;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.stream.Collectors.toList;
@@ -425,7 +427,7 @@ public class PipelineContext
         return 0;
     }
 
-    public PipelineStats getPipelineStats()
+    private void updateTimestampsIfDone()
     {
         // check for end state to avoid callback ordering problems
         if (taskContext.getState().isDone()) {
@@ -434,6 +436,93 @@ public class PipelineContext
             lastExecutionStartTime.compareAndSet(null, now);
             lastExecutionEndTime.compareAndSet(null, now);
         }
+    }
+
+    void accumulateSummarizedStats(TaskStatsAccumulator accumulator)
+    {
+        updateTimestampsIfDone();
+
+        Instant lastEndTime = this.lastExecutionEndTime.get();
+        if (lastEndTime != null) {
+            accumulator.lastExecutionEndTime = max(lastEndTime.toEpochMilli(), accumulator.lastExecutionEndTime);
+        }
+
+        int completedDrivers = this.completedDrivers.get();
+        List<DriverContext> driverContexts = ImmutableList.copyOf(this.drivers.values());
+        int totalSplits = this.totalSplits.get();
+        PipelineStatusBuilder pipelineStatusBuilder = new PipelineStatusBuilder(totalSplits, completedDrivers, getActivePartitionedSplitsWeight(), partitioned);
+
+        accumulator.spilledDataSize += this.spilledDataSize.get();
+
+        accumulator.totalScheduledTime += this.totalScheduledTime.get();
+        accumulator.totalCpuTime += this.totalCpuTime.get();
+        accumulator.totalBlockedTime += this.totalBlockedTime.get();
+
+        if (inputPipeline) {
+            accumulator.physicalInputDataSize += this.physicalInputDataSize.get();
+            accumulator.physicalInputPositions += this.physicalInputPositions.get();
+            accumulator.physicalInputReadTime += this.physicalInputReadTime.get();
+
+            accumulator.internalNetworkInputDataSize += this.internalNetworkInputDataSize.get();
+            accumulator.internalNetworkInputPositions += this.internalNetworkInputPositions.get();
+
+            accumulator.processedInputDataSize += this.processedInputDataSize.get();
+            accumulator.processedInputPositions += this.processedInputPositions.get();
+
+            accumulator.inputBlockedTime += this.inputBlockedTime.get();
+        }
+
+        if (outputPipeline) {
+            accumulator.outputDataSize += this.outputDataSize.get();
+            accumulator.outputPositions += this.outputPositions.get();
+
+            accumulator.outputBlockedTime += this.outputBlockedTime.get();
+        }
+
+        accumulator.physicalWrittenDataSize += this.physicalWrittenDataSize.get();
+
+        boolean hasUnfinishedDrivers = false;
+        boolean unfinishedDriversFullyBlocked = true;
+        for (DriverContext driverContext : driverContexts) {
+            switch (driverContext.accumulateSummarizedStats(accumulator, inputPipeline, outputPipeline)) {
+                case QUEUED -> pipelineStatusBuilder.accumulateQueued();
+                case RUNNING -> {
+                    pipelineStatusBuilder.accumulateRunning(driverContext.getSplitWeight());
+                    hasUnfinishedDrivers = true;
+                    unfinishedDriversFullyBlocked = false;
+                }
+                case BLOCKED -> {
+                    pipelineStatusBuilder.accumulateBlocked(driverContext.getSplitWeight());
+                    hasUnfinishedDrivers = true;
+                }
+                case FINISHED_RUNNING -> pipelineStatusBuilder.accumulateRunning(driverContext.getSplitWeight());
+                case FINISHED_BLOCKED -> pipelineStatusBuilder.accumulateBlocked(driverContext.getSplitWeight());
+            }
+        }
+
+        PipelineStatus pipelineStatus = pipelineStatusBuilder.build();
+        boolean pipelineFullyBlocked = hasUnfinishedDrivers && unfinishedDriversFullyBlocked;
+
+        if (pipelineStatus.runningDrivers() > 0 || pipelineStatus.runningPartitionedDrivers() > 0 || pipelineStatus.blockedDrivers() > 0) {
+            // pipeline is running
+            accumulator.hasRunningPipelines = true;
+            accumulator.runningPipelinesFullyBlocked &= pipelineFullyBlocked;
+        }
+
+        accumulator.totalDrivers += completedDrivers + driverContexts.size();
+        accumulator.queuedDrivers += pipelineStatus.queuedDrivers();
+        accumulator.queuedPartitionedDrivers += pipelineStatus.queuedPartitionedDrivers();
+        accumulator.queuedPartitionedSplitsWeight += pipelineStatus.queuedPartitionedSplitsWeight();
+        accumulator.runningDrivers += pipelineStatus.runningDrivers();
+        accumulator.runningPartitionedDrivers += pipelineStatus.runningPartitionedDrivers();
+        accumulator.runningPartitionedSplitsWeight += pipelineStatus.runningPartitionedSplitsWeight();
+        accumulator.blockedDrivers += pipelineStatus.blockedDrivers();
+        accumulator.completedDrivers += completedDrivers;
+    }
+
+    public PipelineStats getPipelineStats()
+    {
+        updateTimestampsIfDone();
 
         int completedDrivers = this.completedDrivers.get();
         List<DriverContext> driverContexts = ImmutableList.copyOf(this.drivers.values());
@@ -650,11 +739,11 @@ public class PipelineContext
     }
 
     /**
-     * Allows building a {@link PipelineStatus} either from a series of {@link DriverContext} instances or
-     * {@link DriverStats} instances. In {@link PipelineContext#getPipelineStats()} where {@link DriverStats}
-     * instances are already created as a state snapshot of {@link DriverContext}, using those instead of
-     * re-checking the fields on {@link DriverContext} is cheaper since it avoids extra volatile reads and
-     * reduces the opportunities to read inconsistent values
+     * Allows building a {@link PipelineStatus} from a series of {@link DriverContext} instances,
+     * {@link DriverStats} instances, or summarized per-driver states. In {@link PipelineContext#getPipelineStats()}
+     * where {@link DriverStats} instances are already created as a state snapshot of {@link DriverContext}, using
+     * those instead of re-checking the fields on {@link DriverContext} is cheaper since it avoids extra volatile reads
+     * and reduces the opportunities to read inconsistent values.
      */
     private static final class PipelineStatusBuilder
     {
@@ -683,18 +772,33 @@ public class PipelineContext
             this.partitioned = partitioned;
         }
 
+        public void accumulateQueued()
+        {
+            physicallyQueuedDrivers++;
+        }
+
+        public void accumulateBlocked(long splitWeight)
+        {
+            blockedDrivers++;
+            blockedSplitsWeight += splitWeight;
+        }
+
+        public void accumulateRunning(long splitWeight)
+        {
+            runningDrivers++;
+            runningSplitsWeight += splitWeight;
+        }
+
         public void accumulate(DriverContext driverContext)
         {
             if (!driverContext.isExecutionStarted()) {
-                physicallyQueuedDrivers++;
+                accumulateQueued();
             }
             else if (driverContext.isFullyBlocked()) {
-                blockedDrivers++;
-                blockedSplitsWeight += driverContext.getSplitWeight();
+                accumulateBlocked(driverContext.getSplitWeight());
             }
             else {
-                runningDrivers++;
-                runningSplitsWeight += driverContext.getSplitWeight();
+                accumulateRunning(driverContext.getSplitWeight());
             }
         }
 
@@ -702,15 +806,13 @@ public class PipelineContext
         {
             if (driverStats.getStartTime() == null) {
                 // driver has not started running
-                physicallyQueuedDrivers++;
+                accumulateQueued();
             }
             else if (driverStats.isFullyBlocked()) {
-                blockedDrivers++;
-                blockedSplitsWeight += splitWeight;
+                accumulateBlocked(splitWeight);
             }
             else {
-                runningDrivers++;
-                runningSplitsWeight += splitWeight;
+                accumulateRunning(splitWeight);
             }
         }
 

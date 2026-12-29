@@ -1682,6 +1682,12 @@ public class TestPagePartitioner
         }
 
         @Override
+        public OutputBufferInfo getSummarizedInfo()
+        {
+            return null;
+        }
+
+        @Override
         public BufferState getState()
         {
             return BufferState.NO_MORE_BUFFERS;

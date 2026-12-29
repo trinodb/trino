@@ -716,6 +716,12 @@ public class TestPagePartitionerPool
         }
 
         @Override
+        public OutputBufferInfo getSummarizedInfo()
+        {
+            return getInfo().summarize();
+        }
+
+        @Override
         public BufferState getState()
         {
             throw new UnsupportedOperationException();

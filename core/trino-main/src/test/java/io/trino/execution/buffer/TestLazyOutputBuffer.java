@@ -73,6 +73,26 @@ public class TestLazyOutputBuffer
         assertThat(bufferInfos.get(1).finished()).isFalse();
     }
 
+    @Test
+    public void testSummarizedInfoParity()
+    {
+        LazyOutputBuffer buffer = createUninitializedBuffer();
+        assertThat(buffer.getSummarizedInfo()).isEqualTo(buffer.getInfo().summarize());
+        assertThat(buffer.getSummarizedInfo().type()).isEqualTo("UNINITIALIZED");
+
+        PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED)
+                .withBuffer(new OutputBufferId(0), 0)
+                .withNoMoreBufferIds();
+        buffer.setOutputBuffers(outputBuffers);
+        addPage(buffer, createPage(0), 0);
+
+        OutputBufferInfo expected = buffer.getInfo().summarize();
+        OutputBufferInfo actual = buffer.getSummarizedInfo();
+        assertThat(actual).isEqualTo(expected);
+        assertThat(actual.type()).isEqualTo("PARTITIONED");
+        assertThat(actual.totalBufferedPages()).isEqualTo(1);
+    }
+
     private static LazyOutputBuffer createUninitializedBuffer()
     {
         return createUninitializedBuffer(DataSize.of(1, MEGABYTE));

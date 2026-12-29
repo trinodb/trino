@@ -13,7 +13,6 @@
  */
 package io.trino.server;
 
-import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.inject.Inject;
@@ -69,7 +68,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 
-import static com.google.common.collect.Iterables.transform;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addTimeout;
 import static io.airlift.jaxrs.AsyncResponseHandler.bindAsyncResponse;
@@ -139,11 +137,7 @@ public class TaskResource
     @Produces(MediaType.APPLICATION_JSON)
     public List<TaskInfo> getAllTaskInfo(@Context UriInfo uriInfo)
     {
-        List<TaskInfo> allTaskInfo = taskManager.getAllTaskInfo();
-        if (shouldSummarize(uriInfo)) {
-            allTaskInfo = ImmutableList.copyOf(transform(allTaskInfo, TaskInfo::summarize));
-        }
-        return allTaskInfo;
+        return taskManager.getAllTaskInfo(shouldSummarize(uriInfo));
     }
 
     @POST
@@ -178,11 +172,8 @@ public class TaskResource
                 taskUpdateRequest.splitAssignments(),
                 taskUpdateRequest.outputIds(),
                 taskUpdateRequest.dynamicFilterDomains(),
-                taskUpdateRequest.speculative());
-
-        if (shouldSummarize(uriInfo)) {
-            taskInfo = taskInfo.summarize();
-        }
+                taskUpdateRequest.speculative(),
+                shouldSummarize(uriInfo));
 
         asyncResponse.resume(Response.ok().entity(taskInfo).build());
     }
@@ -208,27 +199,20 @@ public class TaskResource
             return;
         }
 
+        boolean summarize = shouldSummarize(uriInfo);
         if (currentVersion == null || maxWait == null) {
-            TaskInfo taskInfo = taskManager.getTaskInfo(taskId);
-            if (shouldSummarize(uriInfo)) {
-                taskInfo = taskInfo.summarize();
-            }
-            asyncResponse.resume(taskInfo);
+            asyncResponse.resume(taskManager.getTaskInfo(taskId, summarize));
             return;
         }
 
         Duration waitTime = randomizeWaitTime(maxWait);
-        ListenableFuture<TaskInfo> futureTaskInfo = taskManager.getTaskInfo(taskId, currentVersion);
+        ListenableFuture<TaskInfo> futureTaskInfo = taskManager.getTaskInfo(taskId, currentVersion, summarize);
         if (!futureTaskInfo.isDone()) {
             futureTaskInfo = addTimeout(
                     futureTaskInfo,
-                    () -> taskManager.getTaskInfo(taskId),
+                    () -> taskManager.getTaskInfo(taskId, summarize),
                     waitTime,
                     timeoutExecutor);
-        }
-
-        if (shouldSummarize(uriInfo)) {
-            futureTaskInfo = Futures.transform(futureTaskInfo, TaskInfo::summarize, directExecutor());
         }
 
         ListenableFuture<Response> response = Futures.transform(futureTaskInfo, taskInfo -> Response.ok(taskInfo).build(), directExecutor());
@@ -317,19 +301,11 @@ public class TaskResource
     {
         requireNonNull(taskId, "taskId is null");
         failRequestIfNodeInstanceMismatch(expectedNodeInstanceId);
-        TaskInfo taskInfo;
-
+        boolean summarize = shouldSummarize(uriInfo);
         if (abort) {
-            taskInfo = taskManager.abortTask(taskId);
+            return taskManager.abortTask(taskId, summarize);
         }
-        else {
-            taskInfo = taskManager.cancelTask(taskId);
-        }
-
-        if (shouldSummarize(uriInfo)) {
-            taskInfo = taskInfo.summarize();
-        }
-        return taskInfo;
+        return taskManager.cancelTask(taskId, summarize);
     }
 
     @POST
@@ -339,12 +315,13 @@ public class TaskResource
     public TaskInfo failTask(
             @PathParam("taskId") TaskId taskId,
             FailTaskRequest failTaskRequest,
-            @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId)
+            @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId,
+            @Context UriInfo uriInfo)
     {
         requireNonNull(taskId, "taskId is null");
         requireNonNull(failTaskRequest, "failTaskRequest is null");
         failRequestIfNodeInstanceMismatch(expectedNodeInstanceId);
-        return taskManager.failTask(taskId, failTaskRequest.getFailureInfo().toException());
+        return taskManager.failTask(taskId, failTaskRequest.getFailureInfo().toException(), shouldSummarize(uriInfo));
     }
 
     @GET

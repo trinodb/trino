@@ -545,6 +545,19 @@ public class TaskContext
         return createTaskStats(accumulator, pipelineStats);
     }
 
+    public TaskStats getSummarizedTaskStats()
+    {
+        // check for end state to avoid callback ordering problems
+        updateStatsIfDone(taskStateMachine.getState());
+
+        TaskStatsAccumulator accumulator = new TaskStatsAccumulator();
+        for (PipelineContext pipelineContext : pipelineContexts) {
+            pipelineContext.accumulateSummarizedStats(accumulator);
+        }
+
+        return createTaskStats(accumulator, ImmutableList.of());
+    }
+
     private TaskStats createTaskStats(TaskStatsAccumulator accumulator, List<PipelineStats> pipelineStats)
     {
         long startNanos = this.startNanos.get();
@@ -673,6 +686,14 @@ public class TaskContext
         boolean runningPipelinesFullyBlocked = true;
         @Nullable
         private EnumSet<BlockedReason> blockedReasons;
+
+        void addBlockedReason(BlockedReason reason)
+        {
+            if (blockedReasons == null) {
+                blockedReasons = EnumSet.noneOf(BlockedReason.class);
+            }
+            blockedReasons.add(reason);
+        }
 
         void addBlockedReasons(Set<BlockedReason> reasons)
         {

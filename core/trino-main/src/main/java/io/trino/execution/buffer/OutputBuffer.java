@@ -30,6 +30,14 @@ public interface OutputBuffer
     OutputBufferInfo getInfo();
 
     /**
+     * Gets the current summarized state of this buffer, omitting per-consumer buffer details,
+     * utilization histograms, spooling output stats, and metrics. This method is guaranteed to
+     * not block or acquire contended locks, but the stats in the info object may be internally
+     * inconsistent.
+     */
+    OutputBufferInfo getSummarizedInfo();
+
+    /**
      * Get buffer state
      */
     BufferState getState();

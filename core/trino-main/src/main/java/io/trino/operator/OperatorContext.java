@@ -554,6 +554,12 @@ public class OperatorContext
         return spillContext.getSpilledBytes();
     }
 
+    @Nullable
+    BlockedReason getBlockedReason()
+    {
+        return memoryFuture.get().isDone() ? null : WAITING_FOR_MEMORY;
+    }
+
     OperatorStatsSummary createStatsSummary(int stageId, int pipelineId)
     {
         return new OperatorStatsSummary(stageId, pipelineId, operatorId, planNodeId, sourceId, operatorType);
@@ -596,7 +602,7 @@ public class OperatorContext
                 peakUserMemoryReservation.get(),
                 peakRevocableMemoryReservation.get(),
                 spillContext.getSpilledBytes(),
-                memoryFuture.get().isDone() ? Optional.empty() : Optional.of(WAITING_FOR_MEMORY),
+                Optional.ofNullable(getBlockedReason()),
                 info);
     }
 
@@ -678,7 +684,7 @@ public class OperatorContext
 
                 DataSize.ofBytes(spillContext.getSpilledBytes()),
 
-                memoryFuture.get().isDone() ? Optional.empty() : Optional.of(WAITING_FOR_MEMORY),
+                Optional.ofNullable(getBlockedReason()),
                 info);
     }
 

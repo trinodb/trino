@@ -1306,6 +1306,30 @@ public class TestBroadcastOutputBuffer
         assertThat(memoryManager.getBufferedBytes()).isEqualTo(0);
     }
 
+    @Test
+    public void testSummarizedInfoParity()
+    {
+        BroadcastOutputBuffer buffer = createBroadcastBuffer(
+                PipelinedOutputBuffers.createInitial(BROADCAST)
+                        .withBuffer(FIRST, BROADCAST_PARTITION_ID)
+                        .withBuffer(SECOND, BROADCAST_PARTITION_ID)
+                        .withNoMoreBufferIds(),
+                sizeOfPages(10));
+
+        addPage(buffer, createPage(0));
+        addPage(buffer, createPage(1));
+        BufferResult firstResult = getBufferResult(buffer, FIRST, 0, sizeOfPages(1), MAX_WAIT);
+        acknowledgeBufferResult(buffer, FIRST, firstResult.nextToken());
+        BufferResult secondResult = getBufferResult(buffer, SECOND, 0, sizeOfPages(1), MAX_WAIT);
+        acknowledgeBufferResult(buffer, SECOND, secondResult.nextToken());
+
+        OutputBufferInfo expected = buffer.getInfo().summarize();
+        OutputBufferInfo actual = buffer.getSummarizedInfo();
+        assertThat(actual).isEqualTo(expected);
+        assertThat(actual.totalPagesSent()).isEqualTo(2);
+        assertThat(actual.totalBufferedPages()).isEqualTo(1);
+    }
+
     private BroadcastOutputBuffer createBroadcastBuffer(OutputBuffers outputBuffers, DataSize dataSize)
     {
         return createBroadcastBuffer(outputBuffers, dataSize, () -> {});

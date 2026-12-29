@@ -41,8 +41,11 @@ import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.memory.MemoryPool;
 import io.trino.memory.QueryContext;
 import io.trino.operator.DriverYieldScanner;
+import io.trino.operator.PipelineContext;
 import io.trino.operator.TaskContext;
+import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.QueryId;
+import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.Domain;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.LocalExecutionPlanner;
@@ -154,6 +157,7 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED)
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                false,
                 false);
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(taskInfo.taskStatus().version()).isEqualTo(STARTING_VERSION);
@@ -171,6 +175,7 @@ public class TestSqlTask
                 PipelinedOutputBuffers.createInitial(PARTITIONED)
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                false,
                 false);
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FINISHED);
 
@@ -195,6 +200,7 @@ public class TestSqlTask
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                false,
                 false);
 
         TaskInfo taskInfo = sqlTask.getTaskInfo(STARTING_VERSION).get();
@@ -244,6 +250,7 @@ public class TestSqlTask
                         .withBuffer(OUT, 0)
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                false,
                 false);
         assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.RUNNING);
         assertThat(taskInfo.stats().endTime()).isNull();
@@ -328,6 +335,7 @@ public class TestSqlTask
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                false,
                 false);
 
         TaskInfo taskInfo = sqlTask.getTaskInfo(STARTING_VERSION).get();
@@ -437,6 +445,7 @@ public class TestSqlTask
                         .withBuffer(OUT, 0)
                         .withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                false,
                 false);
 
         assertThat(sqlTask.getTaskStatus().dynamicFiltersVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION);
@@ -468,6 +477,7 @@ public class TestSqlTask
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), false)),
                 outputBuffers,
                 ImmutableMap.of(),
+                false,
                 false);
 
         assertThat(sqlTask.getTaskStatus().dynamicFiltersVersion()).isEqualTo(INITIAL_DYNAMIC_FILTERS_VERSION);
@@ -506,6 +516,7 @@ public class TestSqlTask
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), false)),
                 PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                 ImmutableMap.of(),
+                false,
                 false);
         // runs after the task execution's listener for the same state, which closes the dynamic filter source
         SettableFuture<Void> terminatingStateNotified = SettableFuture.create();
@@ -611,6 +622,146 @@ public class TestSqlTask
         }, directExecutor());
         sqlTask.cancel();
         assertThat(stateAtOnDone.get(10, SECONDS)).isEqualTo(TaskState.CANCELED);
+    }
+
+    @Test
+    @Timeout(30)
+    public void testSummarizedTaskInfoRunningAndDone()
+            throws Exception
+    {
+        SqlTask sqlTask = createInitialTask();
+
+        // Uninitialized running task
+        TaskInfo initialSummarized = sqlTask.getTaskInfo(true);
+        TaskInfo initialExpected = sqlTask.getTaskInfo(false).summarize();
+        assertThat(initialSummarized.taskStatus().state()).isEqualTo(TaskState.RUNNING);
+        assertThat(initialSummarized.stats().pipelines()).isEmpty();
+        assertThat(initialSummarized.outputBuffers()).isEqualTo(initialExpected.outputBuffers());
+
+        // Update with summarize=true while running
+        OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds();
+        TaskInfo runningSummarized = sqlTask.updateTask(
+                TEST_SESSION,
+                Span.getInvalid(),
+                Optional.of(PLAN_FRAGMENT),
+                ImmutableMap.of(),
+                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), false)),
+                outputBuffers,
+                ImmutableMap.of(),
+                false,
+                true);
+        assertThat(runningSummarized.taskStatus().state()).isEqualTo(TaskState.RUNNING);
+        assertThat(runningSummarized.stats().pipelines()).isEmpty();
+        assertThat(runningSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
+        assertThat(runningSummarized.outputBuffers().utilization()).isEmpty();
+        assertThat(runningSummarized.outputBuffers().spoolingOutputStats()).isEmpty();
+        assertThat(runningSummarized.outputBuffers().metrics()).isEmpty();
+
+        // Register a counting pipeline metrics supplier to prove running summarized polls skip the full build
+        TaskContext taskContext = sqlTask.getQueryContext().getTaskContextByTaskId(sqlTask.getTaskId());
+        PipelineContext pipelineContext = taskContext.getPipelineContexts().getFirst();
+        AtomicInteger metricsSupplierCalls = new AtomicInteger();
+        pipelineContext.setPipelineOperatorMetricsSupplier(0, () -> new Metrics(ImmutableMap.of("calls", new LongCount(metricsSupplierCalls.incrementAndGet()))));
+
+        assertThat(sqlTask.getTaskInfo(true).stats().pipelines()).isEmpty();
+        assertThat(metricsSupplierCalls.get()).isZero();
+        assertThat(sqlTask.getTaskInfo(false).stats().pipelines()).isNotEmpty();
+        assertThat(metricsSupplierCalls.get()).isEqualTo(1);
+
+        // Complete the split assignment so task transitions to FLUSHING (still not done)
+        sqlTask.updateTask(
+                TEST_SESSION,
+                Span.getInvalid(),
+                Optional.of(PLAN_FRAGMENT),
+                ImmutableMap.of(),
+                ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(), true)),
+                outputBuffers,
+                ImmutableMap.of(),
+                false,
+                true);
+
+        TaskInfo flushingSummarized = sqlTask.getTaskInfo(STARTING_VERSION, true).get();
+        assertThat(flushingSummarized.taskStatus().state()).isEqualTo(TaskState.FLUSHING);
+        assertThat(flushingSummarized.stats().pipelines()).isEmpty();
+        assertThat(flushingSummarized.stats().totalDrivers()).isGreaterThan(0);
+        assertThat(flushingSummarized.stats().completedDrivers()).isGreaterThan(0);
+        assertThat(flushingSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
+        assertThat(flushingSummarized.outputBuffers().utilization()).isEmpty();
+        assertThat(flushingSummarized.outputBuffers().metrics()).isEmpty();
+        assertThat(metricsSupplierCalls.get()).isEqualTo(1);
+
+        // Destroy output to finish the task, then verify TaskInfo.summarize() final semantics are preserved
+        sqlTask.destroyTaskResults(OUT);
+        TaskInfo finishedSummarized = sqlTask.getTaskInfo(flushingSummarized.taskStatus().version(), true).get();
+        assertThat(finishedSummarized.taskStatus().state()).isEqualTo(TaskState.FINISHED);
+        TaskInfo finishedExpected = sqlTask.getTaskInfo(false).summarize();
+        assertThat(finishedSummarized.stats().pipelines()).isNotEmpty();
+        assertThat(finishedSummarized.stats().pipelines()).allSatisfy(pipeline -> assertThat(pipeline.getDrivers()).isEmpty());
+        assertThat(finishedSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
+        assertThat(finishedSummarized.outputBuffers().utilization()).isPresent();
+        assertThat(finishedSummarized.outputBuffers().metrics()).isPresent();
+        assertThat(finishedSummarized.outputBuffers().type()).isEqualTo(finishedExpected.outputBuffers().type());
+        assertThat(finishedSummarized.outputBuffers().state()).isEqualTo(finishedExpected.outputBuffers().state());
+        assertThat(finishedSummarized.stats().pipelines().size()).isEqualTo(finishedExpected.stats().pipelines().size());
+
+        // Updating an already finished task with summarize=true must still return final summarized TaskInfo
+        TaskInfo updateAfterDoneSummarized = sqlTask.updateTask(
+                TEST_SESSION,
+                Span.getInvalid(),
+                Optional.of(PLAN_FRAGMENT),
+                ImmutableMap.of(),
+                ImmutableList.of(),
+                outputBuffers,
+                ImmutableMap.of(),
+                false,
+                true);
+        assertThat(updateAfterDoneSummarized.taskStatus().state()).isEqualTo(TaskState.FINISHED);
+        assertThat(updateAfterDoneSummarized.stats().pipelines()).isNotEmpty();
+        assertThat(updateAfterDoneSummarized.stats().pipelines()).allSatisfy(pipeline -> assertThat(pipeline.getDrivers()).isEmpty());
+        assertThat(updateAfterDoneSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
+        assertThat(updateAfterDoneSummarized.outputBuffers().utilization()).isPresent();
+        assertThat(updateAfterDoneSummarized.outputBuffers().metrics()).isPresent();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testSummarizedCancelAbortAndFail()
+    {
+        OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds();
+
+        SqlTask canceledTask = createInitialTask();
+        updateTask(canceledTask, EMPTY_SPLIT_ASSIGNMENTS, outputBuffers);
+        TaskInfo cancelSummarized = canceledTask.cancel(true);
+        assertThat(cancelSummarized.taskStatus().state().isTerminatingOrDone()).isTrue();
+        assertThat(cancelSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
+
+        SqlTask abortedTask = createInitialTask();
+        updateTask(abortedTask, EMPTY_SPLIT_ASSIGNMENTS, outputBuffers);
+        TaskInfo abortSummarized = abortedTask.abort(true);
+        assertThat(abortSummarized.taskStatus().state().isTerminatingOrDone()).isTrue();
+        assertThat(abortSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
+
+        SqlTask failedTask = createInitialTask();
+        updateTask(failedTask, EMPTY_SPLIT_ASSIGNMENTS, outputBuffers);
+        TaskInfo failSummarized = failedTask.failed(new Exception("test failure"), true);
+        assertThat(failSummarized.taskStatus().state().isTerminatingOrDone()).isTrue();
+        assertThat(failSummarized.outputBuffers().pipelinedBufferStates()).isEmpty();
+
+        // Missing fragment after installing output buffers throws in updateTask and exercises failed(e, summarize)
+        SqlTask failedOnUpdateTask = createInitialTask();
+        TaskInfo failedOnUpdate = failedOnUpdateTask.updateTask(
+                TEST_SESSION,
+                Span.getInvalid(),
+                Optional.empty(),
+                ImmutableMap.of(),
+                EMPTY_SPLIT_ASSIGNMENTS,
+                outputBuffers,
+                ImmutableMap.of(),
+                false,
+                true);
+        assertThat(failedOnUpdate.taskStatus().state().isTerminatingOrDone()).isTrue();
+        assertThat(failedOnUpdate.outputBuffers().type()).isEqualTo("PARTITIONED");
+        assertThat(failedOnUpdate.outputBuffers().pipelinedBufferStates()).isEmpty();
     }
 
     private SqlTask createInitialTask()

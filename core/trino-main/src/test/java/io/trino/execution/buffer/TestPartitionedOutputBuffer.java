@@ -838,6 +838,32 @@ public class TestPartitionedOutputBuffer
         assertThat(memoryManager.getBufferedBytes()).isEqualTo(0);
     }
 
+    @Test
+    public void testSummarizedInfoParity()
+    {
+        PartitionedOutputBuffer buffer = createPartitionedBuffer(
+                PipelinedOutputBuffers.createInitial(PARTITIONED)
+                        .withBuffer(FIRST, 0)
+                        .withBuffer(SECOND, 1)
+                        .withBuffer(THIRD, 2)
+                        .withNoMoreBufferIds(),
+                sizeOfPages(20));
+
+        addPage(buffer, createPage(0), 0);
+        addPage(buffer, createPage(1), 0);
+        addPage(buffer, createPage(2), 1);
+        addPage(buffer, createPage(3), 2);
+        // read and acknowledge one page from FIRST, and destroy THIRD
+        BufferResult result = getBufferResult(buffer, FIRST, 0, sizeOfPages(1), MAX_WAIT);
+        acknowledgeBufferResult(buffer, FIRST, result.nextToken());
+        buffer.destroy(THIRD);
+
+        OutputBufferInfo expected = buffer.getInfo().summarize();
+        OutputBufferInfo actual = buffer.getSummarizedInfo();
+        assertThat(actual).isEqualTo(expected);
+        assertThat(actual.totalBufferedPages()).isEqualTo(2);
+    }
+
     private PartitionedOutputBuffer createPartitionedBuffer(PipelinedOutputBuffers buffers, DataSize dataSize)
     {
         return new PartitionedOutputBuffer(

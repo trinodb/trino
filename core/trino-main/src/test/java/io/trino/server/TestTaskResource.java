@@ -13,15 +13,37 @@
  */
 package io.trino.server;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Key;
 import io.airlift.http.client.HttpClient;
+import io.airlift.http.client.JsonResponseHandler;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.StatusResponseHandler.StatusResponse;
+import io.airlift.json.JsonCodec;
+import io.airlift.json.JsonCodecFactory;
+import io.opentelemetry.api.trace.Span;
+import io.trino.cost.StatsAndCosts;
 import io.trino.execution.SqlTask;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.execution.TaskInfo;
+import io.trino.execution.buffer.OutputBuffers;
+import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.buffer.PipelinedOutputBuffers.OutputBufferId;
 import io.trino.operator.ForExchange;
+import io.trino.operator.RetryPolicy;
 import io.trino.server.testing.TestingTrinoServer;
+import io.trino.sql.planner.Partitioning;
+import io.trino.sql.planner.PartitioningScheme;
+import io.trino.sql.planner.PlanFragment;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.PlanFragmentId;
+import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.plan.RemoteSourceNode;
+import io.trino.util.Failures;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -29,17 +51,29 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.time.Instant;
+import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 
+import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
 import static io.airlift.http.client.HttpStatus.NO_CONTENT;
 import static io.airlift.http.client.HttpStatus.OK;
 import static io.airlift.http.client.HttpStatus.PRECONDITION_FAILED;
 import static io.airlift.http.client.HttpUriBuilder.uriBuilderFrom;
+import static io.airlift.http.client.JsonBodyGenerator.jsonBodyGenerator;
+import static io.airlift.http.client.JsonResponseHandler.createJsonResponseHandler;
+import static io.airlift.http.client.Request.Builder.prepareDelete;
 import static io.airlift.http.client.Request.Builder.prepareGet;
+import static io.airlift.http.client.Request.Builder.preparePost;
 import static io.airlift.http.client.StatusResponseHandler.createStatusResponseHandler;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.server.InternalHeaders.TRINO_MAX_SIZE_HEADER;
 import static io.trino.server.InternalHeaders.TRINO_NODE_INSTANCE_ID_HEADER;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -150,6 +184,129 @@ final class TestTaskResource
 
         assertThat(getTaskStatus(taskId, Optional.empty()).getStatusCode()).isEqualTo(OK.code());
         assertThat(sqlTask.lastHeartbeat()).isAfter(heartbeatBeforeResultsRead);
+    }
+
+    @Test
+    void testSummarizeQueryParameter()
+    {
+        JsonCodecFactory codecFactory = server.getInstance(Key.get(JsonCodecFactory.class));
+        JsonCodec<TaskInfo> taskInfoCodec = codecFactory.jsonCodec(TaskInfo.class);
+        JsonCodec<List<TaskInfo>> taskInfoListCodec = codecFactory.listJsonCodec(TaskInfo.class);
+        JsonCodec<FailTaskRequest> failTaskRequestCodec = codecFactory.jsonCodec(FailTaskRequest.class);
+        JsonResponseHandler<TaskInfo> taskInfoHandler = createJsonResponseHandler(taskInfoCodec);
+        JsonResponseHandler<List<TaskInfo>> taskInfoListHandler = createJsonResponseHandler(taskInfoListCodec);
+
+        TaskId taskId = new TaskId(new StageId("summarize_task_resource", 0), 0, 0);
+        startRunningTask(taskId);
+
+        // Unsummarized response includes pipeline stats and detailed output buffer metadata
+        Request getFull = prepareGet()
+                .setUri(uriBuilderFrom(server.getBaseUrl())
+                        .appendPath("/v1/task")
+                        .appendPath(taskId.toString())
+                        .build())
+                .build();
+        TaskInfo fullInfo = httpClient.execute(getFull, taskInfoHandler);
+        assertThat(fullInfo.stats().pipelines()).isNotEmpty();
+        assertThat(fullInfo.outputBuffers().pipelinedBufferStates()).isPresent();
+        assertThat(fullInfo.outputBuffers().utilization()).isPresent();
+        assertThat(fullInfo.outputBuffers().metrics()).isPresent();
+
+        Request getSummarized = prepareGet()
+                .setUri(uriBuilderFrom(server.getBaseUrl())
+                        .appendPath("/v1/task")
+                        .appendPath(taskId.toString())
+                        .addParameter("summarize")
+                        .build())
+                .build();
+        TaskInfo summarizedInfo = httpClient.execute(getSummarized, taskInfoHandler);
+        assertThat(summarizedInfo.taskStatus().taskId()).isEqualTo(taskId);
+        assertThat(summarizedInfo.stats().pipelines()).isEmpty();
+        assertThat(summarizedInfo.outputBuffers().pipelinedBufferStates()).isEmpty();
+        assertThat(summarizedInfo.outputBuffers().utilization()).isEmpty();
+        assertThat(summarizedInfo.outputBuffers().metrics()).isEmpty();
+
+        Request getAllSummarized = prepareGet()
+                .setUri(uriBuilderFrom(server.getBaseUrl())
+                        .appendPath("/v1/task")
+                        .addParameter("summarize")
+                        .build())
+                .build();
+        List<TaskInfo> allSummarized = httpClient.execute(getAllSummarized, taskInfoListHandler);
+        assertThat(allSummarized)
+                .anySatisfy(info -> {
+                    assertThat(info.taskStatus().taskId()).isEqualTo(taskId);
+                    assertThat(info.stats().pipelines()).isEmpty();
+                    assertThat(info.outputBuffers().pipelinedBufferStates()).isEmpty();
+                });
+
+        Request deleteSummarized = prepareDelete()
+                .setUri(uriBuilderFrom(server.getBaseUrl())
+                        .appendPath("/v1/task")
+                        .appendPath(taskId.toString())
+                        .addParameter("abort", "true")
+                        .addParameter("summarize")
+                        .build())
+                .build();
+        TaskInfo deletedInfo = httpClient.execute(deleteSummarized, taskInfoHandler);
+        assertThat(deletedInfo.taskStatus().taskId()).isEqualTo(taskId);
+        assertThat(deletedInfo.taskStatus().state().isTerminatingOrDone()).isTrue();
+        assertThat(deletedInfo.outputBuffers().pipelinedBufferStates()).isEmpty();
+
+        TaskId failTaskId = new TaskId(new StageId("summarize_fail_task_resource", 0), 0, 0);
+        startRunningTask(failTaskId);
+        Request failSummarized = preparePost()
+                .setUri(uriBuilderFrom(server.getBaseUrl())
+                        .appendPath("/v1/task")
+                        .appendPath(failTaskId.toString())
+                        .appendPath("fail")
+                        .addParameter("summarize")
+                        .build())
+                .setHeader(CONTENT_TYPE, APPLICATION_JSON)
+                .setBodyGenerator(jsonBodyGenerator(failTaskRequestCodec, new FailTaskRequest(Failures.toFailure(new RuntimeException("test failure")))))
+                .build();
+        TaskInfo failedInfo = httpClient.execute(failSummarized, taskInfoHandler);
+        assertThat(failedInfo.taskStatus().taskId()).isEqualTo(failTaskId);
+        assertThat(failedInfo.taskStatus().state().isTerminatingOrDone()).isTrue();
+        assertThat(failedInfo.outputBuffers().pipelinedBufferStates()).isEmpty();
+    }
+
+    private void startRunningTask(TaskId taskId)
+    {
+        Symbol symbol = new Symbol(BIGINT, "col");
+        PlanFragment fragment = new PlanFragment(
+                new PlanFragmentId("fragment"),
+                new RemoteSourceNode(
+                        new PlanNodeId("remoteSource"),
+                        new PlanFragmentId("source"),
+                        ImmutableList.of(symbol),
+                        Optional.empty(),
+                        ExchangeNode.Type.GATHER,
+                        RetryPolicy.NONE),
+                ImmutableSet.of(symbol),
+                SINGLE_DISTRIBUTION,
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), ImmutableList.of(symbol))
+                        .withBucketToPartition(Optional.of(new int[1])),
+                OptionalInt.empty(),
+                StatsAndCosts.empty(),
+                ImmutableList.of(),
+                ImmutableMap.of());
+        OutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(PARTITIONED)
+                .withBuffer(new OutputBufferId(0), 0)
+                .withNoMoreBufferIds();
+        server.getTaskManager().updateTask(
+                TEST_SESSION,
+                taskId,
+                Span.getInvalid(),
+                Optional.of(fragment),
+                ImmutableMap.of(),
+                ImmutableList.of(),
+                outputBuffers,
+                ImmutableMap.of(),
+                false,
+                false);
     }
 
     private StatusResponse getTaskStatus(TaskId taskId, Optional<String> nodeInstanceId)
