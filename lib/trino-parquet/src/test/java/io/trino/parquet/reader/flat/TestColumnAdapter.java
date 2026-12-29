@@ -48,6 +48,8 @@ final class TestColumnAdapter
             // Zero, one, two, and three transitions, each starting once with nulls and once with values
             0L,
             ~0L,
+            // A second word without nulls, because adjacent ones are copied in one call
+            ~0L,
             0xFFFF_FFFF_FFF0_0000L,
             0x0000_0000_000F_FFFFL,
             0x0000_0FFF_FFC0_0000L,
@@ -62,6 +64,10 @@ final class TestColumnAdapter
             0x8421_8421_8421_8421L,
             // Scattered nulls with three quarters of the positions valid, ending with a null
             0x7BDE_7BDE_7BDE_7BDEL,
+            // Adjacent words without nulls that follow other values, so their copy does not start at the first value
+            ~0L,
+            ~0L,
+            ~0L,
     };
     // Positions after the batch, which must not be written
     private static final int DESTINATION_PADDING = 5;
