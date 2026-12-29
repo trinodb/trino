@@ -2303,6 +2303,41 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    void testInsertAfterCaseOnlyRenameOfPartitionColumn()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_insert_case_only_rename_partition", "(x int, p int) WITH (column_mapping_mode = 'name', partitioned_by = ARRAY['p'])")) {
+            Path tableLocation = Path.of(URI.create(getTableLocation(table.getName())));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 1)", 1);
+
+            // A table that enabled column mapping later keeps its column names, here an upper case P, as physical names
+            String physicalName = (String) getColumnsMetadata(loadMetadataEntry(0, tableLocation)).get("p").get("delta.columnMapping.physicalName");
+            for (String logFile : List.of("00000000000000000000.json", "00000000000000000001.json")) {
+                Path logPath = tableLocation.resolve("_delta_log").resolve(logFile);
+                String log = Files.readString(logPath)
+                        .replace(physicalName, "P")
+                        .replace("\\\"name\\\":\\\"p\\\"", "\\\"name\\\":\\\"P\\\"")
+                        .replace("\"partitionColumns\":[\"p\"]", "\"partitionColumns\":[\"P\"]");
+                Files.writeString(logPath, log);
+                // Hadoop's local file system fails the read when the log no longer matches its checksum file
+                Files.delete(logPath.resolveSibling("." + logFile + ".crc"));
+            }
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            assertThat(query("TABLE " + table.getName())).matches("VALUES (1, 1)");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, 2)", 1);
+            assertThat(getAddedFiles(2, tableLocation)).extracting(AddFileEntry::getPartitionValues).containsExactly(Map.of("P", "2"));
+
+            // Trino rejects renaming P straight to p, so go through a temporary name to make the name differ from the physical name only in case
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN p TO tmp");
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN tmp TO p");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, 3)", 1);
+            assertThat(getAddedFiles(5, tableLocation)).extracting(AddFileEntry::getPartitionValues).containsExactly(Map.of("P", "3"));
+            assertThat(query("SELECT x, p FROM " + table.getName())).matches("VALUES (1, 1), (2, 2), (3, 3)");
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE p = 3")).matches("VALUES 3");
+        }
+    }
+
+    @Test
     public void testDropAndRenameColumnReferencedByCheckConstraint()
             throws Exception
     {

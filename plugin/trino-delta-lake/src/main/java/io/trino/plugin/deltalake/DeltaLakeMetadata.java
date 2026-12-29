@@ -2824,15 +2824,9 @@ public class DeltaLakeMetadata
     {
         Map<String, DeltaLakeColumnHandle> nameToDataColumns = dataColumns.stream()
                 .collect(toImmutableMap(DeltaLakeColumnHandle::columnName, Function.identity()));
+        // Partition values are keyed by physical name, which keeps its original case
         return originalPartitionColumns.stream()
-                .map(columnName -> {
-                    DeltaLakeColumnHandle dataColumn = nameToDataColumns.get(columnName);
-                    // During writes we want to preserve original case of partition columns, if the name is not different from the physical name
-                    if (dataColumn.basePhysicalColumnName().equalsIgnoreCase(columnName)) {
-                        return columnName;
-                    }
-                    return dataColumn.basePhysicalColumnName();
-                })
+                .map(columnName -> nameToDataColumns.get(columnName).basePhysicalColumnName())
                 .collect(toImmutableList());
     }
 
