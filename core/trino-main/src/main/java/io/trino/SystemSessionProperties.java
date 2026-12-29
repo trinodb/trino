@@ -481,6 +481,7 @@ public final class SystemSessionProperties
                         QUERY_PRIORITY,
                         "The priority of queries. Larger numbers are higher priority",
                         1,
+                        value -> validateIntegerValue(value, QUERY_PRIORITY, 1, false),
                         false),
                 booleanProperty(
                         USE_TABLE_SCAN_NODE_PARTITIONING,
@@ -1500,9 +1501,7 @@ public final class SystemSessionProperties
 
     public static int getQueryPriority(Session session)
     {
-        Integer priority = session.getSystemProperty(QUERY_PRIORITY, Integer.class);
-        checkArgument(priority > 0, "Query priority must be positive");
-        return priority;
+        return session.getSystemProperty(QUERY_PRIORITY, Integer.class);
     }
 
     public static Duration getSplitConcurrencyAdjustmentInterval(Session session)
