@@ -134,8 +134,7 @@ public class CheckpointWriter
     public class CheckpointFileWriter
             implements Closeable
     {
-        private final MetadataEntry metadataEntry;
-        private final ProtocolEntry protocolEntry;
+        private final Map<String, Type> columnTypes;
         private final boolean writeStatsAsJson;
         private final boolean writeStatsAsStruct;
         private final RowType txnEntryType;
@@ -152,8 +151,9 @@ public class CheckpointWriter
         private CheckpointFileWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, TrinoOutputFile outputFile)
                 throws IOException
         {
-            this.metadataEntry = requireNonNull(metadataEntry, "metadataEntry is null");
-            this.protocolEntry = requireNonNull(protocolEntry, "protocolEntry is null");
+            requireNonNull(metadataEntry, "metadataEntry is null");
+            requireNonNull(protocolEntry, "protocolEntry is null");
+            this.columnTypes = getColumnTypeMapping(metadataEntry, protocolEntry);
 
             Map<String, String> configuration = metadataEntry.getConfiguration();
             this.writeStatsAsJson = Boolean.parseBoolean(configuration.getOrDefault(DELTA_CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY, "true"));
@@ -223,8 +223,7 @@ public class CheckpointWriter
                     pageBuilder,
                     addEntryType,
                     addFileEntry,
-                    metadataEntry,
-                    protocolEntry,
+                    columnTypes,
                     partitionColumns,
                     partitionValuesParsedFieldTypes,
                     writeStatsAsJson,
@@ -352,8 +351,7 @@ public class CheckpointWriter
             PageBuilder pageBuilder,
             RowType entryType,
             AddFileEntry addFileEntry,
-            MetadataEntry metadataEntry,
-            ProtocolEntry protocolEntry,
+            Map<String, Type> columnTypes,
             List<DeltaLakeColumnHandle> partitionColumns,
             List<RowType.Field> partitionValuesParsedFieldTypes,
             boolean writeStatsAsJson,
@@ -379,7 +377,7 @@ public class CheckpointWriter
             fieldId++;
 
             if (writeStatsAsJson) {
-                writeJsonStats(fieldBuilders.get(fieldId), entryType, addFileEntry, metadataEntry, protocolEntry, fieldId);
+                writeJsonStats(fieldBuilders.get(fieldId), entryType, addFileEntry, columnTypes, fieldId);
                 fieldId++;
             }
 
@@ -402,14 +400,13 @@ public class CheckpointWriter
         appendNullOtherBlocks(pageBuilder, ADD_BLOCK_CHANNEL);
     }
 
-    private void writeJsonStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, MetadataEntry metadataEntry, ProtocolEntry protocolEntry, int fieldId)
+    private void writeJsonStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, Map<String, Type> columnTypes, int fieldId)
     {
         String statsJson = null;
         if (addFileEntry.getStats().isPresent()) {
             DeltaLakeFileStatistics statistics = addFileEntry.getStats().get();
             if (statistics instanceof DeltaLakeParquetFileStatistics parquetFileStatistics) {
-                Map<String, Type> columnTypeMapping = getColumnTypeMapping(metadataEntry, protocolEntry);
-                DeltaLakeJsonFileStatistics jsonFileStatistics = convertParquetToJsonStatistics(columnTypeMapping, parquetFileStatistics);
+                DeltaLakeJsonFileStatistics jsonFileStatistics = convertParquetToJsonStatistics(columnTypes, parquetFileStatistics);
                 statsJson = getStatsString(jsonFileStatistics).orElse(null);
             }
             else {
