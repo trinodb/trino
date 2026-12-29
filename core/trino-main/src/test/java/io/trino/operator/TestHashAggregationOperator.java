@@ -222,6 +222,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 spillEnabled,
                 succinctBytes(memoryLimitForMerge),
                 succinctBytes(memoryLimitForMergeWithMemory),
@@ -291,6 +292,7 @@ public class TestHashAggregationOperator
                 groupIdChannel,
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 spillEnabled,
                 succinctBytes(memoryLimitForMerge),
                 succinctBytes(memoryLimitForMergeWithMemory),
@@ -353,6 +355,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 spillEnabled,
                 succinctBytes(memoryLimitForMerge),
                 succinctBytes(memoryLimitForMergeWithMemory),
@@ -424,6 +427,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 1,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 false,
                 succinctBytes(0),
                 succinctBytes(0),
@@ -500,6 +504,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 true,
                 succinctBytes(0),
                 succinctBytes(0),
@@ -600,6 +605,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 spillEnabled,
                 succinctBytes(memoryLimitForMerge),
                 succinctBytes(memoryLimitForMergeWithMemory),
@@ -637,6 +643,7 @@ public class TestHashAggregationOperator
                 OptionalInt.of(1),
                 1,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 false,
                 DataSize.of(0, MEGABYTE),
                 DataSize.of(0, MEGABYTE),
@@ -886,6 +893,211 @@ public class TestHashAggregationOperator
     }
 
     @Test
+    public void testGroupLimit()
+    {
+        // one key column uses the long hash, two use the flat hash
+        testGroupLimit(ImmutableList.of(BIGINT));
+        testGroupLimit(ImmutableList.of(BIGINT, BIGINT));
+    }
+
+    private void testGroupLimit(List<Type> groupByTypes)
+    {
+        List<Type> inputTypes = ImmutableList.<Type>builder().addAll(groupByTypes).add(BIGINT).build();
+        List<Integer> groupByChannels = IntStream.range(0, groupByTypes.size()).boxed().collect(toImmutableList());
+        RowPagesBuilder rowPagesBuilder = rowPagesBuilder(inputTypes);
+        // the first page creates 5 groups, including the NULL group
+        rowPagesBuilder.row(groupLimitRow(groupByTypes.size(), null, 1L));
+        for (long key = 0; key < 4; key++) {
+            rowPagesBuilder.row(groupLimitRow(groupByTypes.size(), key, 10 * (key + 1)));
+        }
+        rowPagesBuilder.pageBreak();
+        // later pages only add to those groups
+        for (long key = 0; key < 100; key++) {
+            rowPagesBuilder.row(groupLimitRow(groupByTypes.size(), key, key));
+        }
+        rowPagesBuilder.row(groupLimitRow(groupByTypes.size(), null, 5L));
+        rowPagesBuilder.pageBreak();
+        for (long key = 50; key < 100; key++) {
+            rowPagesBuilder.row(groupLimitRow(groupByTypes.size(), key, key));
+        }
+        List<Page> input = ImmutableList.<Page>builder()
+                .addAll(rowPagesBuilder.build())
+                // run length encoded keys of an existing group and of a new group
+                .add(groupLimitRunLengthEncodedPage(groupByTypes.size(), 2L))
+                .add(groupLimitRunLengthEncodedPage(groupByTypes.size(), 7L))
+                .build();
+
+        MaterializedResult.Builder expected = resultBuilder(ImmutableList.<Type>builder().addAll(groupByTypes).add(BIGINT, BIGINT).build());
+        expected.row(groupLimitRow(groupByTypes.size(), null, 2L, 6L));
+        expected.row(groupLimitRow(groupByTypes.size(), 0L, 2L, 10L));
+        expected.row(groupLimitRow(groupByTypes.size(), 1L, 2L, 21L));
+        expected.row(groupLimitRow(groupByTypes.size(), 2L, 5L, 35L));
+        expected.row(groupLimitRow(groupByTypes.size(), 3L, 2L, 43L));
+        assertOperatorEqualsIgnoreOrder(groupLimitOperatorFactory(groupByTypes, groupByChannels, 5), createDriverContext(), input, expected.build());
+
+        // the page that reaches the limit adds all of its groups, and later pages add none
+        int[] secondPageStart = new int[inputTypes.size()];
+        Arrays.fill(secondPageStart, 5_000);
+        List<Page> manyGroups = rowPagesBuilder(inputTypes)
+                .addSequencePage(5_000, new int[inputTypes.size()])
+                .addSequencePage(5_000, secondPageStart)
+                .build();
+        MaterializedResult.Builder expectedFirstPage = resultBuilder(ImmutableList.<Type>builder().addAll(groupByTypes).add(BIGINT, BIGINT).build());
+        for (long key = 0; key < 5_000; key++) {
+            expectedFirstPage.row(groupLimitRow(groupByTypes.size(), key, 1L, key));
+        }
+        assertOperatorEqualsIgnoreOrder(groupLimitOperatorFactory(groupByTypes, groupByChannels, 5), createDriverContext(), manyGroups, expectedFirstPage.build());
+
+        // fewer groups than the limit
+        assertThat(toPages(groupLimitOperatorFactory(groupByTypes, groupByChannels, 1_000), createDriverContext(), input).stream()
+                .mapToInt(Page::getPositionCount)
+                .sum())
+                .isEqualTo(101);
+    }
+
+    private static Page groupLimitRunLengthEncodedPage(int keyCount, long key)
+    {
+        Block[] blocks = new Block[keyCount + 1];
+        Arrays.fill(blocks, 0, keyCount, RunLengthEncodedBlock.create(BIGINT, key, 3));
+        blocks[keyCount] = createLongSequenceBlock(0, 3);
+        return new Page(blocks);
+    }
+
+    private static Object[] groupLimitRow(int keyCount, Long key, Object... values)
+    {
+        Object[] row = new Object[keyCount + values.length];
+        Arrays.fill(row, 0, keyCount, key);
+        System.arraycopy(values, 0, row, keyCount, values.length);
+        return row;
+    }
+
+    private HashAggregationOperatorFactory groupLimitOperatorFactory(List<Type> groupByTypes, List<Integer> groupByChannels, int groupLimit)
+    {
+        int valueChannel = groupByTypes.size();
+        return groupLimitOperatorFactory(
+                groupByTypes,
+                groupByChannels,
+                SINGLE,
+                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()),
+                        LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(valueChannel), OptionalInt.empty())),
+                groupLimit,
+                Optional.empty());
+    }
+
+    private HashAggregationOperatorFactory groupLimitOperatorFactory(
+            List<Type> groupByTypes,
+            List<Integer> groupByChannels,
+            Step step,
+            List<AggregatorFactory> aggregatorFactories,
+            int groupLimit,
+            Optional<SpillerFactory> spillerFactory)
+    {
+        return new HashAggregationOperatorFactory(
+                0,
+                new PlanNodeId("test"),
+                groupByTypes,
+                groupByChannels,
+                ImmutableList.of(),
+                step,
+                false,
+                aggregatorFactories,
+                OptionalInt.empty(),
+                100_000,
+                Optional.empty(),
+                OptionalInt.of(groupLimit),
+                spillerFactory.isPresent(),
+                DataSize.ofBytes(0),
+                spillerFactory.orElse((_, _, _) -> {
+                    throw new UnsupportedOperationException();
+                }),
+                hashStrategyCompiler,
+                fusedAggregationCompiler,
+                Optional.empty());
+    }
+
+    @Test
+    public void testGroupLimitWithMixedState()
+    {
+        // array_agg keeps per-field state, while count and sum keep flat state
+        TestingAggregationFunction arrayAgg = FUNCTION_RESOLUTION.getAggregateFunction("array_agg", fromTypes(BIGINT));
+        HashAggregationOperatorFactory operatorFactory = groupLimitOperatorFactory(
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                SINGLE,
+                ImmutableList.of(
+                        COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()),
+                        LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty()),
+                        arrayAgg.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty())),
+                1,
+                Optional.empty());
+        List<Page> input = rowPagesBuilder(BIGINT, BIGINT)
+                .row(1L, 1L)
+                .pageBreak()
+                .row(9L, 99L)
+                .row(1L, 5L)
+                .build();
+        MaterializedResult expected = resultBuilder(BIGINT, BIGINT, BIGINT, new ArrayType(BIGINT))
+                .row(1L, 2L, 6L, ImmutableList.of(1L, 5L))
+                .build();
+        assertOperatorEqualsIgnoreOrder(operatorFactory, createDriverContext(Integer.MAX_VALUE, true), input, expected);
+    }
+
+    @Test
+    public void testGroupLimitWithFinalCounts()
+    {
+        HashAggregationOperatorFactory operatorFactory = groupLimitOperatorFactory(
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                FINAL,
+                ImmutableList.of(COUNT.createAggregatorFactory(FINAL, ImmutableList.of(1), OptionalInt.empty())),
+                2,
+                Optional.empty());
+        List<Page> input = rowPagesBuilder(BIGINT, BIGINT)
+                .row(1L, 2L)
+                .row(2L, 3L)
+                .pageBreak()
+                .row(9L, 99L)
+                .row(2L, 5L)
+                .row(8L, 88L)
+                .row(1L, 7L)
+                .build();
+        MaterializedResult expected = resultBuilder(BIGINT, BIGINT)
+                .row(1L, 9L)
+                .row(2L, 8L)
+                .build();
+        assertOperatorEqualsIgnoreOrder(operatorFactory, createDriverContext(), input, expected);
+    }
+
+    @Test
+    public void testGroupLimitAfterSpill()
+            throws Exception
+    {
+        // a spilling aggregation ignores the limit, since a group spilled before it is reached may have more rows
+        DummySpillerFactory spillerFactory = new DummySpillerFactory();
+        HashAggregationOperatorFactory operatorFactory = groupLimitOperatorFactory(
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                SINGLE,
+                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty())),
+                1,
+                Optional.of(spillerFactory));
+        DriverContext driverContext = createDriverContext();
+        try (Operator operator = operatorFactory.createOperator(driverContext)) {
+            operator.addInput(new Page(createLongsBlock(1L)));
+            operator.startMemoryRevoke().get();
+            operator.finishMemoryRevoke();
+            assertThat(spillerFactory.getSpillsCount()).isEqualTo(1);
+
+            List<Page> output = toPages(operator, ImmutableList.of(new Page(createLongsBlock(2L)), new Page(createLongsBlock(1L))).iterator(), false);
+            MaterializedResult expected = resultBuilder(BIGINT, BIGINT)
+                    .row(1L, 2L)
+                    .row(2L, 1L)
+                    .build();
+            assertPagesEqualIgnoreOrder(driverContext, output, expected);
+        }
+    }
+
+    @Test
     public void testMultiplePartialFlushes()
             throws Exception
     {
@@ -1022,6 +1234,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 1,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 true,
                 DataSize.ofBytes(smallPagesSpillThresholdSize),
                 succinctBytes(Integer.MAX_VALUE),
@@ -1070,6 +1283,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 10,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 /* spill enabled */ true,
                 /* memoryLimitForMerge */ DataSize.ofBytes(8),
                 /* memoryLimitForMergeWithMemory */ succinctBytes(Integer.MAX_VALUE),
@@ -1140,6 +1354,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 100_000,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 true,
                 succinctBytes(8),
                 succinctBytes(Integer.MAX_VALUE),
@@ -1833,6 +2048,7 @@ public class TestHashAggregationOperator
                         OptionalInt.empty(),
                         /* expectedGroups */ 1,
                         Optional.of(DataSize.of(16, MEGABYTE)),
+                        OptionalInt.empty(),
                         /* spill enabled */  true,
                         succinctBytes(memoryLimitForMerge),
                         succinctBytes(memoryLimitForMergeWithMemory),
@@ -1900,6 +2116,7 @@ public class TestHashAggregationOperator
                 OptionalInt.empty(),
                 10,
                 Optional.of(DataSize.of(16, MEGABYTE)),
+                OptionalInt.empty(),
                 /* spill enabled */ true,
                 DataSize.ofBytes(memoryLimitForMerge),
                 DataSize.ofBytes(memoryLimitForMergeWithMemory),

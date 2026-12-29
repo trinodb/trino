@@ -347,6 +347,7 @@ final class TestV2GroupingSets
                 OptionalInt.of(2),
                 1,
                 Optional.of(LIMIT),
+                OptionalInt.empty(),
                 false,
                 LIMIT,
                 (_, _, _) -> {

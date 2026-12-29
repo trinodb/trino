@@ -397,6 +397,7 @@ public class TestHashAggregationOperatorFlatState
                     10,
                     // flushing after every page or never keeps the partial rows independent of the state size
                     Optional.of(oracleCase.flushPartialEveryPage() ? DataSize.ofBytes(1) : DataSize.of(1, GIGABYTE)),
+                    OptionalInt.empty(),
                     spillEnabled,
                     succinctBytes(oracleCase.spill().memoryLimitForMerge()),
                     succinctBytes(oracleCase.spill().memoryLimitForMergeWithMemory()),

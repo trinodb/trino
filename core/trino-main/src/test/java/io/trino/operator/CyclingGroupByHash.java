@@ -91,6 +91,12 @@ public class CyclingGroupByHash
     }
 
     @Override
+    public int[] getExistingGroupIds(Page page)
+    {
+        throw new UnsupportedOperationException("Not yet supported");
+    }
+
+    @Override
     public long getRawHash(int groupId)
     {
         throw new UnsupportedOperationException("Not yet supported");

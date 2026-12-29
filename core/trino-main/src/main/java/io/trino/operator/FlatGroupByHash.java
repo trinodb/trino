@@ -121,6 +121,33 @@ public class FlatGroupByHash
     }
 
     @Override
+    public int[] getExistingGroupIds(Page page)
+    {
+        checkArgument(page.getChannelCount() == groupByChannelCount);
+        dictionaryLookBack = null;
+        dictionaryCombinationLookBack = null;
+        if (page.getPositionCount() == 0) {
+            return new int[0];
+        }
+        // Bypass the dense lookup and dictionary look-backs because they add unseen groups.
+        // Use a separate array for input blocks because getBlocksFromPage reuses currentBlocks.
+        Block[] blocks = new Block[groupByChannelCount];
+        for (int i = 0; i < groupByChannelCount; i++) {
+            blocks[i] = page.getBlock(i);
+        }
+
+        int[] groupIds = new int[page.getPositionCount()];
+        if (isRunLengthEncoded(blocks)) {
+            Arrays.fill(groupIds, flatHash.getIfPresent(blocks, 0));
+            return groupIds;
+        }
+        for (int position = 0; position < groupIds.length; position++) {
+            groupIds[position] = flatHash.getIfPresent(blocks, position);
+        }
+        return groupIds;
+    }
+
+    @Override
     public long getRawHash(int groupId)
     {
         return flatHash.hashPosition(groupId);

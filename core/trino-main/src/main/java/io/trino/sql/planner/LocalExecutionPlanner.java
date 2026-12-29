@@ -1906,6 +1906,7 @@ public class LocalExecutionPlanner
             PhysicalOperation source = switch (node.getSource()) {
                 case FilterNode filterNode -> visitFilter(filterNode, context, OptionalLong.of(node.getCount()));
                 case ProjectNode projectNode -> visitProject(projectNode, context, OptionalLong.of(node.getCount()));
+                case AggregationNode aggregationNode -> visitAggregation(aggregationNode, context, OptionalLong.of(node.getCount()));
                 default -> node.getSource().accept(this, context);
             };
 
@@ -1984,6 +1985,11 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context)
         {
+            return visitAggregation(node, context, OptionalLong.empty());
+        }
+
+        private PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context, OptionalLong downstreamLimit)
+        {
             PhysicalOperation source = node.getSource().accept(this, context);
 
             if (node.getGroupingKeys().isEmpty()) {
@@ -1993,7 +1999,19 @@ public class LocalExecutionPlanner
             boolean spillEnabled = isSpillEnabled(session);
             DataSize unspillMemoryLimit = getAggregationOperatorUnspillMemoryLimit(session);
 
-            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+            // Without ORDER BY, a limit accepts any groups, so once that many groups exist, rows of other groups can be skipped.
+            // Each group is still complete, since a SINGLE or FINAL aggregation receives all rows of its groups.
+            OptionalInt groupLimit = OptionalInt.empty();
+            if (downstreamLimit.isPresent() &&
+                    downstreamLimit.orElseThrow() > 0 &&
+                    downstreamLimit.orElseThrow() <= Integer.MAX_VALUE &&
+                    !node.getStep().isOutputPartial() &&
+                    node.getGroupingSetCount() == 1 &&
+                    node.getGlobalGroupingSets().isEmpty()) {
+                groupLimit = OptionalInt.of(toIntExact(downstreamLimit.orElseThrow()));
+            }
+
+            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, groupLimit, context);
         }
 
         @Override
@@ -2096,6 +2114,11 @@ public class LocalExecutionPlanner
                         assignments,
                         outputSymbols,
                         downstreamLimit);
+            }
+            else if (filterExpression.isEmpty() && sourceNode instanceof AggregationNode aggregationNode) {
+                // a projection without a filter emits one row per input row, so limiting its output limits the aggregation's output
+                source = visitAggregation(aggregationNode, context, downstreamLimit);
+                sourceLayout = source.getLayout();
             }
             else {
                 // plan source
@@ -3326,7 +3349,8 @@ public class LocalExecutionPlanner
                         200,
                         // Avoid memory-triggered partial flushes, because rebuilding the statistics aggregators is expensive for wide tables.
                         // FINAL ignores this limit.
-                        Optional.empty());
+                        Optional.empty(),
+                        OptionalInt.empty());
             }).orElseGet(() -> new DevNullOperatorFactory(context.getNextOperatorId(), planNodeId));
         }
 
@@ -3773,6 +3797,7 @@ public class LocalExecutionPlanner
                 PhysicalOperation source,
                 boolean spillEnabled,
                 DataSize unspillMemoryLimit,
+                OptionalInt groupLimit,
                 LocalExecutionPlanContext context)
         {
             ImmutableMap.Builder<Symbol, Integer> mappings = ImmutableMap.builder();
@@ -3792,7 +3817,8 @@ public class LocalExecutionPlanner
                     0,
                     mappings,
                     10_000,
-                    Optional.of(maxPartialAggregationMemorySize));
+                    Optional.of(maxPartialAggregationMemorySize),
+                    groupLimit);
             return new PhysicalOperation(operatorFactory, mappings.buildOrThrow(), source);
         }
 
@@ -3812,7 +3838,8 @@ public class LocalExecutionPlanner
                 int startOutputChannel,
                 ImmutableMap.Builder<Symbol, Integer> outputMappings,
                 int expectedGroups,
-                Optional<DataSize> maxPartialAggregationMemorySize)
+                Optional<DataSize> maxPartialAggregationMemorySize,
+                OptionalInt groupLimit)
         {
             List<Symbol> aggregationOutputSymbols = new ArrayList<>();
             List<AggregatorFactory> aggregatorFactories = new ArrayList<>();
@@ -3868,6 +3895,7 @@ public class LocalExecutionPlanner
                     groupIdChannel,
                     expectedGroups,
                     maxPartialAggregationMemorySize,
+                    groupLimit,
                     spillEnabled,
                     unspillMemoryLimit,
                     spillerFactory,

@@ -21,6 +21,8 @@ import io.trino.execution.QueryInfo;
 import io.trino.memory.MemoryPool;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.HashAggregationOperator;
+import io.trino.operator.OperatorStats;
 import io.trino.operator.TaskContext;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
@@ -213,6 +215,51 @@ public class TestLocalExecutionPlanner
         QueryInfo queryInfo = runner.getCoordinator().getFullQueryInfo(query.queryId());
         // tiny.lineitem has 60,175 rows in a single split.
         assertThat(queryInfo.getQueryStats().getPhysicalInputPositions()).isPositive().isLessThan(60_175);
+    }
+
+    @Test
+    public void testLimitOverAggregationStopsAddingGroups()
+    {
+        assertAggregatesFewGroups("SELECT orderkey, partkey, count(*) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey LIMIT 5");
+    }
+
+    @Test
+    public void testLimitOverProjectedAggregationStopsAddingGroups()
+    {
+        assertAggregatesFewGroups("SELECT count(*) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey LIMIT 5");
+    }
+
+    @Test
+    public void testLimitAfterHaving()
+    {
+        // HAVING rejects the groups of the lowest order keys, which are read first, so the aggregation must not stop adding groups
+        assertThat(runner.execute(TEST_SESSION, "SELECT orderkey, partkey, min(orderkey) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey HAVING min(orderkey) >= 40000 LIMIT 5").getRowCount())
+                .isEqualTo(5);
+    }
+
+    @Test
+    public void testLargeLimitOverAggregation()
+    {
+        // a limit above the largest group count is not applied to the aggregation
+        String sql = "SELECT orderkey, partkey, count(*) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey";
+        assertThat(runner.execute(TEST_SESSION, sql + " LIMIT 2147483648").getRowCount())
+                .isEqualTo(runner.execute(TEST_SESSION, sql).getRowCount());
+    }
+
+    private void assertAggregatesFewGroups(String sql)
+    {
+        MaterializedResultWithPlan query = runner.executeWithPlan(TEST_SESSION, sql);
+        assertThat(query.result().getRowCount()).isEqualTo(5);
+        assertEventually(() -> assertThat(runner.getCoordinator().getFullQueryInfo(query.queryId()).isFinalQueryInfo()).isTrue());
+
+        QueryInfo queryInfo = runner.getCoordinator().getFullQueryInfo(query.queryId());
+        long aggregationOutputPositions = queryInfo.getQueryStats().getOperatorSummaries().stream()
+                .filter(stats -> stats.getOperatorType().equals(HashAggregationOperator.class.getSimpleName()))
+                .mapToLong(OperatorStats::getOutputPositions)
+                .sum();
+        // tiny.lineitem has about 60,000 groups of order and part in 100-row pages, and the page that reaches the limit is the last to add groups.
+        // Grouping by the table partitioning key keeps the aggregation in the scan's stage, and grouping by part as well keeps it from streaming.
+        assertThat(aggregationOutputPositions).isPositive().isLessThan(1_000);
     }
 
     @Test

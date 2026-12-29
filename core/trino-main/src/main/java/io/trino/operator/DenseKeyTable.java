@@ -229,6 +229,17 @@ final class DenseKeyTable
         }
     }
 
+    @Override
+    public int getIfPresent(long key)
+    {
+        long distance = key - base;
+        if (Long.compareUnsigned(distance, groupIdsPlusOne.length) >= 0) {
+            return -1;
+        }
+        // an empty slot is zero
+        return groupIdsPlusOne[(int) distance] - 1;
+    }
+
     /**
      * Returns the group id of a non-null key, and adds a group if it is absent. Returns -1 if the key is outside of the range.
      */
