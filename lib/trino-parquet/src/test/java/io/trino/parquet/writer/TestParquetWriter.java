@@ -1346,16 +1346,15 @@ public class TestParquetWriter
     {
         List<String> columnNames = ImmutableList.of("columnA", "columnB");
         List<Type> types = ImmutableList.of(type, type);
-        ParquetDataSource dataSource = new TestingParquetDataSource(
-                writeParquetFile(
-                        ParquetWriterOptions.builder()
-                                .setMaxBlockSize(DataSize.of(4, KILOBYTE))
-                                .setBloomFilterColumns(ImmutableSet.copyOf(columnNames))
-                                .build(),
-                        types,
-                        columnNames,
-                        generateInputPages(types, 100, data)),
-                ParquetReaderOptions.defaultOptions());
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setMaxBlockSize(DataSize.of(4, KILOBYTE))
+                        .setBloomFilterColumns(ImmutableSet.copyOf(columnNames))
+                        .build(),
+                types,
+                columnNames,
+                generateInputPages(types, 100, data));
+        ParquetDataSource dataSource = new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions());
 
         ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
         List<BlockMetadata> blocks = parquetMetadata.getBlocks();
@@ -1363,22 +1362,6 @@ public class TestParquetWriter
 
         ColumnChunkMetadata lastRowGroupLastColumn = blocks.getLast().columns().getLast();
         long expectedOffset = lastRowGroupLastColumn.getStartingPos() + lastRowGroupLastColumn.getTotalSize();
-        for (BlockMetadata block : blocks) {
-            for (ColumnChunkMetadata column : block.columns()) {
-                IndexReference index = column.getColumnIndexReference();
-                if (index != null) {
-                    assertThat(index.getOffset()).isEqualTo(expectedOffset);
-                    expectedOffset += index.getLength();
-                }
-            }
-        }
-        for (BlockMetadata block : blocks) {
-            for (ColumnChunkMetadata column : block.columns()) {
-                IndexReference index = column.getOffsetIndexReference();
-                assertThat(index.getOffset()).isEqualTo(expectedOffset);
-                expectedOffset += index.getLength();
-            }
-        }
         for (BlockMetadata block : blocks) {
             for (int i = 0; i < block.columns().size(); i++) {
                 ColumnChunkMetadata chunkMetaData = block.columns().get(i);
@@ -1393,6 +1376,22 @@ public class TestParquetWriter
                 expectedOffset += chunkMetaData.getBloomFilterLength();
             }
         }
+        for (BlockMetadata block : blocks) {
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getColumnIndexReference();
+                if (index != null) {
+                    assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                    expectedOffset += index.getLength();
+                }
+            }
+            for (ColumnChunkMetadata column : block.columns()) {
+                IndexReference index = column.getOffsetIndexReference();
+                assertThat(index.getOffset()).isEqualTo(expectedOffset);
+                expectedOffset += index.getLength();
+            }
+        }
+        int footerLength = file.getInt(file.length() - 8);
+        assertThat(expectedOffset).isEqualTo(file.length() - 8 - footerLength);
 
         int rowGroupCount = blocks.size();
         TupleDomain<String> predicate = TupleDomain.withColumnDomains(
