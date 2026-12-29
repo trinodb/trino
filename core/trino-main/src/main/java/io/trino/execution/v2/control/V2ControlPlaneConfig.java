@@ -85,7 +85,7 @@ public class V2ControlPlaneConfig
     }
 
     @Config("experimental.v2-control-plane-max-error-duration")
-    @ConfigDescription("Time a coordinator tries to open a control session to a worker again, before it fails the tasks on the worker")
+    @ConfigDescription("Time a coordinator tries again to open a control session to a worker, or to upload a command to it, before it fails the tasks on the worker")
     public V2ControlPlaneConfig setMaxErrorDuration(Duration maxErrorDuration)
     {
         this.maxErrorDuration = maxErrorDuration;

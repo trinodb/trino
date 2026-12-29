@@ -33,10 +33,10 @@ import io.trino.node.InternalNodeManager;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.ConnectorTableCredentialsVisitor;
+import io.trino.sql.planner.LocalExchangePartitionRewriter;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
-import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
@@ -50,7 +50,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -480,29 +479,5 @@ public final class SqlStage
     public interface LocalExchangeBucketCountProvider
     {
         OptionalInt getBucketCount(Session session, PartitioningHandle partitioning);
-    }
-
-    private static final class LocalExchangePartitionRewriter
-            extends SimplePlanRewriter<Void>
-    {
-        private final Function<PartitioningHandle, OptionalInt> bucketCountProvider;
-
-        public LocalExchangePartitionRewriter(Function<PartitioningHandle, OptionalInt> bucketCountProvider)
-        {
-            this.bucketCountProvider = requireNonNull(bucketCountProvider, "bucketCountProvider is null");
-        }
-
-        @Override
-        public PlanNode visitExchange(ExchangeNode node, RewriteContext<Void> context)
-        {
-            return new ExchangeNode(
-                    node.getId(),
-                    node.getType(),
-                    node.getScope(),
-                    node.getPartitioningScheme().withBucketCount(bucketCountProvider.apply(node.getPartitioningScheme().getPartitioning().getHandle())),
-                    node.getSources(),
-                    node.getInputs(),
-                    node.getOrderingScheme());
-        }
     }
 }

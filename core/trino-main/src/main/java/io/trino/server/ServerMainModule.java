@@ -72,9 +72,12 @@ import io.trino.execution.v2.control.ControlMessages.TaskStatusMessage;
 import io.trino.execution.v2.control.ControlMessages.UpdateTaskCommand;
 import io.trino.execution.v2.control.ControlMessages.Welcome;
 import io.trino.execution.v2.control.ControlledTaskHost;
+import io.trino.execution.v2.control.ForV2ControlPlane;
 import io.trino.execution.v2.control.SqlTaskManagerTaskHost;
+import io.trino.execution.v2.control.V2ControlPlane;
 import io.trino.execution.v2.control.V2ControlPlaneConfig;
 import io.trino.execution.v2.control.V2ControlResource;
+import io.trino.execution.v2.control.WorkerChannels;
 import io.trino.execution.v2.control.WorkerControlService;
 import io.trino.execution.v2.spill.LocalSpillStorage;
 import io.trino.execution.v2.spill.SpillStorage;
@@ -337,6 +340,7 @@ public class ServerMainModule
 
         // V2 execution, bound only when enabled
         newOptionalBinder(binder, V2LocalExecutionPlanner.class);
+        newOptionalBinder(binder, V2ControlPlane.class);
         if (taskManagerConfig.isV2ExecutionEnabled()) {
             binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
             binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
@@ -360,6 +364,13 @@ public class ServerMainModule
             jsonCodecBinder(binder).bindJsonCodec(TaskFiltersMessage.class);
             jsonCodecBinder(binder).bindJsonCodec(CommandRejected.class);
             jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
+            if (serverConfig.isCoordinator()) {
+                install(internalHttpClientModule("v2-control", ForV2ControlPlane.class).build());
+                binder.bind(WorkerChannels.class).in(Scopes.SINGLETON);
+                newExporter(binder).export(WorkerChannels.class).withGeneratedName();
+                binder.bind(V2ControlPlane.class).in(Scopes.SINGLETON);
+                newExporter(binder).export(V2ControlPlane.class).withGeneratedName();
+            }
         }
 
         if (retryPolicy == TASK) {

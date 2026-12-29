@@ -27,17 +27,39 @@ public final class V2SessionProperties
         implements SystemSessionPropertiesProvider
 {
     public static final String V2_EXECUTION_ENABLED = "v2_execution_enabled";
+    public static final String V2_CONTROL_PLANE_ENABLED = "v2_control_plane_enabled";
+    public static final String V2_CONTROL_PLANE_STRICT = "v2_control_plane_strict";
 
     private final List<PropertyMetadata<?>> sessionProperties = ImmutableList.of(
             booleanProperty(
                     V2_EXECUTION_ENABLED,
                     "Use the experimental V2 execution engine for supported tasks",
                     true,
-                    false));
+                    false),
+            booleanProperty(
+                    V2_CONTROL_PLANE_ENABLED,
+                    "Schedule supported queries through the V2 control plane, which keeps one control session with each worker",
+                    false,
+                    false),
+            booleanProperty(
+                    V2_CONTROL_PLANE_STRICT,
+                    "Fail a query that the V2 control plane does not admit, instead of running it on the default scheduler",
+                    false,
+                    true));
 
     public static boolean isV2ExecutionEnabled(Session session)
     {
         return session.getSystemProperty(V2_EXECUTION_ENABLED, Boolean.class);
+    }
+
+    public static boolean isV2ControlPlaneEnabled(Session session)
+    {
+        return session.getSystemProperty(V2_CONTROL_PLANE_ENABLED, Boolean.class);
+    }
+
+    public static boolean isV2ControlPlaneStrict(Session session)
+    {
+        return session.getSystemProperty(V2_CONTROL_PLANE_STRICT, Boolean.class);
     }
 
     @Override
