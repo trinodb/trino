@@ -133,6 +133,7 @@ public class TableChangesFunctionProcessor
                 TupleDomain.all(),
                 ImmutableSet.of(),
                 TupleDomain.all(),
+                OptionalLong.empty(),
                 split.path(),
                 split.start(),
                 split.length(),

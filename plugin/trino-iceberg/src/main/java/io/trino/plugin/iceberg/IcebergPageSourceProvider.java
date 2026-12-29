@@ -374,6 +374,7 @@ public class IcebergPageSourceProvider
                 tableHandle.getUnenforcedPredicate(),
                 tableHandle.getVariantPredicates(),
                 split.fileStatisticsDomain(),
+                tableHandle.getLimit(),
                 split.path(),
                 split.start(),
                 split.length(),
@@ -431,6 +432,7 @@ public class IcebergPageSourceProvider
             TupleDomain<IcebergColumnHandle> unenforcedPredicate,
             Set<VariantPredicate> variantPredicates,
             TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
+            OptionalLong limit,
             String path,
             long start,
             long length,
@@ -456,6 +458,7 @@ public class IcebergPageSourceProvider
                 unenforcedPredicate,
                 variantPredicates,
                 fileStatisticsDomain,
+                limit,
                 path,
                 start,
                 length,
@@ -483,6 +486,7 @@ public class IcebergPageSourceProvider
             TupleDomain<IcebergColumnHandle> unenforcedPredicate,
             Set<VariantPredicate> variantPredicates,
             TupleDomain<IcebergColumnHandle> fileStatisticsDomain,
+            OptionalLong limit,
             String path,
             long start,
             long length,
@@ -497,6 +501,12 @@ public class IcebergPageSourceProvider
             Optional<ParquetFileDecryptionData> parquetFileDecryptionData,
             Optional<MemoryContext> splitMemory)
     {
+        requireNonNull(limit, "limit is null");
+        checkArgument(limit.isEmpty() || limit.orElseThrow() >= 0, "limit must be non-negative: %s", limit);
+        if (limit.isPresent() && limit.orElseThrow() == 0) {
+            return new EmptyPageSource();
+        }
+
         Map<Integer, Optional<String>> partitionKeys = getPartitionKeys(partitionData, partitionSpec);
         // Only the $partition column and the partition fields projected out of it read the partition field values
         Map<Integer, Object> partitionFieldValues = ImmutableMap.of();
@@ -513,6 +523,11 @@ public class IcebergPageSourceProvider
             return new EmptyPageSource();
         }
 
+        OptionalLong effectiveLimit = limit;
+        if (effectiveLimit.isPresent() && (!deletes.isEmpty() || !unenforcedPredicate.isAll() || !variantPredicates.isEmpty() || !dynamicFilter.getCurrentPredicate().isAll() || !effectivePredicate.isAll())) {
+            effectiveLimit = OptionalLong.empty();
+        }
+
         // exit early when only reading partition keys from a simple split
         TrinoFileSystem fileSystem = fileSystemFactory.create(session.getIdentity(), tableCredentials);
         TrinoInputFile inputFile = isUseFileSizeFromMetadata(session)
@@ -523,8 +538,9 @@ public class IcebergPageSourceProvider
                     start == 0 && length == inputFile.length() &&
                     deletes.isEmpty() &&
                     icebergColumns.stream().allMatch(column -> column.isPartitionColumn() || column.isPartitionField() || partitionKeys.containsKey(column.getId()))) {
+                long rowCount = effectiveLimit.isPresent() ? min(fileRecordCount, effectiveLimit.orElseThrow()) : fileRecordCount;
                 return generatePages(
-                        fileRecordCount,
+                        rowCount,
                         icebergColumns,
                         partitionFieldValues,
                         partitionKeys,
@@ -568,6 +584,7 @@ public class IcebergPageSourceProvider
                 requiredColumns,
                 effectivePredicate,
                 variantPredicates,
+                effectiveLimit,
                 nameMapping,
                 partitionFieldValues,
                 partitionKeys,
@@ -805,6 +822,7 @@ public class IcebergPageSourceProvider
                 columns,
                 tupleDomain,
                 ImmutableSet.of(),
+                OptionalLong.empty(),
                 Optional.empty(),
                 ImmutableMap.of(),
                 ImmutableMap.of(),
@@ -830,6 +848,7 @@ public class IcebergPageSourceProvider
             List<IcebergColumnHandle> dataColumns,
             TupleDomain<IcebergColumnHandle> predicate,
             Set<VariantPredicate> variantPredicates,
+            OptionalLong limit,
             Optional<NameMapping> nameMapping,
             Map<Integer, Object> partitionFieldValues,
             Map<Integer, Optional<String>> partitionKeys,
@@ -875,6 +894,7 @@ public class IcebergPageSourceProvider
                     parquetPrefetchLimiter,
                     predicate,
                     variantPredicates,
+                    limit,
                     domainCompactionThreshold,
                     fileFormatDataSourceStats,
                     parquetFooterCache,
@@ -1271,6 +1291,7 @@ public class IcebergPageSourceProvider
             ParquetPrefetchLimiter prefetchLimiter,
             TupleDomain<IcebergColumnHandle> effectivePredicate,
             Set<VariantPredicate> variantPredicates,
+            OptionalLong limit,
             int domainCompactionThreshold,
             FileFormatDataSourceStats fileFormatDataSourceStats,
             ParquetFooterCache parquetFooterCache,
@@ -1383,7 +1404,7 @@ public class IcebergPageSourceProvider
                     ImmutableList.of(parquetPredicate),
                     Optional.empty(),
                     parquetMetadata.getDecryptionContext(),
-                    OptionalLong.empty());
+                    limit);
 
             ConnectorPageSource pageSource = new ParquetPageSource(parquetReader, splitMemory);
             pageSource = columnTransforms.transforms().build(defaults.apply(pageSource, columnTransforms.baseColumnIdToOrdinal(), columnTransforms.appendRowNumberColumn()));

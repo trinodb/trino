@@ -365,6 +365,8 @@ public class IcebergSplitSource
                 // If a writer set read.split.target-size on the table, they may rely on
                 // Iceberg's default one-split-per-row-group behavior. Merging is a Trino-specific
                 // behavior, so we only enable it when the user explicitly opts in.
+                // Note: deletion-free Parquet files under a small LIMIT may still be kept whole
+                // (see shouldAvoidSplittingForLimit) so ParquetReader can prune row groups and pages.
                 this.splitSizeOverridden = sessionSplitSize.isPresent();
                 this.targetSplitSize = sessionSplitSize
                         .map(DataSize::toBytes)
@@ -398,7 +400,7 @@ public class IcebergSplitSource
                     continue;
                 }
 
-                fileTasksIterator = prepareFileTasksIterator(fileScanTasks);
+                fileTasksIterator = prepareFileTasksIterator(fileScanTasks, dynamicFilterContext);
                 // In theory, .split() could produce empty iterator, so let's evaluate the outer loop condition again.
                 continue;
             }
@@ -434,7 +436,7 @@ public class IcebergSplitSource
         });
     }
 
-    private synchronized Iterator<FileScanTaskWithContext> prepareFileTasksIterator(List<FileScanTaskWithContext> fileScanTasks)
+    private synchronized Iterator<FileScanTaskWithContext> prepareFileTasksIterator(List<FileScanTaskWithContext> fileScanTasks, DynamicFilterContext dynamicFilterContext)
     {
         ImmutableList.Builder<FileScanTaskWithContext> scanTaskBuilder = ImmutableList.builder();
         for (FileScanTaskWithContext fileScanTaskWithDomain : fileScanTasks) {
@@ -467,7 +469,7 @@ public class IcebergSplitSource
                 outputRowsLowerBound = saturatedAdd(outputRowsLowerBound, wholeFileTask.file().recordCount());
             }
 
-            if (fileHasNoDeletions && noDataColumnsProjected(wholeFileTask)) {
+            if (fileHasNoDeletions && (noDataColumnsProjected(wholeFileTask) || shouldAvoidSplittingForLimit(wholeFileTask, dynamicFilterContext))) {
                 scanTaskBuilder.add(fileScanTaskWithDomain);
             }
             else {
@@ -475,6 +477,22 @@ public class IcebergSplitSource
             }
         }
         return scanTaskBuilder.build().iterator();
+    }
+
+    @GuardedBy("this")
+    private boolean shouldAvoidSplittingForLimit(FileScanTask wholeFileTask, DynamicFilterContext dynamicFilterContext)
+    {
+        if (limit.isEmpty() || !dynamicFilterContext.predicate().isAll() || wholeFileTask.file().format() != PARQUET) {
+            return false;
+        }
+        // Use the full table limit (not remainingLimit) because each split's reader receives tableHandle.getLimit()
+        long fullLimit = limit.orElseThrow();
+        long recordCount = wholeFileTask.file().recordCount();
+        if (fullLimit <= 0 || fullLimit >= recordCount) {
+            return false;
+        }
+        long fileSize = wholeFileTask.file().fileSizeInBytes();
+        return ((double) fileSize * fullLimit) / recordCount <= targetSplitSize;
     }
 
     private boolean isUnconstrainedPathAndTimeDomain()

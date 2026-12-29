@@ -586,25 +586,16 @@ public class TestIcebergSplitSource
     public void testRowGroupMerging()
             throws Exception
     {
-        assertUpdate(
-                withSmallRowGroups(getSession()),
-                "CREATE TABLE test_row_group_merging WITH (format = 'PARQUET', parquet_writer_row_group_size = '1kB') AS SELECT * FROM tpch.tiny.nation",
-                25);
+        SmallRowGroupNationTable nationTable = createSmallRowGroupNationTable("test_row_group_merging");
         try {
-            SchemaTableName schemaTableName = new SchemaTableName("tpch", "test_row_group_merging");
-            Table table = catalog.loadTable(SESSION, schemaTableName);
-            IcebergColumnHandle nationKey = IcebergColumnHandle.optional(
-                            new ColumnIdentity(1, "nationkey", ColumnIdentity.TypeCategory.PRIMITIVE, ImmutableList.of()))
-                    .columnType(BIGINT)
-                    .build();
-            IcebergTableHandle tableHandle = createTableHandle(schemaTableName, table, TupleDomain.all(), ImmutableSet.of(nationKey));
+            IcebergTableHandle tableHandle = createTableHandle(nationTable.schemaTableName(), nationTable.table(), TupleDomain.all(), ImmutableSet.of(nationTable.nationKey()));
 
             ConnectorSession sessionWithSmallSplitSize = getSessionWithSplitSize("1B");
-            List<IcebergSplit> splitsWithoutMerging = generateSplits(sessionWithSmallSplitSize, table, tableHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            List<IcebergSplit> splitsWithoutMerging = generateSplits(sessionWithSmallSplitSize, nationTable.table(), tableHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
             assertThat(splitsWithoutMerging.size()).isGreaterThan(1);
 
             ConnectorSession sessionWithLargeSplitSize = getSessionWithSplitSize("100MB");
-            List<IcebergSplit> splitsWithMerging = generateSplits(sessionWithLargeSplitSize, table, tableHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            List<IcebergSplit> splitsWithMerging = generateSplits(sessionWithLargeSplitSize, nationTable.table(), tableHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
             assertThat(splitsWithMerging).hasSize(1);
             assertThat(splitsWithMerging.getFirst().length())
                     .isEqualTo(splitsWithoutMerging.stream().mapToLong(IcebergSplit::length).sum());
@@ -612,6 +603,101 @@ public class TestIcebergSplitSource
         finally {
             assertUpdate("DROP TABLE test_row_group_merging");
         }
+    }
+
+    @Test
+    public void testLimitAvoidsSplittingParquetFile()
+            throws Exception
+    {
+        SmallRowGroupNationTable nationTable = createSmallRowGroupNationTable("test_limit_avoids_splitting");
+        try {
+            // Choose a split size small enough to split the file into multiple row-group splits,
+            // yet larger than the estimated bytes for a small LIMIT
+            ConnectorSession smallSplitSession = getSessionWithSplitSize("500B");
+
+            IcebergTableHandle unlimitedHandle = createTableHandle(
+                    nationTable.schemaTableName(),
+                    nationTable.table(),
+                    TupleDomain.all(),
+                    ImmutableSet.of(nationTable.nationKey()),
+                    OptionalLong.empty());
+            List<IcebergSplit> unlimitedSplits = generateSplits(smallSplitSession, nationTable.table(), unlimitedHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            assertThat(unlimitedSplits.size()).isGreaterThan(1);
+
+            // Small limit fits within one target split size -> emitted as a single unsplit file for Parquet row-group/page pruning
+            IcebergTableHandle smallLimitHandle = createTableHandle(
+                    nationTable.schemaTableName(),
+                    nationTable.table(),
+                    TupleDomain.all(),
+                    ImmutableSet.of(nationTable.nationKey()),
+                    OptionalLong.of(1));
+            List<IcebergSplit> smallLimitSplits = generateSplits(smallSplitSession, nationTable.table(), smallLimitHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            assertThat(smallLimitSplits).hasSize(1);
+            assertThat(smallLimitSplits.getFirst().start()).isZero();
+            assertThat(smallLimitSplits.getFirst().length()).isEqualTo(smallLimitSplits.getFirst().fileSize());
+
+            // Large limit exceeding target split size -> still splits for parallel execution
+            IcebergTableHandle largeLimitHandle = createTableHandle(
+                    nationTable.schemaTableName(),
+                    nationTable.table(),
+                    TupleDomain.all(),
+                    ImmutableSet.of(nationTable.nationKey()),
+                    OptionalLong.of(24));
+            List<IcebergSplit> largeLimitSplits = generateSplits(smallSplitSession, nationTable.table(), largeLimitHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+            assertThat(largeLimitSplits.size()).isGreaterThan(1);
+
+            // Non-trivial dynamic filter with small limit -> still splits
+            DynamicFilterSnapshot dynamicFilter = new DynamicFilterSnapshot(
+                    TupleDomain.withColumnDomains(ImmutableMap.of(nationTable.nationKey(), Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 0L)), false))),
+                    true);
+            List<IcebergSplit> dynamicFilterSplits = generateSplits(smallSplitSession, nationTable.table(), smallLimitHandle, ImmutableSet.of(nationTable.nationKey()), dynamicFilter);
+            assertThat(dynamicFilterSplits.size()).isGreaterThan(1);
+
+            // Multi-file table (2 files x 25 rows) with limit 26: remaining rows on file 2 is 1,
+            // but each split's reader receives full limit 26, so file 2 must still be split rather than kept whole
+            SmallRowGroupNationTable twoFileNationTable = createSmallRowGroupNationTable("test_limit_avoids_splitting_multi_file", 2);
+            try {
+                IcebergTableHandle multiFileLimitHandle = createTableHandle(
+                        twoFileNationTable.schemaTableName(),
+                        twoFileNationTable.table(),
+                        TupleDomain.all(),
+                        ImmutableSet.of(twoFileNationTable.nationKey()),
+                        OptionalLong.of(26));
+                List<IcebergSplit> multiFileSplits = generateSplits(smallSplitSession, twoFileNationTable.table(), multiFileLimitHandle, ImmutableSet.of(), DynamicFilterSnapshot.EMPTY);
+                assertThat(multiFileSplits.size()).isEqualTo(unlimitedSplits.size() * 2);
+            }
+            finally {
+                assertUpdate("DROP TABLE test_limit_avoids_splitting_multi_file");
+            }
+        }
+        finally {
+            assertUpdate("DROP TABLE test_limit_avoids_splitting");
+        }
+    }
+
+    private record SmallRowGroupNationTable(SchemaTableName schemaTableName, Table table, IcebergColumnHandle nationKey) {}
+
+    private SmallRowGroupNationTable createSmallRowGroupNationTable(String tableName)
+    {
+        return createSmallRowGroupNationTable(tableName, 1);
+    }
+
+    private SmallRowGroupNationTable createSmallRowGroupNationTable(String tableName, int fileCount)
+    {
+        assertUpdate(
+                withSmallRowGroups(getSession()),
+                "CREATE TABLE " + tableName + " WITH (format = 'PARQUET', parquet_writer_row_group_size = '1kB') AS SELECT * FROM tpch.tiny.nation",
+                25);
+        for (int i = 1; i < fileCount; i++) {
+            assertUpdate(withSmallRowGroups(getSession()), "INSERT INTO " + tableName + " SELECT * FROM tpch.tiny.nation", 25);
+        }
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", tableName);
+        Table table = catalog.loadTable(SESSION, schemaTableName);
+        IcebergColumnHandle nationKey = IcebergColumnHandle.optional(
+                        new ColumnIdentity(1, "nationkey", ColumnIdentity.TypeCategory.PRIMITIVE, ImmutableList.of()))
+                .columnType(BIGINT)
+                .build();
+        return new SmallRowGroupNationTable(schemaTableName, table, nationKey);
     }
 
     private static TestingConnectorSession getSessionWithSplitSize(String splitSize)
@@ -1014,6 +1100,16 @@ public class TestIcebergSplitSource
             TupleDomain<IcebergColumnHandle> unenforcedPredicate,
             Set<IcebergColumnHandle> projectedColumns)
     {
+        return createTableHandle(schemaTableName, nationTable, unenforcedPredicate, projectedColumns, OptionalLong.empty());
+    }
+
+    private static IcebergTableHandle createTableHandle(
+            SchemaTableName schemaTableName,
+            Table nationTable,
+            TupleDomain<IcebergColumnHandle> unenforcedPredicate,
+            Set<IcebergColumnHandle> projectedColumns,
+            OptionalLong limit)
+    {
         return new IcebergTableHandle(
                 schemaTableName.getSchemaName(),
                 schemaTableName.getTableName(),
@@ -1027,7 +1123,7 @@ public class TestIcebergSplitSource
                 unenforcedPredicate,
                 TupleDomain.all(),
                 ImmutableSet.of(),
-                OptionalLong.empty(),
+                limit,
                 projectedColumns,
                 Optional.empty(),
                 nationTable.location(),

@@ -66,6 +66,7 @@ import static io.trino.testing.TestingNames.randomNameSuffix;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
 import static org.apache.iceberg.TableProperties.ENCRYPTION_TABLE_KEY;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
+import static org.apache.iceberg.TableProperties.PARQUET_PAGE_ROW_LIMIT;
 import static org.apache.iceberg.encryption.Ciphers.PLAIN_BLOCK_SIZE;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -109,7 +110,7 @@ final class TestIcebergParquetEncryption
         String tableName = "enc_parquet_" + randomNameSuffix();
         SchemaTableName schemaTableName = new SchemaTableName("tpch", tableName);
 
-        createIcebergTable(schemaTableName, TABLE_SCHEMA);
+        createIcebergTable(schemaTableName, TABLE_SCHEMA, ImmutableMap.of(PARQUET_PAGE_ROW_LIMIT, "10"));
         try {
             Table table = catalog.loadTable(SESSION, schemaTableName);
             setTableEncryptionKey(table, schemaTableName);
@@ -125,6 +126,19 @@ final class TestIcebergParquetEncryption
             assertThat(computeActual("SELECT count(*), min(id), max(id), min(age), max(age), sum(id) FROM " + tableName)
                     .getMaterializedRows().getFirst().getFields())
                     .containsExactly(100L, 0, 99, 0, 99, 4950L);
+
+            // Exercise multi-page LIMIT offset-index pruning through the decrypting index store
+            Session smallFileThresholdZero = Session.builder(getSession())
+                    .setCatalogSessionProperty("iceberg", "parquet_small_file_threshold", "0B")
+                    .build();
+            assertThat(computeActual(smallFileThresholdZero, "SELECT id, age FROM " + tableName + " LIMIT 5").getMaterializedRows())
+                    .hasSize(5)
+                    .allSatisfy(row -> {
+                        int id = (int) row.getField(0);
+                        int age = (int) row.getField(1);
+                        assertThat(id).isBetween(0, 99);
+                        assertThat(age).isEqualTo(99 - id);
+                    });
         }
         finally {
             getQueryRunner().execute("DROP TABLE IF EXISTS " + tableName);
