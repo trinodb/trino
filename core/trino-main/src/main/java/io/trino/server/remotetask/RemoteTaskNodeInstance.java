@@ -85,6 +85,15 @@ class RemoteTaskNodeInstance
         return true;
     }
 
+    public synchronized void redirectCleanup(String actualNodeInstanceId)
+    {
+        requireNonNull(actualNodeInstanceId, "actualNodeInstanceId is null");
+        if (!nodeInstanceId.equals(actualNodeInstanceId)) {
+            log.info("Redirecting cleanup of task %s from node instance %s to %s", taskId, nodeInstanceId, actualNodeInstanceId);
+            nodeInstanceId = actualNodeInstanceId;
+        }
+    }
+
     /**
      * Handles a request other than a task update rejected because it was addressed to another instance.
      *

@@ -165,12 +165,14 @@ public class TaskInfoFetcher
             return;
         }
         running = true;
-        // The first fetch waits one interval because the task update that starts the task returns its info
+        errorTracker.reset();
+        // Wait one interval before the first fetch: initial start follows a task update that returns TaskInfo,
+        // and resume after termination pause follows a cleanup response or status update.
         lastUpdateNanos.set(ticker.read());
         scheduleNextUpdate();
     }
 
-    private synchronized void stop()
+    synchronized void stop()
     {
         running = false;
         if (future != null) {
@@ -438,7 +440,7 @@ public class TaskInfoFetcher
                 lastUpdateNanos.set(ticker.read());
 
                 updateStats(requestStartNanos);
-                boolean taskInstanceMismatch = isTaskInstanceMismatch(newValue);
+                boolean taskInstanceMismatch = taskStatusFetcher.recordRemoteTaskStatus(newValue.taskStatus());
                 if (!taskInstanceMismatch) {
                     errorTracker.requestSucceeded();
                 }

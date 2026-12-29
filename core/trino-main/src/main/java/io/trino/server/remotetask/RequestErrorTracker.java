@@ -100,6 +100,11 @@ class RequestErrorTracker
         errorsSinceLastSuccess.clear();
     }
 
+    public void reset()
+    {
+        requestSucceeded();
+    }
+
     public void requestFailed(Throwable reason)
             throws TrinoException
     {
