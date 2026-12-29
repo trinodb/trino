@@ -260,7 +260,7 @@ public class PagesIndex
         for (int i = 0; i < channels.length; i++) {
             Block block = page.getBlock(i);
             if (eagerCompact) {
-                block = block.copyRegion(0, block.getPositionCount());
+                block = compactBlock(block);
             }
             channels[i].add(block);
             pagesMemorySize += block.getRetainedSizeInBytes();
@@ -294,8 +294,7 @@ public class PagesIndex
             for (int i = nextBlockToCompact; i < blocks.size(); i++) {
                 Block block = blocks.get(i);
 
-                // Copy the block to compact its size
-                Block compactedBlock = block.copyRegion(0, block.getPositionCount());
+                Block compactedBlock = compactBlock(block);
                 blocks.set(i, compactedBlock);
                 pagesMemorySize -= block.getRetainedSizeInBytes();
                 pagesMemorySize += compactedBlock.getRetainedSizeInBytes();
@@ -303,6 +302,18 @@ public class PagesIndex
         }
         nextBlockToCompact = channels[0].size();
         estimatedSize = calculateEstimatedSize();
+    }
+
+    private static Block compactBlock(Block block)
+    {
+        // Copy the block to compact its size
+        Block compactedBlock = block.copyRegion(0, block.getPositionCount());
+        if (compactedBlock instanceof DictionaryBlock dictionaryBlock) {
+            // copyRegion returns a dictionary block as is when its ids array is already exact,
+            // which leaves the dictionary entries that no position references in place
+            return dictionaryBlock.compact();
+        }
+        return compactedBlock;
     }
 
     private long calculateEstimatedSize()

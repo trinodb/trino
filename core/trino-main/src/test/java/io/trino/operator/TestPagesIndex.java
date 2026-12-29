@@ -49,6 +49,10 @@ import static org.assertj.core.data.Percentage.withPercentage;
 
 public class TestPagesIndex
 {
+    private static final int SPARSE_PAGE_RETAINED_POSITIONS = 8192;
+    private static final int SPARSE_PAGE_POSITIONS = 16;
+    private static final long COMPACT_BLOCK_MAX_RETAINED_BYTES = 2048;
+
     @Test
     public void testEstimatedSize()
     {
@@ -104,6 +108,25 @@ public class TestPagesIndex
 
         lazyCompactPagesIndex.compact();
         assertThat(lazyCompactPagesIndex.getEstimatedSize()).isEqualTo(eagerCompactPagesIndex.getEstimatedSize());
+    }
+
+    @Test
+    public void testCompactSparseDictionaryBlocks()
+    {
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR);
+        for (boolean uniqueIds : new boolean[] {true, false}) {
+            Page dictionaryPage = sparseDictionaryPage(types, uniqueIds);
+
+            PagesIndex eagerCompactPagesIndex = newPagesIndex(types, 50, true);
+            eagerCompactPagesIndex.addPage(dictionaryPage);
+            assertCompactBlocks(types, eagerCompactPagesIndex, dictionaryPage);
+
+            PagesIndex lazyCompactPagesIndex = newPagesIndex(types, 50, false);
+            lazyCompactPagesIndex.addPage(dictionaryPage);
+            assertThat(lazyCompactPagesIndex.getChannel(0).get(0)).isSameAs(dictionaryPage.getBlock(0));
+            lazyCompactPagesIndex.compact();
+            assertCompactBlocks(types, lazyCompactPagesIndex, dictionaryPage);
+        }
     }
 
     @Test
@@ -229,6 +252,37 @@ public class TestPagesIndex
                 assertBlockEquals(VARCHAR, pageBuilder.getBlockBuilder(1).build(), expectedStrings.build());
             }
         }
+    }
+
+    private static void assertCompactBlocks(List<Type> types, PagesIndex pagesIndex, Page expected)
+    {
+        for (int channel = 0; channel < types.size(); channel++) {
+            Block block = pagesIndex.getChannel(channel).get(0);
+            assertThat(block.getRetainedSizeInBytes()).isLessThan(COMPACT_BLOCK_MAX_RETAINED_BYTES);
+            assertBlockEquals(types.get(channel), block, expected.getBlock(channel));
+        }
+    }
+
+    // Dictionary blocks over a few entries of a large dictionary, with an ids array of exactly the position count
+    private static Page sparseDictionaryPage(List<Type> types, boolean uniqueIds)
+    {
+        int[] initialValues = new int[types.size()];
+        Arrays.fill(initialValues, 100_000);
+        Page dictionary = createSequencePage(types, SPARSE_PAGE_RETAINED_POSITIONS, initialValues);
+        int[] ids = new int[SPARSE_PAGE_POSITIONS];
+        for (int i = 0; i < ids.length; i++) {
+            if (uniqueIds) {
+                ids[i] = i;
+            }
+            else {
+                ids[i] = i / 2;
+            }
+        }
+        Block[] blocks = new Block[types.size()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            blocks[channel] = DictionaryBlock.create(ids.length, dictionary.getBlock(channel), ids);
+        }
+        return new Page(blocks);
     }
 
     private static PagesIndex newPagesIndex(List<Type> types, int expectedPositions, boolean eagerCompact)
