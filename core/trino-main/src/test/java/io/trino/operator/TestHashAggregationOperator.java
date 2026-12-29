@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -51,12 +52,16 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.MapBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Int128;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.Spiller;
@@ -137,6 +142,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static io.trino.util.StructuralTestUtil.mapType;
 import static java.lang.String.format;
 import static java.util.Collections.emptyIterator;
 import static java.util.concurrent.Executors.newCachedThreadPool;
@@ -1384,6 +1390,20 @@ public class TestHashAggregationOperator
         assertStateReleasesInputPages(new ArrayType(VARCHAR));
     }
 
+    @Test
+    public void testRowStateReleasesInputPages()
+            throws Exception
+    {
+        assertStateReleasesInputPages(RowType.anonymousRow(VARCHAR, BIGINT));
+    }
+
+    @Test
+    public void testMapStateReleasesInputPages()
+            throws Exception
+    {
+        assertStateReleasesInputPages(mapType(BIGINT, VARCHAR));
+    }
+
     private void assertStateReleasesInputPages(Type valueType)
             throws Exception
     {
@@ -1411,17 +1431,28 @@ public class TestHashAggregationOperator
                     maxValues[group] = value;
                 }
             }
+            Block groupBlock = groupBuilder.build();
             Block values = valueBuilder.build();
-            if (valueType instanceof ArrayType) {
-                int[] offsets = new int[groups + 1];
-                Arrays.setAll(offsets, index -> index);
-                values = ArrayBlock.fromElementBlock(groups, Optional.empty(), offsets, values);
-            }
-            input.add(new Page(groupBuilder.build(), values, keyBuilder.build()));
+            Block keyBlock = keyBuilder.build();
+            int[] offsets = new int[groups + 1];
+            Arrays.setAll(offsets, index -> index);
+            values = switch (valueType) {
+                case ArrayType _ -> ArrayBlock.fromElementBlock(groups, Optional.empty(), offsets, values);
+                case RowType _ -> RowBlock.fromFieldBlocks(groups, new Block[] {values, keyBlock});
+                case MapType mapType -> MapBlock.fromKeyValueBlock(Optional.empty(), offsets, groupBlock, values, mapType);
+                default -> values;
+            };
+            input.add(new Page(groupBlock, values, keyBlock));
         }
         MaterializedResult.Builder expectedBuilder = resultBuilder(BIGINT, valueType);
         for (int group = 0; group < groups; group++) {
-            expectedBuilder.row((long) group, valueType instanceof ArrayType ? ImmutableList.of(maxValues[group]) : maxValues[group]);
+            Object expectedValue = switch (valueType) {
+                case ArrayType _ -> ImmutableList.of(maxValues[group]);
+                case RowType _ -> ImmutableList.of(maxValues[group], maxKeys[group]);
+                case MapType _ -> ImmutableMap.of((long) group, maxValues[group]);
+                default -> maxValues[group];
+            };
+            expectedBuilder.row((long) group, expectedValue);
         }
         MaterializedResult expected = expectedBuilder.build();
 
