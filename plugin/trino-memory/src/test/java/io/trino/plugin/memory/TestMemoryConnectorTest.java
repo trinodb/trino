@@ -524,6 +524,16 @@ public class TestMemoryConnectorTest
     }
 
     @Test
+    public void testIsNotDistinctFromVariantNaN()
+    {
+        try (TestTable table = newTrinoTable("variant_nan", "AS SELECT * FROM (VALUES CAST(nan() AS VARIANT), CAST(ARRAY[nan()] AS VARIANT), CAST(1 AS VARIANT), NULL) t(v)")) {
+            // Dynamic filters follow = semantics, so they must not prune the NaN rows that IS NOT DISTINCT FROM matches
+            assertThat(query(noJoinReordering(BROADCAST), "SELECT count(*) FROM %s p JOIN %s b ON p.v IS NOT DISTINCT FROM b.v".formatted(table.getName(), table.getName())))
+                    .matches("VALUES BIGINT '4'");
+        }
+    }
+
+    @Test
     public void testIsNotDistinctFromMultipleKeysWithOnlyNulls()
     {
         assertUpdate("DROP TABLE IF EXISTS probe_only_nulls");

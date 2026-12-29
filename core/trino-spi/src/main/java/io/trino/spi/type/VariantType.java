@@ -27,6 +27,7 @@ import io.trino.spi.function.FlatFixedOffset;
 import io.trino.spi.function.FlatVariableOffset;
 import io.trino.spi.function.FlatVariableWidth;
 import io.trino.spi.function.ScalarOperator;
+import io.trino.spi.function.SqlNullable;
 import io.trino.spi.variant.Header;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
@@ -38,6 +39,7 @@ import java.nio.ByteOrder;
 
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.spi.function.OperatorType.EQUAL;
+import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.function.OperatorType.READ_VALUE;
 import static io.trino.spi.function.OperatorType.XX_HASH_64;
 import static io.trino.spi.type.TypeOperatorDeclaration.extractOperatorDeclaration;
@@ -370,6 +372,71 @@ public final class VariantType
     private static boolean equalOperator(Variant left, @BlockPosition VariantBlock rightBlock, @BlockIndex int rightPosition)
     {
         return equalOperator(rightBlock, rightPosition, left);
+    }
+
+    @ScalarOperator(IDENTICAL)
+    private static boolean identicalOperator(@SqlNullable Variant left, @SqlNullable Variant right)
+    {
+        if (left == null || right == null) {
+            return left == right;
+        }
+        return VariantUtils.identical(left.metadata(), left.data(), 0, left.data().length(), right.metadata(), right.data(), 0, right.data().length());
+    }
+
+    @ScalarOperator(IDENTICAL)
+    private static boolean identicalOperator(
+            @SqlNullable @BlockPosition VariantBlock leftBlock,
+            @BlockIndex int leftPosition,
+            @SqlNullable @BlockPosition VariantBlock rightBlock,
+            @BlockIndex int rightPosition)
+    {
+        boolean leftIsNull = leftBlock.isNull(leftPosition);
+        boolean rightIsNull = rightBlock.isNull(rightPosition);
+        if (leftIsNull || rightIsNull) {
+            return leftIsNull == rightIsNull;
+        }
+
+        Slice leftSlice = leftBlock.getRawValueSlice();
+        int leftOffset = leftBlock.getValueOffset(leftPosition);
+        int leftLength = leftBlock.getValueLength(leftPosition);
+        Slice rightSlice = rightBlock.getRawValueSlice();
+        int rightOffset = rightBlock.getValueOffset(rightPosition);
+        int rightLength = rightBlock.getValueLength(rightPosition);
+
+        Metadata leftMetadata = EMPTY_METADATA;
+        Metadata rightMetadata = EMPTY_METADATA;
+        if (areMatchingContainers(leftSlice, leftOffset, leftLength, rightSlice, rightOffset, rightLength)) {
+            leftMetadata = leftBlock.getMetadata(leftPosition);
+            rightMetadata = rightBlock.getMetadata(rightPosition);
+        }
+        return VariantUtils.identical(leftMetadata, leftSlice, leftOffset, leftLength, rightMetadata, rightSlice, rightOffset, rightLength);
+    }
+
+    @ScalarOperator(IDENTICAL)
+    private static boolean identicalOperator(@SqlNullable @BlockPosition VariantBlock leftBlock, @BlockIndex int leftPosition, @SqlNullable Variant right)
+    {
+        boolean leftIsNull = leftBlock.isNull(leftPosition);
+        boolean rightIsNull = right == null;
+        if (leftIsNull || rightIsNull) {
+            return leftIsNull == rightIsNull;
+        }
+
+        Slice leftSlice = leftBlock.getRawValueSlice();
+        int leftOffset = leftBlock.getValueOffset(leftPosition);
+        int leftLength = leftBlock.getValueLength(leftPosition);
+        Slice rightSlice = right.data();
+        int rightLength = rightSlice.length();
+
+        Metadata leftMetadata = areMatchingContainers(leftSlice, leftOffset, leftLength, rightSlice, 0, rightLength)
+                ? leftBlock.getMetadata(leftPosition)
+                : EMPTY_METADATA;
+        return VariantUtils.identical(leftMetadata, leftSlice, leftOffset, leftLength, right.metadata(), rightSlice, 0, rightLength);
+    }
+
+    @ScalarOperator(IDENTICAL)
+    private static boolean identicalOperator(@SqlNullable Variant left, @SqlNullable @BlockPosition VariantBlock rightBlock, @BlockIndex int rightPosition)
+    {
+        return identicalOperator(rightBlock, rightPosition, left);
     }
 
     @ScalarOperator(XX_HASH_64)

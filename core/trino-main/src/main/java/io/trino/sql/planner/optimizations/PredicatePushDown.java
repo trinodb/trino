@@ -86,7 +86,6 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.SystemSessionProperties.isPredicatePushdownUseTableProperties;
-import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.typeHasNaN;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -103,6 +102,7 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.planner.DomainTranslator.needsEqualToItselfCheck;
 import static io.trino.sql.planner.EqualityInference.isInferenceCandidate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
@@ -1213,8 +1213,8 @@ public class PredicatePushDown
             }
 
             if (operator == IDENTICAL) {
-                // Dynamic filters follow = semantics: NaN is not collected, and structural values containing nulls or NaN
-                // do not match themselves, while IS NOT DISTINCT FROM matches them
+                // Dynamic filters follow = semantics: NaN is not collected, structural values containing nulls or NaN and
+                // variant values containing NaN do not match themselves, while IS NOT DISTINCT FROM matches them
                 if (mayBeUnequalToItself(left.type()) || mayBeUnequalToItself(right.type())) {
                     return false;
                 }
@@ -1230,7 +1230,7 @@ public class PredicatePushDown
 
         private static boolean mayBeUnequalToItself(Type type)
         {
-            return typeHasNaN(type) || isStructural(type);
+            return typeHasNaN(type) || needsEqualToItselfCheck(type);
         }
 
         @Override

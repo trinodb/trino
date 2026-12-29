@@ -55,6 +55,8 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.spi.function.OperatorType.EQUAL;
+import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_MICROS;
 import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_NANOS;
@@ -1751,6 +1753,34 @@ class TestVariantOperators
                 .evaluate())
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
                 .hasMessage("VARIANT value is int32, not an object");
+    }
+
+    @Test
+    void testNaNIsIdenticalToNaN()
+    {
+        assertThat(assertions.operator(EQUAL, "CAST(nan() AS VARIANT)", "CAST(nan() AS VARIANT)"))
+                .isEqualTo(false);
+        assertThat(assertions.operator(IDENTICAL, "CAST(nan() AS VARIANT)", "CAST(nan() AS VARIANT)"))
+                .isEqualTo(true);
+        assertThat(assertions.operator(IDENTICAL, "CAST(ARRAY[nan()] AS VARIANT)", "CAST(ARRAY[nan()] AS VARIANT)"))
+                .isEqualTo(true);
+        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS VARIANT)", "CAST(JSON 'null' AS VARIANT)"))
+                .isEqualTo(false);
+
+        String values =
+                """
+                (VALUES
+                    CAST(nan() AS VARIANT),
+                    CAST(nan() AS VARIANT),
+                    CAST(ARRAY[nan()] AS VARIANT),
+                    CAST(ARRAY[nan()] AS VARIANT),
+                    CAST(0E0 AS VARIANT),
+                    CAST(-0E0 AS VARIANT),
+                    CAST(NULL AS VARIANT),
+                    CAST(JSON 'null' AS VARIANT)) t(v)
+                """;
+        assertThat(assertions.query("SELECT count(*) FROM (SELECT v FROM " + values + " GROUP BY v)"))
+                .matches("VALUES BIGINT '5'");
     }
 
     // The elements of an array and the output of UNNEST are regions of a larger block.

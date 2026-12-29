@@ -37,6 +37,7 @@ import io.trino.spi.type.CharType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spi.type.VarcharType;
+import io.trino.spi.type.VariantType;
 import io.trino.sql.InterpretedFunctionInvoker;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
@@ -197,6 +198,16 @@ public final class DomainTranslator
                 throw new TrinoException(GENERIC_INTERNAL_ERROR, throwable);
             }
         };
+    }
+
+    /**
+     * Whether a value of the type can be unequal to itself, because it holds a nested null (structural types) or a
+     * NaN (structural and variant types) that a domain treats as an ordinary value. Only values {@link #equalToItself equal to themselves} select exactly the rows
+     * their domains contain.
+     */
+    public static boolean needsEqualToItselfCheck(Type type)
+    {
+        return isStructural(type) || type instanceof VariantType;
     }
 
     private static class Visitor
@@ -822,6 +833,11 @@ public final class DomainTranslator
                 // translate back to a comparison that is.
                 return Optional.empty();
             }
+            if (type instanceof VariantType && comparisonOperator == IDENTICAL && !equalToItself(plannerContext.getTypeOperators(), type).test(value)) {
+                // A variant comparison is never NULL, and a domain of a value holding NaN selects the rows equality with
+                // it selects, which agrees with = and <>, but not with identity, which NaN satisfies
+                return Optional.empty();
+            }
             if (type.isOrderable()) {
                 return extractOrderableDomain(comparisonOperator, type, value, complement)
                         .map(domain -> new ExtractionResult(TupleDomain.withColumnDomains(ImmutableMap.of(column, domain)), TRUE));
@@ -1034,7 +1050,7 @@ public final class DomainTranslator
             if (isStructural(type) && complement) {
                 return Optional.empty();
             }
-            Predicate<Object> isEqualToItself = isStructural(type) ? equalToItself(plannerContext.getTypeOperators(), type) : _ -> true;
+            Predicate<Object> isEqualToItself = needsEqualToItselfCheck(type) ? equalToItself(plannerContext.getTypeOperators(), type) : _ -> true;
             List<Object> inValues = new ArrayList<>(node.valueList().size());
             List<Expression> excludedExpressions = new ArrayList<>();
 
@@ -1063,7 +1079,7 @@ public final class DomainTranslator
                         }
                     }
                     else if (isEqualToItself.test(constant.value())) {
-                        // A structural value with a nested null or NaN can be ignored: it never compares to true
+                        // A value unequal to itself can be ignored: it never compares to true
                         inValues.add(constant.value());
                     }
                 }

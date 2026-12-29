@@ -252,6 +252,22 @@ public final class VariantUtils
         return VariantEquality.equals(leftMetadata, leftSlice, leftOffset, leftLength, rightMetadata, rightSlice, rightOffset, rightLength);
     }
 
+    /**
+     * Same as {@link #equals(Metadata, Slice, int, int, Metadata, Slice, int, int)}, except that NaN is identical to NaN at any nesting depth.
+     */
+    public static boolean identical(
+            Metadata leftMetadata,
+            Slice leftSlice,
+            int leftOffset,
+            int leftLength,
+            Metadata rightMetadata,
+            Slice rightSlice,
+            int rightOffset,
+            int rightLength)
+    {
+        return VariantEquality.identical(leftMetadata, leftSlice, leftOffset, leftLength, rightMetadata, rightSlice, rightOffset, rightLength);
+    }
+
     static boolean isExactNumeric(PrimitiveType primitiveType)
     {
         return switch (primitiveType) {

@@ -74,7 +74,22 @@ final class VariantEquality
     {
         checkFromIndexSize(leftOffset, leftLength, leftSlice.length());
         checkFromIndexSize(rightOffset, rightLength, rightSlice.length());
-        return equalsRange(leftMetadata, leftSlice, leftOffset, leftOffset + leftLength, rightMetadata, rightSlice, rightOffset, rightOffset + rightLength);
+        return equalsRange(leftMetadata, leftSlice, leftOffset, leftOffset + leftLength, rightMetadata, rightSlice, rightOffset, rightOffset + rightLength, false);
+    }
+
+    public static boolean identical(
+            Metadata leftMetadata,
+            Slice leftSlice,
+            int leftOffset,
+            int leftLength,
+            Metadata rightMetadata,
+            Slice rightSlice,
+            int rightOffset,
+            int rightLength)
+    {
+        checkFromIndexSize(leftOffset, leftLength, leftSlice.length());
+        checkFromIndexSize(rightOffset, rightLength, rightSlice.length());
+        return equalsRange(leftMetadata, leftSlice, leftOffset, leftOffset + leftLength, rightMetadata, rightSlice, rightOffset, rightOffset + rightLength, true);
     }
 
     private static boolean equalsRange(
@@ -85,7 +100,8 @@ final class VariantEquality
             Metadata rightMetadata,
             Slice rightSlice,
             int rightOffset,
-            int rightEndOffset)
+            int rightEndOffset,
+            boolean nanIdentical)
     {
         checkFromIndexSize(leftOffset, 1, leftEndOffset);
         checkFromIndexSize(rightOffset, 1, rightEndOffset);
@@ -103,7 +119,7 @@ final class VariantEquality
         return switch (leftValueClass) {
             case NULL -> true;
             case BOOLEAN -> leftHeader == rightHeader;
-            case NUMERIC -> equalsNumeric(leftHeader, leftSlice, leftOffset, leftEndOffset, rightHeader, rightSlice, rightOffset, rightEndOffset);
+            case NUMERIC -> equalsNumeric(leftHeader, leftSlice, leftOffset, leftEndOffset, rightHeader, rightSlice, rightOffset, rightEndOffset, nanIdentical);
             case DATE -> {
                 checkFromIndexSize(leftOffset, ENCODED_DATE_SIZE, leftEndOffset);
                 checkFromIndexSize(rightOffset, ENCODED_DATE_SIZE, rightEndOffset);
@@ -130,8 +146,8 @@ final class VariantEquality
                 checkFromIndexSize(rightOffset, ENCODED_UUID_SIZE, rightEndOffset);
                 yield leftSlice.equals(leftOffset + 1, 16, rightSlice, rightOffset + 1, 16);
             }
-            case OBJECT -> equalsObject(leftMetadata, leftSlice, leftOffset, leftEndOffset, rightMetadata, rightSlice, rightOffset, rightEndOffset);
-            case ARRAY -> equalsArray(leftMetadata, leftSlice, leftOffset, leftEndOffset, rightMetadata, rightSlice, rightOffset, rightEndOffset);
+            case OBJECT -> equalsObject(leftMetadata, leftSlice, leftOffset, leftEndOffset, rightMetadata, rightSlice, rightOffset, rightEndOffset, nanIdentical);
+            case ARRAY -> equalsArray(leftMetadata, leftSlice, leftOffset, leftEndOffset, rightMetadata, rightSlice, rightOffset, rightEndOffset, nanIdentical);
         };
     }
 
@@ -143,7 +159,8 @@ final class VariantEquality
             byte rightHeader,
             Slice rightSlice,
             int rightOffset,
-            int rightEndOffset)
+            int rightEndOffset,
+            boolean nanIdentical)
     {
         PrimitiveType leftType = getPrimitiveType(leftHeader);
         PrimitiveType rightType = getPrimitiveType(rightHeader);
@@ -155,7 +172,7 @@ final class VariantEquality
         }
 
         if (VariantUtils.isFloatingNumeric(leftType) && VariantUtils.isFloatingNumeric(rightType)) {
-            return equalsFloatingNumeric(leftType, leftSlice, leftOffset, rightType, rightSlice, rightOffset);
+            return equalsFloatingNumeric(leftType, leftSlice, leftOffset, rightType, rightSlice, rightOffset, nanIdentical);
         }
 
         if (VariantUtils.isExactNumeric(leftType)) {
@@ -204,13 +221,14 @@ final class VariantEquality
             int leftOffset,
             PrimitiveType rightType,
             Slice rightSlice,
-            int rightOffset)
+            int rightOffset,
+            boolean nanIdentical)
     {
         double leftValue = VariantUtils.floatingAsDouble(leftType, leftSlice, leftOffset);
         double rightValue = VariantUtils.floatingAsDouble(rightType, rightSlice, rightOffset);
 
         if (Double.isNaN(leftValue) || Double.isNaN(rightValue)) {
-            return false;
+            return nanIdentical && Double.isNaN(leftValue) && Double.isNaN(rightValue);
         }
 
         return leftValue == rightValue;
@@ -363,7 +381,8 @@ final class VariantEquality
             Metadata rightMetadata,
             Slice rightSlice,
             int rightOffset,
-            int rightEndOffset)
+            int rightEndOffset,
+            boolean nanIdentical)
     {
         byte leftHeader = leftSlice.getByte(leftOffset);
         byte rightHeader = rightSlice.getByte(rightOffset);
@@ -421,7 +440,7 @@ final class VariantEquality
             int leftValueStart = checkElementOffset(leftValuesStart, leftRelativeOffset, leftEndOffset, "object field");
             int rightValueStart = checkElementOffset(rightValuesStart, rightRelativeOffset, rightEndOffset, "object field");
 
-            if (!equalsRange(leftMetadata, leftSlice, leftValueStart, leftEndOffset, rightMetadata, rightSlice, rightValueStart, rightEndOffset)) {
+            if (!equalsRange(leftMetadata, leftSlice, leftValueStart, leftEndOffset, rightMetadata, rightSlice, rightValueStart, rightEndOffset, nanIdentical)) {
                 return false;
             }
         }
@@ -437,7 +456,8 @@ final class VariantEquality
             Metadata rightMetadata,
             Slice rightSlice,
             int rightOffset,
-            int rightEndOffset)
+            int rightEndOffset,
+            boolean nanIdentical)
     {
         byte leftHeader = leftSlice.getByte(leftOffset);
         byte rightHeader = rightSlice.getByte(rightOffset);
@@ -466,7 +486,7 @@ final class VariantEquality
             int leftElementStart = checkElementOffset(leftValuesStart, leftRelativeOffset, leftEndOffset, "array element");
             int rightElementStart = checkElementOffset(rightValuesStart, rightRelativeOffset, rightEndOffset, "array element");
 
-            if (!equalsRange(leftMetadata, leftSlice, leftElementStart, leftEndOffset, rightMetadata, rightSlice, rightElementStart, rightEndOffset)) {
+            if (!equalsRange(leftMetadata, leftSlice, leftElementStart, leftEndOffset, rightMetadata, rightSlice, rightElementStart, rightEndOffset, nanIdentical)) {
                 return false;
             }
         }
