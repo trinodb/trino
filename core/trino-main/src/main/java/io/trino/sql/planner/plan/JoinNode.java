@@ -35,7 +35,6 @@ import java.util.Optional;
 import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
 import static io.trino.sql.planner.plan.JoinType.FULL;
@@ -118,6 +117,40 @@ public class JoinNode
             Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost,
             boolean validateSymbols)
     {
+        this(id,
+                type,
+                left,
+                right,
+                criteria,
+                leftOutputSymbols,
+                rightOutputSymbols,
+                combineOutputSymbols(leftOutputSymbols, rightOutputSymbols),
+                maySkipOutputDuplicates,
+                filter,
+                distributionType,
+                spillable,
+                dynamicFilters,
+                reorderJoinStatsAndCost,
+                validateSymbols);
+    }
+
+    private JoinNode(
+            PlanNodeId id,
+            JoinType type,
+            PlanNode left,
+            PlanNode right,
+            List<EquiJoinClause> criteria,
+            List<Symbol> leftOutputSymbols,
+            List<Symbol> rightOutputSymbols,
+            List<Symbol> outputSymbols,
+            boolean maySkipOutputDuplicates,
+            Optional<Expression> filter,
+            Optional<DistributionType> distributionType,
+            Optional<Boolean> spillable,
+            Map<DynamicFilterId, Symbol> dynamicFilters,
+            Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost,
+            boolean validateSymbols)
+    {
         super(id);
         requireNonNull(type, "type is null");
         requireNonNull(left, "left is null");
@@ -125,6 +158,7 @@ public class JoinNode
         requireNonNull(criteria, "criteria is null");
         requireNonNull(leftOutputSymbols, "leftOutputSymbols is null");
         requireNonNull(rightOutputSymbols, "rightOutputSymbols is null");
+        requireNonNull(outputSymbols, "outputSymbols is null");
         requireNonNull(filter, "filter is null");
         requireNonNull(distributionType, "distributionType is null");
         requireNonNull(spillable, "spillable is null");
@@ -141,13 +175,10 @@ public class JoinNode
         this.spillable = spillable;
         this.dynamicFilters = ImmutableMap.copyOf(requireNonNull(dynamicFilters, "dynamicFilters is null"));
         this.reorderJoinStatsAndCost = requireNonNull(reorderJoinStatsAndCost, "reorderJoinStatsAndCost is null");
-        this.outputSymbols = ImmutableList.<Symbol>builder()
-                .addAll(this.leftOutputSymbols)
-                .addAll(this.rightOutputSymbols)
-                .build();
+        this.outputSymbols = ImmutableList.copyOf(outputSymbols);
 
         if (validateSymbols) {
-            validateSymbols(left, right, criteria, leftOutputSymbols, rightOutputSymbols, filter);
+            validateSymbols(left, right, this.criteria, this.leftOutputSymbols, this.rightOutputSymbols, filter);
         }
 
         if (distributionType.isPresent()) {
@@ -165,6 +196,22 @@ public class JoinNode
                 checkArgument(rightSymbols.contains(symbol), "Right join input doesn't contain symbol for dynamic filter: %s", symbol);
             }
         }
+    }
+
+    private static List<Symbol> combineOutputSymbols(List<Symbol> leftOutputSymbols, List<Symbol> rightOutputSymbols)
+    {
+        requireNonNull(leftOutputSymbols, "leftOutputSymbols is null");
+        requireNonNull(rightOutputSymbols, "rightOutputSymbols is null");
+        if (leftOutputSymbols.isEmpty()) {
+            return ImmutableList.copyOf(rightOutputSymbols);
+        }
+        if (rightOutputSymbols.isEmpty()) {
+            return ImmutableList.copyOf(leftOutputSymbols);
+        }
+        return ImmutableList.<Symbol>builderWithExpectedSize(leftOutputSymbols.size() + rightOutputSymbols.size())
+                .addAll(leftOutputSymbols)
+                .addAll(rightOutputSymbols)
+                .build();
     }
 
     public JoinNode flipChildren()
@@ -194,27 +241,107 @@ public class JoinNode
             List<Symbol> rightOutputSymbols,
             Optional<Expression> filter)
     {
-        Set<Symbol> leftSymbols = ImmutableSet.copyOf(left.getOutputSymbols());
-        Set<Symbol> rightSymbols = ImmutableSet.copyOf(right.getOutputSymbols());
+        List<Symbol> leftSourceSymbols = left.getOutputSymbols();
+        List<Symbol> rightSourceSymbols = right.getOutputSymbols();
 
-        checkArgument(leftSymbols.containsAll(leftOutputSymbols), "Left source inputs do not contain all left output symbols");
-        checkArgument(rightSymbols.containsAll(rightOutputSymbols), "Right source inputs do not contain all right output symbols");
+        Set<Symbol> leftSymbols = null;
+        if (!isOrderedSubset(leftSourceSymbols, leftOutputSymbols)) {
+            leftSymbols = ImmutableSet.copyOf(leftSourceSymbols);
+            checkArgument(leftSymbols.containsAll(leftOutputSymbols), "Left source inputs do not contain all left output symbols");
+        }
 
-        filter.ifPresent(expression -> {
-            checkArgument(
-                    Sets.union(leftSymbols, rightSymbols).containsAll(SymbolsExtractor.extractAll(expression)),
-                    "Some filter inputs missing from left/right: %s, left = %s, right = %s",
-                    expression,
-                    leftSymbols,
-                    rightSymbols);
-        });
+        Set<Symbol> rightSymbols = null;
+        if (!isOrderedSubset(rightSourceSymbols, rightOutputSymbols)) {
+            rightSymbols = ImmutableSet.copyOf(rightSourceSymbols);
+            checkArgument(rightSymbols.containsAll(rightOutputSymbols), "Right source inputs do not contain all right output symbols");
+        }
 
-        criteria.forEach(equiJoinClause ->
+        if (filter.isPresent()) {
+            Expression expression = filter.get();
+            List<Symbol> filterSymbols = SymbolsExtractor.extractAll(expression);
+            boolean allPresent = true;
+            if (leftSymbols == null && rightSymbols == null && filterSymbols.size() <= 8) {
+                for (int i = 0; i < filterSymbols.size(); i++) {
+                    Symbol symbol = filterSymbols.get(i);
+                    if (!leftSourceSymbols.contains(symbol) && !rightSourceSymbols.contains(symbol)) {
+                        allPresent = false;
+                        break;
+                    }
+                }
+            }
+            else {
+                if (leftSymbols == null) {
+                    leftSymbols = ImmutableSet.copyOf(leftSourceSymbols);
+                }
+                if (rightSymbols == null) {
+                    rightSymbols = ImmutableSet.copyOf(rightSourceSymbols);
+                }
+                allPresent = Sets.union(leftSymbols, rightSymbols).containsAll(filterSymbols);
+            }
+
+            if (!allPresent) {
+                if (leftSymbols == null) {
+                    leftSymbols = ImmutableSet.copyOf(leftSourceSymbols);
+                }
+                if (rightSymbols == null) {
+                    rightSymbols = ImmutableSet.copyOf(rightSourceSymbols);
+                }
                 checkArgument(
-                        leftSymbols.contains(equiJoinClause.getLeft()) &&
-                                rightSymbols.contains(equiJoinClause.getRight()),
-                        "Equality join criteria should be normalized according to join sides: %s",
-                        equiJoinClause));
+                        false,
+                        "Some filter inputs missing from left/right: %s, left = %s, right = %s",
+                        expression,
+                        leftSymbols,
+                        rightSymbols);
+            }
+        }
+
+        if (!criteria.isEmpty()) {
+            if (leftSymbols == null && rightSymbols == null && criteria.size() <= 8) {
+                for (int i = 0; i < criteria.size(); i++) {
+                    EquiJoinClause equiJoinClause = criteria.get(i);
+                    checkArgument(
+                            leftSourceSymbols.contains(equiJoinClause.getLeft()) &&
+                                    rightSourceSymbols.contains(equiJoinClause.getRight()),
+                            "Equality join criteria should be normalized according to join sides: %s",
+                            equiJoinClause);
+                }
+            }
+            else {
+                if (leftSymbols == null) {
+                    leftSymbols = ImmutableSet.copyOf(leftSourceSymbols);
+                }
+                if (rightSymbols == null) {
+                    rightSymbols = ImmutableSet.copyOf(rightSourceSymbols);
+                }
+                for (int i = 0; i < criteria.size(); i++) {
+                    EquiJoinClause equiJoinClause = criteria.get(i);
+                    checkArgument(
+                            leftSymbols.contains(equiJoinClause.getLeft()) &&
+                                    rightSymbols.contains(equiJoinClause.getRight()),
+                            "Equality join criteria should be normalized according to join sides: %s",
+                            equiJoinClause);
+                }
+            }
+        }
+    }
+
+    private static boolean isOrderedSubset(List<Symbol> superset, List<Symbol> subset)
+    {
+        if (superset == subset || subset.isEmpty()) {
+            return true;
+        }
+        int subsetSize = subset.size();
+        int supersetSize = superset.size();
+        if (subsetSize > supersetSize) {
+            return false;
+        }
+        int i = 0;
+        for (int j = 0; j < supersetSize && i < subsetSize; j++) {
+            if (superset.get(j).equals(subset.get(i))) {
+                i++;
+            }
+        }
+        return i == subsetSize;
     }
 
     private static JoinType flipType(JoinType type)
@@ -229,9 +356,14 @@ public class JoinNode
 
     private static List<EquiJoinClause> flipJoinCriteria(List<EquiJoinClause> joinCriteria)
     {
-        return joinCriteria.stream()
-                .map(EquiJoinClause::flip)
-                .collect(toImmutableList());
+        if (joinCriteria.isEmpty()) {
+            return ImmutableList.of();
+        }
+        ImmutableList.Builder<EquiJoinClause> flipped = ImmutableList.builderWithExpectedSize(joinCriteria.size());
+        for (int i = 0; i < joinCriteria.size(); i++) {
+            flipped.add(joinCriteria.get(i).flip());
+        }
+        return flipped.build();
     }
 
     @JsonProperty("type")
@@ -333,27 +465,27 @@ public class JoinNode
 
     public JoinNode withDistributionType(DistributionType distributionType)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, Optional.of(distributionType), spillable, dynamicFilters, reorderJoinStatsAndCost, false);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, outputSymbols, maySkipOutputDuplicates, filter, Optional.of(distributionType), spillable, dynamicFilters, reorderJoinStatsAndCost, false);
     }
 
     public JoinNode withSpillable(boolean spillable)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, Optional.of(spillable), dynamicFilters, reorderJoinStatsAndCost);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, outputSymbols, maySkipOutputDuplicates, filter, distributionType, Optional.of(spillable), dynamicFilters, reorderJoinStatsAndCost, false);
     }
 
     public JoinNode withMaySkipOutputDuplicates()
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, true, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, outputSymbols, true, filter, distributionType, spillable, dynamicFilters, reorderJoinStatsAndCost, false);
     }
 
     public JoinNode withReorderJoinStatsAndCost(PlanNodeStatsAndCostSummary statsAndCost)
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, Optional.of(statsAndCost), false);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, outputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, dynamicFilters, Optional.of(statsAndCost), false);
     }
 
     public JoinNode withoutDynamicFilters()
     {
-        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, ImmutableMap.of(), reorderJoinStatsAndCost);
+        return new JoinNode(getId(), type, left, right, criteria, leftOutputSymbols, rightOutputSymbols, outputSymbols, maySkipOutputDuplicates, filter, distributionType, spillable, ImmutableMap.of(), reorderJoinStatsAndCost, false);
     }
 
     public boolean isCrossJoin()

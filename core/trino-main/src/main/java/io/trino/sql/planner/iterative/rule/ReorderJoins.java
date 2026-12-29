@@ -185,13 +185,23 @@ public class ReorderJoins
         private final Context context;
 
         private final Long2ObjectMap<JoinEnumerationResult> memo = new Long2ObjectOpenHashMap<>();
+        private final Long2ObjectMap<Set<Symbol>> memoOutputInferenceSymbols = new Long2ObjectOpenHashMap<>();
         private final Long2ObjectMap<EqualityInference> joinInferences = new Long2ObjectOpenHashMap<>();
-        private final Long2ObjectMap<Set<Symbol>> outputSymbolsCache = new Long2ObjectOpenHashMap<>();
+        private final Long2ObjectMap<Set<Symbol>> inferenceSymbolsCache = new Long2ObjectOpenHashMap<>();
         private final List<Expression> residuals;
         // sources indexed by their position in the bit masks used to drive the enumeration
         private final List<PlanNode> sources;
         // for each source, the mask of sources it can be joined with directly
         private final long[] neighbors;
+        // only symbols referenced by equality inference can appear in join predicates or single-source
+        // scope equalities; tracking them separately avoids O(width) set rebuilds per DP partition
+        private final Set<Symbol> allInferenceSymbols;
+        private final List<Set<Symbol>> sourceInferenceSymbols;
+        private final JoinEnumerationResult[] unfilteredSourceResults;
+        // populated by choose() for fast O(1) output symbol retention across DP splits
+        private Set<Symbol> rootRequiredOutputs;
+        private boolean[] sourceAllNonInferenceInRootRequired;
+        private List<List<Symbol>> sourceRootOutputs;
 
         @VisibleForTesting
         JoinEnumerator(CostComparator costComparator, Expression filter, LinkedHashSet<PlanNode> sources, Context context, PlannerContext plannerContext)
@@ -221,6 +231,31 @@ public class ReorderJoins
             this.sources = ImmutableList.copyOf(sources);
             checkArgument(this.sources.size() <= MAX_ENUMERATED_SOURCES, "too many sources to enumerate: %s", this.sources.size());
             this.neighbors = buildJoinGraph(this.sources, allFilterInference);
+
+            ImmutableSet.Builder<Symbol> inferenceSymbolsBuilder = ImmutableSet.builder();
+            for (Collection<Expression> equalitySet : allFilterInference.getEqualitySets()) {
+                for (Expression expression : equalitySet) {
+                    inferenceSymbolsBuilder.addAll(extractUnique(expression));
+                }
+            }
+            this.allInferenceSymbols = inferenceSymbolsBuilder.build();
+
+            ImmutableList.Builder<Set<Symbol>> sourceInferenceBuilder = ImmutableList.builderWithExpectedSize(this.sources.size());
+            for (int i = 0; i < this.sources.size(); i++) {
+                ImmutableSet.Builder<Symbol> perSource = ImmutableSet.builder();
+                List<Symbol> sourceOutputSymbols = this.sources.get(i).getOutputSymbols();
+                if (!this.allInferenceSymbols.isEmpty()) {
+                    for (int j = 0; j < sourceOutputSymbols.size(); j++) {
+                        Symbol symbol = sourceOutputSymbols.get(j);
+                        if (this.allInferenceSymbols.contains(symbol)) {
+                            perSource.add(symbol);
+                        }
+                    }
+                }
+                sourceInferenceBuilder.add(perSource.build());
+            }
+            this.sourceInferenceSymbols = sourceInferenceBuilder.build();
+            this.unfilteredSourceResults = new JoinEnumerationResult[this.sources.size()];
         }
 
         /**
@@ -271,12 +306,15 @@ public class ReorderJoins
 
         public JoinEnumerationResult choose(List<Symbol> outputSymbols)
         {
+            Set<Symbol> requiredOutputs = ImmutableSet.<Symbol>builder()
+                    .addAll(outputSymbols)
+                    .addAll(residuals.stream().flatMap(e -> extractAll(e).stream()).toList())
+                    .build();
+            initRootRequiredOutputs(requiredOutputs);
+
             JoinEnumerationResult result = chooseJoinOrder(
                     allNodes(sources.size()),
-                    ImmutableSet.<Symbol>builder()
-                            .addAll(outputSymbols)
-                            .addAll(residuals.stream().flatMap(e -> extractAll(e).stream()).toList())
-                            .build());
+                    intersectSymbols(requiredOutputs, allInferenceSymbols));
 
             if (result.getPlanNode().isPresent()) {
                 PlanNode plan = result.getPlanNode().get();
@@ -298,7 +336,36 @@ public class ReorderJoins
             return result;
         }
 
-        private JoinEnumerationResult chooseJoinOrder(long nodes, Set<Symbol> requiredOutputs)
+        private void initRootRequiredOutputs(Set<Symbol> requiredOutputs)
+        {
+            this.rootRequiredOutputs = requiredOutputs;
+            this.sourceAllNonInferenceInRootRequired = new boolean[sources.size()];
+            ImmutableList.Builder<List<Symbol>> sourceRootOutputsBuilder = ImmutableList.builderWithExpectedSize(sources.size());
+            for (int i = 0; i < sources.size(); i++) {
+                List<Symbol> sourceSymbols = sources.get(i).getOutputSymbols();
+                boolean allNonInferenceRequired = true;
+                boolean allRequired = true;
+                for (int j = 0; j < sourceSymbols.size(); j++) {
+                    Symbol symbol = sourceSymbols.get(j);
+                    if (!requiredOutputs.contains(symbol)) {
+                        allRequired = false;
+                        if (!allInferenceSymbols.contains(symbol)) {
+                            allNonInferenceRequired = false;
+                        }
+                    }
+                }
+                sourceAllNonInferenceInRootRequired[i] = allNonInferenceRequired;
+                if (allRequired) {
+                    sourceRootOutputsBuilder.add(sourceSymbols);
+                }
+                else {
+                    sourceRootOutputsBuilder.add(retainRequired(sourceSymbols, requiredOutputs));
+                }
+            }
+            this.sourceRootOutputs = sourceRootOutputsBuilder.build();
+        }
+
+        private JoinEnumerationResult chooseJoinOrder(long nodes, Set<Symbol> requiredInferenceOutputs)
         {
             context.checkTimeoutNotExhausted();
 
@@ -307,7 +374,7 @@ public class ReorderJoins
                 checkState(Long.bitCount(nodes) > 1, "sources size is less than or equal to one");
                 ImmutableList.Builder<JoinEnumerationResult> resultBuilder = ImmutableList.builder();
                 for (long partition : generatePartitions(nodes, neighbors)) {
-                    JoinEnumerationResult result = createJoinAccordingToPartitioning(nodes, requiredOutputs, partition);
+                    JoinEnumerationResult result = createJoin(partition, nodes & ~partition, requiredInferenceOutputs);
                     if (result.equals(UNKNOWN_COST_RESULT)) {
                         memo.put(nodes, result);
                         return result;
@@ -325,6 +392,7 @@ public class ReorderJoins
 
                 bestResult = resultComparator.min(results);
                 memo.put(nodes, bestResult);
+                memoOutputInferenceSymbols.put(nodes, intersectSymbols(requiredInferenceOutputs, inferenceSymbols(nodes)));
             }
 
             bestResult.planNode.ifPresent(planNode -> log.debug("Least cost join was: %s", planNode));
@@ -418,21 +486,25 @@ public class ReorderJoins
         @VisibleForTesting
         JoinEnumerationResult createJoinAccordingToPartitioning(long nodes, Set<Symbol> requiredOutputs, long partitioning)
         {
-            return createJoin(partitioning, nodes & ~partitioning, requiredOutputs);
+            if (rootRequiredOutputs == null) {
+                initRootRequiredOutputs(requiredOutputs);
+            }
+            return createJoin(partitioning, nodes & ~partitioning, intersectSymbols(requiredOutputs, allInferenceSymbols));
         }
 
-        private JoinEnumerationResult createJoin(long leftSources, long rightSources, Set<Symbol> requiredOutputs)
+        private JoinEnumerationResult createJoin(long leftSources, long rightSources, Set<Symbol> requiredInferenceOutputs)
         {
-            Set<Symbol> leftSymbols = outputSymbols(leftSources);
-            Set<Symbol> rightSymbols = outputSymbols(rightSources);
+            Set<Symbol> leftInferenceSymbols = inferenceSymbols(leftSources);
+            Set<Symbol> rightInferenceSymbols = inferenceSymbols(rightSources);
 
-            List<Expression> joinPredicates = getJoinPredicates(leftSources | rightSources, leftSymbols);
+            List<Expression> joinPredicates = getJoinPredicates(leftSources | rightSources, leftInferenceSymbols);
             ImmutableList.Builder<EquiJoinClause> joinConditionsBuilder = ImmutableList.builder();
             ImmutableList.Builder<Expression> joinFiltersBuilder = ImmutableList.builder();
-            for (Expression predicate : joinPredicates) {
+            for (int i = 0; i < joinPredicates.size(); i++) {
+                Expression predicate = joinPredicates.get(i);
                 Optional<Comparison.Equal> equality = asJoinEqualityCondition(predicate);
                 if (equality.isPresent()) {
-                    joinConditionsBuilder.add(toEquiJoinClause(equality.get(), leftSymbols));
+                    joinConditionsBuilder.add(toEquiJoinClause(equality.get(), leftInferenceSymbols));
                 }
                 else {
                     joinFiltersBuilder.add(predicate);
@@ -444,23 +516,7 @@ public class ReorderJoins
             }
             List<Expression> joinFilters = joinFiltersBuilder.build();
 
-            Set<Symbol> requiredJoinSymbols = ImmutableSet.<Symbol>builder()
-                    .addAll(requiredOutputs)
-                    .addAll(extractUnique(joinPredicates))
-                    .build();
-
-            ImmutableSet.Builder<Symbol> leftRequiredBuilder = ImmutableSet.builder();
-            ImmutableSet.Builder<Symbol> rightRequiredBuilder = ImmutableSet.builder();
-            for (Symbol symbol : requiredJoinSymbols) {
-                if (leftSymbols.contains(symbol)) {
-                    leftRequiredBuilder.add(symbol);
-                }
-                if (rightSymbols.contains(symbol)) {
-                    rightRequiredBuilder.add(symbol);
-                }
-            }
-
-            JoinEnumerationResult leftResult = getJoinSource(leftSources, leftRequiredBuilder.build());
+            JoinEnumerationResult leftResult = getJoinSourceLazy(leftSources, leftInferenceSymbols, requiredInferenceOutputs, joinPredicates);
             if (leftResult.equals(UNKNOWN_COST_RESULT)) {
                 return UNKNOWN_COST_RESULT;
             }
@@ -470,7 +526,7 @@ public class ReorderJoins
 
             PlanNode left = leftResult.planNode.orElseThrow(() -> new VerifyException("Plan node is not present"));
 
-            JoinEnumerationResult rightResult = getJoinSource(rightSources, rightRequiredBuilder.build());
+            JoinEnumerationResult rightResult = getJoinSourceLazy(rightSources, rightInferenceSymbols, requiredInferenceOutputs, joinPredicates);
             if (rightResult.equals(UNKNOWN_COST_RESULT)) {
                 return UNKNOWN_COST_RESULT;
             }
@@ -480,8 +536,8 @@ public class ReorderJoins
 
             PlanNode right = rightResult.planNode.orElseThrow(() -> new VerifyException("Plan node is not present"));
 
-            List<Symbol> leftOutputSymbols = retainRequired(left.getOutputSymbols(), requiredOutputs);
-            List<Symbol> rightOutputSymbols = retainRequired(right.getOutputSymbols(), requiredOutputs);
+            List<Symbol> leftOutputSymbols = retainRequiredForChild(leftSources, left, leftInferenceSymbols, requiredInferenceOutputs);
+            List<Symbol> rightOutputSymbols = retainRequiredForChild(rightSources, right, rightInferenceSymbols, requiredInferenceOutputs);
 
             return setJoinNodeProperties(new JoinNode(
                     idAllocator.getNextId(),
@@ -499,10 +555,124 @@ public class ReorderJoins
                     Optional.empty()));
         }
 
+        private JoinEnumerationResult getJoinSourceLazy(
+                long childSources,
+                Set<Symbol> childInferenceSymbols,
+                Set<Symbol> parentRequiredInferenceOutputs,
+                List<Expression> joinPredicates)
+        {
+            if (Long.bitCount(childSources) > 1) {
+                JoinEnumerationResult cached = memo.get(childSources);
+                if (cached != null) {
+                    return cached;
+                }
+            }
+
+            ImmutableSet.Builder<Symbol> childRequired = ImmutableSet.builder();
+            for (Symbol symbol : parentRequiredInferenceOutputs) {
+                if (childInferenceSymbols.contains(symbol)) {
+                    childRequired.add(symbol);
+                }
+            }
+            for (Symbol symbol : extractUnique(joinPredicates)) {
+                if (childInferenceSymbols.contains(symbol)) {
+                    childRequired.add(symbol);
+                }
+            }
+            return getJoinSource(childSources, childRequired.build());
+        }
+
+        private List<Symbol> retainRequiredForChild(
+                long childSources,
+                PlanNode child,
+                Set<Symbol> childInferenceSymbols,
+                Set<Symbol> requiredInferenceOutputs)
+        {
+            List<Symbol> childOutputs = child.getOutputSymbols();
+            if (Long.bitCount(childSources) > 1) {
+                // Every non-inference symbol output by a DP JoinNode is already in rootRequiredOutputs.
+                // Only inference symbols present in the child and absent from requiredInferenceOutputs can be dropped.
+                Set<Symbol> presentInference = memoOutputInferenceSymbols.getOrDefault(childSources, childInferenceSymbols);
+                Symbol singleDropped = null;
+                Set<Symbol> multiDropped = null;
+                for (Symbol symbol : presentInference) {
+                    if (!requiredInferenceOutputs.contains(symbol)) {
+                        if (singleDropped == null) {
+                            singleDropped = symbol;
+                        }
+                        else {
+                            if (multiDropped == null) {
+                                multiDropped = new LinkedHashSet<>();
+                                multiDropped.add(singleDropped);
+                            }
+                            multiDropped.add(symbol);
+                        }
+                    }
+                }
+                if (singleDropped == null) {
+                    return childOutputs;
+                }
+                if (multiDropped == null) {
+                    return dropSingleSymbol(childOutputs, singleDropped);
+                }
+                return dropSymbols(childOutputs, multiDropped);
+            }
+
+            int sourceIndex = Long.numberOfTrailingZeros(childSources);
+            if (sourceAllNonInferenceInRootRequired[sourceIndex] && requiredInferenceOutputs.containsAll(childInferenceSymbols)) {
+                return childOutputs;
+            }
+            boolean extraInferenceRequired = false;
+            for (Symbol symbol : childInferenceSymbols) {
+                if (requiredInferenceOutputs.contains(symbol) && !rootRequiredOutputs.contains(symbol)) {
+                    extraInferenceRequired = true;
+                    break;
+                }
+            }
+            if (!extraInferenceRequired) {
+                return sourceRootOutputs.get(sourceIndex);
+            }
+            return retainRequired(childOutputs, rootRequiredOutputs, requiredInferenceOutputs);
+        }
+
+        private static List<Symbol> dropSingleSymbol(List<Symbol> symbols, Symbol toDrop)
+        {
+            int index = symbols.indexOf(toDrop);
+            if (index < 0) {
+                return symbols;
+            }
+            int size = symbols.size();
+            ImmutableList.Builder<Symbol> result = ImmutableList.builderWithExpectedSize(size - 1);
+            if (index > 0) {
+                result.addAll(symbols.subList(0, index));
+            }
+            if (index + 1 < size) {
+                result.addAll(symbols.subList(index + 1, size));
+            }
+            return result.build();
+        }
+
+        private static List<Symbol> dropSymbols(List<Symbol> symbols, Set<Symbol> toDrop)
+        {
+            ImmutableList.Builder<Symbol> result = ImmutableList.builderWithExpectedSize(symbols.size());
+            boolean droppedAny = false;
+            for (int i = 0; i < symbols.size(); i++) {
+                Symbol symbol = symbols.get(i);
+                if (!toDrop.contains(symbol)) {
+                    result.add(symbol);
+                }
+                else {
+                    droppedAny = true;
+                }
+            }
+            return droppedAny ? result.build() : symbols;
+        }
+
         private static List<Symbol> retainRequired(List<Symbol> symbols, Set<Symbol> requiredOutputs)
         {
-            ImmutableList.Builder<Symbol> required = ImmutableList.builder();
-            for (Symbol symbol : symbols) {
+            ImmutableList.Builder<Symbol> required = ImmutableList.builderWithExpectedSize(symbols.size());
+            for (int i = 0; i < symbols.size(); i++) {
+                Symbol symbol = symbols.get(i);
                 if (requiredOutputs.contains(symbol)) {
                     required.add(symbol);
                 }
@@ -510,10 +680,42 @@ public class ReorderJoins
             return required.build();
         }
 
-        private List<Expression> getJoinPredicates(long nodes, Set<Symbol> leftSymbols)
+        private static List<Symbol> retainRequired(List<Symbol> symbols, Set<Symbol> rootRequired, Set<Symbol> requiredInference)
+        {
+            ImmutableList.Builder<Symbol> required = ImmutableList.builderWithExpectedSize(symbols.size());
+            boolean droppedAny = false;
+            for (int i = 0; i < symbols.size(); i++) {
+                Symbol symbol = symbols.get(i);
+                if (rootRequired.contains(symbol) || requiredInference.contains(symbol)) {
+                    required.add(symbol);
+                }
+                else {
+                    droppedAny = true;
+                }
+            }
+            return droppedAny ? required.build() : symbols;
+        }
+
+        private static Set<Symbol> intersectSymbols(Set<Symbol> a, Set<Symbol> b)
+        {
+            if (a.isEmpty() || b.isEmpty()) {
+                return ImmutableSet.of();
+            }
+            Set<Symbol> smaller = a.size() <= b.size() ? a : b;
+            Set<Symbol> larger = a.size() <= b.size() ? b : a;
+            ImmutableSet.Builder<Symbol> result = ImmutableSet.builder();
+            for (Symbol symbol : smaller) {
+                if (larger.contains(symbol)) {
+                    result.add(symbol);
+                }
+            }
+            return result.build();
+        }
+
+        private List<Expression> getJoinPredicates(long nodes, Set<Symbol> leftInferenceSymbols)
         {
             // TODO: make generateEqualitiesPartitionedBy take left and right scope
-            return joinInference(nodes).generateEqualitiesPartitionedBy(leftSymbols).scopeStraddlingEqualities();
+            return joinInference(nodes).generateEqualitiesPartitionedBy(leftInferenceSymbols).scopeStraddlingEqualities();
         }
 
         /**
@@ -524,32 +726,41 @@ public class ReorderJoins
         private EqualityInference joinInference(long nodes)
         {
             return joinInferences.computeIfAbsent(nodes, mask ->
-                    new EqualityInference(plannerContext, getCharVarcharCoercion(session), allFilterInference.generateScopeEqualities(outputSymbols(mask))));
+                    new EqualityInference(plannerContext, getCharVarcharCoercion(session), allFilterInference.generateScopeEqualities(inferenceSymbols(mask))));
         }
 
-        private Set<Symbol> outputSymbols(long nodes)
+        private Set<Symbol> inferenceSymbols(long nodes)
         {
-            return outputSymbolsCache.computeIfAbsent(nodes, mask -> {
+            return inferenceSymbolsCache.computeIfAbsent(nodes, mask -> {
+                if (Long.bitCount(mask) == 1) {
+                    return sourceInferenceSymbols.get(Long.numberOfTrailingZeros(mask));
+                }
                 ImmutableSet.Builder<Symbol> symbols = ImmutableSet.builder();
                 for (long remaining = mask; remaining != 0; remaining &= remaining - 1) {
-                    symbols.addAll(sources.get(Long.numberOfTrailingZeros(remaining)).getOutputSymbols());
+                    symbols.addAll(sourceInferenceSymbols.get(Long.numberOfTrailingZeros(remaining)));
                 }
                 return symbols.build();
             });
         }
 
-        private JoinEnumerationResult getJoinSource(long nodes, Set<Symbol> requiredOutputs)
+        private JoinEnumerationResult getJoinSource(long nodes, Set<Symbol> requiredInferenceOutputs)
         {
             if (Long.bitCount(nodes) == 1) {
-                PlanNode planNode = sources.get(Long.numberOfTrailingZeros(nodes));
-                Set<Symbol> scope = ImmutableSet.copyOf(requiredOutputs);
-                Expression filter = combineConjuncts(allFilterInference.generateScopeEqualities(scope));
-                if (!TRUE.equals(filter)) {
-                    planNode = new FilterNode(idAllocator.getNextId(), planNode, filter);
+                int sourceIndex = Long.numberOfTrailingZeros(nodes);
+                PlanNode planNode = sources.get(sourceIndex);
+                Expression filter = combineConjuncts(allFilterInference.generateScopeEqualities(requiredInferenceOutputs));
+                if (TRUE.equals(filter)) {
+                    JoinEnumerationResult cached = unfilteredSourceResults[sourceIndex];
+                    if (cached == null) {
+                        cached = createJoinEnumerationResult(planNode);
+                        unfilteredSourceResults[sourceIndex] = cached;
+                    }
+                    return cached;
                 }
+                planNode = new FilterNode(idAllocator.getNextId(), planNode, filter);
                 return createJoinEnumerationResult(planNode);
             }
-            return chooseJoinOrder(nodes, requiredOutputs);
+            return chooseJoinOrder(nodes, requiredInferenceOutputs);
         }
 
         private static Optional<Comparison.Equal> asJoinEqualityCondition(Expression expression)

@@ -16,6 +16,7 @@ package io.trino.cost;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.spi.statistics.TableStatistics;
+import io.trino.spi.type.DecimalType;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -30,6 +31,8 @@ import io.trino.sql.planner.plan.ValuesNode;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Function;
@@ -37,7 +40,9 @@ import java.util.function.Function;
 import static io.trino.SystemSessionProperties.JOIN_MULTI_CLAUSE_INDEPENDENCE_FACTOR;
 import static io.trino.cost.FilterStatsCalculator.UNKNOWN_FILTER_COEFFICIENT;
 import static io.trino.cost.PlanNodeStatsAssertion.assertThat;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.iterative.Lookup.noLookup;
@@ -407,6 +412,166 @@ public class TestJoinStatsRule
         Assertions.assertThat(joinStats(join -> join.withDistributionType(REPLICATED))).isEqualTo(expected);
         Assertions.assertThat(joinStats(join -> join.flipChildren().withDistributionType(PARTITIONED))).isEqualTo(expected);
         Assertions.assertThat(joinStats(join -> join.flipChildren().withDistributionType(REPLICATED))).isEqualTo(expected);
+    }
+
+    @Test
+    public void testWideInnerJoinLazyStatsExactParityWithFilterAndDynamicNulls()
+    {
+        PlanNodeIdAllocator idAllocator = new PlanNodeIdAllocator();
+        DecimalType decimalType = DecimalType.createDecimalType(10, 2);
+
+        List<Symbol> leftSymbols = new ArrayList<>();
+        List<Symbol> rightSymbols = new ArrayList<>();
+        PlanNodeStatsEstimate.Builder leftStatsBuilder = PlanNodeStatsEstimate.builder().setOutputRowCount(100_000.0);
+        PlanNodeStatsEstimate.Builder rightStatsBuilder = PlanNodeStatsEstimate.builder().setOutputRowCount(5_000.0);
+
+        Symbol leftKey = new Symbol(BIGINT, "lk");
+        Symbol rightKey = new Symbol(BIGINT, "rk");
+        Symbol leftFilterCol = new Symbol(DOUBLE, "lf");
+        Symbol rightFilterCol = new Symbol(DOUBLE, "rf");
+        leftSymbols.add(leftKey);
+        leftSymbols.add(leftFilterCol);
+        rightSymbols.add(rightKey);
+        rightSymbols.add(rightFilterCol);
+
+        leftStatsBuilder.addSymbolStatistics(leftKey, new SymbolStatsEstimate(1, 50_000, 0.05, NaN, 40_000));
+        rightStatsBuilder.addSymbolStatistics(rightKey, new SymbolStatsEstimate(1, 50_000, 0.1, NaN, 5_000));
+        leftStatsBuilder.addSymbolStatistics(leftFilterCol, new SymbolStatsEstimate(0, 1_000, 0.1, NaN, 10_000));
+        rightStatsBuilder.addSymbolStatistics(rightFilterCol, new SymbolStatsEstimate(0, 1_200, 0.05, NaN, 4_000));
+
+        // Add wide mixed columns: VARCHAR with high NDV & non-zero nullsFraction (triggers StatsNormalizer nulls adjustment),
+        // BIGINT, DOUBLE, DECIMAL, and unknown-stats columns.
+        for (int i = 0; i < 24; i++) {
+            Symbol ls = switch (i % 4) {
+                case 0 -> new Symbol(VARCHAR, "lv_" + i);
+                case 1 -> new Symbol(BIGINT, "lb_" + i);
+                case 2 -> new Symbol(DOUBLE, "ld_" + i);
+                default -> new Symbol(decimalType, "lm_" + i);
+            };
+            Symbol rs = switch (i % 4) {
+                case 0 -> new Symbol(VARCHAR, "rv_" + i);
+                case 1 -> new Symbol(BIGINT, "rb_" + i);
+                case 2 -> new Symbol(DOUBLE, "rd_" + i);
+                default -> new Symbol(decimalType, "rm_" + i);
+            };
+            leftSymbols.add(ls);
+            rightSymbols.add(rs);
+            if (i < 20) {
+                // High NDV + non-zero nullsFraction forces StatsNormalizer to adjust nullsFraction when join rows shrink
+                double nulls = 0.05 + (i % 5) * 0.08;
+                double avgSize = (i % 4 == 0) ? (15.0 + i * 3.0) : NaN;
+                leftStatsBuilder.addSymbolStatistics(ls, new SymbolStatsEstimate(
+                        i % 4 == 0 ? Double.NEGATIVE_INFINITY : 0,
+                        i % 4 == 0 ? Double.POSITIVE_INFINITY : 50_000,
+                        nulls,
+                        avgSize,
+                        30_000 + i * 1_000));
+                rightStatsBuilder.addSymbolStatistics(rs, new SymbolStatsEstimate(
+                        i % 4 == 0 ? Double.NEGATIVE_INFINITY : 0,
+                        i % 4 == 0 ? Double.POSITIVE_INFINITY : 5_000,
+                        nulls,
+                        avgSize,
+                        4_000 + i * 20));
+            }
+        }
+
+        PlanNodeStatsEstimate leftStats = NORMALIZER.normalize(leftStatsBuilder.build(), leftSymbols);
+        PlanNodeStatsEstimate rightStats = NORMALIZER.normalize(rightStatsBuilder.build(), rightSymbols);
+        PlanNode leftNode = new ValuesNode(idAllocator.getNextId(), leftSymbols, ImmutableList.of());
+        PlanNode rightNode = new ValuesNode(idAllocator.getNextId(), rightSymbols, ImmutableList.of());
+
+        // Drop rightKey from output to also exercise dropped-symbol handling
+        List<Symbol> rightOutputs = rightSymbols.subList(1, rightSymbols.size());
+        Expression nonEquiFilter = comparison(ComparisonOperator.LESS_THAN, leftFilterCol.toSymbolReference(), rightFilterCol.toSymbolReference());
+
+        JoinNode join = new JoinNode(
+                idAllocator.getNextId(),
+                INNER,
+                leftNode,
+                rightNode,
+                ImmutableList.of(new EquiJoinClause(leftKey, rightKey)),
+                leftSymbols,
+                rightOutputs,
+                false,
+                Optional.of(nonEquiFilter),
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+
+        Map<PlanNode, PlanNodeStatsEstimate> sourceStats = ImmutableMap.of(leftNode, leftStats, rightNode, rightStats);
+        StatsProvider statsProvider = node -> sourceStats.getOrDefault(node, PlanNodeStatsEstimate.unknown());
+        StatsCalculator.Context context = new StatsCalculator.Context(
+                statsProvider,
+                noLookup(),
+                testSessionBuilder().build(),
+                _ -> TableStatistics.empty(),
+                RuntimeInfoProvider.noImplementation());
+
+        PlanNodeStatsEstimate lazyStats = JOIN_STATS_RULE.calculate(join, context).orElseThrow();
+        Assertions.assertThat(lazyStats.isLazy()).isTrue();
+
+        // Compute output sizes BEFORE materialization so the lazy fast path is exercised
+        double lazyOrigSize = lazyStats.getOutputSizeInBytes(join.getOutputSymbols());
+        double lazyFlippedSize = lazyStats.getOutputSizeInBytes(join.flipChildren().getOutputSymbols());
+
+        // Materialize into an eager estimate and compare bit-for-bit against eager computation
+        PlanNodeStatsEstimate materializedEager = new PlanNodeStatsEstimate(
+                lazyStats.getOutputRowCount(),
+                lazyStats.getSymbolStatistics());
+        Assertions.assertThat(Double.doubleToRawLongBits(lazyOrigSize))
+                .isEqualTo(Double.doubleToRawLongBits(materializedEager.getOutputSizeInBytes(join.getOutputSymbols())));
+        Assertions.assertThat(Double.doubleToRawLongBits(lazyFlippedSize))
+                .isEqualTo(Double.doubleToRawLongBits(materializedEager.getOutputSizeInBytes(join.flipChildren().getOutputSymbols())));
+        Assertions.assertThat(lazyStats.getSymbolStatistics(rightKey)).isEqualTo(SymbolStatsEstimate.unknown());
+
+        // Verify a second wide join stacked on top of the lazy join also matches bit-for-bit
+        List<Symbol> thirdSymbols = new ArrayList<>();
+        PlanNodeStatsEstimate.Builder thirdStatsBuilder = PlanNodeStatsEstimate.builder().setOutputRowCount(1_000.0);
+        Symbol thirdKey = new Symbol(BIGINT, "tk");
+        thirdSymbols.add(thirdKey);
+        thirdStatsBuilder.addSymbolStatistics(thirdKey, new SymbolStatsEstimate(1, 50_000, 0.02, NaN, 900));
+        for (int i = 0; i < 16; i++) {
+            Symbol ts = new Symbol(VARCHAR, "tv_" + i);
+            thirdSymbols.add(ts);
+            thirdStatsBuilder.addSymbolStatistics(ts, new SymbolStatsEstimate(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.2, 40.0 + i, 700));
+        }
+        PlanNodeStatsEstimate thirdStats = NORMALIZER.normalize(thirdStatsBuilder.build(), thirdSymbols);
+        PlanNode thirdNode = new ValuesNode(idAllocator.getNextId(), thirdSymbols, ImmutableList.of());
+
+        JoinNode topJoin = new JoinNode(
+                idAllocator.getNextId(),
+                INNER,
+                join,
+                thirdNode,
+                ImmutableList.of(new EquiJoinClause(leftKey, thirdKey)),
+                join.getOutputSymbols(),
+                thirdSymbols.subList(1, thirdSymbols.size()),
+                false,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+
+        Map<PlanNode, PlanNodeStatsEstimate> topSourceStats = ImmutableMap.of(join, lazyStats, thirdNode, thirdStats);
+        StatsCalculator.Context topContext = new StatsCalculator.Context(
+                node -> topSourceStats.getOrDefault(node, PlanNodeStatsEstimate.unknown()),
+                noLookup(),
+                testSessionBuilder().build(),
+                _ -> TableStatistics.empty(),
+                RuntimeInfoProvider.noImplementation());
+        PlanNodeStatsEstimate topLazy = JOIN_STATS_RULE.calculate(topJoin, topContext).orElseThrow();
+        Assertions.assertThat(topLazy.isLazy()).isTrue();
+
+        double topLazyOrigSize = topLazy.getOutputSizeInBytes(topJoin.getOutputSymbols());
+        double topLazyFlipSize = topLazy.getOutputSizeInBytes(topJoin.flipChildren().getOutputSymbols());
+
+        PlanNodeStatsEstimate topEager = new PlanNodeStatsEstimate(topLazy.getOutputRowCount(), topLazy.getSymbolStatistics());
+        Assertions.assertThat(Double.doubleToRawLongBits(topLazyOrigSize))
+                .isEqualTo(Double.doubleToRawLongBits(topEager.getOutputSizeInBytes(topJoin.getOutputSymbols())));
+        Assertions.assertThat(Double.doubleToRawLongBits(topLazyFlipSize))
+                .isEqualTo(Double.doubleToRawLongBits(topEager.getOutputSizeInBytes(topJoin.flipChildren().getOutputSymbols())));
     }
 
     /**
