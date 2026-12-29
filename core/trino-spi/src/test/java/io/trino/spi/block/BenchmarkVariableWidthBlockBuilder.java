@@ -49,6 +49,7 @@ public class BenchmarkVariableWidthBlockBuilder
     // call a processor learns the branches that depend on them, which no caller of a builder lets it do.
     private static final int SELECTIONS = 64;
     private static final int DICTIONARY_IDS = 1024;
+    private static final int[] CHUNK_COUNTS = {1, 2, 4, 8, 12, 16};
 
     @Benchmark
     public VariableWidthBlock appendPositions(BenchmarkData data)
@@ -61,6 +62,15 @@ public class BenchmarkVariableWidthBlockBuilder
         VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, selectedPositions.length, data.expectedBytes);
         builder.appendPositions(data.block, selectedPositions, 0, selectedPositions.length);
         return builder.buildValueBlock();
+    }
+
+    /// Appends positions of a block after the loops for every number of chunks have run, as they have in a server.
+    /// The other benchmarks run one of these loops in a JVM, where the JIT compiler can inline more of it than it
+    /// does once all of them are in use.
+    @Benchmark
+    public VariableWidthBlock appendPositionsAfterEveryChunkCount(EveryChunkCountData data)
+    {
+        return appendPositions(data.measured, data.measured.nextSelection());
     }
 
     /// Appends the values at the ids of a dictionary, which are in no order and repeat. The partitioned output does
@@ -206,6 +216,53 @@ public class BenchmarkVariableWidthBlockBuilder
     }
 
     @State(Thread)
+    public static class EveryChunkCountData
+    {
+        // the number of chunks that are copied for every value of the block that is measured
+        @Param({"1", "2", "4", "8", "12", "16"})
+        private int chunks = 16;
+
+        private BenchmarkData[] data;
+        private BenchmarkData measured;
+
+        public EveryChunkCountData() {}
+
+        public EveryChunkCountData(int chunks)
+        {
+            this.chunks = chunks;
+        }
+
+        @Setup
+        public void setup()
+        {
+            setupData();
+            // every loop in turn, until the JIT compiler has compiled the code with all of them in use
+            for (int round = 0; round < 100; round++) {
+                for (BenchmarkData blockData : data) {
+                    for (int call = 0; call < 200; call++) {
+                        appendPositions(blockData, blockData.nextSelection());
+                    }
+                }
+            }
+        }
+
+        void setupData()
+        {
+            Random random = new Random(563);
+            data = new BenchmarkData[CHUNK_COUNTS.length];
+            for (int i = 0; i < CHUNK_COUNTS.length; i++) {
+                // values that take all of their chunks, or all but 12 bytes of them
+                int maxLength = 16 * CHUNK_COUNTS[i];
+                data[i] = new BenchmarkData();
+                data[i].setup(random, generateValues(random, POSITIONS, 0, maxLength - 12, maxLength, false));
+                if (CHUNK_COUNTS[i] == chunks) {
+                    measured = data[i];
+                }
+            }
+        }
+    }
+
+    @State(Thread)
     public static class DictionaryData
     {
         @Param
@@ -279,6 +336,21 @@ public class BenchmarkVariableWidthBlockBuilder
     }
 
     @Test
+    public void testAppendPositionsAfterEveryChunkCount()
+    {
+        // the data of the benchmark without its warm-up, which takes many seconds
+        for (int chunks : CHUNK_COUNTS) {
+            EveryChunkCountData data = new EveryChunkCountData(chunks);
+            data.setupData();
+            VariableWidthBlock appended = appendPositionsAfterEveryChunkCount(data);
+            assertAppended(appended, data.measured.values, data.measured.selections[1]);
+            for (int position = 0; position < appended.getPositionCount(); position++) {
+                assertThat(appended.getSliceLength(position)).isBetween(16 * chunks - 12, 16 * chunks);
+            }
+        }
+    }
+
+    @Test
     public void testAppendDictionaryIds()
     {
         for (ValueLengths valueLengths : ValueLengths.values()) {
@@ -313,6 +385,9 @@ public class BenchmarkVariableWidthBlockBuilder
     static void main()
             throws Exception
     {
-        benchmark(BenchmarkVariableWidthBlockBuilder.class).run();
+        benchmark(BenchmarkVariableWidthBlockBuilder.class)
+                // the forks of JMH need the module that values are copied in chunks with
+                .withOptions(optionsBuilder -> optionsBuilder.jvmArgsAppend("--add-modules=jdk.incubator.vector"))
+                .run();
     }
 }
