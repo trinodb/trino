@@ -761,6 +761,23 @@ public class TestIcebergV2
         }
     }
 
+    @Test
+    public void testColumnNamesDifferingOnlyInCaseInPreviousSchema()
+    {
+        try (TestTable table = newTrinoTable("test_case_colliding_previous_schema_", "(id integer, col integer)")) {
+            String tableName = table.getName();
+            loadTable(tableName).updateSchema()
+                    .addColumn("COL", Types.IntegerType.get())
+                    .commit();
+            loadTable(tableName).updateSchema()
+                    .deleteColumn("COL")
+                    .commit();
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 2)", 1);
+            assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2)");
+        }
+    }
+
     private TableDataFile getOnlyTableDataFile(String hiveTableName)
     {
         MaterializedRow row = getOnlyElement(computeActual("SELECT DISTINCT \"$path\", \"$file_size\" FROM hive.tpch." + hiveTableName).getMaterializedRows());

@@ -76,6 +76,7 @@ import static io.trino.plugin.base.util.ExecutorUtil.processWithAdditionalThread
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
+import static io.trino.plugin.iceberg.IcebergUtil.loadDataManifests;
 import static io.trino.plugin.iceberg.NdvSketchAlgorithm.HLL;
 import static io.trino.plugin.iceberg.NdvSketchAlgorithm.THETA;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
@@ -169,9 +170,8 @@ public final class TableStatisticsReader
                     PartitionSpec partitionSpec = icebergTable.specs().get(specId);
                     return ManifestEvaluator.forRowFilter(filter, partitionSpec, true);
                 }));
-        List<ManifestFile> filteredManifests = icebergTable.snapshot(snapshotId)
-                // We only need to look at data files to estimate statistics
-                .dataManifests(icebergTable.io())
+        // We only need to look at data files to estimate statistics
+        List<ManifestFile> filteredManifests = loadDataManifests(icebergTable.snapshot(snapshotId), icebergTable.io())
                 .stream()
                 // remove any manifests that don't have any existing or added files
                 .filter(manifest -> manifest.hasAddedFiles() || manifest.hasExistingFiles())

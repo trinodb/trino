@@ -61,7 +61,7 @@ public class ForwardingFileIo
     private final boolean useFileSizeFromMetadata;
     private final ExecutorService deleteExecutor;
 
-    private List<StorageCredential> credentials = ImmutableList.of();
+    private volatile List<StorageCredential> credentials = ImmutableList.of();
 
     @VisibleForTesting
     public ForwardingFileIo(TrinoFileSystem fileSystem, boolean useFileSizeFromMetadata)

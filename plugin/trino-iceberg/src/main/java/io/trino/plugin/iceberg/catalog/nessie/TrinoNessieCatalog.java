@@ -64,6 +64,7 @@ import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.filesystem.Locations.appendPath;
 import static io.trino.plugin.iceberg.IcebergSchemaProperties.LOCATION_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergSchemaProperties.SUPPORTED_SCHEMA_PROPERTIES;
+import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableWithMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.quotedTableName;
 import static io.trino.plugin.iceberg.catalog.nessie.IcebergNessieUtil.toIdentifier;
@@ -225,7 +226,7 @@ public class TrinoNessieCatalog
                                 table.getTableName(),
                                 Optional.empty(),
                                 Optional.empty());
-                        return new BaseTable(operations, quotedTableName(table)).operations().current();
+                        return buildSchemaIndexes(new BaseTable(operations, quotedTableName(table)).operations().current());
                     });
         }
         catch (UncheckedExecutionException e) {
