@@ -29,7 +29,6 @@ import javax.crypto.spec.SecretKeySpec;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.UnsupportedEncodingException;
 import java.security.GeneralSecurityException;
 import java.util.Optional;
 
@@ -516,7 +515,10 @@ public class CompressingDecryptingPageDeserializer
         @Override
         public int read()
         {
-            return readByte();
+            if (buffers[0].available() == 0 && !hasUndecodedData()) {
+                return -1;
+            }
+            return readUnsignedByte();
         }
 
         @Override
@@ -582,7 +584,7 @@ public class CompressingDecryptingPageDeserializer
         public void readBytes(OutputStream out, int length)
                 throws IOException
         {
-            throw new UnsupportedEncodingException();
+            throw new UnsupportedOperationException();
         }
 
         @Override
