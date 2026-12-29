@@ -491,12 +491,20 @@ the following table:
   - `ARRAY(e)`
 * - `MAP(k,v)`
   - `MAP(k,v)`
+* - `GEOMETRY`
+  - `GEOMETRY`
+* - `GEOGRAPHY`
+  - `SPHERICALGEOGRAPHY`
 * - `UNKNOWN`
   - `UNKNOWN`
 :::
 
-`TIMESTAMP_NS`, `TIMESTAMPTZ_NS` and `UNKNOWN` are supported only for Iceberg format
-version `3` tables.
+`TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `VARIANT`, `GEOMETRY`, `GEOGRAPHY` and `UNKNOWN`
+are supported only for Iceberg format version `3` tables.
+
+`GEOMETRY` columns must use the `OGC:CRS84` coordinate reference system or a
+positive EPSG code. `GEOGRAPHY` columns must use WGS84, as `OGC:CRS84` or
+`EPSG:4326`, and the `spherical` edge algorithm.
 
 No other types are supported.
 
@@ -543,6 +551,10 @@ the following table:
   - `BINARY`
 * - `VARIANT`
   - `VARIANT`
+* - `GEOMETRY`
+  - `GEOMETRY`
+* - `SPHERICALGEOGRAPHY`
+  - `GEOGRAPHY`
 * - `ROW(...)`
   - `STRUCT(...)`
 * - `ARRAY(e)`
@@ -552,9 +564,9 @@ the following table:
 :::
 
 :::{note}
-Iceberg `VARIANT` is supported only for tables using Iceberg format version `3`
-or higher. To create a table with `VARIANT` columns, set
-`format_version = 3` in the `WITH` clause. The default is `2`.
+Iceberg `VARIANT`, `GEOMETRY` and `GEOGRAPHY` are supported only for tables using
+Iceberg format version `3` or higher. To create a table with columns of these
+types, set `format_version = 3` in the `WITH` clause. The default is `2`.
 :::
 
 No other types are supported.
