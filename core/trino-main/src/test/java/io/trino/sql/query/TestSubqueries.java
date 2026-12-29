@@ -166,6 +166,21 @@ public class TestSubqueries
         assertThat(assertions.query(
                 "SELECT EXISTS(SELECT 1 FROM (VALUES (BIGINT '1', null)) t(a, b) WHERE t.a=t2.b GROUP BY t.b) FROM (VALUES 1e0, 2e0) t2(b)"))
                 .failure().hasMessageMatching(UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        // non-injective coercion row(bigint) -> row(double)
+        assertThat(assertions.query(
+                "SELECT EXISTS(SELECT 1 FROM (VALUES (ROW(BIGINT '1'), null)) t(a, b) WHERE t.a=t2.b GROUP BY t.b) FROM (VALUES ROW(ROW(1e0)), ROW(ROW(2e0))) t2(b)"))
+                .failure().hasMessageMatching(UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG);
+        // injective coercion array(timestamp(3) with time zone) -> array(timestamp(6) with time zone)
+        assertThat(assertions.query(
+                "SELECT EXISTS(SELECT 1 FROM (VALUES (ARRAY[TIMESTAMP '2020-01-01 00:00:00.123 UTC'], null)) t(a, b) WHERE t.a=t2.b GROUP BY t.b) " +
+                        "FROM (VALUES ARRAY[TIMESTAMP '2020-01-01 00:00:00.123000 UTC'], ARRAY[TIMESTAMP '2020-01-01 00:00:00.456000 UTC']) t2(b)"))
+                .matches("VALUES true, false");
+
+        // injective coercion array(time(3) with time zone) -> array(time(6) with time zone)
+        assertThat(assertions.query(
+                "SELECT EXISTS(SELECT 1 FROM (VALUES (ARRAY[TIME '01:02:03.123 +01:00'], null)) t(a, b) WHERE t.a=t2.b GROUP BY t.b) " +
+                        "FROM (VALUES ARRAY[TIME '01:02:03.123000 +01:00'], ARRAY[TIME '01:02:03.456000 +01:00']) t2(b)"))
+                .matches("VALUES true, false");
     }
 
     @Test

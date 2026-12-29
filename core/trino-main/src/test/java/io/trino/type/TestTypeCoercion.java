@@ -59,6 +59,7 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.type.CharVarcharCoercion.LEGACY;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 import static io.trino.type.IntervalYearMonthType.createIntervalYearMonthType;
@@ -326,6 +327,27 @@ public class TestTypeCoercion
         Assertions.assertThat(typeCoercion.coerceTypeBase(INTEGER, "decimal")).isEqualTo(Optional.of(createDecimalType(10, 0)));
         Assertions.assertThat(typeCoercion.coerceTypeBase(TINYINT, "decimal")).isEqualTo(Optional.of(createDecimalType(3, 0)));
         Assertions.assertThat(typeCoercion.coerceTypeBase(SMALLINT, "decimal")).isEqualTo(Optional.of(createDecimalType(5, 0)));
+    }
+
+    @Test
+    public void testInjectiveCoercion()
+    {
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(INTEGER, BIGINT)).isTrue();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(BIGINT, DOUBLE)).isFalse();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(TIMESTAMP_TZ_MILLIS, createTimestampWithTimeZoneType(6))).isTrue();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(TIME_TZ_MILLIS, createTimeWithTimeZoneType(6))).isTrue();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(TIMESTAMP_MILLIS, TIMESTAMP_TZ_MILLIS)).isFalse();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(TIME_MILLIS, TIME_TZ_MILLIS)).isFalse();
+
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(anonymousRow(INTEGER, BIGINT), anonymousRow(BIGINT, BIGINT))).isTrue();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(anonymousRow(INTEGER, TIMESTAMP_TZ_MILLIS), anonymousRow(BIGINT, TIMESTAMP_TZ_MILLIS))).isTrue();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(anonymousRow(INTEGER, BIGINT), anonymousRow(BIGINT, DOUBLE))).isFalse();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(new ArrayType(BIGINT), new ArrayType(DOUBLE))).isFalse();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(mapType(BIGINT, INTEGER), mapType(DOUBLE, INTEGER))).isFalse();
+        Assertions.assertThat(typeCoercion.isInjectiveCoercion(mapType(INTEGER, BIGINT), mapType(INTEGER, DOUBLE))).isFalse();
+
+        TypeCoercion legacyTypeCoercion = new TypeCoercion(typeManager::getType, LEGACY);
+        Assertions.assertThat(legacyTypeCoercion.isInjectiveCoercion(createVarcharType(5), createCharType(5))).isFalse();
     }
 
     @Test
