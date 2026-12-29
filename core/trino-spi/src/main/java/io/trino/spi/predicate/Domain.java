@@ -263,6 +263,9 @@ public final class Domain
     public Domain subtract(Domain other)
     {
         checkCompatibility(other);
+        if (isNone() || other.isNone()) {
+            return this;
+        }
         return new Domain(values.subtract(other.getValues()), this.isNullAllowed() && !other.isNullAllowed());
     }
 
