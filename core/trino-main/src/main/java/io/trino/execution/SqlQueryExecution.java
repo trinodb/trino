@@ -46,6 +46,7 @@ import io.trino.execution.scheduler.faulttolerant.PartitionMemoryEstimatorFactor
 import io.trino.execution.scheduler.faulttolerant.StageExecutionStats;
 import io.trino.execution.scheduler.faulttolerant.TaskDescriptorStorage;
 import io.trino.execution.scheduler.policy.ExecutionPolicy;
+import io.trino.execution.v2.control.V2ControlPlane;
 import io.trino.execution.warnings.WarningCollector;
 import io.trino.metadata.TableHandle;
 import io.trino.node.InternalNodeManager;
@@ -148,6 +149,7 @@ public class SqlQueryExecution
     private final ExchangeMetricsCollector exchangeMetricsCollector;
     private final EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory;
     private final TaskDescriptorStorage taskDescriptorStorage;
+    private final Optional<V2ControlPlane> v2ControlPlane;
     private final PlanOptimizersStatsCollector planOptimizersStatsCollector;
 
     private SqlQueryExecution(
@@ -186,7 +188,8 @@ public class SqlQueryExecution
             ExchangeManagerRegistry exchangeManagerRegistry,
             ExchangeMetricsCollector exchangeMetricsCollector,
             EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory,
-            TaskDescriptorStorage taskDescriptorStorage)
+            TaskDescriptorStorage taskDescriptorStorage,
+            Optional<V2ControlPlane> v2ControlPlane)
     {
         try (SetThreadName _ = new SetThreadName("Query-" + stateMachine.getQueryId())) {
             this.slug = requireNonNull(slug, "slug is null");
@@ -242,6 +245,7 @@ public class SqlQueryExecution
             this.exchangeMetricsCollector = requireNonNull(exchangeMetricsCollector, "exchangeMetricsCollector is null");
             this.eventDrivenTaskSourceFactory = requireNonNull(eventDrivenTaskSourceFactory, "taskSourceFactory is null");
             this.taskDescriptorStorage = requireNonNull(taskDescriptorStorage, "taskDescriptorStorage is null");
+            this.v2ControlPlane = requireNonNull(v2ControlPlane, "v2ControlPlane is null");
             this.planOptimizersStatsCollector = requireNonNull(planOptimizersStatsCollector, "planOptimizersStatsCollector is null");
         }
     }
@@ -591,7 +595,8 @@ public class SqlQueryExecution
                 rootFragment.getTypes());
 
         RetryPolicy retryPolicy = getRetryPolicy(getSession());
-        QueryScheduler scheduler = switch (retryPolicy) {
+        Optional<QueryScheduler> v2Scheduler = v2ControlPlane.flatMap(controlPlane -> controlPlane.createScheduler(stateMachine, plan.getRoot(), plan.isSummarizeTaskInfos()));
+        QueryScheduler scheduler = v2Scheduler.isPresent() ? v2Scheduler.get() : switch (retryPolicy) {
             case QUERY, NONE -> new PipelinedQueryScheduler(
                     stateMachine,
                     plan.getRoot(),
@@ -880,6 +885,7 @@ public class SqlQueryExecution
         private final ExchangeMetricsCollector exchangeMetricsCollector;
         private final EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory;
         private final TaskDescriptorStorage taskDescriptorStorage;
+        private final Optional<V2ControlPlane> v2ControlPlane;
 
         @Inject
         SqlQueryExecutionFactory(
@@ -912,7 +918,8 @@ public class SqlQueryExecution
                 ExchangeManagerRegistry exchangeManagerRegistry,
                 ExchangeMetricsCollector exchangeMetricsCollector,
                 EventDrivenTaskSourceFactory eventDrivenTaskSourceFactory,
-                TaskDescriptorStorage taskDescriptorStorage)
+                TaskDescriptorStorage taskDescriptorStorage,
+                Optional<V2ControlPlane> v2ControlPlane)
         {
             this.tracer = requireNonNull(tracer, "tracer is null");
             this.schedulerStats = requireNonNull(schedulerStats, "schedulerStats is null");
@@ -946,6 +953,7 @@ public class SqlQueryExecution
             this.exchangeMetricsCollector = requireNonNull(exchangeMetricsCollector, "exchangeMetricsCollector is null");
             this.eventDrivenTaskSourceFactory = requireNonNull(eventDrivenTaskSourceFactory, "eventDrivenTaskSourceFactory is null");
             this.taskDescriptorStorage = requireNonNull(taskDescriptorStorage, "taskDescriptorStorage is null");
+            this.v2ControlPlane = requireNonNull(v2ControlPlane, "v2ControlPlane is null");
         }
 
         @Override
@@ -996,7 +1004,8 @@ public class SqlQueryExecution
                     exchangeManagerRegistry,
                     exchangeMetricsCollector,
                     eventDrivenTaskSourceFactory,
-                    taskDescriptorStorage);
+                    taskDescriptorStorage,
+                    v2ControlPlane);
         }
     }
 }
