@@ -48,11 +48,13 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
@@ -90,11 +92,16 @@ import static io.trino.plugin.deltalake.transactionlog.checkpoint.CheckpointEntr
 import static io.trino.plugin.deltalake.util.DeltaLakeDomains.partitionMatchesPredicate;
 import static io.trino.plugin.hive.util.HiveTypeTranslator.toHiveType;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.trino.spi.predicate.Range.greaterThanOrEqual;
+import static io.trino.spi.predicate.Range.range;
+import static io.trino.spi.predicate.ValueSet.copyOfRanges;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -354,7 +361,7 @@ public class CheckpointEntryIterator
         ImmutableMap.Builder<HiveColumnHandle, Domain> domains = ImmutableMap.<HiveColumnHandle, Domain>builder()
                 .put(handle, Domain.notNull(handle.getType()));
         if (entryType == ADD) {
-            partitionConstraint.getDomains().orElseThrow().forEach((key, value) -> domains.put(toPartitionValuesParsedField(column, key), value));
+            partitionConstraint.getDomains().orElseThrow().forEach((key, value) -> domains.put(toPartitionValuesParsedField(column, key), toPartitionValuesParsedDomain(key, value)));
         }
 
         return TupleDomain.withColumnDomains(domains.buildOrThrow());
@@ -375,6 +382,36 @@ public class CheckpointEntryIterator
                         partitionColumn.type())),
                 HiveColumnHandle.ColumnType.REGULAR,
                 addColumn.getComment());
+    }
+
+    /**
+     * Checkpoints written by older Trino versions hold timestamp partition values truncated to milliseconds,
+     * so each range is widened down to the millisecond that contains its low bound. The pushdown only prunes,
+     * as the partition values of each add entry are matched against the constraint afterwards.
+     */
+    private static Domain toPartitionValuesParsedDomain(DeltaLakeColumnHandle partitionColumn, Domain domain)
+    {
+        if (!(partitionColumn.type() instanceof TimestampType timestampType)) {
+            return domain;
+        }
+        List<Range> ranges = domain.getValues().getRanges().getOrderedRanges().stream()
+                .map(CheckpointEntryIterator::floorLowBoundToMillisecond)
+                .collect(toImmutableList());
+        return Domain.create(copyOfRanges(timestampType, ranges), domain.isNullAllowed());
+    }
+
+    private static Range floorLowBoundToMillisecond(Range range)
+    {
+        if (range.isLowUnbounded()) {
+            return range;
+        }
+        long epochMicros = (long) range.getLowBoundedValue();
+        // Flooring within the first millisecond of the type range would underflow, so use the type minimum instead
+        long low = epochMicros < Long.MIN_VALUE + MICROSECONDS_PER_MILLISECOND ? Long.MIN_VALUE : epochMicros - floorMod(epochMicros, MICROSECONDS_PER_MILLISECOND);
+        if (range.isHighUnbounded()) {
+            return greaterThanOrEqual(range.getType(), low);
+        }
+        return range(range.getType(), low, true, range.getHighBoundedValue(), range.isHighInclusive());
     }
 
     private DeltaLakeTransactionLogEntry buildProtocolEntry(ConnectorSession session, int pagePosition, Block block)
