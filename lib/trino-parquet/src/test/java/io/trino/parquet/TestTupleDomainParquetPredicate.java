@@ -25,6 +25,7 @@ import io.trino.parquet.predicate.DictionaryDescriptor;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
 import io.trino.parquet.reader.TestingParquetDataSource;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.DecimalType;
@@ -70,6 +71,8 @@ import java.time.Duration;
 import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -79,6 +82,7 @@ import java.util.function.ToLongFunction;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.log.Level.ERROR;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -119,6 +123,7 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.Varchars.truncateToLength;
 import static java.lang.Float.NaN;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.toIntExact;
@@ -330,6 +335,18 @@ public class TestTupleDomainParquetPredicate
         assertBloomFilterMatches(floatType, floatBloomFilter, singleValue(DOUBLE, 0.25), false);
         // the double 0.1 rounds to the stored float, but the reader never produces it
         assertBloomFilterMatches(floatType, floatBloomFilter, singleValue(DOUBLE, 0.1), false);
+    }
+
+    @Test
+    public void testBloomFilterLookupAtVarcharBound()
+            throws Exception
+    {
+        // the declared length is trusted to hold every stored value, so a value as long as the bound is looked up too
+        PrimitiveType string = Types.required(BINARY).as(stringType()).named("column");
+        BloomFilter bloomFilter = bloomFilter(filter -> filter.hash(Binary.fromString("abc")));
+        assertBloomFilterMatches(string, bloomFilter, singleValue(createVarcharType(3), utf8Slice("abc")), true);
+        assertBloomFilterMatches(string, bloomFilter, singleValue(createVarcharType(3), utf8Slice("abd")), false);
+        assertBloomFilterMatches(string, bloomFilter, singleValue(createVarcharType(3), utf8Slice("ab")), false);
     }
 
     private static void assertBloomFilterMatches(PrimitiveType type, BloomFilter bloomFilter, Domain domain, boolean expected)
@@ -854,13 +871,116 @@ public class TestTupleDomainParquetPredicate
                 .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required binary StringColumn\": [min: 0x7461636F, max: 0x6170706C65, num_nulls: 0] [testFile]");
     }
 
-    private static BinaryStatistics stringColumnStats(String minimum, String maximum)
+    @Test
+    public void testBoundedVarcharStatistics()
+            throws ParquetCorruptionException
+    {
+        ColumnDescriptor column = createColumnDescriptor(BINARY, stringType(), "StringColumn");
+
+        // the minimum keeps n - 1 code points and the leading byte of the next, at or below every value the reader cuts
+        // to the bound, while the maximum stays, as a cut never sorts above the value
+        VarcharType threeCodePoints = createVarcharType(3);
+        assertVarcharRange(getDomain(column, threeCodePoints, 10, stringColumnStats("apple", "taco"), ID, UTC), utf8Slice("app"), utf8Slice("taco"));
+
+        // the cut counts code points and keeps the leading byte of the last one
+        VarcharType oneCodePoint = createVarcharType(1);
+        assertVarcharRange(getDomain(column, oneCodePoint, 10, stringColumnStats("中国", "美利坚"), ID, UTC), Slices.wrappedBuffer((byte) 0xE4), utf8Slice("美利坚"));
+        VarcharType twoCodePoints = createVarcharType(2);
+        assertVarcharRange(getDomain(column, twoCodePoints, 10, stringColumnStats("中国", "美利坚"), ID, UTC), Slices.wrappedBuffer((byte) 0xE4, (byte) 0xB8, (byte) 0xAD, (byte) 0xE5), utf8Slice("美利坚"));
+
+        // C3 C3 A9 is read back as C3, below the minimum C3 A9, so the minimum keeps only the leading byte of its first code
+        // point
+        Slice codePointMinimum = Slices.wrappedBuffer((byte) 0xC3, (byte) 0xA9);
+        Slice codePointMaximum = Slices.wrappedBuffer((byte) 0xC3, (byte) 0xC3, (byte) 0xA9);
+        assertVarcharRange(getDomain(column, oneCodePoint, 10, stringColumnStats(codePointMinimum, codePointMaximum), ID, UTC), Slices.wrappedBuffer((byte) 0xC3), codePointMaximum);
+
+        // files break the UTF-8 promise of the STRING annotation, and the cut does not depend on it
+        Slice invalidMinimum = Slices.wrappedBuffer((byte) 0xC7, (byte) 0x8F, (byte) 0x91, (byte) 0x4F, (byte) 0x85);
+        Slice invalidMaximum = Slices.wrappedBuffer((byte) 0xC7, (byte) 0xC8, (byte) 0x93, (byte) 0x0A);
+        assertVarcharRange(getDomain(column, oneCodePoint, 10, stringColumnStats(invalidMinimum, invalidMaximum), ID, UTC), Slices.wrappedBuffer((byte) 0xC7), invalidMaximum);
+
+        // inverted statistics stay corrupted, although the cut minimum would sit below the maximum
+        assertThatExceptionOfType(ParquetCorruptionException.class)
+                .isThrownBy(() -> getDomain(column, oneCodePoint, 10, stringColumnStats("az", "aa"), ID, UTC))
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required binary StringColumn (STRING)\": [min: 0x617A, max: 0x6161, num_nulls: 0] [testFile]");
+    }
+
+    /**
+     * Compares the endpoints as bytes, as a varchar domain holding a value longer than its bound fails to render.
+     */
+    private static void assertVarcharRange(Domain domain, Slice minimum, Slice maximum)
+    {
+        assertThat(domain.isNullAllowed()).isFalse();
+        Range range = getOnlyElement(domain.getValues().getRanges().getOrderedRanges());
+        assertThat(range.isLowInclusive()).isTrue();
+        assertThat(range.isHighInclusive()).isTrue();
+        assertThat(((Slice) range.getLowBoundedValue()).getBytes()).isEqualTo(minimum.getBytes());
+        assertThat(((Slice) range.getHighBoundedValue()).getBytes()).isEqualTo(maximum.getBytes());
+    }
+
+    @Test
+    public void testBoundedVarcharLowerBoundForShortByteStrings()
+            throws ParquetCorruptionException
+    {
+        ColumnDescriptor column = createColumnDescriptor(BINARY, stringType(), "StringColumn");
+        HexFormat hex = HexFormat.of();
+        List<byte[]> storedValues = byteStringsUpToLength(4);
+        for (int boundedLength = 0; boundedLength <= 3; boundedLength++) {
+            VarcharType varcharType = createVarcharType(boundedLength);
+            for (byte[] minimum : storedValues) {
+                // a stored value is checked against the narrowest statistics that hold it, those with it as the maximum
+                for (byte[] maximum : storedValues) {
+                    if (Arrays.compareUnsigned(minimum, maximum) > 0) {
+                        continue;
+                    }
+                    Domain domain = getDomain(column, varcharType, 10, stringColumnStats(Slices.wrappedBuffer(minimum), Slices.wrappedBuffer(maximum)), ID, UTC);
+                    Slice readValue = truncateToLength(Slices.wrappedBuffer(maximum), varcharType);
+                    assertThat(domain.includesNullableValue(readValue))
+                            .as(() -> "%s over [%s, %s] excludes the read value %s".formatted(varcharType, hex.formatHex(minimum), hex.formatHex(maximum), hex.formatHex(readValue.getBytes())))
+                            .isTrue();
+                }
+            }
+        }
+    }
+
+    /**
+     * Every byte string up to {@code maxLength} bytes over the continuation byte 0x80, which the cut does not count as
+     * the start of a code point, and the bytes 0x41, 0xC3 and 0xE4, which it does count and which sort on either side
+     * of it.
+     */
+    private static List<byte[]> byteStringsUpToLength(int maxLength)
+    {
+        byte[] alphabet = {(byte) 0x41, (byte) 0x80, (byte) 0xC3, (byte) 0xE4};
+        ImmutableList.Builder<byte[]> allValues = ImmutableList.builder();
+        List<byte[]> shorterValues = ImmutableList.of(new byte[0]);
+        allValues.addAll(shorterValues);
+        for (int length = 1; length <= maxLength; length++) {
+            ImmutableList.Builder<byte[]> currentValues = ImmutableList.builder();
+            for (byte[] prefix : shorterValues) {
+                for (byte symbol : alphabet) {
+                    byte[] value = Arrays.copyOf(prefix, length);
+                    value[length - 1] = symbol;
+                    currentValues.add(value);
+                }
+            }
+            shorterValues = currentValues.build();
+            allValues.addAll(shorterValues);
+        }
+        return allValues.build();
+    }
+
+    private static BinaryStatistics stringColumnStats(Slice minimum, Slice maximum)
     {
         return (BinaryStatistics) Statistics.getBuilderForReading(Types.optional(BINARY).named("StringColumn"))
-                .withMin(minimum.getBytes(UTF_8))
-                .withMax(maximum.getBytes(UTF_8))
+                .withMin(minimum.getBytes())
+                .withMax(maximum.getBytes())
                 .withNumNulls(0)
                 .build();
+    }
+
+    private static BinaryStatistics stringColumnStats(String minimum, String maximum)
+    {
+        return stringColumnStats(utf8Slice(minimum), utf8Slice(maximum));
     }
 
     @Test
@@ -1187,6 +1307,14 @@ public class TestTupleDomainParquetPredicate
                 .build();
         assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, stats), ID))
                 .isEqualTo(Optional.of(ImmutableList.of(column)));
+
+        // "Test" is read as "Te" through a varchar(2)
+        parquetPredicate = new TupleDomainParquetPredicate(getEffectivePredicate(column, createVarcharType(2), utf8Slice("Te")), List.of(column), UTC);
+        assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, stats), ID))
+                .isEqualTo(Optional.of(ImmutableList.of(column)));
+        parquetPredicate = new TupleDomainParquetPredicate(getEffectivePredicate(column, createVarcharType(2), utf8Slice("Ta")), List.of(column), UTC);
+        assertThat(parquetPredicate.getIndexLookupCandidates(ImmutableMap.of(column, 2L), ImmutableMap.of(column, stats), ID))
+                .isEmpty();
     }
 
     @Test
@@ -1243,6 +1371,20 @@ public class TestTupleDomainParquetPredicate
         parquetPredicate = new TupleDomainParquetPredicate(effectivePredicate, List.of(column), UTC);
         assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, true, Optional.of(page)))).isTrue();
         assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, false, Optional.of(page)))).isFalse();
+
+        // "Test" is read as "Te" through a varchar(2)
+        DictionaryPage testPage = new DictionaryPage(Slices.wrappedBuffer(new byte[] {4, 0, 0, 0, 'T', 'e', 's', 't'}), 1, PLAIN_DICTIONARY);
+        parquetPredicate = new TupleDomainParquetPredicate(getEffectivePredicate(column, createVarcharType(2), utf8Slice("Te")), List.of(column), UTC);
+        assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, false, Optional.of(testPage)))).isTrue();
+        parquetPredicate = new TupleDomainParquetPredicate(getEffectivePredicate(column, createVarcharType(2), utf8Slice("Ta")), List.of(column), UTC);
+        assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, false, Optional.of(testPage)))).isFalse();
+
+        // "éx" is read as "é" through a varchar(1), which rules out a value with the same leading byte
+        DictionaryPage accentPage = new DictionaryPage(Slices.wrappedBuffer(new byte[] {3, 0, 0, 0, (byte) 0xC3, (byte) 0xA9, 'x'}), 1, PLAIN_DICTIONARY);
+        parquetPredicate = new TupleDomainParquetPredicate(getEffectivePredicate(column, createVarcharType(1), utf8Slice("é")), List.of(column), UTC);
+        assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, false, Optional.of(accentPage)))).isTrue();
+        parquetPredicate = new TupleDomainParquetPredicate(getEffectivePredicate(column, createVarcharType(1), utf8Slice("è")), List.of(column), UTC);
+        assertThat(parquetPredicate.matches(new DictionaryDescriptor(column, false, Optional.of(accentPage)))).isFalse();
     }
 
     @Test

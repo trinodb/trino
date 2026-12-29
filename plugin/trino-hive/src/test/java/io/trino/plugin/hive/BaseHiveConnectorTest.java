@@ -6424,6 +6424,45 @@ public abstract class BaseHiveConnectorTest
     }
 
     @Test
+    public void testParquetPredicateOnTruncatedVarchar()
+            throws Exception
+    {
+        // a varchar(3) column over a file holding 'apple' reads it as 'app'
+        String tableName = "test_parquet_truncated_varchar_" + randomNameSuffix();
+        String sourceTable = "test_parquet_truncated_varchar_source_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE " + sourceTable + " (c varchar) WITH (format = 'PARQUET')");
+            assertUpdate("INSERT INTO " + sourceTable + " VALUES 'apple'", 1);
+            assertUpdate("CREATE TABLE " + tableName + " (dummy bigint, c varchar(3), p varchar) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])");
+            assertUpdate("INSERT INTO " + tableName + " VALUES (0, 'x', '0'), (1, NULL, '0')", 2);
+            moveFileIntoPartition(sourceTable, tableName);
+            assertQuery("SELECT c FROM " + tableName + " WHERE c = 'app'", "VALUES 'app'");
+
+            // the partition keeps varchar(3) when the table column widens, as with ALTER TABLE ... CHANGE COLUMN in Hive
+            assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN c");
+            assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN c varchar(10)");
+            assertQuery("SELECT c FROM " + tableName + " WHERE c = 'app'", "VALUES 'app'");
+            assertQuery("SELECT c FROM " + tableName + " WHERE c <= 'app'", "VALUES 'app'");
+            assertQuery("SELECT dummy FROM " + tableName + " WHERE c IS NULL", "VALUES 1");
+            // the statistics of the partitions still prune after the widening
+            assertQueryStats(
+                    getSession(),
+                    "SELECT c FROM " + tableName + " WHERE c = 'zzz'",
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(0),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+            assertQueryStats(
+                    ignoreParquetStatisticsSession(),
+                    "SELECT c FROM " + tableName + " WHERE c = 'zzz'",
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(3),
+                    results -> assertThat(results.getRowCount()).isEqualTo(0));
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+        }
+    }
+
+    @Test
     public void testParquetWithMissingColumns()
     {
         Session sessionUsingColumnIndex = Session.builder(getSession())

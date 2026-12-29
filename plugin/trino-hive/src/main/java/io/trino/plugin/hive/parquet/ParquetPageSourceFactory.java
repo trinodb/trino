@@ -57,8 +57,11 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.VarcharType;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.MessageColumnIO;
@@ -110,6 +113,7 @@ import static io.trino.plugin.hive.HiveSessionProperties.isParquetUseColumnIndex
 import static io.trino.plugin.hive.HiveSessionProperties.isParquetVectorizedDecodingEnabled;
 import static io.trino.plugin.hive.HiveSessionProperties.isUseParquetColumnNames;
 import static io.trino.plugin.hive.HiveSessionProperties.useParquetBloomFilter;
+import static io.trino.plugin.hive.coercions.CoercionUtils.narrowerThan;
 import static io.trino.plugin.hive.parquet.ParquetPageSource.handleException;
 import static io.trino.plugin.hive.parquet.ParquetTypeTranslator.createCoercer;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -477,7 +481,8 @@ public class ParquetPageSourceFactory
      * Hive reads a partition whose column type differs from the table's as the partition type and coerces the values
      * to the table type afterwards, while the predicate carries the table type. The bounds in the file describe the
      * values before that coercion, so a domain is kept only where the coercion keeps every value the domain can match
-     * and their order.
+     * and their order, and a varchar domain takes the bound of the partition type, which is the one the reader cuts
+     * values to.
      */
     private static TupleDomain<HiveColumnHandle> toReadTypes(TupleDomain<HiveColumnHandle> predicate, List<HiveColumnHandle> columns, MessageType fileSchema, boolean useColumnNames)
     {
@@ -513,6 +518,9 @@ public class ParquetPageSourceFactory
             io.trino.spi.type.Type tableType = column.getType();
             if (readType.equals(tableType) || canKeepDomain(readType, tableType, domain.isNullAllowed(), () -> getPrimitiveType(readColumn, fileSchema, useColumnNames))) {
                 domains.put(column, domain);
+            }
+            else if (readType instanceof VarcharType readVarchar && tableType instanceof VarcharType tableVarchar && !narrowerThan(tableVarchar, readVarchar)) {
+                domains.put(column, withType(domain, readVarchar));
             }
             // other coercions are not known to keep every value and its order, so the domain is dropped, which only loses pruning
         }
@@ -588,6 +596,36 @@ public class ParquetPageSourceFactory
                     .map(List::getLast);
         }
         return type.filter(Type::isPrimitive).map(Type::asPrimitiveType);
+    }
+
+    private static Domain withType(Domain domain, VarcharType type)
+    {
+        ValueSet values = domain.getValues();
+        if (values.isAll()) {
+            return Domain.create(ValueSet.all(type), domain.isNullAllowed());
+        }
+        // varchar values compare the same whatever the bound, so the ranges carry over unchanged
+        List<Range> ranges = values.getRanges().getOrderedRanges().stream()
+                .map(range -> withType(range, type))
+                .collect(toImmutableList());
+        return Domain.create(ValueSet.copyOfRanges(type, ranges), domain.isNullAllowed());
+    }
+
+    private static Range withType(Range range, VarcharType type)
+    {
+        if (range.isLowUnbounded()) {
+            if (range.isHighInclusive()) {
+                return Range.lessThanOrEqual(type, range.getHighBoundedValue());
+            }
+            return Range.lessThan(type, range.getHighBoundedValue());
+        }
+        if (range.isHighUnbounded()) {
+            if (range.isLowInclusive()) {
+                return Range.greaterThanOrEqual(type, range.getLowBoundedValue());
+            }
+            return Range.greaterThan(type, range.getLowBoundedValue());
+        }
+        return Range.range(type, range.getLowBoundedValue(), range.isLowInclusive(), range.getHighBoundedValue(), range.isHighInclusive());
     }
 
     public interface ParquetReaderProvider

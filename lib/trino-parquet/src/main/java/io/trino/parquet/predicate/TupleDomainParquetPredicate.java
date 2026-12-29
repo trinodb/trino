@@ -74,6 +74,7 @@ import java.util.function.Function;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.math.LongMath.saturatedMultiply;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.trino.parquet.ParquetMetadataConverter.isMinMaxStatsSupported;
 import static io.trino.parquet.ParquetTimestampUtils.decodeInt64Timestamp;
 import static io.trino.parquet.ParquetTimestampUtils.decodeInt96Timestamp;
@@ -94,8 +95,11 @@ import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.isFloatingPointNaN;
+import static io.trino.spi.type.Varchars.byteCount;
+import static io.trino.spi.type.Varchars.truncateToLength;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
+import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
@@ -386,9 +390,10 @@ public class TupleDomainParquetPredicate
      * carries the type the reader produces, and schema evolution makes the two disagree. The bounds can narrow the
      * domain only when the reader can produce the column at all, which
      * {@link io.trino.parquet.reader.ColumnReaderFactory#isSupported} decides, when it produces each stored value
-     * unchanged, and when the bounds arrive as the Java values that {@link #getDomain} reads for the type. A decimal
-     * over an integer column is the exception: getDomain scales the bounds as the reader or a Hive coercion scales the
-     * values. The null counts apply either way.
+     * unchanged, and when the bounds arrive as the Java values that {@link #getDomain} reads for the type. There are
+     * two exceptions, which getDomain adjusts the bounds for: a decimal over an integer column, whose bounds it scales
+     * as the reader or a Hive coercion scales the values, and a bounded varchar, whose minimum it lowers to match the
+     * reader cutting a value longer than the bound. The null counts apply either way.
      */
     private static boolean canNarrowDomain(Type type, PrimitiveType parquetType)
     {
@@ -537,12 +542,13 @@ public class TupleDomainParquetPredicate
             return Domain.create(new FloatingPointValueSet(rangesBuilder.build(), true), hasNullValue);
         }
 
-        if (type instanceof VarcharType) {
+        if (type instanceof VarcharType varcharType) {
             SortedRangeSet.Builder rangesBuilder = SortedRangeSet.builder(type, minimums.size());
             for (int i = 0; i < minimums.size(); i++) {
                 Slice min = (Slice) minimums.get(i);
                 Slice max = (Slice) maximums.get(i);
-                rangesBuilder.addRangeInclusive(min, max);
+                // the reader only cuts a value down to a prefix, which never sorts above the value, so the maximum stays
+                rangesBuilder.addRangeInclusive(readableLowerBound(min, max, varcharType, column), max);
             }
             return Domain.create(rangesBuilder.build(), hasNullValue);
         }
@@ -615,6 +621,29 @@ public class TupleDomainParquetPredicate
         }
 
         return Domain.create(ValueSet.all(type), hasNullValue);
+    }
+
+    /**
+     * A lower bound on what the reader produces for a column whose stored values are at or above {@code minimum}.
+     * <p>
+     * The reader cuts a {@code varchar(n)} to {@code n} code points, counting every byte that is not a UTF-8
+     * continuation byte as the start of one. The bound is the first {@code n - 1} code points of the minimum followed
+     * by the leading byte of the next: a stored value that agrees with the minimum that far is cut no shorter, and one
+     * that differs before it differs upwards on a byte the reader keeps.
+     */
+    private static Slice readableLowerBound(Slice minimum, Slice maximum, VarcharType varcharType, ColumnDescriptor column)
+    {
+        if (varcharType.isUnbounded()) {
+            return minimum;
+        }
+        // cutting the minimum would hide inverted statistics
+        checkArgument(minimum.compareTo(maximum) <= 0, "Minimum is above maximum for column %s", column);
+        int boundedLength = varcharType.getBoundedLength();
+        if (boundedLength == 0) {
+            return EMPTY_SLICE;
+        }
+        int precedingLength = byteCount(minimum, 0, minimum.length(), boundedLength - 1);
+        return minimum.slice(0, min(precedingLength + 1, minimum.length()));
     }
 
     private static Double toDouble(Object value)
@@ -809,6 +838,11 @@ public class TupleDomainParquetPredicate
             // widened like the bounds in toDouble
             convertFunction = index -> (double) dictionary.decodeToFloat(index);
         }
+        else if (type instanceof VarcharType varcharType && !varcharType.isUnbounded()) {
+            // cut to the bound like the values the reader produces
+            Function<Integer, Object> storedValue = new DictionaryValueConverter(dictionary).getConverter(columnDescriptor.getPrimitiveType());
+            convertFunction = index -> truncateToLength((Slice) storedValue.apply(index), varcharType);
+        }
         else {
             convertFunction = new DictionaryValueConverter(dictionary).getConverter(columnDescriptor.getPrimitiveType());
         }
@@ -826,6 +860,10 @@ public class TupleDomainParquetPredicate
             return Domain.create(ValueSet.copyOf(type, values.stream()
                     .map(value -> (long) floatToRawIntBits((float) value))
                     .toList()), dictionaryDescriptor.isNullAllowed());
+        }
+        if (type instanceof VarcharType varcharType && !varcharType.isUnbounded()) {
+            // the cut entries are exactly the values read, while the ranges built for statistics would lower each one
+            return Domain.create(ValueSet.copyOf(type, values), dictionaryDescriptor.isNullAllowed());
         }
         return getDomain(columnDescriptor, type, values, values, dictionaryDescriptor.isNullAllowed(), timeZone);
     }
