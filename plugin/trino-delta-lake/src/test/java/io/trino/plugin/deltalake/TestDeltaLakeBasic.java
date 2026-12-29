@@ -2102,6 +2102,32 @@ public class TestDeltaLakeBasic
     }
 
     @Test
+    void testPartitionFilterOnColumnNamedAfterPartitionPhysicalName()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_partition_filter_renamed_physical_name", "(x int, p int) WITH (column_mapping_mode = 'name', partitioned_by = ARRAY['p'])")) {
+            Path tableLocation = Path.of(URI.create(getTableLocation(table.getName())));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (42, 1)", 1);
+
+            // A table that enabled column mapping later keeps its column names as physical names
+            JsonNode partitionField = JSON_MAPPER.readTree(loadMetadataEntry(0, tableLocation).getSchemaString()).get("fields").get(1);
+            String physicalName = partitionField.get("metadata").get("delta.columnMapping.physicalName").asString();
+            for (String logFile : List.of("00000000000000000000.json", "00000000000000000001.json")) {
+                Path logPath = tableLocation.resolve("_delta_log").resolve(logFile);
+                Files.writeString(logPath, Files.readString(logPath).replace(physicalName, "p"));
+                // Hadoop's local file system fails the read when the log no longer matches its checksum file
+                Files.delete(logPath.resolveSibling("." + logFile + ".crc"));
+            }
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+
+            // After the renames, the regular column p shares its name with the physical name of the partition column p_old
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN p TO p_old");
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN x TO p");
+            assertThat(query("SELECT p, p_old FROM " + table.getName() + " WHERE p + 0 = 42")).matches("VALUES (42, 1)");
+        }
+    }
+
+    @Test
     public void testDropAndRenameColumnReferencedByCheckConstraint()
             throws Exception
     {
