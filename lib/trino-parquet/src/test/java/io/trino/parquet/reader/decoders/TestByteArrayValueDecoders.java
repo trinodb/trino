@@ -27,7 +27,9 @@ import io.trino.spi.type.Varchars;
 import io.trino.testing.DataProviders;
 import org.apache.parquet.column.values.ValuesReader;
 import org.apache.parquet.column.values.ValuesWriter;
+import org.apache.parquet.io.ParquetDecodingException;
 import org.apache.parquet.io.api.Binary;
+import org.junit.jupiter.api.Test;
 
 import java.math.BigInteger;
 import java.util.List;
@@ -40,6 +42,7 @@ import java.util.function.Supplier;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.primitives.Bytes.concat;
 import static io.trino.parquet.ParquetEncoding.DELTA_BYTE_ARRAY;
 import static io.trino.parquet.ParquetEncoding.DELTA_LENGTH_BYTE_ARRAY;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
@@ -47,6 +50,7 @@ import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
 import static io.trino.parquet.reader.TestData.randomAsciiData;
 import static io.trino.parquet.reader.TestData.randomBinaryData;
 import static io.trino.parquet.reader.TestData.unscaledRandomShortDecimalSupplier;
+import static io.trino.parquet.reader.TestingValuesWriters.getValuesWriter;
 import static io.trino.parquet.reader.flat.BinaryColumnAdapter.BINARY_ADAPTER;
 import static io.trino.parquet.reader.flat.LongColumnAdapter.LONG_ADAPTER;
 import static io.trino.spi.type.CharType.createCharType;
@@ -59,6 +63,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public final class TestByteArrayValueDecoders
         extends AbstractValueDecodersTest
@@ -91,6 +96,23 @@ public final class TestByteArrayValueDecoders
                 testArgs(createBoundedVarcharTestType(), ENCODINGS, generateBoundedVarcharInputs()),
                 testArgs(createCharTestType(), ENCODINGS, generateCharInputs()),
                 testArgs(createShortDecimalTestType(), ENCODINGS, generateShortDecimalInputs()));
+    }
+
+    @Test
+    void testTruncatedDeltaByteArrayPage()
+    {
+        byte[][] input = {"first".getBytes(UTF_8), "second".getBytes(UTF_8)};
+        Slice page = writeBytes(getValuesWriter(DELTA_BYTE_ARRAY, BINARY, OptionalInt.empty()), input).dataPage();
+        // The page lacks the last 3 bytes of its last value, and the next page follows it in the same buffer
+        byte[] truncatedPage = page.getBytes(0, page.length() - 3);
+        byte[] columnChunk = concat(truncatedPage, "next page".getBytes(UTF_8));
+
+        ValueDecoder<BinaryBuffer> decoder = new ValueDecoders(createField(BINARY, OptionalInt.empty(), VARBINARY), false).getBinaryDecoder(DELTA_BYTE_ARRAY);
+        decoder.init(new SimpleSliceInputStream(Slices.wrappedBuffer(columnChunk, 0, truncatedPage.length)));
+        BinaryBuffer values = new BinaryBuffer(2);
+        assertThatThrownBy(() -> decoder.read(values, 0, 2))
+                .isInstanceOf(ParquetDecodingException.class)
+                .hasMessage("Corrupted Parquet file: values need 11 bytes, but the page has only 8 bytes left");
     }
 
     private static TestType<BinaryBuffer> createVarbinaryTestType(boolean vectorizedDecodingEnabled)

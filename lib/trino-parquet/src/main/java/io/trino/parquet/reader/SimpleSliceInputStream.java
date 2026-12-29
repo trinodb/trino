@@ -15,6 +15,7 @@ package io.trino.parquet.reader;
 
 import com.google.common.primitives.Shorts;
 import io.airlift.slice.Slice;
+import org.apache.parquet.io.ParquetDecodingException;
 
 import static java.util.Objects.requireNonNull;
 
@@ -122,6 +123,17 @@ public final class SimpleSliceInputStream
     public int available()
     {
         return slice.length() - offset;
+    }
+
+    /**
+     * Fails if fewer than {@code length} bytes are left to read.
+     * Decoders which read the byte array directly, or with the unchecked methods, need this check, because the array can extend past the end of the page.
+     */
+    public void checkAvailable(int length)
+    {
+        if (length > available()) {
+            throw new ParquetDecodingException("Corrupted Parquet file: values need %s bytes, but the page has only %s bytes left".formatted(length, available()));
+        }
     }
 
     public Slice asSlice()
