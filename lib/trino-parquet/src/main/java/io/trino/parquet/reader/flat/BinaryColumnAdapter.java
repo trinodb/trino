@@ -176,10 +176,80 @@ public class BinaryColumnAdapter
     @Override
     public void decodeNullableDictionaryIds(BinaryBuffer values, long[] valueIsValid, int offset, int nonNullCount, int length, int[] ids, BinaryBuffer dictionary)
     {
-        // Every call of decodeDictionaryIds adds a chunk to the buffer, so decode all values in one call and place their offsets afterwards
-        BinaryBuffer temporaryBuffer = createTemporaryBuffer(offset, nonNullCount, values);
-        decodeDictionaryIds(temporaryBuffer, 0, nonNullCount, ids, 0, dictionary);
-        unpackNullValues(temporaryBuffer, values, valueIsValid, offset, nonNullCount, length);
+        int[] outputOffsets = values.getOffsets();
+        int[] dictionaryOffsets = dictionary.getOffsets();
+        int startDataOffset = outputOffsets[offset];
+        int dataOffset = startDataOffset;
+        int idsOffset = 0;
+        int endOffset = offset + length;
+        while (offset < endOffset) {
+            int bitsInWord = min(Long.SIZE, endOffset - offset);
+            long validBits = getBits(valueIsValid, 0, offset, bitsInWord);
+            if (validBits == 0) {
+                fill(outputOffsets, offset + 1, offset + bitsInWord + 1, dataOffset);
+            }
+            else if (validBits == -1L) {
+                for (int i = 0; i < Long.SIZE; i++) {
+                    int id = ids[idsOffset + i];
+                    dataOffset += dictionaryOffsets[id + 1] - dictionaryOffsets[id];
+                    outputOffsets[offset + i + 1] = dataOffset;
+                }
+                idsOffset += Long.SIZE;
+            }
+            else {
+                dataOffset = decodeWordOffsets(outputOffsets, offset, bitsInWord, dataOffset, validBits, ids, idsOffset, dictionaryOffsets);
+                idsOffset += Long.bitCount(validBits);
+            }
+            offset += bitsInWord;
+        }
+        checkArgument(idsOffset == nonNullCount, "Validity bitmap has %s non-null values, but nonNullCount is %s", idsOffset, nonNullCount);
+
+        // This repeats the loop of decodeDictionaryIds, because sharing a method makes reading strings without nulls slower
+        Slice dictionarySlice = dictionary.asSlice();
+        byte[] outputChunk = new byte[dataOffset - startDataOffset];
+        int outputIndex = 0;
+        for (int i = 0; i < nonNullCount; i++) {
+            int id = ids[i];
+            int startIndex = dictionaryOffsets[id];
+            int positionLength = dictionaryOffsets[id + 1] - startIndex;
+            dictionarySlice.getBytes(startIndex, outputChunk, outputIndex, positionLength);
+            outputIndex += positionLength;
+        }
+        values.addChunk(Slices.wrappedBuffer(outputChunk));
+    }
+
+    /// Writes the end offset of every position of a validity word and returns the last one. Null positions are empty.
+    private static int decodeWordOffsets(int[] outputOffsets, int offset, int length, int dataOffset, long validBits, int[] ids, int idsOffset, int[] dictionaryOffsets)
+    {
+        int validCount = Long.bitCount(validBits);
+        if (validCount * 2 <= length) {
+            // With at most half of the positions valid, write the lengths of the values and then add them up to end offsets
+            fill(outputOffsets, offset + 1, offset + length + 1, 0);
+            for (int i = 0; i < validCount; i++) {
+                int id = ids[idsOffset + i];
+                outputOffsets[offset + Long.numberOfTrailingZeros(validBits) + 1] = dictionaryOffsets[id + 1] - dictionaryOffsets[id];
+                validBits &= validBits - 1;
+            }
+            for (int i = 1; i <= length; i++) {
+                dataOffset += outputOffsets[offset + i];
+                outputOffsets[offset + i] = dataOffset;
+            }
+            return dataOffset;
+        }
+
+        // A null position reads the id of the next value and adds none of its length, which avoids a branch per position.
+        // Nulls after the last value of the word are filled, because there may be no next id.
+        int lengthToLastValue = Long.SIZE - Long.numberOfLeadingZeros(validBits);
+        for (int i = 0; i < lengthToLastValue; i++) {
+            int id = ids[idsOffset];
+            int valid = (int) (validBits & 1);
+            dataOffset += (dictionaryOffsets[id + 1] - dictionaryOffsets[id]) & -valid;
+            outputOffsets[offset + i + 1] = dataOffset;
+            idsOffset += valid;
+            validBits >>>= 1;
+        }
+        fill(outputOffsets, offset + lengthToLastValue + 1, offset + length + 1, dataOffset);
+        return dataOffset;
     }
 
     @Override
