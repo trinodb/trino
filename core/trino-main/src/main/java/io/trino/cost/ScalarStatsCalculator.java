@@ -19,6 +19,7 @@ import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.operator.scalar.timestamp.DateDiff;
 import io.trino.operator.scalar.timestamp.DateTrunc;
+import io.trino.spi.TrinoException;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.DateType;
@@ -215,7 +216,7 @@ public class ScalarStatsCalculator
                             .setHighValue(highValue);
                     distinctValuesCount = min(minExcludeNaN(distinctValuesCount, buckets), input.getOutputRowCount());
                 }
-                catch (ArithmeticException _) {
+                catch (ArithmeticException | TrinoException _) {
                     // the bounds or their truncation are outside the DATE or TIMESTAMP range
                 }
             }

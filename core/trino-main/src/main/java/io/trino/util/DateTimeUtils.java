@@ -155,6 +155,17 @@ public final class DateTimeUtils
         return wrappedBuffer(buffer);
     }
 
+    /**
+     * Checks that a day count produced by date arithmetic is a valid {@code DATE} value.
+     */
+    public static int checkDateRange(long days)
+    {
+        if (days != (int) days) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Date out of range");
+        }
+        return (int) days;
+    }
+
     private static final int PICOS_PER_MICRO = 1_000_000;
     private static final int YEAR_FIELD = 0;
     private static final int MONTH_FIELD = 1;

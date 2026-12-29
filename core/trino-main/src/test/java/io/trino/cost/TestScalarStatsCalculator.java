@@ -870,6 +870,23 @@ public class TestScalarStatsCalculator
                 .highValueUnknown()
                 .distinctValuesCount(10)
                 .nullsFraction(0.1);
+
+        // the earliest date is in range, but the start of its year is not
+        PlanNodeStatsEstimate earliestDateStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), SymbolStatsEstimate.builder()
+                        .setLowValue(Integer.MIN_VALUE)
+                        .setHighValue(0)
+                        .setDistinctValuesCount(10)
+                        .setNullsFraction(0.1)
+                        .build())
+                .setOutputRowCount(1000)
+                .build();
+
+        assertCalculate(dateTrunc("year", new Reference(DATE, "d")), earliestDateStatistics)
+                .lowValueUnknown()
+                .highValueUnknown()
+                .distinctValuesCount(10)
+                .nullsFraction(0.1);
     }
 
     @Test

@@ -26,6 +26,7 @@ import java.util.concurrent.TimeUnit;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
+import static io.trino.util.DateTimeUtils.checkDateRange;
 
 public final class DateTimeOperators
 {
@@ -39,7 +40,7 @@ public final class DateTimeOperators
     public static long datePlusIntervalYearToMonth(@SqlType(StandardTypes.DATE) long date, @SqlType("interval year(q) to month") long interval)
     {
         long millis = MONTH_OF_YEAR_UTC.add(TimeUnit.DAYS.toMillis(date), interval);
-        return TimeUnit.MILLISECONDS.toDays(millis);
+        return checkDateRange(TimeUnit.MILLISECONDS.toDays(millis));
     }
 
     @ScalarOperator(ADD)
@@ -70,7 +71,7 @@ public final class DateTimeOperators
             if (interval % TimeUnit.DAYS.toMicros(1) != 0) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot add hour, minutes or seconds to a date");
             }
-            return date + TimeUnit.MICROSECONDS.toDays(interval);
+            return checkDateRange(date + TimeUnit.MICROSECONDS.toDays(interval));
         }
 
         @LiteralParameters({"q", "r"})
@@ -116,7 +117,7 @@ public final class DateTimeOperators
             if (interval % TimeUnit.DAYS.toMicros(1) != 0) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot subtract hour, minutes or seconds from a date");
             }
-            return date - TimeUnit.MICROSECONDS.toDays(interval);
+            return checkDateRange(date - TimeUnit.MICROSECONDS.toDays(interval));
         }
 
         @LiteralParameters({"q", "r"})

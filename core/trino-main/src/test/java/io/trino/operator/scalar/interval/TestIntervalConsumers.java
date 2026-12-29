@@ -53,6 +53,16 @@ class TestIntervalConsumers
                 }
             }
         }
+
+        for (String expression : new String[] {
+                "DATE '2020-01-01' + INTERVAL '10000000' YEAR",
+                "DATE '5881580-07-11' + INTERVAL '1' DAY",
+                "DATE '-5877641-06-23' - INTERVAL '1' DAY",
+        }) {
+            assertTrinoExceptionThrownBy(assertions.expression(expression)::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage("Date out of range");
+        }
     }
 
     @Test

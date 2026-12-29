@@ -36,8 +36,8 @@ import java.util.concurrent.TimeUnit;
 
 import static io.trino.operator.scalar.DateTimeFunctions.currentDate;
 import static io.trino.server.testing.TestingTrinoServer.SESSION_START_TIME_PROPERTY;
-import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -443,9 +443,17 @@ public class TestDateTimeFunctions
         assertThat(DateTimeFunctions.quarterFromDate(date))
                 .as("quarter for epoch day %d", date)
                 .isEqualTo(localDate.get(QUARTER_OF_YEAR));
-        assertThat(DateTimeFunctions.lastDayOfMonthFromDate(date))
-                .as("last_day_of_month for epoch day %d", date)
-                .isEqualTo(localDate.with(lastDayOfMonth()).toEpochDay());
+        long lastDayOfMonth = localDate.with(lastDayOfMonth()).toEpochDay();
+        if (lastDayOfMonth > Integer.MAX_VALUE) {
+            assertTrinoExceptionThrownBy(() -> DateTimeFunctions.lastDayOfMonthFromDate(date))
+                    .as("last_day_of_month for epoch day %d", date)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+        }
+        else {
+            assertThat(DateTimeFunctions.lastDayOfMonthFromDate(date))
+                    .as("last_day_of_month for epoch day %d", date)
+                    .isEqualTo(lastDayOfMonth);
+        }
     }
 
     @Test
@@ -459,6 +467,10 @@ public class TestDateTimeFunctions
 
         assertThat(assertions.function("last_day_of_month", "DATE '2019-08-31'"))
                 .matches("DATE '2019-8-31'");
+
+        assertTrinoExceptionThrownBy(assertions.function("last_day_of_month", "DATE '5881580-07-11'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Date out of range");
 
         assertThat(assertions.expression("last_day_of_month(TIMESTAMP '2001-08-22 03:04:05.321')"))
                 .matches("DATE '2001-08-31'");
@@ -580,6 +592,10 @@ public class TestDateTimeFunctions
 
         assertThat(assertions.expression("date_trunc('year', DATE '2001-08-22')"))
                 .matches("DATE '2001-01-01'");
+
+        assertTrinoExceptionThrownBy(assertions.expression("date_trunc('year', DATE '-5877641-06-23')")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Date out of range");
     }
 
     @Test
@@ -609,12 +625,12 @@ public class TestDateTimeFunctions
                 .matches("DATE '5879611-07-13'");
 
         assertTrinoExceptionThrownBy(assertions.function("date_add", "'week'", String.valueOf(value), "DATE '-5877641-06-23'")::evaluate)
-                .hasErrorCode(GENERIC_INTERNAL_ERROR)
-                .hasMessage("Value 12884901888 exceeds MAX_INT for type date");
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Date out of range");
 
         assertTrinoExceptionThrownBy(assertions.function("date_add", "'month'", String.valueOf(value), "DATE '-5877641-06-23'")::evaluate)
-                .hasErrorCode(GENERIC_INTERNAL_ERROR)
-                .hasMessage("Value 63215207713 exceeds MAX_INT for type date");
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Date out of range");
 
         assertTrinoExceptionThrownBy(assertions.function("date_add", "'quarter'", String.valueOf(value), "DATE '-5877641-06-23'")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
@@ -626,13 +642,13 @@ public class TestDateTimeFunctions
 
         // Test the min date - 1
         assertTrinoExceptionThrownBy(assertions.function("date_add", "'day'", "-1", "DATE '-5877641-06-23'")::evaluate)
-                .hasErrorCode(GENERIC_INTERNAL_ERROR)
-                .hasMessage("Value -2147483649 is less than MIN_INT for type date");
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Date out of range");
 
         // Test the max date + 1
         assertTrinoExceptionThrownBy(assertions.function("date_add", "'day'", "1", "DATE '5881580-07-11'")::evaluate)
-                .hasErrorCode(GENERIC_INTERNAL_ERROR)
-                .hasMessage("Value 2147483648 exceeds MAX_INT for type date");
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Date out of range");
     }
 
     @Test
