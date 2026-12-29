@@ -1427,6 +1427,13 @@ public class TestMapOperators
     }
 
     @Test
+    public void testArrayAggOfNonComparableValues()
+    {
+        assertThat(assertions.query("SELECT cardinality(array_agg(m)) FROM (VALUES MAP(ARRAY['a'], ARRAY[empty_approx_set()])) t(m)"))
+                .matches("VALUES BIGINT '1'");
+    }
+
+    @Test
     public void testMapConcat()
     {
         assertThat(assertions.function("map_concat", "map(ARRAY[TRUE], ARRAY[1])", "map(CAST(ARRAY[] AS ARRAY(BOOLEAN)), CAST(ARRAY[] AS ARRAY(INTEGER)))"))
