@@ -1227,7 +1227,10 @@ public class TrinoPreparedStatement
             return;
         }
 
-        super.execute(format("PREPARE %s FROM %s", statementName, originalSql));
+        // Prepare on a separate statement, because executing on this one would close its open result set
+        try (Statement statement = connection().createStatement()) {
+            statement.execute(format("PREPARE %s FROM %s", statementName, originalSql));
+        }
         prepareStatementExecuted = true;
     }
 

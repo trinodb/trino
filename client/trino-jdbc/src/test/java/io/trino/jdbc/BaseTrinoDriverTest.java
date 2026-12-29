@@ -627,6 +627,7 @@ public abstract class BaseTrinoDriverTest
                 assertThat(result.isClosed()).isFalse();
 
                 assertThat(statement.execute("SELECT 123 x, 'foo' y")).isTrue();
+                assertThat(result.isClosed()).isTrue();
                 assertThat(statement.getMoreResults(Statement.CLOSE_CURRENT_RESULT)).isFalse();
             }
         }

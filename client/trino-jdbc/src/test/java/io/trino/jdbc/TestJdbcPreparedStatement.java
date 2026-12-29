@@ -129,6 +129,9 @@ public class TestJdbcPreparedStatement
             statement.setString(2, "hello");
 
             try (ResultSet rs = statement.executeQuery()) {
+                // A lazy PREPARE for the metadata must not close the open result set
+                assertThat(statement.getMetaData().getColumnCount()).isEqualTo(2);
+                assertThat(rs.isClosed()).isFalse();
                 assertThat(rs.next()).isTrue();
                 assertThat(rs.getInt(1)).isEqualTo(123);
                 assertThat(rs.getString(2)).isEqualTo("hello");

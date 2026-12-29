@@ -65,6 +65,12 @@ public class AsyncResultIterator
 
     AsyncResultIterator(StatementClient client, Consumer<QueryStats> progressCallback, WarningsManager warningsManager, Optional<BlockingQueue<List<Object>>> queue)
     {
+        this(client, progressCallback, warningsManager, queue, executorService);
+    }
+
+    @VisibleForTesting
+    AsyncResultIterator(StatementClient client, Consumer<QueryStats> progressCallback, WarningsManager warningsManager, Optional<BlockingQueue<List<Object>>> queue, ExecutorService executor)
+    {
         requireNonNull(progressCallback, "progressCallback is null");
         requireNonNull(warningsManager, "warningsManager is null");
 
@@ -72,7 +78,7 @@ public class AsyncResultIterator
         this.rowQueue = queue.orElseGet(() -> new ArrayBlockingQueue<>(MAX_QUEUED_ROWS));
         this.cancelled = false;
         this.finished = false;
-        this.future = executorService.submit(() -> {
+        this.future = executor.submit(() -> {
             int rowsProcessed = 0;
             try {
                 do {
@@ -125,6 +131,8 @@ public class AsyncResultIterator
             cancelled = true;
         }
         future.cancel(true);
+        // a task canceled before it starts never releases the permit marking the end of rows, so wake a waiting consumer
+        semaphore.release();
         internalClose();
     }
 
