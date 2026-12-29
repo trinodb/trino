@@ -580,7 +580,7 @@ public class EffectivePredicateExtractor
                 }
             });
 
-            effectiveConjuncts.addAll(equalityInference.generateEqualitiesPartitionedBy(scope).scopeEqualities());
+            effectiveConjuncts.addAll(equalityInference.generateScopeEqualities(scope));
 
             return combineConjuncts(effectiveConjuncts.build());
         }
