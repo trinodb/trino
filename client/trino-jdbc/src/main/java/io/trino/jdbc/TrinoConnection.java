@@ -884,6 +884,11 @@ public class TrinoConnection
         return !autoCommit.get() && (transactionId.get() == null);
     }
 
+    Optional<String> getTransactionId()
+    {
+        return Optional.ofNullable(transactionId.get());
+    }
+
     String getStartTransactionSql()
             throws SQLException
     {

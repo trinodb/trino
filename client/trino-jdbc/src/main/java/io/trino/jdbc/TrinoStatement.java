@@ -269,6 +269,7 @@ public class TrinoStatement
         StatementClient client = null;
         TrinoResultSet resultSet = null;
         try {
+            Optional<String> transactionId = connection().getTransactionId();
             client = connection().startQuery(sql, getStatementSessionProperties());
             if (client.isFinished()) {
                 QueryStatusInfo finalStatusInfo = client.finalStatusInfo();
@@ -279,7 +280,7 @@ public class TrinoStatement
             executingClient.set(client);
             WarningsManager warningsManager = new WarningsManager();
             currentWarningsManager.set(warningsManager);
-            resultSet = TrinoResultSet.create(this, client, maxRows.get(), this::progressCallback, warningsManager);
+            resultSet = TrinoResultSet.create(this, client, transactionId, maxRows.get(), this::progressCallback, warningsManager);
 
             // check if this is a query
             if (client.currentStatusInfo().getUpdateType() == null) {
@@ -338,12 +339,19 @@ public class TrinoStatement
     }
 
     private void clearCurrentResults()
+            throws SQLException
     {
-        currentResult.set(null);
         updateRowsResult.set(null);
         currentUpdateCount.set(-1);
         currentUpdateType.set(null);
         currentWarningsManager.set(null);
+        ResultSet resultSet = currentResult.get();
+        // canceling a query aborts the transaction it runs in, so a query in the connection's current transaction finishes
+        // instead, and it stays the current result meanwhile, so cancel or close from another thread can still stop it
+        if (resultSet instanceof TrinoResultSet && ((TrinoResultSet) resultSet).runsInTransaction(connection().getTransactionId())) {
+            ((TrinoResultSet) resultSet).closeAfterDraining();
+        }
+        closeResultSet();
     }
 
     @Override

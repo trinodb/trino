@@ -81,8 +81,10 @@ import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.Files.asCharSource;
@@ -107,6 +109,8 @@ import static java.sql.Types.VARCHAR;
 import static java.util.Base64.getMimeDecoder;
 import static java.util.UUID.randomUUID;
 import static java.util.concurrent.Executors.newCachedThreadPool;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.IntStream.range;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
@@ -177,6 +181,14 @@ public class TestJdbcConnection
             statement.execute(
                     "CREATE TABLE blackhole.default.delay(dummy bigint) " +
                             "WITH (split_count = 1, pages_per_split = 1, rows_per_page = 1, page_processing_delay = '60s')");
+            // pages large enough to reach the client while the query still runs, because smaller ones are merged until the query ends
+            statement.execute(
+                    "CREATE TABLE blackhole.default.slow(dummy bigint) " +
+                            "WITH (split_count = 1, pages_per_split = 20, rows_per_page = 1000, page_processing_delay = '100ms')");
+            // the same pages, for longer than any test runs
+            statement.execute(
+                    "CREATE TABLE blackhole.default.slow_endless(dummy bigint) " +
+                            "WITH (split_count = 1, pages_per_split = 100000, rows_per_page = 1000, page_processing_delay = '100ms')");
         }
     }
 
@@ -272,6 +284,106 @@ public class TestJdbcConnection
         try (Connection connection = createConnection()) {
             connection.setAutoCommit(false);
             connection.rollback();
+        }
+    }
+
+    @Test
+    public void testReexecuteKeepsTransaction()
+            throws SQLException
+    {
+        try (Connection connection = createConnection()) {
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement()) {
+                statement.execute("CREATE TABLE test_reexecute (x bigint)");
+                assertReexecuteClosesRunningQuery(statement);
+            }
+            connection.commit();
+        }
+
+        // a transaction started with SQL leaves the connection in auto-commit mode
+        try (Connection connection = createConnection();
+                Statement statement = connection.createStatement()) {
+            statement.execute("START TRANSACTION");
+            statement.execute("CREATE TABLE test_reexecute_sql_transaction (x bigint)");
+            assertReexecuteClosesRunningQuery(statement);
+            statement.execute("COMMIT");
+        }
+
+        try (Connection connection = createConnection()) {
+            assertThat(listTables(connection)).contains("test_reexecute", "test_reexecute_sql_transaction");
+        }
+    }
+
+    private static void assertReexecuteClosesRunningQuery(Statement statement)
+            throws SQLException
+    {
+        // the row limit stops the result set at the first row, so the running query is read past the limit
+        statement.setMaxRows(1);
+        ResultSet running = statement.executeQuery("SELECT * FROM blackhole.default.slow");
+        assertThat(running.next()).isTrue();
+
+        try (ResultSet result = statement.executeQuery("SELECT 1")) {
+            assertThat(running.isClosed()).isTrue();
+            assertThat(result.next()).isTrue();
+            assertThat(result.getInt(1)).isEqualTo(1);
+        }
+    }
+
+    @Test
+    @Timeout(60)
+    public void testCancelWhileReexecuteReadsRunningQuery()
+            throws Exception
+    {
+        String sql = "SELECT 42 AS reexecute_after_cancel";
+        try (Connection connection = createConnection()) {
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement()) {
+                ResultSet running = statement.executeQuery("SELECT * FROM blackhole.default.slow_endless");
+                assertThat(running.next()).isTrue();
+
+                AtomicReference<Thread> reexecuteThread = new AtomicReference<>();
+                Future<ResultSet> reexecute = executor.submit(() -> {
+                    reexecuteThread.set(Thread.currentThread());
+                    return statement.executeQuery(sql);
+                });
+                // the re-execution waits for the rows of the running query, which never ends on its own
+                while (!reexecute.isDone() && (reexecuteThread.get() == null || reexecuteThread.get().getState() != Thread.State.WAITING)) {
+                    MILLISECONDS.sleep(10);
+                }
+                assertThat(reexecute).isNotDone();
+
+                statement.cancel();
+
+                assertThatThrownBy(() -> reexecute.get(10, SECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .cause()
+                        .isInstanceOf(SQLException.class)
+                        .hasMessage("Query was canceled");
+            }
+        }
+
+        assertThat(listQueryStatuses(sql)).isEmpty();
+    }
+
+    @Test
+    @Timeout(60)
+    public void testReexecuteAfterRollbackCancelsRunningQuery()
+            throws SQLException
+    {
+        try (Connection connection = createConnection()) {
+            connection.setAutoCommit(false);
+            try (Statement statement = connection.createStatement()) {
+                ResultSet running = statement.executeQuery("SELECT * FROM blackhole.default.slow_endless");
+                assertThat(running.next()).isTrue();
+                connection.rollback();
+
+                // the running query's transaction has ended, so it is canceled instead of read to the end
+                try (ResultSet result = statement.executeQuery("SELECT 1")) {
+                    assertThat(running.isClosed()).isTrue();
+                    assertThat(result.next()).isTrue();
+                    assertThat(result.getInt(1)).isEqualTo(1);
+                }
+            }
         }
     }
 

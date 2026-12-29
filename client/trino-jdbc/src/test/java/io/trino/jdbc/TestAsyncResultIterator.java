@@ -228,6 +228,49 @@ class TestAsyncResultIterator
         }
     }
 
+    @Test
+    @Timeout(10)
+    public void testCloseWakesConsumerBeforeBackgroundThreadStarts()
+            throws Exception
+    {
+        // the only thread of this executor is busy, so the background task stays queued until close() cancels it
+        ExecutorService backgroundExecutor = newSingleThreadExecutor();
+        CountDownLatch backgroundExecutorBusy = new CountDownLatch(1);
+        backgroundExecutor.submit(() -> {
+            backgroundExecutorBusy.await();
+            return null;
+        });
+        ExecutorService executor = newSingleThreadExecutor();
+        try {
+            AsyncResultIterator iterator = new AsyncResultIterator(
+                    new MockStatementClient(() -> fromList(rows(1))),
+                    ignored -> {},
+                    new WarningsManager(),
+                    Optional.empty(),
+                    backgroundExecutor);
+
+            AtomicReference<Thread> consumerThread = new AtomicReference<>();
+            Future<List<List<Object>>> consumer = executor.submit(() -> {
+                consumerThread.set(Thread.currentThread());
+                return ImmutableList.copyOf(iterator);
+            });
+            while (consumerThread.get() == null || consumerThread.get().getState() != Thread.State.WAITING) {
+                TimeUnit.MILLISECONDS.sleep(10);
+            }
+
+            iterator.close();
+
+            assertThatThrownBy(() -> consumer.get(5, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCauseInstanceOf(CancellationException.class);
+        }
+        finally {
+            backgroundExecutorBusy.countDown();
+            backgroundExecutor.shutdownNow();
+            executor.shutdownNow();
+        }
+    }
+
     private static List<List<Object>> rows(int count)
     {
         return IntStream.range(0, count)

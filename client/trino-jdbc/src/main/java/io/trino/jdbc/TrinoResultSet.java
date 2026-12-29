@@ -35,6 +35,9 @@ public class TrinoResultSet
 {
     private final Statement statement;
     private final StatementClient client;
+    // all rows of the query, without the statement's row limit
+    private final AsyncResultIterator queryRows;
+    private final Optional<String> transactionId;
     private final String queryId;
 
     // written while holding the lock, but read without it, because every column access checks it
@@ -42,26 +45,26 @@ public class TrinoResultSet
     @GuardedBy("this")
     private boolean closeStatementOnClose;
 
-    static TrinoResultSet create(Statement statement, StatementClient client, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
+    static TrinoResultSet create(Statement statement, StatementClient client, Optional<String> transactionId, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
             throws SQLException
     {
         requireNonNull(client, "client is null");
         List<Column> columns = getColumns(client, progressCallback, warningsManager);
         // rows of updates are read fully to tell them apart from the update count, and the statement limits them
         long rowsLimit = client.currentStatusInfo().getUpdateType() == null ? maxRows : 0;
-        return new TrinoResultSet(statement, client, columns, rowsLimit, progressCallback, warningsManager);
+        AsyncResultIterator queryRows = new AsyncResultIterator(client, progressCallback, warningsManager, Optional.empty());
+        return new TrinoResultSet(statement, client, columns, queryRows, transactionId, rowsLimit);
     }
 
-    private TrinoResultSet(Statement statement, StatementClient client, List<Column> columns, long maxRows, Consumer<QueryStats> progressCallback, WarningsManager warningsManager)
+    private TrinoResultSet(Statement statement, StatementClient client, List<Column> columns, AsyncResultIterator queryRows, Optional<String> transactionId, long maxRows)
             throws SQLException
     {
-        super(Optional.of(requireNonNull(statement, "statement is null")),
-                columns,
-                limit(new AsyncResultIterator(requireNonNull(client, "client is null"), progressCallback, warningsManager, Optional.empty()), maxRows));
+        super(Optional.of(requireNonNull(statement, "statement is null")), columns, limit(queryRows, maxRows));
 
         this.statement = statement;
         this.client = requireNonNull(client, "client is null");
-        requireNonNull(progressCallback, "progressCallback is null");
+        this.queryRows = queryRows;
+        this.transactionId = requireNonNull(transactionId, "transactionId is null");
 
         this.queryId = client.currentStatusInfo().getId();
     }
@@ -69,6 +72,11 @@ public class TrinoResultSet
     public String getQueryId()
     {
         return queryId;
+    }
+
+    boolean runsInTransaction(Optional<String> transactionId)
+    {
+        return this.transactionId.isPresent() && this.transactionId.equals(transactionId);
     }
 
     public QueryStats getStats()
@@ -109,6 +117,40 @@ public class TrinoResultSet
         if (closeStatement) {
             statement.close();
         }
+    }
+
+    // Closing a running query cancels it, so this reads and discards its remaining rows, and the query finishes instead
+    void closeAfterDraining()
+            throws SQLException
+    {
+        // the application closed the result set itself, which already decided the query's fate
+        if (closed) {
+            return;
+        }
+        // a result set stopped at the row limit has closed its client, so there is nothing to drain
+        if (client.isRunning()) {
+            try {
+                while (queryRows.hasNext()) {
+                    queryRows.next();
+                }
+            }
+            catch (RuntimeException e) {
+                if (closed) {
+                    throw new SQLException("Query was canceled", e);
+                }
+                if (Thread.currentThread().isInterrupted()) {
+                    close();
+                    throw new SQLException("Interrupted", e);
+                }
+                // the query failed, which has already decided the transaction's state, and the next query reports it
+            }
+        }
+        // cancel or close from another thread stops the statement, even before the server has canceled the query,
+        // and even when the drain ended without noticing it
+        if (closed) {
+            throw new SQLException("Query was canceled");
+        }
+        close();
     }
 
     @Override
