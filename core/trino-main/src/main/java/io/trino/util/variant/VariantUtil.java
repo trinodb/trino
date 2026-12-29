@@ -1535,6 +1535,7 @@ public final class VariantUtil
                 int count = object.count();
                 for (int i = 0; i < count; i++) {
                     int fieldId = object.fieldId(i);
+                    // TODO: a malformed field id still fails here with IndexOutOfBoundsException
                     int nameStart = metadata.getFieldNameOffset(fieldId);
                     variableWidthKeyBuilder.writeEntry(metadataSlice, nameStart, metadata.getFieldNameEndOffset(fieldId) - nameStart);
                     valueAppender.append(metadata, data, object.valueOffset(i), valueBuilder);
@@ -1685,6 +1686,7 @@ public final class VariantUtil
 
     private static int resolveFieldIndex(Metadata metadata, Slice metadataSlice, int fieldId, RowBlockBuilderAppender appender, int[] fieldIdToRowField)
     {
+        // TODO: a malformed field id still fails here with IndexOutOfBoundsException
         if (fieldIdToRowField != null) {
             int cached = fieldIdToRowField[fieldId];
             if (cached != 0) {
@@ -1828,6 +1830,7 @@ public final class VariantUtil
                 int count = object.count();
                 for (int i = 0; i < count; i++) {
                     int fieldId = object.fieldId(i);
+                    // TODO: a malformed field id or name range is not reported as IllegalArgumentException here
                     int nameStart = metadata.getFieldNameOffset(fieldId);
                     int nameLength = metadata.getFieldNameEndOffset(fieldId) - nameStart;
                     generator.writeName(metadataSlice.toString(nameStart, nameLength, UTF_8));

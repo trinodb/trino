@@ -181,6 +181,10 @@ final class ShreddedVariantReconstructor
 
     private Variant toVariant(Slice value)
     {
+        // An untyped row is returned unchecked, so reject an empty one as the read of an unshredded row does
+        if (value.length() == 0) {
+            throw new IllegalArgumentException("Empty variant value");
+        }
         boolean container = Header.getBasicType(value.getByte(0)).isContainer();
         return Variant.from(container ? metadata() : EMPTY_METADATA, value);
     }
@@ -245,6 +249,7 @@ final class ShreddedVariantReconstructor
         if (residual != null) {
             Metadata metadata = storedMetadata();
             Variant.from(metadata, checkComplete(residual)).objectFields().forEach(field -> {
+                // TODO: a malformed field id still fails here with IndexOutOfBoundsException
                 Slice name = metadata.get(field.fieldId());
                 // A residual object must not contain a field that has its own column. If it does anyway, the column wins,
                 // which is also the rule for reading a single field.

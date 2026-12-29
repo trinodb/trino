@@ -232,7 +232,16 @@ public final class Header
         private static PrimitiveType fromHeader(byte header)
         {
             // Bits 2-7 represent the primitive type
-            return BY_ID[(header & 0b1111_1100) >>> 2];
+            int id = (header & 0b1111_1100) >>> 2;
+            if (id >= BY_ID.length) {
+                throw unknownPrimitiveTypeId(id);
+            }
+            return BY_ID[id];
+        }
+
+        private static IllegalArgumentException unknownPrimitiveTypeId(int id)
+        {
+            return new IllegalArgumentException("Corrupt variant primitive type id: " + id);
         }
     }
 }

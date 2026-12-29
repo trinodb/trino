@@ -379,14 +379,15 @@ final class TestVariantBlockPositionOverloads
         MethodHandle isNull = resolveFunction("variant_is_null", List.of(VARIANT), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL);
         MethodHandle arraySubscript = resolveOperator(SUBSCRIPT, List.of(VARIANT, BIGINT), FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
         MethodHandle objectSubscript = resolveOperator(SUBSCRIPT, List.of(VARIANT, VARCHAR), NULLABLE_RETURN, VALUE_BLOCK_POSITION_NOT_NULL, NEVER_NULL);
+        MethodHandle arraySubscriptPlain = resolveOperator(SUBSCRIPT, List.of(VARIANT, BIGINT), FAIL_ON_NULL, NEVER_NULL, NEVER_NULL);
 
         assertThatThrownBy(() -> {
             Slice _ = (Slice) castToVarchar.invokeExact((ValueBlock) truncatedStringBlock, 0);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         // Primitive castToJson also checks valueSize before decoding
         assertThatThrownBy(() -> {
             Json _ = (Json) castToJson.invokeExact((ValueBlock) truncatedStringBlock, 0);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThat((Slice) castToVarchar.invokeExact((ValueBlock) truncatedStringBlock, 1)).isEqualTo(utf8Slice("xy"));
 
         VariantBlock block = createMalformedRows();
@@ -400,34 +401,40 @@ final class TestVariantBlockPositionOverloads
         int truncatedEmptyObjectRow = 6;
         int arrayMidOffsetPastRowIndex = 7;
         int objectTruncatedValuesRow = 8;
+        int emptyElementArrayRow = 10;
 
-        // Empty row rejected across variant_is_null, subscripts, and casts
+        // Empty row rejected across reads, variant_is_null, subscripts, and casts
+        assertThatThrownBy(() -> block.getVariant(emptyRow)).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             boolean _ = (boolean) isNull.invokeExact((ValueBlock) block, emptyRow);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             Variant _ = (Variant) arraySubscript.invokeExact((ValueBlock) block, emptyRow, 1L);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             Variant _ = (Variant) objectSubscript.invokeExact((ValueBlock) block, emptyRow, utf8Slice("a"));
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             Json _ = (Json) castToJson.invokeExact((ValueBlock) block, emptyRow);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
 
         // Truncated containers fail bounds check in matching subscripts and JSON cast
         assertThatThrownBy(() -> {
             Variant _ = (Variant) arraySubscript.invokeExact((ValueBlock) block, truncatedArrayRow, 1L);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
+        Variant truncatedArrayValue = block.getVariant(truncatedArrayRow);
+        assertThatThrownBy(() -> {
+            Variant _ = (Variant) arraySubscriptPlain.invokeExact(truncatedArrayValue, 1L);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             Variant _ = (Variant) objectSubscript.invokeExact((ValueBlock) block, truncatedObjectRow, utf8Slice("a"));
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             Json _ = (Json) castToJson.invokeExact((ValueBlock) block, truncatedArrayRow);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             Json _ = (Json) castToJson.invokeExact((ValueBlock) block, truncatedObjectRow);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
 
         // Array index validation runs before full-container valueSize, matching plain dereference
         assertTrinoExceptionThrownBy(() -> {
@@ -436,20 +443,36 @@ final class TestVariantBlockPositionOverloads
                 .hasMessage("VARIANT array subscript must be less than or equal to array length: 5 > 1");
         assertThatThrownBy(() -> {
             Variant _ = (Variant) arraySubscript.invokeExact((ValueBlock) block, truncatedCountArrayRow, 1L);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
 
-        // Empty object returns null before checking trailing offsets, matching plain dereference
-        assertThat((Variant) objectSubscript.invokeExact((ValueBlock) block, truncatedEmptyObjectRow, utf8Slice("a"))).isNull();
+        // Empty object with a truncated trailing offset fails, matching plain dereference
+        assertThatThrownBy(() -> {
+            Variant _ = (Variant) objectSubscript.invokeExact((ValueBlock) block, truncatedEmptyObjectRow, utf8Slice("a"));
+        }).isInstanceOf(IllegalArgumentException.class);
+        MethodHandle objectSubscriptPlain = resolveOperator(SUBSCRIPT, List.of(VARIANT, VARCHAR), NULLABLE_RETURN, NEVER_NULL, NEVER_NULL);
+        Variant truncatedEmptyObjectValue = block.getVariant(truncatedEmptyObjectRow);
+        assertThatThrownBy(() -> {
+            Variant _ = (Variant) objectSubscriptPlain.invokeExact(truncatedEmptyObjectValue, utf8Slice("a"));
+        }).isInstanceOf(IllegalArgumentException.class);
 
         // Non-empty object with real metadata rejects truncated values even when looking up a missing field
         assertThatThrownBy(() -> {
             Variant _ = (Variant) objectSubscript.invokeExact((ValueBlock) block, objectTruncatedValuesRow, utf8Slice("b"));
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
 
         // Array whose totalValuesSize fits the row still rejects an intermediate elementEnd past row end
         assertThatThrownBy(() -> {
             Variant _ = (Variant) arraySubscript.invokeExact((ValueBlock) block, arrayMidOffsetPastRowIndex, 1L);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
+
+        // Array element with an empty slot fails in the block and plain subscripts
+        assertThatThrownBy(() -> {
+            Variant _ = (Variant) arraySubscript.invokeExact((ValueBlock) block, emptyElementArrayRow, 1L);
+        }).isInstanceOf(IllegalArgumentException.class);
+        Variant emptyElementArrayValue = block.getVariant(emptyElementArrayRow);
+        assertThatThrownBy(() -> {
+            Variant _ = (Variant) arraySubscriptPlain.invokeExact(emptyElementArrayValue, 1L);
+        }).isInstanceOf(IllegalArgumentException.class);
 
         // Wrong container type or unsupported cast type rejects by type before bounds, matching plain overloads
         assertTrinoExceptionThrownBy(() -> {
@@ -472,7 +495,7 @@ final class TestVariantBlockPositionOverloads
         MethodHandle castToVarcharPlain = resolveCast(VARIANT, VARCHAR, NEVER_NULL);
         assertThatThrownBy(() -> {
             Slice _ = (Slice) castToVarcharPlain.invokeExact(overrunElement);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
     }
 
     @Test
@@ -495,13 +518,13 @@ final class TestVariantBlockPositionOverloads
                 Optional.empty());
         for (int position = 0; position < positionCount; position++) {
             for (MethodHandle function : List.of(castToVarchar, castToBoolean, castToJson, isNull)) {
-                assertSameOutcomeOrOutOfBounds(function, shredded, unshredded, position);
+                assertSameOutcomeOrMalformed(function, shredded, unshredded, position);
             }
             for (long index : new long[] {0, 1, 5}) {
-                assertSameOutcomeOrOutOfBounds(ARRAY_SUBSCRIPT, shredded, unshredded, position, index);
+                assertSameOutcomeOrMalformed(ARRAY_SUBSCRIPT, shredded, unshredded, position, index);
             }
             for (String name : List.of("a", "b")) {
-                assertSameOutcomeOrOutOfBounds(OBJECT_SUBSCRIPT, shredded, unshredded, position, utf8Slice(name));
+                assertSameOutcomeOrMalformed(OBJECT_SUBSCRIPT, shredded, unshredded, position, utf8Slice(name));
             }
         }
     }
@@ -563,6 +586,15 @@ final class TestVariantBlockPositionOverloads
                 Header.shortStringHeader(1),
                 (byte) 'y');
 
+        // Array with offsets [0, 0, 1], so element 0 has an empty slot
+        Slice emptyElementArray = Slices.wrappedBuffer(
+                Header.arrayHeader(1, false),
+                (byte) 2,
+                (byte) 0,
+                (byte) 0,
+                (byte) 1,
+                Header.primitiveHeader(Header.PrimitiveType.NULL));
+
         List<Slice> malformedRows = List.of(
                 Slices.EMPTY_SLICE,
                 truncatedArray,
@@ -574,6 +606,7 @@ final class TestVariantBlockPositionOverloads
                 arrayMidOffsetPastRow,
                 objectTruncatedValues,
                 arrayTotalPastRow,
+                emptyElementArray,
                 validSibling);
         List<Slice> metadataRows = List.of(
                 EMPTY_METADATA_SLICE,
@@ -586,6 +619,7 @@ final class TestVariantBlockPositionOverloads
                 EMPTY_METADATA_SLICE,
                 singleFieldMetadata,
                 EMPTY_METADATA_SLICE,
+                EMPTY_METADATA_SLICE,
                 EMPTY_METADATA_SLICE);
         VariableWidthBlockBuilder metadataBuilder = new VariableWidthBlockBuilder(null, malformedRows.size(), 64);
         VariableWidthBlockBuilder valuesBuilder = new VariableWidthBlockBuilder(null, malformedRows.size(), 128);
@@ -596,22 +630,31 @@ final class TestVariantBlockPositionOverloads
         return VariantBlock.create(malformedRows.size(), metadataBuilder.buildValueBlock(), valuesBuilder.buildValueBlock(), Optional.empty());
     }
 
-    private static void assertSameOutcomeOrOutOfBounds(MethodHandle function, VariantBlock shredded, VariantBlock unshredded, int position, Object... arguments)
+    private static void assertSameOutcomeOrMalformed(MethodHandle function, VariantBlock shredded, VariantBlock unshredded, int position, Object... arguments)
             throws Throwable
     {
-        Object expected;
         try {
-            expected = invokeForOutcome(function, unshredded, position, arguments);
+            invoke(function, unshredded, position, arguments);
         }
-        catch (IndexOutOfBoundsException _) {
-            assertThatThrownBy(() -> invokeForOutcome(function, shredded, position, arguments))
+        catch (IllegalArgumentException | IndexOutOfBoundsException e) {
+            // The messages carry offsets, which differ between the shredded and unshredded layouts, so only the exception type is compared
+            assertThatThrownBy(() -> invoke(function, shredded, position, arguments))
                     .as("function %s, position %s, arguments %s", function, position, Arrays.toString(arguments))
-                    .isInstanceOf(IndexOutOfBoundsException.class);
+                    .isInstanceOf(e.getClass());
             return;
+        }
+        catch (TrinoException _) {
+            // Compared with its error code and message below
         }
         assertThat(invokeForOutcome(function, shredded, position, arguments))
                 .as("function %s, position %s, arguments %s", function, position, Arrays.toString(arguments))
-                .isEqualTo(expected);
+                .isEqualTo(invokeForOutcome(function, unshredded, position, arguments));
+    }
+
+    private static Object invoke(MethodHandle function, VariantBlock block, int position, Object... arguments)
+            throws Throwable
+    {
+        return function.invokeWithArguments(ImmutableList.builder().add(block, position).add(arguments).build());
     }
 
     private static void assertCastMatchesPlain(VariantBlock block, int position, Type targetType)

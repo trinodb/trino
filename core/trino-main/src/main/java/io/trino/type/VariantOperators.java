@@ -48,7 +48,6 @@ import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
 import static java.util.Locale.ENGLISH;
-import static java.util.Objects.checkFromIndexSize;
 
 public final class VariantOperators
 {
@@ -78,13 +77,12 @@ public final class VariantOperators
         Slice valueSlice = block.getRawValueSlice();
         int offset = block.getValueOffset(position);
         int length = block.getValueLength(position);
-        checkFromIndexSize(0, 1, length);
+        checkNotEmpty(length);
         byte header = valueSlice.getByte(offset);
         if (Header.getBasicType(header) != Header.BasicType.ARRAY) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "VARIANT value is %s, not an array".formatted(variantTypeName(header)));
         }
-        int headerPrefix = 1 + (Header.arrayIsLarge(header) ? 4 : 1);
-        checkFromIndexSize(0, headerPrefix, length);
+        checkArrayHeaderSize(header, length);
         checkArrayIndex(index, VariantDecoder.getArrayLength(valueSlice, offset));
         // Validate the array header and total values size stay within this row
         VariantDecoder.valueSize(valueSlice, offset, length);
@@ -94,14 +92,14 @@ public final class VariantOperators
         int elementEnd = layout.elementEndOffset(elementIndex);
         int valueEnd = offset + length;
         if (elementStart >= valueEnd) {
-            throw new IndexOutOfBoundsException("Array element offset %d out of value range [%d, %d)".formatted(elementStart, layout.valuesStart(), valueEnd));
+            throw new IllegalArgumentException("Array element offset %d out of value range [%d, %d)".formatted(elementStart, layout.valuesStart(), valueEnd));
         }
-        if (elementEnd < elementStart || elementEnd > valueEnd) {
-            throw new IndexOutOfBoundsException("Array element end offset %d out of value range [%d, %d]".formatted(elementEnd, elementStart, valueEnd));
+        if (elementEnd <= elementStart || elementEnd > valueEnd) {
+            throw new IllegalArgumentException("Array element end offset %d out of value range (%d, %d]".formatted(elementEnd, elementStart, valueEnd));
         }
         // Bound the element slice by its slot (next element offset), matching Variant.getArrayElement
         int slotLength = elementEnd - elementStart;
-        Metadata elementMetadata = slotLength > 0 && Header.getBasicType(valueSlice.getByte(elementStart)).isContainer()
+        Metadata elementMetadata = Header.getBasicType(valueSlice.getByte(elementStart)).isContainer()
                 ? block.getMetadata(position)
                 : EMPTY_METADATA;
         return Variant.from(elementMetadata, valueSlice.slice(elementStart, slotLength));
@@ -115,10 +113,26 @@ public final class VariantOperators
         }
         Variant value = block.getVariant(position);
         if (value.basicType() == Header.BasicType.ARRAY) {
+            checkArrayHeaderSize(value.data().getByte(0), value.data().length());
             checkArrayIndex(index, value.getArrayLength());
             checkComplete(value);
         }
         return dereference(value, index);
+    }
+
+    private static void checkArrayHeaderSize(byte header, int length)
+    {
+        int headerPrefix = 1 + (Header.arrayIsLarge(header) ? 4 : 1);
+        if (length < headerPrefix) {
+            throw new IllegalArgumentException("Corrupt array header size %d exceeds value length %d".formatted(headerPrefix, length));
+        }
+    }
+
+    private static void checkNotEmpty(int length)
+    {
+        if (length < 1) {
+            throw new IllegalArgumentException("Empty variant value");
+        }
     }
 
     private static void checkArrayIndex(long index, int arrayLength)
@@ -159,18 +173,16 @@ public final class VariantOperators
         Slice valueSlice = block.getRawValueSlice();
         int offset = block.getValueOffset(position);
         int length = block.getValueLength(position);
-        checkFromIndexSize(0, 1, length);
+        checkNotEmpty(length);
         byte header = valueSlice.getByte(offset);
         if (Header.getBasicType(header) != Header.BasicType.OBJECT) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "VARIANT value is %s, not an object".formatted(variantTypeName(header)));
         }
-        int headerPrefix = 1 + (Header.objectIsLarge(header) ? 4 : 1);
-        checkFromIndexSize(0, headerPrefix, length);
+        // Validate the object header and total values size stay within this row
+        VariantDecoder.valueSize(valueSlice, offset, length);
         if (VariantDecoder.getObjectFieldCount(valueSlice, offset) == 0) {
             return null;
         }
-        // Validate the object header and total values size stay within this row
-        VariantDecoder.valueSize(valueSlice, offset, length);
         Metadata metadata = block.getMetadata(position);
         int fieldStart = VariantDecoder.getObjectFieldOffset(metadata, valueSlice, offset, fieldName);
         if (fieldStart < 0) {
@@ -178,7 +190,7 @@ public final class VariantOperators
         }
         int valueEnd = offset + length;
         if (fieldStart < offset || fieldStart >= valueEnd) {
-            throw new IndexOutOfBoundsException("Object field offset %d out of value range [%d, %d)".formatted(fieldStart, offset, valueEnd));
+            throw new IllegalArgumentException("Object field offset %d out of value range [%d, %d)".formatted(fieldStart, offset, valueEnd));
         }
         int fieldSize = VariantDecoder.valueSize(valueSlice, fieldStart, valueEnd - fieldStart);
         return Variant.from(metadata, valueSlice.slice(fieldStart, fieldSize));
@@ -190,7 +202,7 @@ public final class VariantOperators
             return block.getShreddedObjectField(position, fieldName).orElse(null);
         }
         Variant value = block.getVariant(position);
-        if (value.basicType() == Header.BasicType.OBJECT && value.getObjectFieldCount() > 0) {
+        if (value.basicType() == Header.BasicType.OBJECT) {
             checkComplete(value);
         }
         return dereference(value, fieldName);
@@ -244,7 +256,7 @@ public final class VariantOperators
             // Bounds-only check; result is intentionally unused
             VariantDecoder.valueSize(valueSlice, offset, length);
         }
-        catch (IndexOutOfBoundsException | IllegalStateException e) {
+        catch (IllegalArgumentException e) {
             probeHeaderOrRethrow(valueSlice, offset, length, e, header -> headerProbe.cast(header, 0));
         }
         return offset;
@@ -259,10 +271,37 @@ public final class VariantOperators
             // Bounds-only check; result is intentionally unused
             VariantDecoder.valueSize(valueSlice, offset, length);
         }
-        catch (IndexOutOfBoundsException | IllegalStateException e) {
+        catch (IllegalArgumentException e) {
             probeHeaderOrRethrow(valueSlice, offset, length, e, header -> headerProbe.cast(header, 0, precision));
         }
         return offset;
+    }
+
+    /// Reads the row of a shredded block and checks it as {@link #checkedValueOffset} checks the row of an unshredded block
+    private static Variant checkedShreddedVariant(VariantBlock block, int position, SliceCast headerProbe)
+    {
+        Variant value = block.getVariant(position);
+        Slice data = value.data();
+        try {
+            VariantDecoder.valueSize(data, 0, data.length());
+        }
+        catch (IllegalArgumentException e) {
+            probeHeaderOrRethrow(data, 0, data.length(), e, header -> headerProbe.cast(header, 0));
+        }
+        return value;
+    }
+
+    private static Variant checkedShreddedVariant(VariantBlock block, int position, int precision, PrecisionSliceCast headerProbe)
+    {
+        Variant value = block.getVariant(position);
+        Slice data = value.data();
+        try {
+            VariantDecoder.valueSize(data, 0, data.length());
+        }
+        catch (IllegalArgumentException e) {
+            probeHeaderOrRethrow(data, 0, data.length(), e, header -> headerProbe.cast(header, 0, precision));
+        }
+        return value;
     }
 
     private static void probeHeaderOrRethrow(
@@ -276,8 +315,8 @@ public final class VariantOperators
             try {
                 headerProbe.accept(Slices.wrappedBuffer(valueSlice.getByte(offset)));
             }
-            catch (IndexOutOfBoundsException | IllegalStateException ignored) {
-                // Header type is supported by the cast; rethrow the original bounds failure
+            catch (IllegalArgumentException | IndexOutOfBoundsException | IllegalStateException ignored) {
+                // Header type is supported by the cast; rethrow the original malformed-value failure
             }
         }
         throw failure;
@@ -299,7 +338,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToBoolean(block.getVariant(position));
+            return castToBoolean(checkedShreddedVariant(block, position, VariantUtil::asBoolean));
         }
         return VariantUtil.asBoolean(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asBoolean));
     }
@@ -327,7 +366,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToTinyint(block.getVariant(position));
+            return castToTinyint(checkedShreddedVariant(block, position, VariantUtil::asTinyint));
         }
         return VariantUtil.asTinyint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asTinyint));
     }
@@ -355,7 +394,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToSmallint(block.getVariant(position));
+            return castToSmallint(checkedShreddedVariant(block, position, VariantUtil::asSmallint));
         }
         return VariantUtil.asSmallint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asSmallint));
     }
@@ -383,7 +422,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToInteger(block.getVariant(position));
+            return castToInteger(checkedShreddedVariant(block, position, VariantUtil::asInteger));
         }
         return VariantUtil.asInteger(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asInteger));
     }
@@ -411,7 +450,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToBigint(block.getVariant(position));
+            return castToBigint(checkedShreddedVariant(block, position, VariantUtil::asBigint));
         }
         return VariantUtil.asBigint(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asBigint));
     }
@@ -439,7 +478,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToReal(block.getVariant(position));
+            return castToReal(checkedShreddedVariant(block, position, VariantUtil::asReal));
         }
         return VariantUtil.asReal(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asReal));
     }
@@ -468,7 +507,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToDouble(block.getVariant(position));
+            return castToDouble(checkedShreddedVariant(block, position, VariantUtil::asDouble));
         }
         return VariantUtil.asDouble(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asDouble));
     }
@@ -496,7 +535,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToVarchar(block.getVariant(position));
+            return castToVarchar(checkedShreddedVariant(block, position, VariantUtil::asVarchar));
         }
         return VariantUtil.asVarchar(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asVarchar));
     }
@@ -525,7 +564,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToVarbinary(block.getVariant(position));
+            return castToVarbinary(checkedShreddedVariant(block, position, VariantUtil::asVarbinary));
         }
         return VariantUtil.asVarbinary(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asVarbinary));
     }
@@ -553,7 +592,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToDate(block.getVariant(position));
+            return castToDate(checkedShreddedVariant(block, position, VariantUtil::asDate));
         }
         return VariantUtil.asDate(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asDate));
     }
@@ -581,7 +620,7 @@ public final class VariantOperators
             @BlockIndex int position)
     {
         if (block.isShredded()) {
-            return castToUuid(block.getVariant(position));
+            return castToUuid(checkedShreddedVariant(block, position, VariantUtil::asUuid));
         }
         return VariantUtil.asUuid(block.getRawValueSlice(), checkedValueOffset(block, position, VariantUtil::asUuid));
     }
@@ -659,7 +698,7 @@ public final class VariantOperators
                 @BlockIndex int position)
         {
             if (block.isShredded()) {
-                return castToTime(precision, block.getVariant(position));
+                return castToTime(precision, checkedShreddedVariant(block, position, precision, VariantUtil::asTime));
             }
             return VariantUtil.asTime(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asTime), precision);
         }
@@ -700,7 +739,7 @@ public final class VariantOperators
                 @BlockIndex int position)
         {
             if (block.isShredded()) {
-                return castToShortTimestamp(precision, block.getVariant(position));
+                return castToShortTimestamp(precision, checkedShreddedVariant(block, position, precision, VariantUtil::asShortTimestamp));
             }
             return VariantUtil.asShortTimestamp(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asShortTimestamp), precision);
         }
@@ -722,7 +761,7 @@ public final class VariantOperators
                 @BlockIndex int position)
         {
             if (block.isShredded()) {
-                return castToLongTimestamp(precision, block.getVariant(position));
+                return castToLongTimestamp(precision, checkedShreddedVariant(block, position, precision, VariantUtil::asLongTimestamp));
             }
             return VariantUtil.asLongTimestamp(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asLongTimestamp), precision);
         }
@@ -770,7 +809,7 @@ public final class VariantOperators
                 @BlockIndex int position)
         {
             if (block.isShredded()) {
-                return castToShortTimestampWithTimeZone(precision, block.getVariant(position));
+                return castToShortTimestampWithTimeZone(precision, checkedShreddedVariant(block, position, precision, VariantUtil::asShortTimestampWithTimeZone));
             }
             return VariantUtil.asShortTimestampWithTimeZone(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asShortTimestampWithTimeZone), precision);
         }
@@ -792,7 +831,7 @@ public final class VariantOperators
                 @BlockIndex int position)
         {
             if (block.isShredded()) {
-                return castToLongTimestampWithTimeZone(precision, block.getVariant(position));
+                return castToLongTimestampWithTimeZone(precision, checkedShreddedVariant(block, position, precision, VariantUtil::asLongTimestampWithTimeZone));
             }
             return VariantUtil.asLongTimestampWithTimeZone(block.getRawValueSlice(), checkedValueOffset(block, position, precision, VariantUtil::asLongTimestampWithTimeZone), precision);
         }

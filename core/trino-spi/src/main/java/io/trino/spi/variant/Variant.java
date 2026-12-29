@@ -554,7 +554,7 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
     {
         ObjectHeader objectHeader = VariantDecoder.decodeObjectHeader(data, 0);
         return IntStream.range(0, objectHeader.count())
-                .mapToObj(i -> metadata.get(objectHeader.fieldId(i)));
+                .mapToObj(i -> metadata.encodedFieldName(objectHeader.fieldId(i)));
     }
 
     public Stream<Variant> objectValues()
@@ -675,7 +675,7 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
             case OBJECT -> {
                 // values can be null, so we can't use the simple toMap collectors
                 Map<String, Object> map = new HashMap<>(getObjectFieldCount());
-                objectFields().forEach(field -> map.put(metadata().get(field.fieldId()).toStringUtf8(), field.value().toObject()));
+                objectFields().forEach(field -> map.put(metadata().encodedFieldName(field.fieldId()).toStringUtf8(), field.value().toObject()));
                 yield unmodifiableMap(map);
             }
             case ARRAY -> {

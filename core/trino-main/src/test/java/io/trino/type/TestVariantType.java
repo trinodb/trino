@@ -340,10 +340,10 @@ class TestVariantType
 
         assertThatThrownBy(() -> {
             boolean _ = (boolean) equalBlockStack.invokeExact((ValueBlock) truncatedBlock, 0, Variant.ofString("abc"));
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
         assertThatThrownBy(() -> {
             long _ = (long) hashBlock.invokeExact((ValueBlock) truncatedBlock, 0);
-        }).isInstanceOf(IndexOutOfBoundsException.class);
+        }).isInstanceOf(IllegalArgumentException.class);
 
         // Empty non-null row followed by a valid container row must not read into the next row in flat sizing/writing
         VariableWidthBlockBuilder metadataBuilder = new VariableWidthBlockBuilder(null, 2, 16);
@@ -362,7 +362,7 @@ class TestVariantType
         byte[] fixed = new byte[VARIANT.getFlatFixedSize()];
         byte[] variable = new byte[16];
         assertThatThrownBy(() -> writeFlatFromBlock.invoke(emptyRowBlock, 0, fixed, 0, variable, 0))
-                .isInstanceOf(IndexOutOfBoundsException.class);
+                .isInstanceOf(IllegalArgumentException.class);
     }
 
     static VariantBlock createTruncatedShortStringBlock()

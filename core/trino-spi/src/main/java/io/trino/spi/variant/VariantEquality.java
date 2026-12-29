@@ -44,6 +44,7 @@ import static io.trino.spi.variant.VariantEncoder.ENCODED_DATE_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_TIME_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_UUID_SIZE;
+import static io.trino.spi.variant.VariantUtils.checkEncodedRange;
 import static io.trino.spi.variant.VariantUtils.readOffset;
 import static java.util.Objects.checkFromIndexSize;
 
@@ -87,8 +88,8 @@ final class VariantEquality
             int rightOffset,
             int rightEndOffset)
     {
-        checkFromIndexSize(leftOffset, 1, leftEndOffset);
-        checkFromIndexSize(rightOffset, 1, rightEndOffset);
+        checkEncodedRange(leftOffset, 1, leftEndOffset);
+        checkEncodedRange(rightOffset, 1, rightEndOffset);
 
         byte leftHeader = leftSlice.getByte(leftOffset);
         byte rightHeader = rightSlice.getByte(rightOffset);
@@ -105,18 +106,18 @@ final class VariantEquality
             case BOOLEAN -> leftHeader == rightHeader;
             case NUMERIC -> equalsNumeric(leftHeader, leftSlice, leftOffset, leftEndOffset, rightHeader, rightSlice, rightOffset, rightEndOffset);
             case DATE -> {
-                checkFromIndexSize(leftOffset, ENCODED_DATE_SIZE, leftEndOffset);
-                checkFromIndexSize(rightOffset, ENCODED_DATE_SIZE, rightEndOffset);
+                checkEncodedRange(leftOffset, ENCODED_DATE_SIZE, leftEndOffset);
+                checkEncodedRange(rightOffset, ENCODED_DATE_SIZE, rightEndOffset);
                 yield leftSlice.getInt(leftOffset + 1) == rightSlice.getInt(rightOffset + 1);
             }
             case TIME_NTZ -> {
-                checkFromIndexSize(leftOffset, ENCODED_TIME_SIZE, leftEndOffset);
-                checkFromIndexSize(rightOffset, ENCODED_TIME_SIZE, rightEndOffset);
+                checkEncodedRange(leftOffset, ENCODED_TIME_SIZE, leftEndOffset);
+                checkEncodedRange(rightOffset, ENCODED_TIME_SIZE, rightEndOffset);
                 yield leftSlice.getLong(leftOffset + 1) == rightSlice.getLong(rightOffset + 1);
             }
             case TIMESTAMP_UTC, TIMESTAMP_NTZ -> {
-                checkFromIndexSize(leftOffset, ENCODED_TIMESTAMP_SIZE, leftEndOffset);
-                checkFromIndexSize(rightOffset, ENCODED_TIMESTAMP_SIZE, rightEndOffset);
+                checkEncodedRange(leftOffset, ENCODED_TIMESTAMP_SIZE, leftEndOffset);
+                checkEncodedRange(rightOffset, ENCODED_TIMESTAMP_SIZE, rightEndOffset);
                 yield equalsTimestamp(leftHeader, leftSlice, leftOffset, rightHeader, rightSlice, rightOffset);
             }
             case BINARY -> {
@@ -126,8 +127,8 @@ final class VariantEquality
             }
             case STRING -> equalsStringLike(leftHeader, leftSlice, leftOffset, leftEndOffset, rightHeader, rightSlice, rightOffset, rightEndOffset);
             case UUID -> {
-                checkFromIndexSize(leftOffset, ENCODED_UUID_SIZE, leftEndOffset);
-                checkFromIndexSize(rightOffset, ENCODED_UUID_SIZE, rightEndOffset);
+                checkEncodedRange(leftOffset, ENCODED_UUID_SIZE, leftEndOffset);
+                checkEncodedRange(rightOffset, ENCODED_UUID_SIZE, rightEndOffset);
                 yield leftSlice.equals(leftOffset + 1, 16, rightSlice, rightOffset + 1, 16);
             }
             case OBJECT -> equalsObject(leftMetadata, leftSlice, leftOffset, leftEndOffset, rightMetadata, rightSlice, rightOffset, rightEndOffset);
@@ -147,8 +148,8 @@ final class VariantEquality
     {
         PrimitiveType leftType = getPrimitiveType(leftHeader);
         PrimitiveType rightType = getPrimitiveType(rightHeader);
-        checkFromIndexSize(leftOffset, numericEncodedSize(leftType), leftEndOffset);
-        checkFromIndexSize(rightOffset, numericEncodedSize(rightType), rightEndOffset);
+        checkEncodedRange(leftOffset, numericEncodedSize(leftType), leftEndOffset);
+        checkEncodedRange(rightOffset, numericEncodedSize(rightType), rightEndOffset);
 
         if (VariantUtils.isExactNumeric(leftType) && VariantUtils.isExactNumeric(rightType)) {
             return equalsExactNumeric(leftHeader, leftSlice, leftOffset, rightHeader, rightSlice, rightOffset);
@@ -407,8 +408,8 @@ final class VariantEquality
                 int leftFieldId = readOffset(leftSlice, leftIdsStart + index * leftIdSize, leftIdSize);
                 int rightFieldId = readOffset(rightSlice, rightIdsStart + index * rightIdSize, rightIdSize);
 
-                Slice leftKey = leftMetadata.get(leftFieldId);
-                Slice rightKey = rightMetadata.get(rightFieldId);
+                Slice leftKey = leftMetadata.encodedFieldName(leftFieldId);
+                Slice rightKey = rightMetadata.encodedFieldName(rightFieldId);
                 if (!leftKey.equals(rightKey)) {
                     return false;
                 }
