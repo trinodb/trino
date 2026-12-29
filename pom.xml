@@ -184,7 +184,7 @@
         <!-- keep dependency properties sorted -->
         <dep.airlift.version>467</dep.airlift.version>
         <dep.antlr.version>4.13.2</dep.antlr.version>
-        <dep.avatica.version>1.29.0</dep.avatica.version>
+        <dep.avatica.version>1.30.0</dep.avatica.version>
         <dep.avro.version>1.12.2</dep.avro.version>
         <dep.cassandra.version>4.17.0</dep.cassandra.version>
         <dep.confluent.version>8.4.0</dep.confluent.version>
