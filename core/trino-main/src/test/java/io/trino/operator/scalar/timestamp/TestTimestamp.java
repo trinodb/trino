@@ -3022,6 +3022,13 @@ public class TestTimestamp
                         "TIMESTAMP '2020-02-01 12:34:56.123456789012', " +
                         "TIMESTAMP '2020-03-01 12:34:56.123456789012', " +
                         "TIMESTAMP '2020-04-01 12:34:56.123456789012']");
+
+        // the stop is a microsecond short of the fourth month
+        assertThat(assertions.expression("sequence(TIMESTAMP '2020-01-01 12:34:56.123456', TIMESTAMP '2020-04-01 12:34:56.123455', INTERVAL '1' MONTH)"))
+                .matches("ARRAY[" +
+                        "TIMESTAMP '2020-01-01 12:34:56.123456', " +
+                        "TIMESTAMP '2020-02-01 12:34:56.123456', " +
+                        "TIMESTAMP '2020-03-01 12:34:56.123456']");
     }
 
     @Test
@@ -3156,6 +3163,13 @@ public class TestTimestamp
         assertThat(assertions.expression("date_diff('year', TIMESTAMP '2001-01-31 19:34:55.1111111111', TIMESTAMP '2005-09-10 13:31:00.9999999999')")).matches("BIGINT '4'");
         assertThat(assertions.expression("date_diff('year', TIMESTAMP '2001-01-31 19:34:55.11111111111', TIMESTAMP '2005-09-10 13:31:00.99999999999')")).matches("BIGINT '4'");
         assertThat(assertions.expression("date_diff('year', TIMESTAMP '2001-01-31 19:34:55.111111111111', TIMESTAMP '2005-09-10 13:31:00.999999999999')")).matches("BIGINT '4'");
+
+        // a unit has not fully elapsed when the later value has the smaller sub-millisecond fraction
+        assertThat(assertions.expression("date_diff('year', TIMESTAMP '2020-01-01 00:00:00.000', TIMESTAMP '2021-01-01 00:00:00.000')")).matches("BIGINT '1'");
+        assertThat(assertions.expression("date_diff('year', TIMESTAMP '2020-01-01 00:00:00.000999', TIMESTAMP '2021-01-01 00:00:00.000000')")).matches("BIGINT '0'");
+        assertThat(assertions.expression("date_diff('year', TIMESTAMP '2021-01-01 00:00:00.000000', TIMESTAMP '2020-01-01 00:00:00.000999')")).matches("BIGINT '0'");
+        assertThat(assertions.expression("date_diff('year', TIMESTAMP '2020-01-01 00:00:00.000000001', TIMESTAMP '2021-01-01 00:00:00.000000000')")).matches("BIGINT '0'");
+        assertThat(assertions.expression("date_diff('millisecond', TIMESTAMP '1969-12-31 23:59:59.999999', TIMESTAMP '1970-01-01 00:00:00.000000')")).matches("BIGINT '0'");
 
         assertTrinoExceptionThrownBy(assertions.expression("date_diff('foo', TIMESTAMP '2001-01-31 19:34:55', TIMESTAMP '2005-09-10 13:31:00')")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
