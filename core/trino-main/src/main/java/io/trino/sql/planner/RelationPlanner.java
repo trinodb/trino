@@ -702,10 +702,16 @@ class RelationPlanner
         outputLayout.addAll(components.getMeasureOutputs());
 
         if (!oneRowOutput) {
-            Set<Symbol> inputSymbolsOnOutput = ImmutableSet.copyOf(outputLayout.build());
-            subPlan.getFieldMappings().stream()
-                    .filter(symbol -> !inputSymbolsOnOutput.contains(symbol))
-                    .forEach(outputLayout::add);
+            // Select the remaining input columns by field, as the analyzer does, not by symbol: two input columns can share a symbol
+            Set<Field> inputFieldsOnOutput = inputs.stream()
+                    .map(input -> analysis.getResolvedField(input).getField())
+                    .collect(toImmutableSet());
+            RelationType inputDescriptor = subPlan.getDescriptor();
+            for (int i = 0; i < inputDescriptor.getAllFieldCount(); i++) {
+                if (!inputFieldsOnOutput.contains(inputDescriptor.getFieldByIndex(i))) {
+                    outputLayout.add(subPlan.getFieldMappings().get(i));
+                }
+            }
         }
 
         PatternRecognitionNode planNode = new PatternRecognitionNode(

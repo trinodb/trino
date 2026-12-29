@@ -1413,6 +1413,19 @@ public class TestRowPatternMatching
                 "                   DEFINE A AS true " +
                 "                ) AS m"))
                 .matches("VALUES ('partitioning', 'ordering', 'ordering', VARCHAR 'A', 90) ");
+
+        // remaining input columns with the same source as the PARTITION BY and ORDER BY columns
+        assertThat(assertions.query("SELECT * " +
+                "          FROM (SELECT x AS a, x AS b, y AS c, y AS d FROM (VALUES (1, 100)) t(x, y)) u " +
+                "                 MATCH_RECOGNIZE ( " +
+                "                   PARTITION BY u.a " +
+                "                   ORDER BY u.c " +
+                "                   MEASURES CLASSIFIER() AS classy " +
+                "                   ALL ROWS PER MATCH " +
+                "                   PATTERN (A) " +
+                "                   DEFINE A AS true " +
+                "                ) AS m"))
+                .matches("VALUES (1, 100, VARCHAR 'A', 1, 100) ");
     }
 
     @Test
