@@ -28,9 +28,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
 import java.util.Deque;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
@@ -42,7 +40,8 @@ import static com.google.common.collect.Streams.stream;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
-import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
+import static io.trino.sql.ir.Logical.Operator.AND;
+import static io.trino.sql.ir.Logical.Operator.OR;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toList;
 
@@ -159,11 +158,13 @@ public final class IrUtils
 
     public static Expression combinePredicates(Logical.Operator operator, Collection<Expression> expressions)
     {
-        if (operator == Logical.Operator.AND) {
-            return combineConjuncts(expressions);
-        }
+        return combinePredicates(operator, expressions, DeterminismEvaluator::isDeterministic);
+    }
 
-        return combineDisjuncts(expressions);
+    public static Expression combinePredicates(Logical.Operator operator, Collection<Expression> expressions, Predicate<Expression> isDeterministic)
+    {
+        requireNonNull(isDeterministic, "isDeterministic is null");
+        return combinePredicates(operator, expressions, operator == AND ? TRUE : FALSE, isDeterministic);
     }
 
     public static Expression combineConjuncts(Expression... expressions)
@@ -173,32 +174,12 @@ public final class IrUtils
 
     public static Expression combineConjuncts(Collection<Expression> expressions)
     {
-        return combineConjuncts(expressions, true);
+        return combinePredicates(AND, expressions, TRUE, DeterminismEvaluator::isDeterministic);
     }
 
     public static Expression combineConjunctsWithDuplicates(Collection<Expression> expressions)
     {
-        return combineConjuncts(expressions, false);
-    }
-
-    private static Expression combineConjuncts(Collection<Expression> expressions, boolean deduplicate)
-    {
-        requireNonNull(expressions, "expressions is null");
-
-        List<Expression> conjuncts = expressions.stream()
-                .flatMap(e -> extractConjuncts(e).stream())
-                .filter(e -> !e.equals(TRUE))
-                .collect(toList());
-
-        if (deduplicate) {
-            conjuncts = removeDuplicates(conjuncts);
-        }
-
-        if (conjuncts.contains(FALSE)) {
-            return FALSE;
-        }
-
-        return and(conjuncts);
+        return combinePredicates(AND, expressions, TRUE, null);
     }
 
     public static Expression combineDisjuncts(Expression... expressions)
@@ -213,20 +194,57 @@ public final class IrUtils
 
     public static Expression combineDisjunctsWithDefault(Collection<Expression> expressions, Expression emptyDefault)
     {
+        return combinePredicates(OR, expressions, emptyDefault, DeterminismEvaluator::isDeterministic);
+    }
+
+    private static Expression combinePredicates(
+            Logical.Operator operator,
+            Collection<Expression> expressions,
+            Expression emptyDefault,
+            @Nullable Predicate<Expression> isDeterministic)
+    {
+        requireNonNull(operator, "operator is null");
         requireNonNull(expressions, "expressions is null");
+        requireNonNull(emptyDefault, "emptyDefault is null");
 
-        List<Expression> disjuncts = expressions.stream()
-                .flatMap(e -> extractDisjuncts(e).stream())
-                .filter(e -> !e.equals(FALSE))
-                .collect(toList());
+        Expression ignore = operator == AND ? TRUE : FALSE;
+        Expression shortCircuit = operator == AND ? FALSE : TRUE;
 
-        disjuncts = removeDuplicates(disjuncts);
-
-        if (disjuncts.contains(TRUE)) {
-            return TRUE;
+        List<Expression> flattened = new ArrayList<>(expressions.size());
+        for (Expression expression : expressions) {
+            if (expression instanceof Logical logical && logical.operator() == operator) {
+                for (Expression nested : extractPredicates(operator, logical)) {
+                    if (nested.equals(shortCircuit)) {
+                        return shortCircuit;
+                    }
+                    if (!nested.equals(ignore)) {
+                        flattened.add(nested);
+                    }
+                }
+            }
+            else {
+                if (expression.equals(shortCircuit)) {
+                    return shortCircuit;
+                }
+                if (!expression.equals(ignore)) {
+                    flattened.add(expression);
+                }
+            }
         }
 
-        return disjuncts.isEmpty() ? emptyDefault : or(disjuncts);
+        if (flattened.isEmpty()) {
+            return emptyDefault;
+        }
+        if (flattened.size() == 1) {
+            return flattened.getFirst();
+        }
+
+        List<Expression> result = isDeterministic != null ? removeRedundantTerms(flattened, null, isDeterministic) : flattened;
+        if (result.size() == 1) {
+            return result.getFirst();
+        }
+
+        return logicalExpression(operator, result);
     }
 
     public static Expression filterDeterministicConjuncts(Expression expression)
@@ -334,22 +352,6 @@ public final class IrUtils
         }
 
         return result != null ? result.build() : expressions;
-    }
-
-    /**
-     * Removes duplicate deterministic expressions. Preserves the relative order
-     * of the expressions in the list.
-     */
-    private static List<Expression> removeDuplicates(List<Expression> expressions)
-    {
-        Set<Expression> seenDeterministic = new HashSet<>();
-        ImmutableList.Builder<Expression> result = ImmutableList.builder();
-        for (Expression expression : expressions) {
-            if (!isDeterministic(expression) || seenDeterministic.add(expression)) {
-                result.add(expression);
-            }
-        }
-        return result.build();
     }
 
     /// Returns the expression without outer casts that keep the representation of its value.
