@@ -286,6 +286,15 @@ public class TestBitwiseFunctions
         assertThat(assertions.function("bitwise_right_shift", "TINYINT '-128'", "0"))
                 .isEqualTo((byte) -128);
 
+        assertThat(assertions.function("bitwise_right_shift", "TINYINT '-1'", "-64"))
+                .isEqualTo((byte) -1);
+
+        assertThat(assertions.function("bitwise_right_shift", "TINYINT '-7'", "128"))
+                .isEqualTo((byte) 0);
+
+        assertThat(assertions.function("bitwise_right_shift", "TINYINT '-1'", "-128"))
+                .isEqualTo((byte) -1);
+
         assertThat(assertions.function("bitwise_right_shift", "SMALLINT '7'", "2"))
                 .isEqualTo((short) (7 >>> 2));
 
@@ -297,6 +306,15 @@ public class TestBitwiseFunctions
 
         assertThat(assertions.function("bitwise_right_shift", "SMALLINT '-32768'", "0"))
                 .isEqualTo((short) -32768);
+
+        assertThat(assertions.function("bitwise_right_shift", "SMALLINT '-1'", "-64"))
+                .isEqualTo((short) -1);
+
+        assertThat(assertions.function("bitwise_right_shift", "SMALLINT '-7'", "128"))
+                .isEqualTo((short) 0);
+
+        assertThat(assertions.function("bitwise_right_shift", "SMALLINT '-1'", "-128"))
+                .isEqualTo((short) -1);
 
         assertThat(assertions.function("bitwise_right_shift", "INTEGER '7'", "2"))
                 .isEqualTo(7 >>> 2);
@@ -310,6 +328,15 @@ public class TestBitwiseFunctions
         assertThat(assertions.function("bitwise_right_shift", "INTEGER '-2147483648'", "0"))
                 .isEqualTo(-2147483648);
 
+        assertThat(assertions.function("bitwise_right_shift", "INTEGER '-1'", "-64"))
+                .isEqualTo(-1);
+
+        assertThat(assertions.function("bitwise_right_shift", "INTEGER '-7'", "128"))
+                .isEqualTo(0);
+
+        assertThat(assertions.function("bitwise_right_shift", "INTEGER '-1'", "-128"))
+                .isEqualTo(-1);
+
         assertThat(assertions.function("bitwise_right_shift", "BIGINT '7'", "2"))
                 .isEqualTo(7L >>> 2);
 
@@ -318,6 +345,15 @@ public class TestBitwiseFunctions
 
         assertThat(assertions.function("bitwise_right_shift", "BIGINT '-7'", "64"))
                 .isEqualTo(0L);
+
+        assertThat(assertions.function("bitwise_right_shift", "BIGINT '-1'", "-64"))
+                .isEqualTo(-1L);
+
+        assertThat(assertions.function("bitwise_right_shift", "BIGINT '-7'", "128"))
+                .isEqualTo(0L);
+
+        assertThat(assertions.function("bitwise_right_shift", "BIGINT '-1'", "-128"))
+                .isEqualTo(-1L);
     }
 
     @Test

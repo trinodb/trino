@@ -148,7 +148,8 @@ public final class BitwiseFunctions
         if (shift >= 64) {
             return 0L;
         }
-        if (shift == 0) {
+        // a negative shift by a multiple of 64 shifts by nothing, so the value keeps its sign
+        if ((shift & 63) == 0) {
             return value;
         }
         return (value & TINYINT_MASK) >>> shift;
@@ -162,7 +163,8 @@ public final class BitwiseFunctions
         if (shift >= 64) {
             return 0L;
         }
-        if (shift == 0) {
+        // a negative shift by a multiple of 64 shifts by nothing, so the value keeps its sign
+        if ((shift & 63) == 0) {
             return value;
         }
         return (value & SMALLINT_MASK) >>> shift;
@@ -176,7 +178,8 @@ public final class BitwiseFunctions
         if (shift >= 64) {
             return 0L;
         }
-        if (shift == 0) {
+        // a negative shift by a multiple of 64 shifts by nothing, so the value keeps its sign
+        if ((shift & 63) == 0) {
             return value;
         }
         return (value & INTEGER_MASK) >>> shift;
