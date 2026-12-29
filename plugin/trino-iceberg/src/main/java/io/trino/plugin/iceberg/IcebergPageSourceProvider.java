@@ -2150,6 +2150,13 @@ public class IcebergPageSourceProvider
         }
 
         @Override
+        public Optional<Domain> getValueBounds(int channel)
+        {
+            checkIndex(channel, channelCount);
+            return sourcePage.getValueBounds(channel);
+        }
+
+        @Override
         public Page getColumns(int[] channels)
         {
             for (int channel : channels) {
