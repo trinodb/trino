@@ -20,6 +20,7 @@ import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 
 import java.io.IOException;
@@ -40,20 +41,29 @@ public class EsriPageSource
 
     private final EsriReader esriReader;
     private final Location filePath;
+    private final MemoryContext memoryContext;
 
     private final PageBuilder pageBuilder;
     private long completedPositions;
     private boolean finished;
 
-    public EsriPageSource(EsriReader esriReader, List<HiveColumnHandle> columns, Location filePath)
+    public EsriPageSource(EsriReader esriReader, List<HiveColumnHandle> columns, Location filePath, MemoryContext memoryContext)
     {
         this.esriReader = requireNonNull(esriReader, "esriReader is null");
         this.filePath = requireNonNull(filePath, "filePath is null");
         requireNonNull(columns, "columns is null");
+        this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
 
         pageBuilder = new PageBuilder(columns.stream()
                 .map(HiveColumnHandle::getType)
                 .collect(toImmutableList()));
+        try {
+            updateMemoryUsage();
+        }
+        catch (RuntimeException e) {
+            // the reader is already open, so it must not leak when the memory limit is exceeded
+            throw closeAllSuppress(e, esriReader);
+        }
     }
 
     @Override
@@ -94,6 +104,7 @@ public class EsriPageSource
             Page page = pageBuilder.build();
             completedPositions += page.getPositionCount();
             pageBuilder.reset();
+            updateMemoryUsage();
 
             return SourcePage.create(page);
         }
@@ -108,15 +119,14 @@ public class EsriPageSource
     }
 
     @Override
-    public long getMemoryUsage()
-    {
-        return INSTANCE_SIZE + pageBuilder.getRetainedSizeInBytes();
-    }
-
-    @Override
     public void close()
             throws IOException
     {
         esriReader.close();
+    }
+
+    private void updateMemoryUsage()
+    {
+        memoryContext.setBytes(INSTANCE_SIZE + pageBuilder.getRetainedSizeInBytes());
     }
 }
