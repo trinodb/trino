@@ -19,7 +19,6 @@ import com.google.common.collect.Iterators;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
@@ -44,6 +43,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -403,10 +403,6 @@ public class TestFileSingleStreamSpiller
             assertThat(reservationHandler.getPeakReservedBytes()).isGreaterThan(SpillFile.BUFFER_SIZE);
             assertThat(memoryContext.getBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
 
-            // The spillers release their memory reservations when they are closed, therefore at this point
-            // they will have non-zero memory reservation.
-            // assertEquals(memoryContext.getBytes(), 0);
-
             Iterator<Page> spilledPagesIterator = spiller.getSpilledPages();
             assertThat(memoryContext.getBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
             List<Page> spilledPages = new ArrayList<>();
@@ -417,9 +413,6 @@ public class TestFileSingleStreamSpiller
             assertThat(spilledPagesIterator.hasNext()).isFalse();
             // once the stream ends, only the read buffer reserved by the constructor remains
             assertThat(memoryContext.getBytes()).isEqualTo(SpillFile.BUFFER_SIZE);
-            // The spillers release their memory reservations when they are closed, therefore at this point
-            // they will have non-zero memory reservation.
-            // assertEquals(memoryContext.getBytes(), 0);
 
             assertPagesEqual(TYPES, spilledPages, nCopies(4, page));
 
@@ -451,11 +444,9 @@ public class TestFileSingleStreamSpiller
     private void assertMultiFileSpill(Function<FileSingleStreamSpiller, List<Page>> readPages, boolean multipleCalls)
             throws Exception
     {
-        // Create two temporary directories to be used for spilling
         File spillPath1 = Files.createTempDirectory("tmp1").toFile();
         File spillPath2 = Files.createTempDirectory("tmp2").toFile();
         try {
-            // Set up serializer and memory tracking objects
             SpillerStats stats = new SpillerStats();
             PagesSerdeFactory serdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, NONE);
             PeakMemoryReservationHandler reservationHandler = new PeakMemoryReservationHandler();
@@ -463,7 +454,6 @@ public class TestFileSingleStreamSpiller
             PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
             PageDeserializer deserializer = serdeFactory.createDeserializer(Optional.empty());
 
-            // Rotate between the two files using round-robin distribution
             List<Path> spillPaths = ImmutableList.of(spillPath1.toPath(), spillPath2.toPath());
             FileSingleStreamSpiller spiller = new FileSingleStreamSpiller(
                     serdeFactory,
@@ -476,7 +466,6 @@ public class TestFileSingleStreamSpiller
                     () -> {});
             long fileBufferBytes = spillPaths.size() * (long) SpillFile.BUFFER_SIZE;
 
-            // Build a sequence of pages with distinct numbers
             Page p0 = buildPage(0);
             Page p1 = buildPage(1);
             Page p2 = buildPage(2);
@@ -504,7 +493,6 @@ public class TestFileSingleStreamSpiller
             assertThat(reservationHandler.getPeakReservedBytes()).isGreaterThan(fileBufferBytes);
             assertThat(reservationHandler.getReservedBytes()).isEqualTo(fileBufferBytes);
 
-            // Read pages using the provided function and verify order
             reservationHandler.resetPeak();
             List<Page> pages = readPages.apply(spiller);
             assertThat(pages).hasSize(4);
@@ -515,37 +503,17 @@ public class TestFileSingleStreamSpiller
                 assertThat(BIGINT.getLong(pages.get(i).getBlock(0), 0)).isEqualTo(i);
             }
 
-            // Validate that two non-empty spill files were created
             assertThat(listFiles(spillPath1.toPath()).size() + listFiles(spillPath2.toPath()).size()).isEqualTo(2);
             assertThat(Files.size(listFiles(spillPath1.toPath()).get(0))).isGreaterThan(0);
             assertThat(Files.size(listFiles(spillPath2.toPath()).get(0))).isGreaterThan(0);
 
-            // Validate content distribution per spill file
-            try (InputStream input1 = newInputStream(listFiles(spillPath1.toPath()).get(0))) {
-                Iterator<Slice> serializedPages1 = PagesSerdeUtil.readSerializedPages(input1);
-                List<Long> values = new ArrayList<>();
-                while (serializedPages1.hasNext()) {
-                    Page page = deserializer.deserialize(serializedPages1.next());
-                    values.add(BIGINT.getLong(page.getBlock(0), 0));
-                }
-                assertThat(values).containsExactly(0L, 2L);
-            }
-            try (InputStream input2 = newInputStream(listFiles(spillPath2.toPath()).get(0))) {
-                Iterator<Slice> serializedPages2 = PagesSerdeUtil.readSerializedPages(input2);
-                List<Long> values = new ArrayList<>();
-                while (serializedPages2.hasNext()) {
-                    Page page = deserializer.deserialize(serializedPages2.next());
-                    values.add(BIGINT.getLong(page.getBlock(0), 0));
-                }
-                assertThat(values).containsExactly(1L, 3L);
-            }
+            assertSpillFileValues(listFiles(spillPath1.toPath()).get(0), deserializer, 0L, 2L);
+            assertSpillFileValues(listFiles(spillPath2.toPath()).get(0), deserializer, 1L, 3L);
 
-            // Close spiller to release resources
             spiller.close();
             assertThat(reservationHandler.getReservedBytes()).isEqualTo(0);
         }
         finally {
-            // Clean up temporary directories
             deleteRecursively(spillPath1.toPath(), ALLOW_INSECURE);
             deleteRecursively(spillPath2.toPath(), ALLOW_INSECURE);
         }
@@ -572,6 +540,17 @@ public class TestFileSingleStreamSpiller
         }
         catch (ExecutionException _) {
             // the callers assert the failures they expect
+        }
+    }
+
+    private static void assertSpillFileValues(Path spillFile, PageDeserializer deserializer, Long... expectedValues)
+            throws IOException
+    {
+        try (InputStream input = newInputStream(spillFile)) {
+            List<Long> values = new ArrayList<>();
+            PagesSerdeUtil.readPages(deserializer, input)
+                    .forEachRemaining(page -> values.add(BIGINT.getLong(page.getBlock(0), 0)));
+            assertThat(values).containsExactly(expectedValues);
         }
     }
 
