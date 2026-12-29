@@ -22,6 +22,7 @@ import org.apache.parquet.io.ParquetDecodingException;
 import java.util.Arrays;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.parquet.ParquetReaderUtils.ceilDiv;
 import static io.trino.parquet.ParquetReaderUtils.readFixedWidthInt;
 import static io.trino.parquet.ParquetReaderUtils.readUleb128Int;
 import static io.trino.parquet.reader.decoders.IntBitUnpackers.getIntBitUnpacker;
@@ -104,7 +105,6 @@ public final class RleBitPackingHybridDecoder
                 length -= chunkSize;
             }
             else { // bit-packed
-                // TODO (https://github.com/trinodb/trino/issues/33395) In a truncated page, this reads past the end of the page
                 // At this point we have only full batches to read and valuesLeftInGroup is a multiplication of 8
                 int chunkSize = min(length, valuesLeftInGroup);
                 int leftToRead = chunkSize % EXTRACT_BATCH_SIZE;
@@ -120,6 +120,9 @@ public final class RleBitPackingHybridDecoder
                 valuesLeftInGroup -= chunkSize;
                 length -= chunkSize;
             }
+        }
+        if (input.available() < 0) {
+            checkMissingBytes();
         }
     }
 
@@ -146,7 +149,11 @@ public final class RleBitPackingHybridDecoder
             else { // bit-packed
                 int chunkSize = min(n, valuesLeftInGroup);
                 int fullBatchesToRead = chunkSize / EXTRACT_BATCH_SIZE;
-                input.skip(fullBatchesToRead * bitWidth * EXTRACT_BATCH_SIZE / Byte.SIZE);
+                // A batch of 8 values takes bitWidth bytes. The size of a long run can overflow, so it is checked before the skip.
+                if ((long) fullBatchesToRead * bitWidth > input.available()) {
+                    throw missingBytes();
+                }
+                input.skip(fullBatchesToRead * bitWidth);
                 int leftToRead = chunkSize % EXTRACT_BATCH_SIZE;
                 if (leftToRead > 0) {
                     unpacker.unpack(valuesBuffer, 0, input, EXTRACT_BATCH_SIZE);
@@ -156,6 +163,34 @@ public final class RleBitPackingHybridDecoder
                 n -= chunkSize;
             }
         }
+        if (input.available() < 0) {
+            checkMissingBytes();
+        }
+    }
+
+    /**
+     * Fails when the page ended before the last value that was read or skipped. Reading the header of a run and the
+     * unpackers of some bit widths do not check for the end of the page, so in a truncated page they continue into the
+     * bytes that follow it.
+     * <p>
+     * Callers compare with the page end themselves, once per call. A check per run, or always calling this method, makes the
+     * decoding loop slower.
+     */
+    private void checkMissingBytes()
+    {
+        if (!isRle && alreadyReadInBuffer > 0) {
+            // The last batch of 8 values takes bitWidth bytes, but its padding may be missing. Parquet-java allows this too.
+            int batchBytesInPage = bitWidth + input.available();
+            if (ceilDiv(alreadyReadInBuffer * bitWidth, Byte.SIZE) <= batchBytesInPage) {
+                return;
+            }
+        }
+        throw missingBytes();
+    }
+
+    private static ParquetDecodingException missingBytes()
+    {
+        return new ParquetDecodingException("Corrupted Parquet file: page ends before its last value");
     }
 
     private void readGroupHeader()
