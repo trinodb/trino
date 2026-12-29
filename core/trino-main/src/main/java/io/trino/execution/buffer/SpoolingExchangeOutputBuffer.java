@@ -226,7 +226,11 @@ public class SpoolingExchangeOutputBuffer
         }
 
         ExchangeSink sink = exchangeSink;
-        checkState(sink != null, "exchangeSink is null");
+        if (sink == null) {
+            // abort or finish might have released the sink in the meantime
+            checkState(!stateMachine.getState().canAddPages(), "exchangeSink is null");
+            return;
+        }
         long dataSizeInBytes = 0;
         long addedPositions = 0;
         for (Slice page : pages) {

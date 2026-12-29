@@ -43,6 +43,8 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.LongSupplier;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
@@ -336,6 +338,48 @@ public class TestSpoolingExchangeOutputBuffer
         outputBuffer.enqueue(0, ImmutableList.of(createPage("page1")));
         assertThat(outputBuffer.getState()).isEqualTo(ABORTED);
         assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testAbortBetweenStateCheckAndSinkRead()
+    {
+        assertConcurrentCloseDuringEnqueue(OutputBuffer::abort, ABORTED);
+    }
+
+    @Test
+    public void testFinishBetweenStateCheckAndSinkRead()
+    {
+        assertConcurrentCloseDuringEnqueue(OutputBuffer::setNoMorePages, FINISHED);
+    }
+
+    private static void assertConcurrentCloseDuringEnqueue(Consumer<OutputBuffer> closeAction, BufferState expectedState)
+    {
+        TestingExchangeSink exchangeSink = new TestingExchangeSink();
+        AtomicReference<Runnable> onGetState = new AtomicReference<>();
+        OutputBufferStateMachine stateMachine = new OutputBufferStateMachine(new TaskId(new StageId(new QueryId("query"), 0), 0, 0), directExecutor())
+        {
+            @Override
+            public BufferState getState()
+            {
+                BufferState state = super.getState();
+                Runnable action = onGetState.getAndSet(null);
+                if (action != null) {
+                    action.run();
+                }
+                return state;
+            }
+        };
+        OutputBuffer outputBuffer = new SpoolingExchangeOutputBuffer(
+                stateMachine,
+                SpoolingOutputBuffers.createInitial(TestingExchangeSinkInstanceHandle.INSTANCE, 1),
+                exchangeSink,
+                Lazy.from(TestingLocalMemoryContext::new));
+
+        onGetState.set(() -> closeAction.accept(outputBuffer));
+        outputBuffer.enqueue(0, ImmutableList.of(createPage("page1")));
+
+        assertThat(outputBuffer.getState()).isEqualTo(expectedState);
+        assertThat(exchangeSink.getDataBuffer().isEmpty()).isTrue();
     }
 
     @Test
