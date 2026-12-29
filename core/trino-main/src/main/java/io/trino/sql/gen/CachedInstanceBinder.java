@@ -13,10 +13,14 @@
  */
 package io.trino.sql.gen;
 
+import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassDefinition;
 import io.airlift.classfile.CodeBlock;
 import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.IfStatement;
 import io.airlift.classfile.Variable;
+import io.trino.FullConnectorSession;
+import io.trino.connector.CatalogHandle;
 import io.trino.spi.connector.ConnectorSession;
 
 import java.lang.invoke.MethodHandle;
@@ -24,7 +28,11 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 import static com.google.common.base.Preconditions.checkState;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.CodeBlock.block;
 import static io.trino.util.CompilerUtils.accessibleType;
 import static java.lang.reflect.AccessFlag.FINAL;
 import static java.lang.reflect.AccessFlag.PRIVATE;
@@ -35,6 +43,7 @@ public final class CachedInstanceBinder
     private final ClassDefinition definition;
     private final Map<FieldDefinition, MethodHandle> initializers = new LinkedHashMap<>();
     private final Map<LambdaCacheKey, LambdaCacheFields> lambdaCaches = new LinkedHashMap<>();
+    private final Map<CatalogHandle, FieldDefinition> connectorSessionFields = new LinkedHashMap<>();
     private int nextId;
     private boolean frozen;
 
@@ -67,6 +76,35 @@ public final class CachedInstanceBinder
         });
     }
 
+    /**
+     * Returns an expression that loads the session bound to {@code catalogHandle} from a field. It is bound on first use,
+     * because the session is not available to every generated constructor, and again when a call passes another session.
+     */
+    public BytecodeExpression loadConnectorSession(Variable thisVariable, BytecodeExpression session, CatalogHandle catalogHandle, CodeBlock.Builder body, String name)
+    {
+        checkState(!frozen, "Connector session requested after constructor initialization was generated");
+        FieldDefinition field = connectorSessionFields.computeIfAbsent(
+                catalogHandle,
+                _ -> definition.field("__connectorSession" + connectorSessionFields.size(), BoundConnectorSession.class).access(PRIVATE).build());
+
+        Variable bound = body.declare(name, thisVariable.getField(field));
+        body.append(IfStatement.builder()
+                .condition(bound.isNull().or(bound.invoke("session", ConnectorSession.class).notEqual(session)))
+                .then(block(
+                        bound.set(newInstance(BoundConnectorSession.class, session, bindConnectorSession(catalogHandle, session))),
+                        thisVariable.setField(field, bound)))
+                .build());
+        return bound.invoke("boundSession", ConnectorSession.class);
+    }
+
+    /**
+     * Returns an expression that rebinds {@code session} to {@code catalogHandle}.
+     */
+    private static BytecodeExpression bindConnectorSession(CatalogHandle catalogHandle, BytecodeExpression session)
+    {
+        return invokeStatic(FullConnectorSession.class, "toConnectorSession", ConnectorSession.class, session, boundConstant(catalogHandle, CatalogHandle.class));
+    }
+
     public void generateInitializations(Variable thisVariable, CodeBlock.Builder body)
     {
         requireNonNull(thisVariable, "thisVariable is null");
@@ -79,4 +117,14 @@ public final class CachedInstanceBinder
     private record LambdaCacheKey(String methodName, Class<?> lambdaInterface) {}
 
     record LambdaCacheFields(FieldDefinition instanceField, FieldDefinition sessionField) {}
+
+    // The field holds the session with the session bound from it, so one read of the field sees a matching pair
+    public record BoundConnectorSession(ConnectorSession session, ConnectorSession boundSession)
+    {
+        public BoundConnectorSession
+        {
+            requireNonNull(session, "session is null");
+            requireNonNull(boundSession, "boundSession is null");
+        }
+    }
 }

@@ -18,6 +18,7 @@ import io.airlift.classfile.BytecodeExpression;
 import io.airlift.classfile.ClassDefinition;
 import io.airlift.classfile.CodeBlock;
 import io.airlift.classfile.Variable;
+import io.trino.connector.CatalogHandle;
 import io.trino.metadata.FunctionManager;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.sql.gen.CachedInstanceBinder.LambdaCacheFields;
@@ -168,6 +169,12 @@ final class ExpressionGeneratorContext
     BytecodeExpression session()
     {
         return session;
+    }
+
+    // A connector function reads the session bound to its catalog, which is cached in a field of the generated class
+    BytecodeExpression connectorSession(CatalogHandle catalogHandle)
+    {
+        return cachedInstanceBinder.loadConnectorSession(thisVariable, session, catalogHandle, block, uniqueName("connectorSession"));
     }
 
     ClassDefinition classDefinition()

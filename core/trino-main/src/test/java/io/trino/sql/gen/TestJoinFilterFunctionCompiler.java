@@ -18,6 +18,8 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingCatalogFunction;
+import io.trino.metadata.TestingCatalogFunction.BindingCountingSession;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.join.JoinFilterFunction;
 import io.trino.spi.Page;
@@ -36,6 +38,7 @@ import io.trino.spi.type.StandardTypes;
 import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.ir.Array;
 import io.trino.sql.ir.Bind;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -127,6 +130,42 @@ public class TestJoinFilterFunctionCompiler
             leaves = parents;
         }
         return leaves.getFirst();
+    }
+
+    @Test
+    public void testCatalogFunctionReadsItsOwnCatalogSessionProperty()
+    {
+        TestingFunctionResolution functionResolution = TestingCatalogFunction.functionResolution();
+        // left.col < multiply(right.col)
+        Expression filter = comparison(
+                LESS_THAN,
+                new Reference(BIGINT, "left_col"),
+                new Call(TestingCatalogFunction.MULTIPLY, ImmutableList.of(new Reference(BIGINT, "right_col"))));
+
+        JoinFilterFunctionFactory factory = new JoinFilterFunctionCompiler(
+                functionResolution.getPlannerContext().getFunctionManager(),
+                functionResolution.getMetadata(),
+                functionResolution.getPlannerContext().getTypeManager())
+                .compileJoinFilterFunction(
+                        filter,
+                        ImmutableMap.of(new Symbol(BIGINT, "left_col"), 0, new Symbol(BIGINT, "right_col"), 1),
+                        1,
+                        SQL_STANDARD);
+
+        Page leftPage = page(5L, 10L);
+        Page rightPage = page(3L, 3L);
+        BindingCountingSession session = new BindingCountingSession(TestingCatalogFunction.session());
+        JoinFilterFunction filterFunction = factory.create(
+                session,
+                new LongArrayList(new long[] {0, 1}),
+                ImmutableList.of(leftPage));
+
+        // 5 < 3 * 3
+        assertThat(filterFunction.filter(0, 0, rightPage)).isTrue();
+        // 10 < 3 * 3
+        assertThat(filterFunction.filter(1, 1, rightPage)).isFalse();
+        // the session is bound once for the filter function
+        assertThat(session.getBindings()).isEqualTo(1);
     }
 
     @Test

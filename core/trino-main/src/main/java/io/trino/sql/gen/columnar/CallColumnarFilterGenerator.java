@@ -34,6 +34,7 @@ import io.trino.spi.function.InvocationConvention.InvocationReturnConvention;
 import io.trino.spi.function.ScalarFunctionImplementation;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.Type;
+import io.trino.sql.gen.CachedInstanceBinder;
 import io.trino.sql.gen.ClassTemplateCache;
 import io.trino.sql.gen.ClassTemplateCache.Bindings;
 import io.trino.sql.gen.RegulatorExpressionCompiler;
@@ -66,6 +67,8 @@ import static io.airlift.classfile.CodeBlock.block;
 import static io.airlift.classfile.CodeBlock.blockBuilder;
 import static io.airlift.classfile.DescriptorUtils.classDesc;
 import static io.airlift.classfile.Parameter.arg;
+import static io.trino.metadata.FunctionManager.FunctionSource.CONNECTOR;
+import static io.trino.metadata.FunctionManager.sourceOf;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.OperatorNameUtil.isOperatorName;
 import static io.trino.metadata.OperatorNameUtil.unmangleOperator;
@@ -176,11 +179,13 @@ public class CallColumnarFilterGenerator
             cachedInstanceField = instanceFactory.map(factory -> classDefinition.field("__cachedInstance", accessibleType(factory.type().returnType()))
                     .access(PRIVATE, FINAL)
                     .build());
+            CachedInstanceBinder cachedInstanceBinder = new CachedInstanceBinder(classDefinition);
             evaluator = (context, row, result) -> generateFunctionCall(
                     filterArguments,
                     methodHandle,
                     call.convention(),
                     cachedInstanceField,
+                    cachedInstanceBinder,
                     context,
                     row,
                     result);
@@ -265,6 +270,7 @@ public class CallColumnarFilterGenerator
             MethodHandle methodHandle,
             InvocationConvention convention,
             Optional<FieldDefinition> cachedInstanceField,
+            CachedInstanceBinder cachedInstanceBinder,
             RowContext<Map<Integer, Variable>> context,
             RowAccess row,
             Variable result)
@@ -283,7 +289,7 @@ public class CallColumnarFilterGenerator
                 instanceIsBound = true;
             }
             else if (parameterType == ConnectorSession.class) {
-                invocationArguments.add(context.session());
+                invocationArguments.add(functionSession(cachedInstanceBinder, context, block));
             }
         }
         for (int i = 0; i < filterArguments.size(); i++) {
@@ -313,6 +319,15 @@ public class CallColumnarFilterGenerator
         }
         block.append(result.set(negated ? callResult.not() : callResult));
         return block.build();
+    }
+
+    // A connector function reads the session bound to its catalog, which is cached in a field of the filter
+    private BytecodeExpression functionSession(CachedInstanceBinder cachedInstanceBinder, RowContext<?> context, CodeBlock.Builder block)
+    {
+        if (sourceOf(function) == CONNECTOR) {
+            return cachedInstanceBinder.loadConnectorSession(context.thisVariable(), context.session(), function.catalogHandle(), block, "connectorSession");
+        }
+        return context.session();
     }
 
     private BytecodeExpression argumentValue(int index, List<Expression> filterArguments, Map<Integer, Variable> constants, RowAccess row)
