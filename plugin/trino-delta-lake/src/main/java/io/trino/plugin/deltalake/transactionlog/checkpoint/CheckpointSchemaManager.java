@@ -23,6 +23,7 @@ import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
+import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
@@ -39,6 +40,7 @@ import static io.trino.plugin.hive.util.HiveTypeUtil.getTypeDescriptor;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Objects.requireNonNull;
@@ -155,9 +157,12 @@ public class CheckpointSchemaManager
             if (!partitionColumns.isEmpty()) {
                 List<RowType.Field> partitionValuesParsed = partitionColumns.stream()
                         .map(column -> {
-                            // converting through a Hive type would turn this into timestamp(3) without a time zone
+                            // converting through a Hive type would turn either timestamp type into timestamp(3) without a time zone
                             if (column.type() instanceof TimestampWithTimeZoneType) {
                                 return RowType.field(column.basePhysicalColumnName(), TIMESTAMP_TZ_MICROS);
+                            }
+                            if (column.type() instanceof TimestampType) {
+                                return RowType.field(column.basePhysicalColumnName(), TIMESTAMP_MICROS);
                             }
                             return RowType.field(column.basePhysicalColumnName(), typeManager.getType(getTypeDescriptor(DeltaHiveTypeTranslator.toHiveType(column.type()))));
                         })

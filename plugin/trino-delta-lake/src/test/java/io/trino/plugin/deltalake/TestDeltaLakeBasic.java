@@ -543,6 +543,32 @@ public class TestDeltaLakeBasic
     }
 
     /**
+     * @see trino484.timestamp_ntz_partitioned
+     */
+    @Test
+    public void testReadTimestampPartitionCheckpointWrittenByLegacyTrino()
+            throws Exception
+    {
+        String tableName = "test_legacy_ntz_millis_partitioned_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("trino484/timestamp_ntz_partitioned").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        // Version 2 is a legacy checkpoint whose partitionValues_parsed struct holds the partition values truncated to milliseconds
+        assertThat(query("SELECT id, part FROM " + tableName))
+                .matches("VALUES (1, TIMESTAMP '2024-01-01 00:00:00.123456'), (2, TIMESTAMP '2024-01-01 00:00:00.123999')");
+        assertThat(query("SELECT id FROM " + tableName + " WHERE part = TIMESTAMP '2024-01-01 00:00:00.123456'"))
+                .matches("VALUES 1");
+        assertThat(query("SELECT id FROM " + tableName + " WHERE part > TIMESTAMP '2024-01-01 00:00:00.123500'"))
+                .matches("VALUES 2");
+        // A low bound within the first millisecond of the timestamp range floors to the type minimum
+        assertThat(query("SELECT id FROM " + tableName + " WHERE part >= TIMESTAMP '-290308-12-21 19:59:05.224500'"))
+                .matches("VALUES 1, 2");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    /**
      * @see databricks192.timestamp_tz_partition
      */
     @Test
@@ -1445,9 +1471,9 @@ public class TestDeltaLakeBasic
                     ImmutableList.of(new SqlDate((int) LocalDate.of(1970, 1, 1).toEpochDay()), new SqlDate((int) LocalDate.of(9999, 12, 31).toEpochDay())));
             testPartitionValuesParsedCheckpoint(
                     mode,
-                    "timestamp",
-                    ImmutableList.of("TIMESTAMP '1970-01-01 00:00:00'", "TIMESTAMP '1970-01-02 00:00:00'"),
-                    ImmutableList.of(SqlTimestamp.newInstance(3, 0, 0), SqlTimestamp.newInstance(3, 86400000000L, 0)));
+                    "timestamp(6)",
+                    ImmutableList.of("TIMESTAMP '1969-12-31 23:59:59.999500'", "TIMESTAMP '2024-01-01 00:00:00.123456'"),
+                    ImmutableList.of(SqlTimestamp.newInstance(6, -500L, 0), SqlTimestamp.newInstance(6, 1704067200123456L, 0)));
             testPartitionValuesParsedCheckpoint(
                     mode,
                     "timestamp with time zone",
@@ -1469,6 +1495,8 @@ public class TestDeltaLakeBasic
             for (String inputValue : inputValues) {
                 assertUpdate("INSERT INTO " + table.getName() + " VALUES (" + inputValues.indexOf(inputValue) + ", " + inputValue + ")", 1);
             }
+            // Read the table state from the checkpoint, so the partition predicate is pushed down into it
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "')");
             assertQuery("SELECT x FROM " + table.getName() + " WHERE part = " + inputValues.getFirst(), "VALUES 0");
 
             Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
