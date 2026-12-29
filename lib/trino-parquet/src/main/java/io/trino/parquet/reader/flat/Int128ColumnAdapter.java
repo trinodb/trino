@@ -75,7 +75,8 @@ public class Int128ColumnAdapter
         for (int i = 0; i < length; i++) {
             destination[(destinationIndex + i) * 2] = source[sourceIndex * 2];
             destination[((destinationIndex + i) * 2) + 1] = source[(sourceIndex * 2) + 1];
-            sourceIndex += (int) (validBits >>> i) & 1;
+            sourceIndex += (int) (validBits & 1);
+            validBits >>>= 1;
         }
     }
 
