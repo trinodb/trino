@@ -108,6 +108,7 @@ import org.junit.jupiter.api.Timeout;
 
 import java.io.EOFException;
 import java.net.ConnectException;
+import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -118,13 +119,16 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.Scopes.SINGLETON;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.json.JsonBinder.jsonBinder;
 import static io.airlift.json.JsonCodecBinder.jsonCodecBinder;
 import static io.airlift.tracing.Tracing.noopTracer;
@@ -134,8 +138,12 @@ import static io.trino.SystemSessionProperties.REMOTE_TASK_GUARANTEED_SPLITS_PER
 import static io.trino.SystemSessionProperties.REMOTE_TASK_MAX_REQUEST_SIZE;
 import static io.trino.SystemSessionProperties.REMOTE_TASK_REQUEST_SIZE_HEADROOM;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
+import static io.trino.execution.TaskState.ABORTED;
+import static io.trino.execution.TaskState.ABORTING;
 import static io.trino.execution.TaskState.CANCELED;
+import static io.trino.execution.TaskState.CANCELING;
 import static io.trino.execution.TaskState.FAILED;
+import static io.trino.execution.TaskState.FINISHED;
 import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.BROADCAST;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
@@ -156,6 +164,7 @@ import static java.lang.Integer.MAX_VALUE;
 import static java.lang.Math.min;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -287,6 +296,45 @@ public class TestHttpRemoteTask
 
     @Test
     @Timeout(30)
+    public void testCancelRedirectToRestartedNodeKeepsResumedPollsInStep()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.STUCK_TERMINATING);
+        testingTaskResource.restartNode();
+        testingTaskResource.setConnectFailures(MAX_VALUE);
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(TASK_MANAGER_CONFIG.getStatusRefreshMaxWait())
+                .setInfoUpdateInterval(new Duration(50, MILLISECONDS))
+                .setTaskTerminationTimeout(new Duration(10, SECONDS));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), taskManagerConfig);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            remoteTask.start();
+            poll(() -> testingTaskResource.getConnectFailures() < MAX_VALUE);
+
+            // DELETE redirects to the restarted node instance and returns CANCELING; resumed status and info polls must use the new instance id
+            remoteTask.cancel();
+            poll(() -> remoteTask.getTaskStatus().state() == CANCELING);
+            assertThat(remoteTask.getNodeInstanceId()).isEqualTo(RESTARTED_NODE_INSTANCE_ID);
+            poll(() -> testingTaskResource.getStatusRequestCounter() >= 1);
+            poll(() -> testingTaskResource.getTaskInfoFetchCounter() >= 1);
+
+            testingTaskResource.setTaskState(CANCELED);
+            poll(() -> remoteTask.getTaskStatus().state() == CANCELED);
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state() == CANCELED);
+            assertThat(remoteTask.getTaskStatus().failures()).isEmpty();
+            waitUntilIdle(lastActivityNanos);
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
     public void testRejectedExecutionWhenVersionIsHigh()
             throws Exception
     {
@@ -395,6 +443,265 @@ public class TestHttpRemoteTask
         assertThat(remoteTask.getTaskInfo().taskStatus().state()).isEqualTo(FAILED);
 
         httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testCancelPausesPollsUntilCancelingThenResumesAndCompletes()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.STUCK_TERMINATING);
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(TASK_MANAGER_CONFIG.getStatusRefreshMaxWait())
+                .setInfoUpdateInterval(new Duration(50, MILLISECONDS))
+                .setTaskTerminationTimeout(new Duration(10, SECONDS));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), taskManagerConfig);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            remoteTask.start();
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+            poll(() -> testingTaskResource.getStatusRequestCounter() >= 1);
+
+            // Delay the cancel DELETE briefly to verify polls stay paused until the worker acknowledges CANCELING
+            testingTaskResource.setDeleteFailures(MAX_VALUE);
+            remoteTask.cancel();
+            poll(() -> !testingTaskResource.getAttemptedDeleteAborts().isEmpty());
+            long pausedStatusRequests = testingTaskResource.getStatusRequestCounter();
+            long pausedInfoRequests = testingTaskResource.getTaskInfoFetchCounter();
+            Thread.sleep(120);
+            assertThat(testingTaskResource.getStatusRequestCounter()).isEqualTo(pausedStatusRequests);
+            assertThat(testingTaskResource.getTaskInfoFetchCounter()).isEqualTo(pausedInfoRequests);
+
+            // Once the worker acknowledges CANCELING, status and info polling resume until termination finishes as CANCELED
+            testingTaskResource.setDeleteFailures(0);
+            poll(() -> remoteTask.getTaskStatus().state() == CANCELING);
+            poll(() -> testingTaskResource.getStatusRequestCounter() > pausedStatusRequests);
+            poll(() -> testingTaskResource.getTaskInfoFetchCounter() > pausedInfoRequests);
+
+            testingTaskResource.setTaskState(CANCELED);
+            poll(() -> remoteTask.getTaskStatus().state() == CANCELED);
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state() == CANCELED);
+
+            waitUntilIdle(lastActivityNanos);
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testStartAfterTermination()
+            throws Exception
+    {
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(TASK_MANAGER_CONFIG.getStatusRefreshMaxWait())
+                .setInfoUpdateInterval(new Duration(50, MILLISECONDS))
+                .setTaskTerminationTimeout(new Duration(10, SECONDS));
+
+        // 1. cancel() before start(): worker returns CANCELING, and start() skips task-creation POST and starts status/info polling
+        AtomicLong cancelActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource cancelResource = new TestingTaskResource(cancelActivityNanos, FailureScenario.STUCK_TERMINATING);
+        HttpRemoteTaskFactory cancelFactory = createHttpRemoteTaskFactory(cancelResource, createDynamicFilterService(), new QueryManagerConfig(), taskManagerConfig);
+        try {
+            RemoteTask remoteTask = createRemoteTask(cancelFactory, ImmutableSet.of());
+            cancelResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+            remoteTask.cancel();
+            poll(() -> remoteTask.getTaskStatus().state() == CANCELING);
+            assertThat(cancelResource.getCreateOrUpdateCounter()).isZero();
+            assertThat(cancelResource.getStatusRequestCounter()).isZero();
+            assertThat(cancelResource.getTaskInfoFetchCounter()).isZero();
+
+            remoteTask.start();
+            poll(() -> cancelResource.getStatusRequestCounter() >= 1);
+            poll(() -> cancelResource.getTaskInfoFetchCounter() >= 1);
+            assertThat(cancelResource.getCreateOrUpdateCounter()).isZero();
+
+            cancelResource.setTaskState(CANCELED);
+            poll(() -> remoteTask.getTaskStatus().state() == CANCELED);
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state() == CANCELED);
+            waitUntilIdle(cancelActivityNanos);
+        }
+        finally {
+            cancelFactory.stop();
+        }
+
+        // 2. failLocallyImmediately() before start(): worker returns ABORTING on cleanup, and start() starts TaskInfoFetcher until final info arrives
+        AtomicLong failActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource failResource = new TestingTaskResource(failActivityNanos, FailureScenario.STUCK_TERMINATING);
+        HttpRemoteTaskFactory failFactory = createHttpRemoteTaskFactory(failResource, createDynamicFilterService(), new QueryManagerConfig(), taskManagerConfig);
+        try {
+            RemoteTask remoteTask = createRemoteTask(failFactory, ImmutableSet.of());
+            failResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+
+            remoteTask.failLocallyImmediately(new RuntimeException("failed before start"));
+            poll(() -> failResource.getTaskState() == ABORTING);
+            assertThat(remoteTask.getTaskStatus().state()).isEqualTo(FAILED);
+            assertThat(remoteTask.getTaskInfo().taskStatus().state().isDone()).isFalse();
+            assertThat(failResource.getCreateOrUpdateCounter()).isZero();
+            assertThat(failResource.getTaskInfoFetchCounter()).isZero();
+
+            remoteTask.start();
+            poll(() -> failResource.getTaskInfoFetchCounter() >= 1);
+            assertThat(failResource.getCreateOrUpdateCounter()).isZero();
+
+            failResource.setTaskState(ABORTED);
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state() == FAILED);
+            waitUntilIdle(failActivityNanos);
+        }
+        finally {
+            failFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testCancelWhenDeleteTimesOutStopsPollsAndRetriesCleanup()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(new Duration(5, SECONDS))
+                .setInfoUpdateInterval(new Duration(100, MILLISECONDS))
+                .setTaskTerminationTimeout(new Duration(500, MILLISECONDS));
+        QueryManagerConfig queryManagerConfig = new QueryManagerConfig()
+                .setRemoteTaskMaxErrorDuration(new Duration(10, SECONDS));
+        RemoteTaskStats remoteTaskStats = new RemoteTaskStats();
+        ExecutorService httpClientExecutor = newCachedThreadPool(daemonThreadsNamed("test-http-remote-task-%s"));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(
+                testingTaskResource,
+                createDynamicFilterService(),
+                queryManagerConfig,
+                taskManagerConfig,
+                remoteTaskStats,
+                Optional.of(httpClientExecutor));
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            remoteTask.start();
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+            // Wait until GET /status is actively parked on the worker so cancel() cancels an in-flight request
+            poll(() -> testingTaskResource.getInFlightStatusRequests() == 1);
+
+            long failuresBeforeCancel = remoteTaskStats.getRequestFailure();
+            testingTaskResource.setDeleteFailures(MAX_VALUE);
+            remoteTask.cancel();
+
+            // In-flight GET /status is cancelled without counting as a request failure, and initial DELETE uses abort=false
+            poll(() -> testingTaskResource.getInFlightStatusRequests() == 0);
+            poll(() -> !testingTaskResource.getAttemptedDeleteAborts().isEmpty());
+            assertThat(remoteTaskStats.getRequestFailure()).isEqualTo(failuresBeforeCancel);
+            assertThat(testingTaskResource.getAttemptedDeleteAborts()).containsOnly(false);
+
+            long statusRequestsAfterCancel = testingTaskResource.getStatusRequestCounter();
+            long infoFetchesAfterCancel = testingTaskResource.getTaskInfoFetchCounter();
+
+            // Termination timeout starts on cancel() without waiting for worker acknowledgement, finalizing both status and info
+            poll(() -> remoteTask.getTaskStatus().state().isDone());
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state().isDone());
+            assertThat(remoteTask.getTaskStatus().state()).isEqualTo(FAILED);
+            assertThat(remoteTask.getTaskInfo().taskStatus().state()).isEqualTo(FAILED);
+            ExecutionFailureInfo failure = remoteTask.getTaskStatus().failures().getFirst();
+            assertThat(failure.errorCode()).isEqualTo(REMOTE_TASK_ERROR.toErrorCode());
+            assertThat(failure.message()).contains("failed to terminate after");
+
+            // Coordinator polls stayed paused while cancel was unacknowledged, so worker heartbeat was not refreshed
+            assertThat(testingTaskResource.getStatusRequestCounter()).isEqualTo(statusRequestsAfterCancel);
+            assertThat(testingTaskResource.getTaskInfoFetchCounter()).isEqualTo(infoFetchesAfterCancel);
+            assertThat(testingTaskResource.getDeletedNodeInstanceIds()).isEmpty();
+
+            // Final cleanup (DELETE?abort=true) supersedes the initial cancel loop and continues retrying after local FAILED finalization
+            poll(() -> testingTaskResource.getAttemptedDeleteAborts().contains(true));
+            testingTaskResource.setDeleteFailures(0);
+            poll(() -> !testingTaskResource.getDeletedNodeInstanceIds().isEmpty());
+            assertThat(testingTaskResource.getTaskState()).isEqualTo(ABORTED);
+
+            waitUntilIdle(lastActivityNanos);
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+            httpClientExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testFailLocallyImmediatelyKeepsTaskInfoPollingUntilFinalInfo()
+            throws Exception
+    {
+        // Regression guard ensuring the termination stop calls do not stop TaskInfoFetcher on the local-failure path
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.STUCK_TERMINATING);
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(TASK_MANAGER_CONFIG.getStatusRefreshMaxWait())
+                .setInfoUpdateInterval(new Duration(100, MILLISECONDS));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), taskManagerConfig);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            remoteTask.start();
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+
+            remoteTask.failLocallyImmediately(new RuntimeException("local failure"));
+            assertThat(remoteTask.getTaskStatus().state()).isEqualTo(FAILED);
+
+            // Cleanup DELETE returns ABORTING while worker drivers exit; TaskInfoFetcher must keep polling until final TaskInfo arrives
+            poll(() -> testingTaskResource.getTaskState() == ABORTING);
+            long infoFetchesWhenAborting = testingTaskResource.getTaskInfoFetchCounter();
+            poll(() -> testingTaskResource.getTaskInfoFetchCounter() > infoFetchesWhenAborting);
+            assertThat(remoteTask.getTaskInfo().taskStatus().state().isDone()).isFalse();
+
+            testingTaskResource.setTaskState(ABORTED);
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state().isDone());
+            assertThat(remoteTask.getTaskInfo().taskStatus().state()).isEqualTo(FAILED);
+
+            waitUntilIdle(lastActivityNanos);
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testFailLocallyImmediatelyForcesFinalTaskInfoOnTerminationTimeout()
+            throws Exception
+    {
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.STUCK_TERMINATING);
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setStatusRefreshMaxWait(TASK_MANAGER_CONFIG.getStatusRefreshMaxWait())
+                .setInfoUpdateInterval(new Duration(100, MILLISECONDS))
+                .setTaskTerminationTimeout(new Duration(500, MILLISECONDS));
+
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, createDynamicFilterService(), new QueryManagerConfig(), taskManagerConfig);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            remoteTask.start();
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+
+            remoteTask.failLocallyImmediately(new RuntimeException("local failure"));
+            assertThat(remoteTask.getTaskStatus().state()).isEqualTo(FAILED);
+            poll(() -> testingTaskResource.getTaskState() == ABORTING);
+
+            // Worker stays stuck in ABORTING; termination timer must bound the wait and force final TaskInfo
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state().isDone());
+            assertThat(remoteTask.getTaskInfo().taskStatus().state()).isEqualTo(FAILED);
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
     }
 
     @Test
@@ -581,6 +888,129 @@ public class TestHttpRemoteTask
         assertThat(testingTaskResource.getStatusFetchCounter()).isGreaterThanOrEqualTo(4L);
 
         httpRemoteTaskFactory.stop();
+    }
+
+    @Test
+    @Timeout(30)
+    public void testDynamicFiltersFetchedWhenTaskFinishes()
+            throws Exception
+    {
+        // Regression guard ensuring cleanUpTask(FINISHED) and post-finish abort()/cancel() calls do not stop DynamicFiltersFetcher
+        DynamicFilterId filterId = new DynamicFilterId("df1");
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol symbol = symbolAllocator.newSymbol("DF_SYMBOL", BIGINT);
+        Reference df = symbol.toSymbolReference();
+        ColumnHandle handle = new TestingColumnHandle("column1");
+        QueryId queryId = new QueryId("test");
+
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, dynamicFilterService);
+        try {
+            RemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+            AtomicBoolean postFinishTerminationCalled = new AtomicBoolean();
+            // Simulate schedulers (such as FTE StagePartition.taskFinished or SqlStage.finish) calling abort/cancel once a build task finishes
+            remoteTask.addFinalTaskInfoListener(_ -> {
+                remoteTask.abort();
+                remoteTask.cancel();
+                postFinishTerminationCalled.set(true);
+            });
+
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            dynamicFilterService.registerQuery(
+                    queryId,
+                    TEST_SESSION,
+                    ImmutableSet.of(filterId),
+                    ImmutableSet.of(filterId),
+                    ImmutableSet.of());
+            dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
+            DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                    queryId,
+                    ImmutableList.of(new DynamicFilters.Descriptor(filterId, df)),
+                    ImmutableMap.of(symbol, handle));
+
+            CompletableFuture<?> blockedFuture = dynamicFilter.isBlocked();
+            remoteTask.start();
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+
+            // Reject GET /dynamicfilters until finalization and post-finish abort()/cancel() have executed
+            testingTaskResource.setDynamicFilterBlocked(() -> !postFinishTerminationCalled.get());
+            testingTaskResource.setDynamicFilterDomains(new VersionedDynamicFilterDomains(
+                    1L,
+                    ImmutableMap.of(filterId, Domain.singleValue(BIGINT, 42L))));
+            testingTaskResource.setTaskState(FINISHED);
+
+            blockedFuture.get();
+            assertThat(postFinishTerminationCalled.get()).isTrue();
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                    handle, Domain.singleValue(BIGINT, 42L))));
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state() == FINISHED);
+
+            waitUntilIdle(lastActivityNanos);
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testFailRemotelyRestartsDynamicFiltersFetcherWhenTaskAlreadyFinished()
+            throws Exception
+    {
+        DynamicFilterId filterId = new DynamicFilterId("df1");
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+        Symbol symbol = symbolAllocator.newSymbol("DF_SYMBOL", BIGINT);
+        Reference df = symbol.toSymbolReference();
+        ColumnHandle handle = new TestingColumnHandle("column1");
+        QueryId queryId = new QueryId("test");
+
+        AtomicLong lastActivityNanos = new AtomicLong(System.nanoTime());
+        TestingTaskResource testingTaskResource = new TestingTaskResource(lastActivityNanos, FailureScenario.NO_FAILURE);
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        HttpRemoteTaskFactory httpRemoteTaskFactory = createHttpRemoteTaskFactory(testingTaskResource, dynamicFilterService);
+        try {
+            HttpRemoteTask remoteTask = createRemoteTask(httpRemoteTaskFactory, ImmutableSet.of());
+            testingTaskResource.setInitialTaskInfo(remoteTask.getTaskInfo());
+            dynamicFilterService.registerQuery(
+                    queryId,
+                    TEST_SESSION,
+                    ImmutableSet.of(filterId),
+                    ImmutableSet.of(filterId),
+                    ImmutableSet.of());
+            dynamicFilterService.stageCannotScheduleMoreTasks(new StageId(queryId, 1), 0, 1);
+            DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                    queryId,
+                    ImmutableList.of(new DynamicFilters.Descriptor(filterId, df)),
+                    ImmutableMap.of(symbol, handle));
+
+            CompletableFuture<?> blockedFuture = dynamicFilter.isBlocked();
+            remoteTask.start();
+            poll(() -> testingTaskResource.getCreateOrUpdateCounter() == 1);
+
+            // Hold /fail while failRemotely pauses DynamicFiltersFetcher on a task the coordinator still sees as non-done
+            testingTaskResource.setFailFailures(MAX_VALUE);
+            remoteTask.failRemotely(new RuntimeException("low memory killer"));
+            assertThat(remoteTask.getDynamicFiltersFetcher().isRunning()).isFalse();
+
+            // Worker finishes with a new dynamic filter domain before /fail lands, so /fail returns FINISHED
+            testingTaskResource.setDynamicFilterDomains(new VersionedDynamicFilterDomains(
+                    1L,
+                    ImmutableMap.of(filterId, Domain.singleValue(BIGINT, 42L))));
+            testingTaskResource.setTaskState(FINISHED);
+            testingTaskResource.setFailFailures(0);
+
+            blockedFuture.get();
+            assertThat(dynamicFilter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                    handle, Domain.singleValue(BIGINT, 42L))));
+            poll(() -> remoteTask.getTaskInfo().taskStatus().state() == FINISHED);
+
+            waitUntilIdle(lastActivityNanos);
+        }
+        finally {
+            httpRemoteTaskFactory.stop();
+        }
     }
 
     @Test
@@ -857,6 +1287,23 @@ public class TestHttpRemoteTask
             QueryManagerConfig config,
             TaskManagerConfig taskManagerConfig)
     {
+        return createHttpRemoteTaskFactory(
+                testingTaskResource,
+                dynamicFilterService,
+                config,
+                taskManagerConfig,
+                new RemoteTaskStats(),
+                Optional.empty());
+    }
+
+    private static HttpRemoteTaskFactory createHttpRemoteTaskFactory(
+            TestingTaskResource testingTaskResource,
+            DynamicFilterService dynamicFilterService,
+            QueryManagerConfig config,
+            TaskManagerConfig taskManagerConfig,
+            RemoteTaskStats remoteTaskStats,
+            Optional<ExecutorService> httpClientExecutor)
+    {
         Bootstrap app = new Bootstrap(
                 new JsonModule(),
                 new HandleJsonModule(),
@@ -900,16 +1347,29 @@ public class TestHttpRemoteTask
                     {
                         JaxrsTestingHttpProcessor jaxrsTestingHttpProcessor = new JaxrsTestingHttpProcessor(URI.create("http://fake.invalid/"), testingTaskResource, jsonMapper)
                                 .setTrace(TRACE_HTTP);
-                        TestingHttpClient testingHttpClient = new TestingHttpClient(request -> {
-                            if (request.getMethod().equals("POST") && testingTaskResource.takeConnectFailure()) {
+                        TestingHttpClient.Processor processor = request -> {
+                            boolean isFailRequest = request.getMethod().equals("POST") && request.getUri().getPath().endsWith("/fail");
+                            if (request.getMethod().equals("POST") && !isFailRequest && testingTaskResource.takeConnectFailure()) {
                                 throw new ConnectException("Connection refused");
                             }
+                            if (isFailRequest && testingTaskResource.takeFailFailure()) {
+                                throw new SocketTimeoutException("Fail timed out");
+                            }
+                            if (request.getMethod().equals("DELETE")) {
+                                testingTaskResource.recordAttemptedDelete(request.getUri());
+                                if (testingTaskResource.takeDeleteFailure()) {
+                                    throw new SocketTimeoutException("Delete timed out");
+                                }
+                            }
                             var response = jaxrsTestingHttpProcessor.handle(request);
-                            if (request.getMethod().equals("POST") && testingTaskResource.takeTaskUpdateResponseLost()) {
+                            if (request.getMethod().equals("POST") && !isFailRequest && testingTaskResource.takeTaskUpdateResponseLost()) {
                                 throw new EOFException("Connection closed before the response was received");
                             }
                             return response;
-                        });
+                        };
+                        TestingHttpClient testingHttpClient = httpClientExecutor
+                                .map(executor -> new TestingHttpClient(processor, executor))
+                                .orElseGet(() -> new TestingHttpClient(processor));
                         testingTaskResource.setHttpClient(testingHttpClient);
                         return new HttpRemoteTaskFactory(
                                 config,
@@ -922,7 +1382,7 @@ public class TestHttpRemoteTask
                                 taskUpdateRequestCodec,
                                 failTaskRequestCodec,
                                 noopTracer(),
-                                new RemoteTaskStats(),
+                                remoteTaskStats,
                                 dynamicFilterService);
                     }
                 });
@@ -994,6 +1454,7 @@ public class TestHttpRemoteTask
         private Optional<VersionedDynamicFilterDomains> dynamicFilterDomains = Optional.empty();
         private Optional<Exception> dynamicFilterFailure = Optional.empty();
         private OptionalInt dynamicFilterFailureCount = OptionalInt.empty();
+        private BooleanSupplier dynamicFilterBlocked = () -> false;
         private long version;
         private TaskState taskState;
         private long taskInstanceId = INITIAL_TASK_INSTANCE_ID;
@@ -1002,10 +1463,15 @@ public class TestHttpRemoteTask
         private boolean nodeRestarted;
         private boolean taskUpdateResponseLost;
         private int connectFailures;
+        private int deleteFailures;
+        private int failFailures;
         private boolean planReceived;
         private final List<String> deletedNodeInstanceIds = new ArrayList<>();
+        private final List<Boolean> attemptedDeleteAborts = new ArrayList<>();
 
         private long statusFetchCounter;
+        private long statusRequestCounter;
+        private int inFlightStatusRequests;
         private long taskInfoFetchCounter;
         private long createOrUpdateCounter;
         private long dynamicFiltersFetchCounter;
@@ -1097,6 +1563,53 @@ public class TestHttpRemoteTask
             return true;
         }
 
+        public synchronized void setDeleteFailures(int deleteFailures)
+        {
+            this.deleteFailures = deleteFailures;
+        }
+
+        public synchronized boolean takeDeleteFailure()
+        {
+            if (deleteFailures == 0) {
+                return false;
+            }
+            deleteFailures--;
+            lastActivityNanos.set(System.nanoTime());
+            return true;
+        }
+
+        public synchronized void recordAttemptedDelete(URI uri)
+        {
+            String query = uri.getQuery();
+            boolean abort = query == null || !query.contains("abort=false");
+            attemptedDeleteAborts.add(abort);
+        }
+
+        public synchronized List<Boolean> getAttemptedDeleteAborts()
+        {
+            return ImmutableList.copyOf(attemptedDeleteAborts);
+        }
+
+        public synchronized void setFailFailures(int failFailures)
+        {
+            this.failFailures = failFailures;
+        }
+
+        public synchronized boolean takeFailFailure()
+        {
+            if (failFailures == 0) {
+                return false;
+            }
+            failFailures--;
+            lastActivityNanos.set(System.nanoTime());
+            return true;
+        }
+
+        public synchronized TaskState getTaskState()
+        {
+            return taskState;
+        }
+
         public synchronized boolean isPlanReceived()
         {
             return planReceived;
@@ -1135,9 +1648,16 @@ public class TestHttpRemoteTask
                 throws InterruptedException
         {
             checkNodeInstance(expectedNodeInstanceId);
+            statusRequestCounter++;
             lastActivityNanos.set(System.nanoTime());
 
-            wait(maxWait.roundTo(MILLISECONDS));
+            inFlightStatusRequests++;
+            try {
+                wait(maxWait.roundTo(MILLISECONDS));
+            }
+            finally {
+                inFlightStatusRequests--;
+            }
             return buildTaskStatus();
         }
 
@@ -1160,6 +1680,10 @@ public class TestHttpRemoteTask
                             .map(VersionedDynamicFilterDomains::getVersion)
                             .orElse(-1L)));
 
+            if (dynamicFilterBlocked.getAsBoolean()) {
+                throw new SocketTimeoutException("Dynamic filter response not ready");
+            }
+
             if (dynamicFilterFailureCount.orElse(0) > 0) {
                 dynamicFilterFailureCount = OptionalInt.of(dynamicFilterFailureCount.orElseThrow() - 1);
                 throw dynamicFilterFailure.orElseThrow();
@@ -1181,13 +1705,35 @@ public class TestHttpRemoteTask
             deletedNodeInstanceIds.add(expectedNodeInstanceId);
             lastActivityNanos.set(System.nanoTime());
 
-            if (failureScenario == FailureScenario.STUCK_TERMINATING) {
+            if (failureScenario == FailureScenario.STUCK_TERMINATING && !taskState.isDone()) {
                 // the worker accepts the request (a new status version), but never finishes terminating the task
-                taskState = abort ? TaskState.ABORTING : TaskState.CANCELING;
+                taskState = abort ? ABORTING : CANCELING;
                 version++;
             }
-            else {
-                taskState = abort ? TaskState.ABORTED : TaskState.CANCELED;
+            else if (!taskState.isDone()) {
+                taskState = abort ? ABORTED : CANCELED;
+            }
+            return buildTaskInfo();
+        }
+
+        @POST
+        @Path("{taskId}/fail")
+        @Consumes(MediaType.APPLICATION_JSON)
+        @Produces(MediaType.APPLICATION_JSON)
+        public synchronized TaskInfo failTask(
+                @PathParam("taskId") TaskId taskId,
+                FailTaskRequest failTaskRequest,
+                @HeaderParam(TRINO_NODE_INSTANCE_ID) String expectedNodeInstanceId)
+        {
+            checkNodeInstance(expectedNodeInstanceId);
+            lastActivityNanos.set(System.nanoTime());
+
+            if (failureScenario == FailureScenario.STUCK_TERMINATING && !taskState.isDone()) {
+                taskState = TaskState.FAILING;
+                version++;
+            }
+            else if (!taskState.isDone()) {
+                taskState = FAILED;
             }
             return buildTaskInfo();
         }
@@ -1228,6 +1774,18 @@ public class TestHttpRemoteTask
             this.dynamicFilterDomains = Optional.of(dynamicFilterDomains);
         }
 
+        public synchronized void setDynamicFilterBlocked(BooleanSupplier dynamicFilterBlocked)
+        {
+            this.dynamicFilterBlocked = requireNonNull(dynamicFilterBlocked, "dynamicFilterBlocked is null");
+        }
+
+        public synchronized void setTaskState(TaskState taskState)
+        {
+            this.taskState = requireNonNull(taskState, "taskState is null");
+            this.version++;
+            notifyAll();
+        }
+
         public synchronized void setDynamicFilterFailure(Exception exception, int failureCount)
         {
             this.dynamicFilterFailure = Optional.of(exception);
@@ -1242,6 +1800,16 @@ public class TestHttpRemoteTask
         public synchronized long getStatusFetchCounter()
         {
             return statusFetchCounter;
+        }
+
+        public synchronized long getStatusRequestCounter()
+        {
+            return statusRequestCounter;
+        }
+
+        public synchronized int getInFlightStatusRequests()
+        {
+            return inFlightStatusRequests;
         }
 
         public synchronized long getTaskInfoFetchCounter()

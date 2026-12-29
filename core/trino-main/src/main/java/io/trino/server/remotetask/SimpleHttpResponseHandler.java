@@ -19,6 +19,7 @@ import io.airlift.http.client.HttpStatus;
 import io.trino.spi.TrinoException;
 
 import java.net.URI;
+import java.util.concurrent.CancellationException;
 import java.util.function.Predicate;
 
 import static io.airlift.http.client.HttpStatus.PRECONDITION_FAILED;
@@ -101,7 +102,9 @@ public class SimpleHttpResponseHandler<T>
     @Override
     public void onFailure(Throwable t)
     {
-        stats.updateFailure();
+        if (!(t instanceof CancellationException)) {
+            stats.updateFailure();
+        }
         callback.failed(t);
     }
 }
