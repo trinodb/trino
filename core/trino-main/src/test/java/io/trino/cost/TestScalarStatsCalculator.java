@@ -548,6 +548,11 @@ public class TestScalarStatsCalculator
         // divisor range starting at +0.0
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, 0, 5)).lowValue(0.2).highValue(POSITIVE_INFINITY);
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(0, 10, 0, 5)).lowValue(0).highValue(POSITIVE_INFINITY); // 0 / 0 corner
+
+        // divisor range ending at zero, starting at -0.0, or only zero
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, -5, 0)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, -0.0, 5)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, 0, 0)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
     }
 
     @Test
