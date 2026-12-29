@@ -285,16 +285,17 @@ public abstract class AbstractTrinoCatalog
         catch (TableNotFoundException _) {
             // ignored
         }
+        // Operations given a location treat the table as new and never refresh it from the catalog
         IcebergTableOperations operations = tableOperationsProvider.createTableOperations(
                 this,
                 session,
                 schemaTableName.getSchemaName(),
                 schemaTableName.getTableName(),
                 owner,
-                Optional.of(location));
+                metadata.isPresent() ? Optional.empty() : Optional.of(location));
         TableMetadata newMetaData;
         if (metadata.isPresent()) {
-            operations.initializeFromMetadata(metadata.get());
+            operations.initializeForReplacement(metadata.get());
             newMetaData = operations.current()
                     // don't inherit table properties from earlier snapshots
                     .replaceProperties(properties)

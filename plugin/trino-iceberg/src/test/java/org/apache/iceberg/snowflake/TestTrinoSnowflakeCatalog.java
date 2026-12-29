@@ -258,6 +258,29 @@ public class TestTrinoSnowflakeCatalog
     // Overridden to assert correct method calls as the tested feature is not supported
     @Test
     @Override
+    public void testCreateOrReplaceTableAfterConcurrentCommit()
+    {
+        TrinoCatalog catalog = createTrinoCatalog(false);
+        String table = "tableName";
+        SchemaTableName schemaTableName = new SchemaTableName(SNOWFLAKE_TEST_SCHEMA, table);
+        Map<String, String> tableProperties = Map.of("test_key", "test_value");
+        String tableLocation = "some/location";
+        assertThatThrownBy(
+                () -> catalog.newCreateOrReplaceTableTransaction(
+                                SESSION,
+                                schemaTableName,
+                                new Schema(Types.NestedField.optional(1, "col1", Types.LongType.get())),
+                                PartitionSpec.unpartitioned(),
+                                SortOrder.unsorted(),
+                                tableLocation,
+                                tableProperties)
+                        .commitTransaction())
+                .hasMessageContaining("Snowflake managed Iceberg tables do not support modifications");
+    }
+
+    // Overridden to assert correct method calls as the tested feature is not supported
+    @Test
+    @Override
     public void testCreateWithSortTable()
     {
         TrinoCatalog catalog = createTrinoCatalog(false);

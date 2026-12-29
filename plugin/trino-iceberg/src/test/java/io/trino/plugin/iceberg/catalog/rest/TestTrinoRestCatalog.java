@@ -17,6 +17,7 @@ import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import io.airlift.log.Logger;
 import io.airlift.units.Duration;
 import io.trino.cache.EvictableCacheBuilder;
 import io.trino.metastore.TableInfo;
@@ -58,7 +59,9 @@ import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SortOrder;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.SupportsNamespaces;
@@ -126,6 +129,8 @@ import static org.assertj.core.api.InstanceOfAssertFactories.INTEGER;
 public class TestTrinoRestCatalog
         extends BaseTrinoCatalogTest
 {
+    private static final Logger LOG = Logger.get(TestTrinoRestCatalog.class);
+
     @Override
     protected TrinoCatalog createTrinoCatalog(boolean useUniqueTableLocations)
             throws IOException
@@ -297,6 +302,65 @@ public class TestTrinoRestCatalog
         }
         finally {
             catalog.dropNamespace(SESSION, namespace);
+        }
+    }
+
+    // Overridden because the REST server applies the replace to the table's current metadata and keeps its history
+    @Test
+    @Override
+    public void testCreateOrReplaceTableAfterConcurrentCommit()
+            throws Exception
+    {
+        TrinoCatalog catalog = createTrinoCatalog(false);
+        String namespace = "test_create_or_replace_table_after_concurrent_commit_" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName(namespace, "tableName");
+        catalog.createNamespace(SESSION, namespace, defaultNamespaceProperties(namespace), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+        try {
+            String tableLocation = arbitraryTableLocation(catalog, SESSION, schemaTableName);
+            catalog.newCreateTableTransaction(
+                            SESSION,
+                            schemaTableName,
+                            new Schema(Types.NestedField.optional(1, "col1", Types.LongType.get())),
+                            PartitionSpec.unpartitioned(),
+                            SortOrder.unsorted(),
+                            Optional.of(tableLocation),
+                            ImmutableMap.of())
+                    .commitTransaction();
+
+            Transaction replaceTransaction = catalog.newCreateOrReplaceTableTransaction(
+                    SESSION,
+                    schemaTableName,
+                    new Schema(Types.NestedField.optional(1, "col2", Types.StringType.get())),
+                    PartitionSpec.unpartitioned(),
+                    SortOrder.unsorted(),
+                    tableLocation,
+                    ImmutableMap.of());
+
+            // another writer commits to the table before the replace commits
+            Table concurrentTable = catalog.loadTable(SESSION, schemaTableName);
+            concurrentTable.newFastAppend().commit();
+            long appendedSnapshotId = concurrentTable.currentSnapshot().snapshotId();
+
+            replaceTransaction.commitTransaction();
+
+            Table icebergTable = catalog.loadTable(SESSION, schemaTableName);
+            icebergTable.refresh();
+            assertThat(icebergTable.schema().columns()).hasSize(1);
+            assertThat(icebergTable.schema().columns().get(0).name()).isEqualTo("col2");
+            assertThat(icebergTable.schema().columns().get(0).type()).isEqualTo(Types.StringType.get());
+            assertThat(icebergTable.snapshot(appendedSnapshotId)).isNotNull();
+            // the replacement adds no snapshot and the replaced table had none, so the main branch keeps the appended one
+            assertThat(icebergTable.currentSnapshot().snapshotId()).isEqualTo(appendedSnapshotId);
+
+            catalog.dropTable(SESSION, schemaTableName);
+        }
+        finally {
+            try {
+                catalog.dropNamespace(SESSION, namespace);
+            }
+            catch (Exception e) {
+                LOG.warn("Failed to clean up namespace: %s", namespace);
+            }
         }
     }
 

@@ -20,4 +20,10 @@ public interface IcebergTableOperations
         extends TableOperations
 {
     void initializeFromMetadata(TableMetadata tableMetadata);
+
+    /**
+     * Initializes operations that commit a replacement built from {@code tableMetadata}. The commit fails when the
+     * table was changed after {@code tableMetadata}, because the replacement would drop those changes.
+     */
+    void initializeForReplacement(TableMetadata tableMetadata);
 }

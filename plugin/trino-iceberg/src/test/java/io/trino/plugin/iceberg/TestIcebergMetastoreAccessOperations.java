@@ -109,7 +109,7 @@ public class TestIcebergMetastoreAccessOperations
                 ImmutableMultiset.<MetastoreMethod>builder()
                         .add(GET_DATABASE)
                         .add(REPLACE_TABLE)
-                        .add(GET_TABLE)
+                        .addCopies(GET_TABLE, 2)
                         .build());
     }
 
@@ -150,7 +150,7 @@ public class TestIcebergMetastoreAccessOperations
                 "CREATE OR REPLACE TABLE test_cortas AS SELECT 1 AS age",
                 ImmutableMultiset.<MetastoreMethod>builder()
                         .add(GET_DATABASE)
-                        .add(GET_TABLE)
+                        .addCopies(GET_TABLE, 2)
                         .add(REPLACE_TABLE)
                         .build());
     }
