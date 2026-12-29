@@ -233,7 +233,19 @@ public class FileSystemExchangeSource
     }
 
     @Override
-    public synchronized void close()
+    public void close()
+    {
+        SettableFuture<Void> blockedOnFilesToBeUnblocked;
+        synchronized (this) {
+            blockedOnFilesToBeUnblocked = blockedOnFiles;
+            closeInternal();
+        }
+        // wake the drivers waiting for more files, as no more data will be returned
+        blockedOnFilesToBeUnblocked.set(null);
+    }
+
+    @GuardedBy("this")
+    private void closeInternal()
     {
         // Make sure we will only close once
         if (!closed.compareAndSet(false, true)) {
@@ -309,7 +321,7 @@ public class FileSystemExchangeSource
                 if (activeReaders.isEmpty()) {
                     if (noMoreFiles) {
                         blockedOnFilesToBeUnblocked = blockedOnFiles;
-                        close();
+                        closeInternal();
                     }
                     else if (blockedOnFiles.isDone()) {
                         blockedOnFiles = SettableFuture.create();
