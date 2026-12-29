@@ -155,10 +155,11 @@ public final class NumberOperators
                     int dividendScale = Math.max(dividendValue.scale(), 0);
                     int divisorPrecision = divisorValue.precision() - Math.min(divisorValue.scale(), 0);
                     int resultScale = Math.max(dividendScale + divisorPrecision + 1, 6);
-                    // The result keeps at most the maximum precision, so do not compute digits beyond it
+                    // The result keeps at most the maximum precision, so do not compute digits beyond it. The quotient can have
+                    // one digit more than this minimum, and rounding it to the scale first would round it twice.
                     long minimumResultDigits = (long) dividendValue.precision() - dividendValue.scale() - divisorValue.precision() + divisorValue.scale() + resultScale;
                     try {
-                        if (minimumResultDigits > NumberType.currentMaxPrecision()) {
+                        if (minimumResultDigits >= NumberType.currentMaxPrecision()) {
                             yield toTrinoNumber(dividendValue.divide(divisorValue, new MathContext(NumberType.currentMaxPrecision(), RoundingMode.HALF_UP)));
                         }
                         yield toTrinoNumber(dividendValue.divide(divisorValue, resultScale, RoundingMode.HALF_UP));
