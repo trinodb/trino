@@ -588,6 +588,12 @@ public class TrinoGlueCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        return true;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName table)
     {
         if (viewCache.asMap().containsKey(table) || materializedViewCache.asMap().containsKey(table)) {

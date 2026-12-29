@@ -103,7 +103,8 @@ public class TestIcebergGetTableStatisticsOperations
     {
         return queryRunner.getSpans().stream()
                 .map(SpanData::getName)
-                .filter(name -> name.equals("Metadata.getTableStatistics"))
+                // statistics of the tables of a join are fetched concurrently, before the joins are reordered
+                .filter(name -> name.equals("Metadata.getTableStatistics") || name.equals("ConcurrentConnectorMetadata.getTableStatistics"))
                 .count();
     }
 }

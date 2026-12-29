@@ -278,6 +278,13 @@ public class TrinoSnowflakeCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        // Loading a table registers its file IO with the Snowflake catalog of the transaction without synchronization
+        return false;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
         TableMetadata metadata;
