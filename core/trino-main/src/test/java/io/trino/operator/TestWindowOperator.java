@@ -42,6 +42,8 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.function.RankingWindowFunction;
+import io.trino.spi.function.WindowFunction;
+import io.trino.spi.function.WindowFunctionSupplier;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.RowType;
@@ -49,6 +51,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillerFactory;
 import io.trino.sql.gen.OrderingCompiler;
+import io.trino.sql.gen.lambda.UnaryFunctionInterface;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.TestingTaskContext;
@@ -68,6 +71,7 @@ import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.function.IntFunction;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
@@ -1577,6 +1581,50 @@ public class TestWindowOperator
         assertThat(runDrivers(failingFunction, ImmutableList.of(rowPagesBuilder(BIGINT, BIGINT).row(1L, 1L).build())))
                 .containsKey("Index rows distribution")
                 .doesNotContainKey("Partition rows distribution");
+    }
+
+    @Test
+    public void testOperatorsDoNotShareLambdaProviders()
+            throws Exception
+    {
+        WindowFunctionSupplier rowNumber = new ReflectionWindowFunctionSupplier(0, RowNumberFunction.class);
+        List<Supplier<Object>> receivedProviders = new ArrayList<>();
+        WindowFunctionSupplier recordingSupplier = new WindowFunctionSupplier()
+        {
+            @Override
+            public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
+            {
+                receivedProviders.addAll(lambdaProviders);
+                return rowNumber.createWindowFunction(ignoreNulls, ImmutableList.of());
+            }
+
+            @Override
+            public List<Class<?>> getLambdaInterfaces()
+            {
+                return ImmutableList.of(UnaryFunctionInterface.class);
+            }
+        };
+        Supplier<Supplier<Object>> providerFactory = () -> {
+            Object lambda = new Object();
+            return () -> lambda;
+        };
+        WindowOperatorFactory operatorFactory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT),
+                Ints.asList(0),
+                ImmutableList.of(window(recordingSupplier, BIGINT, UNBOUNDED_FRAME, false, ImmutableList.of(providerFactory))),
+                Ints.asList(),
+                Ints.asList(),
+                ImmutableList.of(),
+                new DummySpillerFactory(),
+                false,
+                true);
+
+        try (Operator _ = operatorFactory.createOperator(createDriverContext());
+                Operator _ = operatorFactory.createOperator(createDriverContext())) {
+            assertThat(receivedProviders)
+                    .hasSize(2)
+                    .doesNotHaveDuplicates();
+        }
     }
 
     private static void assertDistribution(Metric<?> metric, long count, double min, double max)

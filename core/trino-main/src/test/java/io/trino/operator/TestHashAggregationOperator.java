@@ -56,11 +56,13 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.Spiller;
 import io.trino.spiller.SpillerFactory;
+import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.MaterializedResult;
@@ -82,6 +84,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
@@ -519,6 +522,45 @@ public class TestHashAggregationOperator
         assertThat(pages).hasSizeGreaterThan(1);
         assertPagesEqualIgnoreOrder(driverContext, pages, expectedBuilder.build());
         assertThat(spillerFactory.getSpillsCount()).isZero();
+    }
+
+    @Test
+    public void testOperatorsDoNotShareLambdaProviders()
+    {
+        FunctionType sumType = new FunctionType(ImmutableList.of(BIGINT, BIGINT), BIGINT);
+        TestingAggregationFunction reduceAgg = FUNCTION_RESOLUTION.getAggregateFunction("reduce_agg", fromTypes(BIGINT, BIGINT, sumType, sumType));
+        BinaryFunctionInterface sum = (left, right) -> (long) left + (long) right;
+        List<Supplier<Object>> usedProviders = new ArrayList<>();
+        Supplier<Supplier<Object>> providerFactory = () -> new Supplier<>()
+        {
+            @Override
+            public Object get()
+            {
+                usedProviders.add(this);
+                return sum;
+            }
+        };
+        AggregatorFactory aggregatorFactory = new AggregatorFactory(
+                reduceAgg.getFactory(),
+                SINGLE,
+                reduceAgg.getIntermediateType(),
+                reduceAgg.getFinalType(),
+                ImmutableList.of(1, 2),
+                OptionalInt.empty(),
+                true,
+                ImmutableList.of(providerFactory, providerFactory));
+        HashAggregationOperatorFactory operatorFactory = aggregationOperatorFactory(SINGLE, ImmutableList.of(aggregatorFactory), 10);
+        List<Page> input = rowPagesBuilder(BIGINT, BIGINT, BIGINT).addSequencePage(10, 0, 0, 0).build();
+
+        toPages(operatorFactory, createDriverContext(), input, false, false);
+        List<Supplier<Object>> firstOperatorProviders = ImmutableList.copyOf(usedProviders);
+        assertThat(firstOperatorProviders).isNotEmpty();
+        usedProviders.clear();
+        toPages(operatorFactory, createDriverContext(), input, false, false);
+
+        assertThat(usedProviders)
+                .isNotEmpty()
+                .doesNotContainAnyElementsOf(firstOperatorProviders);
     }
 
     @Test

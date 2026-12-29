@@ -285,6 +285,7 @@ import io.trino.type.BlockTypeOperators;
 import io.trino.type.BlockTypeOperators.ValueBlockPositionComparison;
 import io.trino.util.SpatialJoinUtils.SpatialRelationship;
 
+import java.lang.reflect.Constructor;
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -1258,8 +1259,8 @@ public class LocalExecutionPlanner
                         .map(FunctionType.class::cast)
                         .collect(toImmutableList());
 
-                List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, windowFunctionSupplier.getLambdaInterfaces(), functionTypes);
-                windowFunctionsBuilder.add(window(windowFunctionSupplier, type, function.isIgnoreNulls(), lambdaProviders, arguments.build()));
+                List<Supplier<Supplier<Object>>> lambdaProviderFactories = makeLambdaProviderFactories(lambdas, windowFunctionSupplier.getLambdaInterfaces(), functionTypes);
+                windowFunctionsBuilder.add(window(windowFunctionSupplier, type, function.isIgnoreNulls(), lambdaProviderFactories, arguments.build()));
             }
 
             PartitionerSupplier partitionerSupplier = createPatternRecognitionPartitionerSupplier(
@@ -3274,9 +3275,9 @@ public class LocalExecutionPlanner
                                     specializeAggregationLoops)));
         }
 
-        private List<Supplier<Object>> makeLambdaProviders(List<Lambda> lambdas, List<Class<?>> lambdaInterfaces, List<FunctionType> functionTypes)
+        private List<Supplier<Supplier<Object>>> makeLambdaProviderFactories(List<Lambda> lambdas, List<Class<?>> lambdaInterfaces, List<FunctionType> functionTypes)
         {
-            return LocalExecutionPlanner.makeLambdaProviders(plannerContext, session, lambdas, lambdaInterfaces, functionTypes);
+            return LocalExecutionPlanner.makeLambdaProviderFactories(plannerContext, session, lambdas, lambdaInterfaces, functionTypes);
         }
 
         private PhysicalOperation planGlobalAggregation(AggregationNode node, PhysicalOperation source, LocalExecutionPlanContext context)
@@ -3679,7 +3680,7 @@ public class LocalExecutionPlanner
                 .filter(FunctionType.class::isInstance)
                 .map(FunctionType.class::cast)
                 .collect(toImmutableList());
-        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
+        List<Supplier<Supplier<Object>>> lambdaProviderFactories = makeLambdaProviderFactories(plannerContext, session, lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
 
         return new AggregatorFactory(
                 accumulatorFactory,
@@ -3689,20 +3690,24 @@ public class LocalExecutionPlanner
                 argumentChannels,
                 maskChannel,
                 !aggregation.isDistinct() && aggregation.getOrderingScheme().isEmpty(),
-                lambdaProviders);
+                lambdaProviderFactories);
     }
 
-    public static List<Supplier<Object>> makeLambdaProviders(
+    /**
+     * Returns one factory per lambda, each creating a new lambda provider, so operators in different drivers do not share a provider.
+     */
+    public static List<Supplier<Supplier<Object>>> makeLambdaProviderFactories(
             PlannerContext plannerContext,
             Session session,
             List<Lambda> lambdas,
             List<Class<?>> lambdaInterfaces,
             List<FunctionType> functionTypes)
     {
-        List<Supplier<Object>> lambdaProviders = new ArrayList<>();
+        List<Supplier<Supplier<Object>>> lambdaProviderFactories = new ArrayList<>();
         if (!lambdas.isEmpty()) {
             verify(lambdas.size() == functionTypes.size());
             verify(lambdas.size() == lambdaInterfaces.size());
+            ConnectorSession connectorSession = session.toConnectorSession();
 
             for (int i = 0; i < lambdas.size(); i++) {
                 Lambda lambdaExpression = lambdas.get(i);
@@ -3723,15 +3728,24 @@ public class LocalExecutionPlanner
                 verify(lambdaExpression.arguments().size() == functionType.getArgumentTypes().size());
 
                 Class<? extends Supplier<Object>> lambdaProviderClass = compileLambdaProvider(lambdaExpression, plannerContext.getFunctionManager(), plannerContext.getMetadata(), plannerContext.getTypeManager(), getCharVarcharCoercion(session), lambdaInterfaces.get(i));
+                Constructor<? extends Supplier<Object>> constructor;
                 try {
-                    lambdaProviders.add(lambdaProviderClass.getConstructor(ConnectorSession.class).newInstance(session.toConnectorSession()));
+                    constructor = lambdaProviderClass.getConstructor(ConnectorSession.class);
                 }
-                catch (ReflectiveOperationException e) {
+                catch (NoSuchMethodException e) {
                     throw new RuntimeException(e);
                 }
+                lambdaProviderFactories.add(() -> {
+                    try {
+                        return constructor.newInstance(connectorSession);
+                    }
+                    catch (ReflectiveOperationException e) {
+                        throw new RuntimeException(e);
+                    }
+                });
             }
         }
-        return lambdaProviders;
+        return lambdaProviderFactories;
     }
 
     /**
@@ -3837,12 +3851,12 @@ public class LocalExecutionPlanner
             windowFunctionSupplier = plannerContext.getFunctionManager().getWindowFunctionSupplier(resolvedFunction);
         }
 
-        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, windowFunctionSupplier.getLambdaInterfaces(), functionTypes);
+        List<Supplier<Supplier<Object>>> lambdaProviderFactories = makeLambdaProviderFactories(plannerContext, session, lambdas, windowFunctionSupplier.getLambdaInterfaces(), functionTypes);
         Type type = resolvedFunction.signature().getReturnType();
         List<Integer> arguments = ImmutableList.copyOf(argumentChannels);
         return frameInfo
-                .map(frame -> window(windowFunctionSupplier, type, frame, function.isIgnoreNulls(), lambdaProviders, arguments))
-                .orElseGet(() -> window(windowFunctionSupplier, type, function.isIgnoreNulls(), lambdaProviders, arguments));
+                .map(frame -> window(windowFunctionSupplier, type, frame, function.isIgnoreNulls(), lambdaProviderFactories, arguments))
+                .orElseGet(() -> window(windowFunctionSupplier, type, function.isIgnoreNulls(), lambdaProviderFactories, arguments));
     }
 
     private static WindowFunctionSupplier minMaxWindowFunctionSupplier(ResolvedFunction resolvedFunction, BlockTypeOperators blockTypeOperators)
@@ -4135,8 +4149,11 @@ public class LocalExecutionPlanner
                             .map(FunctionType.class::cast)
                             .collect(toImmutableList());
 
-                    // TODO when we support lambda arguments: lambda cannot have runtime-evaluated symbols -- add check in the Analyzer
-                    List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, aggregationWindowFunctionSupplier.getLambdaInterfaces(), functionTypes);
+                    // TODO when we support lambda arguments: lambda cannot have runtime-evaluated symbols -- add check in the Analyzer,
+                    //  and create the lambda providers per operator instead of sharing them across drivers
+                    List<Supplier<Object>> lambdaProviders = makeLambdaProviderFactories(plannerContext, session, lambdas, aggregationWindowFunctionSupplier.getLambdaInterfaces(), functionTypes).stream()
+                            .map(Supplier::get)
+                            .collect(toImmutableList());
 
                     // handle non-lambda arguments
                     List<Integer> valueChannels = new ArrayList<>();

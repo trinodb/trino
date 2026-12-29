@@ -33,8 +33,10 @@ import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillSpaceTracker;
+import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.MaterializedResult;
 import org.junit.jupiter.api.AfterEach;
@@ -48,6 +50,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 
@@ -128,6 +131,45 @@ public class TestAggregationOperator
                 .build();
 
         assertOperatorEquals(operatorFactory, driverContext, input, expected);
+    }
+
+    @Test
+    public void testOperatorsDoNotShareLambdaProviders()
+    {
+        FunctionType sumType = new FunctionType(ImmutableList.of(BIGINT, BIGINT), BIGINT);
+        TestingAggregationFunction reduceAgg = FUNCTION_RESOLUTION.getAggregateFunction("reduce_agg", fromTypes(BIGINT, BIGINT, sumType, sumType));
+        BinaryFunctionInterface sum = (left, right) -> (long) left + (long) right;
+        List<Supplier<Object>> usedProviders = new ArrayList<>();
+        Supplier<Supplier<Object>> providerFactory = () -> new Supplier<>()
+        {
+            @Override
+            public Object get()
+            {
+                usedProviders.add(this);
+                return sum;
+            }
+        };
+        AggregatorFactory aggregatorFactory = new AggregatorFactory(
+                reduceAgg.getFactory(),
+                SINGLE,
+                reduceAgg.getIntermediateType(),
+                reduceAgg.getFinalType(),
+                ImmutableList.of(0, 1),
+                OptionalInt.empty(),
+                true,
+                ImmutableList.of(providerFactory, providerFactory));
+        OperatorFactory operatorFactory = new AggregationOperatorFactory(0, new PlanNodeId("test"), ImmutableList.of(aggregatorFactory));
+        List<Page> input = rowPagesBuilder(BIGINT, BIGINT).addSequencePage(10, 0, 0).build();
+
+        toPages(operatorFactory, createDriverContext(), input, false, false);
+        List<Supplier<Object>> firstOperatorProviders = ImmutableList.copyOf(usedProviders);
+        assertThat(firstOperatorProviders).isNotEmpty();
+        usedProviders.clear();
+        toPages(operatorFactory, createDriverContext(), input, false, false);
+
+        assertThat(usedProviders)
+                .isNotEmpty()
+                .doesNotContainAnyElementsOf(firstOperatorProviders);
     }
 
     @Test
@@ -312,5 +354,12 @@ public class TestAggregationOperator
             DurationTiming accumulatorTime = (DurationTiming) operator.getOperatorContext().getOperatorStats().getMetrics().getMetrics().get(AggregationMetrics.ACCUMULATOR_TIME_METRIC_NAME);
             assertThat(accumulatorTime.getDuration()).isPositive();
         }
+    }
+
+    private DriverContext createDriverContext()
+    {
+        return createTaskContext(executor, scheduledExecutor, TEST_SESSION)
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext();
     }
 }

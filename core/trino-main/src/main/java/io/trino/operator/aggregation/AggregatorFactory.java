@@ -29,6 +29,7 @@ import java.util.function.IntUnaryOperator;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.util.MoreLists.mappedCopy;
 import static java.util.Objects.requireNonNull;
 
@@ -41,6 +42,7 @@ public class AggregatorFactory
     private final List<Integer> inputChannels;
     private final OptionalInt maskChannel;
     private final boolean spillable;
+    private final List<Supplier<Supplier<Object>>> lambdaProviderFactories;
     private final List<Supplier<Object>> lambdaProviders;
 
     public AggregatorFactory(
@@ -51,7 +53,7 @@ public class AggregatorFactory
             List<Integer> inputChannels,
             OptionalInt maskChannel,
             boolean spillable,
-            List<Supplier<Object>> lambdaProviders)
+            List<Supplier<Supplier<Object>>> lambdaProviderFactories)
     {
         this.accumulatorFactory = requireNonNull(accumulatorFactory, "accumulatorFactory is null");
         this.step = requireNonNull(step, "step is null");
@@ -60,9 +62,21 @@ public class AggregatorFactory
         this.inputChannels = ImmutableList.copyOf(requireNonNull(inputChannels, "inputChannels is null"));
         this.maskChannel = requireNonNull(maskChannel, "maskChannel is null");
         this.spillable = spillable;
-        this.lambdaProviders = ImmutableList.copyOf(requireNonNull(lambdaProviders, "lambdaProviders is null"));
+        this.lambdaProviderFactories = ImmutableList.copyOf(requireNonNull(lambdaProviderFactories, "lambdaProviderFactories is null"));
+        this.lambdaProviders = lambdaProviderFactories.stream()
+                .map(Supplier::get)
+                .collect(toImmutableList());
 
         checkArgument(step.isInputRaw() || inputChannels.size() == 1, "expected 1 input channel for intermediate aggregation");
+    }
+
+    /**
+     * Returns a copy with its own lambda providers. A lambda provider can hold mutable
+     * function instances, so each operator must use its own copy.
+     */
+    public AggregatorFactory duplicate()
+    {
+        return new AggregatorFactory(accumulatorFactory, step, intermediateType, finalType, inputChannels, maskChannel, spillable, lambdaProviderFactories);
     }
 
     public AggregatorFactory mapInputChannels(IntUnaryOperator mapping)
@@ -75,7 +89,7 @@ public class AggregatorFactory
                 mappedCopy(inputChannels, mapping::applyAsInt),
                 maskChannel.isPresent() ? OptionalInt.of(mapping.applyAsInt(maskChannel.orElseThrow())) : OptionalInt.empty(),
                 spillable,
-                lambdaProviders);
+                lambdaProviderFactories);
     }
 
     public Type getOutputType()

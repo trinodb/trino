@@ -39,6 +39,7 @@ import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.buildGlobalAggregationOutput;
@@ -334,7 +335,9 @@ public class HashAggregationOperator
         this.groupByTypes = ImmutableList.copyOf(groupByTypes);
         this.groupByChannels = ImmutableList.copyOf(groupByChannels);
         this.globalAggregationGroupIds = ImmutableList.copyOf(globalAggregationGroupIds);
-        this.aggregatorFactories = ImmutableList.copyOf(aggregatorFactories);
+        this.aggregatorFactories = aggregatorFactories.stream()
+                .map(AggregatorFactory::duplicate)
+                .collect(toImmutableList());
         this.groupIdChannel = requireNonNull(groupIdChannel, "groupIdChannel is null");
         this.step = step;
         this.produceDefaultOutput = produceDefaultOutput;
