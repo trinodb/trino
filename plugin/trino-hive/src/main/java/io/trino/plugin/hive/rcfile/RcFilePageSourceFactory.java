@@ -39,6 +39,7 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorPageSource;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.EmptyPageSource;
+import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import org.joda.time.DateTimeZone;
@@ -89,7 +90,8 @@ public class RcFilePageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            AcidTransaction transaction)
+            AcidTransaction transaction,
+            MemoryContext memoryContext)
     {
         ColumnEncodingFactory columnEncodingFactory;
         String serializationLibraryName = schema.serializationLibraryName();
@@ -105,7 +107,7 @@ public class RcFilePageSourceFactory
 
         checkArgument(acidInfo.isEmpty(), "Acid is not supported");
 
-        return Optional.of(projectColumnDereferences(columns, baseColumns -> createPageSource(session, path, start, length, estimatedFileSize, baseColumns, columnEncodingFactory)));
+        return Optional.of(projectColumnDereferences(columns, baseColumns -> createPageSource(session, path, start, length, estimatedFileSize, baseColumns, columnEncodingFactory, memoryContext)));
     }
 
     private ConnectorPageSource createPageSource(
@@ -115,7 +117,8 @@ public class RcFilePageSourceFactory
             long length,
             long estimatedFileSize,
             List<HiveColumnHandle> columns,
-            ColumnEncodingFactory columnEncodingFactory)
+            ColumnEncodingFactory columnEncodingFactory,
+            MemoryContext memoryContext)
     {
         TrinoFileSystem trinoFileSystem = fileSystemFactory.create(session);
         TrinoInputFile inputFile = trinoFileSystem.newInputFile(path);
@@ -156,7 +159,7 @@ public class RcFilePageSourceFactory
                     start,
                     length);
 
-            return new RcFilePageSource(rcFileReader, columns);
+            return new RcFilePageSource(rcFileReader, columns, memoryContext);
         }
         catch (TrinoException e) {
             throw e;
