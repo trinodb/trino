@@ -212,7 +212,7 @@ public class TestTrinoRestCatalog
     }
 
     /**
-     * Delegating catalog that counts invocations of {@code methodName} with a single argument,
+     * Delegating catalog that counts invocations of {@code methodName},
      * so tests can assert on the REST-layer traffic actually reaching the backend.
      */
     private Catalog countingBackend(Catalog backend, String methodName, AtomicInteger counter)
@@ -221,7 +221,7 @@ public class TestTrinoRestCatalog
                 getClass().getClassLoader(),
                 new Class<?>[] {Catalog.class, SupportsNamespaces.class, ViewCatalog.class, Closeable.class},
                 (_, method, args) -> {
-                    if (method.getName().equals(methodName) && args != null && args.length == 1) {
+                    if (method.getName().equals(methodName)) {
                         counter.incrementAndGet();
                     }
                     try {
@@ -685,6 +685,193 @@ public class TestTrinoRestCatalog
 
         TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, sessionType, tableListingCache, viewListingCache);
         return new CachedRestCatalog(backend, catalog, listingCache, callCount);
+    }
+
+    @Test
+    public void testCaseInsensitiveNamespaceLookupFlatNamespaceCallCount()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        SupportsNamespaces supportsNamespaces = (SupportsNamespaces) backend;
+        for (int i = 0; i < 50; i++) {
+            supportsNamespaces.createNamespace(Namespace.of("Ns_" + i));
+        }
+
+        AtomicInteger listNamespacesCount = new AtomicInteger();
+        try (RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, "listNamespaces", listNamespacesCount))
+                .build()) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true);
+            listNamespacesCount.set(0);
+
+            assertThat(catalog.namespaceExists(SESSION, "ns_25")).isTrue();
+            assertThat(listNamespacesCount.get())
+                    .as("listNamespaces invocations for flat case-insensitive namespace lookup")
+                    .isEqualTo(1);
+
+            listNamespacesCount.set(0);
+            assertThat(catalog.namespaceExists(SESSION, "missing_ns")).isFalse();
+            assertThat(listNamespacesCount.get())
+                    .as("listNamespaces invocations for missing flat case-insensitive namespace lookup")
+                    .isEqualTo(1);
+        }
+    }
+
+    @Test
+    public void testCaseInsensitiveNamespaceLookupNestedNamespaceCallCount()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        SupportsNamespaces supportsNamespaces = (SupportsNamespaces) backend;
+        for (int i = 0; i < 50; i++) {
+            supportsNamespaces.createNamespace(Namespace.of("Parent_" + i));
+            supportsNamespaces.createNamespace(Namespace.of("Parent_" + i, "Child_0"));
+        }
+
+        AtomicInteger listNamespacesCount = new AtomicInteger();
+        try (RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, "listNamespaces", listNamespacesCount))
+                .build()) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, true, true);
+            listNamespacesCount.set(0);
+
+            assertThat(catalog.namespaceExists(SESSION, "parent_25.child_0")).isTrue();
+            assertThat(listNamespacesCount.get())
+                    .as("listNamespaces invocations for 2-level nested case-insensitive namespace lookup")
+                    .isEqualTo(2);
+        }
+    }
+
+    @Test
+    public void testCaseInsensitiveNamespaceLookupEmptyNamespace()
+    {
+        RESTSessionCatalog restSessionCatalog = new RESTSessionCatalog()
+        {
+            @Override
+            public List<Namespace> listNamespaces(SessionContext context, Namespace namespace)
+            {
+                throw new AssertionError("Should not list namespaces for empty namespace");
+            }
+
+            @Override
+            public boolean namespaceExists(SessionContext context, Namespace namespace)
+            {
+                return false;
+            }
+        };
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true);
+
+        assertThat(catalog.namespaceExists(SESSION, "")).isFalse();
+    }
+
+    @Test
+    public void testCaseInsensitiveNamespaceLookupWithDuplicateIntermediatePrefix()
+    {
+        Namespace upperParent = Namespace.of("Foo");
+        Namespace lowerParent = Namespace.of("foo");
+        Namespace upperBar = Namespace.of("Foo", "Bar");
+        Namespace lowerBaz = Namespace.of("foo", "baz");
+        Namespace upperShared = Namespace.of("Foo", "Shared");
+        Namespace lowerShared = Namespace.of("foo", "shared");
+
+        RESTSessionCatalog restSessionCatalog = new RESTSessionCatalog()
+        {
+            @Override
+            public List<Namespace> listNamespaces(SessionContext context, Namespace namespace)
+            {
+                if (namespace.isEmpty()) {
+                    return List.of(upperParent, lowerParent);
+                }
+                if (namespace.equals(upperParent)) {
+                    return List.of(upperBar, upperShared);
+                }
+                if (namespace.equals(lowerParent)) {
+                    return List.of(lowerBaz, lowerShared);
+                }
+                throw new AssertionError("Unexpected namespace: " + namespace);
+            }
+
+            @Override
+            public boolean namespaceExists(SessionContext context, Namespace namespace)
+            {
+                return namespace.equals(upperBar)
+                        || namespace.equals(lowerBaz)
+                        || namespace.equals(upperShared)
+                        || namespace.equals(lowerShared);
+            }
+        };
+
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, true, true);
+
+        assertThat(catalog.namespaceExists(SESSION, "foo.bar")).isTrue();
+        assertThat(catalog.namespaceExists(SESSION, "foo.baz")).isTrue();
+        assertThatThrownBy(() -> catalog.namespaceExists(SESSION, "foo.shared"))
+                .cause()
+                .isInstanceOfSatisfying(TrinoException.class, e -> {
+                    assertThat(e.getErrorCode()).isEqualTo(NOT_SUPPORTED.toErrorCode());
+                    assertThat(e.getMessage()).isEqualTo("Duplicate namespace names are not supported with Iceberg REST catalog: [Foo.Shared, foo.shared]");
+                });
+    }
+
+    @Test
+    public void testCaseInsensitiveNestedNamespaceLookupIgnoresDeletedIntermediateNamespace()
+    {
+        Namespace deletedParent = Namespace.of("Deleted");
+        Namespace existingParent = Namespace.of("deleted");
+        Namespace existingChild = Namespace.of("deleted", "Child");
+        Namespace goneParent = Namespace.of("Gone");
+        Namespace failingParent = Namespace.of("Failing");
+
+        RESTSessionCatalog restSessionCatalog = new RESTSessionCatalog()
+        {
+            @Override
+            public List<Namespace> listNamespaces(SessionContext context, Namespace namespace)
+            {
+                if (namespace.isEmpty()) {
+                    return List.of(deletedParent, existingParent, goneParent, failingParent);
+                }
+                if (namespace.equals(deletedParent) || namespace.equals(goneParent)) {
+                    throw new NoSuchNamespaceException("Namespace does not exist: %s", namespace);
+                }
+                if (namespace.equals(existingParent)) {
+                    return List.of(existingChild);
+                }
+                if (namespace.equals(failingParent)) {
+                    throw new RESTException("catalog failure");
+                }
+                throw new AssertionError("Unexpected namespace: " + namespace);
+            }
+
+            @Override
+            public boolean namespaceExists(SessionContext context, Namespace namespace)
+            {
+                return namespace.equals(existingChild);
+            }
+        };
+
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, true, true);
+
+        assertThat(catalog.namespaceExists(SESSION, "deleted.child")).isTrue();
+        assertThat(catalog.namespaceExists(SESSION, "gone.child")).isFalse();
+        assertThatThrownBy(() -> catalog.namespaceExists(SESSION, "failing.child"))
+                .cause()
+                .isInstanceOfSatisfying(TrinoException.class, e -> {
+                    assertThat(e.getErrorCode()).isEqualTo(ICEBERG_CATALOG_ERROR.toErrorCode());
+                    assertThat(e.getMessage()).isEqualTo("Failed to list namespaces");
+                    assertThat(e.getCause())
+                            .isInstanceOf(RESTException.class)
+                            .hasMessage("catalog failure");
+                });
     }
 
     @Test
