@@ -14,6 +14,7 @@
 package io.trino.parquet.reader.flat;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.compress.v3.snappy.SnappyCompressor;
 import io.airlift.slice.Slices;
 import io.trino.parquet.DataPage;
 import io.trino.parquet.DataPageV1;
@@ -26,6 +27,8 @@ import io.trino.parquet.reader.AbstractColumnReaderTest;
 import io.trino.parquet.reader.ColumnChunk;
 import io.trino.parquet.reader.ColumnReader;
 import io.trino.parquet.reader.ColumnReaderFactory;
+import io.trino.parquet.reader.FilteredRowRanges;
+import io.trino.parquet.reader.FilteredRowRanges.RowRange;
 import io.trino.parquet.reader.PageReader;
 import io.trino.parquet.reader.TestingColumnReader.ColumnReaderFormat;
 import io.trino.parquet.reader.TestingColumnReader.DataPageVersion;
@@ -35,6 +38,7 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.values.ValuesWriter;
 import org.apache.parquet.column.values.dictionary.DictionaryValuesWriter;
 import org.apache.parquet.column.values.rle.RunLengthBitPackingHybridValuesWriter;
+import org.apache.parquet.filter2.columnindex.RowRanges;
 import org.apache.parquet.schema.PrimitiveType;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -48,6 +52,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Random;
+import java.util.stream.LongStream;
 
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetEncoding.BIT_PACKED;
@@ -56,8 +61,10 @@ import static io.trino.parquet.ParquetEncoding.RLE;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
 import static io.trino.parquet.reader.TestingColumnReader.DataPageVersion.V1;
 import static io.trino.parquet.reader.TestingColumnReader.getDictionaryPage;
+import static io.trino.parquet.reader.TestingRowRanges.toRowRanges;
 import static io.trino.parquet.reader.TestingValuesWriters.getValuesWriter;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static org.apache.parquet.format.CompressionCodec.SNAPPY;
 import static org.apache.parquet.format.CompressionCodec.UNCOMPRESSED;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
@@ -77,6 +84,8 @@ public class TestFlatColumnReader
     private static final PrimitiveField NULLABLE_FIELD = new PrimitiveField(INTEGER, false, new ColumnDescriptor(new String[] {"test"}, TYPE, 0, 0), 0);
     private static final PrimitiveField OPTIONAL_FIELD = new PrimitiveField(INTEGER, false, new ColumnDescriptor(new String[] {"test"}, OPTIONAL_TYPE, 0, 1), 0);
     private static final PrimitiveField FIELD = new PrimitiveField(INTEGER, true, new ColumnDescriptor(new String[] {"test"}, TYPE, 0, 0), 0);
+    private static final SnappyCompressor SNAPPY_COMPRESSOR = SnappyCompressor.create();
+    private static final RowRanges PAGE_FILTERING_ROW_RANGES = toRowRanges(new RowRange(5, 12), new RowRange(15, 33), new RowRange(37, 44));
 
     @Override
     protected ColumnReader createColumnReader(PrimitiveField field)
@@ -365,6 +374,105 @@ public class TestFlatColumnReader
 
         assertThat(nullableIntValues(selected)).containsExactly(null, 11);
         assertThat(pageReader.getDataPageReadCount()).isEqualTo(2);
+    }
+
+    @Test
+    public void testReadPositionsWithPageFilteringInRowRanges()
+            throws IOException
+    {
+        for (PrimitiveField field : List.of(FIELD, OPTIONAL_FIELD)) {
+            // The first row in the row ranges starts in the middle of the first page, the last ends in the middle of the last page
+            assertPageFilteredReadInRowRanges(field, 0, false, new int[] {0, 34}, 2);
+            // The last row in the row ranges of a page and the first of the next page
+            assertPageFilteredReadInRowRanges(field, 0, false, new int[] {12, 13}, 2);
+            // The first and the last rows in the row ranges of a page with a gap between ranges
+            assertPageFilteredReadInRowRanges(field, 0, false, new int[] {23, 29}, 1);
+            // The batch starts in the middle of a page which was read
+            assertPageFilteredReadInRowRanges(field, 7, true, new int[] {0, 27}, 3);
+            // The batch starts after rows which were skipped, and only the page holding the selected rows is read
+            assertPageFilteredReadInRowRanges(field, 7, false, new int[] {6, 15}, 1);
+            // A batch defers a page past the gap between ranges, and a later batch skips the rest of it
+            assertSkipRestOfPageDeferredAcrossRangeGap(field);
+        }
+    }
+
+    private void assertPageFilteredReadInRowRanges(PrimitiveField field, int leadingRowCount, boolean readLeadingRows, int[] positions, int expectedDataPageReadCount)
+            throws IOException
+    {
+        List<Integer> rowsInRanges = LongStream.range(0, 50).filter(row -> PAGE_FILTERING_ROW_RANGES.isOverlapping(row, row)).mapToObj(Math::toIntExact).toList();
+
+        FlatColumnReader<?> reader = (FlatColumnReader<?>) createColumnReader(field);
+        PageReader pageReader = createPageReaderOfRows(field);
+        reader.setPageReader(pageReader, Optional.of(new FilteredRowRanges(PAGE_FILTERING_ROW_RANGES)));
+
+        reader.prepareNextRead(leadingRowCount);
+        if (readLeadingRows) {
+            assertThat(nullableIntValues(reader.readPrimitive().getBlock())).isEqualTo(expectedValues(field, rowsInRanges.subList(0, leadingRowCount)));
+        }
+        reader.prepareNextRead(rowsInRanges.size() - leadingRowCount);
+        assertThat(reader.preparePageFilteredRead(positions, 0, positions.length, Long.MAX_VALUE)).isPositive();
+        Block selected = reader.readPrimitivePageFiltered(positions, 0, positions.length).getBlock();
+
+        List<Integer> selectedRows = Arrays.stream(positions).mapToObj(position -> rowsInRanges.get(leadingRowCount + position)).toList();
+        assertThat(nullableIntValues(selected)).isEqualTo(expectedValues(field, selectedRows));
+        assertThat(pageReader.getDataPageReadCount()).isEqualTo(expectedDataPageReadCount);
+    }
+
+    private void assertSkipRestOfPageDeferredAcrossRangeGap(PrimitiveField field)
+            throws IOException
+    {
+        FlatColumnReader<?> reader = (FlatColumnReader<?>) createColumnReader(field);
+        PageReader pageReader = createPageReaderOfRows(field);
+        reader.setPageReader(pageReader, Optional.of(new FilteredRowRanges(PAGE_FILTERING_ROW_RANGES)));
+
+        // The batch of rows 5 to 15 selects only row 5, so the page of rows [10, 20) is deferred after rows 13 and 14, which are outside of the ranges
+        reader.prepareNextRead(9);
+        int[] positions = {0};
+        assertThat(reader.preparePageFilteredRead(positions, 0, positions.length, Long.MAX_VALUE)).isPositive();
+        assertThat(nullableIntValues(reader.readPrimitivePageFiltered(positions, 0, positions.length).getBlock())).isEqualTo(expectedValues(field, List.of(5)));
+
+        // The batch of rows 16 to 19, the rest of the deferred page, is not read, so the next batch skips it
+        reader.prepareNextRead(4);
+        reader.prepareNextRead(3);
+        assertThat(nullableIntValues(reader.readPrimitive().getBlock())).isEqualTo(expectedValues(field, List.of(20, 21, 22)));
+        // The deferred page is never read
+        assertThat(pageReader.getDataPageReadCount()).isEqualTo(2);
+    }
+
+    // Pages of rows [0, 10), [10, 20), [20, 30), [30, 40), [40, 50) holding the row index, or null for every seventh row when nullable
+    private PageReader createPageReaderOfRows(PrimitiveField field)
+            throws IOException
+    {
+        List<DataPage> pages = new ArrayList<>();
+        for (int firstRow = 0; firstRow < 50; firstRow += 10) {
+            Integer[] values = new Integer[10];
+            for (int index = 0; index < values.length; index++) {
+                int row = firstRow + index;
+                values[index] = field.isRequired() || row % 7 != 3 ? row : null;
+            }
+            DataPageV1 page = (DataPageV1) (field.isRequired() ? createPlainDataPage(Arrays.stream(values).mapToInt(Integer::intValue).toArray()) : createNullablePage(values));
+            // The reader owns the buffers it decompresses pages into, so it can look ahead past a page it read
+            byte[] uncompressed = page.getSlice().getBytes();
+            byte[] compressed = new byte[SNAPPY_COMPRESSOR.maxCompressedLength(uncompressed.length)];
+            int compressedLength = SNAPPY_COMPRESSOR.compress(uncompressed, 0, uncompressed.length, compressed, 0, compressed.length);
+            pages.add(new DataPageV1(
+                    Slices.wrappedBuffer(compressed, 0, compressedLength),
+                    page.getValueCount(),
+                    page.getUncompressedSize(),
+                    OptionalLong.of(firstRow),
+                    page.getRepetitionLevelEncoding(),
+                    page.getDefinitionLevelEncoding(),
+                    page.getValueEncoding(),
+                    page.getPageIndex()));
+        }
+        return new PageReader(new ParquetDataSourceId("test"), SNAPPY, pages.iterator(), false, false, Optional.empty(), -1, -1);
+    }
+
+    private static List<Integer> expectedValues(PrimitiveField field, List<Integer> rows)
+    {
+        return rows.stream()
+                .map(row -> field.isRequired() || row % 7 != 3 ? row : null)
+                .toList();
     }
 
     @Test

@@ -65,13 +65,18 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiPredicate;
 import java.util.function.Consumer;
+import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -79,9 +84,12 @@ import static io.trino.parquet.ParquetMetadataConverter.fromParquetOffsetIndex;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.toIntExact;
+import static org.apache.parquet.column.ParquetProperties.WriterVersion.PARQUET_2_0;
 import static org.apache.parquet.hadoop.ParquetFileWriter.Mode.OVERWRITE;
 import static org.apache.parquet.hadoop.metadata.CompressionCodecName.UNCOMPRESSED;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.listType;
@@ -384,6 +392,65 @@ class TestParquetReaderOffsetIndexSeek
     }
 
     @Test
+    void testSelectedPositionsAfterSkippedPages()
+            throws IOException
+    {
+        int rowCount = 5_000;
+        Random random = new Random(42);
+        double[] values = new double[rowCount];
+        BlockBuilder valueBuilder = DOUBLE.createBlockBuilder(null, rowCount);
+        for (int row = 0; row < rowCount; row++) {
+            values[row] = random.nextDouble();
+            DOUBLE.writeDouble(valueBuilder, values[row]);
+        }
+        // Every page holds 200 rows
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setMaxPageValueCount(200)
+                        .setBatchSize(10)
+                        .setDictionaryDisabledColumns(Set.of("value"))
+                        .build(),
+                ImmutableList.of(DOUBLE),
+                ImmutableList.of("value"),
+                ImmutableList.of(new Page(valueBuilder.build())));
+        // The column chunk is larger than the buffer, so its offset index is read to skip pages
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(1_000)
+                .withMaxBufferSize(DataSize.of(4, KILOBYTE))
+                .build();
+        CountingParquetDataSource dataSource = dataSource(file, options);
+        try (ParquetReader reader = createParquetReader(
+                dataSource,
+                MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty()),
+                options,
+                newSimpleAggregatedMemoryContext(),
+                ImmutableList.of(DOUBLE),
+                ImmutableList.of("value"),
+                TupleDomain.all())) {
+            // The column is not read for the batches before the second one of 1000 rows, which hold more pages than the reader looks ahead
+            int row = 0;
+            SourcePage page = reader.nextPage();
+            while (row < 2_000) {
+                row += page.getPositionCount();
+                page = reader.nextPage();
+            }
+            assertThat(page.getPositionCount()).isEqualTo(1_000);
+
+            // The first rows of the batch are in a single page, which is the only page read
+            int[] positions = new int[20];
+            for (int position = 0; position < positions.length; position++) {
+                positions[position] = position;
+            }
+            page.selectPositions(positions, 0, positions.length);
+            Block block = page.getBlock(0);
+            for (int position = 0; position < positions.length; position++) {
+                assertThat(DOUBLE.getDouble(block, position)).isEqualTo(values[row + position]);
+            }
+            assertThat(reader.getDataPageReadCount()).isEqualTo(1);
+        }
+    }
+
+    @Test
     void testOffsetIndexFromColumnIndexStore()
             throws IOException
     {
@@ -398,6 +465,143 @@ class TestParquetReaderOffsetIndexSeek
         int totalPages = read(dataSource(file, options), options, TYPES, COLUMN_NAMES, expected, predicate, (_, _) -> true).dataPageReadCount();
         ReadResult result = read(dataSource(file, options), options, TYPES, COLUMN_NAMES, expected, predicate, TestParquetReaderOffsetIndexSeek::isEndOfRowGroup);
         assertThat(result.dataPageReadCount()).isLessThan(totalPages);
+    }
+
+    @Test
+    void testSelectedPositionsSkipPagesWithinRowRanges()
+            throws IOException
+    {
+        // The ids are sorted, so the column index of the id column selects the row ranges of the predicate.
+        // The payloads of the first rows are dictionary encoded, and the dictionary falls back to plain values after them,
+        // so the payload column chunk starts with a dictionary page, followed by pages that do not line up with the id pages.
+        int rowCount = 4_000;
+        Random random = new Random(42);
+        BlockBuilder ids = BIGINT.createBlockBuilder(null, rowCount);
+        BlockBuilder payloads = VARCHAR.createBlockBuilder(null, rowCount);
+        List<String> expectedPayloads = new ArrayList<>();
+        for (int row = 0; row < rowCount; row++) {
+            StringBuilder payload = new StringBuilder("first");
+            if (row >= 100) {
+                payload.setLength(0);
+                random.ints(60 + random.nextInt(80), 'a', 'z' + 1).forEach(payload::appendCodePoint);
+            }
+            BIGINT.writeLong(ids, row);
+            VARCHAR.writeString(payloads, payload.toString());
+            expectedPayloads.add(payload.toString());
+        }
+        Slice file = writeParquetFile(
+                ParquetWriterOptions.builder()
+                        .setMaxPageValueCount(100)
+                        .setBatchSize(10)
+                        .setMaxPageSize(DataSize.of(4, KILOBYTE))
+                        .setMaxDictionaryPageSize(DataSize.of(1, KILOBYTE))
+                        .build(),
+                ImmutableList.of(BIGINT, VARCHAR),
+                ImmutableList.of("id", "payload"),
+                ImmutableList.of(new Page(ids.build(), payloads.build())));
+        // The column chunks are read in parts of the buffer size, so the parts holding only skipped pages are not read
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(400)
+                .withMaxBufferSize(DataSize.of(4, KILOBYTE))
+                .withMaxMergeDistance(DataSize.of(4, KILOBYTE))
+                .build();
+        ColumnChunkMetadata payloadChunk = MetadataReader.readFooter(new TestingParquetDataSource(file, options), Optional.empty())
+                .getBlocks().getFirst().columns().getLast();
+        assertThat(payloadChunk.hasDictionaryPage()).isTrue();
+
+        // The two ranges leave out the pages between them, so the pages to read have gaps between them
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("id", Domain.create(
+                ValueSet.ofRanges(Range.range(BIGINT, 500L, true, 1_499L, true), Range.range(BIGINT, 2_500L, true, 3_499L, true)),
+                false)));
+        // The filter passes only the first 20 rows of a batch, a single run at its start, so the pages after it are skipped
+        int[] firstRows = IntStream.range(0, 20).toArray();
+        ReadResult all = readWithSelection(file, options, predicate, expectedPayloads, _ -> {});
+        ReadResult selected = readWithSelection(file, options, predicate, expectedPayloads, page -> page.selectPositions(firstRows, 0, firstRows.length));
+        assertThat(selected.readPositions()).isPositive().isLessThan(all.readPositions() / 4);
+        assertThat(selected.dataPageReadCount()).isLessThan(all.dataPageReadCount() * 3 / 4);
+        // Every part is read whole by a request of its own, so leaving parts out saves both bytes and requests
+        assertThat(selected.readBytes()).isLessThan(all.readBytes());
+        assertThat(selected.dataRequests()).isLessThan(all.dataRequests());
+    }
+
+    // Reads the ids of every batch as a filter would, and the payloads of the batches of at least 100 rows, the only ones the filter passes,
+    // so the payloads of the other batches are skipped. The selection is applied to these batches.
+    private static ReadResult readWithSelection(Slice file, ParquetReaderOptions options, TupleDomain<String> predicate, List<String> expectedPayloads, Consumer<SourcePage> select)
+            throws IOException
+    {
+        CountingParquetDataSource dataSource = dataSource(file, options);
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
+        int footerRequests = dataSource.requests();
+        long readPositions = 0;
+        try (ParquetReader reader = createParquetReader(dataSource, metadata, options, newSimpleAggregatedMemoryContext(), ImmutableList.of(BIGINT, VARCHAR), ImmutableList.of("id", "payload"), predicate)) {
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                page.getBlock(0);
+                if (page.getPositionCount() < 100) {
+                    continue;
+                }
+                select.accept(page);
+                Block ids = page.getBlock(0);
+                Block payloads = page.getBlock(1);
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    assertThat(VARCHAR.getSlice(payloads, position).toStringUtf8()).isEqualTo(expectedPayloads.get(toIntExact(BIGINT.getLong(ids, position))));
+                }
+                readPositions += page.getPositionCount();
+            }
+            return new ReadResult(readPositions, reader.getDataPageReadCount(), dataSource.getReadBytes(), dataSource.requests() - footerRequests);
+        }
+    }
+
+    @Test
+    void testLastPageOfFilteredOffsetIndexWithV2Pages(@TempDir Path directory)
+            throws IOException
+    {
+        // Every page has 100 rows, and the ids are sorted, so the column index of the id column selects the rows [100, 700) of the pages holding the ids
+        // of the predicate. The filtered offset index ends with the page of rows [600, 700), and leaves out the pages of the row group after it.
+        MessageType schema = Types.buildMessage()
+                .required(INT64).named("id")
+                .required(INT64).named("value")
+                .named("test");
+        Path file = directory.resolve("v2-pages.parquet");
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file))
+                .withType(schema)
+                .withWriteMode(OVERWRITE)
+                .withWriterVersion(PARQUET_2_0)
+                .withDictionaryEncoding(false)
+                .withPageRowCountLimit(100)
+                .build()) {
+            SimpleGroupFactory factory = new SimpleGroupFactory(schema);
+            for (long row = 0; row < 2_000; row++) {
+                writer.write(factory.newGroup().append("id", row).append("value", row * 3));
+            }
+        }
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxReadBlockRowCount(50)
+                .build();
+        ParquetDataSource dataSource = new TestingParquetDataSource(wrappedBuffer(Files.readAllBytes(file)), options);
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
+        ColumnChunkMetadata valueChunk = getOnlyElement(metadata.getBlocks()).columns().getLast();
+        // Data pages V2 give their row counts, which are checked against the offset index
+        assertThat(valueChunk.getEncodingStats().usesV2Pages()).isTrue();
+
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("id", Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 150L, true, 649L, true)), false)));
+        try (ParquetReader reader = createParquetReader(dataSource, metadata, options, newSimpleAggregatedMemoryContext(), ImmutableList.of(BIGINT, BIGINT), ImmutableList.of("id", "value"), predicate)) {
+            List<Long> ids = new ArrayList<>();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                Block idBlock = page.getBlock(0);
+                long firstId = BIGINT.getLong(idBlock, 0);
+                // The values are read only in the last batch, so the pages before it are skipped by the offset index, which then checks the last page
+                if (firstId >= 650) {
+                    Block valueBlock = page.getBlock(1);
+                    for (int position = 0; position < page.getPositionCount(); position++) {
+                        assertThat(BIGINT.getLong(valueBlock, position)).isEqualTo(BIGINT.getLong(idBlock, position) * 3);
+                    }
+                }
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    ids.add(BIGINT.getLong(idBlock, position));
+                }
+            }
+            assertThat(ids).isEqualTo(LongStream.range(100, 700).boxed().toList());
+        }
     }
 
     @Test
