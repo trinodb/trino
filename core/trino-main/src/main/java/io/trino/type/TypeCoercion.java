@@ -143,11 +143,53 @@ public final class TypeCoercion
     // based on `the comparison-preimage cast eligibility rules`
     public boolean isInjectiveCoercion(Type source, Type result)
     {
+        // Identity and null-only coercions are injective
+        if (source.equals(result) || source.equals(UnknownType.UNKNOWN)) {
+            return true;
+        }
+
+        // A container coercion is injective only when every field, element, key, and value coercion is injective
+        if (source instanceof RowType sourceType && result instanceof RowType resultType) {
+            List<Field> sourceFields = sourceType.getFields();
+            List<Field> resultFields = resultType.getFields();
+            if (sourceFields.size() != resultFields.size()) {
+                return false;
+            }
+            for (int i = 0; i < sourceFields.size(); i++) {
+                if (!isInjectiveCoercion(sourceFields.get(i).getType(), resultFields.get(i).getType())) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        if (source.getBaseName().equals(result.getBaseName()) && isCovariantParametrizedType(source)) {
+            List<Type> sourceTypeParameters = source.getTypeParameters();
+            List<Type> resultTypeParameters = result.getTypeParameters();
+            checkState(sourceTypeParameters.size() == resultTypeParameters.size());
+            for (int i = 0; i < sourceTypeParameters.size(); i++) {
+                if (!isInjectiveCoercion(sourceTypeParameters.get(i), resultTypeParameters.get(i))) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // Values that differ only in trailing spaces are equal once padded to char
+        if (source instanceof VarcharType && result instanceof CharType) {
+            return false;
+        }
+
+        // Widening the precision of a zoned value keeps it, but adding a time zone does not
+        if (result instanceof TimestampWithTimeZoneType) {
+            return source instanceof TimestampWithTimeZoneType && canCoerce(source, result);
+        }
+        if (result instanceof TimeWithTimeZoneType) {
+            return source instanceof TimeWithTimeZoneType && canCoerce(source, result);
+        }
+
         if ((source.equals(BIGINT) && result.equals(DOUBLE)) ||
                 (source.equals(BIGINT) && result.equals(REAL)) ||
-                (source.equals(INTEGER) && result.equals(REAL)) ||
-                result instanceof TimestampWithTimeZoneType ||
-                result instanceof TimeWithTimeZoneType) {
+                (source.equals(INTEGER) && result.equals(REAL))) {
             return false;
         }
 
