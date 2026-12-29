@@ -15,6 +15,7 @@ package io.trino.parquet.reader.flat;
 
 import io.airlift.slice.Slice;
 import io.trino.parquet.reader.SimpleSliceInputStream;
+import org.apache.parquet.io.ParquetDecodingException;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.ParquetReaderUtils.castToByteNegate;
@@ -228,6 +229,9 @@ public class NullsDecoders
                 rleValue = input.readByte() == 0;
             }
             else {
+                if (valuesLeftInGroup > Integer.MAX_VALUE / Byte.SIZE) {
+                    throw new ParquetDecodingException("Corrupted Parquet file: bit-packed run of %s groups of 8 values is too long".formatted(valuesLeftInGroup));
+                }
                 // Only full bytes are encoded
                 valuesLeftInGroup *= Byte.SIZE;
             }

@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import io.airlift.slice.Slice;
 import io.trino.parquet.reader.SimpleSliceInputStream;
 import jdk.incubator.vector.VectorShape;
+import org.apache.parquet.io.ParquetDecodingException;
 
 import java.util.Arrays;
 
@@ -165,8 +166,11 @@ public final class RleBitPackingHybridDecoder
             rleValue = readFixedWidthInt(input, byteWidth);
         }
         else {
+            if (valuesLeftInGroup > Integer.MAX_VALUE / EXTRACT_BATCH_SIZE) {
+                throw new ParquetDecodingException("Corrupted Parquet file: bit-packed run of %s groups of 8 values is too long".formatted(valuesLeftInGroup));
+            }
             // Only full bytes are encoded
-            valuesLeftInGroup *= 8;
+            valuesLeftInGroup *= EXTRACT_BATCH_SIZE;
         }
     }
 
