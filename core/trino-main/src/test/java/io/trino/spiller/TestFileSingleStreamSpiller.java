@@ -32,6 +32,7 @@ import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.buffer.PagesSerdeUtil;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.MemoryReservationHandler;
+import io.trino.operator.SpillContext;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -54,6 +55,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
@@ -68,11 +70,14 @@ import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.PagesSerdes.createSpillingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
+import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.operator.PageAssertions.assertPagesEqual;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.lang.Math.max;
 import static java.nio.file.Files.newInputStream;
 import static java.util.Collections.nCopies;
@@ -313,6 +318,57 @@ public class TestFileSingleStreamSpiller
         }
         finally {
             deleteRecursively(spillPath, ALLOW_INSECURE);
+        }
+    }
+
+    @Test
+    public void testConstructorFailureCleansUpCreatedSpillFiles()
+            throws Exception
+    {
+        Path validSpillPath = Files.createTempDirectory("tmp");
+        Path missingSpillPath = validSpillPath.resolve("nonexistent");
+        try {
+            PagesSerdeFactory serdeFactory = createSpillingPagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, NONE);
+            LocalMemoryContext memoryContext = newSimpleAggregatedMemoryContext().newLocalMemoryContext("test");
+            AtomicBoolean spillContextClosed = new AtomicBoolean();
+            SpillContext spillContext = new SpillContext()
+            {
+                @Override
+                public void updateBytes(long bytes) {}
+
+                @Override
+                public SpillContext newLocalSpillContext()
+                {
+                    return this;
+                }
+
+                @Override
+                public void close()
+                {
+                    spillContextClosed.set(true);
+                }
+            };
+            AtomicBoolean errorHandlerCalled = new AtomicBoolean();
+
+            assertTrinoExceptionThrownBy(() -> new FileSingleStreamSpiller(
+                    serdeFactory,
+                    Optional.empty(),
+                    executor,
+                    ImmutableList.of(validSpillPath, missingSpillPath),
+                    new SpillerStats(),
+                    spillContext,
+                    memoryContext,
+                    () -> errorHandlerCalled.set(true)))
+                    .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                    .hasMessage("Failed to create spill file");
+
+            assertThat(listFiles(validSpillPath)).isEmpty();
+            assertThat(memoryContext.getBytes()).isZero();
+            assertThat(spillContextClosed).isTrue();
+            assertThat(errorHandlerCalled).isTrue();
+        }
+        finally {
+            deleteRecursively(validSpillPath, ALLOW_INSECURE);
         }
     }
 
