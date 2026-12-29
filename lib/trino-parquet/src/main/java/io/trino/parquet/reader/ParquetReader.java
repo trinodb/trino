@@ -199,9 +199,9 @@ public class ParquetReader
 
     private AggregatedMemoryContext currentRowGroupMemoryContext;
     private final Map<ChunkKey, ChunkedInputStream> chunkReaders;
-    // Each entry is built while planning the reads and taken when its column chunk is opened, or dropped with its row group
+    // Each entry of these maps is built while planning the reads and taken when its column chunk is opened, or dropped with its row group
     private final Map<ChunkKey, FilteredOffsetIndex> filteredOffsetIndexes = new HashMap<>();
-    private final Map<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders;
+    private final Map<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders = new HashMap<>();
     private final Optional<ParquetWriteValidation> writeValidation;
     private final Optional<WriteChecksumBuilder> writeChecksumBuilder;
     private final Optional<StatisticsValidation> rowGroupStatisticsValidation;
@@ -307,7 +307,6 @@ public class ParquetReader
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
-        ImmutableMap.Builder<ChunkKey, Supplier<OffsetIndex>> offsetIndexLoaders = ImmutableMap.builder();
         ImmutableList.Builder<PhysicalColumn> allPhysicalColumnsBuilder = ImmutableList.builder();
         for (PrimitiveField field : primitiveFields) {
             allPhysicalColumnsBuilder.add(new PhysicalColumn(field.getId(), field.getDescriptor()));
@@ -334,22 +333,30 @@ public class ParquetReader
                 long startingPosition = chunkMetadata.getStartingPos();
                 long totalLength = chunkMetadata.getTotalSize();
                 long totalDataSize = 0;
-                FilteredOffsetIndex filteredOffsetIndex = null;
+                OffsetIndex offsetIndex = null;
                 if (blockRowRanges[rowGroup] != null) {
-                    filteredOffsetIndex = getFilteredOffsetIndex(blockRowRanges[rowGroup], rowGroup, rowGroupRowCount, columnPath);
+                    offsetIndex = getOffsetIndex(rowGroup, columnPath);
                 }
-                if (filteredOffsetIndex == null) {
+                if (offsetIndex == null) {
                     DiskRange range = new DiskRange(startingPosition, totalLength);
                     totalDataSize = range.length();
                     ranges.put(new ChunkKey(columnId, rowGroup), range);
                 }
                 else {
-                    filteredOffsetIndexes.put(new ChunkKey(columnId, rowGroup), filteredOffsetIndex);
+                    ChunkKey chunkKey = new ChunkKey(columnId, rowGroup);
+                    FilteredOffsetIndex filteredOffsetIndex = FilteredOffsetIndex.filterOffsetIndex(offsetIndex, blockRowRanges[rowGroup].getParquetRowRanges(), rowGroupRowCount);
+                    filteredOffsetIndexes.put(chunkKey, filteredOffsetIndex);
+                    // The pages of a flat column with no rows selected by a batch are skipped by their rows in the filtered offset index, without reading them.
+                    // Write validation reads every page to check it against the offset index.
+                    boolean skippablePages = isFlatColumn(field.descriptor()) && decryptionContext.isEmpty() && writeValidation.isEmpty() && usableOffsetIndex(offsetIndex, chunkMetadata, rowGroupRowCount) != null;
+                    if (skippablePages) {
+                        offsetIndexLoaders.put(chunkKey, () -> filteredOffsetIndex);
+                    }
                     List<OffsetRange> offsetRanges = filteredOffsetIndex.calculateOffsetRanges(startingPosition);
                     for (OffsetRange offsetRange : offsetRanges) {
                         DiskRange range = new DiskRange(offsetRange.getOffset(), offsetRange.getLength());
                         totalDataSize += range.length();
-                        ranges.put(new ChunkKey(columnId, rowGroup), range);
+                        ranges.put(chunkKey, range);
                     }
                     // Initialize columnIndexRowsFiltered only when column indexes are found and used
                     columnIndexRowsFiltered = 0;
@@ -392,7 +399,6 @@ public class ParquetReader
             this.columnPrimitiveFields = ImmutableList.of();
         }
         this.chunkReaders = dataSource.planRead(ranges, memoryContext);
-        this.offsetIndexLoaders = offsetIndexLoaders.buildOrThrow();
     }
 
     @Override
@@ -406,6 +412,7 @@ public class ParquetReader
         levelsReaders.clear();
         // Release the offset indexes of the column chunks which were not opened
         filteredOffsetIndexes.clear();
+        offsetIndexLoaders.clear();
         nextRowGroupColumns = ImmutableList.of();
 
         for (ChunkedInputStream chunkedInputStream : chunkReaders.values()) {
@@ -1287,6 +1294,7 @@ public class ParquetReader
         for (PhysicalColumn field : physicalColumns) {
             ChunkKey chunkKey = new ChunkKey(field.id(), currentRowGroup);
             filteredOffsetIndexes.remove(chunkKey);
+            offsetIndexLoaders.remove(chunkKey);
             ChunkedInputStream chunkedStream = chunkReaders.get(chunkKey);
             if (chunkedStream != null) {
                 chunkedStream.close();
@@ -1662,7 +1670,7 @@ public class ParquetReader
     }
 
     @Nullable
-    private FilteredOffsetIndex getFilteredOffsetIndex(FilteredRowRanges rowRanges, int rowGroup, long rowGroupRowCount, ColumnPath columnPath)
+    private OffsetIndex getOffsetIndex(int rowGroup, ColumnPath columnPath)
     {
         Optional<ColumnIndexStore> rowGroupColumnIndexStore = this.rowGroups.get(rowGroup).columnIndexStore();
         if (rowGroupColumnIndexStore.isEmpty()) {
@@ -1670,10 +1678,9 @@ public class ParquetReader
         }
         // We have a selective rowRanges for the rowGroup, every column must have a valid offset index
         // to figure out which rows need to be read from the required parquet pages
-        OffsetIndex offsetIndex = requireNonNull(
+        return requireNonNull(
                 rowGroupColumnIndexStore.get().getOffsetIndex(columnPath),
                 format("Missing OffsetIndex for column %s", columnPath));
-        return FilteredOffsetIndex.filterOffsetIndex(offsetIndex, rowRanges.getParquetRowRanges(), rowGroupRowCount);
     }
 
     private ColumnChunk readPrimitive(PrimitiveField field)
@@ -1771,7 +1778,7 @@ public class ParquetReader
         OffsetIndex offsetIndex = filteredOffsetIndexes.remove(chunkKey);
         ChunkedInputStream columnChunkInputStream = chunkReaders.get(chunkKey);
         // Allows to skip whole pages without decoding or reading them
-        Supplier<OffsetIndex> offsetIndexLoader = offsetIndexLoaders.get(chunkKey);
+        Supplier<OffsetIndex> offsetIndexLoader = offsetIndexLoaders.remove(chunkKey);
         long rowGroupRowCount = currentBlockMetadata.getRowCount();
         PageReader pageReader = createPageReader(
                 dataSource.getId(),

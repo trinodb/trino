@@ -32,7 +32,12 @@ public interface RowRangesIterator
 
     void resetForNewPage(OptionalLong firstRowIndex);
 
-    boolean isPageFullyConsumed(int pageValueCount);
+    /// Returns how many of the next values of the current page are within the row ranges, without moving forward.
+    int getRowCountInRanges(int valueCount);
+
+    /// Returns how many of the rows starting at the row index are within the row ranges, without moving forward.
+    /// The rows must not precede the row ranges already passed.
+    int getRowCountInRanges(long firstRowIndex, int rowCount);
 
     class AllRowRangesIterator
             implements RowRangesIterator
@@ -65,9 +70,15 @@ public interface RowRangesIterator
         public void resetForNewPage(OptionalLong firstRowIndex) {}
 
         @Override
-        public boolean isPageFullyConsumed(int pageValueCount)
+        public int getRowCountInRanges(int valueCount)
         {
-            return true;
+            return valueCount;
+        }
+
+        @Override
+        public int getRowCountInRanges(long firstRowIndex, int rowCount)
+        {
+            return rowCount;
         }
     }
 

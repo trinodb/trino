@@ -115,6 +115,10 @@ public final class ChunkedInputStream
             // Nothing was read yet
             return chunks.getFirst().getDiskOffset();
         }
+        if (!current.isReadable() && hasNextChunk()) {
+            // The chunks may leave gaps between them, so the next byte comes from the start of the next chunk
+            return chunks.get(nextChunk).getDiskOffset();
+        }
         return currentChunkReader.getDiskOffset() + current.position();
     }
 

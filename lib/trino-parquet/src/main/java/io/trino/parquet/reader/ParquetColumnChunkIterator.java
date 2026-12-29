@@ -58,12 +58,13 @@ public final class ParquetColumnChunkIterator
     private final ColumnChunkMetadata metadata;
     private final ChunkedInputStream input;
     private final OffsetIndex offsetIndex;
-    // The offset index of the whole column chunk, used to find the pages to skip. Null disables skipping
+    // The offset index of the pages to read from the column chunk, which are all of them unless row ranges filter them, used to find the pages to skip. Null disables skipping
     @Nullable
     private final Supplier<OffsetIndex> columnChunkOffsetIndexLoader;
     // Set once the offset index is loaded, the data pages read after that are checked against it
     @Nullable
     private OffsetIndex loadedColumnChunkOffsetIndex;
+    private final long rowGroupRowCount;
     private final Optional<ColumnDecryptionContext> decryptionContext;
     private final long maxPageReadSizeInBytes;
 
@@ -87,6 +88,7 @@ public final class ParquetColumnChunkIterator
             ChunkedInputStream input,
             @Nullable OffsetIndex offsetIndex,
             @Nullable Supplier<OffsetIndex> columnChunkOffsetIndexLoader,
+            long rowGroupRowCount,
             Optional<ColumnDecryptionContext> decryptionContext,
             long maxPageReadSizeInBytes)
     {
@@ -97,6 +99,7 @@ public final class ParquetColumnChunkIterator
         this.input = requireNonNull(input, "input is null");
         this.offsetIndex = offsetIndex;
         this.columnChunkOffsetIndexLoader = columnChunkOffsetIndexLoader == null ? null : Suppliers.memoize(columnChunkOffsetIndexLoader::get);
+        this.rowGroupRowCount = rowGroupRowCount;
         this.decryptionContext = requireNonNull(decryptionContext, "decryptionContext is null");
         checkArgument(maxPageReadSizeInBytes > 0, "maxPageReadSizeInBytes must be positive");
         this.maxPageReadSizeInBytes = maxPageReadSizeInBytes;
@@ -234,8 +237,9 @@ public final class ParquetColumnChunkIterator
         if (index.getOffset(dataPageCount) != pageOffset) {
             throw new ParquetDecodingException("Offset index of column %s in %s has data page %s at offset %s, but the page is at offset %s".formatted(descriptor, dataSourceId, dataPageCount, index.getOffset(dataPageCount), pageOffset));
         }
-        if (pageRowCount.isPresent() && dataPageCount + 1 < index.getPageCount()) {
-            long indexedRowCount = index.getFirstRowIndex(dataPageCount + 1) - index.getFirstRowIndex(dataPageCount);
+        if (pageRowCount.isPresent()) {
+            // The offset index may hold only some pages of the column chunk, so the end of a page is not the start of the next one in the index
+            long indexedRowCount = index.getLastRowIndex(dataPageCount, rowGroupRowCount) + 1 - index.getFirstRowIndex(dataPageCount);
             if (indexedRowCount != pageRowCount.orElseThrow()) {
                 throw new ParquetDecodingException("Offset index of column %s in %s has %s rows in data page %s, but the page has %s rows".formatted(descriptor, dataSourceId, indexedRowCount, dataPageCount, pageRowCount.orElseThrow()));
             }

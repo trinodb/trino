@@ -37,7 +37,8 @@ public class TestRowRangesIterator
         assertThat(ranges.advanceRange(100)).isEqualTo(100);
         assertThat(ranges.seekForward(100)).isEqualTo(100);
         assertThat(ranges.getRowsLeftInCurrentRange()).isEqualTo(Integer.MAX_VALUE);
-        assertThat(ranges.isPageFullyConsumed(100)).isTrue();
+        assertThat(ranges.getRowCountInRanges(100)).isEqualTo(100);
+        assertThat(ranges.getRowCountInRanges(5, 100)).isEqualTo(100);
     }
 
     @Test
@@ -81,25 +82,6 @@ public class TestRowRangesIterator
         assertThatThrownBy(() -> createRowRangesIterator(range(20, 30), range(50, 99))
                 .resetForNewPage(OptionalLong.of(100)))
                 .isInstanceOf(VerifyException.class);
-    }
-
-    @Test
-    public void testIsPageFullyConsumed()
-    {
-        RowRangesIterator ranges = createRowRangesIterator(range(20, 30), range(50, 99));
-        ranges.resetForNewPage(OptionalLong.of(0));
-        assertThat(ranges.isPageFullyConsumed(5)).isFalse();
-        assertThat(ranges.isPageFullyConsumed(31)).isFalse();
-
-        ranges = createRowRangesIterator(range(20, 30), range(50, 99));
-        ranges.resetForNewPage(OptionalLong.of(20));
-        assertThat(ranges.isPageFullyConsumed(11)).isTrue();
-        assertThat(ranges.isPageFullyConsumed(12)).isFalse();
-
-        ranges = createRowRangesIterator(range(20, 30), range(50, 99));
-        ranges.resetForNewPage(OptionalLong.of(25));
-        assertThat(ranges.isPageFullyConsumed(6)).isTrue();
-        assertThat(ranges.isPageFullyConsumed(7)).isFalse();
     }
 
     @Test
@@ -155,6 +137,25 @@ public class TestRowRangesIterator
         RowRangesIterator consumedRange = ranges;
         assertThatThrownBy(() -> consumedRange.seekForward(1))
                 .isInstanceOf(IllegalStateException.class);
+    }
+
+    @Test
+    public void testGetRowCountInRanges()
+    {
+        RowRangesIterator ranges = createRowRangesIterator(range(20, 30), range(50, 99));
+        assertThat(ranges.getRowCountInRanges(0, 20)).isEqualTo(0);
+        assertThat(ranges.getRowCountInRanges(0, 100)).isEqualTo(61);
+        assertThat(ranges.getRowCountInRanges(25, 30)).isEqualTo(11);
+        assertThat(ranges.getRowCountInRanges(31, 25)).isEqualTo(6);
+
+        ranges.resetForNewPage(OptionalLong.of(10));
+        assertThat(ranges.getRowCountInRanges(15)).isEqualTo(5);
+        assertThat(ranges.seekForward(15)).isEqualTo(5);
+        // The counts do not move the ranges forward
+        assertThat(ranges.getRowCountInRanges(30)).isEqualTo(11);
+        assertThat(ranges.seekForward(30)).isEqualTo(11);
+        // The rows after the ranges already passed are counted from the given row, even when it is before the current row
+        assertThat(ranges.getRowCountInRanges(31, 69)).isEqualTo(50);
     }
 
     private static RowRangesIterator createRowRangesIterator(RowRange... ranges)

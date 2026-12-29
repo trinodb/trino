@@ -270,6 +270,23 @@ public class TestChunkedInputStream
         }
     }
 
+    @Test
+    public void testFilePositionBetweenChunksWithGap()
+            throws IOException
+    {
+        // chunks at positions 100 and 110 of the file, with a gap between them
+        ChunkedInputStream input = new ChunkedInputStream(ImmutableList.of(
+                new TestingChunkReader(Slices.wrappedBuffer(new byte[] {0, 1}), 100),
+                new TestingChunkReader(Slices.wrappedBuffer(new byte[] {2, 3}), 110)));
+        assertThat(input.getFilePosition()).isEqualTo(100);
+        input.readNBytes(2);
+        // the next byte is the first one of the next chunk
+        assertThat(input.getFilePosition()).isEqualTo(110);
+        assertThat(input.read()).isEqualTo(2);
+        assertThat(input.getFilePosition()).isEqualTo(111);
+        input.close();
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     public void testChunkDroppedBeforeNextChunkIsRead(boolean skip)

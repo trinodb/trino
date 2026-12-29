@@ -16,12 +16,13 @@ package io.trino.parquet.reader.flat;
 import io.trino.parquet.reader.FilteredRowRanges;
 import io.trino.parquet.reader.FilteredRowRanges.RowRange;
 
-import java.util.Iterator;
+import java.util.List;
 import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -58,9 +59,10 @@ import static java.util.Objects.requireNonNull;
 public class FilteredRowRangesIterator
         implements RowRangesIterator
 {
-    private final Iterator<RowRange> rowRangeIterator;
+    private final List<RowRange> rowRanges;
 
     // The current row range
+    private int currentRangeIndex;
     private RowRange currentRange;
 
     private long pageFirstRowIndex = -1;
@@ -69,11 +71,11 @@ public class FilteredRowRangesIterator
     public FilteredRowRangesIterator(FilteredRowRanges rowRanges)
     {
         requireNonNull(rowRanges, "rowRanges is null");
-        this.rowRangeIterator = rowRanges.getRowRanges().iterator();
+        this.rowRanges = rowRanges.getRowRanges();
         // We don't handle the empty rowRanges case because that should result in all pages getting eliminated
         // and nothing should be read from file for that particular row group
-        checkArgument(this.rowRangeIterator.hasNext(), "rowRanges is empty");
-        nextRange();
+        checkArgument(!this.rowRanges.isEmpty(), "rowRanges is empty");
+        currentRange = this.rowRanges.getFirst();
     }
 
     /**
@@ -100,7 +102,7 @@ public class FilteredRowRangesIterator
             return chunkSize;
         }
         pageValuesConsumed += rowsLeftInRange;
-        if (rowRangeIterator.hasNext()) {
+        if (hasNextRange()) {
             nextRange();
         }
         else {
@@ -147,7 +149,7 @@ public class FilteredRowRangesIterator
             else {
                 // chunkSize can never go beyond rowRanges end
                 checkState(
-                        rowRangeIterator.hasNext(),
+                        hasNextRange(),
                         "Reached end of filtered rowRanges with chunkSize %s, currentIndex %s, pageFirstRowIndex %s, pageValuesConsumed %s",
                         chunkSize,
                         currentIndex,
@@ -206,19 +208,57 @@ public class FilteredRowRangesIterator
         verify(pageFirstRowIndex <= rangeEnd);
     }
 
-    /**
-     * Returns whether the current page with the provided value count
-     * is fully contained within the current row range.
-     */
     @Override
-    public boolean isPageFullyConsumed(int pageValueCount)
+    public int getRowCountInRanges(int valueCount)
     {
-        return pageFirstRowIndex >= currentRange.start()
-                && (pageFirstRowIndex + pageValueCount) <= currentRange.end() + 1;
+        checkState(pageFirstRowIndex >= 0, "pageFirstRowIndex %s cannot be negative", pageFirstRowIndex);
+        return getRowCountInRanges(pageFirstRowIndex + pageValuesConsumed, valueCount);
+    }
+
+    @Override
+    public int getRowCountInRanges(long firstRowIndex, int rowCount)
+    {
+        checkArgument(firstRowIndex >= 0, "firstRowIndex %s cannot be negative", firstRowIndex);
+        checkArgument(rowCount >= 0, "rowCount %s cannot be negative", rowCount);
+        long endRowIndex = firstRowIndex + rowCount;
+        long rowCountInRanges = 0;
+        for (int rangeIndex = findFirstRangeEndingAtOrAfter(firstRowIndex); rangeIndex < rowRanges.size(); rangeIndex++) {
+            RowRange range = rowRanges.get(rangeIndex);
+            if (range.start() >= endRowIndex) {
+                break;
+            }
+            // The range ends at or after the first row and starts before the end of the rows, so its overlap with them is not negative
+            rowCountInRanges += min(range.end() + 1, endRowIndex) - max(range.start(), firstRowIndex);
+        }
+        return toIntExact(rowCountInRanges);
+    }
+
+    // The rows may start many ranges after the current one, as when the pages before a batch are counted before the ranges are moved to the batch
+    private int findFirstRangeEndingAtOrAfter(long rowIndex)
+    {
+        // The ranges before the current range were passed, so they end before the current row
+        int low = currentRangeIndex;
+        int high = rowRanges.size();
+        while (low < high) {
+            int middle = (low + high) >>> 1;
+            if (rowRanges.get(middle).end() < rowIndex) {
+                low = middle + 1;
+            }
+            else {
+                high = middle;
+            }
+        }
+        return low;
+    }
+
+    private boolean hasNextRange()
+    {
+        return currentRangeIndex + 1 < rowRanges.size();
     }
 
     private void nextRange()
     {
-        currentRange = rowRangeIterator.next();
+        currentRangeIndex++;
+        currentRange = rowRanges.get(currentRangeIndex);
     }
 }
