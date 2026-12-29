@@ -395,9 +395,11 @@ public final class V2Admission
         if (!partitioning.equals(SOURCE_DISTRIBUTION) && !fragment.getPartitionedSources().isEmpty()) {
             return Optional.of("Bucketed table scan");
         }
-        if (searchFrom(fragment.getRoot()).where(node -> node instanceof TableScanNode scan && scan.getTable().catalogHandle().getType().isInternal()).matches()) {
-            // the splits of system tables are pinned to nodes, such as the coordinator, that may run no task
-            return Optional.of("Scan of a system table");
+        if (!fragment.getRemoteSourceNodes().isEmpty() &&
+                searchFrom(fragment.getRoot()).where(node -> node instanceof TableScanNode scan && scan.getTable().catalogHandle().getType().isInternal()).matches()) {
+            // the splits of system tables are pinned to nodes, such as the coordinator, that may run no task, and a stage that
+            // reads other stages cannot add a task for them, as the output buffers of the stages it reads are known up front
+            return Optional.of("Scan of a system table in a stage that reads other stages");
         }
         PartitioningHandle output = fragment.getOutputPartitioningScheme().getPartitioning().getHandle();
         if (!OUTPUT_PARTITIONINGS.contains(output)) {

@@ -277,6 +277,10 @@ final class TaskOutputSink
             ListenableFuture<Void> full = outputBuffer.isFull();
             if (!full.isDone()) {
                 beforeWait.run();
+                // the buffer also blocks while the memory pool does, which says nothing about its readers
+                if (outputBuffer.getStatus().overutilized()) {
+                    context.taskContext().outputBufferFull();
+                }
                 context.await(full, OUTPUT);
                 continue;
             }
