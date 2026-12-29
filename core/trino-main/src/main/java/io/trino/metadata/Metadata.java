@@ -44,6 +44,7 @@ import io.trino.spi.connector.JoinStatistics;
 import io.trino.spi.connector.JoinType;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.MaterializedViewFreshness;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.RelationType;
@@ -427,6 +428,11 @@ public interface Metadata
      * Begin refresh materialized view query
      */
     InsertTableHandle beginRefreshMaterializedView(Session session, TableHandle tableHandle, List<TableHandle> sourceTableHandles, RefreshType refreshType);
+
+    default InsertTableHandle beginRefreshMaterializedView(Session session, TableHandle tableHandle, List<TableHandle> sourceTableHandles, List<SourceView> sourceViews, RefreshType refreshType)
+    {
+        return beginRefreshMaterializedView(session, tableHandle, sourceTableHandles, refreshType);
+    }
 
     /**
      * Finish refresh materialized view query
@@ -861,6 +867,11 @@ public interface Metadata
      * The method is used by the engine to determine if a materialized view is current with respect to the tables it depends on.
      */
     MaterializedViewFreshness getMaterializedViewFreshness(Session session, QualifiedObjectName name, boolean considerGracePeriod);
+
+    default boolean canSkipMaterializedViewRefresh(Session session, QualifiedObjectName name, List<SourceView> sourceViews)
+    {
+        return getMaterializedViewFreshness(session, name, false).getFreshness() == MaterializedViewFreshness.Freshness.FRESH;
+    }
 
     /**
      * Rename the specified materialized view.

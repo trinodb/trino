@@ -33,6 +33,7 @@ import io.trino.metadata.TableLayout;
 import io.trino.spi.RefreshType;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.connector.RowChangeParadigm;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.WriterScalingOptions;
@@ -489,6 +490,7 @@ public class TableWriterNode
         private final List<TableHandle> sourceTableHandles;
         private final List<String> sourceTableFunctions;
         private final boolean hasNonDeterministicFunctions;
+        private final List<SourceView> sourceViews;
         private final RefreshType refreshType;
 
         public RefreshMaterializedViewReference(
@@ -497,6 +499,7 @@ public class TableWriterNode
                 List<TableHandle> sourceTableHandles,
                 List<String> sourceTableFunctions,
                 boolean hasNonDeterministicFunctions,
+                List<SourceView> sourceViews,
                 RefreshType refreshType)
         {
             this.table = requireNonNull(table, "table is null");
@@ -504,6 +507,7 @@ public class TableWriterNode
             this.sourceTableHandles = ImmutableList.copyOf(sourceTableHandles);
             this.sourceTableFunctions = ImmutableList.copyOf(sourceTableFunctions);
             this.hasNonDeterministicFunctions = hasNonDeterministicFunctions;
+            this.sourceViews = ImmutableList.copyOf(sourceViews);
             this.refreshType = requireNonNull(refreshType, "refreshType is null");
         }
 
@@ -547,6 +551,11 @@ public class TableWriterNode
             return hasNonDeterministicFunctions;
         }
 
+        public List<SourceView> getSourceViews()
+        {
+            return sourceViews;
+        }
+
         @Override
         public WriterScalingOptions getWriterScalingOptions(Metadata metadata, Session session)
         {
@@ -560,7 +569,7 @@ public class TableWriterNode
 
         public RefreshMaterializedViewReference withRefreshType(RefreshType refreshType)
         {
-            return new RefreshMaterializedViewReference(table, storageTableHandle, sourceTableHandles, sourceTableFunctions, hasNonDeterministicFunctions, refreshType);
+            return new RefreshMaterializedViewReference(table, storageTableHandle, sourceTableHandles, sourceTableFunctions, hasNonDeterministicFunctions, sourceViews, refreshType);
         }
     }
 

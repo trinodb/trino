@@ -73,6 +73,7 @@ import io.trino.spi.connector.JoinStatistics;
 import io.trino.spi.connector.JoinType;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.MaterializedViewFreshness;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RelationCommentMetadata;
@@ -179,6 +180,7 @@ import static io.trino.spi.StandardErrorCode.SYNTAX_ERROR;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.TABLE_REDIRECTION_ERROR;
 import static io.trino.spi.StandardErrorCode.UNSUPPORTED_TABLE_TYPE;
+import static io.trino.spi.connector.MaterializedViewFreshness.Freshness.FRESH;
 import static io.trino.spi.connector.MaterializedViewFreshness.Freshness.STALE;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
@@ -1302,6 +1304,12 @@ public final class MetadataManager
     @Override
     public InsertTableHandle beginRefreshMaterializedView(Session session, TableHandle tableHandle, List<TableHandle> sourceTableHandles, RefreshType refreshType)
     {
+        return beginRefreshMaterializedView(session, tableHandle, sourceTableHandles, ImmutableList.of(), refreshType);
+    }
+
+    @Override
+    public InsertTableHandle beginRefreshMaterializedView(Session session, TableHandle tableHandle, List<TableHandle> sourceTableHandles, List<SourceView> sourceViews, RefreshType refreshType)
+    {
         CatalogHandle catalogHandle = tableHandle.catalogHandle();
         CatalogMetadata catalogMetadata = getCatalogMetadataForWrite(session, catalogHandle);
         ConnectorMetadata metadata = catalogMetadata.getMetadata(session);
@@ -1317,6 +1325,7 @@ public final class MetadataManager
                 tableHandle.connectorHandle(),
                 sourceConnectorHandles,
                 sourceConnectorHandles.size() < sourceTableHandles.size(),
+                sourceViews,
                 getRetryPolicy(session).getRetryMode(),
                 refreshType);
 
@@ -1925,6 +1934,31 @@ public final class MetadataManager
 
     @Override
     public MaterializedViewFreshness getMaterializedViewFreshness(Session session, QualifiedObjectName viewName, boolean considerGracePeriod)
+    {
+        MaterializedViewFreshness freshness = getConnectorMaterializedViewFreshness(session, viewName, considerGracePeriod);
+        if (freshness.getFreshness() != FRESH || freshness.getSourceViews().isEmpty()) {
+            return freshness;
+        }
+        for (SourceView source : freshness.getSourceViews().get()) {
+            QualifiedObjectName name = convertFromSchemaTableName(source.name().getCatalogName()).apply(source.name().getSchemaTableName());
+            Optional<? extends ViewDefinition> view = source.materialized() ? getMaterializedView(session, name) : getView(session, name);
+            if (view.isEmpty() || !view.get().fingerprint().equals(source.fingerprint())) {
+                return new MaterializedViewFreshness(STALE, freshness.getLastKnownFreshTime());
+            }
+        }
+        return freshness;
+    }
+
+    @Override
+    public boolean canSkipMaterializedViewRefresh(Session session, QualifiedObjectName name, List<SourceView> sourceViews)
+    {
+        // Compare the definitions actually used by the refresh, rather than loading them a second time.
+        // An older snapshot with no recorded views will not match a refresh that reads a view.
+        MaterializedViewFreshness freshness = getConnectorMaterializedViewFreshness(session, name, false);
+        return freshness.getFreshness() == FRESH && freshness.getSourceViews().map(sourceViews::equals).orElse(true);
+    }
+
+    private MaterializedViewFreshness getConnectorMaterializedViewFreshness(Session session, QualifiedObjectName viewName, boolean considerGracePeriod)
     {
         Optional<CatalogMetadata> catalog = getOptionalCatalogMetadata(session, viewName.catalogName());
         if (catalog.isPresent()) {

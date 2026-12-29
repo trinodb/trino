@@ -22,6 +22,7 @@ import io.trino.sql.tree.FunctionCall;
 import io.trino.sql.tree.LocalTime;
 import io.trino.sql.tree.LocalTimestamp;
 import io.trino.sql.tree.Node;
+import io.trino.sql.tree.Query;
 import io.trino.sql.tree.SubqueryExpression;
 
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -68,18 +69,18 @@ public final class DeterminismEvaluator
     {
         requireNonNull(node, "node is null");
 
-        return hasTemporalFunction(node);
+        // Only a whole-query check needs to include expressions inside subqueries.
+        return hasTemporalFunction(node, node instanceof Query);
     }
 
-    private static boolean hasTemporalFunction(Node node)
+    private static boolean hasTemporalFunction(Node node, boolean includeSubqueries)
     {
         return switch (node) {
             case CurrentDate _, CurrentTime _, CurrentTimestamp _, LocalTime _, LocalTimestamp _ -> true;
-            // Don't traverse into subqueries within an expression
-            case SubqueryExpression _ -> false;
+            case SubqueryExpression _ when !includeSubqueries -> false;
             default -> {
                 AtomicBoolean found = new AtomicBoolean(false);
-                forEachChild(node, child -> found.compareAndSet(false, hasTemporalFunction(child)));
+                forEachChild(node, child -> found.compareAndSet(false, hasTemporalFunction(child, includeSubqueries)));
                 yield found.get();
             }
         };

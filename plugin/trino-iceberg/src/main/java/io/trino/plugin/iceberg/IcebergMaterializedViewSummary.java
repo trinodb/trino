@@ -16,6 +16,8 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import io.airlift.json.JsonCodec;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.SnapshotAncestryValidator;
 import org.apache.iceberg.SnapshotUpdate;
@@ -23,12 +25,18 @@ import org.apache.iceberg.SnapshotUpdate;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
+
+import static io.airlift.json.JsonCodec.listJsonCodec;
 
 public final class IcebergMaterializedViewSummary
 {
-    // Snapshot summary properties tracking the tables/functions a materialized view depends on, and its snapshot ids.
+    private static final JsonCodec<List<SourceView>> SOURCE_VIEWS_CODEC = listJsonCodec(SourceView.class);
+
+    // Snapshot summary properties tracking the dependencies of a materialized view.
     public static final String DEPENDS_ON_TABLES = "dependsOnTables";
+    public static final String DEPENDS_ON_VIEWS = "dependsOnViews";
     public static final String DEPENDS_ON_TABLE_FUNCTIONS = "dependsOnTableFunctions";
     public static final String DEPENDS_ON_NON_DETERMINISTIC_FUNCTIONS = "dependsOnNonDeterministicFunctions";
     // Value should be ISO-8601 formatted time instant
@@ -36,11 +44,56 @@ public final class IcebergMaterializedViewSummary
 
     private static final List<String> DEPENDENCY_SUMMARY_PROPERTIES = ImmutableList.of(
             DEPENDS_ON_TABLES,
+            DEPENDS_ON_VIEWS,
             DEPENDS_ON_TABLE_FUNCTIONS,
             DEPENDS_ON_NON_DETERMINISTIC_FUNCTIONS,
             TRINO_QUERY_START_TIME);
 
     private IcebergMaterializedViewSummary() {}
+
+    public static void storeSourceViews(SnapshotUpdate<?> update, List<SourceView> views)
+    {
+        if (!views.isEmpty()) {
+            update.set(DEPENDS_ON_VIEWS, SOURCE_VIEWS_CODEC.toJson(views));
+        }
+    }
+
+    /**
+     * Returns the source views recorded by the refresh that created the snapshot, or empty if they cannot be read.
+     */
+    public static Optional<List<SourceView>> sourceViews(Snapshot snapshot)
+    {
+        String json = snapshot.summary().get(DEPENDS_ON_VIEWS);
+        if (json == null) {
+            return Optional.of(ImmutableList.of());
+        }
+        try {
+            return Optional.of(ImmutableList.copyOf(SOURCE_VIEWS_CODEC.fromJson(json)));
+        }
+        catch (IllegalArgumentException | NullPointerException e) {
+            return Optional.empty();
+        }
+    }
+
+    public static boolean supportsIncrementalRefresh(List<SourceView> previous, List<SourceView> current)
+    {
+        if (previous.size() != current.size()) {
+            return false;
+        }
+        for (int i = 0; i < previous.size(); i++) {
+            SourceView before = previous.get(i);
+            SourceView after = current.get(i);
+            if (!before.name().equals(after.name()) || before.materialized() != after.materialized()) {
+                return false;
+            }
+            // The scan checks snapshot ancestry and operations, so a change to just a numeric pin is safe.
+            if (!before.fingerprint().equals(after.fingerprint()) &&
+                    (before.fingerprintWithoutVersion().isEmpty() || !before.fingerprintWithoutVersion().equals(after.fingerprintWithoutVersion()))) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /**
      * Carries forward the materialized view dependency summary properties onto the given snapshot update.

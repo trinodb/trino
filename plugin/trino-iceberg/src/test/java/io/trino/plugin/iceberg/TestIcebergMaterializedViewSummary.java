@@ -14,6 +14,8 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableMap;
+import io.trino.spi.connector.CatalogSchemaTableName;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Snapshot;
@@ -25,14 +27,19 @@ import org.junit.jupiter.api.Test;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ExecutorService;
 import java.util.function.Consumer;
 
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_NON_DETERMINISTIC_FUNCTIONS;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_TABLES;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_TABLE_FUNCTIONS;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.DEPENDS_ON_VIEWS;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.TRINO_QUERY_START_TIME;
 import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.carryForwardMaterializedViewDependencies;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.sourceViews;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.storeSourceViews;
+import static io.trino.plugin.iceberg.IcebergMaterializedViewSummary.supportsIncrementalRefresh;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestIcebergMaterializedViewSummary
@@ -45,12 +52,36 @@ public class TestIcebergMaterializedViewSummary
 
         Map<String, String> parentSummary = ImmutableMap.of(
                 DEPENDS_ON_TABLES, "catalog.schema.table=1",
+                DEPENDS_ON_VIEWS, "[]",
                 DEPENDS_ON_TABLE_FUNCTIONS, "false",
                 DEPENDS_ON_NON_DETERMINISTIC_FUNCTIONS, "false",
                 TRINO_QUERY_START_TIME, "2026-01-01T00:00:00Z");
 
         assertThat(snapshotUpdate.validateAncestry(List.of(new FakeSnapshot(parentSummary)))).isTrue();
         assertThat(snapshotUpdate.properties()).containsExactlyInAnyOrderEntriesOf(parentSummary);
+    }
+
+    @Test
+    public void testViewDependenciesOnUpgrade()
+    {
+        List<SourceView> previous = sourceViews(new FakeSnapshot(Map.of(DEPENDS_ON_TABLES, "schema.table=1"))).orElseThrow();
+        assertThat(previous).isEmpty();
+        assertThat(supportsIncrementalRefresh(previous, List.of())).isTrue();
+
+        SourceView view = new SourceView(new CatalogSchemaTableName("catalog", "schema", "view.with.dots"), false, "fingerprint", Optional.empty());
+        assertThat(supportsIncrementalRefresh(previous, List.of(view))).isFalse();
+
+        FakeSnapshotUpdate update = new FakeSnapshotUpdate();
+        storeSourceViews(update, List.of(view));
+        assertThat(sourceViews(new FakeSnapshot(update.properties()))).hasValue(List.of(view));
+    }
+
+    @Test
+    public void testInvalidViewDependencies()
+    {
+        assertThat(sourceViews(new FakeSnapshot(Map.of(DEPENDS_ON_VIEWS, "invalid")))).isEmpty();
+        assertThat(sourceViews(new FakeSnapshot(Map.of(DEPENDS_ON_VIEWS, "null")))).isEmpty();
+        assertThat(sourceViews(new FakeSnapshot(Map.of(DEPENDS_ON_VIEWS, "[{}]")))).isEmpty();
     }
 
     @Test

@@ -51,6 +51,7 @@ import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
 import io.trino.testing.sql.TestView;
+import org.apache.iceberg.DataOperations;
 import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.TableMetadata;
@@ -58,6 +59,8 @@ import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.TableProperties;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.time.Instant;
 import java.time.ZonedDateTime;
@@ -708,6 +711,44 @@ public abstract class BaseIcebergMaterializedViewTest
         assertThat(storageMetadata.snapshots()).hasSize(6).containsAll(storageSnapshots);
 
         assertUpdate("DROP MATERIALIZED VIEW materialized_view_replace");
+    }
+
+    @Test
+    public void testRefreshOnPinnedSourceDoesNotRewriteStorage()
+    {
+        String viewName = "pinned_source_mv" + randomNameSuffix();
+        try (TestTable source = newTrinoTable("pinned_source", "AS SELECT 1 AS value")) {
+            long pinnedSnapshotId = (long) computeScalar("SELECT snapshot_id FROM \"" + source.getName() + "$snapshots\"");
+            assertUpdate("CREATE MATERIALIZED VIEW " + viewName + " GRACE PERIOD INTERVAL '1' DAY " +
+                    "AS SELECT value FROM " + source.getName() + " FOR VERSION AS OF " + pinnedSnapshotId);
+
+            assertUpdate("REFRESH MATERIALIZED VIEW " + viewName, 1);
+            List<Snapshot> storageSnapshotsAfterFirstRefresh = getStorageTableMetadata(viewName).snapshots();
+            assertThat(query("SELECT * FROM " + viewName)).matches("VALUES 1");
+
+            // Advance the source past the pinned snapshot. The view still reads the pinned snapshot.
+            assertUpdate("INSERT INTO " + source.getName() + " VALUES 2", 1);
+            assertThat(query("SELECT * FROM " + viewName)).matches("VALUES 1");
+
+            // The pinned snapshot is unchanged, so the incremental interval is empty and the refreshes write no rows.
+            assertUpdate("REFRESH MATERIALIZED VIEW " + viewName, 0);
+            assertUpdate("REFRESH MATERIALIZED VIEW " + viewName, 0);
+
+            List<Snapshot> storageSnapshots = getStorageTableMetadata(viewName).snapshots();
+            assertThat(storageSnapshots).startsWith(storageSnapshotsAfterFirstRefresh.toArray(Snapshot[]::new));
+            List<Snapshot> refreshSnapshots = storageSnapshots.subList(storageSnapshotsAfterFirstRefresh.size(), storageSnapshots.size());
+            assertThat(refreshSnapshots).hasSize(2);
+            assertThat(refreshSnapshots).allSatisfy(snapshot -> {
+                assertThat(snapshot.operation()).isEqualTo(DataOperations.APPEND);
+                assertThat(snapshot.summary().getOrDefault("added-data-files", "0")).isEqualTo("0");
+                assertThat(snapshot.summary().get("total-data-files"))
+                        .isEqualTo(storageSnapshotsAfterFirstRefresh.getLast().summary().get("total-data-files"));
+            });
+            assertThat(query("SELECT * FROM " + viewName)).matches("VALUES 1");
+        }
+        finally {
+            assertUpdate("DROP MATERIALIZED VIEW IF EXISTS " + viewName);
+        }
     }
 
     @Test
@@ -1885,9 +1926,10 @@ public abstract class BaseIcebergMaterializedViewTest
                 assertUpdate("INSERT INTO " + source.getName() + " VALUES 2", 1);
                 assertThat(query("SELECT value FROM %s FOR VERSION AS OF %s".formatted(source.getName(), snapshotId))).matches("VALUES 1");
 
-                assertUpdate("REFRESH MATERIALIZED VIEW " + materializedViewName, 1);
+                // The pinned snapshot is unchanged, so the refreshes have nothing to write
+                assertUpdate("REFRESH MATERIALIZED VIEW " + materializedViewName, 0);
                 assertThat(query("TABLE " + materializedViewName)).matches("VALUES 1");
-                assertUpdate("REFRESH MATERIALIZED VIEW " + materializedViewName, 1);
+                assertUpdate("REFRESH MATERIALIZED VIEW " + materializedViewName, 0);
                 assertThat(query("TABLE " + materializedViewName)).matches("VALUES 1");
             }
             finally {
@@ -1929,6 +1971,153 @@ public abstract class BaseIcebergMaterializedViewTest
                 finally {
                     assertUpdate("DROP MATERIALIZED VIEW " + materializedViewName);
                 }
+            }
+        }
+    }
+
+    @Test
+    public void testIncrementalRefreshAfterAdvancingNestedViewPin()
+    {
+        try (TestTable source = newTrinoTable("test_view_pin_refresh", "AS SELECT 1 AS value")) {
+            long firstSnapshotId = getLatestSnapshotId(source.getName());
+            try (TestView inner = new TestView(getQueryRunner()::execute, "test_inner", "SELECT value FROM %s FOR VERSION AS OF %s".formatted(source.getName(), firstSnapshotId));
+                    TestView outer = new TestView(getQueryRunner()::execute, "test_outer", "SELECT value FROM " + inner.getName())) {
+                String name = "test_materialized_view_" + randomNameSuffix();
+                assertUpdate("CREATE MATERIALIZED VIEW " + name + " GRACE PERIOD INTERVAL '1' DAY AS SELECT value FROM " + outer.getName());
+                try {
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 1);
+                    assertUpdate("INSERT INTO " + source.getName() + " VALUES 2", 1);
+                    assertUpdate("INSERT INTO " + source.getName() + " VALUES 3", 1);
+
+                    assertUpdate("CREATE OR REPLACE VIEW %s AS SELECT value FROM %s FOR VERSION AS OF %s"
+                            .formatted(inner.getName(), source.getName(), getLatestSnapshotId(source.getName())));
+                    // Only the rows added after the old pin are written; a full refresh would write 3 rows
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 2);
+                    assertThat(query("TABLE " + name)).matches("VALUES 1, 2, 3");
+                    assertFreshness(name, "FRESH");
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 0);
+                }
+                finally {
+                    assertUpdate("DROP MATERIALIZED VIEW " + name);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testRefreshAfterReplacingViewWithSameSnapshot()
+    {
+        try (TestTable source = newTrinoTable("test_same_snapshot_view_refresh", "AS SELECT 1 AS value")) {
+            long snapshotId = getLatestSnapshotId(source.getName());
+            try (TestView sourceView = new TestView(
+                    getQueryRunner()::execute,
+                    "test_same_snapshot_source_" + randomNameSuffix(),
+                    "SELECT value FROM %s FOR VERSION AS OF %s".formatted(source.getName(), snapshotId))) {
+                String materializedViewName = "test_materialized_view_" + randomNameSuffix();
+                assertUpdate("CREATE MATERIALIZED VIEW %s GRACE PERIOD INTERVAL '1' DAY AS SELECT value FROM %s"
+                        .formatted(materializedViewName, sourceView.getName()));
+                try {
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + materializedViewName, 1);
+                    assertThat(query("TABLE " + materializedViewName)).matches("VALUES 1");
+
+                    assertUpdate("INSERT INTO " + source.getName() + " VALUES 2", 1);
+                    assertUpdate("CREATE OR REPLACE VIEW %s AS SELECT value + 10 AS value FROM %s FOR VERSION AS OF %s"
+                            .formatted(sourceView.getName(), source.getName(), snapshotId));
+                    assertThat(query("TABLE " + sourceView.getName())).matches("VALUES 11");
+
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + materializedViewName, 1);
+                    assertThat(query("TABLE " + materializedViewName)).matches("VALUES 11");
+                }
+                finally {
+                    assertUpdate("DROP MATERIALIZED VIEW " + materializedViewName);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testRefreshAfterReplacingNestedViewWithoutTableChanges()
+    {
+        try (TestTable source = newTrinoTable("test_view_refresh", "AS SELECT 1 AS value")) {
+            String pinnedSource = "%s FOR VERSION AS OF %s".formatted(source.getName(), getLatestSnapshotId(source.getName()));
+            try (TestView inner = new TestView(getQueryRunner()::execute, "test_inner", "SELECT value FROM " + pinnedSource);
+                    TestView outer = new TestView(getQueryRunner()::execute, "test_outer", "SELECT value FROM " + inner.getName())) {
+                String name = "test_materialized_view_" + randomNameSuffix();
+                assertUpdate("CREATE MATERIALIZED VIEW " + name + " GRACE PERIOD INTERVAL '1' DAY AS SELECT value FROM " + outer.getName());
+                try {
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 1);
+                    assertFreshness(name, "FRESH");
+                    assertUpdate("CREATE OR REPLACE VIEW " + inner.getName() + " AS SELECT value + 10 AS value FROM " + pinnedSource);
+                    assertFreshness(name, "STALE");
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 1);
+                    assertThat(query("TABLE " + name)).matches("VALUES 11");
+                    assertFreshness(name, "FRESH");
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 0);
+
+                    // Advancing main does not change the pinned input or the view definitions.
+                    assertUpdate("INSERT INTO " + source.getName() + " VALUES 2", 1);
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 0);
+                    assertThat(getStorageTableMetadata(name).currentSnapshot().summary().getOrDefault("added-data-files", "0")).isEqualTo("0");
+                    assertThat(query("TABLE " + name)).matches("VALUES 11");
+
+                    // A different projection cannot be applied only to the rows added after the old pin.
+                    assertUpdate("CREATE OR REPLACE VIEW %s AS SELECT value + 20 AS value FROM %s FOR VERSION AS OF %s"
+                            .formatted(inner.getName(), source.getName(), getLatestSnapshotId(source.getName())));
+                    assertUpdate("REFRESH MATERIALIZED VIEW " + name, 2);
+                    assertThat(query("TABLE " + name)).matches("VALUES 21, 22");
+                }
+                finally {
+                    assertUpdate("DROP MATERIALIZED VIEW " + name);
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testRefreshAfterReplacingViewWithNewData()
+    {
+        try (TestTable source = newTrinoTable("test_view_refresh", "AS SELECT 1 AS value");
+                TestView view = new TestView(getQueryRunner()::execute, "test_source_view", "SELECT value FROM " + source.getName())) {
+            String name = "test_materialized_view_" + randomNameSuffix();
+            assertUpdate("CREATE MATERIALIZED VIEW " + name + " GRACE PERIOD INTERVAL '0' SECOND AS SELECT value FROM " + view.getName());
+            try {
+                assertUpdate("REFRESH MATERIALIZED VIEW " + name, 1);
+                assertUpdate("INSERT INTO " + source.getName() + " VALUES 2", 1);
+                assertUpdate("REFRESH MATERIALIZED VIEW " + name, 1);
+                assertUpdate("ALTER MATERIALIZED VIEW " + name + " EXECUTE OPTIMIZE");
+                assertFreshness(name, "FRESH");
+
+                assertUpdate("CREATE OR REPLACE VIEW " + view.getName() + " AS SELECT value + 10 AS value FROM " + source.getName());
+                assertFreshness(name, "STALE");
+                assertThat(query("TABLE " + name)).matches("VALUES 11, 12");
+                assertUpdate("INSERT INTO " + source.getName() + " VALUES 3", 1);
+                assertUpdate("REFRESH MATERIALIZED VIEW " + name, 3);
+                assertThat(query("TABLE " + name)).matches("VALUES 11, 12, 13");
+            }
+            finally {
+                assertUpdate("DROP MATERIALIZED VIEW " + name);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"current_timestamp(6)", "(SELECT current_timestamp(6))"})
+    public void testRefreshRecomputesCurrentTimeFunctionInSourceView(String expression)
+    {
+        try (TestTable source = newTrinoTable("test_current_time_view", "AS SELECT 1 AS value");
+                TestView view = new TestView(getQueryRunner()::execute, "test_current_time_view", "SELECT value, %s AS ts FROM %s".formatted(expression, source.getName()))) {
+            String name = "test_materialized_view_" + randomNameSuffix();
+            assertUpdate("CREATE MATERIALIZED VIEW " + name + " AS SELECT value, ts FROM " + view.getName());
+            try {
+                assertUpdate("REFRESH MATERIALIZED VIEW " + name, 1);
+                assertFreshness(name, "UNKNOWN");
+                Object firstTimestamp = computeScalar("SELECT ts FROM " + name);
+
+                assertUpdate("REFRESH MATERIALIZED VIEW " + name, 1);
+                assertThat(computeScalar("SELECT ts FROM " + name)).isNotEqualTo(firstTimestamp);
+            }
+            finally {
+                assertUpdate("DROP MATERIALIZED VIEW " + name);
             }
         }
     }

@@ -76,6 +76,7 @@ import io.trino.spi.connector.JoinStatistics;
 import io.trino.spi.connector.JoinType;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.MaterializedViewFreshness;
+import io.trino.spi.connector.MaterializedViewFreshness.SourceView;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.RelationType;
@@ -773,6 +774,15 @@ public class TracingMetadata
         Span span = startSpan("beginRefreshMaterializedView", tableHandle);
         try (var _ = scopedSpan(span)) {
             return delegate.beginRefreshMaterializedView(session, tableHandle, sourceTableHandles, refreshType);
+        }
+    }
+
+    @Override
+    public InsertTableHandle beginRefreshMaterializedView(Session session, TableHandle tableHandle, List<TableHandle> sourceTableHandles, List<SourceView> sourceViews, RefreshType refreshType)
+    {
+        Span span = startSpan("beginRefreshMaterializedView", tableHandle);
+        try (var _ = scopedSpan(span)) {
+            return delegate.beginRefreshMaterializedView(session, tableHandle, sourceTableHandles, sourceViews, refreshType);
         }
     }
 
@@ -1586,6 +1596,15 @@ public class TracingMetadata
         Span span = startSpan("getMaterializedViewFreshness", name);
         try (var _ = scopedSpan(span)) {
             return delegate.getMaterializedViewFreshness(session, name, considerGracePeriod);
+        }
+    }
+
+    @Override
+    public boolean canSkipMaterializedViewRefresh(Session session, QualifiedObjectName name, List<SourceView> sourceViews)
+    {
+        Span span = startSpan("canSkipMaterializedViewRefresh", name);
+        try (var _ = scopedSpan(span)) {
+            return delegate.canSkipMaterializedViewRefresh(session, name, sourceViews);
         }
     }
 
