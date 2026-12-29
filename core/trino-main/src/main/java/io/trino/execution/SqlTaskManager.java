@@ -392,15 +392,25 @@ public class SqlTaskManager
         return ImmutableList.copyOf(tasks.asMap().values());
     }
 
+    public List<TaskInfo> getAllTaskInfo()
+    {
+        return getAllTaskInfo(false);
+    }
+
     /**
      * Gets all of the currently tracked tasks.  This will included
      * uninitialized, running, and completed tasks.
      */
-    public List<TaskInfo> getAllTaskInfo()
+    public List<TaskInfo> getAllTaskInfo(boolean summarize)
     {
         return tasks.asMap().values().stream()
-                .map(SqlTask::getTaskInfo)
+                .map(task -> task.getTaskInfo(summarize))
                 .collect(toImmutableList());
+    }
+
+    public TaskInfo getTaskInfo(TaskId taskId)
+    {
+        return getTaskInfo(taskId, false);
     }
 
     /**
@@ -410,13 +420,13 @@ public class SqlTaskManager
      * NOTE: this design assumes that only tasks that will eventually exist are
      * queried.
      */
-    public TaskInfo getTaskInfo(TaskId taskId)
+    public TaskInfo getTaskInfo(TaskId taskId, boolean summarize)
     {
         requireNonNull(taskId, "taskId is null");
 
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         sqlTask.recordHeartbeat();
-        return sqlTask.getTaskInfo();
+        return sqlTask.getTaskInfo(summarize);
     }
 
     /**
@@ -431,6 +441,11 @@ public class SqlTaskManager
         return sqlTask.getTaskStatus();
     }
 
+    public ListenableFuture<TaskInfo> getTaskInfo(TaskId taskId, long currentVersion)
+    {
+        return getTaskInfo(taskId, currentVersion, false);
+    }
+
     /**
      * Gets future info for the task after the state changes from
      * {@code current state}. If the task has not been created yet, an
@@ -440,13 +455,13 @@ public class SqlTaskManager
      * NOTE: this design assumes that only tasks that will eventually exist are
      * queried.
      */
-    public ListenableFuture<TaskInfo> getTaskInfo(TaskId taskId, long currentVersion)
+    public ListenableFuture<TaskInfo> getTaskInfo(TaskId taskId, long currentVersion, boolean summarize)
     {
         requireNonNull(taskId, "taskId is null");
 
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         sqlTask.recordHeartbeat();
-        return sqlTask.getTaskInfo(currentVersion);
+        return sqlTask.getTaskInfo(currentVersion, summarize);
     }
 
     /**
@@ -502,10 +517,11 @@ public class SqlTaskManager
             List<SplitAssignment> splitAssignments,
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
-            boolean speculative)
+            boolean speculative,
+            boolean summarize)
     {
         try {
-            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative)).call();
+            return versionEmbedder.embedVersion(() -> doUpdateTask(session, taskId, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, summarize)).call();
         }
         catch (Exception e) {
             throwIfUnchecked(e);
@@ -523,7 +539,8 @@ public class SqlTaskManager
             List<SplitAssignment> splitAssignments,
             OutputBuffers outputBuffers,
             Map<DynamicFilterId, Domain> dynamicFilterDomains,
-            boolean speculative)
+            boolean speculative,
+            boolean summarize)
     {
         requireNonNull(session, "session is null");
         requireNonNull(taskId, "taskId is null");
@@ -564,7 +581,7 @@ public class SqlTaskManager
                 });
 
         sqlTask.recordHeartbeat();
-        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative);
+        return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, summarize);
     }
 
     /**
@@ -614,38 +631,53 @@ public class SqlTaskManager
         tasks.getUnchecked(taskId).destroyTaskResults(bufferId);
     }
 
+    public TaskInfo cancelTask(TaskId taskId)
+    {
+        return cancelTask(taskId, false);
+    }
+
     /**
      * Cancels a task.  If the task does not already exist, it is created and then
      * canceled.
      */
-    public TaskInfo cancelTask(TaskId taskId)
+    public TaskInfo cancelTask(TaskId taskId, boolean summarize)
     {
         requireNonNull(taskId, "taskId is null");
 
-        return tasks.getUnchecked(taskId).cancel();
+        return tasks.getUnchecked(taskId).cancel(summarize);
+    }
+
+    public TaskInfo abortTask(TaskId taskId)
+    {
+        return abortTask(taskId, false);
     }
 
     /**
      * Aborts a task.  If the task does not already exist, it is created and then
      * aborted.
      */
-    public TaskInfo abortTask(TaskId taskId)
+    public TaskInfo abortTask(TaskId taskId, boolean summarize)
     {
         requireNonNull(taskId, "taskId is null");
 
-        return tasks.getUnchecked(taskId).abort();
+        return tasks.getUnchecked(taskId).abort(summarize);
+    }
+
+    public TaskInfo failTask(TaskId taskId, Throwable failure)
+    {
+        return failTask(taskId, failure, false);
     }
 
     /**
      * Fail a task.  If the task does not already exist, it is created and then
      * failed.
      */
-    public TaskInfo failTask(TaskId taskId, Throwable failure)
+    public TaskInfo failTask(TaskId taskId, Throwable failure, boolean summarize)
     {
         requireNonNull(taskId, "taskId is null");
         requireNonNull(failure, "failure is null");
 
-        return tasks.getUnchecked(taskId).failed(failure);
+        return tasks.getUnchecked(taskId).failed(failure, summarize);
     }
 
     @VisibleForTesting

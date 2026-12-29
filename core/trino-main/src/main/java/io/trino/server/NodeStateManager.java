@@ -85,7 +85,7 @@ public class NodeStateManager
     {
         this(nodeState,
                 requireNonNull(sqlTaskManager, "sqlTaskManager is null")::addStateChangeListener,
-                requireNonNull(sqlTaskManager, "sqlTaskManager is null")::getAllTaskInfo,
+                () -> requireNonNull(sqlTaskManager, "sqlTaskManager is null").getAllTaskInfo(true),
                 serverConfig,
                 shutdownAction,
                 lifeCycleManager,

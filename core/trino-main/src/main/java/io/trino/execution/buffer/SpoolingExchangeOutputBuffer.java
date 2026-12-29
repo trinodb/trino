@@ -101,6 +101,27 @@ public class SpoolingExchangeOutputBuffer
     }
 
     @Override
+    public OutputBufferInfo getSummarizedInfo()
+    {
+        BufferState state = stateMachine.getState();
+        LocalMemoryContext memoryContext = getMemoryContextOrNull();
+        long totalPages = totalPagesAdded.sum();
+        return new OutputBufferInfo(
+                "EXTERNAL",
+                state,
+                false,
+                state.canAddPages(),
+                memoryContext == null ? 0 : memoryContext.getBytes(),
+                totalPages,
+                totalRowsAdded.sum(),
+                totalPages,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+    }
+
+    @Override
     public BufferState getState()
     {
         return stateMachine.getState();

@@ -114,6 +114,30 @@ public class TestArbitraryOutputBuffer
     }
 
     @Test
+    public void testSummarizedInfoParity()
+    {
+        PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(ARBITRARY)
+                .withBuffer(FIRST, BROADCAST_PARTITION_ID)
+                .withBuffer(SECOND, BROADCAST_PARTITION_ID);
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(outputBuffers, sizeOfPages(10));
+
+        addPage(buffer, createPage(0));
+        addPage(buffer, createPage(1));
+        addPage(buffer, createPage(2));
+
+        // Read one page into FIRST's client buffer without acknowledging yet so both master and client buffers hold pages
+        BufferResult result = getBufferResult(buffer, FIRST, 0, sizeOfPages(1), MAX_WAIT);
+        OutputBufferInfo withAssignedPage = buffer.getSummarizedInfo();
+        assertThat(withAssignedPage).isEqualTo(buffer.getInfo().summarize());
+        assertThat(withAssignedPage.totalBufferedPages()).isEqualTo(3);
+
+        acknowledgeBufferResult(buffer, FIRST, result.nextToken());
+        OutputBufferInfo afterAcknowledge = buffer.getSummarizedInfo();
+        assertThat(afterAcknowledge).isEqualTo(buffer.getInfo().summarize());
+        assertThat(afterAcknowledge.totalBufferedPages()).isEqualTo(2);
+    }
+
+    @Test
     public void testSimple()
     {
         PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(ARBITRARY);

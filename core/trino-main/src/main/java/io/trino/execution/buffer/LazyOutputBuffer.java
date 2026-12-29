@@ -132,26 +132,42 @@ public class LazyOutputBuffer
         OutputBuffer outputBuffer = getDelegateOutputBuffer();
 
         if (outputBuffer == null) {
-            //
-            // NOTE: this code must be lock free to not hanging state machine updates
-            //
-            BufferState state = stateMachine.getState();
-
-            return new OutputBufferInfo(
-                    "UNINITIALIZED",
-                    state,
-                    state.canAddBuffers(),
-                    state.canAddPages(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty(),
-                    Optional.empty());
+            return getUninitializedInfo();
         }
         return outputBuffer.getInfo();
+    }
+
+    @Override
+    public OutputBufferInfo getSummarizedInfo()
+    {
+        OutputBuffer outputBuffer = getDelegateOutputBuffer();
+
+        if (outputBuffer == null) {
+            return getUninitializedInfo();
+        }
+        return outputBuffer.getSummarizedInfo();
+    }
+
+    private OutputBufferInfo getUninitializedInfo()
+    {
+        //
+        // NOTE: this code must be lock free to avoid hanging state machine updates
+        //
+        BufferState state = stateMachine.getState();
+
+        return new OutputBufferInfo(
+                "UNINITIALIZED",
+                state,
+                state.canAddBuffers(),
+                state.canAddPages(),
+                0,
+                0,
+                0,
+                0,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
     }
 
     @Override

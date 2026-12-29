@@ -23,6 +23,7 @@ import io.trino.execution.TaskId;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.OperationTimer.OperationTiming;
+import io.trino.operator.TaskContext.TaskStatsAccumulator;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
@@ -372,6 +373,90 @@ public class DriverContext
     {
         // endNanos is always valid once executionEndTime is not null
         return nanosBetween(createNanos, executionEndTime == null ? System.nanoTime() : endNanos.get());
+    }
+
+    // A driver that has finished but has not yet been removed from the pipeline still counts as
+    // running or blocked in driver counts, but is excluded from fully-blocked and blocked reasons.
+    enum SummarizedDriverState
+    {
+        QUEUED,
+        RUNNING,
+        BLOCKED,
+        FINISHED_RUNNING,
+        FINISHED_BLOCKED,
+    }
+
+    SummarizedDriverState accumulateSummarizedStats(TaskStatsAccumulator accumulator, boolean inputPipeline, boolean outputPipeline)
+    {
+        accumulator.totalScheduledTime += getTotalScheduledTimeNanos();
+        accumulator.totalCpuTime += getTotalCpuTimeNanos();
+
+        BlockedMonitor blockedMonitor = this.blockedMonitor.get();
+        accumulator.totalBlockedTime += getTotalBlockedTimeNanos(blockedMonitor);
+
+        Instant executionStartTime = this.executionStartTime.get();
+        Instant executionEndTime = this.executionEndTime.get();
+        boolean started = executionStartTime != null;
+        boolean unfinished = started && executionEndTime == null;
+        boolean fullyBlocked = blockedMonitor != null;
+
+        OperatorContext firstOperator = null;
+        OperatorContext lastOperator = null;
+        long spilledDataSize = 0;
+        long writerInputDataSize = 0;
+        long physicalWrittenDataSize = 0;
+        for (OperatorContext operator : operatorContexts) {
+            if (firstOperator == null) {
+                firstOperator = operator;
+            }
+            lastOperator = operator;
+
+            spilledDataSize += operator.getSpilledBytes();
+            writerInputDataSize += operator.getWriterInputDataSize();
+            physicalWrittenDataSize += operator.getPhysicalWrittenDataSize();
+            if (unfinished) {
+                BlockedReason blockedReason = operator.getBlockedReason();
+                if (blockedReason != null) {
+                    accumulator.addBlockedReason(blockedReason);
+                }
+            }
+        }
+
+        accumulator.spilledDataSize += spilledDataSize;
+        accumulator.writerInputDataSize += writerInputDataSize;
+        accumulator.physicalWrittenDataSize += physicalWrittenDataSize;
+
+        if (firstOperator != null) {
+            long inputBlockedWallNanos = 0;
+            if (inputPipeline) {
+                inputBlockedWallNanos = firstOperator.getBlockedWallNanos();
+                accumulator.physicalInputDataSize += firstOperator.getPhysicalInputDataSize();
+                accumulator.physicalInputPositions += firstOperator.getPhysicalInputPositions();
+                accumulator.physicalInputReadTime += firstOperator.getPhysicalInputReadTimeNanos();
+
+                accumulator.internalNetworkInputDataSize += firstOperator.getInternalNetworkInputDataSize();
+                accumulator.internalNetworkInputPositions += firstOperator.getInternalNetworkPositions();
+
+                accumulator.processedInputDataSize += firstOperator.getInputDataSize();
+                accumulator.processedInputPositions += firstOperator.getInputPositions();
+                accumulator.inputBlockedTime += inputBlockedWallNanos;
+            }
+
+            if (outputPipeline) {
+                long outputBlockedWallNanos = inputPipeline && firstOperator == lastOperator ? inputBlockedWallNanos : lastOperator.getBlockedWallNanos();
+                accumulator.outputDataSize += lastOperator.getOutputDataSize();
+                accumulator.outputPositions += lastOperator.getOutputPositions();
+                accumulator.outputBlockedTime += outputBlockedWallNanos;
+            }
+        }
+
+        if (!started) {
+            return SummarizedDriverState.QUEUED;
+        }
+        if (unfinished) {
+            return fullyBlocked ? SummarizedDriverState.BLOCKED : SummarizedDriverState.RUNNING;
+        }
+        return fullyBlocked ? SummarizedDriverState.FINISHED_BLOCKED : SummarizedDriverState.FINISHED_RUNNING;
     }
 
     public DriverStats getDriverStats()

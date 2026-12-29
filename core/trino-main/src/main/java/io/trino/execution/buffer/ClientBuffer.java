@@ -90,10 +90,29 @@ class ClientBuffer
         @SuppressWarnings("FieldAccessNotGuarded")
         long sequenceId = this.currentSequenceId.get();
 
-        // if destroyed the buffered page count must be zero regardless of observation ordering in this lock free code
-        int bufferedPages = destroyed ? 0 : Math.max(toIntExact(pagesAdded.sum() - sequenceId), 0);
+        long pagesAdded = this.pagesAdded.sum();
+        int bufferedPages = getBufferedPages(destroyed, pagesAdded, sequenceId);
 
-        return new PipelinedBufferInfo(bufferId, rowsAdded.sum(), pagesAdded.sum(), bufferedPages, bufferedBytes.get(), sequenceId, destroyed);
+        return new PipelinedBufferInfo(bufferId, rowsAdded.sum(), pagesAdded, bufferedPages, bufferedBytes.get(), sequenceId, destroyed);
+    }
+
+    public int getBufferedPages()
+    {
+        //
+        // NOTE: this code must be lock free so state machine updates do not hang
+        //
+        @SuppressWarnings("FieldAccessNotGuarded")
+        boolean destroyed = this.destroyed.get();
+        @SuppressWarnings("FieldAccessNotGuarded")
+        long sequenceId = this.currentSequenceId.get();
+
+        return getBufferedPages(destroyed, destroyed ? 0 : pagesAdded.sum(), sequenceId);
+    }
+
+    private static int getBufferedPages(boolean destroyed, long pagesAdded, long sequenceId)
+    {
+        // if destroyed the buffered page count must be zero regardless of observation ordering in this lock free code
+        return destroyed ? 0 : Math.max(toIntExact(pagesAdded - sequenceId), 0);
     }
 
     public boolean isDestroyed()
