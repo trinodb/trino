@@ -18,6 +18,7 @@ import io.trino.metadata.SessionPropertyManager;
 import org.junit.jupiter.api.Test;
 
 import static io.trino.SystemSessionProperties.QUERY_PRIORITY;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.spi.StandardErrorCode.INVALID_SESSION_PROPERTY;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 
@@ -35,5 +36,15 @@ public class TestSystemSessionProperties
                     .hasErrorCode(INVALID_SESSION_PROPERTY)
                     .hasMessage("query_priority must be equal or greater than 1");
         }
+    }
+
+    @Test
+    public void testPowerOfTwoValidation()
+    {
+        sessionPropertyManager.validateSystemSessionProperty(TASK_CONCURRENCY, "2");
+
+        assertTrinoExceptionThrownBy(() -> sessionPropertyManager.validateSystemSessionProperty(TASK_CONCURRENCY, String.valueOf(Integer.MIN_VALUE)))
+                .hasErrorCode(INVALID_SESSION_PROPERTY)
+                .hasMessage("task_concurrency must be a power of 2: " + Integer.MIN_VALUE);
     }
 }

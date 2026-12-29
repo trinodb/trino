@@ -14,6 +14,7 @@
 package io.trino;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.math.IntMath;
 import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
@@ -1679,13 +1680,12 @@ public final class SystemSessionProperties
         return OptionalInt.of(value);
     }
 
-    private static void validateValueIsPowerOfTwo(Object value, String property)
+    private static void validateValueIsPowerOfTwo(int value, String property)
     {
-        int intValue = (int) value;
-        if (Integer.bitCount(intValue) != 1) {
+        if (!IntMath.isPowerOfTwo(value)) {
             throw new TrinoException(
                     INVALID_SESSION_PROPERTY,
-                    format("%s must be a power of 2: %s", property, intValue));
+                    format("%s must be a power of 2: %s", property, value));
         }
     }
 
