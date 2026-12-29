@@ -186,6 +186,29 @@ final class TestBitmap
     }
 
     @Test
+    void testCopySelectedBitsAcrossWords()
+    {
+        Random random = new Random(7133);
+        long[] source = random.longs(5).toArray();
+        // more positions than a word has bits, in no order and with repeats
+        int[] positions = random.ints(150, 0, 5 * Long.SIZE - 3).toArray();
+        long[] destination = random.longs(4).toArray();
+        long[] expected = destination.clone();
+        for (int i = 0; i < 130; i++) {
+            if (isSet(source, 3, positions[10 + i])) {
+                set(expected, 7, i);
+            }
+            else {
+                clear(expected, 7, i);
+            }
+        }
+
+        copyBits(source, 3, positions, 10, destination, 7, 130);
+
+        assertThat(destination).isEqualTo(expected);
+    }
+
+    @Test
     void testExpandBits()
     {
         Random random = new Random(832748234L);
