@@ -95,7 +95,6 @@ import static java.time.format.DateTimeFormatter.ISO_INSTANT;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE;
 import static java.time.temporal.ChronoUnit.MICROS;
 import static java.time.temporal.ChronoUnit.MILLIS;
-import static java.util.Objects.requireNonNull;
 
 public final class DeltaLakeParquetStatisticsUtils
 {
@@ -238,10 +237,14 @@ public final class DeltaLakeParquetStatisticsUtils
         Map<String, Object> jsonValues = new HashMap<>();
         for (Entry<String, Object> value : values.entrySet()) {
             Type type = columnTypeMapping.get(value.getKey());
+            if (type == null) {
+                // The column was dropped from the table
+                continue;
+            }
             if (type instanceof ArrayType || type instanceof MapType) {
                 continue;
             }
-            jsonValues.put(value.getKey(), toJsonValue(columnTypeMapping.get(value.getKey()), value.getValue(), upperBound));
+            jsonValues.put(value.getKey(), toJsonValue(type, value.getValue(), upperBound));
         }
         return jsonValues;
     }
@@ -388,7 +391,10 @@ public final class DeltaLakeParquetStatisticsUtils
         ImmutableMap.Builder<String, Object> nullCounts = ImmutableMap.builderWithExpectedSize(values.size());
         for (Entry<String, Object> entry : values.entrySet()) {
             Type type = columnTypeMapping.get(entry.getKey());
-            requireNonNull(type, "type is null");
+            if (type == null) {
+                // The column was dropped from the table
+                continue;
+            }
             Object value = entry.getValue();
             if (type instanceof RowType rowType) {
                 value = toNullCount(rowType, (SqlRow) value);

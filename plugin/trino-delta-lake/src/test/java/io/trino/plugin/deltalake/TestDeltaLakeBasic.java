@@ -92,6 +92,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Stream;
@@ -1059,6 +1060,85 @@ public class TestDeltaLakeBasic
             assertUpdate("INSERT INTO " + table.getName() + " VALUES 'version12'", 1);
             assertThat(query("TABLE " + table.getName()))
                     .matches("VALUES varchar 'version12'");
+        }
+    }
+
+    @Test
+    void testCheckpointAfterRenamingColumnWithUpperCasePhysicalName()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_checkpoint_rename_upper_case_physical_name", "(x int, y int) WITH (column_mapping_mode = 'name', checkpoint_interval = 3)")) {
+            Path tableLocation = Path.of(URI.create(getTableLocation(table.getName())));
+
+            // A table that enabled column mapping later keeps its column names, here an upper case X, as physical names
+            String physicalName = (String) getColumnsMetadata(loadMetadataEntry(0, tableLocation)).get("x").get("delta.columnMapping.physicalName");
+            rewriteTransactionLog(0, tableLocation, log -> log
+                    .replace(physicalName, "X")
+                    .replace("\\\"name\\\":\\\"x\\\"", "\\\"name\\\":\\\"X\\\""));
+            assertThat(getColumnsMetadata(loadMetadataEntry(0, tableLocation)).get("X")).containsEntry("delta.columnMapping.physicalName", "X");
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+
+            assertUpdate("ALTER TABLE " + table.getName() + " RENAME COLUMN x TO z");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 1)", 1);
+            assertThat(getAddedFiles(2, tableLocation).getFirst().getStats().orElseThrow().getMinValues().orElseThrow()).containsKey("X");
+
+            // Older versions keyed the statistics by the lower case physical name, which matches no column
+            rewriteTransactionLog(2, tableLocation, log -> log.replace("\\\"X\\\":", "\\\"x\\\":"));
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            // The insert reaches the checkpoint interval at version 3
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, 2)", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000003.checkpoint.parquet")).exists();
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            assertThat(query("TABLE " + table.getName())).matches("VALUES (1, 1), (2, 2)");
+
+            // The checkpoint keeps the statistics of the file written under the lower case name, so the file is still pruned
+            Session withoutParquetStatistics = Session.builder(getSession())
+                    .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "parquet_ignore_statistics", "true")
+                    .build();
+            assertQueryStats(
+                    withoutParquetStatistics,
+                    "SELECT y FROM " + table.getName() + " WHERE z > 1",
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isEqualTo(1),
+                    result -> assertThat(result.getOnlyValue()).isEqualTo(2));
+            assertQuery(
+                    "SHOW STATS FOR " + table.getName(),
+                    """
+                    VALUES
+                    ('z', null, 2.0, 0.0, null, 1, 2),
+                    ('y', null, 2.0, 0.0, null, 1, 2),
+                    (null, null, null, null, 2.0, null, null)
+                    """);
+
+            assertUpdate("UPDATE " + table.getName() + " SET y = 3 WHERE z = 1", 1);
+            assertThat(getAddedFiles(4, tableLocation).getFirst().getStats().orElseThrow().getMinValues().orElseThrow()).containsKey("X");
+            assertUpdate("ALTER TABLE " + table.getName() + " EXECUTE OPTIMIZE");
+            assertThat(getAddedFiles(5, tableLocation).getFirst().getStats().orElseThrow().getMinValues().orElseThrow()).containsKey("X");
+        }
+    }
+
+    @Test
+    void testCheckpointAfterDroppingColumn()
+    {
+        try (TestTable table = newTrinoTable("test_checkpoint_drop_column", "(x int, y int, z int) WITH (column_mapping_mode = 'name', checkpoint_interval = 2)")) {
+            Path tableLocation = Path.of(URI.create(getTableLocation(table.getName())));
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 1, 1)", 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, 2, 2)", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000002.checkpoint.parquet")).exists();
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, 3, 3)", 1);
+            assertUpdate("ALTER TABLE " + table.getName() + " DROP COLUMN y");
+            // The checkpoint at version 5 carries over two files from the checkpoint at version 2 and one from the log, each with statistics for the dropped column
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (4, 4)", 1);
+            assertThat(tableLocation.resolve("_delta_log/00000000000000000005.checkpoint.parquet")).exists();
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
+            assertThat(query("TABLE " + table.getName())).matches("VALUES (1, 1), (2, 2), (3, 3), (4, 4)");
+            assertQuery(
+                    "SHOW STATS FOR " + table.getName(),
+                    """
+                    VALUES
+                    ('x', null, 4.0, 0.0, null, 1, 4),
+                    ('z', null, 4.0, 0.0, null, 1, 4),
+                    (null, null, null, null, 4.0, null, null)
+                    """);
         }
     }
 
@@ -4801,6 +4881,15 @@ public class TestDeltaLakeBasic
                         }
                     });
         }
+    }
+
+    private static void rewriteTransactionLog(long version, Path tableLocation, UnaryOperator<String> rewrite)
+            throws IOException
+    {
+        Path logPath = tableLocation.resolve("_delta_log/%020d.json".formatted(version));
+        Files.writeString(logPath, rewrite.apply(Files.readString(logPath)));
+        // Hadoop's local file system fails the read when the log no longer matches its checksum file
+        Files.delete(logPath.resolveSibling("." + logPath.getFileName() + ".crc"));
     }
 
     private static List<AddFileEntry> getAddedFiles(long version, Path tableLocation)
