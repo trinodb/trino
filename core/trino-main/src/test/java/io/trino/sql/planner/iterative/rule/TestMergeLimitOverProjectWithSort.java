@@ -29,6 +29,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.sort;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.topN;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
+import static io.trino.sql.planner.plan.TopNNode.Step.SINGLE;
 import static io.trino.sql.tree.SortItem.NullOrdering.FIRST;
 import static io.trino.sql.tree.SortItem.Ordering.ASCENDING;
 
@@ -56,6 +57,33 @@ public class TestMergeLimitOverProjectWithSort
                                 topN(
                                         1,
                                         ImmutableList.of(sort("a", ASCENDING, FIRST)),
+                                        values("a", "b"))));
+    }
+
+    @Test
+    public void testMergePartialLimitOverProjectWithSort()
+    {
+        tester().assertThat(new MergeLimitOverProjectWithSort())
+                .on(p -> {
+                    Symbol a = p.symbol("a");
+                    Symbol b = p.symbol("b");
+                    return p.limit(
+                            1,
+                            true,
+                            ImmutableList.of(),
+                            p.project(
+                                    Assignments.identity(b),
+                                    p.sort(
+                                            ImmutableList.of(a),
+                                            p.values(a, b))));
+                })
+                .matches(
+                        project(
+                                ImmutableMap.of("b", expression(new Reference(BIGINT, "b"))),
+                                topN(
+                                        1,
+                                        ImmutableList.of(sort("a", ASCENDING, FIRST)),
+                                        SINGLE,
                                         values("a", "b"))));
     }
 
