@@ -851,7 +851,12 @@ class QueryPlanner
         // The integer merge case number, always 0 for update
         Metadata metadata = plannerContext.getMetadata();
         ImmutableList.Builder<Expression> rowBuilder = ImmutableList.builder();
-        Assignments.Builder assignments = Assignments.builder();
+
+        // With check constraints, each updated column value is projected into a new symbol, so the constraints
+        // check the value that is written, and the column's own symbol keeps the value from before the update
+        List<io.trino.sql.tree.Expression> constraints = analysis.getCheckConstraints(table);
+        Assignments.Builder updatedValues = Assignments.builder();
+        List<Symbol> updatedFieldMappings = new ArrayList<>(relationPlan.getFieldMappings());
 
         // Add column values to the rowBuilder - - the SET expression value for updated
         // columns, and the existing column value for non-updated columns
@@ -872,18 +877,21 @@ class QueryPlanner
                     String columnName = columnSchema.getName();
                     rewritten = new Coalesce(rewritten, new Cast(failFunction(metadata, getCharVarcharCoercion(session), INVALID_ARGUMENTS, "NULL value not allowed for NOT NULL column: " + columnName), columnSchema.getType()));
                 }
+                if (!constraints.isEmpty()) {
+                    Symbol updatedValue = symbolAllocator.newSymbol(field);
+                    updatedValues.put(updatedValue, rewritten);
+                    updatedFieldMappings.set(fieldNumber, updatedValue);
+                    rewritten = updatedValue.toSymbolReference();
+                }
                 rowBuilder.add(rewritten);
-                assignments.put(field, rewritten);
             }
             else {
                 // Get the non-updated column value from the table
                 rowBuilder.add(field.toSymbolReference());
-                assignments.putIdentity(field);
             }
         }
 
         io.trino.sql.tree.FieldReference rowIdReference = analysis.getRowIdField(mergeAnalysis.getTargetTable());
-        assignments.putIdentity(relationPlan.getFieldMappings().get(rowIdReference.getFieldIndex()));
 
         // Add the "present" field
         rowBuilder.add(TRUE);
@@ -897,13 +905,13 @@ class QueryPlanner
         // Finally, the merge row is complete
         Expression mergeRow = new Row(rowBuilder.build());
 
-        List<io.trino.sql.tree.Expression> constraints = analysis.getCheckConstraints(table);
         if (!constraints.isEmpty()) {
-            subPlanBuilder = subPlanBuilder.withNewRoot(new ProjectNode(
+            ProjectNode updatedValuesNode = new ProjectNode(
                     idAllocator.getNextId(),
                     subPlanBuilder.getRoot(),
-                    assignments.build()));
-            subPlanBuilder = addCheckConstraints(constraints, subPlanBuilder, TRUE);
+                    updatedValues.putIdentities(subPlanBuilder.getRoot().getOutputSymbols()).build());
+            RelationPlan updatedRelationPlan = new RelationPlan(updatedValuesNode, relationPlan.getScope(), updatedFieldMappings, outerContext);
+            subPlanBuilder = addCheckConstraints(constraints, newPlanBuilder(updatedRelationPlan, analysis, lambdaDeclarationToSymbolMap, session, plannerContext, symbolAllocator), TRUE);
         }
 
         // Build the page, containing:
