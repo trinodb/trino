@@ -49,6 +49,7 @@ import java.util.Map;
 import java.util.Queue;
 import java.util.function.Function;
 
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableListMultimap.toImmutableListMultimap;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
@@ -88,15 +89,21 @@ public abstract class AbstractTestExchangeManager
         }
     }
 
+    protected final ExchangeManager getExchangeManager()
+    {
+        checkState(exchangeManager != null, "exchangeManager not set");
+        return exchangeManager;
+    }
+
     protected abstract ExchangeManager createExchangeManager();
 
     protected abstract void deleteFile(URI file)
             throws Exception;
 
-    private record TestExchangeContext(ExchangeId exchangeId)
+    protected record TestExchangeContext(ExchangeId exchangeId)
             implements ExchangeContext
     {
-        private TestExchangeContext(ExchangeId exchangeId)
+        public TestExchangeContext(ExchangeId exchangeId)
         {
             this.exchangeId = requireNonNull(exchangeId, "exchangeId is null");
         }
@@ -347,7 +354,7 @@ public abstract class AbstractTestExchangeManager
                 .hasFieldOrPropertyWithValue("errorCode", MAX_OUTPUT_PARTITION_COUNT_EXCEEDED.toErrorCode());
     }
 
-    private void writeData(ExchangeSinkInstanceHandle handle, Multimap<Integer, String> data, boolean finish)
+    protected void writeData(ExchangeSinkInstanceHandle handle, Multimap<Integer, String> data, boolean finish)
     {
         ExchangeSink sink = exchangeManager.createSink(handle);
         data.forEach((key, value) -> {

@@ -275,6 +275,8 @@ public class S3FileSystemExchangeStorage
         PutObjectRequest request = PutObjectRequest.builder()
                 .bucket(bucketName)
                 .key(keyFromUri(file))
+                .storageClass(storageClass)
+                .applyMutation(builder -> setEncryptionSettings(builder, s3SseContext))
                 .build();
 
         return stats.getCreateEmptyFile().record(translateFailures(toListenableFuture(s3Clients.getUnchecked(bucketName).putObject(request, AsyncRequestBody.empty()))));
@@ -525,6 +527,24 @@ public class S3FileSystemExchangeStorage
         }
     }
 
+    private static void setEncryptionSettings(PutObjectRequest.Builder builder, S3SseContext context)
+    {
+        switch (context.sseType()) {
+            case NONE -> {}
+            case S3 -> builder.serverSideEncryption(AES256);
+            case KMS -> builder.serverSideEncryption(AWS_KMS).ssekmsKeyId(context.sseKmsKeyId().orElseThrow());
+        }
+    }
+
+    private static void setEncryptionSettings(CreateMultipartUploadRequest.Builder builder, S3SseContext context)
+    {
+        switch (context.sseType()) {
+            case NONE -> {}
+            case S3 -> builder.serverSideEncryption(AES256);
+            case KMS -> builder.serverSideEncryption(AWS_KMS).ssekmsKeyId(context.sseKmsKeyId().orElseThrow());
+        }
+    }
+
     @VisibleForTesting
     static ExchangeStorageReader createBufferedReader(
             S3FileSystemExchangeStorageStats stats,
@@ -648,13 +668,8 @@ public class S3FileSystemExchangeStorage
                         .bucket(bucketName)
                         .key(key)
                         .storageClass(storageClass)
-                        .applyMutation(builder -> {
-                            switch (s3SseContext.sseType()) {
-                                case NONE -> {}
-                                case S3 -> builder.serverSideEncryption(AES256);
-                                case KMS -> builder.serverSideEncryption(AWS_KMS).ssekmsKeyId(s3SseContext.sseKmsKeyId().get());
-                            }
-                        }).build();
+                        .applyMutation(builder -> setEncryptionSettings(builder, s3SseContext))
+                        .build();
                 directUploadFuture = translateFailures(toListenableFuture(s3AsyncClient.putObject(
                         putObjectRequest,
                         fromByteBufferUnsafe(slice.toByteBuffer()))));
@@ -738,13 +753,7 @@ public class S3FileSystemExchangeStorage
                     .bucket(bucketName)
                     .key(key)
                     .storageClass(storageClass)
-                    .applyMutation(builder -> {
-                        switch (s3SseContext.sseType()) {
-                            case NONE -> {}
-                            case S3 -> builder.serverSideEncryption(AES256);
-                            case KMS -> builder.serverSideEncryption(AWS_KMS).ssekmsKeyId(s3SseContext.sseKmsKeyId().get());
-                        }
-                    });
+                    .applyMutation(builder -> setEncryptionSettings(builder, s3SseContext));
             return stats.getCreateMultipartUpload().record(toListenableFuture(s3AsyncClient.createMultipartUpload(createMultipartUploadRequestBuilder.build())));
         }
 
