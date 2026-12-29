@@ -16,6 +16,7 @@ package io.trino.block;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.airlift.slice.XxHash64;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.VariableWidthBlock;
@@ -27,9 +28,11 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.ThreadLocalRandom;
+import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static java.lang.String.format;
 import static java.util.Arrays.copyOfRange;
@@ -67,6 +70,121 @@ public class TestVariableWidthBlock
         assertBlockFilteredPositions(expectedValues, blockBuilder.build());
         assertBlockFilteredPositions(expectedValues, blockBuilder.build(), 1, 2, 3, 7, 8, 9, 10, 11, 50);
         assertBlockFilteredPositions(expectedValues, blockBuilder.build(), 7, 6, 6, 50, 11, 50);
+    }
+
+    @Test
+    public void testCopyPositionsOfVariousLengths()
+    {
+        Random random = new Random(5527);
+        // empty values, values within the short-value chunk limit, and long values that switch between chunks and ranges
+        for (int[] lengths : new int[][] {{0, 0}, {0, 64}, {100, 200}}) {
+            for (int nullPercent : new int[] {0, 10, 100}) {
+                Slice[] values = new Slice[500];
+                for (int i = 0; i < values.length; i++) {
+                    if (random.nextInt(100) >= nullPercent) {
+                        byte[] bytes = new byte[lengths[0] + random.nextInt(lengths[1] - lengths[0] + 1)];
+                        random.nextBytes(bytes);
+                        values[i] = Slices.wrappedBuffer(bytes);
+                    }
+                }
+                VariableWidthBlock built = (VariableWidthBlock) createBlockBuilderWithValues(values).buildValueBlock();
+                // a block with no bytes after its values, the same values in the middle of an array, and a region
+                VariableWidthBlock compact = built.copyRegion(0, values.length);
+                Slice padded = Slices.allocate(compact.getRawSlice().length() + 200);
+                padded.setBytes(13, compact.getRawSlice());
+                VariableWidthBlock inArray = new VariableWidthBlock(values.length, padded.slice(13, compact.getRawSlice().length()), compact.getRawOffsets(), Optional.ofNullable(compact.getRawValueIsValid()));
+
+                assertCopyPositions(compact, values, random);
+                assertCopyPositions(inArray, values, random);
+                assertCopyPositions(inArray.getRegion(100, 300), copyOfRange(values, 100, 400), random);
+            }
+        }
+
+        VariableWidthBlock block = (VariableWidthBlock) createBlockBuilderWithValues(createExpectedValues(10)).buildValueBlock();
+        VariableWidthBlock region = block.getRegion(2, 5);
+        assertThatThrownBy(() -> region.copyPositions(new int[] {0, region.getPositionCount()}, 0, 2)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> region.copyPositions(new int[] {-1}, 0, 1)).isInstanceOf(IllegalArgumentException.class);
+        // positions that are not nearly a range, whose first and last one are read before the others
+        assertThatThrownBy(() -> block.copyPositions(new int[] {-1, 5}, 0, 2)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> block.copyPositions(new int[] {0, block.getPositionCount()}, 0, 2)).isInstanceOf(IllegalArgumentException.class);
+        assertThatThrownBy(() -> region.copyPositions(new int[] {0}, 0, 2))
+                .isExactlyInstanceOf(IndexOutOfBoundsException.class)
+                .hasMessage("Invalid offset 0 and length 2 in array with 1 elements");
+    }
+
+    @Test
+    public void testCopyPositionsExceedsMaxArraySize()
+    {
+        int maxArraySize = Integer.MAX_VALUE - 8 - 2;
+        int chunkSize = 1 << 20;
+        int remainder = maxArraySize % chunkSize + 1;
+        int count = maxArraySize / chunkSize;
+
+        VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, 3000, chunkSize + remainder);
+        builder.writeEntry(Slices.allocate(chunkSize));
+        builder.writeEntry(Slices.allocate(remainder));
+        for (int i = 2; i < 3000; i++) {
+            builder.writeEntry(EMPTY_SLICE);
+        }
+        VariableWidthBlock block = builder.buildValueBlock();
+
+        // totalSize == MAX_ARRAY_SIZE + 1 (range path, since positions are nearly a range)
+        int[] justOverLimit = new int[count + 1];
+        justOverLimit[count] = 1;
+        assertThatThrownBy(() -> block.copyPositions(justOverLimit, 0, justOverLimit.length))
+                .isInstanceOf(TrinoException.class)
+                .satisfies(e -> assertThat(((TrinoException) e).getErrorCode()).isEqualTo(GENERIC_INSUFFICIENT_RESOURCES.toErrorCode()))
+                .hasMessage("Block byte size exceeds limit of %d bytes", maxArraySize);
+
+        // totalSize == MAX_ARRAY_SIZE + 1 (chunk path, since positions span the block)
+        int[] justOverLimitChunked = new int[count + 2];
+        justOverLimitChunked[count] = 1;
+        justOverLimitChunked[count + 1] = 2999;
+        assertThatThrownBy(() -> block.copyPositions(justOverLimitChunked, 0, justOverLimitChunked.length))
+                .isInstanceOf(TrinoException.class)
+                .satisfies(e -> assertThat(((TrinoException) e).getErrorCode()).isEqualTo(GENERIC_INSUFFICIENT_RESOURCES.toErrorCode()))
+                .hasMessage("Block byte size exceeds limit of %d bytes", maxArraySize);
+
+        // totalSize == 1L << 32 (wraps 32-bit int to 0)
+        int[] wrapsToZero = new int[4096];
+        assertThatThrownBy(() -> block.copyPositions(wrapsToZero, 0, wrapsToZero.length))
+                .isInstanceOf(TrinoException.class)
+                .satisfies(e -> assertThat(((TrinoException) e).getErrorCode()).isEqualTo(GENERIC_INSUFFICIENT_RESOURCES.toErrorCode()))
+                .hasMessage("Block byte size exceeds limit of %d bytes", maxArraySize);
+    }
+
+    private static void assertCopyPositions(VariableWidthBlock block, Slice[] values, Random random)
+    {
+        int positionCount = block.getPositionCount();
+        int[] all = IntStream.range(0, positionCount).toArray();
+        // positions in no order with repeats, sparse, mostly-selected (non-range for long values), nearly-range, and all positions
+        int[] unordered = random.ints(400, 0, positionCount).toArray();
+        int[] sparse = IntStream.range(0, positionCount).filter(_ -> random.nextInt(10) == 0).toArray();
+        int[] mostlySelected = IntStream.range(0, positionCount).filter(_ -> random.nextInt(5) != 0).toArray();
+        int[] dense = IntStream.range(0, positionCount).filter(_ -> random.nextInt(50) != 0).toArray();
+        // Positions that span the block, so that they are not taken for a range, and that end with the values at the
+        // end of the array of a compact block, which do not have room for whole chunks. In increasing order they are
+        // copied in chunks, and in any other order as ranges.
+        int[] last = {0, positionCount - 2, positionCount - 1};
+        int[] lastUnordered = {0, positionCount - 1, positionCount - 2, positionCount - 1};
+
+        for (int[] positions : List.of(all, unordered, sparse, mostlySelected, dense, last, lastUnordered)) {
+            // positions in the middle of an array
+            int[] offsetPositions = new int[positions.length + 5];
+            System.arraycopy(positions, 0, offsetPositions, 3, positions.length);
+            VariableWidthBlock copy = block.copyPositions(offsetPositions, 3, positions.length);
+
+            assertThat(copy.getPositionCount()).isEqualTo(positions.length);
+            boolean hasNull = false;
+            for (int i = 0; i < positions.length; i++) {
+                Slice expected = values[positions[i]];
+                assertThat(copy.isNull(i)).isEqualTo(expected == null);
+                assertThat(copy.getSlice(i)).isEqualTo(expected == null ? EMPTY_SLICE : expected);
+                hasNull |= expected == null;
+            }
+            assertThat(copy.mayHaveNull()).isEqualTo(hasNull);
+            assertCompact(copy);
+        }
     }
 
     @Test

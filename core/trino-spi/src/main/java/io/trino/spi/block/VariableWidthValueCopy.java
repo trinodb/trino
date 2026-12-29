@@ -26,11 +26,11 @@ final class VariableWidthValueCopy
 
     private VariableWidthValueCopy() {}
 
-    /// Copies the values at `length` increasing positions of a block to `target`, where `length` is at least 1.
-    /// The copy of the value at `positions[offset + i]` starts at `targetOffsets[targetOffsetsBase + i]`. `totalSize`
-    /// is the size of the copied values and `maxLength` the length of the longest one. With `copyInChunks`, values
-    /// are copied as whole chunks where that suits their lengths, which is faster where the processor has 128-bit
-    /// vectors.
+    /// Copies the values at `length` positions of a block to `target`, where `length` is at least 1. The copy of the
+    /// value at `positions[offset + i]` starts at `targetOffsets[targetOffsetsBase + i]`, and `totalSize` is the size
+    /// of the copied values. With `copyInChunks`, the positions must be increasing and `maxLength` the length of the
+    /// longest value: the values are then copied as whole chunks where that suits their lengths, which is faster
+    /// where the processor has 128-bit vectors. Without it, they are copied as ranges, in any order.
     static void copyValues(
             byte[] source,
             int sourceBase,
@@ -68,6 +68,15 @@ final class VariableWidthValueCopy
     {
         long gaps = (long) positions[offset + length - 1] - positions[offset] + 1 - length;
         return gaps * NEARLY_RANGE_POSITIONS_PER_GAP <= length;
+    }
+
+    /// Returns whether values at increasing positions are long, and follow each other often enough, for ranges to be
+    /// the faster copy: a value takes more than four chunks, and the positions leave out less than a third of the
+    /// positions from the first to the last. A range copies the values of adjacent positions with one call.
+    /// `valueLength` is the length of the longest value, or a length that the longest value is known to reach.
+    static boolean isRangeOfLongValues(int[] positions, int offset, int length, int valueLength)
+    {
+        return valueLength > ChunkedValueCopy.MAX_COPIED_BYTES && 3L * length > 2 * ((long) positions[offset + length - 1] - positions[offset] + 1);
     }
 
     /// Copies the values one after the other from `targetStart`, with a single call for each run of contiguous source
