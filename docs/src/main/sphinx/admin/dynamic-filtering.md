@@ -265,6 +265,14 @@ applicable one of the following limits:
 
 In all other cases a scan waits for the time the connector requests.
 
+Under both policies, a scan on the build side of a join does not wait for a
+dynamic filter from a join above it whose build side is another branch of the
+query, with its own joins or aggregations. Waiting would hold back the probe side
+of the scan's join until that branch finishes. Under `ADAPTIVE` the scan still
+waits when the table statistics predict that the dynamic filter removes most
+rows at low wait cost, as described above. In either case the scan applies the
+dynamic filter once it is collected.
+
 ## Dimension tables layout
 
 Dynamic filtering works best for dimension tables where
