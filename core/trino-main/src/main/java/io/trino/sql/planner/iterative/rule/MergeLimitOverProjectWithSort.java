@@ -28,7 +28,6 @@ import static io.trino.sql.planner.plan.Patterns.limit;
 import static io.trino.sql.planner.plan.Patterns.project;
 import static io.trino.sql.planner.plan.Patterns.sort;
 import static io.trino.sql.planner.plan.Patterns.source;
-import static io.trino.sql.planner.plan.TopNNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.TopNNode.Step.SINGLE;
 
 /**
@@ -77,6 +76,6 @@ public class MergeLimitOverProjectWithSort
                                 sort.getSource(),
                                 parent.getCount(),
                                 sort.getOrderingScheme(),
-                                parent.isPartial() ? PARTIAL : SINGLE))));
+                                SINGLE))));
     }
 }

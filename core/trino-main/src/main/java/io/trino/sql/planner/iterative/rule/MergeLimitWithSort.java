@@ -52,6 +52,6 @@ public class MergeLimitWithSort
                         child.getSource(),
                         parent.getCount(),
                         child.getOrderingScheme(),
-                        parent.isPartial() ? TopNNode.Step.PARTIAL : TopNNode.Step.SINGLE));
+                        TopNNode.Step.SINGLE));
     }
 }

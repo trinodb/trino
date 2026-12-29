@@ -81,6 +81,6 @@ public class MergeLimitWithTopN
                         child.getSource(),
                         Math.min(parent.getCount(), child.getCount()),
                         child.getOrderingScheme(),
-                        parent.isPartial() ? TopNNode.Step.PARTIAL : TopNNode.Step.SINGLE));
+                        child.getStep()));
     }
 }
