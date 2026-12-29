@@ -42,9 +42,9 @@ import static java.util.stream.Collectors.groupingBy;
 public class IcebergRestCatalogFileSystem
         implements TrinoFileSystem
 {
-    protected List<IcebergStorageCredentials> storageCredentials = ImmutableList.of();
+    protected volatile List<IcebergStorageCredentials> storageCredentials = ImmutableList.of();
     private final IcebergRestCatalogFileSystemLoader loader;
-    private Optional<ApiCallStats> stats = Optional.empty();
+    private volatile Optional<ApiCallStats> stats = Optional.empty();
 
     public IcebergRestCatalogFileSystem(IcebergRestCatalogFileSystemLoader loader)
     {

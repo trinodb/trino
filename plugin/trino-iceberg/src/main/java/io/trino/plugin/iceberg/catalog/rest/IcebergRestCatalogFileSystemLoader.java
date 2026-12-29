@@ -22,7 +22,7 @@ import java.util.List;
 
 public abstract class IcebergRestCatalogFileSystemLoader
 {
-    protected List<IcebergStorageCredentials> storageCredentials = ImmutableList.of();
+    protected volatile List<IcebergStorageCredentials> storageCredentials = ImmutableList.of();
 
     public abstract TrinoFileSystem create(Location location);
 

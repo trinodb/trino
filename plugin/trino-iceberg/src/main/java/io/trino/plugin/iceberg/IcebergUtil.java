@@ -326,6 +326,49 @@ public final class IcebergUtil
         return new BaseTable(operations, quotedTableName(table), TRINO_METRICS_REPORTER);
     }
 
+    /**
+     * Builds the field indexes that Iceberg schemas and struct types otherwise build lazily, without
+     * synchronization, on first use. Call this before the metadata is shared with other threads, so
+     * that threads reading it concurrently only ever read the indexes. The case-insensitive indexes
+     * are left out, since building them fails for names that differ only in case, and concurrent
+     * metadata lookups do not use them.
+     */
+    public static TableMetadata buildSchemaIndexes(TableMetadata metadata)
+    {
+        for (Schema schema : metadata.schemas()) {
+            // Looking up any id or name builds the index for that kind of lookup
+            schema.findField(0);
+            schema.findField("_");
+            schema.idToName();
+            schema.accessorForField(0);
+            schema.identifierFieldIds();
+            buildStructIndexes(schema.asStruct());
+        }
+        for (PartitionSpec spec : metadata.specs()) {
+            buildStructIndexes(spec.partitionType());
+        }
+        return metadata;
+    }
+
+    private static void buildStructIndexes(org.apache.iceberg.types.Type type)
+    {
+        if (type.isStructType()) {
+            StructType struct = type.asStructType();
+            struct.field(0);
+            struct.field("_");
+            for (NestedField field : struct.fields()) {
+                buildStructIndexes(field.type());
+            }
+        }
+        else if (type.isListType()) {
+            buildStructIndexes(type.asListType().elementType());
+        }
+        else if (type.isMapType()) {
+            buildStructIndexes(type.asMapType().keyType());
+            buildStructIndexes(type.asMapType().valueType());
+        }
+    }
+
     public static List<IcebergColumnHandle> getPartitionColumns(Table table, TypeManager typeManager)
     {
         Set<Integer> projectedIds = table.spec().fields().stream().map(PartitionField::sourceId).collect(toImmutableSet());
@@ -1555,10 +1598,22 @@ public final class IcebergUtil
             return ImmutableList.of();
         }
         try {
-            return snapshot.dataManifests(icebergTable.io());
+            return loadDataManifests(snapshot, icebergTable.io());
         }
         catch (NotFoundException | UncheckedIOException e) {
             throw new TrinoException(ICEBERG_INVALID_METADATA, "Error accessing manifest file for table %s".formatted(icebergTable.name()), e);
+        }
+    }
+
+    /**
+     * Snapshots cache their manifest lists in fields written without synchronization, and a snapshot is
+     * shared by every table loaded from the same cached metadata, so concurrent readers must load the
+     * manifest list under the snapshot's lock.
+     */
+    public static List<ManifestFile> loadDataManifests(Snapshot snapshot, FileIO fileIo)
+    {
+        synchronized (snapshot) {
+            return snapshot.dataManifests(fileIo);
         }
     }
 
