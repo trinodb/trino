@@ -296,7 +296,7 @@ class TestParquetReaderOffsetIndexSeek
         // Every row has five values and the pages have seven, so rows continue on the next page, as in files of writers that split rows.
         // The first row index of a page is the number of rows started before it.
         Path file = directory.resolve("split-rows.parquet");
-        Page expected = writeRepeatedColumnFile(file, 5, 7);
+        Page expected = writeRepeatedColumnFile(file, ROWS, 5, 7);
 
         // The column chunk is larger than the buffer, so the offset index is read to skip pages
         ParquetReaderOptions options = ParquetReaderOptions.builder()
@@ -312,7 +312,7 @@ class TestParquetReaderOffsetIndexSeek
     }
 
     // Writes the values column without a dictionary page, where every row has valuesPerRow values and every page has valuesPerPage values
-    private static Page writeRepeatedColumnFile(Path file, int valuesPerRow, int valuesPerPage)
+    static Page writeRepeatedColumnFile(Path file, int rowCount, int valuesPerRow, int valuesPerPage)
             throws IOException
     {
         MessageType schema = Types.buildMessage()
@@ -323,8 +323,8 @@ class TestParquetReaderOffsetIndexSeek
                 .named("values")
                 .named("test");
         ColumnDescriptor column = schema.getColumnDescription(new String[] {"values", "list", "element"});
-        ArrayBlockBuilder arrays = ARRAY_TYPE.createBlockBuilder(null, ROWS);
-        for (long row = 0; row < ROWS; row++) {
+        ArrayBlockBuilder arrays = ARRAY_TYPE.createBlockBuilder(null, rowCount);
+        for (long row = 0; row < rowCount; row++) {
             long rowIndex = row;
             arrays.buildEntry(elements -> {
                 for (int i = 0; i < valuesPerRow; i++) {
@@ -336,8 +336,8 @@ class TestParquetReaderOffsetIndexSeek
 
         ParquetFileWriter writer = new ParquetFileWriter(new LocalOutputFile(file), schema, OVERWRITE, 128 * 1024 * 1024, 8 * 1024 * 1024);
         writer.start();
-        writer.startBlock(ROWS);
-        int valueCount = ROWS * valuesPerRow;
+        writer.startBlock(rowCount);
+        int valueCount = rowCount * valuesPerRow;
         writer.startColumn(column, valueCount, UNCOMPRESSED);
         for (int start = 0; start < valueCount; start += valuesPerPage) {
             int count = Math.min(valuesPerPage, valueCount - start);
@@ -669,7 +669,7 @@ class TestParquetReaderOffsetIndexSeek
     {
         // Every page has two rows, and the column has no dictionary page
         Path file = directory.resolve("left-out-page.parquet");
-        Page expected = writeRepeatedColumnFile(file, 2, 4);
+        Page expected = writeRepeatedColumnFile(file, ROWS, 2, 4);
         Slice original = wrappedBuffer(Files.readAllBytes(file));
         // Removing page 1 leaves a gap in offsets, so usableOffsetIndex rejects the index and falls back to reading normally
         byte[] nonContiguous = rewriteOffsetIndex(original, offsetIndex -> offsetIndex.getPage_locations().remove(1));
@@ -746,7 +746,7 @@ class TestParquetReaderOffsetIndexSeek
     }
 
     // Rewrites the offset index of the first column in place, an index which is shorter leaves bytes behind that are not read
-    private static byte[] rewriteOffsetIndex(Slice file, Consumer<org.apache.parquet.format.OffsetIndex> rewrite)
+    static byte[] rewriteOffsetIndex(Slice file, Consumer<org.apache.parquet.format.OffsetIndex> rewrite)
             throws IOException
     {
         byte[] bytes = file.getBytes();

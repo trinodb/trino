@@ -242,7 +242,7 @@ public final class IcebergSessionProperties
                         false))
                 .add(booleanProperty(
                         PARQUET_USE_COLUMN_INDEX,
-                        "Use Parquet column index",
+                        "Use Parquet column and offset indexes",
                         parquetReaderConfig.isUseColumnIndex(),
                         false))
                 .add(integerProperty(

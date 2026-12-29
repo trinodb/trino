@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Test;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
@@ -217,7 +218,8 @@ public class TestParquetReaderValueBounds
                 RuntimeException::new,
                 ImmutableList.of(),
                 Optional.empty(),
-                Optional.empty())) {
+                Optional.empty(),
+                OptionalLong.empty())) {
             SourcePage page = reader.nextPage();
             assertThat(page).isNotNull();
             assertThat(page.getValueBounds(0)).contains(notNull(Range.range(BIGINT, 0L, true, 99L, true)));

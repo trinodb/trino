@@ -71,6 +71,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Consumer;
 
@@ -379,7 +380,8 @@ public class ParquetWriter
                 },
                 ImmutableList.of(),
                 Optional.of(writeValidation),
-                Optional.empty());
+                Optional.empty(),
+                OptionalLong.empty());
     }
 
     private void recordValidation(Consumer<ParquetWriteValidationBuilder> task)

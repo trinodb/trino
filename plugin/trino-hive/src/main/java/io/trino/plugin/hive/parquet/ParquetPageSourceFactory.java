@@ -331,7 +331,8 @@ public class ParquetPageSourceFactory
                     exception -> handleException(dataSourceId, exception),
                     parquetPredicates,
                     parquetWriteValidation,
-                    parquetMetadata.getDecryptionContext());
+                    parquetMetadata.getDecryptionContext(),
+                    OptionalLong.empty());
             ConnectorPageSource source = createParquetPageSource(dataSourceId, columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider, externalMemoryContext);
             if (!finishPrunedSplit || !rowGroups.isEmpty()) {
                 return source;

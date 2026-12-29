@@ -15,6 +15,7 @@ package io.trino.parquet.reader;
 
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.ints.IntList;
+import jakarta.annotation.Nullable;
 import org.apache.parquet.filter2.columnindex.RowRanges;
 import org.apache.parquet.internal.column.columnindex.OffsetIndex;
 
@@ -22,6 +23,9 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Formatter;
 import java.util.List;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Verify.verify;
 
 class FilteredOffsetIndex
         implements OffsetIndex
@@ -39,6 +43,34 @@ class FilteredOffsetIndex
             }
         }
         return new FilteredOffsetIndex(offsetIndex, indexMap.toIntArray());
+    }
+
+    /**
+     * Returns a filtered offset index containing only the leading pages needed to read the first {@code rowLimit} rows
+     * of a non-repeated column, or {@code null} if all pages are required.
+     * The caller must pass a validated {@link OffsetIndex} (at least one page, starting at row 0) and {@code rowLimit > 0}.
+     */
+    @Nullable
+    public static FilteredOffsetIndex filterPrefix(OffsetIndex offsetIndex, long rowLimit)
+    {
+        checkArgument(rowLimit > 0, "rowLimit must be positive: %s", rowLimit);
+        int pageCount = offsetIndex.getPageCount();
+        int keptPages = 0;
+        while (keptPages < pageCount) {
+            if (offsetIndex.getFirstRowIndex(keptPages) >= rowLimit) {
+                break;
+            }
+            keptPages++;
+        }
+        verify(keptPages > 0, "OffsetIndex must have at least one page starting at row 0");
+        if (keptPages == pageCount) {
+            return null;
+        }
+        int[] indexMap = new int[keptPages];
+        for (int i = 0; i < keptPages; i++) {
+            indexMap[i] = i;
+        }
+        return new FilteredOffsetIndex(offsetIndex, indexMap);
     }
 
     private final OffsetIndex offsetIndex;

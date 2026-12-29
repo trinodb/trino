@@ -52,6 +52,7 @@ import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Random;
 import java.util.Set;
 import java.util.function.Function;
@@ -173,7 +174,7 @@ public class ParquetTestUtils
             List<GuardedDomain> guardedDomains)
             throws IOException
     {
-        return createParquetReader(input, parquetMetadata, requestedSchema, options, newSimpleAggregatedMemoryContext(), types, columnNames, TupleDomain.all(), guardedDomains, false, UTC, RuntimeException::new);
+        return createParquetReader(input, parquetMetadata, requestedSchema, options, newSimpleAggregatedMemoryContext(), types, columnNames, TupleDomain.all(), guardedDomains, OptionalLong.empty(), false, false, UTC, RuntimeException::new);
     }
 
     public static ParquetReader createParquetReader(
@@ -245,7 +246,25 @@ public class ParquetTestUtils
             Function<Exception, RuntimeException> exceptionTransform)
             throws IOException
     {
-        return createParquetReader(input, parquetMetadata, parquetMetadata.getFileMetaData().getSchema(), options, memoryContext, types, columnNames, predicate, ImmutableList.of(), forceSelectedPositionsPushdown, timeZone, exceptionTransform);
+        return createParquetReader(input, parquetMetadata, parquetMetadata.getFileMetaData().getSchema(), options, memoryContext, types, columnNames, predicate, ImmutableList.of(), OptionalLong.empty(), false, forceSelectedPositionsPushdown, timeZone, exceptionTransform);
+    }
+
+    public static ParquetReader createParquetReader(
+            ParquetDataSource input,
+            ParquetMetadata parquetMetadata,
+            ParquetReaderOptions options,
+            AggregatedMemoryContext memoryContext,
+            List<Type> types,
+            List<String> columnNames,
+            TupleDomain<String> predicate,
+            OptionalLong limit,
+            boolean appendRowNumberColumn)
+            throws IOException
+    {
+        return createParquetReader(input, parquetMetadata, parquetMetadata.getFileMetaData().getSchema(), options, memoryContext, types, columnNames, predicate, ImmutableList.of(), limit, appendRowNumberColumn, false, UTC, exception -> {
+            throwIfUnchecked(exception);
+            return new RuntimeException(exception);
+        });
     }
 
     public static ParquetReader createParquetReader(
@@ -258,6 +277,8 @@ public class ParquetTestUtils
             List<String> columnNames,
             TupleDomain<String> predicate,
             List<GuardedDomain> guardedDomains,
+            OptionalLong limit,
+            boolean appendRowNumberColumn,
             boolean forceSelectedPositionsPushdown,
             DateTimeZone timeZone,
             Function<Exception, RuntimeException> exceptionTransform)
@@ -294,7 +315,7 @@ public class ParquetTestUtils
         return new ParquetReader(
                 Optional.ofNullable(fileMetaData.getCreatedBy()),
                 columnFields.build(),
-                false,
+                appendRowNumberColumn,
                 rowGroups,
                 input,
                 timeZone,
@@ -304,6 +325,7 @@ public class ParquetTestUtils
                 ImmutableList.of(parquetPredicate),
                 Optional.empty(),
                 Optional.empty(),
+                limit,
                 forceSelectedPositionsPushdown);
     }
 

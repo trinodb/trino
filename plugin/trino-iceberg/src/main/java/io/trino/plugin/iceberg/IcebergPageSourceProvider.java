@@ -1382,7 +1382,8 @@ public class IcebergPageSourceProvider
                     exception -> handleException(dataSourceId, exception),
                     ImmutableList.of(parquetPredicate),
                     Optional.empty(),
-                    parquetMetadata.getDecryptionContext());
+                    parquetMetadata.getDecryptionContext(),
+                    OptionalLong.empty());
 
             ConnectorPageSource pageSource = new ParquetPageSource(parquetReader, splitMemory);
             pageSource = columnTransforms.transforms().build(defaults.apply(pageSource, columnTransforms.baseColumnIdToOrdinal(), columnTransforms.appendRowNumberColumn()));
