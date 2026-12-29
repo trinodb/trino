@@ -338,6 +338,67 @@ public class TestReorderWindows
                                                                 LINEITEM_TABLESCAN_DOQRST)))))));
     }
 
+    @Test
+    public void testReorderAroundDependentWindows()
+    {
+        // windowD (tax) -> windowA (suppkey, depends on windowD) -> windowB (partkey, independent)
+        // Ordering by partition key: partkey (B) < suppkey (A) < tax (D).
+        // windowB can move below windowD, while windowA must remain above windowD due to its dependency.
+        @Language("SQL") String sql = "" +
+                "WITH base AS (" +
+                "  SELECT" +
+                "    suppkey, orderkey, partkey, receiptdate, tax, quantity, discount," +
+                "    SUM(quantity) OVER (PARTITION BY tax ORDER BY receiptdate ASC NULLS LAST) sum_quantity_D" +
+                "  FROM lineitem" +
+                ") " +
+                "SELECT" +
+                "  AVG(sum_quantity_D) OVER (PARTITION BY suppkey ORDER BY orderkey ASC NULLS LAST) avg_dep_A," +
+                "  AVG(discount) OVER (PARTITION BY partkey ORDER BY receiptdate ASC NULLS LAST) avg_discount_B " +
+                "FROM base";
+
+        PlanMatchPattern lineitemScan = tableScan(
+                "lineitem",
+                ImmutableMap.<String, String>builder()
+                        .put(DISCOUNT_ALIAS, "discount")
+                        .put(ORDERKEY_ALIAS, "orderkey")
+                        .put(QUANTITY_ALIAS, "quantity")
+                        .put(PARTKEY_ALIAS, "partkey")
+                        .put(RECEIPTDATE_ALIAS, "receiptdate")
+                        .put(SUPPKEY_ALIAS, "suppkey")
+                        .put(TAX_ALIAS, "tax")
+                        .buildOrThrow());
+
+        assertUnitPlan(sql,
+                anyTree(
+                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                        .specification(windowA)
+                                        .addFunction(windowFunction("avg", ImmutableList.of("SUM_QTY_D"), DEFAULT_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(windowD)
+                                                        .addFunction("SUM_QTY_D", windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), DEFAULT_FRAME)),
+                                                project(
+                                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                                        .specification(windowB)
+                                                                        .addFunction(windowFunction("avg", ImmutableList.of(DISCOUNT_ALIAS), DEFAULT_FRAME)),
+                                                                lineitemScan)))))));
+
+        assertPlan(sql,
+                anyTree(
+                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                        .specification(windowA)
+                                        .addFunction(windowFunction("avg", ImmutableList.of("SUM_QTY_D"), DEFAULT_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(windowD)
+                                                        .addFunction("SUM_QTY_D", windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), DEFAULT_FRAME)),
+                                                project(
+                                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                                        .specification(windowB)
+                                                                        .addFunction(windowFunction("avg", ImmutableList.of(DISCOUNT_ALIAS), DEFAULT_FRAME)),
+                                                                anyTree(lineitemScan))))))));
+    }
+
     private void assertUnitPlan(@Language("SQL") String sql, PlanMatchPattern pattern)
     {
         List<PlanOptimizer> optimizers = ImmutableList.of(

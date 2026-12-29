@@ -13,10 +13,11 @@
  */
 package io.trino.sql.planner.optimizations;
 
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
 import io.trino.sql.planner.plan.WindowNode;
 
-import java.util.Collection;
+import java.util.Set;
 
 public final class WindowNodeUtil
 {
@@ -24,11 +25,26 @@ public final class WindowNodeUtil
 
     public static boolean dependsOn(WindowNode parent, WindowNode child)
     {
-        return parent.getPartitionBy().stream().anyMatch(child.getCreatedSymbols()::contains)
-                || (parent.getOrderingScheme().isPresent() && parent.getOrderingScheme().get().orderBy().stream().anyMatch(child.getCreatedSymbols()::contains))
-                || parent.getWindowFunctions().values().stream()
-                .map(SymbolsExtractor::extractUnique)
-                .flatMap(Collection::stream)
-                .anyMatch(child.getCreatedSymbols()::contains);
+        Set<Symbol> childCreatedSymbols = child.getWindowFunctions().keySet();
+        for (Symbol symbol : parent.getPartitionBy()) {
+            if (childCreatedSymbols.contains(symbol)) {
+                return true;
+            }
+        }
+        if (parent.getOrderingScheme().isPresent()) {
+            for (Symbol symbol : parent.getOrderingScheme().get().orderBy()) {
+                if (childCreatedSymbols.contains(symbol)) {
+                    return true;
+                }
+            }
+        }
+        for (WindowNode.Function function : parent.getWindowFunctions().values()) {
+            for (Symbol symbol : SymbolsExtractor.extractAll(function)) {
+                if (childCreatedSymbols.contains(symbol)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }

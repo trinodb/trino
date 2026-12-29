@@ -592,6 +592,46 @@ public class TestMergeWindows
                                                 LINEITEM_TABLESCAN_DEOQS)))));
     }
 
+    @Test
+    public void testMultiWindowChainWithDependenciesAndRepeatedSpecs()
+    {
+        @Language("SQL") String sql = "" +
+                "WITH base AS (" +
+                "  SELECT" +
+                "    suppkey, orderkey, shipdate, quantity, discount," +
+                "    SUM(quantity) OVER (PARTITION BY suppkey ORDER BY orderkey ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_quantity_A" +
+                "  FROM lineitem" +
+                "), " +
+                "mid AS (" +
+                "  SELECT" +
+                "    suppkey, orderkey, shipdate, quantity, discount, sum_quantity_A," +
+                "    SUM(quantity) OVER (PARTITION BY orderkey ORDER BY shipdate ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_quantity_B," +
+                "    SUM(discount) OVER (PARTITION BY suppkey ORDER BY orderkey ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_discount_A" +
+                "  FROM base" +
+                ") " +
+                "SELECT" +
+                "  sum_discount_A," +
+                "  sum_quantity_B," +
+                "  SUM(sum_quantity_A) OVER (PARTITION BY suppkey ORDER BY orderkey ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) sum_dep_A " +
+                "FROM mid";
+
+        assertUnitPlan(sql,
+                anyTree(
+                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                        .specification(specificationA)
+                                        .addFunction(windowFunction("sum", ImmutableList.of("SUM_QTY_A"), COMMON_FRAME)),
+                                project(
+                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                        .specification(specificationA)
+                                                        .addFunction("SUM_QTY_A", windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME))
+                                                        .addFunction(windowFunction("sum", ImmutableList.of(DISCOUNT_ALIAS), COMMON_FRAME)),
+                                                project(
+                                                        window(windowMatcherBuilder -> windowMatcherBuilder
+                                                                        .specification(specificationB)
+                                                                        .addFunction(windowFunction("sum", ImmutableList.of(QUANTITY_ALIAS), COMMON_FRAME)),
+                                                                LINEITEM_TABLESCAN_DOQSS)))))));
+    }
+
     private void assertUnitPlan(@Language("SQL") String sql, PlanMatchPattern pattern)
     {
         List<PlanOptimizer> optimizers = ImmutableList.of(
