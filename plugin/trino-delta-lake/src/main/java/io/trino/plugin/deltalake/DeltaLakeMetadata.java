@@ -1973,7 +1973,7 @@ public class DeltaLakeMetadata
                     session,
                     handle.protocolEntry(),
                     metadataEntry);
-            appendAddFileEntries(transactionLogWriter, dataFileInfos, physicalPartitionNames, columnNames, true);
+            appendAddFileEntries(transactionLogWriter, dataFileInfos, physicalPartitionNames, getPhysicalColumnNames(handle.inputColumns()), true);
             if (handle.readVersion().isPresent()) {
                 long writeTimestamp = Instant.now().toEpochMilli();
                 DeltaLakeTableHandle deltaLakeTableHandle = (DeltaLakeTableHandle) getTableHandle(session, schemaTableName, Optional.empty(), Optional.empty());
@@ -2434,27 +2434,27 @@ public class DeltaLakeMetadata
         transactionLogWriter.appendMetadataEntry(metadataEntry);
     }
 
-    private static void appendAddFileEntries(TransactionLogWriter transactionLogWriter, List<DataFileInfo> dataFileInfos, List<String> partitionColumnNames, List<String> originalColumnNames, boolean dataChange)
+    private static void appendAddFileEntries(TransactionLogWriter transactionLogWriter, List<DataFileInfo> dataFileInfos, List<String> partitionColumnNames, List<String> physicalColumnNames, boolean dataChange)
     {
-        appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumnNames, originalColumnNames, dataChange, Optional.empty());
+        appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumnNames, physicalColumnNames, dataChange, Optional.empty());
     }
 
     private static void appendAddFileEntries(
             TransactionLogWriter transactionLogWriter,
             List<DataFileInfo> dataFileInfos,
             List<String> partitionColumnNames,
-            List<String> originalColumnNames,
+            List<String> physicalColumnNames,
             boolean dataChange,
             Optional<String> cloneSourceLocation)
     {
-        Map<String, String> toOriginalColumnNames = originalColumnNames.stream()
+        Map<String, String> toPhysicalColumnNames = physicalColumnNames.stream()
                 .collect(toImmutableMap(name -> name.toLowerCase(ENGLISH), identity()));
         for (DataFileInfo info : dataFileInfos) {
             Map<String, String> partitionValues = createPartitionValuesMap(partitionColumnNames, info.partitionValues());
 
-            Optional<Map<String, Object>> minStats = toOriginalColumnNames(info.statistics().getMinValues(), toOriginalColumnNames);
-            Optional<Map<String, Object>> maxStats = toOriginalColumnNames(info.statistics().getMaxValues(), toOriginalColumnNames);
-            Optional<Map<String, Object>> nullStats = toOriginalColumnNames(info.statistics().getNullCount(), toOriginalColumnNames);
+            Optional<Map<String, Object>> minStats = toPhysicalColumnNames(info.statistics().getMinValues(), toPhysicalColumnNames);
+            Optional<Map<String, Object>> maxStats = toPhysicalColumnNames(info.statistics().getMaxValues(), toPhysicalColumnNames);
+            Optional<Map<String, Object>> nullStats = toPhysicalColumnNames(info.statistics().getNullCount(), toPhysicalColumnNames);
             DeltaLakeJsonFileStatistics statisticsWithExactNames = new DeltaLakeJsonFileStatistics(info.statistics().getNumRecords(), minStats, maxStats, nullStats, info.statistics().getTightBounds());
 
             String path = cloneSourceLocation.isPresent() && info.path().startsWith(cloneSourceLocation.get())
@@ -2475,7 +2475,7 @@ public class DeltaLakeMetadata
         }
     }
 
-    private static Optional<Map<String, Object>> toOriginalColumnNames(Optional<Map<String, Object>> statistics, Map</* lowercase*/ String, String> lowerCaseToExactColumnNames)
+    private static Optional<Map<String, Object>> toPhysicalColumnNames(Optional<Map<String, Object>> statistics, Map</* lowercase*/ String, String> lowerCaseToExactColumnNames)
     {
         return statistics.map(statsMap -> statsMap.entrySet().stream()
                 .collect(toImmutableMap(
@@ -2810,10 +2810,16 @@ public class DeltaLakeMetadata
                 insertTableHandle.metadataEntry().getOriginalPartitionColumns(),
                 insertTableHandle.inputColumns(),
                 columnMappingMode);
-        List<String> exactColumnNames = getExactColumnNames(insertTableHandle.metadataEntry());
-        appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumns, exactColumnNames, true);
+        appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumns, getPhysicalColumnNames(insertTableHandle.inputColumns()), true);
 
         transactionLogWriter.flush();
+    }
+
+    private static List<String> getPhysicalColumnNames(List<DeltaLakeColumnHandle> columns)
+    {
+        return columns.stream()
+                .map(DeltaLakeColumnHandle::basePhysicalColumnName)
+                .collect(toImmutableList());
     }
 
     private static List<String> getPartitionColumns(List<String> originalPartitionColumns, List<DeltaLakeColumnHandle> dataColumns, ColumnMappingMode columnMappingMode)
@@ -3066,7 +3072,7 @@ public class DeltaLakeMetadata
             transactionLogWriter.appendRemoveFileEntry(new RemoveFileEntry(oldFile, createPartitionValuesMap(partitionColumns, mergeResult.partitionValues()), writeTimestamp, true, mergeResult.oldDeletionVector()));
         }
 
-        appendAddFileEntries(transactionLogWriter, newFiles, partitionColumns, getExactColumnNames(handle.getMetadataEntry()), true, cloneSourceTableLocation);
+        appendAddFileEntries(transactionLogWriter, newFiles, partitionColumns, getPhysicalColumnNames(mergeHandle.insertTableHandle().inputColumns()), true, cloneSourceTableLocation);
 
         transactionLogWriter.flush();
         return commitVersion;
@@ -3333,7 +3339,7 @@ public class DeltaLakeMetadata
                 optimizeHandle.getMetadataEntry().getOriginalPartitionColumns(),
                 optimizeHandle.getTableColumns(),
                 getColumnMappingMode(optimizeHandle.getMetadataEntry(), optimizeHandle.getProtocolEntry()));
-        appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumns, getExactColumnNames(optimizeHandle.getMetadataEntry()), false);
+        appendAddFileEntries(transactionLogWriter, dataFileInfos, partitionColumns, getPhysicalColumnNames(optimizeHandle.getTableColumns()), false);
 
         transactionLogWriter.flush();
         return commitVersion;
