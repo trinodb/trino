@@ -571,6 +571,16 @@ public abstract class BaseTestJdbcResultSet
                 assertThat(rs.getString(column)).isEqualTo("-Infinity");
                 assertSqlExceptionThrownBy(() -> rs.getBytes(column)).hasMessage("Value is not a byte array: -Infinity");
             });
+
+            // map keys, one whose text is also valid Base64 and one whose text is not
+            checkRepresentation(connectedStatement.getStatement(), "map(ARRAY[NUMBER '1234'], ARRAY[1])", Types.JAVA_OBJECT, (rs, column) -> {
+                assertThat(rs.getObject(column)).isEqualTo(ImmutableMap.of(new BigDecimal("1234"), 1));
+                assertThat(rs.getObject(column, Map.class)).isEqualTo(ImmutableMap.of(new BigDecimal("1234"), 1));
+            });
+            checkRepresentation(connectedStatement.getStatement(), "map(ARRAY[NUMBER '1.5'], ARRAY[1])", Types.JAVA_OBJECT, (rs, column) -> {
+                assertThat(rs.getObject(column)).isEqualTo(ImmutableMap.of(new BigDecimal("1.5"), 1));
+                assertThat(rs.getObject(column, Map.class)).isEqualTo(ImmutableMap.of(new BigDecimal("1.5"), 1));
+            });
         }
     }
 
@@ -1493,6 +1503,12 @@ public abstract class BaseTestJdbcResultSet
                 expected.put("k2", null);
                 assertThat(rs.getObject(column)).isEqualTo(expected);
                 assertThat(rs.getObject(column, Map.class)).isEqualTo(expected);
+            });
+
+            // color key
+            checkRepresentation(connectedStatement.getStatement(), "map(ARRAY[rgb(1, 2, 3)], ARRAY[1])", Types.JAVA_OBJECT, (rs, column) -> {
+                assertThat(rs.getObject(column)).isEqualTo(ImmutableMap.of("#010203", 1));
+                assertThat(rs.getObject(column, Map.class)).isEqualTo(ImmutableMap.of("#010203", 1));
             });
         }
     }

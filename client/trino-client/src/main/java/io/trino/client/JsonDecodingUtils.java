@@ -472,9 +472,11 @@ public final class JsonDecodingUtils
                 case IPADDRESS:
                 case UUID:
                 case DECIMAL:
+                case NUMBER:
                 case CHAR:
                 case GEOMETRY:
                 case SPHERICAL_GEOGRAPHY:
+                case COLOR:
                 case BING_TILE:
                     return value;
                 default:
