@@ -108,6 +108,7 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -130,6 +131,7 @@ import static io.trino.sql.analyzer.QueryType.DESCRIBE;
 import static io.trino.sql.analyzer.QueryType.EXPLAIN;
 import static java.lang.Boolean.FALSE;
 import static java.lang.String.format;
+import static java.util.Collections.newSetFromMap;
 import static java.util.Collections.unmodifiableList;
 import static java.util.Collections.unmodifiableMap;
 import static java.util.Collections.unmodifiableSet;
@@ -268,7 +270,8 @@ public class Analysis
 
     // row id field for update/delete queries
     private final Map<NodeRef<Table>, FieldReference> rowIdField = new LinkedHashMap<>();
-    private final Multimap<Field, SourceColumn> originColumnDetails = ArrayListMultimap.create();
+    // Lazy lineage DAG: each value is a SourceColumn, a parent Field, a List<Object> of SourceColumn/Field entries, or a memoized ImmutableSet<SourceColumn>
+    private final Map<Field, Object> originColumnDetails = new IdentityHashMap<>();
     private final Multimap<NodeRef<Expression>, Field> fieldLineage = ArrayListMultimap.create();
 
     private Optional<TableExecuteHandle> tableExecuteHandle = Optional.empty();
@@ -633,6 +636,11 @@ public class Analysis
         return orderByWindowMeasures.get(NodeRef.of(node));
     }
 
+    public void addColumnReference(NodeRef<Expression> expression, ResolvedField resolvedField)
+    {
+        this.columnReferences.put(expression, resolvedField);
+    }
+
     public void addColumnReferences(Map<NodeRef<Expression>, ResolvedField> columnReferences)
     {
         this.columnReferences.putAll(columnReferences);
@@ -786,6 +794,11 @@ public class Analysis
     public void addType(Expression expression, Type type)
     {
         this.types.put(NodeRef.of(expression), type);
+    }
+
+    public void addType(NodeRef<Expression> expression, Type type)
+    {
+        this.types.put(expression, type);
     }
 
     public void addTypes(Map<NodeRef<Expression>, Type> types)
@@ -1060,6 +1073,14 @@ public class Analysis
     public NearestAnalysis getNearest(Nearest node)
     {
         return nearestAnalysis.get(NodeRef.of(node));
+    }
+
+    public void addTableColumnReference(AccessControl accessControl, Identity identity, QualifiedObjectName table, Optional<String> branch, String column)
+    {
+        AccessControlInfo accessControlInfo = new AccessControlInfo(accessControl, identity);
+        tableColumnReferences.computeIfAbsent(accessControlInfo, _ -> new LinkedHashMap<>())
+                .computeIfAbsent(new TableAndBranch(table, branch), _ -> new HashSet<>())
+                .add(column);
     }
 
     public void addTableColumnReferences(AccessControl accessControl, Identity identity, Multimap<TableAndBranch, String> tableColumnMap)
@@ -1406,14 +1427,204 @@ public class Analysis
                 .collect(toImmutableList());
     }
 
-    public void addSourceColumns(Field field, Set<SourceColumn> sourceColumn)
+    public void addSourceColumn(Field field, SourceColumn sourceColumn)
     {
-        originColumnDetails.putAll(field, sourceColumn);
+        requireNonNull(field, "field is null");
+        requireNonNull(sourceColumn, "sourceColumn is null");
+
+        Object existing = originColumnDetails.get(field);
+        switch (existing) {
+            case null -> originColumnDetails.put(field, sourceColumn);
+            case SourceColumn existingColumn -> {
+                if (!existingColumn.equals(sourceColumn)) {
+                    List<Object> entries = new ArrayList<>(2);
+                    entries.add(existingColumn);
+                    entries.add(sourceColumn);
+                    originColumnDetails.put(field, entries);
+                }
+            }
+            case List<?> entries -> {
+                @SuppressWarnings("unchecked")
+                List<Object> mutableEntries = (List<Object>) entries;
+                mutableEntries.add(sourceColumn);
+            }
+            case ImmutableSet<?> resolved -> {
+                if (!resolved.contains(sourceColumn)) {
+                    List<Object> entries = new ArrayList<>(resolved.size() + 1);
+                    entries.addAll(resolved);
+                    entries.add(sourceColumn);
+                    originColumnDetails.put(field, entries);
+                }
+            }
+            default -> {
+                List<Object> entries = new ArrayList<>(2);
+                entries.add(existing);
+                entries.add(sourceColumn);
+                originColumnDetails.put(field, entries);
+            }
+        }
+    }
+
+    public void addSourceColumns(Field field, Field sourceField)
+    {
+        requireNonNull(field, "field is null");
+        requireNonNull(sourceField, "sourceField is null");
+        if (field == sourceField) {
+            return;
+        }
+
+        Object sourceValue = originColumnDetails.get(sourceField);
+        if (sourceValue == null) {
+            return;
+        }
+        if (sourceValue instanceof SourceColumn sourceColumn) {
+            addSourceColumn(field, sourceColumn);
+            return;
+        }
+
+        Object existing = originColumnDetails.get(field);
+        switch (existing) {
+            case null -> originColumnDetails.put(field, sourceField);
+            case Field existingField when existingField == sourceField -> {}
+            case List<?> entries -> {
+                @SuppressWarnings("unchecked")
+                List<Object> mutableEntries = (List<Object>) entries;
+                mutableEntries.add(sourceField);
+            }
+            case ImmutableSet<?> resolved -> {
+                List<Object> entries = new ArrayList<>(resolved.size() + 1);
+                entries.addAll(resolved);
+                entries.add(sourceField);
+                originColumnDetails.put(field, entries);
+            }
+            default -> {
+                List<Object> entries = new ArrayList<>(2);
+                entries.add(existing);
+                entries.add(sourceField);
+                originColumnDetails.put(field, entries);
+            }
+        }
+    }
+
+    public void addSourceColumns(Field field, Set<SourceColumn> sourceColumns)
+    {
+        requireNonNull(field, "field is null");
+        requireNonNull(sourceColumns, "sourceColumns is null");
+        if (sourceColumns.isEmpty()) {
+            return;
+        }
+        if (sourceColumns.size() == 1) {
+            addSourceColumn(field, sourceColumns.iterator().next());
+            return;
+        }
+        if (!originColumnDetails.containsKey(field)) {
+            originColumnDetails.put(field, ImmutableSet.copyOf(sourceColumns));
+            return;
+        }
+        for (SourceColumn sourceColumn : sourceColumns) {
+            addSourceColumn(field, sourceColumn);
+        }
+    }
+
+    public void addExpressionSourceColumns(Field field, Expression expression)
+    {
+        for (Field sourceField : fieldLineage.get(NodeRef.of(expression))) {
+            addSourceColumns(field, sourceField);
+        }
     }
 
     public Set<SourceColumn> getSourceColumns(Field field)
     {
-        return ImmutableSet.copyOf(originColumnDetails.get(field));
+        Object value = originColumnDetails.get(field);
+        if (value == null) {
+            return ImmutableSet.of();
+        }
+        if (value instanceof SourceColumn sourceColumn) {
+            return ImmutableSet.of(sourceColumn);
+        }
+
+        Field current = field;
+        Field slow = field;
+        boolean moveSlow = false;
+        while (value instanceof Field next) {
+            if (next == slow) {
+                return ImmutableSet.of();
+            }
+            current = next;
+            value = originColumnDetails.get(current);
+            if (moveSlow) {
+                slow = (Field) originColumnDetails.get(slow);
+            }
+            moveSlow = !moveSlow;
+        }
+
+        if (value == null) {
+            return ImmutableSet.of();
+        }
+        if (value instanceof SourceColumn sourceColumn) {
+            return ImmutableSet.of(sourceColumn);
+        }
+        if (value instanceof ImmutableSet<?> resolved) {
+            @SuppressWarnings("unchecked")
+            Set<SourceColumn> result = (Set<SourceColumn>) resolved;
+            if (current != field) {
+                originColumnDetails.put(field, result);
+            }
+            return result;
+        }
+
+        ImmutableSet.Builder<SourceColumn> resultBuilder = ImmutableSet.builder();
+        Set<Field> visited = newSetFromMap(new IdentityHashMap<>());
+        Deque<Object> stack = new ArrayDeque<>();
+        visited.add(current);
+        stack.push(current);
+        while (!stack.isEmpty()) {
+            Object item = stack.pop();
+            if (item instanceof SourceColumn sourceColumn) {
+                resultBuilder.add(sourceColumn);
+                continue;
+            }
+            Object entry = originColumnDetails.get((Field) item);
+            switch (entry) {
+                case null -> {}
+                case SourceColumn sourceColumn -> resultBuilder.add(sourceColumn);
+                case Field next -> {
+                    if (visited.add(next)) {
+                        stack.push(next);
+                    }
+                }
+                case ImmutableSet<?> resolved -> {
+                    @SuppressWarnings("unchecked")
+                    Set<SourceColumn> sourceColumns = (Set<SourceColumn>) resolved;
+                    resultBuilder.addAll(sourceColumns);
+                }
+                case List<?> items -> {
+                    for (int i = items.size() - 1; i >= 0; i--) {
+                        Object child = items.get(i);
+                        if (child instanceof Field next) {
+                            if (visited.add(next)) {
+                                stack.push(next);
+                            }
+                        }
+                        else {
+                            stack.push(child);
+                        }
+                    }
+                }
+                default -> throw new IllegalStateException("Unexpected lineage entry: " + entry.getClass().getName());
+            }
+        }
+        ImmutableSet<SourceColumn> result = resultBuilder.build();
+        originColumnDetails.put(current, result);
+        if (current != field) {
+            originColumnDetails.put(field, result);
+        }
+        return result;
+    }
+
+    public void addExpressionField(NodeRef<Expression> expression, Field field)
+    {
+        fieldLineage.put(expression, field);
     }
 
     public void addExpressionFields(Expression expression, Collection<Field> fields)
@@ -1548,7 +1759,7 @@ public class Analysis
 
     public List<PatternInputAnalysis> getPatternInputsAnalysis(Expression expression)
     {
-        return patternInputsAnalysis.get(NodeRef.of(expression));
+        return patternInputsAnalysis.getOrDefault(NodeRef.of(expression), ImmutableList.of());
     }
 
     public boolean isPatternNavigationFunction(FunctionCall node)

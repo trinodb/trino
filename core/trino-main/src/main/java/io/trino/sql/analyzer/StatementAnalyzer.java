@@ -1547,7 +1547,7 @@ class StatementAnalyzer
 
                 outputFields.addAll(expressionOutputs);
                 mappings.put(NodeRef.of(expression), expressionOutputs);
-                expressionOutputs.forEach(field -> analysis.addSourceColumns(field, analysis.getExpressionSourceColumns(expression)));
+                expressionOutputs.forEach(field -> analysis.addExpressionSourceColumns(field, expression));
             }
 
             Optional<Field> ordinalityField = Optional.empty();
@@ -2305,13 +2305,14 @@ class StatementAnalyzer
 
             List<Field> outputFields = fields.build();
 
+            RelationType relationType = new RelationType(outputFields);
             Scope accessControlScope = Scope.builder()
-                    .withRelationType(RelationId.anonymous(), new RelationType(outputFields))
+                    .withRelationType(RelationId.anonymous(), relationType)
                     .build();
-            analyzeFiltersAndMasks(table, targetTableName, new RelationType(outputFields), accessControlScope);
+            analyzeFiltersAndMasks(table, targetTableName, relationType, accessControlScope);
             analysis.registerTable(table, tableHandle, targetTableName, getBranchName(table), session.getIdentity().getUser(), accessControlScope, Optional.empty());
 
-            Scope tableScope = createAndAssignScope(table, scope, outputFields);
+            Scope tableScope = createAndAssignScope(table, scope, relationType);
 
             if (addRowIdColumn) {
                 FieldReference reference = new FieldReference(outputFields.size() - 1);
@@ -2484,7 +2485,7 @@ class StatementAnalyzer
                                 inputField.getOriginColumnName(),
                                 inputField.isAliased());
                         fieldBuilder.add(field);
-                        analysis.addSourceColumns(field, analysis.getSourceColumns(inputField));
+                        analysis.addSourceColumns(field, inputField);
                     }
                 }
                 fields = fieldBuilder.build();
@@ -2504,7 +2505,7 @@ class StatementAnalyzer
                                 inputField.getOriginColumnName(),
                                 inputField.isAliased());
                         fieldBuilder.add(field);
-                        analysis.addSourceColumns(field, analysis.getSourceColumns(inputField));
+                        analysis.addSourceColumns(field, inputField);
                     }
                 }
                 fields = fieldBuilder.build();
@@ -2631,7 +2632,7 @@ class StatementAnalyzer
                     .build();
             analyzeFiltersAndMasks(table, name, new RelationType(viewFields), accessControlScope);
             analysis.registerTable(table, freshStorageTable, name, getBranchName(table), session.getIdentity().getUser(), accessControlScope, Optional.of(originalSql));
-            viewFields.forEach(field -> analysis.addSourceColumns(field, ImmutableSet.of(new SourceColumn(name, field.getName().orElseThrow()))));
+            viewFields.forEach(field -> analysis.addSourceColumn(field, new SourceColumn(name, field.getName().orElseThrow())));
             return createAndAssignScope(table, scope, viewFields);
         }
 
@@ -2722,7 +2723,7 @@ class StatementAnalyzer
                 ColumnHandle columnHandle = columnHandles.get(column.getName());
                 checkArgument(columnHandle != null, "Unknown field %s", field);
                 analysis.setColumn(field, columnHandle);
-                analysis.addSourceColumns(field, ImmutableSet.of(new SourceColumn(tableName, column.getName())));
+                analysis.addSourceColumn(field, new SourceColumn(tableName, column.getName()));
             }
             return fields.build();
         }
@@ -2964,7 +2965,7 @@ class StatementAnalyzer
             Streams.forEachPair(
                     descriptor.getAllFields().stream(),
                     inputFields.stream(),
-                    (newField, field) -> analysis.addSourceColumns(newField, analysis.getSourceColumns(field)));
+                    analysis::addSourceColumns);
 
             return createAndAssignScope(relation, scope, descriptor);
         }
@@ -3563,17 +3564,14 @@ class StatementAnalyzer
             RelationType firstDescriptor = childrenTypes.getFirst();
             for (int i = 0; i < outputFieldTypes.length; i++) {
                 Field oldField = firstDescriptor.getFieldByIndex(i);
-                outputDescriptorFields[i] = oldField.rebuild()
+                Field outputField = oldField.rebuild()
                         .type(outputFieldTypes[i])
                         .build();
+                outputDescriptorFields[i] = outputField;
 
-                int index = i; // Variable used in Lambda should be final
-                analysis.addSourceColumns(
-                        outputDescriptorFields[index],
-                        childrenTypes.stream()
-                                .map(relationType -> relationType.getFieldByIndex(index))
-                                .flatMap(field -> analysis.getSourceColumns(field).stream())
-                                .collect(toImmutableSet()));
+                for (RelationType childType : childrenTypes) {
+                    analysis.addSourceColumns(outputField, childType.getFieldByIndex(i));
+                }
             }
 
             for (int i = 0; i < relations.size(); i++) {
@@ -5086,7 +5084,7 @@ class StatementAnalyzer
                         }
 
                         Field newField = Field.newUnqualified(name, field.getType(), field.getOriginTable(), field.getOriginBranch(), field.getOriginColumnName(), false);
-                        analysis.addSourceColumns(newField, analysis.getSourceColumns(field));
+                        analysis.addSourceColumns(newField, field);
                         outputFields.add(newField);
                     }
                 }
@@ -5123,10 +5121,10 @@ class StatementAnalyzer
 
                     Field newField = Field.newUnqualified(field.map(Identifier::getValue), analysis.getType(expression), originTable, originBranch, originColumn, column.getAlias().isPresent()); // TODO don't use analysis as a side-channel. Use outputExpressions to look up the type
                     if (originTable.isPresent()) {
-                        analysis.addSourceColumns(newField, ImmutableSet.of(new SourceColumn(originTable.get(), originColumn.orElseThrow())));
+                        analysis.addSourceColumn(newField, new SourceColumn(originTable.get(), originColumn.orElseThrow()));
                     }
                     else {
-                        analysis.addSourceColumns(newField, analysis.getExpressionSourceColumns(expression));
+                        analysis.addExpressionSourceColumns(newField, expression);
                     }
                     outputFields.add(newField);
                 }
@@ -5328,7 +5326,7 @@ class StatementAnalyzer
                         .aliased(!allColumns.getAliases().isEmpty() || field.isAliased())
                         .build();
                 itemOutputFieldBuilder.add(newField);
-                analysis.addSourceColumns(newField, analysis.getSourceColumns(field));
+                analysis.addSourceColumns(newField, field);
 
                 Type type = field.getType();
                 if (node.getSelect().isDistinct() && !type.isComparable()) {
@@ -6148,7 +6146,7 @@ class StatementAnalyzer
             Streams.forEachPair(
                     newDescriptor.getAllFields().stream(),
                     oldDescriptor.getAllFields().stream(),
-                    (newField, field) -> analysis.addSourceColumns(newField, analysis.getSourceColumns(field)));
+                    analysis::addSourceColumns);
             return scope.withRelationType(newDescriptor);
         }
 
