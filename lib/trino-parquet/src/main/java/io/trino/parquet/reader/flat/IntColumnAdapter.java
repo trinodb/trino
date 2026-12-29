@@ -71,7 +71,8 @@ public class IntColumnAdapter
         }
         for (int i = 0; i < length; i++) {
             destination[destinationIndex + i] = source[sourceIndex];
-            sourceIndex += (int) (validBits >>> i) & 1;
+            sourceIndex += (int) (validBits & 1);
+            validBits >>>= 1;
         }
     }
 

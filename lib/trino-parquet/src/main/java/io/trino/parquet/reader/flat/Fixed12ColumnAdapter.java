@@ -78,7 +78,8 @@ public class Fixed12ColumnAdapter
             destination[(destinationIndex + i) * 3] = source[sourceIndex * 3];
             destination[((destinationIndex + i) * 3) + 1] = source[(sourceIndex * 3) + 1];
             destination[((destinationIndex + i) * 3) + 2] = source[(sourceIndex * 3) + 2];
-            sourceIndex += (int) (validBits >>> i) & 1;
+            sourceIndex += (int) (validBits & 1);
+            validBits >>>= 1;
         }
     }
 
