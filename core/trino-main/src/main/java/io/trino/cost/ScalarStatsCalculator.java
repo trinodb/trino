@@ -46,6 +46,7 @@ import io.trino.sql.planner.SymbolAllocator;
 
 import java.util.List;
 import java.util.OptionalDouble;
+import java.util.stream.DoubleStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -68,7 +69,9 @@ import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.util.MoreMath.max;
 import static io.trino.util.MoreMath.min;
 import static io.trino.util.MoreMath.minExcludeNaN;
+import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
+import static java.lang.Double.POSITIVE_INFINITY;
 import static java.lang.Double.isFinite;
 import static java.lang.Double.isNaN;
 import static java.lang.Math.abs;
@@ -128,7 +131,8 @@ public class ScalarStatsCalculator
                     .setNullsFraction(0)
                     .setDistinctValuesCount(1);
 
-            if (doubleValue.isPresent()) {
+            // a NaN value has no place in a range, so its range stays unknown
+            if (doubleValue.isPresent() && !isNaN(doubleValue.orElseThrow())) {
                 estimate.setLowValue(doubleValue.orElseThrow());
                 estimate.setHighValue(doubleValue.orElseThrow());
             }
@@ -326,11 +330,13 @@ public class ScalarStatsCalculator
                 double v2 = operate(node.function().name(), leftLow, rightHigh);
                 double v3 = operate(node.function().name(), leftHigh, rightLow);
                 double v4 = operate(node.function().name(), leftHigh, rightHigh);
-                double lowValue = min(v1, v2, v3, v4);
-                double highValue = max(v1, v2, v3, v4);
+                // a corner such as -Inf + Inf or 0 * Inf is NaN and says nothing about the range
+                double[] corners = DoubleStream.of(v1, v2, v3, v4)
+                        .filter(value -> !isNaN(value))
+                        .toArray();
 
-                result.setLowValue(lowValue)
-                        .setHighValue(highValue);
+                result.setLowValue(DoubleStream.of(corners).min().orElse(NEGATIVE_INFINITY))
+                        .setHighValue(DoubleStream.of(corners).max().orElse(POSITIVE_INFINITY));
             }
 
             return result.build();
@@ -373,6 +379,9 @@ public class ScalarStatsCalculator
             }
             if (left.getNullsFraction() == 1.0) {
                 return right;
+            }
+            if (right.getNullsFraction() == 1.0) {
+                return left;
             }
             return SymbolStatsEstimate.builder()
                     .setLowValue(min(left.getLowValue(), right.getLowValue()))

@@ -42,6 +42,8 @@ import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.StructuralTestUtil.arrayBlockOf;
 import static io.trino.util.StructuralTestUtil.sqlRowOf;
+import static java.lang.Double.NEGATIVE_INFINITY;
+import static java.lang.Double.POSITIVE_INFINITY;
 
 public class TestValuesNodeStats
         extends BaseStatsCalculatorTest
@@ -217,6 +219,21 @@ public class TestValuesNodeStats
                                         ImmutableList.of(new Constant(VarcharType.VARCHAR, Slices.utf8Slice("abcd"))))))
                 // 3 rows * (1 byte null flag + 4 bytes offset) + 6 bytes of non-null values
                 .check(outputStats -> outputStats.outputSizeInBytes(ImmutableList.of(symbol), 21));
+    }
+
+    @Test
+    public void testStatsForValuesNodeWithNaN()
+    {
+        tester().assertStatsFor(pb -> pb
+                        .values(ImmutableList.of(pb.symbol("a", DOUBLE)),
+                                ImmutableList.of(
+                                        ImmutableList.of(new Constant(DOUBLE, 1.5)),
+                                        ImmutableList.of(new Constant(DOUBLE, Double.NaN)))))
+                .check(outputStats -> outputStats.symbolStats("a", DOUBLE, symbolStats -> symbolStats
+                        .nullsFraction(0)
+                        .lowValue(NEGATIVE_INFINITY)
+                        .highValue(POSITIVE_INFINITY)
+                        .distinctValuesCount(2)));
     }
 
     @Test
