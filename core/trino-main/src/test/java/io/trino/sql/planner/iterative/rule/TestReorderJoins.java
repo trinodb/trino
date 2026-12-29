@@ -39,6 +39,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
 import static io.airlift.testing.Closeables.closeAllRuntimeException;
@@ -689,6 +691,79 @@ public class TestReorderJoins
                 .on(p -> p.values(p.symbol("a", BIGINT)))
                 .matches(values("a")))
                 .hasMessageContaining("max_reordered_joins must be less than or equal to 62: 63");
+    }
+
+    @Test
+    public void testWideMultiWayJoinReorderingWithMixedTypesAndPrunedKeys()
+    {
+        Type varchar = createUnboundedVarcharType();
+        int payloadCols = 30;
+        PlanNodeStatsEstimate.Builder statsABuilder = PlanNodeStatsEstimate.builder().setOutputRowCount(100_000);
+        PlanNodeStatsEstimate.Builder statsBBuilder = PlanNodeStatsEstimate.builder().setOutputRowCount(5_000);
+        PlanNodeStatsEstimate.Builder statsCBuilder = PlanNodeStatsEstimate.builder().setOutputRowCount(20_000);
+
+        statsABuilder.addSymbolStatistics(new Symbol(BIGINT, "ak"), new SymbolStatsEstimate(0, 10_000, 0.05, Double.NaN, 10_000));
+        statsBBuilder.addSymbolStatistics(new Symbol(BIGINT, "bk"), new SymbolStatsEstimate(0, 10_000, 0.05, Double.NaN, 5_000));
+        statsCBuilder.addSymbolStatistics(new Symbol(BIGINT, "ck"), new SymbolStatsEstimate(0, 10_000, 0.05, Double.NaN, 8_000));
+
+        for (int i = 0; i < payloadCols; i++) {
+            Type type = i % 2 == 0 ? varchar : BIGINT;
+            double avg = type.equals(varchar) ? 32.0 + i : Double.NaN;
+            statsABuilder.addSymbolStatistics(new Symbol(type, "a_" + i), new SymbolStatsEstimate(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.1, avg, 8_000));
+            statsBBuilder.addSymbolStatistics(new Symbol(type, "b_" + i), new SymbolStatsEstimate(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.1, avg, 4_000));
+            statsCBuilder.addSymbolStatistics(new Symbol(type, "c_" + i), new SymbolStatsEstimate(Double.NEGATIVE_INFINITY, Double.POSITIVE_INFINITY, 0.1, avg, 6_000));
+        }
+
+        assertReorderJoins()
+                .overrideStats("valuesA", statsABuilder.build())
+                .overrideStats("valuesB", statsBBuilder.build())
+                .overrideStats("valuesC", statsCBuilder.build())
+                .on(p -> {
+                    List<Symbol> aSymbols = new ArrayList<>();
+                    List<Symbol> bSymbols = new ArrayList<>();
+                    List<Symbol> cSymbols = new ArrayList<>();
+                    Symbol ak = p.symbol("ak", BIGINT);
+                    Symbol bk = p.symbol("bk", BIGINT);
+                    Symbol ck = p.symbol("ck", BIGINT);
+                    aSymbols.add(ak);
+                    bSymbols.add(bk);
+                    cSymbols.add(ck);
+                    for (int i = 0; i < payloadCols; i++) {
+                        Type type = i % 2 == 0 ? varchar : BIGINT;
+                        aSymbols.add(p.symbol("a_" + i, type));
+                        bSymbols.add(p.symbol("b_" + i, type));
+                        cSymbols.add(p.symbol("c_" + i, type));
+                    }
+                    // Retain payload columns and ak, dropping bk and ck from top output
+                    List<Symbol> abOutputs = new ArrayList<>(aSymbols);
+                    abOutputs.addAll(bSymbols.subList(1, bSymbols.size()));
+                    return p.join(
+                            INNER,
+                            p.join(
+                                    INNER,
+                                    p.values(new PlanNodeId("valuesA"), 2, aSymbols.toArray(Symbol[]::new)),
+                                    p.values(new PlanNodeId("valuesB"), 2, bSymbols.toArray(Symbol[]::new)),
+                                    ImmutableList.of(new EquiJoinClause(ak, bk)),
+                                    aSymbols,
+                                    bSymbols,
+                                    Optional.empty()),
+                            p.values(new PlanNodeId("valuesC"), 2, cSymbols.toArray(Symbol[]::new)),
+                            ImmutableList.of(new EquiJoinClause(ak, ck)),
+                            abOutputs,
+                            cSymbols.subList(1, cSymbols.size()),
+                            Optional.empty());
+                })
+                .matches(
+                        project(
+                                join(INNER, builder -> builder
+                                        .equiCriteria("ak", "bk")
+                                        .distributionType(PARTITIONED)
+                                        .left(values(ImmutableMap.of("ak", 0)))
+                                        .right(join(INNER, innerBuilder -> innerBuilder
+                                                .equiCriteria("ck", "bk")
+                                                .distributionType(PARTITIONED)
+                                                .left(values(ImmutableMap.of("ck", 0)))
+                                                .right(values(ImmutableMap.of("bk", 0))))))));
     }
 
     private RuleBuilder assertReorderJoins()
