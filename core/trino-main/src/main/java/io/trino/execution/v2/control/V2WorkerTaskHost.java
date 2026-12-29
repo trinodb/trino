@@ -16,23 +16,19 @@ package io.trino.execution.v2.control;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.util.concurrent.FutureCallback;
-import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
-import io.opentelemetry.api.trace.Span;
 import io.trino.Session;
 import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
-import io.trino.execution.ScheduledSplit;
-import io.trino.execution.SplitAssignment;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
+import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
-import io.trino.execution.buffer.OutputBuffers;
-import io.trino.execution.v2.V2LocalExecutionPlanner;
+import io.trino.execution.V2WorkerTask;
 import io.trino.execution.v2.V2LocalExecutionPlanner.Declined;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
 import io.trino.execution.v2.control.ControlMessages.CommandRejected;
 import io.trino.execution.v2.control.ControlMessages.CreateTaskCommand;
 import io.trino.execution.v2.control.ControlMessages.EndTaskCommand;
@@ -47,10 +43,8 @@ import io.trino.spi.TrinoException;
 import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
-import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.PreDestroy;
 
-import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -61,9 +55,10 @@ import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.util.concurrent.Futures.addCallback;
 import static com.google.common.util.concurrent.MoreExecutors.newSequentialExecutor;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.concurrent.Threads.virtualThreadsNamed;
@@ -76,49 +71,45 @@ import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 /**
- * Runs controlled tasks on the existing {@link SqlTaskManager}, through its public methods only.
- * The task manager creates a task for any lookup of an unknown task, so this host calls it only for
- * tasks it created and has not released. Tasks keep charging the node's memory pool as before.
- * <p>
- * The task manager does not report when a split finishes, so the host looks at the status of the
- * tasks that still receive splits on a short interval to grant them credit for more splits.
+ * Runs controlled tasks as {@link V2WorkerTask}s. A task reports each change of its status and each
+ * finished split, so the host sends the coordinator a status and new split credit as they happen.
+ * A task publishes its end only with its final info and dynamic filters, so a done status is sent
+ * as soon as it is seen. Tasks charge the node's memory pool through the query context they share
+ * with the V1 tasks of their query.
  */
 @ThreadSafe
-public final class SqlTaskManagerTaskHost
+public final class V2WorkerTaskHost
         implements ControlledTaskHost
 {
-    private static final Logger log = Logger.get(SqlTaskManagerTaskHost.class);
-    private static final long FINAL_INFO_CHECK_MILLIS = 5;
-    private static final int MAX_FINAL_INFO_CHECKS = 200;
+    private static final Logger log = Logger.get(V2WorkerTaskHost.class);
 
     private final SqlTaskManager taskManager;
     private final SessionPropertyManager sessionPropertyManager;
     private final long tombstoneNanos;
     private final ExecutorService executor = newThreadPerTaskExecutor(virtualThreadsNamed("v2-control-task#v%s"));
-    private final ScheduledExecutorService refresher = newSingleThreadScheduledExecutor(daemonThreadsNamed("v2-control-credit"));
+    private final ScheduledExecutorService tombstoneCleaner = newSingleThreadScheduledExecutor(daemonThreadsNamed("v2-control-tombstones"));
 
     private final ConcurrentMap<TaskId, HostedTask> tasks = new ConcurrentHashMap<>();
     // ended or released tasks, with the time until which a late command for them is ignored
     private final ConcurrentMap<TaskId, Long> tombstones = new ConcurrentHashMap<>();
 
     @Inject
-    public SqlTaskManagerTaskHost(SqlTaskManager taskManager, SessionPropertyManager sessionPropertyManager, V2ControlPlaneConfig config)
+    public V2WorkerTaskHost(SqlTaskManager taskManager, SessionPropertyManager sessionPropertyManager, V2ControlPlaneConfig config)
     {
         this.taskManager = requireNonNull(taskManager, "taskManager is null");
         this.sessionPropertyManager = requireNonNull(sessionPropertyManager, "sessionPropertyManager is null");
         this.tombstoneNanos = config.getTombstoneDuration().roundTo(NANOSECONDS);
-        long refreshMillis = max(1, config.getCreditRefreshInterval().toMillis());
-        refresher.scheduleWithFixedDelay(this::refresh, refreshMillis, refreshMillis, MILLISECONDS);
+        tombstoneCleaner.scheduleWithFixedDelay(this::removeExpiredTombstones, 1, 1, SECONDS);
     }
 
     @PreDestroy
     public void stop()
     {
-        refresher.shutdownNow();
+        tombstoneCleaner.shutdownNow();
         executor.shutdownNow();
     }
 
@@ -205,7 +196,7 @@ public final class SqlTaskManagerTaskHost
     {
         for (HostedTask task : tasks.values()) {
             if (task.owner.equals(owner)) {
-                task.mailbox.execute(task::renewLease);
+                task.renewLease();
             }
         }
     }
@@ -223,21 +214,19 @@ public final class SqlTaskManagerTaskHost
     @Override
     public Optional<TaskInfo> taskInfo(TaskId taskId, boolean summarize)
     {
-        HostedTask task = tasks.get(taskId);
-        if (task == null || !task.isCreated()) {
+        HostedTask hosted = tasks.get(taskId);
+        V2WorkerTask task = hosted == null ? null : hosted.task;
+        if (task == null) {
             return Optional.empty();
         }
-        Optional<TaskInfo> info;
-        if (task.isEnded()) {
-            // a finished task is read without a lookup, which would create the task again once the task manager removed it
-            info = taskManager.getFinalTaskInfo(taskId);
+        // The coordinator learns the end of a task only from its done status, which goes out with the final
+        // dynamic filters, so done info is served only once that status is on its way
+        boolean ended = hosted.isEnded();
+        TaskInfo info = task.getTaskInfo(summarize);
+        if (!ended && info.taskStatus().state().isDone()) {
+            return Optional.empty();
         }
-        else {
-            TaskInfo current = taskManager.getTaskInfo(taskId);
-            // the coordinator learns the end of a task from its status, which waits until the final info and filters are frozen
-            info = current.taskStatus().state().isDone() ? Optional.empty() : Optional.of(current);
-        }
-        return summarize ? info.map(TaskInfo::summarize) : info;
+        return Optional.of(info);
     }
 
     @VisibleForTesting
@@ -246,19 +235,14 @@ public final class SqlTaskManagerTaskHost
         return ImmutableSet.copyOf(tasks.keySet());
     }
 
-    private void refresh()
+    private void removeExpiredTombstones()
     {
         try {
             long now = System.nanoTime();
             tombstones.values().removeIf(expiry -> expiry - now < 0);
-            for (HostedTask task : tasks.values()) {
-                if (task.needsCredit()) {
-                    task.mailbox.execute(task::refreshCredit);
-                }
-            }
         }
         catch (Throwable t) {
-            log.error(t, "Error refreshing split credit of controlled tasks");
+            log.error(t, "Error removing expired tombstones of controlled tasks");
         }
     }
 
@@ -274,32 +258,31 @@ public final class SqlTaskManagerTaskHost
     }
 
     private final class HostedTask
+            implements V2WorkerTask.Listener
     {
         private final TaskId taskId;
         private final String owner;
         private final TaskEvents events;
         // runs the commands and status changes of the task one at a time, in order
         private final Executor mailbox = newSequentialExecutor(executor);
+        // the weight of the partitioned splits the task finished
+        private final AtomicLong completedSplitWeight = new AtomicLong();
+        // a status push waits on the mailbox, so a burst of changes sends one status
+        private final AtomicBoolean pushQueued = new AtomicBoolean();
 
+        // set once on the mailbox, by the create command; the task manager has a task for the id exactly when this is set
+        private volatile V2WorkerTask task;
         // the fields below are only changed on the mailbox
         private volatile long appliedSequence;
-        // the task manager has a task from the moment it was asked to create one, even if that failed
-        private volatile boolean registered;
         private volatile TaskStatus latestStatus;
-        private volatile boolean needsCredit;
         private volatile boolean released;
-        private Session session;
-        private Span stageSpan;
-        private OutputBuffers outputBuffers;
-        private Set<PlanNodeId> partitionedSources = ImmutableSet.of();
-        private final Set<PlanNodeId> completedPartitionedSources = new HashSet<>();
         private long splitWeightTarget;
-        private long receivedSplitWeight;
         private long splitWeightCredit;
+        private TaskState sentState;
+        private long sentVersion = -1;
+        private long sentCredit = -1;
+        private long sentSequence = -1;
         private long dynamicFiltersVersion;
-        // a done status that waits for the task to freeze its final info
-        private TaskStatus heldDoneStatus;
-        private int finalInfoChecks;
         private final Map<DynamicFilterId, Domain> dynamicFilters = new LinkedHashMap<>();
 
         private HostedTask(TaskId taskId, String owner, TaskEvents events)
@@ -309,18 +292,27 @@ public final class SqlTaskManagerTaskHost
             this.events = requireNonNull(events, "events is null");
         }
 
-        /**
-         * Whether a command was applied to the task, or failed it, so the task manager has the task and
-         * a lookup cannot race the create.
-         */
-        public boolean isCreated()
+        @Override
+        public void statusChanged()
         {
-            return appliedSequence > 0;
+            queuePush();
         }
 
-        public boolean needsCredit()
+        @Override
+        public void partitionedSplitFinished(long splitWeight)
         {
-            return needsCredit && !released;
+            completedSplitWeight.addAndGet(splitWeight);
+            queuePush();
+        }
+
+        private void queuePush()
+        {
+            if (!released && pushQueued.compareAndSet(false, true)) {
+                mailbox.execute(() -> {
+                    pushQueued.set(false);
+                    push(false);
+                });
+            }
         }
 
         public TaskInventory inventory()
@@ -338,7 +330,7 @@ public final class SqlTaskManagerTaskHost
                 try {
                     if ((queued.type() == CREATE_TASK || queued.type() == UPDATE_TASK) && queued.sequence() <= appliedSequence) {
                         // the coordinator sent it again after a reconnect, and the body may be gone
-                        sendStatus();
+                        push(true);
                         return;
                     }
                     switch (queued.decode()) {
@@ -361,7 +353,8 @@ public final class SqlTaskManagerTaskHost
         {
             log.warn(failure, "Failed to apply command %s to task %s", queued.sequence(), taskId);
             reject(queued.sequence(), "Failed to apply command to task %s: %s".formatted(taskId, failure.getMessage()));
-            if (!registered) {
+            V2WorkerTask current = task;
+            if (current == null) {
                 // nothing runs for the task, so forget it, and a later command for it meets the tombstone
                 released = true;
                 tasks.remove(taskId, this);
@@ -371,8 +364,8 @@ public final class SqlTaskManagerTaskHost
             // the task fails, so the coordinator sending the command again must not apply it again
             appliedSequence = max(appliedSequence, queued.sequence());
             if (!isEnded()) {
-                TaskInfo info = taskManager.failTask(taskId, failure);
-                status(info.taskStatus());
+                current.fail(failure);
+                push(true);
             }
         }
 
@@ -382,37 +375,32 @@ public final class SqlTaskManagerTaskHost
             PlanFragment fragment = request.fragment().orElseThrow();
             Session session = request.session().toSession(sessionPropertyManager, request.extraCredentials(), request.exchangeEncryptionKey());
             // the coordinator admitted the query because every fragment runs on V2, so a worker that disagrees fails the task rather than run it on another engine
-            if (V2LocalExecutionPlanner.prepare(session, fragment) instanceof Declined(String reason)) {
-                released = true;
-                tasks.remove(taskId, this);
-                tombstone(taskId);
-                reject(create.sequence(), "Worker declined fragment %s of task %s for V2 execution: %s".formatted(fragment.getId(), taskId, reason));
-                return;
+            Prepared prepared;
+            switch (taskManager.prepareV2Task(session, fragment)) {
+                case Prepared value -> prepared = value;
+                case Declined(String reason) -> {
+                    released = true;
+                    tasks.remove(taskId, this);
+                    tombstone(taskId);
+                    reject(create.sequence(), "Worker declined fragment %s of task %s for V2 execution: %s".formatted(fragment.getId(), taskId, reason));
+                    return;
+                }
             }
-            this.session = session;
-            this.splitWeightTarget = create.splitWeightTarget();
-            this.splitWeightCredit = create.splitWeightTarget();
-            this.stageSpan = request.stageSpan();
-            this.outputBuffers = request.outputIds();
-            this.partitionedSources = ImmutableSet.copyOf(fragment.getPartitionedSources());
-            this.needsCredit = !partitionedSources.isEmpty();
-            receive(request.splitAssignments());
-            registered = true;
-            TaskInfo info = taskManager.updateTask(
+            splitWeightTarget = create.splitWeightTarget();
+            splitWeightCredit = create.splitWeightTarget();
+            task = taskManager.createV2Task(
                     session,
                     taskId,
                     request.stageSpan(),
-                    request.fragment(),
+                    fragment,
+                    prepared,
                     request.tableCredentials(),
                     request.splitAssignments(),
                     request.outputIds(),
                     request.dynamicFilterDomains(),
-                    request.speculative(),
-                    // only the status is read, so the task skips its detailed statistics
-                    true);
+                    this);
             appliedSequence = create.sequence();
-            status(info.taskStatus());
-            watch(info.taskStatus().version());
+            push(true);
         }
 
         private void update(UpdateTaskCommand update)
@@ -421,50 +409,32 @@ public final class SqlTaskManagerTaskHost
                 reject(update.sequence(), "Task %s received command %s after command %s".formatted(taskId, update.sequence(), appliedSequence));
                 return;
             }
-            if (isEnded()) {
-                appliedSequence = update.sequence();
-                sendStatus();
-                return;
+            if (!isEnded()) {
+                task.update(update.splitAssignments(), update.outputBuffers(), update.dynamicFilterDomains());
             }
-            update.outputBuffers()
-                    .filter(buffers -> buffers.getVersion() > outputBuffers.getVersion())
-                    .ifPresent(buffers -> outputBuffers = buffers);
-            receive(update.splitAssignments());
-            TaskInfo info = taskManager.updateTask(
-                    session,
-                    taskId,
-                    stageSpan,
-                    Optional.empty(),
-                    ImmutableMap.of(),
-                    update.splitAssignments(),
-                    outputBuffers,
-                    update.dynamicFilterDomains(),
-                    false,
-                    true);
             appliedSequence = update.sequence();
-            status(info.taskStatus());
+            push(true);
         }
 
         private void end(EndTaskCommand end)
         {
             tombstone(taskId);
-            if (!registered) {
-                // the create failed before the task manager had the task, so there is none to end, and a lookup would create one
+            V2WorkerTask current = task;
+            if (current == null) {
+                // the create failed, so there is no task to end
                 released = true;
                 tasks.remove(taskId, this);
                 return;
             }
             appliedSequence = max(appliedSequence, end.sequence());
-            if (isEnded()) {
-                sendStatus();
-                return;
+            if (!isEnded()) {
+                switch (end.kind()) {
+                    case CANCEL -> current.cancel();
+                    case ABORT -> current.abort();
+                    case FAIL -> current.fail(end.failure().orElseThrow().toException());
+                }
             }
-            TaskInfo info = switch (end.kind()) {
-                case CANCEL -> taskManager.cancelTask(taskId);
-                case ABORT -> taskManager.abortTask(taskId);
-                case FAIL -> taskManager.failTask(taskId, end.failure().orElseThrow().toException());
-            };
-            status(info.taskStatus());
+            push(true);
         }
 
         private void release()
@@ -472,9 +442,10 @@ public final class SqlTaskManagerTaskHost
             released = true;
             tombstone(taskId);
             tasks.remove(taskId, this);
-            if (registered && !isEnded()) {
+            V2WorkerTask current = task;
+            if (current != null && !isEnded()) {
                 // the coordinator no longer reads the task, so nothing may keep running for it
-                taskManager.abortTask(taskId);
+                current.abort();
             }
         }
 
@@ -486,8 +457,9 @@ public final class SqlTaskManagerTaskHost
             released = true;
             tombstone(taskId);
             tasks.remove(taskId, this);
-            if (registered && !isEnded()) {
-                taskManager.failTask(taskId, new TrinoException(ABANDONED_TASK, reason));
+            V2WorkerTask current = task;
+            if (current != null && !isEnded()) {
+                current.fail(new TrinoException(ABANDONED_TASK, reason));
             }
         }
 
@@ -496,182 +468,84 @@ public final class SqlTaskManagerTaskHost
             if (released) {
                 return;
             }
-            // the filters go first, since the coordinator takes a done status as the end of the filters
-            if (!dynamicFilters.isEmpty()) {
-                events.taskFilters(new TaskFiltersMessage(taskId, ImmutableMap.copyOf(dynamicFilters)));
-            }
-            sendStatus();
+            push(true, true);
         }
 
         public void renewLease()
         {
-            if (!released && registered && !isEnded()) {
-                // a lookup of a task records that its coordinator still uses it
-                taskManager.getTaskStatus(taskId);
+            V2WorkerTask current = task;
+            if (!released && current != null) {
+                current.recordHeartbeat();
             }
         }
 
-        public void refreshCredit()
+        /**
+         * Sends the current status of the task, with the credit for the splits it finished. A status the
+         * coordinator already has is sent again only when forced, after a command or a lost event.
+         */
+        private void push(boolean force)
         {
-            if (released || !registered || isEnded()) {
+            push(force, false);
+        }
+
+        private void push(boolean force, boolean resendFilters)
+        {
+            V2WorkerTask current = task;
+            if (released || current == null) {
                 return;
             }
-            long previousCredit = splitWeightCredit;
-            TaskStatus status = taskManager.getTaskStatus(taskId);
-            if (status.state().isDone()) {
-                status(status);
-                return;
-            }
-            latestStatus = status;
-            updateCredit(status);
-            if (splitWeightCredit != previousCredit) {
-                events.taskStatus(new TaskStatusMessage(taskId, appliedSequence, splitWeightCredit, status));
-            }
-        }
-
-        private void watch(long version)
-        {
-            ListenableFuture<TaskStatus> future = taskManager.getTaskStatus(taskId, version);
-            addCallback(future, new FutureCallback<>()
-            {
-                @Override
-                public void onSuccess(TaskStatus status)
-                {
-                    if (released) {
-                        return;
-                    }
-                    status(status);
-                    if (!status.state().isDone()) {
-                        watch(status.version());
-                    }
-                }
-
-                @Override
-                public void onFailure(Throwable t)
-                {
-                    if (!released) {
-                        log.warn(t, "Failed to watch the status of task %s", taskId);
-                        reject(0, "Lost the status of task %s: %s".formatted(taskId, t.getMessage()));
-                    }
-                }
-            }, mailbox);
-        }
-
-        private void status(TaskStatus status)
-        {
+            TaskStatus status = current.getTaskStatus();
             TaskStatus previous = latestStatus;
-            if (previous != null && previous.version() > status.version()) {
+            if (previous != null && (previous.version() > status.version() || previous.state().isDone())) {
                 status = previous;
             }
-            if (status.state().isDone()) {
-                Optional<TaskStatus> finalStatus = finalStatus(status);
-                if (finalStatus.isEmpty()) {
-                    return;
-                }
-                status = finalStatus.get();
+            Map<DynamicFilterId, Domain> newFilters = collectDynamicFilters(current, status);
+            // the credit only grows, so a lost or repeated grant does no harm
+            splitWeightCredit = max(splitWeightCredit, completedSplitWeight.get() + splitWeightTarget);
+            boolean unchanged = status.state() == sentState && status.version() == sentVersion && splitWeightCredit == sentCredit && appliedSequence == sentSequence;
+            boolean sendStatus = force || !unchanged;
+            // The filters go before a done status, since the coordinator stops reading a task once it learns its end.
+            // A done status, or a replay on a new stream, carries all filters again, because the stream that took
+            // the earlier ones may have dropped them; the coordinator merges a repeated filter harmlessly.
+            Optional<TaskFiltersMessage> filters = Optional.empty();
+            if ((resendFilters || (sendStatus && status.state().isDone())) && !dynamicFilters.isEmpty()) {
+                filters = Optional.of(new TaskFiltersMessage(taskId, ImmutableMap.copyOf(dynamicFilters)));
             }
+            else if (!newFilters.isEmpty()) {
+                filters = Optional.of(new TaskFiltersMessage(taskId, newFilters));
+            }
+            // the task counts as ended, and serves its done info, before its done status goes out, since the
+            // coordinator asks for the final info as soon as it sees that status
             latestStatus = status;
-            collectDynamicFilters(status);
             if (status.state().isDone()) {
-                needsCredit = false;
                 tombstone(taskId);
             }
-            updateCredit(status);
-            events.taskStatus(new TaskStatusMessage(taskId, appliedSequence, splitWeightCredit, status));
-        }
-
-        /**
-         * The task publishes its done state before it freezes its final info and dynamic filters, and the
-         * coordinator takes the done state as the end of both, so the done state waits until they are frozen.
-         */
-        private Optional<TaskStatus> finalStatus(TaskStatus doneStatus)
-        {
-            Optional<TaskInfo> finalInfo = taskManager.getFinalTaskInfo(taskId);
-            if (finalInfo.isPresent()) {
-                heldDoneStatus = null;
-                TaskStatus frozen = finalInfo.get().taskStatus();
-                return Optional.of(frozen.version() >= doneStatus.version() ? frozen : doneStatus);
+            if (!sendStatus) {
+                filters.ifPresent(events::taskFilters);
+                return;
             }
-            if (finalInfoChecks >= MAX_FINAL_INFO_CHECKS) {
-                // the task manager no longer has the task, so its final info and filters are lost
-                log.warn("Task %s did not freeze its final info", taskId);
-                heldDoneStatus = null;
-                return Optional.of(doneStatus);
+            sentState = status.state();
+            sentVersion = status.version();
+            sentCredit = splitWeightCredit;
+            sentSequence = appliedSequence;
+            TaskStatusMessage message = new TaskStatusMessage(taskId, appliedSequence, splitWeightCredit, status);
+            if (filters.isPresent()) {
+                events.taskFiltersAndStatus(filters.get(), message);
             }
-            boolean scheduled = heldDoneStatus != null;
-            heldDoneStatus = doneStatus;
-            if (!scheduled) {
-                finalInfoChecks++;
-                refresher.schedule(() -> mailbox.execute(this::checkFinalInfo), FINAL_INFO_CHECK_MILLIS, MILLISECONDS);
-            }
-            return Optional.empty();
-        }
-
-        private void checkFinalInfo()
-        {
-            TaskStatus held = heldDoneStatus;
-            heldDoneStatus = null;
-            if (!released && held != null) {
-                status(held);
+            else {
+                events.taskStatus(message);
             }
         }
 
-        private void sendStatus()
-        {
-            TaskStatus status = latestStatus;
-            if (status != null && !status.state().isDone() && !released) {
-                // a current status, since the task manager does not version split progress
-                status = taskManager.getTaskStatus(taskId);
-            }
-            if (status != null) {
-                status(status);
-            }
-        }
-
-        private void collectDynamicFilters(TaskStatus status)
+        private Map<DynamicFilterId, Domain> collectDynamicFilters(V2WorkerTask current, TaskStatus status)
         {
             if (status.dynamicFiltersVersion() <= dynamicFiltersVersion) {
-                return;
+                return ImmutableMap.of();
             }
-            VersionedDynamicFilterDomains domains = taskManager.acknowledgeAndGetNewDynamicFilterDomains(taskId, dynamicFiltersVersion);
+            VersionedDynamicFilterDomains domains = current.acknowledgeAndGetNewDynamicFilterDomains(dynamicFiltersVersion);
             dynamicFiltersVersion = max(dynamicFiltersVersion, domains.getVersion());
-            if (domains.getDynamicFilterDomains().isEmpty()) {
-                return;
-            }
             domains.getDynamicFilterDomains().forEach((id, domain) -> dynamicFilters.merge(id, domain, Domain::union));
-            events.taskFilters(new TaskFiltersMessage(taskId, domains.getDynamicFilterDomains()));
-        }
-
-        /**
-         * Grants credit for the weight of the splits the task finished, so the task holds about the target
-         * weight queued or running. The credit only grows, so a lost or repeated grant does no harm.
-         */
-        private void updateCredit(TaskStatus status)
-        {
-            if (partitionedSources.isEmpty()) {
-                return;
-            }
-            long outstanding = status.queuedPartitionedSplitsWeight() + status.runningPartitionedSplitsWeight();
-            long completed = max(0, receivedSplitWeight - outstanding);
-            splitWeightCredit = max(splitWeightCredit, completed + splitWeightTarget);
-        }
-
-        private void receive(List<SplitAssignment> assignments)
-        {
-            for (SplitAssignment assignment : assignments) {
-                if (!partitionedSources.contains(assignment.getPlanNodeId())) {
-                    continue;
-                }
-                for (ScheduledSplit split : assignment.getSplits()) {
-                    receivedSplitWeight += split.split().getSplitWeight().getRawValue();
-                }
-                if (assignment.isNoMoreSplits()) {
-                    completedPartitionedSources.add(assignment.getPlanNodeId());
-                }
-            }
-            if (completedPartitionedSources.containsAll(partitionedSources)) {
-                needsCredit = false;
-            }
+            return domains.getDynamicFilterDomains();
         }
 
         public boolean isEnded()

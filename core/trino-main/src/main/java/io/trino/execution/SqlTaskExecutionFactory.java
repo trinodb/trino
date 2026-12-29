@@ -108,35 +108,10 @@ public class SqlTaskExecutionFactory
                 // Only preflight can fall back. Planning can evaluate expressions and acquire resources.
                 Optional<Prepared> prepared = v2 ? prepareV2(session, fragment, taskSpan) : Optional.empty();
                 if (prepared.isPresent()) {
-                    V2LocalExecutionPlanner activeV2Planner = v2Planner.orElseThrow();
-                    BudgetMode budgetMode = spillPathsConfigured && isSpillEnabled(session)
-                            && queryContext.getMaintenanceHeadroom().maxTicketBytes() > 0
-                            ? BudgetMode.SPILL_AT_BUDGET
-                            : BudgetMode.FAIL_AT_BUDGET;
-                    taskContext = queryContext.addV2TaskContext(
-                            taskStateMachine,
-                            tableCredentials,
-                            session,
-                            notifyStatusChanged,
-                            perOperatorCpuTimerEnabled,
-                            cpuTimerEnabled,
-                            budgetMode,
-                            v2BudgetMode == V2BudgetMode.ELASTIC);
-                    // Signal after the query's DynamicQueryBudget is published so a concurrent controller pass sees it.
-                    onV2TaskBound.run();
-                    if (budgetMode == BudgetMode.SPILL_AT_BUDGET) {
-                        // A task is done only once every driver has ended, whether it finished, failed or was canceled.
-                        TaskId taskId = taskStateMachine.getTaskId();
-                        taskStateMachine.addStateChangeListener(state -> {
-                            if (state.isDone()) {
-                                activeV2Planner.deleteTaskSpill(taskId);
-                            }
-                        });
-                    }
-                    taskSpan.setAttribute(TrinoAttributes.EXECUTION_ENGINE, "v2");
-                    V2LocalExecutionPlan plan = activeV2Planner.bind(taskContext, prepared.orElseThrow(), outputBuffer);
-                    pipelines = plan.pipelines();
-                    partitionedSourceOrder = plan.partitionedSourceOrder();
+                    BoundV2Task bound = bindV2(session, taskSpan, queryContext, taskStateMachine, outputBuffer, prepared.get(), tableCredentials, notifyStatusChanged);
+                    taskContext = bound.taskContext();
+                    pipelines = bound.plan().pipelines();
+                    partitionedSourceOrder = bound.plan().partitionedSourceOrder();
                 }
                 else {
                     if (v2) {
@@ -190,12 +165,95 @@ public class SqlTaskExecutionFactory
                 cpuTimerEnabled);
     }
 
-    private Optional<Prepared> prepareV2(Session session, PlanFragment fragment, Span taskSpan)
+    /**
+     * Creates a task the V2 control plane admitted, from the fragment the worker prepared before it created the task.
+     */
+    V2TaskExecution createV2(
+            Session session,
+            Span taskSpan,
+            QueryContext queryContext,
+            TaskStateMachine taskStateMachine,
+            OutputBuffer outputBuffer,
+            Prepared prepared,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            Runnable notifyStatusChanged,
+            V2TaskExecution.SplitListener splitListener)
     {
-        Preparation preparation = taskExecutor instanceof ThreadPerDriverTaskExecutor
+        BoundV2Task bound;
+        try (SetThreadName _ = new SetThreadName("Task-" + taskStateMachine.getTaskId())) {
+            try (var ignoredSpan = scopedSpan(tracer, "local-planner")) {
+                bound = bindV2(session, taskSpan, queryContext, taskStateMachine, outputBuffer, prepared, tableCredentials, notifyStatusChanged);
+            }
+            catch (Throwable e) {
+                taskStateMachine.failed(e);
+                throwIfUnchecked(e);
+                throw new RuntimeException(e);
+            }
+        }
+        return new V2TaskExecution(
+                taskStateMachine,
+                bound.taskContext(),
+                taskSpan,
+                outputBuffer,
+                bound.plan().pipelines(),
+                bound.plan().partitionedSourceOrder(),
+                taskExecutor,
+                tracer,
+                taskNotificationExecutor,
+                splitListener);
+    }
+
+    private BoundV2Task bindV2(
+            Session session,
+            Span taskSpan,
+            QueryContext queryContext,
+            TaskStateMachine taskStateMachine,
+            OutputBuffer outputBuffer,
+            Prepared prepared,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            Runnable notifyStatusChanged)
+    {
+        V2LocalExecutionPlanner activeV2Planner = v2Planner.orElseThrow();
+        BudgetMode budgetMode = spillPathsConfigured && isSpillEnabled(session)
+                && queryContext.getMaintenanceHeadroom().maxTicketBytes() > 0
+                ? BudgetMode.SPILL_AT_BUDGET
+                : BudgetMode.FAIL_AT_BUDGET;
+        TaskContext taskContext = queryContext.addV2TaskContext(
+                taskStateMachine,
+                tableCredentials,
+                session,
+                notifyStatusChanged,
+                perOperatorCpuTimerEnabled,
+                cpuTimerEnabled,
+                budgetMode,
+                v2BudgetMode == V2BudgetMode.ELASTIC);
+        // Signal after the query's DynamicQueryBudget is published so a concurrent controller pass sees it.
+        onV2TaskBound.run();
+        if (budgetMode == BudgetMode.SPILL_AT_BUDGET) {
+            // A task is done only once every driver has ended, whether it finished, failed or was canceled.
+            TaskId taskId = taskStateMachine.getTaskId();
+            taskStateMachine.addStateChangeListener(state -> {
+                if (state.isDone()) {
+                    activeV2Planner.deleteTaskSpill(taskId);
+                }
+            });
+        }
+        taskSpan.setAttribute(TrinoAttributes.EXECUTION_ENGINE, "v2");
+        return new BoundV2Task(taskContext, activeV2Planner.bind(taskContext, prepared, outputBuffer));
+    }
+
+    Preparation preparation(Session session, PlanFragment fragment)
+    {
+        return taskExecutor instanceof ThreadPerDriverTaskExecutor
                 ? V2LocalExecutionPlanner.prepare(session, fragment)
                 : new Declined("V2 requires the thread-per-driver executor");
-        return switch (preparation) {
+    }
+
+    private record BoundV2Task(TaskContext taskContext, V2LocalExecutionPlan plan) {}
+
+    private Optional<Prepared> prepareV2(Session session, PlanFragment fragment, Span taskSpan)
+    {
+        return switch (preparation(session, fragment)) {
             case Prepared prepared -> Optional.of(prepared);
             case Declined(String reason) -> {
                 taskSpan.setAttribute(TrinoAttributes.EXECUTION_FALLBACK, reason);

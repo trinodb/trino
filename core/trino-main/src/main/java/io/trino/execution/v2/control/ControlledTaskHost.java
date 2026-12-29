@@ -26,8 +26,8 @@ import java.util.List;
 import java.util.Optional;
 
 /**
- * Runs the tasks a coordinator controls through its control session. The first host adapts the
- * existing task manager; a later one replaces it without changing the session or the scheduler.
+ * Runs the tasks a coordinator controls through its control session. A host owns its tasks
+ * outright, so it can change how they run without changing the session or the scheduler.
  * <p>
  * A host creates a task only for a create command, and never for a lookup, so a late or repeated
  * command cannot bring back a task that ended. The commands for one task are applied in order on
@@ -98,6 +98,16 @@ public interface ControlledTaskHost
         void taskStatus(TaskStatusMessage status);
 
         void taskFilters(TaskFiltersMessage filters);
+
+        /**
+         * Sends the filters and then the status on one stream, so a stream that carries the status
+         * also carries the filters ahead of it.
+         */
+        default void taskFiltersAndStatus(TaskFiltersMessage filters, TaskStatusMessage status)
+        {
+            taskFilters(filters);
+            taskStatus(status);
+        }
 
         void commandRejected(CommandRejected rejected);
     }

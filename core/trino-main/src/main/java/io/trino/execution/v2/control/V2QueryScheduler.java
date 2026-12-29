@@ -1164,7 +1164,8 @@ public final class V2QueryScheduler
                         infoFetchInFlight = false;
                         if (finalInfo.isEmpty()) {
                             info = result;
-                            if (result.taskStatus().version() > status.version()) {
+                            // a done status comes only over the control stream, after the task's final dynamic filters
+                            if (result.taskStatus().version() > status.version() && !result.taskStatus().state().isDone()) {
                                 TaskStatusMessage message = new TaskStatusMessage(taskId, 1, credit, result.taskStatus());
                                 onStatus(message);
                             }

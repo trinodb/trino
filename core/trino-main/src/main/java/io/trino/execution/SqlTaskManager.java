@@ -47,6 +47,8 @@ import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.timesharing.PrioritizedSplitRunner;
 import io.trino.execution.v2.V2LocalExecutionPlanner;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Preparation;
+import io.trino.execution.v2.V2LocalExecutionPlanner.Prepared;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.memory.QueryContext;
@@ -58,6 +60,7 @@ import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
 import io.trino.spi.VersionEmbedder;
+import io.trino.spi.catalog.CatalogProperties;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.predicate.Domain;
 import io.trino.spiller.LocalSpillManager;
@@ -79,17 +82,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Throwables.throwIfUnchecked;
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.trino.SystemSessionProperties.getQueryMaxMemoryPerNode;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
@@ -97,6 +104,7 @@ import static io.trino.SystemSessionProperties.resourceOvercommit;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.connector.CatalogHandle.createRootCatalogHandle;
 import static io.trino.execution.SqlTask.createSqlTask;
+import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.executor.timesharing.PrioritizedSplitRunner.SPLIT_RUN_QUANTA;
 import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.spi.StandardErrorCode.ABANDONED_TASK;
@@ -137,6 +145,16 @@ public class SqlTaskManager
 
     private final NonEvictableLoadingCache<QueryId, QueryContext> queryContexts;
     private final NonEvictableLoadingCache<TaskId, SqlTask> tasks;
+    // tasks of the V2 control plane, which only it creates, so a lookup of an unknown task never creates one here
+    private final ConcurrentMap<TaskId, V2WorkerTask> v2Tasks = new ConcurrentHashMap<>();
+    private final LanguageFunctionProvider languageFunctionProvider;
+    private final LocationFactory locationFactory;
+    private final String nodeId;
+    private final Tracer tracer;
+    private final SqlTaskExecutionFactory sqlTaskExecutionFactory;
+    private final DataSize maxBufferSize;
+    private final DataSize maxBroadcastBufferSize;
+    private final ExchangeManagerRegistry exchangeManagerRegistry;
 
     private final SqlTaskIoStats cachedStats = new SqlTaskIoStats();
     private final AtomicReference<SqlTaskIoTotals> finishedTaskTotals = new AtomicReference<>(SqlTaskIoTotals.EMPTY);
@@ -214,14 +232,16 @@ public class SqlTaskManager
             Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
     {
         this.connectorServicesProvider = requireNonNull(connectorServicesProvider, "connectorServicesProvider is null");
-        requireNonNull(languageFunctionProvider, "languageFunctionProvider is null");
-
-        requireNonNull(nodeInfo, "nodeInfo is null");
+        this.languageFunctionProvider = requireNonNull(languageFunctionProvider, "languageFunctionProvider is null");
+        this.locationFactory = requireNonNull(locationFactory, "locationFactory is null");
+        this.nodeId = requireNonNull(nodeInfo, "nodeInfo is null").getNodeId();
+        this.tracer = requireNonNull(tracer, "tracer is null");
+        this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
         infoCacheTime = config.getInfoMaxAge();
         clientTimeout = config.getClientTimeout();
 
-        DataSize maxBufferSize = config.getSinkMaxBufferSize();
-        DataSize maxBroadcastBufferSize = config.getSinkMaxBroadcastBufferSize();
+        maxBufferSize = config.getSinkMaxBufferSize();
+        maxBroadcastBufferSize = config.getSinkMaxBroadcastBufferSize();
 
         this.versionEmbedder = requireNonNull(versionEmbedder, "versionEmbedder is null");
         taskNotificationExecutor = newFixedThreadPool(config.getTaskNotificationThreads(), threadsNamed("task-notification-%s"));
@@ -234,7 +254,7 @@ public class SqlTaskManager
         if (v2Planner.isPresent() && !(taskExecutor instanceof ThreadPerDriverTaskExecutor)) {
             log.warn("V2 execution is enabled, but every task runs on the stock engine, because V2 requires the thread-per-driver executor");
         }
-        SqlTaskExecutionFactory sqlTaskExecutionFactory = new SqlTaskExecutionFactory(
+        sqlTaskExecutionFactory = new SqlTaskExecutionFactory(
                 taskNotificationExecutor,
                 taskExecutor,
                 planner,
@@ -255,23 +275,30 @@ public class SqlTaskManager
 
         tasks = buildNonEvictableCache(CacheBuilder.newBuilder(), CacheLoader.from(
                 taskId -> {
+                    if (v2Tasks.containsKey(taskId)) {
+                        // every lookup checks the tasks of the control plane first, so this one either raced the creation or misses that check
+                        log.warn("Lookup of task %s, which runs on the V2 control plane, created an empty task", taskId);
+                    }
                     createdTasks.update(1);
                     return createSqlTask(
                             taskId,
                             locationFactory.createLocalTaskLocation(taskId),
-                            nodeInfo.getNodeId(),
+                            nodeId,
                             queryContexts.getUnchecked(taskId.queryId()),
                             tracer,
                             sqlTaskExecutionFactory,
                             taskNotificationExecutor,
                             fragment -> languageFunctionProvider.registerTask(taskId, fragment.getLanguageFunctions()),
                             sqlTask -> {
-                                languageFunctionProvider.unregisterTask(taskId);
+                                // a stray task for a V2 task id must leave the V2 task's functions registered
+                                if (!v2Tasks.containsKey(taskId)) {
+                                    languageFunctionProvider.unregisterTask(taskId);
+                                }
                                 finishedTaskTotals.accumulateAndGet(sqlTask.getIoTotals(), SqlTaskIoTotals::add);
                             },
                             maxBufferSize,
                             maxBroadcastBufferSize,
-                            requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null"),
+                            exchangeManagerRegistry,
                             failedTasks);
                 }));
 
@@ -344,7 +371,8 @@ public class SqlTaskManager
             }, 0, intervalSeconds, SECONDS);
         });
 
-        taskManagementExecutor.scheduleWithFixedDelay(() -> activeTasks = tasks.asMap().values().stream().filter(task -> task.getTaskEndTime() == null).count(), 0, 1, SECONDS);
+        taskManagementExecutor.scheduleWithFixedDelay(() -> activeTasks = tasks.asMap().values().stream().filter(task -> task.getTaskEndTime() == null).count() +
+                v2Tasks.values().stream().filter(task -> task.getTaskEndTime() == null).count(), 0, 1, SECONDS);
     }
 
     @PreDestroy
@@ -357,6 +385,13 @@ public class SqlTaskManager
                 continue;
             }
             task.failed(new TrinoException(SERVER_SHUTTING_DOWN, format("Server is shutting down. Task %s has been canceled", task.getTaskId())));
+            taskCanceled = true;
+        }
+        for (V2WorkerTask task : v2Tasks.values()) {
+            if (task.getTaskState().isDone()) {
+                continue;
+            }
+            task.fail(new TrinoException(SERVER_SHUTTING_DOWN, format("Server is shutting down. Task %s has been canceled", task.getTaskId())));
             taskCanceled = true;
         }
         if (taskCanceled) {
@@ -395,7 +430,7 @@ public class SqlTaskManager
     @Managed(description = "Tracked tasks count")
     public long getTrackedTasksCount()
     {
-        return tasks.size();
+        return tasks.size() + v2Tasks.size();
     }
 
     @Managed(description = "Created tasks counter")
@@ -417,6 +452,14 @@ public class SqlTaskManager
         return ImmutableList.copyOf(tasks.asMap().values());
     }
 
+    /**
+     * The tasks of the V2 control plane, which {@link #getAllTasks} does not include.
+     */
+    public List<V2WorkerTask> getAllV2Tasks()
+    {
+        return ImmutableList.copyOf(v2Tasks.values());
+    }
+
     void setV2TaskBoundListener(Runnable listener)
     {
         this.v2TaskBoundListener = requireNonNull(listener, "listener is null");
@@ -433,9 +476,14 @@ public class SqlTaskManager
      */
     public List<TaskInfo> getAllTaskInfo(boolean summarize)
     {
-        return tasks.asMap().values().stream()
-                .map(task -> task.getTaskInfo(summarize))
-                .collect(toImmutableList());
+        return ImmutableList.<TaskInfo>builder()
+                .addAll(tasks.asMap().values().stream()
+                        .map(task -> task.getTaskInfo(summarize))
+                        .iterator())
+                .addAll(v2Tasks.values().stream()
+                        .map(task -> task.getTaskInfo(summarize))
+                        .iterator())
+                .build();
     }
 
     public TaskInfo getTaskInfo(TaskId taskId)
@@ -453,19 +501,14 @@ public class SqlTaskManager
     public TaskInfo getTaskInfo(TaskId taskId, boolean summarize)
     {
         requireNonNull(taskId, "taskId is null");
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return v2Task.getTaskInfo(summarize);
+        }
 
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         sqlTask.recordHeartbeat();
         return sqlTask.getTaskInfo(summarize);
-    }
-
-    /**
-     * Gets the info the specified task froze when it finished, without creating a task that does not exist.
-     */
-    public Optional<TaskInfo> getFinalTaskInfo(TaskId taskId)
-    {
-        requireNonNull(taskId, "taskId is null");
-        return Optional.ofNullable(tasks.getIfPresent(taskId)).flatMap(SqlTask::getFinalTaskInfo);
     }
 
     /**
@@ -474,6 +517,10 @@ public class SqlTaskManager
     public TaskStatus getTaskStatus(TaskId taskId)
     {
         requireNonNull(taskId, "taskId is null");
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return v2Task.getTaskStatus();
+        }
 
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         sqlTask.recordHeartbeat();
@@ -497,6 +544,11 @@ public class SqlTaskManager
     public ListenableFuture<TaskInfo> getTaskInfo(TaskId taskId, long currentVersion, boolean summarize)
     {
         requireNonNull(taskId, "taskId is null");
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            // the control plane pushes the changes of its tasks, so nobody waits for them here
+            return immediateFuture(v2Task.getTaskInfo(summarize));
+        }
 
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         sqlTask.recordHeartbeat();
@@ -515,6 +567,10 @@ public class SqlTaskManager
     public ListenableFuture<TaskStatus> getTaskStatus(TaskId taskId, long currentVersion)
     {
         requireNonNull(taskId, "taskId is null");
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return immediateFuture(v2Task.getTaskStatus());
+        }
 
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         sqlTask.recordHeartbeat();
@@ -524,6 +580,10 @@ public class SqlTaskManager
     public VersionedDynamicFilterDomains acknowledgeAndGetNewDynamicFilterDomains(TaskId taskId, long currentDynamicFiltersVersion)
     {
         requireNonNull(taskId, "taskId is null");
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return v2Task.acknowledgeAndGetNewDynamicFilterDomains(currentDynamicFiltersVersion);
+        }
 
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         sqlTask.recordHeartbeat();
@@ -538,6 +598,11 @@ public class SqlTaskManager
             // add all catalogs being used by a non-done task
             if (!task.getTaskState().isDone()) {
                 catalogsInUse.addAll(task.getCatalogs().orElse(ImmutableSet.of()));
+            }
+        }
+        for (V2WorkerTask task : v2Tasks.values()) {
+            if (!task.getTaskState().isDone()) {
+                catalogsInUse.addAll(task.getCatalogs());
             }
         }
         connectorServicesProvider.pruneCatalogs(prunableState, catalogsInUse);
@@ -588,30 +653,14 @@ public class SqlTaskManager
         requireNonNull(splitAssignments, "splitAssignments is null");
         requireNonNull(outputBuffers, "outputBuffers is null");
 
+        checkState(!v2Tasks.containsKey(taskId), "Task %s runs on the V2 control plane", taskId);
         SqlTask sqlTask = tasks.getUnchecked(taskId);
         QueryContext queryContext = sqlTask.getQueryContext();
-        if (!queryContext.isMemoryLimitsInitialized()) {
-            RetryPolicy retryPolicy = getRetryPolicy(session);
-            if (retryPolicy == TASK) {
-                // Memory limit for fault tolerant queries should only be enforced by the MemoryPool.
-                // LowMemoryKiller is responsible for freeing up the MemoryPool if necessary.
-                queryContext.initializeMemoryLimits(false, /* unlimited */ Long.MAX_VALUE);
-            }
-            else {
-                long sessionQueryMaxMemoryPerNode = getQueryMaxMemoryPerNode(session).toBytes();
-
-                // Session properties are only allowed to decrease memory limits, not increase them
-                queryContext.initializeMemoryLimits(
-                        resourceOvercommit(session),
-                        min(sessionQueryMaxMemoryPerNode, queryMaxMemoryPerNode));
-            }
-        }
+        initializeMemoryLimits(session, queryContext);
 
         fragment.map(PlanFragment::getActiveCatalogs)
                 .ifPresent(activeCatalogs -> {
-                    Set<CatalogHandle> catalogHandles = activeCatalogs.stream()
-                            .map(catalogProperties -> createRootCatalogHandle(catalogProperties.name(), catalogProperties.version()))
-                            .collect(toImmutableSet());
+                    Set<CatalogHandle> catalogHandles = catalogHandles(activeCatalogs);
                     sqlTask.setCatalogs(catalogHandles);
                     if (!sqlTask.catalogsLoaded()) {
                         connectorServicesProvider.ensureCatalogsLoaded(activeCatalogs);
@@ -621,6 +670,131 @@ public class SqlTaskManager
 
         sqlTask.recordHeartbeat();
         return sqlTask.updateTask(session, stageSpan, fragment, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, speculative, summarize);
+    }
+
+    private void initializeMemoryLimits(Session session, QueryContext queryContext)
+    {
+        if (queryContext.isMemoryLimitsInitialized()) {
+            return;
+        }
+        RetryPolicy retryPolicy = getRetryPolicy(session);
+        if (retryPolicy == TASK) {
+            // Memory limit for fault tolerant queries should only be enforced by the MemoryPool.
+            // LowMemoryKiller is responsible for freeing up the MemoryPool if necessary.
+            queryContext.initializeMemoryLimits(false, /* unlimited */ Long.MAX_VALUE);
+        }
+        else {
+            long sessionQueryMaxMemoryPerNode = getQueryMaxMemoryPerNode(session).toBytes();
+
+            // Session properties are only allowed to decrease memory limits, not increase them
+            queryContext.initializeMemoryLimits(
+                    resourceOvercommit(session),
+                    min(sessionQueryMaxMemoryPerNode, queryMaxMemoryPerNode));
+        }
+    }
+
+    private static Set<CatalogHandle> catalogHandles(List<CatalogProperties> activeCatalogs)
+    {
+        return activeCatalogs.stream()
+                .map(catalogProperties -> createRootCatalogHandle(catalogProperties.name(), catalogProperties.version()))
+                .collect(toImmutableSet());
+    }
+
+    /**
+     * Prepares a fragment of the V2 control plane to run on this worker, or tells why it cannot.
+     */
+    public Preparation prepareV2Task(Session session, PlanFragment fragment)
+    {
+        return sqlTaskExecutionFactory.preparation(session, fragment);
+    }
+
+    /**
+     * Creates and starts a task of the V2 control plane. The task charges the memory pool of the node through
+     * the query context it shares with the other tasks of its query on this node, V1 tasks included.
+     */
+    public V2WorkerTask createV2Task(
+            Session session,
+            TaskId taskId,
+            Span stageSpan,
+            PlanFragment fragment,
+            Prepared prepared,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            List<SplitAssignment> splitAssignments,
+            OutputBuffers outputBuffers,
+            Map<DynamicFilterId, Domain> dynamicFilterDomains,
+            V2WorkerTask.Listener listener)
+    {
+        requireNonNull(session, "session is null");
+        requireNonNull(taskId, "taskId is null");
+        requireNonNull(fragment, "fragment is null");
+        requireNonNull(prepared, "prepared is null");
+        requireNonNull(listener, "listener is null");
+        try {
+            return versionEmbedder.embedVersion(() -> doCreateV2Task(session, taskId, stageSpan, fragment, prepared, tableCredentials, splitAssignments, outputBuffers, dynamicFilterDomains, listener)).call();
+        }
+        catch (Exception e) {
+            throwIfUnchecked(e);
+            // impossible, doCreateV2Task does not throw checked exceptions
+            throw new RuntimeException(e);
+        }
+    }
+
+    private V2WorkerTask doCreateV2Task(
+            Session session,
+            TaskId taskId,
+            Span stageSpan,
+            PlanFragment fragment,
+            Prepared prepared,
+            Map<PlanNodeId, ConnectorTableCredentials> tableCredentials,
+            List<SplitAssignment> splitAssignments,
+            OutputBuffers outputBuffers,
+            Map<DynamicFilterId, Domain> dynamicFilterDomains,
+            V2WorkerTask.Listener listener)
+    {
+        // an empty task that a lookup created before this one does no harm, since every lookup finds this one first
+        QueryContext queryContext = queryContexts.getUnchecked(taskId.queryId());
+        initializeMemoryLimits(session, queryContext);
+
+        V2WorkerTask task = V2WorkerTask.create(
+                taskId,
+                locationFactory.createLocalTaskLocation(taskId),
+                nodeId,
+                queryContext,
+                tracer,
+                sqlTaskExecutionFactory,
+                taskNotificationExecutor,
+                maxBufferSize,
+                maxBroadcastBufferSize,
+                exchangeManagerRegistry,
+                catalogHandles(fragment.getActiveCatalogs()),
+                listener,
+                done -> {
+                    languageFunctionProvider.unregisterTask(taskId);
+                    finishedTaskTotals.accumulateAndGet(done.getIoTotals(), SqlTaskIoTotals::add);
+                    if (done.getTaskState() == FAILED) {
+                        failedTasks.update(1);
+                    }
+                });
+        // as with the other tasks, the catalogs of the task are published before they load, so a prune in between keeps them
+        checkState(v2Tasks.putIfAbsent(taskId, task) == null, "Task %s already exists", taskId);
+        createdTasks.update(1);
+        try {
+            connectorServicesProvider.ensureCatalogsLoaded(fragment.getActiveCatalogs());
+            task.start(
+                    session,
+                    stageSpan,
+                    prepared,
+                    tableCredentials,
+                    splitAssignments,
+                    outputBuffers,
+                    dynamicFilterDomains,
+                    () -> languageFunctionProvider.registerTask(taskId, fragment.getLanguageFunctions()));
+        }
+        catch (Throwable t) {
+            // the task is registered, so it reports the failure rather than leave a task nobody controls
+            task.fail(t);
+        }
+        return task;
     }
 
     /**
@@ -638,8 +812,12 @@ public class SqlTaskManager
         checkArgument(startingSequenceId >= 0, "startingSequenceId is negative");
         requireNonNull(maxSize, "maxSize is null");
 
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return new SqlTaskWithResults(v2Task.getTaskInstanceId(), v2Task::getTaskState, v2Task.getTaskResults(bufferId, startingSequenceId, maxSize));
+        }
         SqlTask task = tasks.getUnchecked(taskId);
-        return new SqlTaskWithResults(task, task.getTaskResults(bufferId, startingSequenceId, maxSize));
+        return new SqlTaskWithResults(task.getTaskInstanceId(), task::getTaskState, task.getTaskResults(bufferId, startingSequenceId, maxSize));
     }
 
     /**
@@ -663,6 +841,11 @@ public class SqlTaskManager
         requireNonNull(bufferId, "bufferId is null");
         checkArgument(sequenceId >= 0, "sequenceId is negative");
 
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            v2Task.acknowledgeTaskResults(bufferId, sequenceId);
+            return;
+        }
         tasks.getUnchecked(taskId).acknowledgeTaskResults(bufferId, sequenceId);
     }
 
@@ -679,6 +862,11 @@ public class SqlTaskManager
         requireNonNull(taskId, "taskId is null");
         requireNonNull(bufferId, "bufferId is null");
 
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            v2Task.destroyTaskResults(bufferId);
+            return;
+        }
         tasks.getUnchecked(taskId).destroyTaskResults(bufferId);
     }
 
@@ -695,6 +883,11 @@ public class SqlTaskManager
     {
         requireNonNull(taskId, "taskId is null");
 
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            v2Task.cancel();
+            return v2Task.getTaskInfo(summarize);
+        }
         return tasks.getUnchecked(taskId).cancel(summarize);
     }
 
@@ -711,6 +904,11 @@ public class SqlTaskManager
     {
         requireNonNull(taskId, "taskId is null");
 
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            v2Task.abort();
+            return v2Task.getTaskInfo(summarize);
+        }
         return tasks.getUnchecked(taskId).abort(summarize);
     }
 
@@ -728,6 +926,11 @@ public class SqlTaskManager
         requireNonNull(taskId, "taskId is null");
         requireNonNull(failure, "failure is null");
 
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            v2Task.fail(failure);
+            return v2Task.getTaskInfo(summarize);
+        }
         return tasks.getUnchecked(taskId).failed(failure, summarize);
     }
 
@@ -750,6 +953,11 @@ public class SqlTaskManager
                         log.warn(e, "Error while inspecting age of complete task %s", taskId);
                     }
                 });
+        // a late results request for a removed task would create an empty V1 task, so the task stays as long as a V1 one
+        v2Tasks.values().removeIf(task -> {
+            Instant endTime = task.getTaskEndTime();
+            return endTime != null && endTime.isBefore(oldestAllowedTask);
+        });
     }
 
     @VisibleForTesting
@@ -774,6 +982,16 @@ public class SqlTaskManager
                 log.warn(e, "Error while inspecting age of task %s", taskId);
             }
         }
+        for (V2WorkerTask task : v2Tasks.values()) {
+            if (task.getTaskState().isTerminatingOrDone()) {
+                continue;
+            }
+            Instant lastHeartbeat = task.lastHeartbeat();
+            if (lastHeartbeat.isBefore(oldestAllowedHeartbeat)) {
+                log.info("Failing abandoned task %s", task.getTaskId());
+                task.fail(new TrinoException(ABANDONED_TASK, format("Task %s has had no coordinator heartbeat since %s: currentTime %s", task.getTaskId(), lastHeartbeat, now)));
+            }
+        }
     }
 
     //
@@ -792,6 +1010,10 @@ public class SqlTaskManager
                 .filter(task -> !task.getTaskState().isDone())
                 .map(SqlTask::getIoTotals)
                 .reduce(finishedTotals, SqlTaskIoTotals::add);
+        totals = v2Tasks.values().stream()
+                .filter(task -> !task.getTaskState().isDone())
+                .map(V2WorkerTask::getIoTotals)
+                .reduce(totals, SqlTaskIoTotals::add);
 
         cachedStats.update(totals);
     }
@@ -805,6 +1027,11 @@ public class SqlTaskManager
     public void addStateChangeListener(TaskId taskId, StateChangeListener<TaskState> stateChangeListener)
     {
         requireNonNull(taskId, "taskId is null");
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            v2Task.addStateChangeListener(stateChangeListener);
+            return;
+        }
         tasks.getUnchecked(taskId).addStateChangeListener(stateChangeListener);
     }
 
@@ -813,6 +1040,7 @@ public class SqlTaskManager
      */
     public void addSourceTaskFailureListener(TaskId taskId, TaskFailureListener listener)
     {
+        checkState(!v2Tasks.containsKey(taskId), "Task %s runs on the V2 control plane", taskId);
         tasks.getUnchecked(taskId).addSourceTaskFailureListener(listener);
     }
 
@@ -821,6 +1049,10 @@ public class SqlTaskManager
      */
     public Optional<String> getTraceToken(TaskId taskId)
     {
+        V2WorkerTask v2Task = v2Tasks.get(taskId);
+        if (v2Task != null) {
+            return v2Task.getTraceToken();
+        }
         return tasks.getUnchecked(taskId).getTraceToken();
     }
 
@@ -930,23 +1162,25 @@ public class SqlTaskManager
 
     public static final class SqlTaskWithResults
     {
-        private final SqlTask task;
+        private final long taskInstanceId;
+        private final Supplier<TaskState> taskState;
         private final ListenableFuture<BufferResult> resultsFuture;
 
-        public SqlTaskWithResults(SqlTask task, ListenableFuture<BufferResult> resultsFuture)
+        private SqlTaskWithResults(long taskInstanceId, Supplier<TaskState> taskState, ListenableFuture<BufferResult> resultsFuture)
         {
-            this.task = requireNonNull(task, "task is null");
+            this.taskInstanceId = taskInstanceId;
+            this.taskState = requireNonNull(taskState, "taskState is null");
             this.resultsFuture = requireNonNull(resultsFuture, "resultsFuture is null");
         }
 
         public long getTaskInstanceId()
         {
-            return task.getTaskInstanceId();
+            return taskInstanceId;
         }
 
         public boolean isTaskFailedOrFailing()
         {
-            return isFailedOrFailing(task.getTaskState());
+            return isFailedOrFailing(taskState.get());
         }
 
         public ListenableFuture<BufferResult> getResultsFuture()

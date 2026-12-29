@@ -73,10 +73,10 @@ import io.trino.execution.v2.control.ControlMessages.UpdateTaskCommand;
 import io.trino.execution.v2.control.ControlMessages.Welcome;
 import io.trino.execution.v2.control.ControlledTaskHost;
 import io.trino.execution.v2.control.ForV2ControlPlane;
-import io.trino.execution.v2.control.SqlTaskManagerTaskHost;
 import io.trino.execution.v2.control.V2ControlPlane;
 import io.trino.execution.v2.control.V2ControlPlaneConfig;
 import io.trino.execution.v2.control.V2ControlResource;
+import io.trino.execution.v2.control.V2WorkerTaskHost;
 import io.trino.execution.v2.control.WorkerChannels;
 import io.trino.execution.v2.control.WorkerControlService;
 import io.trino.execution.v2.spill.LocalSpillStorage;
@@ -350,7 +350,7 @@ public class ServerMainModule
             // V2 control plane: every node hosts tasks for the control sessions of the coordinator
             configBinder(binder).bindConfig(V2ControlPlaneConfig.class);
             binder.bind(ControlCodecs.class).in(Scopes.SINGLETON);
-            binder.bind(ControlledTaskHost.class).to(SqlTaskManagerTaskHost.class).in(Scopes.SINGLETON);
+            binder.bind(ControlledTaskHost.class).to(V2WorkerTaskHost.class).in(Scopes.SINGLETON);
             binder.bind(WorkerControlService.class).in(Scopes.SINGLETON);
             newExporter(binder).export(WorkerControlService.class).withGeneratedName();
             jaxrsBinder(binder).bind(V2ControlResource.class);

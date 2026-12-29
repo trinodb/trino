@@ -66,6 +66,7 @@ import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -73,6 +74,8 @@ import java.util.function.Supplier;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.http.client.FullJsonResponseHandler.createFullJsonResponseHandler;
 import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
@@ -621,41 +624,56 @@ public final class HttpWorkerChannel
     }
 
     /**
-     * Statuses and filters are cumulative, so one that arrives later on its own request than the frames behind it does no harm.
-     * A payload that cannot be fetched breaks the stream, and the worker sends its current state again on the next one.
+     * Hands the frames of a stream on in the order they came. A payload too large for a frame comes on its own
+     * request, and the frames behind it wait for it, since a done status must not overtake the filters ahead of
+     * it. A payload that cannot be fetched breaks the stream, and the worker sends its current state again on the
+     * next one.
      */
     private void payload(Stream stream, Frame frame, Consumer<byte[]> consumer)
     {
-        if (!frame.isExternal()) {
-            consumer.accept(frame.payload());
-            return;
+        if (stream.delivered.isDone()) {
+            if (stream.delivered.state() != Future.State.SUCCESS) {
+                // a frame ahead of this one was lost, so the stream is breaking, and its successor brings the current state
+                return;
+            }
+            if (!frame.isExternal()) {
+                consumer.accept(frame.payload());
+                return;
+            }
         }
-        String payloadId = new String(frame.payload(), UTF_8);
-        Request request = prepareGet()
-                .setUri(uriBuilderFrom(controlUri).appendPath("payload").appendPath(payloadId).build())
-                .setHeader(HeaderName.of(COORDINATOR_ID_HEADER), coordinatorId)
-                .build();
-        ListenableFuture<byte[]> bytes = sideClient.executeAsync(request, new BytesResponseHandler());
-        Futures.addCallback(bytes, new FutureCallback<>()
+        ListenableFuture<byte[]> bytes;
+        if (frame.isExternal()) {
+            String payloadId = new String(frame.payload(), UTF_8);
+            Request request = prepareGet()
+                    .setUri(uriBuilderFrom(controlUri).appendPath("payload").appendPath(payloadId).build())
+                    .setHeader(HeaderName.of(COORDINATOR_ID_HEADER), coordinatorId)
+                    .build();
+            bytes = sideClient.executeAsync(request, new BytesResponseHandler());
+        }
+        else {
+            bytes = immediateFuture(frame.payload());
+        }
+        ListenableFuture<Void> previous = stream.delivered;
+        ListenableFuture<Void> delivered = Futures.whenAllSucceed(previous, bytes).call(() -> {
+            consumer.accept(Futures.getDone(bytes));
+            return null;
+        }, executor);
+        stream.delivered = delivered;
+        Futures.addCallback(delivered, new FutureCallback<>()
         {
             @Override
-            public void onSuccess(byte[] payload)
-            {
-                try {
-                    consumer.accept(payload);
-                }
-                catch (RuntimeException e) {
-                    onFailure(e);
-                }
-            }
+            public void onSuccess(Void result) {}
 
             @Override
             public void onFailure(Throwable t)
             {
-                log.warn(t, "Failed to fetch control payload %s from node %s", payloadId, nodeId);
+                // every frame behind a lost one fails with it, and only the lost one is worth a warning
+                if (!previous.isDone() || previous.state() == Future.State.SUCCESS) {
+                    log.warn(t, "Failed to take a %s frame of the control stream from node %s", frame.type(), nodeId);
+                }
                 stream.abort(t);
             }
-        }, executor);
+        }, directExecutor());
     }
 
     private void onStatus(TaskStatusMessage status)
@@ -902,6 +920,8 @@ public final class HttpWorkerChannel
         private volatile org.eclipse.jetty.client.Request request;
         private volatile int status;
         private volatile Optional<String> reportedInstance = Optional.empty();
+        // the delivery of the last frame, set only by the reader of the response
+        private ListenableFuture<Void> delivered = immediateVoidFuture();
 
         private Stream(long generation)
         {

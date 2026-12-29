@@ -16,6 +16,7 @@ package io.trino.execution;
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
@@ -886,12 +887,14 @@ final class TestNodeResourceController
             SqlTask stockSiblingTask = newSqlTask(taskId("mixed", 1), mixedQuery, factory, fixture.executor, exchangeManagerRegistry);
             SqlTask doneTask = newSqlTask(taskId("mixed", 2), mixedQuery, factory, fixture.executor, exchangeManagerRegistry);
             doneTask.cancel();
+            // a task of the V2 control plane, which the worker runs without a SqlTask
+            V2WorkerTask controlledTask = newV2WorkerTask(taskId("mixed", 3), mixedQuery, factory, fixture.executor, exchangeManagerRegistry);
 
             QueryContext stockOnlyQuery = fixture.queryContext("stock_only", DataSize.of(10, MEGABYTE).toBytes());
             SqlTask stockOnlyTask = newSqlTask(taskId("stock_only", 0), stockOnlyQuery, factory, fixture.executor, exchangeManagerRegistry);
             assertEventually(() -> assertThat(doneTask.getTaskState().isDone()).isTrue());
 
-            ManagedQuery grouped = getOnlyElement(NodeResourceController.activeV2Queries(List.of(stockSiblingTask, doneTask, v2Task, stockOnlyTask)));
+            ManagedQuery grouped = getOnlyElement(NodeResourceController.activeV2Queries(List.of(stockSiblingTask, doneTask, v2Task, stockOnlyTask), List.of(controlledTask)));
             assertThat(grouped.queryId()).isEqualTo(new QueryId("mixed"));
             assertThat(grouped.budget()).isSameAs(mixedQuery.getDynamicQueryBudget().orElseThrow());
             assertThat(grouped.createdTime()).isEqualTo(v2Task.getTaskCreatedTime());
@@ -900,6 +903,7 @@ final class TestNodeResourceController
             assertEventually(() -> {
                 assertThat(v2Task.getTaskState().isTerminatingOrDone()).isTrue();
                 assertThat(stockSiblingTask.getTaskState().isTerminatingOrDone()).isTrue();
+                assertThat(controlledTask.getTaskState().isTerminatingOrDone()).isTrue();
             });
             assertThat(stockOnlyTask.getTaskState()).isEqualTo(TaskState.RUNNING);
         }
@@ -998,6 +1002,36 @@ final class TestNodeResourceController
                 DataSize.of(1, MEGABYTE),
                 exchangeManagerRegistry,
                 new CounterStat());
+    }
+
+    private static V2WorkerTask newV2WorkerTask(
+            TaskId taskId,
+            QueryContext queryContext,
+            SqlTaskExecutionFactory factory,
+            ScheduledExecutorService executor,
+            ExchangeManagerRegistry exchangeManagerRegistry)
+    {
+        return V2WorkerTask.create(
+                taskId,
+                URI.create("fake://task/" + taskId),
+                "fake",
+                queryContext,
+                noopTracer(),
+                factory,
+                executor,
+                DataSize.of(1, MEGABYTE),
+                DataSize.of(1, MEGABYTE),
+                exchangeManagerRegistry,
+                ImmutableSet.of(),
+                new V2WorkerTask.Listener()
+                {
+                    @Override
+                    public void statusChanged() {}
+
+                    @Override
+                    public void partitionedSplitFinished(long splitWeight) {}
+                },
+                _ -> {});
     }
 
     private static final class Fixture

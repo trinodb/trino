@@ -614,6 +614,16 @@ public final class WorkerControlService
         }
 
         @Override
+        public void taskFiltersAndStatus(TaskFiltersMessage filters, TaskStatusMessage status)
+        {
+            // one stream takes both, so a stream that replaces the current one in between cannot get the status alone
+            Stream stream = current();
+            if (stream != null) {
+                stream.taskFiltersAndStatus(filters, status);
+            }
+        }
+
+        @Override
         public void commandRejected(CommandRejected rejected)
         {
             rejectedCommands.update(1);
@@ -948,6 +958,29 @@ public final class WorkerControlService
         @Override
         public synchronized void taskStatus(TaskStatusMessage status)
         {
+            putStatus(status);
+            notifyAll();
+        }
+
+        @Override
+        public void taskFiltersAndStatus(TaskFiltersMessage filters, TaskStatusMessage status)
+        {
+            QueuedFrame frame = new QueuedFrame(frame(TASK_FILTERS, codecs.encodeTaskFilters(filters)), Optional.empty());
+            synchronized (this) {
+                // the writer drains the frames ahead of the statuses, so the filters reach the coordinator first
+                if (!closed) {
+                    frames.add(frame);
+                    putStatus(status);
+                    notifyAll();
+                    return;
+                }
+            }
+            discard(frame.frame());
+        }
+
+        @GuardedBy("this")
+        private void putStatus(TaskStatusMessage status)
+        {
             if (closed) {
                 return;
             }
@@ -955,7 +988,6 @@ public final class WorkerControlService
             if (previous == null || previous.status().version() <= status.status().version()) {
                 statuses.put(status.taskId(), status);
             }
-            notifyAll();
         }
 
         private long decodeHeartbeat(Frame frame)
