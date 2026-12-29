@@ -44,10 +44,11 @@ abstract class FixedWidthColumnAdapter<BufferType>
                 destOffset += bitsInWord;
                 continue;
             }
-            if (Long.bitCount(validBits) == bitsInWord) {
-                copyValues(source, srcOffset, destination, destOffset, bitsInWord);
-                srcOffset += bitsInWord;
-                destOffset += bitsInWord;
+            if (validBits == -1L) {
+                int validCount = countAdjacentValidPositions(valueIsValid, destOffset, endOffset);
+                copyValues(source, srcOffset, destination, destOffset, validCount);
+                srcOffset += validCount;
+                destOffset += validCount;
                 continue;
             }
             if (countTransitions(validBits, bitsInWord) >= SCATTERED_TRANSITION_THRESHOLD) {
@@ -96,11 +97,7 @@ abstract class FixedWidthColumnAdapter<BufferType>
                 continue;
             }
             if (validBits == -1L) {
-                // Decode adjacent words without nulls in one call
-                int validCount = Long.SIZE;
-                while (endOffset - offset - validCount >= Long.SIZE && getBits(valueIsValid, 0, offset + validCount, Long.SIZE) == -1L) {
-                    validCount += Long.SIZE;
-                }
+                int validCount = countAdjacentValidPositions(valueIsValid, offset, endOffset);
                 decodeDictionaryIds(values, offset, validCount, ids, idsOffset, dictionary);
                 idsOffset += validCount;
                 offset += validCount;
@@ -151,5 +148,18 @@ abstract class FixedWidthColumnAdapter<BufferType>
     {
         checkArgument(length >= 0 && length <= Long.SIZE, "length %s should be in range (0-%s)", length, Long.SIZE);
         checkArgument(length == Long.SIZE || validBits >>> length == 0, "validBits has a bit set at or above length %s", length);
+    }
+
+    /// Counts the positions in adjacent validity words without nulls. The caller has checked the word at `offset`, which is
+    /// the first of them.
+    ///
+    /// This is a separate method to keep `unpackNullValues` below the size at which the JIT stops inlining it.
+    private static int countAdjacentValidPositions(long[] valueIsValid, int offset, int endOffset)
+    {
+        int length = Long.SIZE;
+        while (endOffset - offset - length >= Long.SIZE && getBits(valueIsValid, 0, offset + length, Long.SIZE) == -1L) {
+            length += Long.SIZE;
+        }
+        return length;
     }
 }
