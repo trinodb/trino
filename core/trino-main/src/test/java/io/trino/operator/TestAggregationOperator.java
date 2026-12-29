@@ -26,6 +26,7 @@ import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.block.BitArrayBlock;
@@ -307,6 +308,9 @@ public class TestAggregationOperator
                 assertThat(actual).isEqualTo(LongStream.range(0, rows).toArray());
             }
             assertThat(operator.isFinished()).isTrue();
+
+            DurationTiming accumulatorTime = (DurationTiming) operator.getOperatorContext().getOperatorStats().getMetrics().getMetrics().get(AggregationMetrics.ACCUMULATOR_TIME_METRIC_NAME);
+            assertThat(accumulatorTime.getDuration()).isPositive();
         }
     }
 }

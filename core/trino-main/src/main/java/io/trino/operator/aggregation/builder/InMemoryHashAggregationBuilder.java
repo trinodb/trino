@@ -1071,7 +1071,7 @@ public class InMemoryHashAggregationBuilder
             }
 
             for (AggregatorFactory aggregatorFactory : aggregatorFactories) {
-                Aggregator aggregator = aggregatorFactory.createAggregator(aggregationMetrics);
+                Aggregator aggregator = aggregatorFactory.createAggregator();
                 aggregator.prepareFinal(UpdateMemory.NOOP);
                 aggregator.evaluate(output.getBlockBuilder(channel));
                 channel++;

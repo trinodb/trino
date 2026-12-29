@@ -14,7 +14,6 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.primitives.Ints;
-import io.trino.operator.AggregationMetrics;
 import io.trino.operator.UpdateMemory;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -39,7 +38,6 @@ public class Aggregator
     private final int[] inputChannels;
     private final OptionalInt maskChannel;
     private final AggregationMaskBuilder maskBuilder;
-    private final AggregationMetrics metrics;
 
     private Accumulator accumulator;
 
@@ -50,8 +48,7 @@ public class Aggregator
             Type finalType,
             List<Integer> inputChannels,
             OptionalInt maskChannel,
-            AggregationMaskBuilder maskBuilder,
-            AggregationMetrics metrics)
+            AggregationMaskBuilder maskBuilder)
     {
         this.accumulatorSupplier = requireNonNull(accumulatorSupplier, "accumulatorSupplier is null");
         this.step = requireNonNull(step, "step is null");
@@ -60,7 +57,6 @@ public class Aggregator
         this.inputChannels = Ints.toArray(requireNonNull(inputChannels, "inputChannels is null"));
         this.maskChannel = requireNonNull(maskChannel, "maskChannel is null");
         this.maskBuilder = requireNonNull(maskBuilder, "maskBuilder is null");
-        this.metrics = requireNonNull(metrics, "metrics is null");
         checkArgument(step.isInputRaw() || inputChannels.size() == 1, "expected 1 input channel for intermediate aggregation");
 
         this.accumulator = requireNonNull(accumulatorSupplier.get(), "accumulator is null");
@@ -90,28 +86,7 @@ public class Aggregator
             if (mask.isSelectNone()) {
                 return;
             }
-            long start = System.nanoTime();
             accumulator.addInput(arguments, mask);
-            metrics.recordAccumulatorUpdateTimeSince(start);
-        }
-        else {
-            long start = System.nanoTime();
-            accumulator.addIntermediate(page.getBlock(inputChannels[0]));
-            metrics.recordAccumulatorUpdateTimeSince(start);
-        }
-    }
-
-    /**
-     * Adds the page without recording the time, for a caller that calls this for many small pages and records their total time itself.
-     */
-    public void processPageUntimed(Page page)
-    {
-        if (step.isInputRaw()) {
-            Page arguments = page.getColumns(inputChannels);
-            AggregationMask mask = buildAggregationMask(page, arguments);
-            if (!mask.isSelectNone()) {
-                accumulator.addInput(arguments, mask);
-            }
         }
         else {
             accumulator.addIntermediate(page.getBlock(inputChannels[0]));
