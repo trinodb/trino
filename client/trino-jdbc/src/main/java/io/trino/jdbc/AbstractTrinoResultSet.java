@@ -77,6 +77,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.jdbc.ColumnInfo.setTypeInfo;
+import static io.trino.jdbc.ObjectCasts.toIntegral;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.math.RoundingMode.HALF_UP;
@@ -2005,66 +2006,6 @@ abstract class AbstractTrinoResultSet
             }
         }
         throw new SQLException("Value is not a number: " + value);
-    }
-
-    /**
-     * Returns the value with any fraction truncated toward zero, failing when it is NaN,
-     * infinite, or outside {@code [min, max]}.
-     */
-    private static long toIntegral(Number value, long min, long max, String typeName)
-            throws SQLException
-    {
-        long result;
-        if (value instanceof Byte || value instanceof Short || value instanceof Integer || value instanceof Long) {
-            result = value.longValue();
-        }
-        else if (value instanceof Float || value instanceof Double) {
-            double doubleValue = value.doubleValue();
-            // Long.MAX_VALUE widens to 2^63, so this rejects NaN, infinities, and values the cast would saturate
-            if (!(doubleValue >= Long.MIN_VALUE && doubleValue < Long.MAX_VALUE)) {
-                throw outOfRange(typeName, value);
-            }
-            result = (long) doubleValue;
-        }
-        else {
-            BigDecimal decimal;
-            if (value instanceof BigDecimal) {
-                decimal = (BigDecimal) value;
-            }
-            else {
-                decimal = toBigDecimal(value.toString())
-                        .orElseThrow(() -> new SQLException("Value is not a number: " + value));
-            }
-            result = decimalToLong(decimal, typeName);
-        }
-        if (result < min || max < result) {
-            throw outOfRange(typeName, value);
-        }
-        return result;
-    }
-
-    private static long decimalToLong(BigDecimal value, String typeName)
-            throws SQLException
-    {
-        // decide from the digit count first, as rescaling a value with a huge scale is slow or overflows
-        long integerDigits = (long) value.precision() - value.scale();
-        if (value.signum() == 0 || integerDigits <= 0) {
-            return 0;
-        }
-        if (integerDigits > 19) {
-            throw outOfRange(typeName, value);
-        }
-        try {
-            return value.toBigInteger().longValueExact();
-        }
-        catch (ArithmeticException e) {
-            throw outOfRange(typeName, value);
-        }
-    }
-
-    private static SQLException outOfRange(String typeName, Number value)
-    {
-        return new SQLException("Value out of range for " + typeName + ": " + value);
     }
 
     private static Optional<BigDecimal> toBigDecimal(String value)

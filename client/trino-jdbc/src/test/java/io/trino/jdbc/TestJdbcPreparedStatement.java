@@ -16,6 +16,8 @@ package io.trino.jdbc;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Iterables;
+import com.google.common.primitives.UnsignedLong;
+import com.google.common.util.concurrent.AtomicDouble;
 import io.airlift.log.Logging;
 import io.trino.client.ClientTypeSignature;
 import io.trino.client.ClientTypeSignatureParameter;
@@ -54,6 +56,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.Calendar;
 import java.util.GregorianCalendar;
 import java.util.TimeZone;
+import java.util.concurrent.atomic.DoubleAdder;
 import java.util.stream.LongStream;
 
 import static com.google.common.base.Verify.verify;
@@ -749,6 +752,12 @@ public class TestJdbcPreparedStatement
             assertBind((ps, i) -> ps.setObject(i, false, type), explicitPrepare).roundTripsAs(Types.BOOLEAN, false);
             assertBind((ps, i) -> ps.setObject(i, 13, type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
             assertBind((ps, i) -> ps.setObject(i, 0, type), explicitPrepare).roundTripsAs(Types.BOOLEAN, false);
+            assertBind((ps, i) -> ps.setObject(i, 1L << 32, type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
+            assertBind((ps, i) -> ps.setObject(i, BigInteger.ONE.shiftLeft(64), type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
+            assertBind((ps, i) -> ps.setObject(i, 0.5d, type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
+            assertBind((ps, i) -> ps.setObject(i, new BigDecimal("0.5"), type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
+            assertBind((ps, i) -> ps.setObject(i, doubleAdder(0.5), type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
+            assertBind((ps, i) -> ps.setObject(i, Double.NaN, type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
             assertBind((ps, i) -> ps.setObject(i, "1", type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
             assertBind((ps, i) -> ps.setObject(i, "true", type), explicitPrepare).roundTripsAs(Types.BOOLEAN, true);
             assertBind((ps, i) -> ps.setObject(i, "0", type), explicitPrepare).roundTripsAs(Types.BOOLEAN, false);
@@ -775,12 +784,18 @@ public class TestJdbcPreparedStatement
         assertBind((ps, i) -> ps.setObject(i, 123L, Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 123);
         assertBind((ps, i) -> ps.setObject(i, 123.9f, Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 123);
         assertBind((ps, i) -> ps.setObject(i, 123.9d, Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 123);
+        assertBind((ps, i) -> ps.setObject(i, 127.9d, Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 127);
+        assertBind((ps, i) -> ps.setObject(i, -128.9d, Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) -128);
         assertBind((ps, i) -> ps.setObject(i, BigInteger.valueOf(123), Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 123);
         assertBind((ps, i) -> ps.setObject(i, BigDecimal.valueOf(123), Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 123);
         assertBind((ps, i) -> ps.setObject(i, BigDecimal.valueOf(123.9), Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 123);
         assertBind((ps, i) -> ps.setObject(i, "123", Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 123);
         assertBind((ps, i) -> ps.setObject(i, true, Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 1);
         assertBind((ps, i) -> ps.setObject(i, false, Types.TINYINT), explicitPrepare).roundTripsAs(Types.TINYINT, (byte) 0);
+        assertBind((ps, i) -> ps.setObject(i, 300, Types.TINYINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.TINYINT + ": 300");
+        assertBind((ps, i) -> ps.setObject(i, -129, Types.TINYINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.TINYINT + ": -129");
     }
 
     @Test
@@ -808,6 +823,8 @@ public class TestJdbcPreparedStatement
         assertBind((ps, i) -> ps.setObject(i, "123", Types.SMALLINT), explicitPrepare).roundTripsAs(Types.SMALLINT, (short) 123);
         assertBind((ps, i) -> ps.setObject(i, true, Types.SMALLINT), explicitPrepare).roundTripsAs(Types.SMALLINT, (short) 1);
         assertBind((ps, i) -> ps.setObject(i, false, Types.SMALLINT), explicitPrepare).roundTripsAs(Types.SMALLINT, (short) 0);
+        assertBind((ps, i) -> ps.setObject(i, 1e10d, Types.SMALLINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.SMALLINT + ": 1.0E10");
     }
 
     @Test
@@ -836,6 +853,8 @@ public class TestJdbcPreparedStatement
         assertBind((ps, i) -> ps.setObject(i, "123", Types.INTEGER), explicitPrepare).roundTripsAs(Types.INTEGER, 123);
         assertBind((ps, i) -> ps.setObject(i, true, Types.INTEGER), explicitPrepare).roundTripsAs(Types.INTEGER, 1);
         assertBind((ps, i) -> ps.setObject(i, false, Types.INTEGER), explicitPrepare).roundTripsAs(Types.INTEGER, 0);
+        assertBind((ps, i) -> ps.setObject(i, 3_000_000_000L, Types.INTEGER), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.INTEGER + ": 3000000000");
     }
 
     @Test
@@ -863,6 +882,32 @@ public class TestJdbcPreparedStatement
         assertBind((ps, i) -> ps.setObject(i, "123", Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 123L);
         assertBind((ps, i) -> ps.setObject(i, true, Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 1L);
         assertBind((ps, i) -> ps.setObject(i, false, Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 0L);
+        assertBind((ps, i) -> ps.setObject(i, new BigDecimal("1e-1000000000"), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 0L);
+        assertBind((ps, i) -> ps.setObject(i, new BigDecimal("0E+30"), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 0L);
+        assertBind((ps, i) -> ps.setObject(i, new BigDecimal("9223372036854775807.9"), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, Long.MAX_VALUE);
+        assertBind((ps, i) -> ps.setObject(i, -0x1p63, Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, Long.MIN_VALUE);
+        assertBind((ps, i) -> ps.setObject(i, doubleAdder(0x1p60), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 1L << 60);
+        assertBind((ps, i) -> ps.setObject(i, doubleAdder(-0x1p63), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, Long.MIN_VALUE);
+        assertBind((ps, i) -> ps.setObject(i, new AtomicDouble(0x1p60), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 1L << 60);
+        assertBind((ps, i) -> ps.setObject(i, new AtomicDouble(-0x1p63), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, Long.MIN_VALUE);
+        // 1.152921504606847E18 is how Double.toString prints 2^60, the double nearest to 1152921504606847000
+        assertBind((ps, i) -> ps.setObject(i, number("1.152921504606847E18", 0x1p60, 1152921504606847000L), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 1152921504606847000L);
+        assertBind((ps, i) -> ps.setObject(i, number("1152921504606847000", 0x1p60, 1L << 60), Types.BIGINT), explicitPrepare).roundTripsAs(Types.BIGINT, 1152921504606847000L);
+        // the reads of a value changed from 2^60 to 2^61 by another thread between toString and the other reads
+        assertBind((ps, i) -> ps.setObject(i, number("1.152921504606847E18", 0x1p61, 1L << 61), Types.BIGINT), explicitPrepare)
+                .isInvalid("Value converts inconsistently to SQL type " + Types.BIGINT + ": 1.152921504606847E18");
+        assertBind((ps, i) -> ps.setObject(i, new BigDecimal("1e30"), Types.BIGINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.BIGINT + ": 1E+30");
+        assertBind((ps, i) -> ps.setObject(i, new BigDecimal("9223372036854775808"), Types.BIGINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.BIGINT + ": 9223372036854775808");
+        assertBind((ps, i) -> ps.setObject(i, Double.NaN, Types.BIGINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.BIGINT + ": NaN");
+        assertBind((ps, i) -> ps.setObject(i, 0x1p63, Types.BIGINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.BIGINT + ": 9.223372036854776E18");
+        assertBind((ps, i) -> ps.setObject(i, BigInteger.ONE.shiftLeft(63), Types.BIGINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.BIGINT + ": 9223372036854775808");
+        assertBind((ps, i) -> ps.setObject(i, UnsignedLong.MAX_VALUE, Types.BIGINT), explicitPrepare)
+                .isInvalid("Value out of range for SQL type " + Types.BIGINT + ": 18446744073709551615");
     }
 
     @Test
@@ -2382,6 +2427,52 @@ public class TestJdbcPreparedStatement
     private static boolean isGap(ZoneId zone, LocalDateTime dateTime)
     {
         return zone.getRules().getValidOffsets(dateTime).isEmpty();
+    }
+
+    /**
+     * Returns a Number of a class the driver does not know, with the given string form and conversions.
+     */
+    private static Number number(String string, double doubleValue, long longValue)
+    {
+        return new Number()
+        {
+            @Override
+            public int intValue()
+            {
+                return (int) longValue;
+            }
+
+            @Override
+            public long longValue()
+            {
+                return longValue;
+            }
+
+            @Override
+            public float floatValue()
+            {
+                return (float) doubleValue;
+            }
+
+            @Override
+            public double doubleValue()
+            {
+                return doubleValue;
+            }
+
+            @Override
+            public String toString()
+            {
+                return string;
+            }
+        };
+    }
+
+    private static DoubleAdder doubleAdder(double value)
+    {
+        DoubleAdder adder = new DoubleAdder();
+        adder.add(value);
+        return adder;
     }
 
     @Test
