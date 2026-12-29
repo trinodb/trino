@@ -141,6 +141,11 @@ public interface GroupByHash
      */
     Work<int[]> getGroupIds(Page page);
 
+    /**
+     * Returns the group id of each row, or -1 for a row whose group does not exist. No groups are added.
+     */
+    int[] getExistingGroupIds(Page page);
+
     long getRawHash(int groupId);
 
     @VisibleForTesting

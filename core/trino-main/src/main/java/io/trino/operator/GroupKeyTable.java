@@ -67,6 +67,11 @@ abstract sealed class GroupKeyTable
     protected abstract void appendNonNullKeysTo(int startGroupId, int count, BlockBuilder blockBuilder);
 
     /**
+     * Returns the group id of a non-null key, or -1 if it has no group. No group is added.
+     */
+    public abstract int getIfPresent(long key);
+
+    /**
      * Drops the table from the key to the group id. Only the keys can be read after this.
      */
     public abstract void releaseSlots();
@@ -117,7 +122,7 @@ abstract sealed class GroupKeyTable
     /**
      * Returns the group id of the null key, or -1 if it has no group.
      */
-    protected final int getNullGroupId()
+    public final int getNullGroupId()
     {
         return nullGroupId;
     }

@@ -64,6 +64,7 @@ public class HashAggregationOperator
 
         private final int expectedGroups;
         private final Optional<DataSize> maxPartialMemory;
+        private final OptionalInt groupLimit;
         private final boolean spillEnabled;
         private final DataSize memoryLimitForMerge;
         private final DataSize memoryLimitForMergeWithMemory;
@@ -102,6 +103,7 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    OptionalInt.empty(),
                     false,
                     DataSize.of(0, MEGABYTE),
                     DataSize.of(0, MEGABYTE),
@@ -114,6 +116,10 @@ public class HashAggregationOperator
                     DEFAULT_GRANULARITY);
         }
 
+        /**
+         * Once {@code groupLimit} groups exist, rows of any other group may be skipped, so the output may be only
+         * some of the groups. This is only valid for a single or final aggregation whose output is limited to that many rows.
+         */
         public HashAggregationOperatorFactory(
                 int operatorId,
                 PlanNodeId planNodeId,
@@ -126,6 +132,7 @@ public class HashAggregationOperator
                 OptionalInt groupIdChannel,
                 int expectedGroups,
                 Optional<DataSize> maxPartialMemory,
+                OptionalInt groupLimit,
                 boolean spillEnabled,
                 DataSize unspillMemoryLimit,
                 SpillerFactory spillerFactory,
@@ -144,6 +151,7 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    groupLimit,
                     spillEnabled,
                     unspillMemoryLimit,
                     DataSize.succinctBytes((long) (unspillMemoryLimit.toBytes() * MERGE_WITH_MEMORY_RATIO)),
@@ -167,6 +175,7 @@ public class HashAggregationOperator
                 OptionalInt groupIdChannel,
                 int expectedGroups,
                 Optional<DataSize> maxPartialMemory,
+                OptionalInt groupLimit,
                 boolean spillEnabled,
                 DataSize memoryLimitForMerge,
                 DataSize memoryLimitForMergeWithMemory,
@@ -187,6 +196,8 @@ public class HashAggregationOperator
             this.aggregatorFactories = ImmutableList.copyOf(aggregatorFactories);
             this.expectedGroups = expectedGroups;
             this.maxPartialMemory = requireNonNull(maxPartialMemory, "maxPartialMemory is null");
+            this.groupLimit = requireNonNull(groupLimit, "groupLimit is null");
+            checkArgument(groupLimit.isEmpty() || !step.isOutputPartial(), "group limit is only valid for a single or final aggregation");
             this.spillEnabled = spillEnabled;
             this.memoryLimitForMerge = requireNonNull(memoryLimitForMerge, "memoryLimitForMerge is null");
             this.memoryLimitForMergeWithMemory = requireNonNull(memoryLimitForMergeWithMemory, "memoryLimitForMergeWithMemory is null");
@@ -214,6 +225,7 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    groupLimit,
                     spillEnabled,
                     memoryLimitForMerge,
                     memoryLimitForMergeWithMemory,
@@ -245,6 +257,7 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    groupLimit,
                     spillEnabled,
                     memoryLimitForMerge,
                     memoryLimitForMergeWithMemory,
@@ -267,6 +280,7 @@ public class HashAggregationOperator
     private final OptionalInt groupIdChannel;
     private final int expectedGroups;
     private final Optional<DataSize> maxPartialMemory;
+    private final OptionalInt groupLimit;
     private final boolean spillEnabled;
     private final DataSize memoryLimitForMerge;
     private final DataSize memoryLimitForMergeWithMemory;
@@ -300,6 +314,7 @@ public class HashAggregationOperator
             OptionalInt groupIdChannel,
             int expectedGroups,
             Optional<DataSize> maxPartialMemory,
+            OptionalInt groupLimit,
             boolean spillEnabled,
             DataSize memoryLimitForMerge,
             DataSize memoryLimitForMergeWithMemory,
@@ -325,6 +340,7 @@ public class HashAggregationOperator
         this.produceDefaultOutput = produceDefaultOutput;
         this.expectedGroups = expectedGroups;
         this.maxPartialMemory = requireNonNull(maxPartialMemory, "maxPartialMemory is null");
+        this.groupLimit = requireNonNull(groupLimit, "groupLimit is null");
         this.spillEnabled = spillEnabled;
         this.memoryLimitForMerge = requireNonNull(memoryLimitForMerge, "memoryLimitForMerge is null");
         this.memoryLimitForMergeWithMemory = requireNonNull(memoryLimitForMergeWithMemory, "memoryLimitForMergeWithMemory is null");
@@ -421,6 +437,7 @@ public class HashAggregationOperator
                         false, // spillable
                         operatorContext,
                         maxPartialMemory,
+                        groupLimit,
                         flatHashStrategyCompiler,
                         fusedAggregationCompiler,
                         () -> {
@@ -434,6 +451,7 @@ public class HashAggregationOperator
                         aggregationMetrics);
             }
             else {
+                // the group limit is not applied, since later rows of an already spilled group would be skipped, leaving it incomplete
                 aggregationBuilder = new SpillableHashAggregationBuilder(
                         aggregatorFactories,
                         step,

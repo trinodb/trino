@@ -283,6 +283,49 @@ public class TestGroupByHash
     }
 
     @Test
+    public void testGetExistingGroupIds()
+    {
+        for (GroupByHashType groupByHashType : GroupByHashType.values()) {
+            GroupByHash groupByHash = groupByHashType.createGroupByHash();
+            Block keys = groupByHashType.createKeys(2L, 0L, 3L, null, 1_000_000L, -1_000_000L);
+            Page page = new Page(keys);
+            assertThat(groupByHash.getExistingGroupIds(page)).containsExactly(-1, -1, -1, -1, -1, -1);
+
+            // the dictionary look-back has not seen the other entries
+            groupByHash.addPage(new Page(DictionaryBlock.create(2, keys, new int[] {2, 0}))).process();
+            // neither an absent key near the others nor one far from them has a group, and nor does null yet
+            assertThat(groupByHash.getExistingGroupIds(page)).containsExactly(1, -1, 0, -1, -1, -1);
+            groupByHash.addPage(new Page(DictionaryBlock.create(2, keys, new int[] {3, 3}))).process();
+            assertThat(groupByHash.getExistingGroupIds(page)).containsExactly(1, -1, 0, 2, -1, -1);
+
+            assertThat(groupByHash.getExistingGroupIds(new Page(DictionaryBlock.create(5, keys, new int[] {3, 1, 0, 0, 5})))).containsExactly(2, -1, 1, 1, -1);
+            assertThat(groupByHash.getExistingGroupIds(new Page(RunLengthEncodedBlock.create(keys.getSingleValueBlock(0), 2)))).containsExactly(1, 1);
+            assertThat(groupByHash.getExistingGroupIds(new Page(RunLengthEncodedBlock.create(keys.getSingleValueBlock(1), 2)))).containsExactly(-1, -1);
+            assertThat(groupByHash.getExistingGroupIds(new Page(keys.getRegion(0, 0)))).isEmpty();
+            assertThat(groupByHash.getGroupCount()).isEqualTo(3);
+        }
+
+        // several keys, which the dense combination lookup finds while adding
+        FlatGroupByHash twoKeys = createTwoKeyGroupByHash();
+        twoKeys.addPage(new Page(createIntsBlock(1, 2), createLongsBlock(10L, null))).process();
+        assertThat(twoKeys.getExistingGroupIds(new Page(createIntsBlock(2, 1, 1), createLongsBlock(null, 10L, 20L)))).containsExactly(1, 0, -1);
+        assertThat(twoKeys.getGroupCount()).isEqualTo(2);
+    }
+
+    @Test
+    public void testExistingGroupWithoutChannels()
+    {
+        GroupByHash groupByHash = new NoChannelGroupByHash();
+        Page page = new Page(3);
+        assertThat(groupByHash.getExistingGroupIds(page)).containsExactly(-1, -1, -1);
+        assertThat(groupByHash.getGroupCount()).isEqualTo(0);
+
+        groupByHash.addPage(page).process();
+        assertThat(groupByHash.getExistingGroupIds(page)).containsExactly(0, 0, 0);
+        assertThat(groupByHash.getGroupCount()).isEqualTo(1);
+    }
+
+    @Test
     public void testAppendTo()
     {
         for (GroupByHashType groupByHashType : GroupByHashType.values()) {
@@ -406,6 +449,7 @@ public class TestGroupByHash
         int[] repeatedKeys = IntStream.range(0, 3_000).map(position -> position % keyCount).toArray();
         assertThat(getGroupIds(groupByHash, new Page(keys.copyPositions(repeatedKeys, 0, repeatedKeys.length)))).isEqualTo(repeatedKeys);
         assertThat(groupByHash.getGroupCount()).isEqualTo(keyCount);
+        assertThat(groupByHash.getExistingGroupIds(new Page(keys))).isEqualTo(expectedGroupIds);
 
         // adding a page has its own loops, and so does a block without nulls
         GroupByHash added = createLongGroupByHash(type);
@@ -416,7 +460,8 @@ public class TestGroupByHash
         assertThat(getGroupIds(added, new Page(nonNullKeys))).isEqualTo(Arrays.copyOf(expectedGroupIds, keyCount - 1));
         assertThat(getGroupIds(added, new Page(keys))).isEqualTo(expectedGroupIds);
 
-        // the copy has only the groups that existed when it was made
+        // the copy has only the groups that existed when it was made, and a lookup adds none
+        assertThat(copy.getExistingGroupIds(new Page(keys))).isEqualTo(IntStream.range(0, keyCount).map(groupId -> groupId < half ? groupId : -1).toArray());
         assertThat(copy.getGroupCount()).isEqualTo(half);
         assertThat(copy.getCapacity()).isEqualTo(initialCapacity);
         assertThat(getGroupIds(copy, new Page(DictionaryBlock.create(keyCount, keys, expectedGroupIds)))).isEqualTo(expectedGroupIds);

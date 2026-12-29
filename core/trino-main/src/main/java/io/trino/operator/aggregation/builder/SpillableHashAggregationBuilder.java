@@ -35,6 +35,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkState;
@@ -352,6 +353,7 @@ public class SpillableHashAggregationBuilder
                 true, // spillable
                 operatorContext,
                 Optional.of(DataSize.succinctBytes(0)),
+                OptionalInt.empty(),
                 hashStrategyCompiler,
                 fusedAggregationCompiler,
                 () -> {

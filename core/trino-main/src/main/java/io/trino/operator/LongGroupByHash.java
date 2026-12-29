@@ -285,6 +285,34 @@ public class LongGroupByHash
     }
 
     @Override
+    public int[] getExistingGroupIds(Page page)
+    {
+        checkNotReleasingOutput();
+        lastDictionary = null;
+        dictionaryLookBack = null;
+        int[] groupIds = new int[page.getPositionCount()];
+        if (groupIds.length == 0) {
+            return groupIds;
+        }
+        // keys of a dictionary are read from it, because the look-back adds the groups of the entries it has not seen
+        switch (page.getBlock(0)) {
+            case RunLengthEncodedBlock rleBlock -> Arrays.fill(groupIds, getExistingGroupId(0, rleBlock.getValue()));
+            case DictionaryBlock dictionaryBlock -> {
+                ValueBlock dictionary = dictionaryBlock.getDictionary();
+                for (int position = 0; position < groupIds.length; position++) {
+                    groupIds[position] = getExistingGroupId(dictionaryBlock.getId(position), dictionary);
+                }
+            }
+            case ValueBlock valueBlock -> {
+                for (int position = 0; position < groupIds.length; position++) {
+                    groupIds[position] = getExistingGroupId(position, valueBlock);
+                }
+            }
+        }
+        return groupIds;
+    }
+
+    @Override
     public long getRawHash(int groupId)
     {
         // every supported type has this hash code operator, and the null group has the value 0, which hashes to 0 as null does
@@ -309,7 +337,7 @@ public class LongGroupByHash
         checkState(!table.areSlotsReleased(), "already releasing output");
     }
 
-    // The next two methods run for each row or group. They choose the class of the table themselves, because in a server that has
+    // The next three methods run for each row or group. They choose the class of the table themselves, because in a server that has
     // used all three classes, a virtual call would not be inlined.
     private static long getKey(GroupKeyTable table, int groupId)
     {
@@ -320,6 +348,15 @@ public class LongGroupByHash
         };
     }
 
+    private static int getIfPresent(GroupKeyTable table, long key)
+    {
+        return switch (table) {
+            case DenseKeyTable denseTable -> denseTable.getIfPresent(key);
+            case IntKeyTable intTable -> intTable.getIfPresent(key);
+            case LongKeyTable longTable -> longTable.getIfPresent(key);
+        };
+    }
+
     private static int putIfAbsent(GroupKeyTable table, long key)
     {
         return switch (table) {
@@ -327,6 +364,17 @@ public class LongGroupByHash
             case IntKeyTable intTable -> intTable.putIfAbsent(key);
             case LongKeyTable longTable -> longTable.putIfAbsent(key);
         };
+    }
+
+    /**
+     * Returns the group id, or -1 if the key has no group.
+     */
+    private int getExistingGroupId(int position, ValueBlock block)
+    {
+        if (block.isNull(position)) {
+            return table.getNullGroupId();
+        }
+        return getIfPresent(table, type.getLong(block, position));
     }
 
     /**

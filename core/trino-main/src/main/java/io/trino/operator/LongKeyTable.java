@@ -121,6 +121,13 @@ final class LongKeyTable
     }
 
     @Override
+    public int getIfPresent(long key)
+    {
+        int groupIdOrEmptySlot = findGroupIdOrEmptySlot(keys, groupIdsPlusOne, getCapacity() - 1, key);
+        return groupIdOrEmptySlot >= 0 ? groupIdOrEmptySlot : -1;
+    }
+
+    @Override
     public int putIfAbsent(long key)
     {
         return putIfAbsent(keys, groupIdsPlusOne, getCapacity() - 1, keysByGroupId, key);
@@ -223,13 +230,29 @@ final class LongKeyTable
 
     private int putIfAbsent(long[] keys, int[] groupIdsPlusOne, int mask, long[] keysByGroupId, long key)
     {
-        int slot = homeSlot(key, mask);
+        int groupIdOrEmptySlot = findGroupIdOrEmptySlot(keys, groupIdsPlusOne, mask, key);
+        if (groupIdOrEmptySlot >= 0) {
+            return groupIdOrEmptySlot;
+        }
 
-        // look for an empty slot or a slot containing this key
+        int slot = ~groupIdOrEmptySlot;
+        int groupId = addGroup();
+        keys[slot] = key;
+        groupIdsPlusOne[slot] = groupId + 1;
+        keysByGroupId[groupId] = key;
+        return groupId;
+    }
+
+    /**
+     * Returns the group id of the key, or when it is absent, the bitwise complement of the empty slot to insert it in.
+     */
+    private static int findGroupIdOrEmptySlot(long[] keys, int[] groupIdsPlusOne, int mask, long key)
+    {
+        int slot = homeSlot(key, mask);
         while (true) {
             int groupIdPlusOne = groupIdsPlusOne[slot];
             if (groupIdPlusOne == 0) {
-                break;
+                return ~slot;
             }
 
             if (keys[slot] == key) {
@@ -239,12 +262,6 @@ final class LongKeyTable
             // increment position and mask to handle wrap around
             slot = (slot + 1) & mask;
         }
-
-        int groupId = addGroup();
-        keys[slot] = key;
-        groupIdsPlusOne[slot] = groupId + 1;
-        keysByGroupId[groupId] = key;
-        return groupId;
     }
 
     @Override

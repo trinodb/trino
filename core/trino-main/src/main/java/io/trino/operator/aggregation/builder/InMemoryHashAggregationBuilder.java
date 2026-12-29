@@ -22,6 +22,7 @@ import io.trino.Session;
 import io.trino.array.IntBigArray;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.AggregationMetrics;
+import io.trino.operator.CompletedWork;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHash;
 import io.trino.operator.MeasuredGroupByHashWork;
@@ -52,6 +53,7 @@ import it.unimi.dsi.fastutil.ints.IntIterator;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
@@ -104,6 +106,8 @@ public class InMemoryHashAggregationBuilder
     private final List<GroupedAggregator> perFieldStateAggregators;
     private final boolean partial;
     private final OptionalLong maxPartialMemory;
+    // once this many groups exist, rows of any other group are skipped
+    private final OptionalInt groupLimit;
     private final UpdateMemory updateMemory;
     @Nullable
     private final LocalMemoryContext compactionMemory;
@@ -121,6 +125,7 @@ public class InMemoryHashAggregationBuilder
             boolean spillable,
             OperatorContext operatorContext,
             Optional<DataSize> maxPartialMemory,
+            OptionalInt groupLimit,
             FlatHashStrategyCompiler hashStrategyCompiler,
             FusedAggregationCompiler fusedAggregationCompiler,
             UpdateMemory updateMemory,
@@ -134,6 +139,7 @@ public class InMemoryHashAggregationBuilder
                 spillable,
                 operatorContext,
                 maxPartialMemory,
+                groupLimit,
                 Optional.empty(),
                 hashStrategyCompiler,
                 fusedAggregationCompiler,
@@ -150,6 +156,7 @@ public class InMemoryHashAggregationBuilder
             boolean spillable,
             OperatorContext operatorContext,
             Optional<DataSize> maxPartialMemory,
+            OptionalInt groupLimit,
             Optional<Integer> unspillIntermediateChannelOffset,
             FlatHashStrategyCompiler hashStrategyCompiler,
             FusedAggregationCompiler fusedAggregationCompiler,
@@ -164,6 +171,7 @@ public class InMemoryHashAggregationBuilder
                 spillable,
                 operatorContext.getSession(),
                 maxPartialMemory,
+                groupLimit,
                 unspillIntermediateChannelOffset,
                 hashStrategyCompiler,
                 fusedAggregationCompiler,
@@ -199,6 +207,7 @@ public class InMemoryHashAggregationBuilder
                 spillable,
                 session,
                 maxPartialMemory,
+                OptionalInt.empty(),
                 unspillIntermediateChannelOffset,
                 hashStrategyCompiler,
                 null,
@@ -218,6 +227,7 @@ public class InMemoryHashAggregationBuilder
             boolean spillable,
             Session session,
             Optional<DataSize> maxPartialMemory,
+            OptionalInt groupLimit,
             Optional<Integer> unspillIntermediateChannelOffset,
             FlatHashStrategyCompiler hashStrategyCompiler,
             @Nullable FusedAggregationCompiler fusedAggregationCompiler,
@@ -238,6 +248,8 @@ public class InMemoryHashAggregationBuilder
                 updateMemory);
         this.partial = step.isOutputPartial();
         this.maxPartialMemory = maxPartialMemory.map(dataSize -> OptionalLong.of(dataSize.toBytes())).orElseGet(OptionalLong::empty);
+        this.groupLimit = requireNonNull(groupLimit, "groupLimit is null");
+        checkArgument(groupLimit.isEmpty() || (!partial && groupLimit.orElseThrow() > 0), "group limit must be positive and is only valid for a single or final aggregation");
         this.updateMemory = requireNonNull(updateMemory, "updateMemory is null");
 
         // wrapper each function with an aggregator
@@ -427,10 +439,6 @@ public class InMemoryHashAggregationBuilder
     @Override
     public Work<?> processPage(Page page)
     {
-        if (groupedAggregators.isEmpty()) {
-            return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByChannels)), aggregationMetrics);
-        }
-
         if (compactionMemory != null) {
             // The previous page's state is still charged while each aggregation reserves its temporary space.
             for (GroupedAggregator aggregator : groupedAggregators) {
@@ -438,17 +446,32 @@ public class InMemoryHashAggregationBuilder
             }
         }
 
+        // The limit is checked once per page, so the page that reaches it may add more groups than the limit, which the downstream limit trims
+        if (groupLimit.isPresent() && groupByHash.getGroupCount() >= groupLimit.orElseThrow()) {
+            processPageForExistingGroups(page);
+            return new CompletedWork<>();
+        }
+
+        if (groupedAggregators.isEmpty()) {
+            return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByChannels)), aggregationMetrics);
+        }
+
         return new TransformWork<>(
                 new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByChannels)), aggregationMetrics),
-                groupByIdBlock -> {
-                    int groupCount = groupByHash.getGroupCount();
-                    for (GroupedAggregator groupedAggregator : perFieldStateAggregators) {
-                        groupedAggregator.processPage(groupCount, groupByIdBlock, page);
-                    }
-                    processFlatStatePage(groupCount, groupByIdBlock, page);
+                groupIds -> {
+                    updateAggregators(groupIds, page);
                     // we do not need any output from TransformWork for this case
                     return null;
                 });
+    }
+
+    private void updateAggregators(int[] groupIds, Page page)
+    {
+        int groupCount = groupByHash.getGroupCount();
+        for (GroupedAggregator groupedAggregator : perFieldStateAggregators) {
+            groupedAggregator.processPage(groupCount, groupIds, page);
+        }
+        processFlatStatePage(groupCount, groupIds, page);
     }
 
     /**
@@ -493,6 +516,49 @@ public class InMemoryHashAggregationBuilder
             }
         }
         aggregationMetrics.recordAccumulatorUpdateTimeSince(start);
+    }
+
+    private void processPageForExistingGroups(Page page)
+    {
+        if (groupedAggregators.isEmpty()) {
+            return;
+        }
+
+        long start = System.nanoTime();
+        int[] groupIds = groupByHash.getExistingGroupIds(page.getColumns(groupByChannels));
+        aggregationMetrics.recordGroupByHashUpdateTimeSince(start);
+        // Compact the matched rows to the front. The positions are allocated only once a skipped row precedes or follows a match,
+        // so a page where every row or no row matches allocates nothing.
+        int[] positions = null;
+        int matchCount = 0;
+        for (int position = 0; position < groupIds.length; position++) {
+            boolean match = groupIds[position] >= 0;
+            if (!match && matchCount == 0) {
+                continue;
+            }
+            if (positions == null && (!match || matchCount != position)) {
+                positions = new int[groupIds.length];
+                for (int i = 0; i < matchCount; i++) {
+                    positions[i] = i;
+                }
+            }
+            if (match) {
+                if (positions != null) {
+                    positions[matchCount] = position;
+                    groupIds[matchCount] = groupIds[position];
+                }
+                matchCount++;
+            }
+        }
+        if (matchCount == 0) {
+            return;
+        }
+        if (positions != null) {
+            page = page.copyPositions(positions, 0, matchCount);
+            groupIds = Arrays.copyOf(groupIds, matchCount);
+        }
+
+        updateAggregators(groupIds, page);
     }
 
     @Override

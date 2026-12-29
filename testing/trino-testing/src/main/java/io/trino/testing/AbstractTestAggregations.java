@@ -387,6 +387,30 @@ public abstract class AbstractTestAggregations
                 " COUNT(DISTINCT orderkey), COUNT(DISTINCT totalprice), SUM(totalprice), MAX(custkey) from orders group by orderstatus, orderpriority");
     }
 
+    @Test
+    public void testGroupByWithLimit()
+    {
+        // without ORDER BY any groups may be returned, but each must be complete
+        @Language("SQL") String rows = "SELECT CASE WHEN orderkey % 7 = 0 THEN NULL ELSE orderkey % 5000 END k, quantity FROM lineitem";
+        @Language("SQL") String groups = "SELECT k, count(*) c, sum(quantity) s FROM (" + rows + ") GROUP BY k";
+        // the same groups through a projection that drops the grouping key
+        @Language("SQL") String projectedGroups = "SELECT max(k) k, count(*) c, sum(quantity) s FROM (" + rows + ") GROUP BY k";
+        for (int limit : new int[] {1, 10, 3000, 10_000}) {
+            for (String limited : new String[] {groups, projectedGroups}) {
+                // each returned row is a distinct group, counting the NULL key as one
+                // array_distinct instead of COUNT(DISTINCT), whose repartitioning trips an adaptive planner failure in fault-tolerant execution
+                assertQuery(
+                        "SELECT count(*), count_if(l.c = g.c AND l.s = g.s), cardinality(array_distinct(array_agg(l.k))) FROM (" + limited + " LIMIT " + limit + ") l JOIN (" + groups + ") g ON l.k IS NOT DISTINCT FROM g.k",
+                        "SELECT least(%1$s, count(*)), least(%1$s, count(*)), least(%1$s, count(*)) FROM (%2$s)".formatted(limit, groups));
+            }
+        }
+        // HAVING is applied before the limit, here rejecting the groups of the lowest order keys, which are read first
+        @Language("SQL") String ranges = "SELECT orderkey / 100 k, count(*) c, min(orderkey) m FROM lineitem GROUP BY orderkey / 100";
+        assertQuery(
+                "SELECT count(*), count_if(l.c = g.c AND l.m = g.m) FROM (" + ranges + " HAVING min(orderkey) >= 40000 LIMIT 10) l JOIN (" + ranges + ") g ON l.k = g.k",
+                "SELECT 10, 10");
+    }
+
     // Make sure redundant NULL values are not passed to the aggregations which potentially could happen in GroupId based mixed distinct and non-distinct aggregation implementation
     @Test
     public void testDistinctAggregationSensitiveToNull()

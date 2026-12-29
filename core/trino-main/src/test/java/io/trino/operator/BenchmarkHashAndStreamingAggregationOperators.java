@@ -14,6 +14,7 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.primitives.Longs;
 import io.airlift.units.DataSize;
 import io.trino.RowPagesBuilder;
@@ -37,6 +38,7 @@ import io.trino.spi.type.UuidType;
 import io.trino.spiller.SpillerFactory;
 import io.trino.sql.gen.JoinCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.testing.MaterializedRow;
 import io.trino.testing.TestingTaskContext;
 import org.junit.jupiter.api.Test;
 import org.openjdk.jmh.annotations.Benchmark;
@@ -58,6 +60,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
@@ -76,6 +79,7 @@ import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.BenchmarkHashAndStreamingAggregationOperators.Context.ROWS_PER_PAGE;
+import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -179,9 +183,14 @@ public class BenchmarkHashAndStreamingAggregationOperators
         @Param("sequential")
         public String rowOrder;
 
+        // 0: no limit; otherwise the hash aggregation stops adding groups once a page brings it to this many, as under an unordered LIMIT
+        @Param("0")
+        public int groupLimit;
+
         private ExecutorService executor;
         private ScheduledExecutorService scheduledExecutor;
         private List<AggregatorFactory> aggregatorFactories;
+        private List<Type> outputTypes;
         private OperatorFactory operatorFactory;
         private List<Page> pages;
 
@@ -195,6 +204,7 @@ public class BenchmarkHashAndStreamingAggregationOperators
 
             boolean hashAggregation = operatorType.equalsIgnoreCase("hash");
             checkArgument(hashAggregation || rowOrder.equals("sequential"), "streaming aggregation needs -p rowOrder=sequential");
+            checkArgument(hashAggregation || groupLimit == 0, "streaming aggregation needs -p groupLimit=0");
 
             List<Type> hashTypes;
             List<Integer> hashChannels;
@@ -311,6 +321,10 @@ public class BenchmarkHashAndStreamingAggregationOperators
             pages = pagesBuilder.build();
 
             aggregatorFactories = createAggregatorFactories(valueChannel);
+            outputTypes = ImmutableList.<Type>builder()
+                    .addAll(hashTypes)
+                    .addAll(aggregatorFactories.stream().map(AggregatorFactory::getOutputType).iterator())
+                    .build();
             if (hashAggregation) {
                 operatorFactory = createHashAggregationOperatorFactory(hashTypes, hashChannels, aggregatorFactories);
             }
@@ -410,6 +424,7 @@ public class BenchmarkHashAndStreamingAggregationOperators
                     OptionalInt.empty(),
                     100_000,
                     Optional.of(DataSize.of(16, MEGABYTE)),
+                    groupLimit == 0 ? OptionalInt.empty() : OptionalInt.of(groupLimit),
                     false,
                     succinctBytes(8),
                     succinctBytes(Integer.MAX_VALUE),
@@ -475,6 +490,11 @@ public class BenchmarkHashAndStreamingAggregationOperators
         public List<AggregatorFactory> getAggregatorFactories()
         {
             return aggregatorFactories;
+        }
+
+        public List<Type> getOutputTypes()
+        {
+            return outputTypes;
         }
 
         public OperatorFactory getOperatorFactory()
@@ -544,17 +564,36 @@ public class BenchmarkHashAndStreamingAggregationOperators
         verify(1000, "hash", "mixed", "count_sum", true, true);
     }
 
+    @Test
+    public void verifyHashWithGroupLimit()
+    {
+        // the dictionary key's six groups each span many pages, so later pages add rows to the kept groups and skip others
+        for (String aggregations : AGGREGATION_MIXES) {
+            verifyGroupLimit(1, "dictionary", aggregations, 2);
+        }
+        verifyGroupLimit(1_000, "bigint", "count_sum", 5);
+    }
+
+    private void verifyGroupLimit(int rowsPerGroup, String groupByTypes, String aggregations, int groupLimit)
+    {
+        Context unrestricted = createContext(rowsPerGroup, "hash", groupByTypes, aggregations, true, true, 0);
+        Set<MaterializedRow> allGroups = ImmutableSet.copyOf(toMaterializedResult(unrestricted.getOutputTypes(), benchmark(unrestricted)).getMaterializedRows());
+        unrestricted.cleanup();
+
+        Context limited = createContext(rowsPerGroup, "hash", groupByTypes, aggregations, true, true, groupLimit);
+        List<MaterializedRow> keptGroups = toMaterializedResult(limited.getOutputTypes(), benchmark(limited)).getMaterializedRows();
+        limited.cleanup();
+
+        // the page that reaches the limit adds all of its groups, and each kept group has the values of the unrestricted run
+        assertThat(keptGroups)
+                .hasSizeBetween(groupLimit, allGroups.size() - 1)
+                .doesNotHaveDuplicates()
+                .allMatch(allGroups::contains);
+    }
+
     private void verify(int rowsPerGroup, String operatorType, String groupByTypes, String aggregations, boolean flatAggregationState, boolean fusedAggregationUpdate)
     {
-        Context context = new Context();
-        context.operatorType = operatorType;
-        context.rowsPerGroup = rowsPerGroup;
-        context.groupByTypes = groupByTypes;
-        context.aggregations = aggregations;
-        context.flatAggregationState = flatAggregationState;
-        context.fusedAggregationUpdate = fusedAggregationUpdate;
-        context.rowOrder = "sequential";
-        context.setup();
+        Context context = createContext(rowsPerGroup, operatorType, groupByTypes, aggregations, flatAggregationState, fusedAggregationUpdate, 0);
 
         if (operatorType.equalsIgnoreCase("hash")) {
             // each mix has at least two aggregates, all with fixed-width state, so hash aggregation stores every one flat
@@ -590,6 +629,28 @@ public class BenchmarkHashAndStreamingAggregationOperators
         assertThat(context.getGroupCount()).isEqualTo(outputPages.stream().mapToInt(Page::getPositionCount).sum());
 
         context.cleanup();
+    }
+
+    private static Context createContext(
+            int rowsPerGroup,
+            String operatorType,
+            String groupByTypes,
+            String aggregations,
+            boolean flatAggregationState,
+            boolean fusedAggregationUpdate,
+            int groupLimit)
+    {
+        Context context = new Context();
+        context.operatorType = operatorType;
+        context.rowsPerGroup = rowsPerGroup;
+        context.groupByTypes = groupByTypes;
+        context.aggregations = aggregations;
+        context.flatAggregationState = flatAggregationState;
+        context.fusedAggregationUpdate = fusedAggregationUpdate;
+        context.rowOrder = "sequential";
+        context.groupLimit = groupLimit;
+        context.setup();
+        return context;
     }
 
     static void main()
