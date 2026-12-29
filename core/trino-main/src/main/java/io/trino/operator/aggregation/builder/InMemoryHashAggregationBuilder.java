@@ -52,6 +52,8 @@ import it.unimi.dsi.fastutil.ints.AbstractIntIterator;
 import it.unimi.dsi.fastutil.ints.IntIterator;
 import jakarta.annotation.Nullable;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Iterator;
@@ -67,16 +69,18 @@ import static com.google.common.base.Preconditions.checkElementIndex;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterators.limit;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
-import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.SystemSessionProperties.isFlatAggregationStateEnabled;
 import static io.trino.SystemSessionProperties.isFusedAggregationUpdateEnabled;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static java.lang.Math.ceilDiv;
 import static java.lang.Math.clamp;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
+import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.util.Collections.nCopies;
+import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.requireNonNull;
 
 public class InMemoryHashAggregationBuilder
@@ -622,13 +626,18 @@ public class InMemoryHashAggregationBuilder
     }
 
     /**
-     * Bucketed spill orders group IDs into buckets in two O(N) counting-sort
-     * passes using a byte bucket tag and int group-ID array (~5 B/group).
+     * The memory that {@link #buildBucketedSpillResult} needs to find the groups of
+     * each bucket: one byte for each group.
      */
-    public long getGroupIdsBucketingSize()
+    public static long getBucketingSize(int groupCount)
     {
-        int groupCount = groupByHash.getGroupCount();
-        return sizeOfByteArray(groupCount) + sizeOfIntArray(groupCount);
+        return sizeOfByteArray(bucketTagsLength(groupCount));
+    }
+
+    // Tags are read eight at a time
+    private static int bucketTagsLength(int groupCount)
+    {
+        return ceilDiv(groupCount, Long.BYTES) * Long.BYTES;
     }
 
     public void setSpillOutput()
@@ -681,26 +690,26 @@ public class InMemoryHashAggregationBuilder
     }
 
     /**
-     * Partition group IDs into {@code bucketCount} buckets in two O(N) counting-sort
-     * passes using {@code bucketSelector} over each group's raw hash, so callers can
-     * emit each bucket's pages contiguously into one run.
+     * Partition {@code groupCount} group IDs from {@code firstGroupId} on into {@code bucketCount}
+     * buckets using {@code bucketSelector} over each group's raw hash, so callers can emit each
+     * bucket's pages contiguously into one run.
      */
-    public BucketedSpillResult buildBucketedSpillResult(int bucketCount, LongToIntFunction bucketSelector)
+    public BucketedSpillResult buildBucketedSpillResult(int firstGroupId, int groupCount, int bucketCount, LongToIntFunction bucketSelector)
     {
+        checkFromIndexSize(firstGroupId, groupCount, groupByHash.getGroupCount());
         checkArgument(bucketCount > 0 && bucketCount <= Byte.MAX_VALUE, "bucketCount out of range: %s", bucketCount);
         requireNonNull(bucketSelector, "bucketSelector is null");
 
-        int groupCount = groupByHash.getGroupCount();
-        byte[] buckets = new byte[groupCount];
-        int[] offsets = new int[bucketCount + 1];
+        byte[] bucketTags = new byte[bucketTagsLength(groupCount)];
+        int[] bucketRowCounts = new int[bucketCount];
         boolean[] bucketAllSameHash = new boolean[bucketCount];
         long[] bucketSingleHash = new long[bucketCount];
-        for (int groupId = 0; groupId < groupCount; groupId++) {
-            long rawHash = groupByHash.getRawHash(groupId);
+        for (int index = 0; index < groupCount; index++) {
+            long rawHash = groupByHash.getRawHash(firstGroupId + index);
             int bucket = bucketSelector.applyAsInt(rawHash);
             checkElementIndex(bucket, bucketCount, "bucket");
-            buckets[groupId] = (byte) bucket;
-            int count = offsets[bucket + 1]++;
+            bucketTags[index] = (byte) bucket;
+            int count = bucketRowCounts[bucket]++;
             if (count == 0) {
                 bucketAllSameHash[bucket] = true;
                 bucketSingleHash[bucket] = rawHash;
@@ -709,36 +718,28 @@ public class InMemoryHashAggregationBuilder
                 bucketAllSameHash[bucket] = false;
             }
         }
-        for (int bucket = 1; bucket < offsets.length; bucket++) {
-            offsets[bucket] += offsets[bucket - 1];
-        }
-        int[] bucketStarts = offsets.clone();
-        int[] order = new int[groupCount];
-        for (int groupId = 0; groupId < groupCount; groupId++) {
-            order[offsets[buckets[groupId]]++] = groupId;
-        }
-        return new BucketedSpillResult(bucketCount, bucketStarts, order, bucketAllSameHash, bucketSingleHash);
+        return new BucketedSpillResult(firstGroupId, bucketTags, bucketRowCounts, bucketAllSameHash, bucketSingleHash);
     }
 
     public final class BucketedSpillResult
     {
-        private final int bucketCount;
-        private final int[] bucketStarts;
-        private final int[] order;
+        private final int firstGroupId;
+        private final byte[] bucketTags;
+        private final int[] bucketRowCounts;
         private final boolean[] bucketAllSameHash;
         private final long[] bucketSingleHash;
         private final PageBuilder pageBuilder;
 
         private BucketedSpillResult(
-                int bucketCount,
-                int[] bucketStarts,
-                int[] order,
+                int firstGroupId,
+                byte[] bucketTags,
+                int[] bucketRowCounts,
                 boolean[] bucketAllSameHash,
                 long[] bucketSingleHash)
         {
-            this.bucketCount = bucketCount;
-            this.bucketStarts = bucketStarts;
-            this.order = order;
+            this.firstGroupId = firstGroupId;
+            this.bucketTags = bucketTags;
+            this.bucketRowCounts = bucketRowCounts;
             this.bucketAllSameHash = bucketAllSameHash;
             this.bucketSingleHash = bucketSingleHash;
             this.pageBuilder = new PageBuilder(spillTypes());
@@ -758,44 +759,75 @@ public class InMemoryHashAggregationBuilder
 
         public int bucketRowCount(int bucket)
         {
-            checkElementIndex(bucket, bucketCount, "bucket");
-            return bucketStarts[bucket + 1] - bucketStarts[bucket];
+            return bucketRowCounts[bucket];
         }
 
         public boolean isBucketAllSameHash(int bucket)
         {
-            checkElementIndex(bucket, bucketCount, "bucket");
             return bucketAllSameHash[bucket];
         }
 
         public long bucketSingleHash(int bucket)
         {
-            checkElementIndex(bucket, bucketCount, "bucket");
             return bucketSingleHash[bucket];
         }
 
         public WorkProcessor<Page> bucketPages(int bucket)
         {
-            checkElementIndex(bucket, bucketCount, "bucket");
-            int start = bucketStarts[bucket];
-            int end = bucketStarts[bucket + 1];
-            IntIterator groupIds = new AbstractIntIterator()
-            {
-                private int index = start;
+            return buildOrderedResult(new BucketGroupIds(firstGroupId, bucketTags, bucket, bucketRowCounts[bucket]), pageBuilder, false);
+        }
+    }
 
-                @Override
-                public boolean hasNext()
-                {
-                    return index < end;
-                }
+    /**
+     * The group IDs of one bucket, in order.
+     */
+    private static final class BucketGroupIds
+            extends AbstractIntIterator
+    {
+        private static final VarHandle LONG_HANDLE = MethodHandles.byteArrayViewVarHandle(long[].class, LITTLE_ENDIAN);
+        private static final long LOW_BITS = 0x7F_7F_7F_7F_7F_7F_7F_7FL;
 
-                @Override
-                public int nextInt()
-                {
-                    return order[index++];
-                }
-            };
-            return buildOrderedResult(groupIds, pageBuilder, false);
+        private final int firstGroupId;
+        private final byte[] bucketTags;
+        private final long repeatedBucket;
+        private int remaining;
+        private int nextVector;
+        // The high bit of each byte that is a group of the bucket, among the eight before nextVector
+        private long matches;
+
+        private BucketGroupIds(int firstGroupId, byte[] bucketTags, int bucket, int rowCount)
+        {
+            this.firstGroupId = firstGroupId;
+            this.bucketTags = bucketTags;
+            this.repeatedBucket = bucket * 0x01_01_01_01_01_01_01_01L;
+            this.remaining = rowCount;
+        }
+
+        // The padding after the last tag can match too, but only once no group remains
+        @Override
+        public boolean hasNext()
+        {
+            return remaining > 0;
+        }
+
+        @Override
+        public int nextInt()
+        {
+            while (matches == 0) {
+                matches = matchBucket((long) LONG_HANDLE.get(bucketTags, nextVector));
+                nextVector += Long.BYTES;
+            }
+            int index = nextVector - Long.BYTES + (Long.numberOfTrailingZeros(matches) >>> 3);
+            matches &= matches - 1;
+            remaining--;
+            return firstGroupId + index;
+        }
+
+        // Exact for every byte, because no carry leaves a byte
+        private long matchBucket(long tags)
+        {
+            long difference = tags ^ repeatedBucket;
+            return ~(((difference & LOW_BITS) + LOW_BITS) | difference | LOW_BITS);
         }
     }
 
