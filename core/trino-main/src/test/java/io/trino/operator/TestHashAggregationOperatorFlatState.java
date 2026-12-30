@@ -304,7 +304,7 @@ public class TestHashAggregationOperatorFlatState
                 // an average alone runs the loop over every position, and matches per-field state on the overflowing input
                 // only if each overflow reaches its counter exactly once
                 .addAll(createDecimalCases(groupCount, ImmutableList.of(oracleAggregation("avg", true, ORACLE_HUGE_DECIMAL)), ImmutableList.of(-1), false))
-                // the mask makes the batch run the loop over the selected positions; the sum adds only the second row of each
+                // the mask makes the batch run the loop over the selected members; the sum adds only the second row of each
                 // group, which keeps it in range on the overflowing input, and the two averages overflow in the same rows in
                 // opposite directions, so each overflow must reach its own counter
                 .addAll(createDecimalCases(

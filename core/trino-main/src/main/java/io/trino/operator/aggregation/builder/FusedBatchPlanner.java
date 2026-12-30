@@ -29,8 +29,10 @@ import java.util.List;
  * times slower when measured. Parsed, a member costs about 1,000 to 1,200 nodes per state and the
  * loop itself about 500, so a batch is kept to an estimate well under the cutoff, which also
  * leaves room for the method handle adapters around each view and input function. A batch also
- * has at most eight members, one bit each in the selection byte of the selected-positions loop;
- * eight was also the batch width that measured well across group counts.
+ * has at most eight members. The cap is not a measured width: it is left from when the loop read
+ * each member's bit from a byte, and the mask of fused members is now an {@code int}. It binds
+ * only on a batch whose members each have one state, for which the node estimate alone would
+ * allow nine.
  */
 final class FusedBatchPlanner
 {
