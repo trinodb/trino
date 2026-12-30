@@ -188,7 +188,7 @@
         <air.test.jvm.additional-arguments>${air.test.jvm.additional-arguments.default}</air.test.jvm.additional-arguments>
 
         <!-- keep dependency properties sorted -->
-        <dep.airlift.version>467</dep.airlift.version>
+        <dep.airlift.version>468</dep.airlift.version>
         <dep.antlr.version>4.13.2</dep.antlr.version>
         <dep.avatica.version>1.30.0</dep.avatica.version>
         <dep.avro.version>1.12.2</dep.avro.version>
@@ -217,8 +217,6 @@
         <dep.takari.version>2.4.0</dep.takari.version>
         <dep.tcnative.version>2.0.87.Final</dep.tcnative.version>
         <dep.testng.version>7.8.0</dep.testng.version>
-        <!-- TODO: remove once updated in airbase -->
-        <dep.units.version>1.16</dep.units.version>
         <dep.zookeeper.version>3.10.0</dep.zookeeper.version>
         <dep.zstd-jni.version>1.6.0-3</dep.zstd-jni.version>
         <extraJavaVectorArgs>--add-modules=jdk.incubator.vector</extraJavaVectorArgs>
