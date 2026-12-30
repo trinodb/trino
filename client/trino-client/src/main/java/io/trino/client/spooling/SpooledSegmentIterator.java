@@ -26,6 +26,7 @@ import java.util.List;
 import java.util.NoSuchElementException;
 
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
 import static java.util.Objects.requireNonNull;
 
@@ -50,32 +51,37 @@ class SpooledSegmentIterator
         this.rowsCount = spooledSegment.getRowsCount();
         this.loader = requireNonNull(loader, "loader is null");
         this.decoder = requireNonNull(decoder, "decoder is null");
-
-        closer.register(() -> loader.acknowledge(segment)); // acknowledge segment when closed
+        // Register acknowledgement first so Closer (LIFO) closes the decoder and stream before acknowledging.
+        // Failed segments are acknowledged too so storage can reclaim them immediately instead of waiting for TTL.
+        closer.register(() -> loader.acknowledge(segment));
     }
 
     public void load()
     {
         checkState(!closed, "Iterator is already closed");
         checkState(!loaded, "Iterator is already loaded");
-
         checkState(iterator == null, "Iterator should be unloaded");
+
         try {
-            InputStream stream = closer.register(loader.load(segment)); // close stream when exhausted
+            InputStream stream = closer.register(loader.load(segment));
             iterator = closer.register(decoder.decode(stream, segment.getMetadata()));
             // A segment that declares no rows has no last row to make this check with
             verify(rowsCount > 0 || !iterator.hasNext(), "Segment has more rows than the %s declared", rowsCount);
             loaded = true;
         }
-        catch (IOException e) {
+        catch (Throwable t) {
             try {
                 closer.close();
             }
-            catch (IOException closeException) {
-                e.addSuppressed(closeException);
+            catch (Throwable closeException) {
+                t.addSuppressed(closeException);
             }
             closed = true;
-            throw new UncheckedIOException(e);
+            if (t instanceof IOException) {
+                throw new UncheckedIOException((IOException) t);
+            }
+            throwIfUnchecked(t);
+            throw new RuntimeException(t);
         }
     }
 
@@ -116,10 +122,17 @@ class SpooledSegmentIterator
             }
             return rows;
         }
-        catch (Exception e) {
+        catch (Throwable t) {
             // Cleanup if decoding has failed
-            unload();
-            throw e;
+            if (!closed) {
+                try {
+                    unload();
+                }
+                catch (Throwable closeException) {
+                    t.addSuppressed(closeException);
+                }
+            }
+            throw t;
         }
     }
 

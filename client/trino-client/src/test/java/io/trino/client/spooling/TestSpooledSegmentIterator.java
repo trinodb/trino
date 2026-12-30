@@ -13,6 +13,8 @@
  */
 package io.trino.client.spooling;
 
+import com.google.common.base.VerifyException;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.client.CloseableIterator;
 import io.trino.client.QueryDataDecoder;
@@ -22,8 +24,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.net.URI;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.base.Throwables.throwIfInstanceOf;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static io.trino.client.spooling.DataAttribute.ROWS_COUNT;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -51,7 +57,7 @@ class TestSpooledSegmentIterator
                 .hasCause(decodeFailure);
 
         assertThat(stream.closed).isTrue();
-        assertThat(loader.acknowledgedSegment).isEqualTo(SEGMENT);
+        assertThat(loader.acknowledgedSegments).containsExactly(SEGMENT);
 
         assertThatThrownBy(iterator::load)
                 .isInstanceOf(IllegalStateException.class)
@@ -73,9 +79,111 @@ class TestSpooledSegmentIterator
                 .cause()
                 .isSameAs(decodeFailure)
                 .satisfies(cause -> assertThat(cause.getSuppressed()).contains(closeFailure));
+        assertThat(loader.acknowledgedSegments).containsExactly(SEGMENT);
     }
 
-    private static QueryDataDecoder failingDecoder(IOException failure)
+    @Test
+    void testAcknowledgesSegmentWhenLoadFails()
+            throws IOException
+    {
+        IOException loadFailure = new IOException("503 Service Unavailable");
+        RecordingSegmentLoader loader = new RecordingSegmentLoader(loadFailure);
+
+        SpooledSegmentIterator iterator = new SpooledSegmentIterator(SEGMENT, loader, unexpectedDecoder());
+
+        assertThatThrownBy(iterator::load)
+                .isInstanceOf(UncheckedIOException.class)
+                .hasCause(loadFailure);
+        // With the failure, and not only once the iterator is closed
+        assertThat(loader.acknowledgedSegments).containsExactly(SEGMENT);
+
+        iterator.close();
+        assertThat(loader.acknowledgedSegments).containsExactly(SEGMENT);
+    }
+
+    @Test
+    void testClosesStreamWhenDecoderThrowsUnchecked()
+    {
+        // Not only exceptions: a segment is released whatever stops its decoding
+        for (Throwable decodeFailure : ImmutableList.of(new VerifyException("malformed payload"), new AssertionError("decoder bug"))) {
+            TrackingInputStream stream = new TrackingInputStream();
+            RecordingSegmentLoader loader = new RecordingSegmentLoader(stream);
+
+            SpooledSegmentIterator iterator = new SpooledSegmentIterator(SEGMENT, loader, failingDecoder(decodeFailure));
+
+            assertThatThrownBy(iterator::load)
+                    .isSameAs(decodeFailure);
+
+            assertThat(stream.closed).isTrue();
+            assertThat(loader.acknowledgedSegments).containsExactly(SEGMENT);
+        }
+    }
+
+    @Test
+    void testClosesStreamAndAcknowledgesWhenIterationThrows()
+    {
+        for (Throwable iterationFailure : ImmutableList.of(new UncheckedIOException(new IOException("mid-segment failure")), new AssertionError("decoder bug"))) {
+            TrackingInputStream stream = new TrackingInputStream();
+            RecordingSegmentLoader loader = new RecordingSegmentLoader(stream);
+
+            QueryDataDecoder decoder = new QueryDataDecoder()
+            {
+                @Override
+                public CloseableIterator<List<Object>> decode(InputStream input, DataAttributes segmentAttributes)
+                {
+                    return new CloseableIterator<>()
+                    {
+                        @Override
+                        public boolean hasNext()
+                        {
+                            return true;
+                        }
+
+                        @Override
+                        public List<Object> next()
+                        {
+                            throwIfUnchecked(iterationFailure);
+                            throw new AssertionError();
+                        }
+
+                        @Override
+                        public void close() {}
+                    };
+                }
+
+                @Override
+                public String encoding()
+                {
+                    return "failing-iteration";
+                }
+            };
+
+            SpooledSegmentIterator iterator = new SpooledSegmentIterator(SEGMENT, loader, decoder);
+            assertThatThrownBy(iterator::next)
+                    .isSameAs(iterationFailure);
+
+            assertThat(stream.closed).isTrue();
+            assertThat(loader.acknowledgedSegments).containsExactly(SEGMENT);
+        }
+    }
+
+    @Test
+    void testAcknowledgesUnreadSegmentOnExplicitCloseWithoutLoading()
+            throws IOException
+    {
+        TrackingInputStream stream = new TrackingInputStream();
+        RecordingSegmentLoader loader = new RecordingSegmentLoader(stream);
+
+        try (SpooledSegmentIterator iterator = new SpooledSegmentIterator(SEGMENT, loader, unexpectedDecoder())) {
+            assertThat(loader.acknowledgedSegments).isEmpty();
+        }
+
+        assertThat(loader.loadCalls.get()).isZero();
+        assertThat(stream.closed).isFalse();
+        assertThat(loader.acknowledgedSegments).containsExactly(SEGMENT);
+    }
+
+    private static QueryDataDecoder failingDecoder(Throwable failure)
     {
         return new QueryDataDecoder()
         {
@@ -83,7 +191,9 @@ class TestSpooledSegmentIterator
             public CloseableIterator<List<Object>> decode(InputStream input, DataAttributes segmentAttributes)
                     throws IOException
             {
-                throw failure;
+                throwIfInstanceOf(failure, IOException.class);
+                throwIfUnchecked(failure);
+                throw new AssertionError(failure);
             }
 
             @Override
@@ -94,27 +204,59 @@ class TestSpooledSegmentIterator
         };
     }
 
+    private static QueryDataDecoder unexpectedDecoder()
+    {
+        return new QueryDataDecoder()
+        {
+            @Override
+            public CloseableIterator<List<Object>> decode(InputStream input, DataAttributes segmentAttributes)
+            {
+                throw new AssertionError("Decoder should not be invoked");
+            }
+
+            @Override
+            public String encoding()
+            {
+                return "unexpected";
+            }
+        };
+    }
+
     private static class RecordingSegmentLoader
             implements SegmentLoader
     {
         private final InputStream stream;
-        private SpooledSegment acknowledgedSegment;
+        private final IOException loadFailure;
+        private final AtomicInteger loadCalls = new AtomicInteger();
+        private final List<SpooledSegment> acknowledgedSegments = new ArrayList<>();
 
         private RecordingSegmentLoader(InputStream stream)
         {
             this.stream = requireNonNull(stream, "stream is null");
+            this.loadFailure = null;
+        }
+
+        private RecordingSegmentLoader(IOException loadFailure)
+        {
+            this.stream = null;
+            this.loadFailure = requireNonNull(loadFailure, "loadFailure is null");
         }
 
         @Override
         public InputStream load(SpooledSegment segment)
+                throws IOException
         {
+            loadCalls.incrementAndGet();
+            if (loadFailure != null) {
+                throw loadFailure;
+            }
             return stream;
         }
 
         @Override
         public void acknowledge(SpooledSegment segment)
         {
-            this.acknowledgedSegment = requireNonNull(segment, "segment is null");
+            acknowledgedSegments.add(requireNonNull(segment, "segment is null"));
         }
 
         @Override
