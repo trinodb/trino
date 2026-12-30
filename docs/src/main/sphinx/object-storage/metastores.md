@@ -207,6 +207,9 @@ properties:
     metastore is set to "hive". When this configuration property is left empty,
     the default catalog of the Hive metastore will be accessed.
   -
+* - `hive.metastore.thrift.write-statistics-threads`
+  - Number of threads used to write statistics to the metastore in parallel.
+  - `20`
 :::
 
 (iceberg-hive-catalog)=
