@@ -13,9 +13,8 @@
  */
 package io.trino.parquet;
 
-import io.trino.spi.type.Type;
-
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Objects.requireNonNull;
 
 public class VariantField
@@ -24,9 +23,9 @@ public class VariantField
     private final PrimitiveField metadata;
     private final VariantValueField value;
 
-    public VariantField(Type type, int repetitionLevel, int definitionLevel, boolean required, PrimitiveField metadata, VariantValueField value)
+    public VariantField(int repetitionLevel, int definitionLevel, boolean required, PrimitiveField metadata, VariantValueField value)
     {
-        super(type, repetitionLevel, definitionLevel, required);
+        super(VARIANT, repetitionLevel, definitionLevel, required);
         this.metadata = requireNonNull(metadata, "metadata is null");
         this.value = requireNonNull(value, "value is null");
     }

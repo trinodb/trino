@@ -42,7 +42,6 @@ import java.util.Optional;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.parquet.ParquetVariantUtils.constructVariantField;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
-import static io.trino.spi.type.StandardTypes.JSON;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.String.format;
 import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
@@ -290,8 +289,8 @@ public final class ParquetTypeUtils
         boolean required = columnIO.getType().getRepetition() != OPTIONAL;
         int repetitionLevel = columnIO.getRepetitionLevel();
         int definitionLevel = columnIO.getDefinitionLevel();
-        if (isVariantType(type, columnIO)) {
-            return Optional.of(constructVariantField(dataSourceId, type, columnIO));
+        if (type == VARIANT) {
+            return Optional.of(constructVariantField(dataSourceId, columnIO));
         }
         if (type instanceof RowType rowType) {
             GroupColumnIO groupColumnIO = (GroupColumnIO) columnIO;
@@ -357,11 +356,5 @@ public final class ParquetTypeUtils
             throw new TrinoException(NOT_SUPPORTED, format("Unsupported Trino column type (%s) for Parquet column (%s)", type, primitiveColumnIO.getColumnDescriptor()));
         }
         return Optional.of(new PrimitiveField(type, required, primitiveColumnIO.getColumnDescriptor(), primitiveColumnIO.getId()));
-    }
-
-    private static boolean isVariantType(Type type, ColumnIO columnIO)
-    {
-        // JSON is also stored as text in a primitive column
-        return type == VARIANT || (type.getBaseName().equals(JSON) && columnIO instanceof GroupColumnIO);
     }
 }

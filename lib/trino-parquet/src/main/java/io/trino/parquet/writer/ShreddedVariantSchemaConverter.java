@@ -37,7 +37,6 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetVariantUtils.constructVariantField;
-import static io.trino.spi.type.VariantType.VARIANT;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.TimeUnit.MICROS;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.timeType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.uuidType;
@@ -86,7 +85,7 @@ public final class ShreddedVariantSchemaConverter
         VariantShreddingSchema schema;
         try {
             ColumnIO columnIO = getColumnIO(messageType, messageType).getChild(0);
-            schema = constructVariantField(new ParquetDataSourceId("variant"), VARIANT, columnIO).getValue().schema();
+            schema = constructVariantField(new ParquetDataSourceId("variant"), columnIO).getValue().schema();
         }
         catch (ParquetCorruptionException e) {
             throw new IllegalArgumentException("Invalid shredded variant: " + variant, e);

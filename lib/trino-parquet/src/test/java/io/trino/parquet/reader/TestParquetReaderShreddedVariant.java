@@ -74,7 +74,6 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -83,7 +82,6 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.Set;
-import java.util.UUID;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.ObjIntConsumer;
@@ -120,14 +118,9 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.RowType.rowType;
-import static io.trino.spi.type.TimeType.TIME_MICROS;
-import static io.trino.spi.type.TimestampType.TIMESTAMP_NANOS;
-import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
-import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
-import static io.trino.type.JsonType.JSON;
 import static io.trino.type.VariantOperators.dereference;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.listType;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.mapType;
@@ -753,56 +746,6 @@ class TestParquetReaderShreddedVariant
         };
     }
 
-    @Test
-    void testReadAsJson()
-            throws IOException
-    {
-        VariantShreddingSchema schema = objectSchema(ImmutableMap.of("a", new PrimitiveSchema(INTEGER, true), "b", new PrimitiveSchema(VARCHAR, true)));
-        List<Variant> values = Arrays.asList(
-                Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofInt(1), utf8Slice("b"), Variant.ofString("x"), utf8Slice("c"), Variant.ofBoolean(true))),
-                null,
-                Variant.NULL_VALUE,
-                Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofString("one"))));
-        List<Object> expected = Arrays.asList("{\"a\":1,\"b\":\"x\",\"c\":true}", null, "null", "{\"a\":\"one\"}");
-        assertThat(readColumn(writeFile("v", schema, values), "v", JSON))
-                .containsExactlyElementsOf(expected);
-
-        MessageType arraySchema = Types.buildMessage()
-                .optionalGroup().as(listType())
-                .repeatedGroup()
-                .addField(toParquetType("element", OPTIONAL, schema, new Random(0)))
-                .named("list")
-                .named("a")
-                .named("schema");
-        VariantBlock shredded = shred(values, schema, true);
-        Path arrayFile = writeFile(arraySchema, 1, (group, _) -> {
-            Group array = group.addGroup("a");
-            for (int position = 0; position < shredded.getPositionCount(); position++) {
-                Group element = array.addGroup("list");
-                if (!shredded.isNull(position)) {
-                    writeVariant(element.addGroup("element"), shredded, position);
-                }
-            }
-        });
-        assertThat(readColumn(arrayFile, "a", new ArrayType(JSON)))
-                .containsExactly(expected);
-
-        Map<Type, Variant> unsupportedValues = ImmutableMap.of(
-                TIME_MICROS, Variant.ofTimeMicrosNtz(1),
-                TIMESTAMP_NANOS, Variant.ofTimestampNanosNtz(1),
-                TIMESTAMP_TZ_NANOS, Variant.ofTimestampNanosUtc(1),
-                UUID, Variant.ofUuid(new UUID(1, 2)));
-        for (Map.Entry<Type, Variant> entry : unsupportedValues.entrySet()) {
-            Path file = writeFile(
-                    "v",
-                    objectSchema(ImmutableMap.of("a", new ArraySchema(new PrimitiveSchema(entry.getKey(), true), true))),
-                    ImmutableList.of(Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofArray(ImmutableList.of(entry.getValue()))))));
-            assertThatThrownBy(() -> readColumn(file, "v", JSON))
-                    .isInstanceOf(TrinoException.class)
-                    .hasMessage("Reading a variant with a value of type %s as JSON is not supported", entry.getKey().getDisplayName());
-        }
-    }
-
     /// Column names are not case-sensitive in Trino, but the keys of a variant object are.
     @Test
     void testFieldNamesAreCaseSensitive()
@@ -813,7 +756,7 @@ class TestParquetReaderShreddedVariant
                 utf8Slice("userId"), Variant.ofInt(1),
                 utf8Slice("USERID"), Variant.ofObject(ImmutableMap.of(utf8Slice("Id"), Variant.ofInt(2))),
                 utf8Slice("userid"), Variant.ofInt(3))));
-        assertThat(readColumn(writeFile("Event", schema, values), "event", VARIANT))
+        assertThat(readColumn(writeFile("Event", schema, values), "event"))
                 .containsExactlyElementsOf(values);
 
         // Some writers do not annotate the column as a variant
@@ -823,7 +766,7 @@ class TestParquetReaderShreddedVariant
                 .addFields(annotated.getType("Event").asGroupType().getFields().toArray(org.apache.parquet.schema.Type[]::new))
                 .named("Event")
                 .named("schema");
-        assertThat(readColumn(writeFile(notAnnotated, shred(values, schema, true)), "event", VARIANT))
+        assertThat(readColumn(writeFile(notAnnotated, shred(values, schema, true)), "event"))
                 .containsExactlyElementsOf(values);
     }
 
@@ -868,8 +811,8 @@ class TestParquetReaderShreddedVariant
                 group.addGroup(column).append("metadata", Binary.fromConstantByteArray(Metadata.EMPTY_METADATA.toSlice().getBytes()));
             }
         });
-        assertThat(readColumn(file, "shredded", VARIANT)).containsExactly(Variant.NULL_VALUE);
-        assertThat(readColumn(file, "unshredded", VARIANT)).containsExactly(Variant.NULL_VALUE);
+        assertThat(readColumn(file, "shredded")).containsExactly(Variant.NULL_VALUE);
+        assertThat(readColumn(file, "unshredded")).containsExactly(Variant.NULL_VALUE);
     }
 
     @Test
@@ -883,7 +826,7 @@ class TestParquetReaderShreddedVariant
                 .append("metadata", Binary.fromConstantByteArray(Metadata.EMPTY_METADATA.toSlice().getBytes()))
                 .append("value", Binary.fromConstantByteArray(Variant.ofInt(1).data().getBytes()))
                 .append("typed_value", 1));
-        assertThatThrownBy(() -> readColumn(file, "v", VARIANT))
+        assertThatThrownBy(() -> readColumn(file, "v"))
                 .cause()
                 .isInstanceOf(ParquetCorruptionException.class)
                 .hasMessageStartingWith("Malformed Parquet file. Invalid shredded variant column v: ")
@@ -908,12 +851,12 @@ class TestParquetReaderShreddedVariant
             group.addGroup("unshredded").append("value", Binary.fromConstantByteArray(Variant.ofInt(1).data().getBytes()));
         });
         for (String column : ImmutableList.of("shredded", "unshredded")) {
-            assertThatThrownBy(() -> readColumn(file, column, VARIANT))
+            assertThatThrownBy(() -> readColumn(file, column))
                     .cause()
                     .isInstanceOf(ParquetCorruptionException.class)
                     .hasMessageStartingWith("Malformed Parquet file. Variant column " + column + " has a row without metadata");
         }
-        assertThat(readColumn(file, "missing", VARIANT)).containsExactly((Object) null);
+        assertThat(readColumn(file, "missing")).containsExactly((Variant) null);
     }
 
     @Test
@@ -956,9 +899,9 @@ class TestParquetReaderShreddedVariant
                 unshredded.append("value", Binary.fromConstantByteArray(value.data().getBytes()));
             }
         });
-        assertThat(readColumn(file, "shredded", VARIANT)).containsExactlyElementsOf(values);
-        assertThat(readColumn(file, "unshredded", VARIANT)).containsExactlyElementsOf(values);
-        assertThat(readColumn(file, "valueless", VARIANT))
+        assertThat(readColumn(file, "shredded")).containsExactlyElementsOf(values);
+        assertThat(readColumn(file, "unshredded")).containsExactlyElementsOf(values);
+        assertThat(readColumn(file, "valueless"))
                 .containsExactlyElementsOf(values.stream().map(value -> value == null ? null : Variant.NULL_VALUE).toList());
 
         ParquetDataSource dataSource = dataSource(file, ParquetReaderOptions.defaultOptions());
@@ -1016,16 +959,16 @@ class TestParquetReaderShreddedVariant
         return file;
     }
 
-    private static List<Object> readColumn(Path file, String columnName, Type type)
+    private static List<Variant> readColumn(Path file, String columnName)
             throws IOException
     {
         ParquetDataSource dataSource = dataSource(file, ParquetReaderOptions.defaultOptions());
         ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
-        List<Object> values = new ArrayList<>();
-        try (ParquetReader reader = createParquetReader(dataSource, metadata, ImmutableList.of(type), ImmutableList.of(columnName))) {
+        List<Variant> values = new ArrayList<>();
+        try (ParquetReader reader = createParquetReader(dataSource, metadata, ImmutableList.of(VARIANT), ImmutableList.of(columnName))) {
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 for (int position = 0; position < page.getPositionCount(); position++) {
-                    values.add(type.getObjectValue(page.getBlock(0), position));
+                    values.add(VARIANT.getObjectValue(page.getBlock(0), position));
                 }
             }
         }

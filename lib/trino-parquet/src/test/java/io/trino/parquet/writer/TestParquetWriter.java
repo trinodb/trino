@@ -59,7 +59,6 @@ import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.RunLengthEncodedBlock;
-import io.trino.spi.block.VariantBlockBuilder;
 import io.trino.spi.block.VariantShreddingSchema;
 import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
 import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
@@ -184,7 +183,6 @@ import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.spi.variant.Header.metadataHeader;
 import static io.trino.spi.variant.VariantEncoder.encodeObject;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
-import static io.trino.type.JsonType.JSON;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
@@ -2028,45 +2026,6 @@ public class TestParquetWriter
         return metadata.getSchema().getFields().stream()
                 .map(field -> findShreddingSchema(field.asGroupType()))
                 .toList();
-    }
-
-    @Test
-    public void testVariantMetadataFirstShortStringReadAsJson()
-            throws IOException
-    {
-        // A short string whose length is a multiple of 4 has a value header that also passes the metadata version check,
-        // so reading the fields swapped returns an empty string instead of failing
-        List<Variant> values = ImmutableList.of(Variant.ofString("abcd"), Variant.ofString("abcdefgh"));
-
-        assertThat(writeAndReadColumn(VARIANT_SCHEMA, ImmutableMap.of(), JSON, variantBlock(values)))
-                .containsExactly("\"abcd\"", "\"abcdefgh\"");
-    }
-
-    @Test
-    public void testVariantMetadataFirstReadAsJson()
-            throws IOException
-    {
-        // The reader grows its batches from a single row, so the null is followed by a value in the same batch
-        List<Variant> values = Arrays.asList(
-                Variant.ofObject(ImmutableMap.of(Slices.utf8Slice("key"), Variant.ofString("value"))),
-                null,
-                Variant.ofInt(42),
-                Variant.ofString("hello"));
-
-        assertThat(writeAndReadColumn(VARIANT_SCHEMA, ImmutableMap.of(), JSON, variantBlock(values)))
-                .containsExactly("{\"key\":\"value\"}", null, "42", "\"hello\"");
-    }
-
-    @Test
-    public void testMalformedVariantReadAsJson()
-    {
-        // an array whose two elements share one value
-        VariantBlockBuilder blockBuilder = (VariantBlockBuilder) VARIANT.createBlockBuilder(null, 1);
-        blockBuilder.writeEntry(Slices.wrappedBuffer(new byte[] {1, 0, 0}), Slices.wrappedBuffer(new byte[] {3, 2, 0, 0, 1, 0}));
-
-        assertThatThrownBy(() -> writeAndReadColumn(VARIANT_SCHEMA, ImmutableMap.of(), JSON, blockBuilder.build()))
-                .hasCauseInstanceOf(ParquetCorruptionException.class)
-                .hasRootCauseMessage("Malformed variant: array element 0 has offsets 0 to 0, values size 1");
     }
 
     @Test

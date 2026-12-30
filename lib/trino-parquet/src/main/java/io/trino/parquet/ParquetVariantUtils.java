@@ -75,7 +75,6 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.spi.type.VariantType.VARIANT;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
@@ -95,14 +94,13 @@ public final class ParquetVariantUtils
 
     private ParquetVariantUtils() {}
 
-    public static VariantField constructVariantField(ParquetDataSourceId dataSourceId, Type type, ColumnIO columnIO)
+    public static VariantField constructVariantField(ParquetDataSourceId dataSourceId, ColumnIO columnIO)
             throws ParquetCorruptionException
     {
         GroupColumnIO variant = toGroup(dataSourceId, columnIO);
         Optional<PrimitiveField> metadata = constructBinaryField(dataSourceId, variant, METADATA);
         validateParquet(metadata.isPresent(), dataSourceId, "Variant column %s does not have a metadata column", columnName(variant));
         return new VariantField(
-                type,
                 variant.getRepetitionLevel(),
                 variant.getDefinitionLevel(),
                 variant.getType().getRepetition() != OPTIONAL,
@@ -115,7 +113,7 @@ public final class ParquetVariantUtils
     {
         MessageType schema = new MessageType("schema", variant);
         try {
-            return Optional.of(constructVariantField(dataSourceId, VARIANT, getColumnIO(schema, schema).getChild(0)).getValue());
+            return Optional.of(constructVariantField(dataSourceId, getColumnIO(schema, schema).getChild(0)).getValue());
         }
         catch (ParquetCorruptionException _) {
             return Optional.empty();

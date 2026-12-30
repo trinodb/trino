@@ -22,7 +22,6 @@ import com.google.common.collect.ListMultimap;
 import com.google.errorprone.annotations.CheckReturnValue;
 import com.google.errorprone.annotations.FormatMethod;
 import io.airlift.log.Logger;
-import io.airlift.slice.Slice;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.ChunkKey;
 import io.trino.parquet.Column;
@@ -77,7 +76,6 @@ import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
-import io.trino.spi.type.Type;
 import io.trino.spi.variant.Variant;
 import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
@@ -93,7 +91,6 @@ import org.joda.time.DateTimeZone;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.time.ZoneId;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -113,7 +110,6 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.parquet.ParquetWriteValidation.StatisticsValidation.createStatisticsValidationBuilder;
@@ -128,7 +124,6 @@ import static io.trino.parquet.reader.VariantColumnReader.containsLevel;
 import static io.trino.parquet.reader.VariantColumnReader.countPositions;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
-import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
@@ -167,7 +162,6 @@ public class ParquetReader
     private final List<PresenceField> presenceFields;
     private final List<PhysicalColumn> physicalColumns;
     private final ParquetDataSource dataSource;
-    private final ZoneId zoneId;
     private final ColumnReaderFactory columnReaderFactory;
     private final AggregatedMemoryContext memoryContext;
 
@@ -281,7 +275,6 @@ public class ParquetReader
         this.presenceFields = getPresenceFields(rootFields, primitiveFieldIds);
         this.rowGroups = requireNonNull(rowGroups, "rowGroups is null");
         this.dataSource = requireNonNull(dataSource, "dataSource is null");
-        this.zoneId = requireNonNull(timeZone, "timeZone is null").toTimeZone().toZoneId();
         this.columnReaderFactory = new ColumnReaderFactory(timeZone, options);
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
         this.currentRowGroupMemoryContext = memoryContext.newAggregatedMemoryContext();
@@ -1557,39 +1550,6 @@ public class ParquetReader
                 block);
     }
 
-    private ColumnChunk readVariantAsJson(VariantField field)
-            throws IOException
-    {
-        // The field renders the variant to JSON text, so the column is the JSON type; build its
-        // block through that type rather than VARCHAR, since JSON is backed by its own block.
-        Type jsonType = field.getType();
-        ColumnChunk variantChunk = readVariant(field);
-        VariantBlock variantBlock = (VariantBlock) variantChunk.getBlock();
-        // For a shredded variant, these are the reconstructed binary values
-        Block metadataBlock = variantBlock.getMetadata();
-        Block valueBlock = variantBlock.getValues();
-
-        int positionCount = variantBlock.getPositionCount();
-        BlockBuilder jsonBlock = jsonType.createBlockBuilder(null, max(1, positionCount));
-        for (int position = 0; position < positionCount; position++) {
-            if (variantBlock.isNull(position)) {
-                jsonBlock.appendNull();
-                continue;
-            }
-            Slice metadata = VARBINARY.getSlice(metadataBlock, position);
-            Slice value = VARBINARY.getSlice(valueBlock, position);
-            String json;
-            try {
-                json = new io.trino.parquet.spark.Variant(value.getBytes(), metadata.getBytes()).toJson(zoneId);
-            }
-            catch (IllegalArgumentException e) {
-                throw new ParquetCorruptionException(e, dataSource.getId(), "Malformed variant at position %s", position);
-            }
-            jsonType.writeSlice(jsonBlock, utf8Slice(json));
-        }
-        return new ColumnChunk(jsonBlock.build(), variantChunk.getDefinitionLevels(), variantChunk.getRepetitionLevels());
-    }
-
     private ColumnChunk readArray(GroupField field)
             throws IOException
     {
@@ -2013,13 +1973,7 @@ public class ParquetReader
     {
         ColumnChunk columnChunk;
         if (field instanceof VariantField variantField) {
-            if (variantField.getType() == VARIANT) {
-                // Directly read VARIANT as a single block
-                columnChunk = readVariant(variantField);
-            }
-            else {
-                columnChunk = readVariantAsJson(variantField);
-            }
+            columnChunk = readVariant(variantField);
         }
         else if (field.getType() instanceof RowType) {
             columnChunk = readStruct((GroupField) field);
