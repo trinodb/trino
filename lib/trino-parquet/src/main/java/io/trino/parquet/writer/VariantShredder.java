@@ -511,9 +511,22 @@ final class VariantShredder
     private final class ObjectShredder
             extends ValueShredder
     {
+        // Every object in the schema has its own array of indexes, so metadata with very many names does not get one
+        private static final int MAX_CACHED_DICTIONARY_SIZE = 4096;
+        // Every row can have its own metadata, so an array is only created after one field for this many names
+        private static final int NAMES_PER_FIELD = 8;
+        // An index of -1 means that the field does not have a column
+        private static final int UNKNOWN = -2;
+
         private final ObjectSchema schema;
         private final List<ValueShredder> fields;
         private long[] objectIsPresent;
+
+        @Nullable
+        private Metadata lastMetadata;
+        private long lastMetadataFieldCount;
+        @Nullable
+        private int[] fieldIndexes;
 
         private int[] residualIds = new int[0];
         private int[] residualOffsets = new int[0];
@@ -544,6 +557,7 @@ final class VariantShredder
                 residualOffsets = new int[object.count()];
                 residualLengths = new int[object.count()];
             }
+            int[] fieldIndexes = fieldIndexes(metadata, object.count());
             Slice lastResidualName = null;
             int residualCount = 0;
             int maxResidualId = 0;
@@ -551,12 +565,19 @@ final class VariantShredder
             for (int i = 0; i < object.count(); i++) {
                 int fieldId = object.fieldId(i);
                 int valueOffset = object.valueOffset(i);
-                Slice name = fieldNames.getName(metadata, fieldId);
-                int fieldIndex = schema.fieldIndex(name);
+                int fieldIndex = fieldIndexes == null ? UNKNOWN : fieldIndexes[fieldId];
+                if (fieldIndex == UNKNOWN) {
+                    fieldIndex = schema.fieldIndex(fieldNames.getName(metadata, fieldId));
+                    if (fieldIndexes != null) {
+                        fieldIndexes[fieldId] = fieldIndex;
+                    }
+                }
                 if (fieldIndex >= 0) {
                     fields.get(fieldIndex).append(position, metadata, data, valueOffset);
                     continue;
                 }
+                // Not read again if it was needed to find the index
+                Slice name = fieldNames.getName(metadata, fieldId);
                 if (name.equals(lastResidualName)) {
                     // The fields are sorted by name, so a repeated field follows the first one. Its id can be different, because
                     // metadata from other writers can have a name twice.
@@ -582,6 +603,25 @@ final class VariantShredder
                 appendUntyped(position, residualObject, 0, residualLength);
             }
             return true;
+        }
+
+        /// Returns the index in the schema for every field id of the metadata, or null if the indexes are not remembered. The caller
+        /// replaces the unknown ones when it finds them.
+        @Nullable
+        private int[] fieldIndexes(Metadata metadata, int fieldCount)
+        {
+            if (metadata != lastMetadata) {
+                lastMetadata = metadata;
+                lastMetadataFieldCount = 0;
+                fieldIndexes = null;
+            }
+            int dictionarySize = metadata.dictionarySize();
+            if (fieldIndexes == null && dictionarySize <= MAX_CACHED_DICTIONARY_SIZE && lastMetadataFieldCount * NAMES_PER_FIELD >= dictionarySize) {
+                fieldIndexes = new int[dictionarySize];
+                Arrays.fill(fieldIndexes, UNKNOWN);
+            }
+            lastMetadataFieldCount += fieldCount;
+            return fieldIndexes;
         }
 
         @Override

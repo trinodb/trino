@@ -24,8 +24,8 @@ import static java.lang.Math.max;
 /// Keeps the field names of the last metadata by field id, because reading and hashing a name is slow, and rows that follow
 /// each other often have the same metadata.
 ///
-/// All objects of a variant must share one cache. The metadata of a row with many different keys can have many more names
-/// than each of its objects, so a cache for every object can take far more memory than the row.
+/// All objects of a variant must share one cache, because it has no size limit. The metadata of a row with many different keys
+/// can have many more names than each of its objects, so a cache for every object can take far more memory than the row.
 final class FieldNameCache
 {
     @Nullable
