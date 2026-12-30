@@ -148,8 +148,7 @@ public class CheckpointWriter
     public class CheckpointFileWriter
             implements Closeable
     {
-        private final MetadataEntry metadataEntry;
-        private final ProtocolEntry protocolEntry;
+        private final Map<String, Type> physicalColumnTypes;
         private final boolean writeStatsAsJson;
         private final boolean writeStatsAsStruct;
         private final RowType txnEntryType;
@@ -168,9 +167,6 @@ public class CheckpointWriter
         private CheckpointFileWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, Optional<MetadataAndProtocolEntry> lastCheckpoint, TrinoOutputFile outputFile)
                 throws IOException
         {
-            this.metadataEntry = requireNonNull(metadataEntry, "metadataEntry is null");
-            this.protocolEntry = requireNonNull(protocolEntry, "protocolEntry is null");
-
             Map<String, String> configuration = metadataEntry.getConfiguration();
             this.writeStatsAsJson = Boolean.parseBoolean(configuration.getOrDefault(DELTA_CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY, "true"));
             // The default value is false in https://github.com/delta-io/delta/blob/master/PROTOCOL.md#checkpoint-format, but Databricks defaults to true
@@ -202,7 +198,10 @@ public class CheckpointWriter
                     addEntryType,
                     removeEntryType);
 
-            this.partitionColumns = extractPartitionColumns(metadataEntry, protocolEntry, typeManager);
+            List<DeltaLakeColumnMetadata> schema = extractSchema(metadataEntry, protocolEntry, typeManager);
+            this.physicalColumnTypes = schema.stream()
+                    .collect(toImmutableMap(DeltaLakeColumnMetadata::physicalName, DeltaLakeColumnMetadata::physicalColumnType));
+            this.partitionColumns = extractPartitionColumns(schema, metadataEntry.getOriginalPartitionColumns());
             this.partitionValuesParsedFieldTypes = partitionColumns.stream()
                     .map(column -> RowType.field(column.basePhysicalColumnName(), column.type()))
                     .collect(toImmutableList());
@@ -253,8 +252,7 @@ public class CheckpointWriter
                     pageBuilder,
                     addEntryType,
                     addFileEntry,
-                    metadataEntry,
-                    protocolEntry,
+                    physicalColumnTypes,
                     partitionColumns,
                     partitionValuesParsedFieldTypes,
                     statisticsFieldNames,
@@ -404,8 +402,7 @@ public class CheckpointWriter
             PageBuilder pageBuilder,
             RowType entryType,
             AddFileEntry addFileEntry,
-            MetadataEntry metadataEntry,
-            ProtocolEntry protocolEntry,
+            Map<String, Type> physicalColumnTypes,
             List<DeltaLakeColumnHandle> partitionColumns,
             List<RowType.Field> partitionValuesParsedFieldTypes,
             Map<String, Map<String, String>> statisticsFieldNames,
@@ -432,7 +429,7 @@ public class CheckpointWriter
             fieldId++;
 
             if (writeStatsAsJson) {
-                writeJsonStats(fieldBuilders.get(fieldId), entryType, addFileEntry, metadataEntry, protocolEntry, fieldId);
+                writeJsonStats(fieldBuilders.get(fieldId), entryType, addFileEntry, physicalColumnTypes, fieldId);
                 fieldId++;
             }
 
@@ -455,14 +452,13 @@ public class CheckpointWriter
         appendNullOtherBlocks(pageBuilder, ADD_BLOCK_CHANNEL);
     }
 
-    private void writeJsonStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, MetadataEntry metadataEntry, ProtocolEntry protocolEntry, int fieldId)
+    private void writeJsonStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, Map<String, Type> physicalColumnTypes, int fieldId)
     {
         String statsJson = null;
         if (addFileEntry.getStats().isPresent()) {
             DeltaLakeFileStatistics statistics = addFileEntry.getStats().get();
             if (statistics instanceof DeltaLakeParquetFileStatistics parquetFileStatistics) {
-                Map<String, Type> columnTypeMapping = getColumnTypeMapping(metadataEntry, protocolEntry);
-                DeltaLakeJsonFileStatistics jsonFileStatistics = convertParquetToJsonStatistics(columnTypeMapping, parquetFileStatistics);
+                DeltaLakeJsonFileStatistics jsonFileStatistics = convertParquetToJsonStatistics(physicalColumnTypes, parquetFileStatistics);
                 statsJson = getStatsString(jsonFileStatistics).orElse(null);
             }
             else {
@@ -470,12 +466,6 @@ public class CheckpointWriter
             }
         }
         writeString(entryBlockBuilder, entryType, fieldId, "stats", statsJson);
-    }
-
-    private Map<String, Type> getColumnTypeMapping(MetadataEntry deltaMetadata, ProtocolEntry protocolEntry)
-    {
-        return extractSchema(deltaMetadata, protocolEntry, typeManager).stream()
-                .collect(toImmutableMap(DeltaLakeColumnMetadata::physicalName, DeltaLakeColumnMetadata::physicalColumnType));
     }
 
     private Optional<String> getStatsString(DeltaLakeJsonFileStatistics parsedStats)
