@@ -35,16 +35,21 @@ import io.trino.spi.spool.SpoolingManagerContext;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.inject.multibindings.MapBinder.newMapBinder;
 import static io.airlift.bootstrap.ClosingBinder.closingBinder;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.configuration.ConfigBinder.configBinder;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 public class FileSystemSpoolingModule
         extends AbstractConfigurationAwareModule
@@ -83,8 +88,17 @@ public class FileSystemSpoolingModule
             binder.bind(ScheduledExecutorService.class)
                     .annotatedWith(ForSegmentPruner.class)
                     .toInstance(Executors.newScheduledThreadPool(1, threadsNamed("segment-pruner-%d")));
+            binder.bind(ExecutorService.class)
+                    .annotatedWith(ForSegmentPrunerListing.class)
+                    .toInstance(newDaemonExecutor(config.getPruningThreads(), "segment-pruner-list-%d"));
+            binder.bind(ExecutorService.class)
+                    .annotatedWith(ForSegmentPrunerDelete.class)
+                    .toInstance(newDaemonExecutor(config.getPruningThreads(), "segment-pruner-delete-%d"));
 
-            closingBinder(binder).registerExecutor(Key.get(ScheduledExecutorService.class, ForSegmentPruner.class));
+            var closing = closingBinder(binder);
+            closing.registerExecutor(Key.get(ScheduledExecutorService.class, ForSegmentPruner.class));
+            closing.registerExecutor(Key.get(ExecutorService.class, ForSegmentPrunerListing.class));
+            closing.registerExecutor(Key.get(ExecutorService.class, ForSegmentPrunerDelete.class));
         }
 
         switch (config.getLayout()) {
@@ -107,6 +121,19 @@ public class FileSystemSpoolingModule
                 .orElseThrow(() -> new IllegalArgumentException("No factory for location: " + location));
 
         return new TracingFileSystemFactory(context.getTracer(), new SwitchingFileSystemFactory(loader));
+    }
+
+    static ExecutorService newDaemonExecutor(int threads, String nameFormat)
+    {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                threads,
+                threads,
+                60,
+                SECONDS,
+                new LinkedBlockingQueue<>(),
+                daemonThreadsNamed(nameFormat));
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     private static void checkDirectAccessTtl(FileSystemSpoolingConfig spoolingConfig, S3FileSystemConfig s3Config)

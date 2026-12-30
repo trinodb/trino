@@ -32,8 +32,16 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.atomic.AtomicBoolean;
 
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
@@ -44,23 +52,37 @@ public class FileSystemSegmentPruner
     private final TrinoFileSystem fileSystem;
     private final FileSystemLayout layout;
     private final ScheduledExecutorService executor;
+    private final ExecutorService listingExecutor;
+    private final ExecutorService deleteExecutor;
+    private final Semaphore inFlightDeleteBatches;
     private final boolean enabled;
     private final Duration interval;
     private final Location rootLocation;
     private final long batchSize;
-    private boolean closed;
+    private final int pruningThreads;
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     @Inject
-    public FileSystemSegmentPruner(FileSystemSpoolingConfig config, TrinoFileSystemFactory fileSystemFactory, FileSystemLayout layout, @ForSegmentPruner ScheduledExecutorService executor)
+    public FileSystemSegmentPruner(
+            FileSystemSpoolingConfig config,
+            TrinoFileSystemFactory fileSystemFactory,
+            FileSystemLayout layout,
+            @ForSegmentPruner ScheduledExecutorService executor,
+            @ForSegmentPrunerListing ExecutorService listingExecutor,
+            @ForSegmentPrunerDelete ExecutorService deleteExecutor)
     {
         this.fileSystem = requireNonNull(fileSystemFactory, "fileSystemFactory is null")
                 .create(ConnectorIdentity.ofUser("ignored"));
         this.layout = requireNonNull(layout, "layout is null");
         this.executor = requireNonNull(executor, "executor is null");
+        this.listingExecutor = requireNonNull(listingExecutor, "listingExecutor is null");
+        this.deleteExecutor = requireNonNull(deleteExecutor, "deleteExecutor is null");
         this.enabled = config.isPruningEnabled();
         this.interval = config.getPruningInterval();
         this.batchSize = config.getPruningBatchSize();
+        this.pruningThreads = config.getPruningThreads();
         this.rootLocation = Location.of(config.getLocation());
+        this.inFlightDeleteBatches = new Semaphore(pruningThreads * 2);
     }
 
     @PostConstruct
@@ -70,47 +92,82 @@ public class FileSystemSegmentPruner
             return;
         }
 
-        log.info("Started expired segment pruning with interval %s and batch size %d", interval, batchSize);
+        log.info("Started expired segment pruning with interval %s, batch size %d, and %d threads", interval, batchSize, pruningThreads);
         executor.scheduleAtFixedRate(this::prune, 0, interval.toMillis(), MILLISECONDS);
     }
 
     @PreDestroy
     public void shutdown()
     {
-        if (!closed) {
-            closed = true;
+        if (closed.compareAndSet(false, true)) {
             executor.shutdownNow();
+            cancelPendingTasks(listingExecutor.shutdownNow());
+            cancelPendingTasks(deleteExecutor.shutdownNow());
+        }
+    }
+
+    private static void cancelPendingTasks(List<Runnable> pendingTasks)
+    {
+        for (Runnable task : pendingTasks) {
+            if (task instanceof Future<?> future) {
+                future.cancel(false);
+            }
         }
     }
 
     private void prune()
     {
-        pruneExpiredBefore(Instant.now().truncatedTo(ChronoUnit.SECONDS));
+        try {
+            pruneExpiredBefore(Instant.now().truncatedTo(ChronoUnit.SECONDS));
+        }
+        catch (RuntimeException e) {
+            log.error(e, "Failed to prune expired segments");
+        }
     }
 
     @VisibleForTesting
     long pruneExpiredBefore(Instant expiredBefore)
     {
-        if (closed) {
+        if (closed.get()) {
             return 0;
         }
 
+        List<Location> searchPaths = layout.searchPaths(rootLocation);
+        List<Future<Long>> partitionFutures = new ArrayList<>(searchPaths.size());
+        for (Location location : searchPaths) {
+            if (closed.get()) {
+                break;
+            }
+            try {
+                partitionFutures.add(listingExecutor.submit(() -> {
+                    log.debug("Pruning location: %s", location);
+                    return doPrune(expiredBefore, location);
+                }));
+            }
+            catch (RejectedExecutionException e) {
+                if (!closed.get()) {
+                    log.warn(e, "Failed to schedule pruning for location %s", location);
+                }
+                break;
+            }
+        }
+
         long pruned = 0;
-        for (Location location : layout.searchPaths(rootLocation)) {
-            log.debug("Pruning location: %s", location);
-            pruned += doPrune(expiredBefore, location);
+        for (Future<Long> future : partitionFutures) {
+            pruned += awaitFuture(future);
         }
         return pruned;
     }
 
     private long doPrune(Instant expiredBefore, Location location)
     {
-        long pruned = 0;
+        List<Future<Long>> deleteFutures = new ArrayList<>();
+        int initialCapacity = (int) min(batchSize, 1024);
 
         try {
-            List<Location> expiredSegments = new ArrayList<>();
+            List<Location> expiredSegments = new ArrayList<>(initialCapacity);
             OrderDetectingFileIterator iterator = new OrderDetectingFileIterator(fileSystem.listFiles(location));
-            while (iterator.hasNext()) {
+            while (!closed.get() && iterator.hasNext()) {
                 FileEntry file = iterator.next();
                 Optional<Instant> handle = layout.getExpiration(file.location());
                 // Not a spooled segment
@@ -121,48 +178,115 @@ public class FileSystemSegmentPruner
                 if (handle.get().isBefore(expiredBefore)) {
                     expiredSegments.add(file.location());
                     if (expiredSegments.size() >= batchSize) {
-                        pruned += expiredSegments.size();
-                        pruneExpiredSegments(expiredBefore, expiredSegments);
-                        expiredSegments.clear();
+                        Future<Long> deleteFuture = submitDeleteBatch(expiredBefore, expiredSegments);
+                        if (deleteFuture != null) {
+                            deleteFutures.add(deleteFuture);
+                        }
+                        expiredSegments = new ArrayList<>(initialCapacity);
                     }
                 }
                 else if (iterator.isOrdered()) {
                     // First non expired segment was found, no need to check the rest
                     // since no out-of-order entries have been seen so far.
-                    pruneExpiredSegments(expiredBefore, expiredSegments);
-                    return pruned + expiredSegments.size();
+                    break;
                 }
             }
-            pruneExpiredSegments(expiredBefore, expiredSegments);
-            return pruned + expiredSegments.size();
+            if (!expiredSegments.isEmpty() && !closed.get()) {
+                Future<Long> deleteFuture = submitDeleteBatch(expiredBefore, expiredSegments);
+                if (deleteFuture != null) {
+                    deleteFutures.add(deleteFuture);
+                }
+            }
         }
         catch (IOException e) {
-            log.error(e, "Failed to prune segments");
-            return pruned;
+            log.error(e, "Failed to prune segments in location %s", location);
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+
+        long pruned = 0;
+        for (Future<Long> future : deleteFutures) {
+            pruned += awaitFuture(future);
+        }
+        return pruned;
+    }
+
+    private Future<Long> submitDeleteBatch(Instant expiredBefore, List<Location> expiredSegments)
+            throws InterruptedException
+    {
+        if (expiredSegments.isEmpty() || closed.get()) {
+            return null;
+        }
+        inFlightDeleteBatches.acquire();
+        boolean submitted = false;
+        try {
+            Future<Long> future = deleteExecutor.submit(() -> {
+                try {
+                    return pruneExpiredSegments(expiredBefore, expiredSegments);
+                }
+                finally {
+                    inFlightDeleteBatches.release();
+                }
+            });
+            submitted = true;
+            return future;
+        }
+        catch (RejectedExecutionException e) {
+            if (!closed.get()) {
+                log.warn(e, "Failed to schedule deletion of %d expired segments", expiredSegments.size());
+            }
+            return null;
+        }
+        finally {
+            if (!submitted) {
+                inFlightDeleteBatches.release();
+            }
         }
     }
 
-    private void pruneExpiredSegments(Instant expiredBefore, List<Location> expiredSegments)
+    private long pruneExpiredSegments(Instant expiredBefore, List<Location> expiredSegments)
     {
         if (expiredSegments.isEmpty()) {
-            return;
+            return 0;
         }
 
         try {
-            int batchSize = expiredSegments.size();
+            int count = expiredSegments.size();
 
             Instant oldest = layout.getExpiration(expiredSegments.getFirst())
                     .orElseThrow(() -> new IllegalStateException("No expiration time found for " + expiredSegments.getFirst()));
             Instant newest = layout.getExpiration(expiredSegments.getLast())
                     .orElseThrow(() -> new IllegalStateException("No expiration time found for " + expiredSegments.getLast()));
             fileSystem.deleteFiles(expiredSegments);
-            log.info("Pruned %d segments expired before %s [oldest: %s, newest: %s]", batchSize, expiredBefore, oldest, newest);
+            log.info("Pruned %d segments expired before %s [oldest: %s, newest: %s]", count, expiredBefore, oldest, newest);
+            return count;
         }
         catch (IOException e) {
             log.warn(e, "Failed to delete %d expired segments", expiredSegments.size());
+            return 0;
         }
         catch (Exception e) {
             log.error(e, "Unexpected error while pruning expired segments");
+            return 0;
+        }
+    }
+
+    private long awaitFuture(Future<Long> future)
+    {
+        try {
+            return future.get();
+        }
+        catch (CancellationException e) {
+            return 0;
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return 0;
+        }
+        catch (ExecutionException e) {
+            log.error(e.getCause(), "Unexpected error while pruning expired segments");
+            return 0;
         }
     }
 

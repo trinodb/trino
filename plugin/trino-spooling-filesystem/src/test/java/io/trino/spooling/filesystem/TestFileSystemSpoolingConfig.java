@@ -43,7 +43,8 @@ class TestFileSystemSpoolingConfig
                 .setDirectAccessTtl(new Duration(1, TimeUnit.HOURS))
                 .setPruningEnabled(true)
                 .setPruningInterval(new Duration(5, TimeUnit.MINUTES))
-                .setPruningBatchSize(250));
+                .setPruningBatchSize(1000)
+                .setPruningThreads(8));
     }
 
     @Test
@@ -62,6 +63,7 @@ class TestFileSystemSpoolingConfig
                 .put("fs.segment.pruning.enabled", "false")
                 .put("fs.segment.pruning.interval", "12h")
                 .put("fs.segment.pruning.batch-size", "5")
+                .put("fs.segment.pruning.threads", "4")
                 .buildOrThrow();
 
         FileSystemSpoolingConfig expected = new FileSystemSpoolingConfig()
@@ -76,7 +78,8 @@ class TestFileSystemSpoolingConfig
                 .setDirectAccessTtl(new Duration(2, TimeUnit.HOURS))
                 .setPruningEnabled(false)
                 .setPruningInterval(new Duration(12, TimeUnit.HOURS))
-                .setPruningBatchSize(5);
+                .setPruningBatchSize(5)
+                .setPruningThreads(4);
 
         assertFullMapping(properties, expected);
     }

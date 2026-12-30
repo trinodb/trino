@@ -285,9 +285,21 @@ Interval to prune expired segments.
 ### `fs.segment.pruning.batch-size`
 
 - **Type:** [](prop-type-integer)
-- **Default value:** `250`
+- **Minimum value:** `1`
+- **Default value:** `1000`
 
 Number of expired segments to prune as a single batch operation.
+
+### `fs.segment.pruning.threads`
+
+- **Type:** [](prop-type-integer)
+- **Minimum value:** `1`
+- **Maximum value:** `1024`
+- **Default value:** `8`
+
+Number of threads used for each of the pruner's listing and delete pools, so
+the pruner can use up to twice this many threads. Listing runs in parallel only
+when using the `PARTITIONED` layout.
 
 (prop-protocol-shared)=
 ## Shared protocol properties

@@ -17,6 +17,8 @@ import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
 import io.airlift.units.Duration;
 import jakarta.validation.constraints.AssertTrue;
+import jakarta.validation.constraints.Max;
+import jakarta.validation.constraints.Min;
 
 import static io.trino.spooling.filesystem.FileSystemSpoolingConfig.Layout.SIMPLE;
 import static java.util.concurrent.TimeUnit.HOURS;
@@ -35,7 +37,8 @@ public class FileSystemSpoolingConfig
     private boolean explicitAckEnabled = true;
     private boolean pruningEnabled = true;
     private Duration pruningInterval = new Duration(5, MINUTES);
-    private long pruningBatchSize = 250;
+    private long pruningBatchSize = 1000;
+    private int pruningThreads = 8;
 
     public boolean isAzureEnabled()
     {
@@ -176,6 +179,7 @@ public class FileSystemSpoolingConfig
         return this;
     }
 
+    @Min(1)
     public long getPruningBatchSize()
     {
         return pruningBatchSize;
@@ -186,6 +190,21 @@ public class FileSystemSpoolingConfig
     public FileSystemSpoolingConfig setPruningBatchSize(long pruningBatchSize)
     {
         this.pruningBatchSize = pruningBatchSize;
+        return this;
+    }
+
+    @Min(1)
+    @Max(1024)
+    public int getPruningThreads()
+    {
+        return pruningThreads;
+    }
+
+    @Config("fs.segment.pruning.threads")
+    @ConfigDescription("Number of threads for each of the pruner's listing and delete pools")
+    public FileSystemSpoolingConfig setPruningThreads(int pruningThreads)
+    {
+        this.pruningThreads = pruningThreads;
         return this;
     }
 
