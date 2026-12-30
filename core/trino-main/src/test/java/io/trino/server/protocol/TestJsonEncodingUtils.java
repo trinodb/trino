@@ -271,11 +271,25 @@ public class TestJsonEncodingUtils
     private void assertSpecializedEncoding(Type type, Block block)
             throws IOException
     {
-        int[] positions = new int[block.getPositionCount()];
+        int dictionarySize = block.getPositionCount();
+        int[] positions = new int[dictionarySize];
         for (int i = 0; i < positions.length; i++) {
             positions[i] = positions.length - i - 1;
         }
-        for (Block input : List.of(block, DictionaryBlock.create(positions.length, block, positions), RunLengthEncodedBlock.create(block.getSingleValueBlock(0), 5), RunLengthEncodedBlock.create(block.getSingleValueBlock(block.getPositionCount() - 1), 5))) {
+        // Repeated IDs (4x dictionary size + nonzero region offset) ensure the cached dictionary writer is exercised
+        int regionOffset = 3;
+        int cachedLength = dictionarySize * 4;
+        int[] repeatedIds = new int[cachedLength + regionOffset];
+        for (int i = 0; i < repeatedIds.length; i++) {
+            repeatedIds[i] = (repeatedIds.length - i - 1) % dictionarySize;
+        }
+        Block cachedDictRegion = DictionaryBlock.create(repeatedIds.length, block, repeatedIds).getRegion(regionOffset, cachedLength);
+        for (Block input : List.of(
+                block,
+                DictionaryBlock.create(positions.length, block, positions),
+                cachedDictRegion,
+                RunLengthEncodedBlock.create(block.getSingleValueBlock(0), 5),
+                RunLengthEncodedBlock.create(block.getSingleValueBlock(block.getPositionCount() - 1), 5))) {
             for (boolean parametric : List.of(false, true)) {
                 Session session = sessionWithoutCapability(ClientCapabilities.PARAMETRIC_DATETIME);
                 if (parametric) {
@@ -1379,14 +1393,15 @@ public class TestJsonEncodingUtils
 
         assertSpecializedEncoding(UuidType.UUID, block);
 
-        // Dictionary with positionCount > dictionarySize (exercises cached dictionary writer)
-        int[] ids = new int[] {0, 2, 4, 1, 3, 2, 0, 4, 3, 1};
+        // Dictionary with positionCount >= 4 * dictionarySize (exercises cached dictionary writer)
+        int[] ids = new int[] {0, 2, 4, 1, 3, 2, 0, 4, 3, 1, 0, 2, 4, 1, 3, 2, 0, 4, 3, 1};
         Block dictBlock = DictionaryBlock.create(ids.length, block, ids);
+        String expectedHalf = "[\"" + nilUuid + "\"],[\"" + sample1 + "\"],[null],[\"" + maxUuid + "\"],[\"" + sample2 + "\"],[\"" + sample1 + "\"],[\"" + nilUuid + "\"],[null],[\"" + sample2 + "\"],[\"" + maxUuid + "\"]";
         assertEncoding(
                 TEST_SESSION,
                 List.of(typed("col0", UuidType.UUID)),
                 page(dictBlock),
-                "[[\"" + nilUuid + "\"],[\"" + sample1 + "\"],[null],[\"" + maxUuid + "\"],[\"" + sample2 + "\"],[\"" + sample1 + "\"],[\"" + nilUuid + "\"],[null],[\"" + sample2 + "\"],[\"" + maxUuid + "\"]]");
+                "[" + expectedHalf + "," + expectedHalf + "]");
     }
 
     @Test
@@ -1417,16 +1432,45 @@ public class TestJsonEncodingUtils
             assertThat(rows.get(i).getFirst()).isEqualTo(expectedBytes.get(i));
         }
 
-        // Dictionary with repeated IDs + non-zero region offset
-        int[] ids = new int[] {0, 1, 2, 3, 11, 13, 1, 2, 11, 13, 0, 3};
-        Block dictRegion = DictionaryBlock.create(ids.length, block, ids).getRegion(2, 8);
+        // Dictionary with repeated IDs (>= 4x dictionary size) + nonzero region offset exercises cached dictionary writer
+        int dictSize = block.getPositionCount();
+        int regionOffset = 2;
+        int regionLength = dictSize * 4;
+        int[] ids = new int[regionLength + regionOffset];
+        for (int i = 0; i < ids.length; i++) {
+            ids[i] = (i * 5 + 1) % dictSize;
+        }
+        Block dictRegion = DictionaryBlock.create(ids.length, block, ids).getRegion(regionOffset, regionLength);
         ByteArrayOutputStream dictOut = new ByteArrayOutputStream();
         newEncoder(TEST_SESSION, columns).encodeTo(dictOut, List.of(page(dictRegion)));
         List<List<Object>> dictRows = parseJson(columns, dictOut.toByteArray());
-        assertThat(dictRows).hasSize(8);
-        for (int i = 0; i < 8; i++) {
-            assertThat(dictRows.get(i).getFirst()).isEqualTo(expectedBytes.get(ids[i + 2]));
+        assertThat(dictRows).hasSize(regionLength);
+        for (int i = 0; i < regionLength; i++) {
+            assertThat(dictRows.get(i).getFirst()).isEqualTo(expectedBytes.get(ids[i + regionOffset]));
         }
+    }
+
+    @Test
+    public void testDictionaryCacheDoesNotLeakAcrossPages()
+            throws IOException
+    {
+        BlockBuilder dict1 = VARCHAR.createBlockBuilder(null, 2);
+        VARCHAR.writeSlice(dict1, utf8Slice("page1-a"));
+        VARCHAR.writeSlice(dict1, utf8Slice("page1-b"));
+
+        BlockBuilder dict2 = VARCHAR.createBlockBuilder(null, 2);
+        VARCHAR.writeSlice(dict2, utf8Slice("page2-x"));
+        VARCHAR.writeSlice(dict2, utf8Slice("page2-y"));
+
+        int[] ids = {0, 1, 0, 1, 0, 1, 0, 1};
+        Page page1 = page(DictionaryBlock.create(ids.length, dict1.build(), ids));
+        Page page2 = page(DictionaryBlock.create(ids.length, dict2.build(), ids));
+
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        newEncoder(TEST_SESSION, List.of(typed("col0", VARCHAR))).encodeTo(out, List.of(page1, page2));
+        assertThat(out.toString(UTF_8))
+                .isEqualTo("[[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],[\"page1-a\"],[\"page1-b\"],"
+                        + "[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"],[\"page2-x\"],[\"page2-y\"]]");
     }
 
     @Test

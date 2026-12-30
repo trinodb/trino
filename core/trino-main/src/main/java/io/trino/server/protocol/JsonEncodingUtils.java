@@ -126,10 +126,12 @@ public final class JsonEncodingUtils
     private static final boolean VALIDATE_VALUES = JsonEncodingUtils.class.desiredAssertionStatus();
 
     private static final byte[] EMPTY_BYTES = new byte[0];
+    private static final RawUtf8SerializableString NULL_RAW_VALUE = new RawUtf8SerializableString("null".getBytes(UTF_8));
     private static final SerializedString VARIANT_METADATA_NAME = new SerializedString("metadata");
     private static final SerializedString VARIANT_VALUE_NAME = new SerializedString("value");
     private static final byte[] MIN_INT128_MAGNITUDE = "170141183460469231731687303715884105728".getBytes(UTF_8);
     private static final int DECIMAL_BUFFER_END = 48;
+    private static final int MIN_CACHE_REUSE_FACTOR = 4;
 
     private static final long[] POWERS_OF_TEN = {
             1L,
@@ -248,7 +250,7 @@ public final class JsonEncodingUtils
                     continue;
                 }
                 for (int column = 0; column < columnCount; column++) {
-                    columnWriters[column] = prepareColumnWriter(typeEncoders[column], page.getBlock(sourcePageChannels[column]));
+                    columnWriters[column] = prepareColumnWriter(typeEncoders[column], page.getBlock(sourcePageChannels[column]), positionCount);
                 }
                 for (int position = 0; position < positionCount; position++) {
                     generator.writeStartArray();
@@ -270,13 +272,16 @@ public final class JsonEncodingUtils
         }
     }
 
-    private static ColumnWriter prepareColumnWriter(TypeEncoder encoder, Block block)
+    private static ColumnWriter prepareColumnWriter(TypeEncoder encoder, Block block, int positionCount)
     {
         return switch (block) {
             case RunLengthEncodedBlock rleBlock -> {
                 ValueBlock valueBlock = rleBlock.getValue();
                 if (valueBlock.isNull(0)) {
                     yield NULL_COLUMN_WRITER;
+                }
+                if (encoder.shouldCacheDictionaryValues() && positionCount >= MIN_CACHE_REUSE_FACTOR) {
+                    yield new RleColumnWriter(encoder, valueBlock);
                 }
                 yield (generator, _, scratch) -> encoder.encodeValue(generator, valueBlock, 0, scratch);
             }
@@ -285,6 +290,10 @@ public final class JsonEncodingUtils
                 int[] rawIds = dictionaryBlock.getRawIds();
                 int idsOffset = dictionaryBlock.getRawIdsOffset();
                 boolean mayHaveNull = dictionary.mayHaveNull();
+
+                if (encoder.shouldCacheDictionaryValues() && positionCount >= (long) dictionary.getPositionCount() * MIN_CACHE_REUSE_FACTOR) {
+                    yield new CachedDictionaryColumnWriter(encoder, dictionary, rawIds, idsOffset, mayHaveNull);
+                }
 
                 if (!mayHaveNull) {
                     yield (generator, position, scratch) -> encoder.encodeValue(generator, dictionary, rawIds[idsOffset + position], scratch);
@@ -313,11 +322,99 @@ public final class JsonEncodingUtils
         };
     }
 
+    private static RawUtf8SerializableString encodeToRawUtf8(
+            TypeEncoder encoder,
+            ValueBlock valueBlock,
+            int valuePosition,
+            ObjectWriteContext writeContext,
+            EncodingScratch scratch)
+            throws IOException
+    {
+        DynamicSliceOutput rawBuffer = scratch.rawValueBuffer();
+        rawBuffer.reset();
+        try {
+            try (JsonGenerator rawGenerator = writeContext.createGenerator(rawBuffer)) {
+                encoder.encodeValue(rawGenerator, valueBlock, valuePosition, scratch);
+            }
+            return new RawUtf8SerializableString(rawBuffer.slice().getBytes());
+        }
+        finally {
+            rawBuffer.reset();
+        }
+    }
+
     @FunctionalInterface
     private interface ColumnWriter
     {
         void write(JsonGenerator generator, int position, EncodingScratch scratch)
                 throws IOException;
+    }
+
+    private static final class RleColumnWriter
+            implements ColumnWriter
+    {
+        private final TypeEncoder encoder;
+        private final ValueBlock valueBlock;
+        private RawUtf8SerializableString encoded;
+
+        private RleColumnWriter(TypeEncoder encoder, ValueBlock valueBlock)
+        {
+            this.encoder = encoder;
+            this.valueBlock = valueBlock;
+        }
+
+        @Override
+        public void write(JsonGenerator generator, int position, EncodingScratch scratch)
+                throws IOException
+        {
+            RawUtf8SerializableString value = encoded;
+            if (value == null) {
+                value = encodeToRawUtf8(encoder, valueBlock, 0, generator.objectWriteContext(), scratch);
+                encoded = value;
+            }
+            generator.writeRawValue(value);
+        }
+    }
+
+    private static final class CachedDictionaryColumnWriter
+            implements ColumnWriter
+    {
+        private final TypeEncoder encoder;
+        private final ValueBlock dictionary;
+        private final int[] rawIds;
+        private final int idsOffset;
+        private final boolean mayHaveNull;
+        private final RawUtf8SerializableString[] cache;
+
+        private CachedDictionaryColumnWriter(TypeEncoder encoder, ValueBlock dictionary, int[] rawIds, int idsOffset, boolean mayHaveNull)
+        {
+            this.encoder = encoder;
+            this.dictionary = dictionary;
+            this.rawIds = rawIds;
+            this.idsOffset = idsOffset;
+            this.mayHaveNull = mayHaveNull;
+            this.cache = new RawUtf8SerializableString[dictionary.getPositionCount()];
+        }
+
+        @Override
+        public void write(JsonGenerator generator, int position, EncodingScratch scratch)
+                throws IOException
+        {
+            int dictId = rawIds[idsOffset + position];
+            RawUtf8SerializableString cached = cache[dictId];
+            if (cached != null) {
+                generator.writeRawValue(cached);
+                return;
+            }
+            if (mayHaveNull && dictionary.isNull(dictId)) {
+                cache[dictId] = NULL_RAW_VALUE;
+                generator.writeNull();
+                return;
+            }
+            RawUtf8SerializableString encoded = encodeToRawUtf8(encoder, dictionary, dictId, generator.objectWriteContext(), scratch);
+            cache[dictId] = encoded;
+            generator.writeRawValue(encoded);
+        }
     }
 
     public sealed interface TypeEncoder
@@ -342,6 +439,11 @@ public final class JsonEncodingUtils
 
         void encodeValue(JsonGenerator generator, ValueBlock valueBlock, int valuePosition, EncodingScratch scratch)
                 throws IOException;
+
+        default boolean shouldCacheDictionaryValues()
+        {
+            return true;
+        }
     }
 
     private static final class BigintEncoder
@@ -352,6 +454,12 @@ public final class JsonEncodingUtils
                 throws IOException
         {
             generator.writeNumber(((LongArrayBlock) valueBlock).getLong(valuePosition));
+        }
+
+        @Override
+        public boolean shouldCacheDictionaryValues()
+        {
+            return false;
         }
     }
 
@@ -364,6 +472,12 @@ public final class JsonEncodingUtils
         {
             generator.writeNumber(((IntArrayBlock) valueBlock).getInt(valuePosition));
         }
+
+        @Override
+        public boolean shouldCacheDictionaryValues()
+        {
+            return false;
+        }
     }
 
     private static final class BooleanEncoder
@@ -374,6 +488,12 @@ public final class JsonEncodingUtils
                 throws IOException
         {
             generator.writeBoolean(((BitArrayBlock) valueBlock).getBoolean(valuePosition));
+        }
+
+        @Override
+        public boolean shouldCacheDictionaryValues()
+        {
+            return false;
         }
     }
 
@@ -386,6 +506,12 @@ public final class JsonEncodingUtils
         {
             generator.writeNumber(((ShortArrayBlock) valueBlock).getShort(valuePosition));
         }
+
+        @Override
+        public boolean shouldCacheDictionaryValues()
+        {
+            return false;
+        }
     }
 
     private static final class TinyintEncoder
@@ -396,6 +522,12 @@ public final class JsonEncodingUtils
                 throws IOException
         {
             generator.writeNumber(((ByteArrayBlock) valueBlock).getByte(valuePosition));
+        }
+
+        @Override
+        public boolean shouldCacheDictionaryValues()
+        {
+            return false;
         }
     }
 
@@ -408,6 +540,12 @@ public final class JsonEncodingUtils
         {
             generator.writeNumber(longBitsToDouble(((LongArrayBlock) valueBlock).getLong(valuePosition)));
         }
+
+        @Override
+        public boolean shouldCacheDictionaryValues()
+        {
+            return false;
+        }
     }
 
     private static final class RealEncoder
@@ -418,6 +556,12 @@ public final class JsonEncodingUtils
                 throws IOException
         {
             generator.writeNumber(intBitsToFloat(((IntArrayBlock) valueBlock).getInt(valuePosition)));
+        }
+
+        @Override
+        public boolean shouldCacheDictionaryValues()
+        {
+            return false;
         }
     }
 
@@ -1320,6 +1464,7 @@ public final class JsonEncodingUtils
         byte[] byteBuffer = new byte[256];
         final long[] decimalQuotient = new long[2];
         private DynamicSliceOutput typedJsonBuffer;
+        private DynamicSliceOutput rawValueBuffer;
         private final DateZoneCache[] dateZoneCaches;
         private int currentColumn;
 
@@ -1354,6 +1499,14 @@ public final class JsonEncodingUtils
                 typedJsonBuffer = new DynamicSliceOutput(256);
             }
             return typedJsonBuffer;
+        }
+
+        DynamicSliceOutput rawValueBuffer()
+        {
+            if (rawValueBuffer == null) {
+                rawValueBuffer = new DynamicSliceOutput(256);
+            }
+            return rawValueBuffer;
         }
 
         byte[] borrowByteBuffer(int requiredSize)
