@@ -352,6 +352,11 @@
                                     <new>method java.lang.String io.trino.spi.type.Timestamps::formatTimestampWithTimeZone(int, long, int, java.time.ZoneId)</new>
                                     <justification>Expose the shared timestamp formatter so engine callers reuse it</justification>
                                 </item>
+                                <!-- ViewExpression.Builder.setPath was the only non-fluent setter on the builder. -->
+                                <item>
+                                    <code>java.method.removed</code>
+                                    <old>method void io.trino.spi.security.ViewExpression.Builder::setPath(java.util.List&lt;io.trino.spi.connector.CatalogSchemaName&gt;)</old>
+                                </item>
                             </differences>
                         </revapi.differences>
                     </analysisConfiguration>
