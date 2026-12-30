@@ -225,18 +225,18 @@ public final class DateTimeFunctions
             // TODO (https://github.com/trinodb/trino/issues/5781)
             Int128 decimal = rescale(unixTimeNanos, -scale);
             BigInteger unixTimeNanosInt = decimal.toBigInteger();
-            long epochSeconds = unixTimeNanosInt.divide(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValue();
             long nanosOfSecond = unixTimeNanosInt.remainder(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValue();
             long picosOfSecond = nanosOfSecond * PICOSECONDS_PER_NANOSECOND;
-            // simulate floorDiv and floorMod as BigInteger does not support those
-            if (picosOfSecond < 0) {
-                epochSeconds -= 1;
-                picosOfSecond += PICOSECONDS_PER_SECOND;
-            }
             try {
+                long epochSeconds = unixTimeNanosInt.divide(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValueExact();
+                // simulate floorDiv and floorMod as BigInteger does not support those
+                if (picosOfSecond < 0) {
+                    epochSeconds -= 1;
+                    picosOfSecond += PICOSECONDS_PER_SECOND;
+                }
                 return DateTimes.longTimestampWithTimeZone(epochSeconds, picosOfSecond, session.getTimeZoneKey().getZoneId());
             }
-            catch (ArithmeticException e) {
+            catch (ArithmeticException | IllegalArgumentException e) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
             }
         }

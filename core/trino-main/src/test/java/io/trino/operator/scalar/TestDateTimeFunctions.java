@@ -248,6 +248,59 @@ public class TestDateTimeFunctions
     }
 
     @Test
+    public void testFromUnixTimeNanosDecimalRange()
+    {
+        // largest valid values
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '2251799813685247999999'"))
+                .matches("TIMESTAMP '+73326-09-12 09:14:45.247999999 Pacific/Apia'");
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '2251799813685247999999.499'"))
+                .matches("TIMESTAMP '+73326-09-12 09:14:45.247999999 Pacific/Apia'");
+
+        // smallest valid values
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '-2251799813685248000000'"))
+                .matches("TIMESTAMP '-69387-04-22 16:18:18.752000000 Pacific/Apia'");
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '-2251799813685248000000.499'"))
+                .matches("TIMESTAMP '-69387-04-22 16:18:18.752000000 Pacific/Apia'");
+
+        // just outside of the timestamp with time zone range
+        assertInvalidFromUnixTimeNanosDecimal("2251799813685248000000");
+        assertInvalidFromUnixTimeNanosDecimal("2251799813685247999999.500");
+        assertInvalidFromUnixTimeNanosDecimal("-2251799813685248000001");
+        assertInvalidFromUnixTimeNanosDecimal("-2251799813685248000000.500");
+
+        // far outside of the timestamp with time zone range
+        assertInvalidFromUnixTimeNanosDecimal("10000000000000000000000");
+        assertInvalidFromUnixTimeNanosDecimal("-10000000000000000000000");
+        assertInvalidFromUnixTimeNanosDecimal("10000000000000000000000.123");
+        assertInvalidFromUnixTimeNanosDecimal("-10000000000000000000000.123");
+    }
+
+    @Test
+    public void testFromUnixTimeNanosDecimalWithOverflowingSeconds()
+    {
+        assertInvalidFromUnixTimeNanosDecimal("9223372036854775808000000000");
+        assertInvalidFromUnixTimeNanosDecimal("-9223372036854775808000000001");
+        assertInvalidFromUnixTimeNanosDecimal("18446744073709551616000000000");
+        assertInvalidFromUnixTimeNanosDecimal("-18446744073709551616000000000");
+        assertInvalidFromUnixTimeNanosDecimal("18446744073709551616000000000.123");
+        assertInvalidFromUnixTimeNanosDecimal("-18446744073709551616000000000.123");
+        assertInvalidFromUnixTimeNanosDecimal("18446744074944119506000000005");
+        assertInvalidFromUnixTimeNanosDecimal("-18446744074944119506000000005");
+        assertInvalidFromUnixTimeNanosDecimal("99999999999999999999999999999999999999");
+        assertInvalidFromUnixTimeNanosDecimal("-99999999999999999999999999999999999999");
+    }
+
+    private void assertInvalidFromUnixTimeNanosDecimal(String unixTimeNanos)
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("from_unixtime_nanos(DECIMAL '%s')".formatted(unixTimeNanos))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(assertions.expression("from_unixtime_nanos(a)")
+                .binding("a", "DECIMAL '%s'".formatted(unixTimeNanos))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+    }
+
+    @Test
     public void testFromUnixTimeWithOffset()
     {
         assertThat(assertions.function("from_unixtime", "980172245", "1", "10"))
