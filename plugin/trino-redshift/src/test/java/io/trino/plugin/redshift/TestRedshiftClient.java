@@ -42,12 +42,16 @@ import io.trino.testing.TestingConnectorSession;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Types;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.DOMAIN_COMPACTION_THRESHOLD;
+import static io.trino.plugin.redshift.RedshiftClient.DATE_FORMATTER;
+import static io.trino.plugin.redshift.RedshiftClient.DATE_TIME_FORMATTER;
 import static io.trino.spi.expression.StandardFunctions.EQUAL_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.GREATER_THAN_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.GREATER_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME;
@@ -59,6 +63,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static java.util.Locale.ENGLISH;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRedshiftClient
@@ -148,6 +153,19 @@ public class TestRedshiftClient
                 SESSION,
                 new AggregateFunction(function, outputType, List.of(new Variable("v", column.getColumnType())), List.of(), false, Optional.empty()),
                 Map.of("v", column));
+    }
+
+    @Test
+    public void testDateTimeFormattersDoNotDependOnDefaultLocale()
+    {
+        // The era is written as text, and Redshift only understands the English one
+        assertThat(DATE_FORMATTER.format(LocalDate.of(2023, 10, 5))).isEqualTo("2023-10-05 AD");
+        assertThat(DATE_FORMATTER.format(LocalDate.of(-1, 1, 1))).isEqualTo("002-01-01 BC");
+        assertThat(DATE_FORMATTER.getLocale()).isEqualTo(ENGLISH);
+
+        assertThat(DATE_TIME_FORMATTER.format(LocalDateTime.of(2023, 10, 5, 13, 44, 38, 494_000_000))).isEqualTo("2023-10-05 13:44:38.494 AD");
+        assertThat(DATE_TIME_FORMATTER.format(LocalDateTime.of(-1, 1, 1, 0, 0))).isEqualTo("002-01-01 00:00:00 BC");
+        assertThat(DATE_TIME_FORMATTER.getLocale()).isEqualTo(ENGLISH);
     }
 
     private static Optional<ParameterizedExpression> convertComparison(FunctionName function, JdbcColumnHandle column)

@@ -15,6 +15,7 @@ package io.trino.plugin.redshift;
 
 import com.amazon.redshift.jdbc.RedshiftPreparedStatement;
 import com.amazon.redshift.util.RedshiftObject;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -179,6 +180,7 @@ import static java.lang.String.format;
 import static java.lang.String.join;
 import static java.math.RoundingMode.UNNECESSARY;
 import static java.time.temporal.ChronoField.NANO_OF_SECOND;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
 
@@ -220,14 +222,16 @@ public class RedshiftClient
      */
     static final int REDSHIFT_MAX_VARCHAR = 65535;
 
-    private static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyy-MM-dd[ G]");
-    private static final DateTimeFormatter DATE_TIME_FORMATTER = new DateTimeFormatterBuilder()
+    @VisibleForTesting
+    static final DateTimeFormatter DATE_FORMATTER = DateTimeFormatter.ofPattern("yyy-MM-dd[ G]", ENGLISH);
+    @VisibleForTesting
+    static final DateTimeFormatter DATE_TIME_FORMATTER = new DateTimeFormatterBuilder()
             .appendPattern("yyy-MM-dd HH:mm:ss")
             .optionalStart()
             .appendFraction(NANO_OF_SECOND, 0, 6, true)
             .optionalEnd()
             .appendPattern("[ G]")
-            .toFormatter();
+            .toFormatter(ENGLISH);
     private static final OffsetDateTime REDSHIFT_MIN_SUPPORTED_TIMESTAMP_TZ = OffsetDateTime.of(-4712, 1, 1, 0, 0, 0, 0, ZoneOffset.UTC);
 
     // Redshift compares CHAR values without padding, so only equality matches Trino: push down =, <>, IN and NOT IN, keep ranges in Trino
