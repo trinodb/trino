@@ -20,11 +20,17 @@ import io.trino.spi.connector.SchemaTableName;
 
 import static java.util.Objects.requireNonNull;
 
+/// A table that exists but cannot be read, because its metadata is damaged or it requires a reader version or reader features
+/// that are not supported. It can be unregistered. Operations that need the metadata fail with the original exception.
+///
+/// @param droppable false when the table is known to require a reader version or reader features that are not supported,
+///         because it is not known what they mean for the files
 public record CorruptedDeltaLakeTableHandle(
         SchemaTableName schemaTableName,
         boolean catalogOwned,
         DeltaTableType tableType,
         String location,
+        boolean droppable,
         TrinoException originalException)
         implements LocatedTableHandle
 {

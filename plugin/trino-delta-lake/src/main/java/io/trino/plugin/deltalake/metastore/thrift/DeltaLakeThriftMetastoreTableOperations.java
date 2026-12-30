@@ -19,6 +19,7 @@ import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.Table;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableOperations;
 import io.trino.plugin.hive.metastore.thrift.ThriftMetastore;
+import io.trino.plugin.hive.metastore.thrift.ThriftMetastoreUtil;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
@@ -28,7 +29,6 @@ import java.util.Optional;
 
 import static io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler.tableMetadataParameters;
 import static io.trino.plugin.hive.metastore.MetastoreUtil.buildInitialPrivilegeSet;
-import static io.trino.plugin.hive.metastore.thrift.ThriftMetastoreUtil.fromMetastoreApiTable;
 import static java.util.Objects.requireNonNull;
 
 public class DeltaLakeThriftMetastoreTableOperations
@@ -49,6 +49,13 @@ public class DeltaLakeThriftMetastoreTableOperations
     }
 
     @Override
+    public Optional<Table> fetchCurrentTable(SchemaTableName schemaTableName)
+    {
+        return thriftMetastore.getTable(schemaTableName.getSchemaName(), schemaTableName.getTableName())
+                .map(ThriftMetastoreUtil::fromMetastoreApiTable);
+    }
+
+    @Override
     public void commitToExistingTable(SchemaTableName schemaTableName, long version, String schemaString, Optional<String> tableComment)
     {
         long lockId = thriftMetastore.acquireTableExclusiveLock(
@@ -58,8 +65,8 @@ public class DeltaLakeThriftMetastoreTableOperations
                 schemaTableName.getTableName());
 
         try {
-            Table currentTable = fromMetastoreApiTable(thriftMetastore.getTable(schemaTableName.getSchemaName(), schemaTableName.getTableName())
-                    .orElseThrow(() -> new TableNotFoundException(schemaTableName)));
+            Table currentTable = fetchCurrentTable(schemaTableName)
+                    .orElseThrow(() -> new TableNotFoundException(schemaTableName));
             Map<String, String> parameters = ImmutableMap.<String, String>builder()
                     .putAll(currentTable.getParameters())
                     .putAll(tableMetadataParameters(version, schemaString, tableComment))

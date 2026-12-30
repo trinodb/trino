@@ -31,10 +31,18 @@ public class DeltaLakeFileMetastoreTableOperations
         implements DeltaLakeTableOperations
 {
     private final HiveMetastore metastore;
+    private final HiveMetastore uncachedMetastore;
 
-    public DeltaLakeFileMetastoreTableOperations(HiveMetastore metastore)
+    public DeltaLakeFileMetastoreTableOperations(HiveMetastore metastore, HiveMetastore uncachedMetastore)
     {
         this.metastore = requireNonNull(metastore, "metastore is null");
+        this.uncachedMetastore = requireNonNull(uncachedMetastore, "uncachedMetastore is null");
+    }
+
+    @Override
+    public Optional<Table> fetchCurrentTable(SchemaTableName schemaTableName)
+    {
+        return uncachedMetastore.getTable(schemaTableName.getSchemaName(), schemaTableName.getTableName());
     }
 
     @Override

@@ -199,9 +199,20 @@ public class TestDeltaLakeMetadata
             throws IOException
     {
         temporaryCatalogDirectory = createTempDirectory("HiveCatalog").toFile();
+        Injector injector = createInjector();
+
+        deltaLakeMetadataFactory = injector.getInstance(DeltaLakeMetadataFactory.class);
+
+        deltaLakeMetastore = injector.getInstance(DeltaLakeMetastore.class);
+        createDatabase(DATABASE_NAME);
+    }
+
+    private Injector createInjector()
+    {
         Map<String, String> config = ImmutableMap.<String, String>builder()
                 .put("hive.metastore", "file")
                 .put("hive.metastore.catalog.dir", temporaryCatalogDirectory.getPath())
+                .put("hive.metastore-cache-ttl", "1h")
                 .buildOrThrow();
 
         TestingConnectorContext context = new TestingConnectorContext();
@@ -230,16 +241,16 @@ public class TestDeltaLakeMetadata
                     }
                 });
 
-        Injector injector = app
+        return app
                 .doNotInitializeLogging()
                 .setRequiredConfigurationProperties(config)
                 .initialize();
+    }
 
-        deltaLakeMetadataFactory = injector.getInstance(DeltaLakeMetadataFactory.class);
-
-        deltaLakeMetastore = injector.getInstance(DeltaLakeMetastore.class);
+    private void createDatabase(String databaseName)
+    {
         deltaLakeMetastore.createDatabase(Database.builder()
-                .setDatabaseName(DATABASE_NAME)
+                .setDatabaseName(databaseName)
                 .setOwnerName(Optional.of("test"))
                 .setOwnerType(Optional.of(USER))
                 .setLocation(Optional.empty())
@@ -619,6 +630,37 @@ public class TestDeltaLakeMetadata
 
             assertThat(checksumTableHandle.getMetadataEntry()).isEqualTo(transactionLogTableHandle.getMetadataEntry());
             assertThat(checksumTableHandle.getProtocolEntry()).isEqualTo(transactionLogTableHandle.getProtocolEntry());
+        }
+    }
+
+    @Test
+    public void testDropTableReplacedConcurrently()
+    {
+        createDatabase("other_database");
+        ConnectorTableMetadata tableMetadata = newTableMetadata(ImmutableList.of(BIGINT_COLUMN_1), ImmutableList.of());
+        SchemaTableName tableName = tableMetadata.getTable();
+        SchemaTableName renamedTableName = new SchemaTableName("other_database", tableName.getTableName());
+
+        deltaLakeMetadataFactory.create(SESSION.getIdentity()).createTable(SESSION, tableMetadata, FAIL);
+        DeltaLakeMetadata metadata = deltaLakeMetadataFactory.create(SESSION.getIdentity());
+        LocatedTableHandle staleHandle = metadata.getTableHandle(SESSION, tableName, Optional.empty(), Optional.empty());
+        assertThat(staleHandle.managed()).isTrue();
+
+        // Another cluster does not invalidate the metastore caches of this one
+        DeltaLakeMetadataFactory otherClusterMetadataFactory = createInjector().getInstance(DeltaLakeMetadataFactory.class);
+        DeltaLakeMetadata otherClusterMetadata = otherClusterMetadataFactory.create(SESSION.getIdentity());
+        otherClusterMetadata.renameTable(SESSION, otherClusterMetadata.getTableHandle(SESSION, tableName, Optional.empty(), Optional.empty()), renamedTableName);
+        otherClusterMetadataFactory.create(SESSION.getIdentity()).createTable(SESSION, tableMetadata, FAIL);
+
+        assertThatThrownBy(() -> metadata.dropTable(SESSION, staleHandle))
+                .isInstanceOf(TrinoException.class)
+                .hasMessage("Table %s was changed concurrently and was not dropped", tableName);
+
+        String renamedTableLocation = deltaLakeMetastore.getTable("other_database", tableName.getTableName()).orElseThrow().location();
+        String newTableLocation = deltaLakeMetastore.getTable(DATABASE_NAME, tableName.getTableName()).orElseThrow().location();
+        assertThat(renamedTableLocation).isEqualTo(staleHandle.location()).isNotEqualTo(newTableLocation);
+        for (String location : List.of(renamedTableLocation, newTableLocation)) {
+            assertThat(Path.of(location).resolve("_delta_log/00000000000000000000.json")).exists();
         }
     }
 

@@ -3946,7 +3946,9 @@ public class TestDeltaLakeBasic
             Files.writeString(transactionLog, Files.readString(transactionLog).replace("\"variantType-preview\"", "\"variantType\",\"" + shreddingFeature + "\""));
             assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
 
-            assertQueryFails("TABLE " + tableName, ".* Table 'delta.tpch." + tableName + "' does not exist");
+            assertQueryFails("TABLE " + tableName, "\\QTable tpch." + tableName + " requires Delta Lake reader features which are not supported: [" + shreddingFeature + "]");
+            assertQueryFails("DROP TABLE " + tableName, "\\QTable tpch." + tableName + " requires Delta Lake reader features which are not supported: [" + shreddingFeature + "]");
+            assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
         }
     }
 
@@ -4953,6 +4955,70 @@ public class TestDeltaLakeBasic
         assertQueryFails(
                 "CALL delta.system.vacuum('tpch', 'allow_column_defaults', '7d')",
                 "\\QCannot execute vacuum procedure with [allowColumnDefaults] writer features");
+    }
+
+    /**
+     * @see deltalake.unsupported_reader_version
+     */
+    @Test
+    public void testUnsupportedReaderVersion()
+            throws Exception
+    {
+        String schemaName = "test_unsupported_reader_version_" + randomNameSuffix();
+        assertUpdate("CREATE SCHEMA " + schemaName);
+        assertUpdate("CREATE TABLE " + schemaName + ".supported (x int)");
+        assertUpdate("CREATE VIEW " + schemaName + ".some_view AS SELECT 1 y");
+        String tableName = schemaName + ".unsupported";
+        Path tableLocation = catalogDir.resolve("unsupported_reader_version_" + randomNameSuffix());
+        copyDirectoryContents(new File(Resources.getResource("deltalake/unsupported_reader_version").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table('%s', 'unsupported', '%s')".formatted(schemaName, tableLocation.toUri()));
+
+        String expectedMessage = "Table .*\\.unsupported requires Delta Lake reader version 4 which is not supported";
+        assertQueryFails("SELECT * FROM " + tableName, expectedMessage);
+        assertQueryFails("CREATE OR REPLACE TABLE " + tableName + " (col int)", expectedMessage);
+
+        // Listings of the whole schema read the table schema without checking the reader version
+        assertQuery(
+                "SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = '" + schemaName + "'",
+                "VALUES ('supported', 'x'), ('some_view', 'y'), ('unsupported', 'col')");
+        assertQuery(
+                "SELECT table_name, comment FROM system.metadata.table_comments WHERE catalog_name = CURRENT_CATALOG AND schema_name = '" + schemaName + "'",
+                "VALUES ('supported', null), ('some_view', null), ('unsupported', null)");
+        // The lookup of a single table goes through the table metadata, which fails and is skipped
+        assertQueryReturnsEmptyResult("SELECT column_name FROM information_schema.columns WHERE table_schema = '" + schemaName + "' AND table_name = 'unsupported'");
+
+        // The table cannot be dropped, because it is not known what the unsupported reader version means for the files
+        assertQueryFails("DROP TABLE " + tableName, expectedMessage);
+        assertQueryFails("DROP SCHEMA " + schemaName + " CASCADE", expectedMessage);
+        assertQuery("SHOW TABLES FROM " + schemaName, "VALUES 'supported', 'some_view', 'unsupported'");
+
+        // The same applies when the table also has no columns, or no metadata at all
+        Path transactionLog = tableLocation.resolve("_delta_log/00000000000000000000.json");
+        String logEntries = Files.readString(transactionLog);
+        for (String damagedLogEntries : List.of(
+                logEntries.replaceFirst("\\[\\{.*}]", "[]"),
+                logEntries.replaceFirst("\\{\"metaData\":.*\n", ""))) {
+            assertThat(damagedLogEntries).isNotEqualTo(logEntries);
+            Files.writeString(transactionLog, damagedLogEntries);
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => '" + schemaName + "', table_name => 'unsupported')");
+            assertQueryFails("DROP TABLE " + tableName, expectedMessage);
+            assertQueryFails("DROP SCHEMA " + schemaName + " CASCADE", expectedMessage);
+        }
+
+        // The same applies when the metadata is in a checkpoint that is missing
+        Files.writeString(tableLocation.resolve("_delta_log/_last_checkpoint"), "{\"version\":0,\"size\":1}");
+        Files.writeString(
+                tableLocation.resolve("_delta_log/00000000000000000001.json"),
+                logEntries.lines().filter(line -> line.startsWith("{\"protocol\":")).collect(onlyElement()));
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => '" + schemaName + "', table_name => 'unsupported')");
+        assertQueryFails("DROP TABLE " + tableName, expectedMessage);
+        assertQueryFails("DROP SCHEMA " + schemaName + " CASCADE", expectedMessage);
+
+        // The table can be unregistered, which keeps the files
+        assertUpdate("CALL system.unregister_table('" + schemaName + "', 'unsupported')");
+        assertQuery("SHOW TABLES FROM " + schemaName, "VALUES 'supported', 'some_view'");
+        assertThat(transactionLog).exists();
+        assertUpdate("DROP SCHEMA " + schemaName + " CASCADE");
     }
 
     /**

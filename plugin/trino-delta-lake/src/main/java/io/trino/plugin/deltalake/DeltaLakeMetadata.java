@@ -50,6 +50,7 @@ import io.trino.plugin.deltalake.functions.tablechanges.TableChangesTableFunctio
 import io.trino.plugin.deltalake.metastore.DeltaLakeMetastore;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler.TableUpdateInfo;
+import io.trino.plugin.deltalake.metastore.DeltaLakeTableOperationsProvider;
 import io.trino.plugin.deltalake.metastore.DeltaMetastoreTable;
 import io.trino.plugin.deltalake.metastore.FileSystemCredentials;
 import io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore;
@@ -349,6 +350,7 @@ import static io.trino.spi.StandardErrorCode.NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.QUERY_REJECTED;
 import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
+import static io.trino.spi.StandardErrorCode.TRANSACTION_CONFLICT;
 import static io.trino.spi.StandardErrorCode.UNSUPPORTED_TABLE_TYPE;
 import static io.trino.spi.connector.RowChangeParadigm.DELETE_ROW_AND_INSERT_ROW;
 import static io.trino.spi.connector.SchemaTableName.schemaTableName;
@@ -491,6 +493,7 @@ public class DeltaLakeMetadata
     private final boolean useUniqueTableLocation;
     private final boolean allowManagedTableRename;
     private final DeltaLakeTableMetadataScheduler metadataScheduler;
+    private final DeltaLakeTableOperationsProvider tableOperationsProvider;
     private final Map<SchemaTableName, TableUpdateInfo> tableUpdateInfos = new ConcurrentHashMap<>();
     // Pinned by the first read without a requested version; time travel reads must not update it.
     private final Map<SchemaTableName, Long> latestTableVersions = new ConcurrentHashMap<>();
@@ -531,6 +534,7 @@ public class DeltaLakeMetadata
             boolean deleteSchemaLocationsFallback,
             CachingExtendedStatisticsAccess statisticsAccess,
             DeltaLakeTableMetadataScheduler metadataScheduler,
+            DeltaLakeTableOperationsProvider tableOperationsProvider,
             boolean useUniqueTableLocation,
             boolean allowManagedTableRename,
             Executor metadataFetchingExecutor,
@@ -556,6 +560,7 @@ public class DeltaLakeMetadata
         this.statisticsAccess = requireNonNull(statisticsAccess, "statisticsAccess is null");
         this.deleteSchemaLocationsFallback = deleteSchemaLocationsFallback;
         this.metadataScheduler = requireNonNull(metadataScheduler, "metadataScheduler is null");
+        this.tableOperationsProvider = requireNonNull(tableOperationsProvider, "tableOperationsProvider is null");
         this.useUniqueTableLocation = useUniqueTableLocation;
         this.allowManagedTableRename = allowManagedTableRename;
         this.metadataFetchingExecutor = requireNonNull(metadataFetchingExecutor, "metadataFetchingExecutor is null");
@@ -844,10 +849,14 @@ public class DeltaLakeMetadata
         DeltaLakeTableDescriptor descriptor;
         try {
             descriptor = loadDescriptor(session, table, fileSystem, tableLocation, endVersion);
+            requireNonEmptyColumns(tableName, descriptor.metadataEntry());
+        }
+        catch (UnsupportedReaderException e) {
+            return new CorruptedDeltaLakeTableHandle(tableName, table.catalogOwned(), table.tableType(), tableLocation, false, e);
         }
         catch (TrinoException e) {
             if (e.getErrorCode().equals(DELTA_LAKE_INVALID_SCHEMA.toErrorCode())) {
-                return new CorruptedDeltaLakeTableHandle(tableName, table.catalogOwned(), table.tableType(), tableLocation, e);
+                return new CorruptedDeltaLakeTableHandle(tableName, table.catalogOwned(), table.tableType(), tableLocation, true, e);
             }
             throw e;
         }
@@ -856,15 +865,6 @@ public class DeltaLakeMetadata
         ProtocolEntry protocolEntry = descriptor.protocolEntry();
         long snapshotVersion = descriptor.version();
 
-        if (protocolEntry.minReaderVersion() > MAX_READER_VERSION) {
-            LOG.debug("Skip %s because the reader version is unsupported: %d", tableName, protocolEntry.minReaderVersion());
-            return null;
-        }
-        Set<String> unsupportedReaderFeatures = unsupportedReaderFeatures(protocolEntry.readerFeatures().orElse(ImmutableSet.of()));
-        if (!unsupportedReaderFeatures.isEmpty()) {
-            LOG.debug("Skip %s because the table contains unsupported reader features: %s", tableName, unsupportedReaderFeatures);
-            return null;
-        }
         verifySupportedColumnMapping(getColumnMappingMode(metadataEntry, protocolEntry));
         if (metadataScheduler.canStoreTableMetadata(session, metadataEntry.getSchemaString(), Optional.ofNullable(metadataEntry.getDescription())) &&
                 endVersion.isEmpty() &&
@@ -887,6 +887,8 @@ public class DeltaLakeMetadata
                 endVersion.isPresent());
     }
 
+    /// @throws UnsupportedReaderException if the table requires an unsupported reader, even when its metadata is missing or damaged,
+    ///         because such a table cannot be dropped
     private DeltaLakeTableDescriptor loadDescriptor(
             ConnectorSession session,
             DeltaMetastoreTable table,
@@ -902,19 +904,30 @@ public class DeltaLakeMetadata
                 if (endTableVersion.isEmpty()) {
                     latestTableVersions.put(table.schemaTableName(), descriptor.get().version());
                 }
-                return requireNonEmptyColumns(table.schemaTableName(), descriptor.get());
+                checkSupportedReader(table.schemaTableName(), descriptor.get().protocolEntry());
+                return descriptor.get();
             }
         }
 
-        return requireNonEmptyColumns(table.schemaTableName(), loadDescriptorFromTransactionLog(session, table, fileSystem, endTableVersion));
+        return loadDescriptorFromTransactionLog(session, table, fileSystem, endTableVersion);
     }
 
-    private static DeltaLakeTableDescriptor requireNonEmptyColumns(SchemaTableName tableName, DeltaLakeTableDescriptor descriptor)
+    private static void checkSupportedReader(SchemaTableName tableName, ProtocolEntry protocolEntry)
     {
-        if (getExactColumnNames(descriptor.metadataEntry()).isEmpty()) {
+        if (protocolEntry.minReaderVersion() > MAX_READER_VERSION) {
+            throw new UnsupportedReaderException(format("Table %s requires Delta Lake reader version %d which is not supported", tableName, protocolEntry.minReaderVersion()));
+        }
+        Set<String> unsupportedReaderFeatures = unsupportedReaderFeatures(protocolEntry.readerFeatures().orElse(ImmutableSet.of()));
+        if (!unsupportedReaderFeatures.isEmpty()) {
+            throw new UnsupportedReaderException(format("Table %s requires Delta Lake reader features which are not supported: %s", tableName, unsupportedReaderFeatures));
+        }
+    }
+
+    private static void requireNonEmptyColumns(SchemaTableName tableName, MetadataEntry metadataEntry)
+    {
+        if (getExactColumnNames(metadataEntry).isEmpty()) {
             throw new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Delta table %s has no columns".formatted(tableName));
         }
-        return descriptor;
     }
 
     private Optional<DeltaLakeTableDescriptor> loadDescriptorFromChecksum(
@@ -974,7 +987,16 @@ public class DeltaLakeMetadata
             Optional<Long> endTableVersion)
     {
         TableSnapshot tableSnapshot = getSnapshot(session, table, endTableVersion);
-        MetadataAndProtocolEntries logEntries = transactionLogAccess.getMetadataAndProtocolEntry(session, fileSystem, tableSnapshot);
+        MetadataAndProtocolEntries logEntries;
+        try {
+            logEntries = transactionLogAccess.getMetadataAndProtocolEntry(session, fileSystem, tableSnapshot);
+        }
+        catch (TrinoException e) {
+            // The protocol can be known when the metadata cannot be read, for example because the checkpoint is missing
+            tableSnapshot.getCachedProtocol().ifPresent(protocol -> checkSupportedReader(table.schemaTableName(), protocol));
+            throw e;
+        }
+        logEntries.protocol().ifPresent(protocol -> checkSupportedReader(table.schemaTableName(), protocol));
 
         MetadataEntry metadataEntry = logEntries.metadata().orElse(null);
         if (metadataEntry == null) {
@@ -1450,7 +1472,23 @@ public class DeltaLakeMetadata
     public void dropSchema(ConnectorSession session, String schemaName, boolean cascade)
     {
         if (cascade) {
-            for (SchemaTableName viewName : listViews(session, Optional.of(schemaName))) {
+            Set<SchemaTableName> viewNames = ImmutableSet.copyOf(listViews(session, Optional.of(schemaName)));
+            // Check all tables before anything is dropped
+            ImmutableList.Builder<LocatedTableHandle> tables = ImmutableList.builder();
+            for (SchemaTableName tableName : listTables(session, Optional.of(schemaName))) {
+                // The listed tables include the views
+                if (viewNames.contains(tableName)) {
+                    continue;
+                }
+                LocatedTableHandle table = getTableHandle(session, tableName, Optional.empty(), Optional.empty());
+                if (table == null) {
+                    LOG.debug("Table disappeared during DROP SCHEMA CASCADE: %s", tableName);
+                    continue;
+                }
+                checkDroppable(table);
+                tables.add(table);
+            }
+            for (SchemaTableName viewName : viewNames) {
                 try {
                     dropView(session, viewName);
                 }
@@ -1458,17 +1496,12 @@ public class DeltaLakeMetadata
                     LOG.debug("View disappeared during DROP SCHEMA CASCADE: %s", viewName);
                 }
             }
-            for (SchemaTableName tableName : listTables(session, Optional.of(schemaName))) {
-                ConnectorTableHandle table = getTableHandle(session, tableName, Optional.empty(), Optional.empty());
-                if (table == null) {
-                    LOG.debug("Table disappeared during DROP SCHEMA CASCADE: %s", tableName);
-                    continue;
-                }
+            for (LocatedTableHandle table : tables.build()) {
                 try {
                     dropTable(session, table);
                 }
                 catch (TableNotFoundException e) {
-                    LOG.debug("Table disappeared during DROP SCHEMA CASCADE: %s", tableName);
+                    LOG.debug("Table disappeared during DROP SCHEMA CASCADE: %s", table.schemaTableName());
                 }
             }
         }
@@ -1965,7 +1998,7 @@ public class DeltaLakeMetadata
             appendAddFileEntries(transactionLogWriter, dataFileInfos, physicalPartitionNames, getPhysicalColumnNames(handle.inputColumns()), true);
             if (handle.readVersion().isPresent()) {
                 long writeTimestamp = Instant.now().toEpochMilli();
-                DeltaLakeTableHandle deltaLakeTableHandle = (DeltaLakeTableHandle) getTableHandle(session, schemaTableName, Optional.empty(), Optional.empty());
+                DeltaLakeTableHandle deltaLakeTableHandle = checkValidTableHandle(getTableHandle(session, schemaTableName, Optional.empty(), Optional.empty()));
                 try (Stream<AddFileEntry> activeFiles = transactionLogAccess.getActiveFiles(session, deltaLakeTableHandle, getTableCredentials(deltaLakeTableHandle.toCredentialsHandle()), getSnapshot(session, deltaLakeTableHandle))) {
                     Iterator<AddFileEntry> addFileEntryIterator = activeFiles.iterator();
                     while (addFileEntryIterator.hasNext()) {
@@ -2917,12 +2950,12 @@ public class DeltaLakeMetadata
         }
 
         String[] names = sourceTableName.split("\\.");
-        DeltaLakeTableHandle tableHandle = (DeltaLakeTableHandle) getTableHandle(session, new SchemaTableName(names[1], names[2]), Optional.empty(), Optional.empty());
+        ConnectorTableHandle tableHandle = getTableHandle(session, new SchemaTableName(names[1], names[2]), Optional.empty(), Optional.empty());
         if (tableHandle == null) {
             throw new TrinoException(DELTA_LAKE_INVALID_TABLE, "Failed to get source table for cloned table by source table name: " + sourceTableName);
         }
 
-        String tableLocation = tableHandle.getLocation();
+        String tableLocation = checkValidTableHandle(tableHandle).getLocation();
         if (!tableLocation.endsWith("/")) {
             tableLocation += "/";
         }
@@ -3603,9 +3636,8 @@ public class DeltaLakeMetadata
     public void dropTable(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
         LocatedTableHandle handle = (LocatedTableHandle) tableHandle;
-        if (handle instanceof DeltaLakeTableHandle deltaLakeTableHandle) {
-            checkUnsupportedUniversalFormat(deltaLakeTableHandle.getMetadataEntry());
-        }
+        checkDroppable(handle);
+        checkNotChangedConcurrently(session, handle);
         boolean deleteData = handle.managed();
         metastore.dropTable(handle.schemaTableName(), handle.location(), deleteData);
         if (deleteData) {
@@ -3620,6 +3652,37 @@ public class DeltaLakeMetadata
         statisticsAccess.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
         tableStatisticsProvider.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
         transactionLogAccess.invalidateCache(handle.schemaTableName(), Optional.of(handle.location()));
+    }
+
+    private static void checkDroppable(LocatedTableHandle handle)
+    {
+        if (handle instanceof DeltaLakeTableHandle deltaLakeTableHandle) {
+            checkUnsupportedUniversalFormat(deltaLakeTableHandle.getMetadataEntry());
+        }
+        if (handle instanceof CorruptedDeltaLakeTableHandle corruptedTableHandle && !corruptedTableHandle.droppable()) {
+            throw corruptedTableHandle.createException();
+        }
+    }
+
+    /// The handle can be older than the current table of the same name, because it can come from a metastore cache, and because
+    /// DROP SCHEMA CASCADE resolves all handles before the first drop. Its location may meanwhile belong to a renamed table.
+    private void checkNotChangedConcurrently(ConnectorSession session, LocatedTableHandle handle)
+    {
+        SchemaTableName tableName = handle.schemaTableName();
+        Table currentTable = tableOperationsProvider.createTableOperations(session).fetchCurrentTable(tableName)
+                .orElseThrow(() -> new TableNotFoundException(tableName));
+        boolean changed;
+        try {
+            DeltaMetastoreTable currentDeltaTable = convertToDeltaMetastoreTable(currentTable);
+            changed = !currentDeltaTable.location().equals(handle.location()) || currentDeltaTable.tableType() != handle.tableType();
+        }
+        catch (TrinoException _) {
+            // Replaced with something that is not a valid Delta Lake table
+            changed = true;
+        }
+        if (changed) {
+            throw new TrinoException(TRANSACTION_CONFLICT, format("Table %s was changed concurrently and was not dropped", tableName));
+        }
     }
 
     @Override
