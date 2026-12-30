@@ -126,7 +126,7 @@ first row.
 ### `protocol.spooling.inlining.max-rows`
 
 - **Type:** [](prop-type-integer)
-- **Default value:** `1000`
+- **Default value:** `50000`
 - **Minimum value:** `1`
 - **Maximum value:** `1000000`
 - **Session property:** `spooling_inlining_max_rows`
@@ -136,12 +136,14 @@ Maximum number of rows to inline per worker.
 ### `protocol.spooling.inlining.max-size`
 
 - **Type:** [](prop-type-data-size)
-- **Default value:** `128kB`
+- **Default value:** `3MB`
 - **Minimum value:** `1kB`
-- **Maximum value:** `1MB`
+- **Maximum value:** `3MB`
 - **Session property:** `spooling_inlining_max_size`
 
-Maximum size of rows to inline per worker.
+Maximum size of rows to inline per worker. Sessions inherit the configured
+value, while explicitly setting `spooling_inlining_max_size` is limited to
+`1MB`.
 
 (prop-spooling-file-system)=
 ## Spooling file system properties
