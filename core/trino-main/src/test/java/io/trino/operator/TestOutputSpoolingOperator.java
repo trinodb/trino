@@ -24,6 +24,9 @@ import io.trino.server.protocol.spooling.SpooledMetadataBlock;
 import io.trino.server.protocol.spooling.SpoolingConfig;
 import io.trino.server.protocol.spooling.SpoolingSessionProperties;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.spool.SpooledLocation;
 import io.trino.spi.spool.SpooledLocation.DirectLocation;
 import io.trino.spi.spool.SpooledSegmentHandle;
@@ -55,6 +58,8 @@ import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.SPOO
 import static io.trino.server.protocol.spooling.SpooledMetadataBlockSerde.deserialize;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.INITIAL_SEGMENT_SIZE;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.INLINING_ENABLED;
+import static io.trino.server.protocol.spooling.SpoolingSessionProperties.INLINING_MAX_ROWS;
+import static io.trino.server.protocol.spooling.SpoolingSessionProperties.INLINING_MAX_SIZE;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.MAX_SEGMENT_SIZE;
 import static io.trino.spi.spool.SpooledLocation.coordinatorLocation;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -172,6 +177,130 @@ public class TestOutputSpoolingOperator
         assertThat(info.spooledRawBytes()).isEqualTo(totalInputBytes);
         assertThat(totalRows(segments.build())).isEqualTo(totalInputRows);
 
+        operator.close();
+        factory.noMoreOperators();
+    }
+
+    @Test
+    public void testTailInliningRespectsSharedPipelineBudget()
+            throws Exception
+    {
+        // Each driver emits 1,500 rows (~13.5 kB > 10 kB segment size and > 1,000 max inline rows).
+        // The oversized page is spooled without exhausting the pipeline budget, leaving a ~363-row
+        // buffered remainder that is tail-inlined at finish() until the shared 1,000-row budget runs out.
+        Session session = testSessionBuilder(spoolingSessionPropertyManager())
+                .setSystemProperty(INLINING_ENABLED, "true")
+                .setSystemProperty(INLINING_MAX_ROWS, "1000")
+                .setSystemProperty(INLINING_MAX_SIZE, "16kB")
+                .setSystemProperty(INITIAL_SEGMENT_SIZE, "10kB")
+                .setSystemProperty(MAX_SEGMENT_SIZE, "10kB")
+                .build();
+
+        PipelineContext pipelineContext = createTaskContext(executor, scheduledExecutor, session)
+                .addPipelineContext(0, true, true, false);
+        OutputSpoolingOperatorFactory factory = new OutputSpoolingOperatorFactory(0, new PlanNodeId("test"), TestOutputSpoolingOperator::rawSizeEncoder, new TestingSpoolingManager());
+
+        long totalInlinedRows = 0;
+        long totalSpooledRows = 0;
+        int driversWithInlinedTail = 0;
+
+        for (int i = 0; i < 3; i++) {
+            Operator operator = factory.createOperator(pipelineContext.addDriverContext());
+            ImmutableList.Builder<SpooledMetadataBlock> segments = ImmutableList.builder();
+            operator.addInput(createSequencePage(List.of(BIGINT), 1_500));
+            collect(operator, segments);
+            operator.finish();
+            while (!operator.isFinished()) {
+                collect(operator, segments);
+            }
+            operator.close();
+
+            List<SpooledMetadataBlock> emitted = segments.build();
+            long inlinedCount = emitted.stream().filter(SpooledMetadataBlock.Inlined.class::isInstance).count();
+            if (inlinedCount > 0) {
+                driversWithInlinedTail++;
+            }
+            for (SpooledMetadataBlock block : emitted) {
+                long rows = block.attributes().get(ROWS_COUNT, Long.class);
+                if (block instanceof SpooledMetadataBlock.Inlined) {
+                    totalInlinedRows += rows;
+                }
+                else {
+                    totalSpooledRows += rows;
+                }
+            }
+        }
+        factory.noMoreOperators();
+
+        // First two drivers inline their buffered tail (~363 rows each); third driver exceeds the shared budget and spools
+        assertThat(driversWithInlinedTail).isEqualTo(2);
+        assertThat(totalInlinedRows).isGreaterThan(0).isLessThanOrEqualTo(1_000);
+        assertThat(totalSpooledRows).isEqualTo(4_500 - totalInlinedRows);
+    }
+
+    @Test
+    public void testRetainedSizeGuardBoundsMemoryForDictionaryPages()
+            throws Exception
+    {
+        long maxSegmentBytes = 1L * 1024 * 1024;
+        long maxExpectedReservedBytes = 4 * maxSegmentBytes; // 2x buffer cap + 1x overshoot page + 1x encoded headroom
+        Session session = createSession(false, "512kB", "1MB");
+
+        DriverContext driverContext = createDriverContext(session);
+        OutputSpoolingOperatorFactory factory = new OutputSpoolingOperatorFactory(0, new PlanNodeId("test"), TestOutputSpoolingOperator::rawSizeEncoder, new TestingSpoolingManager());
+        Operator operator = factory.createOperator(driverContext);
+
+        // 20 pages each retaining ~800 KB dictionary (~16 MB total) with tiny logical size (~9 KB each)
+        long peakReservedMemory = 0;
+        ImmutableList.Builder<SpooledMetadataBlock> segments = ImmutableList.builder();
+        for (int i = 0; i < 20; i++) {
+            long[] dictionaryValues = new long[100_000];
+            Block dictionary = new LongArrayBlock(dictionaryValues.length, Optional.empty(), dictionaryValues);
+            int[] ids = new int[1_000];
+            Page page = new Page(DictionaryBlock.create(ids.length, dictionary, ids));
+
+            assertThat(operator.needsInput()).isTrue();
+            operator.addInput(page);
+            peakReservedMemory = Math.max(peakReservedMemory, driverContext.getMemoryUsage());
+            collect(operator, segments);
+        }
+
+        operator.finish();
+        while (!operator.isFinished()) {
+            collect(operator, segments);
+        }
+        assertThat(driverContext.getMemoryUsage()).isZero();
+        operator.close();
+        factory.noMoreOperators();
+
+        assertThat(totalRows(segments.build())).isEqualTo(20_000);
+        assertThat(peakReservedMemory).isLessThan(maxExpectedReservedBytes);
+    }
+
+    @Test
+    public void testFinishUpdatesMemoryReservation()
+            throws Exception
+    {
+        Session session = createSession(false, "100kB", "200kB");
+        DriverContext driverContext = createDriverContext(session);
+        OutputSpoolingOperatorFactory factory = new OutputSpoolingOperatorFactory(0, new PlanNodeId("test"), TestOutputSpoolingOperator::rawSizeEncoder, new TestingSpoolingManager());
+        Operator operator = factory.createOperator(driverContext);
+
+        // Buffer a single page below initialSegmentSize, then finish() and verify reservation reflects the change
+        operator.addInput(createSequencePage(List.of(BIGINT), 5_000));
+        long memoryBeforeFinish = driverContext.getMemoryUsage();
+        assertThat(memoryBeforeFinish).isGreaterThan(0);
+
+        operator.finish();
+        long memoryAfterFinish = driverContext.getMemoryUsage();
+        assertThat(memoryAfterFinish).isNotEqualTo(memoryBeforeFinish);
+
+        ImmutableList.Builder<SpooledMetadataBlock> segments = ImmutableList.builder();
+        while (!operator.isFinished()) {
+            collect(operator, segments);
+        }
+        assertThat(driverContext.getMemoryUsage()).isZero();
+        assertThat(totalRows(segments.build())).isEqualTo(5_000);
         operator.close();
         factory.noMoreOperators();
     }

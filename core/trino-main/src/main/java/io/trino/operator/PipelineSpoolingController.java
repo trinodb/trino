@@ -62,17 +62,46 @@ public class PipelineSpoolingController
             return next.nextMode(positions, size);
         }
 
-        if (totalInlinedPositions.addAndGet(positions) > inlinedPositions) {
-            inliningExhausted = true;
-            return next.nextMode(positions, size);
-        }
-
-        if (totalInlinedSize.addAndGet(size) > inlinedSize) {
+        if (!tryReserveInliningBudget(positions, size)) {
             inliningExhausted = true;
             return next.nextMode(positions, size);
         }
 
         return execute(INLINE, positions, size);
+    }
+
+    boolean tryInlineTail(long positions, long size)
+    {
+        if (!inliningEnabled || !tryReserveInliningBudget(positions, size)) {
+            return false;
+        }
+        execute(INLINE, positions, size);
+        return true;
+    }
+
+    private boolean tryReserveInliningBudget(long positions, long size)
+    {
+        if (!tryReserveCounter(totalInlinedPositions, positions, inlinedPositions)) {
+            return false;
+        }
+        if (!tryReserveCounter(totalInlinedSize, size, inlinedSize)) {
+            totalInlinedPositions.addAndGet(-positions);
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean tryReserveCounter(AtomicLong counter, long delta, long limit)
+    {
+        while (true) {
+            long current = counter.get();
+            if (current > limit - delta) {
+                return false;
+            }
+            if (counter.compareAndSet(current, current + delta)) {
+                return true;
+            }
+        }
     }
 
     @Override

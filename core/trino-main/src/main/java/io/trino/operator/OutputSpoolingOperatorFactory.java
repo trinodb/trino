@@ -53,6 +53,7 @@ import java.util.function.ToLongFunction;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.math.LongMath.saturatedMultiply;
 import static com.google.common.primitives.Ints.saturatedCast;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.Duration.succinctDuration;
@@ -221,12 +222,14 @@ public class OutputSpoolingOperatorFactory
         static final long SPOOLING_THRESHOLD = DataSize.of(2, MEGABYTE).toBytes(); // this roughly translates to 400 KB compressed segment
 
         private final OperatorSpoolingController operatorController;
-        private final SpoolingController controller;
+        private final PipelineSpoolingController pipelineController;
         private final ZoneId clientZoneId;
         private final AtomicLong spooledSegmentsCount = new AtomicLong();
         private final AtomicLong inlinedSegmentsCount = new AtomicLong();
         private final long maxSegmentSize;
         private final long minSegmentSize;
+        // 2x maxSegmentSize gives headroom for buffering across segment boundaries while bounding retained memory on sliced/dictionary pages
+        private final long maxBufferRetainedBytes;
         private final boolean inliningEnabled;
 
         enum State
@@ -262,16 +265,17 @@ public class OutputSpoolingOperatorFactory
             this.clientZoneId = session.getTimeZoneKey().getZoneId();
             this.maxSegmentSize = getMaxSegmentSize(session).toBytes();
             this.minSegmentSize = min(getInitialSegmentSize(session).toBytes(), maxSegmentSize);
-            this.operatorController = new OperatorSpoolingController(minSegmentSize, maxSegmentSize);
-            this.controller = new PipelineSpoolingController(pipelineContext, operatorController);
+            this.maxBufferRetainedBytes = saturatedMultiply(maxSegmentSize, 2);
             this.inliningEnabled = isInliningEnabled(session);
+            this.operatorController = new OperatorSpoolingController(minSegmentSize, maxSegmentSize);
+            this.pipelineController = new PipelineSpoolingController(pipelineContext, operatorController);
             this.aggregatedMemoryContext = requireNonNull(aggregatedMemoryContext, "aggregatedMemoryContext is null");
             this.queryDataEncoder = requireNonNull(queryDataEncoder, "queryDataEncoder is null");
             this.spoolingManager = requireNonNull(spoolingManager, "spoolingManager is null");
             this.buffer = PageBuffer.create();
             this.localMemoryContext = aggregatedMemoryContext.newLocalMemoryContext(OutputSpoolingOperator.class.getSimpleName());
 
-            this.infoSupplier = new OutputSpoolingInfoSupplier(spoolingTiming, controller, inlinedEncodedBytes, spooledEncodedBytes, inlinedSegmentsCount, spooledSegmentsCount);
+            this.infoSupplier = new OutputSpoolingInfoSupplier(spoolingTiming, pipelineController, inlinedEncodedBytes, spooledEncodedBytes, inlinedSegmentsCount, spooledSegmentsCount);
         }
 
         public Supplier<OutputSpoolingInfo> infoSupplier()
@@ -289,13 +293,18 @@ public class OutputSpoolingOperatorFactory
             checkState(needsInput(), "Operator is already finishing");
             requireNonNull(page, "page is null");
 
-            outputPage = switch (controller.nextMode(page)) {
+            outputPage = switch (pipelineController.nextMode(page)) {
                 case SPOOL -> {
                     buffer.add(page);
                     yield spoolOrInline(false);
                 }
                 case BUFFER -> {
                     buffer.add(page);
+                    // Flush when retained memory exceeds the soft cap (may overshoot by one page) so sliced/dictionary pages cannot blow memory limits
+                    if (buffer.getSize() >= maxBufferRetainedBytes) {
+                        pipelineController.execute(SPOOL, 0, 0);
+                        yield spoolOrInline(false);
+                    }
                     yield null;
                 }
                 case INLINE -> serialize(inline(List.of(page)));
@@ -324,14 +333,17 @@ public class OutputSpoolingOperatorFactory
         public void finish()
         {
             if (state == NEEDS_INPUT) {
-                outputPage = spoolOrInline(true);
+                if (!buffer.isEmpty()) {
+                    pipelineController.finish();
+                    outputPage = spoolOrInline(true);
+                }
                 if (outputPage != null) {
                     state = HAS_LAST_OUTPUT;
-                    controller.finish();
                 }
                 else {
                     state = FINISHED;
                 }
+                updateMemoryReservation();
             }
         }
 
@@ -351,20 +363,27 @@ public class OutputSpoolingOperatorFactory
             for (int i = 0; i < partitions.size(); i++) {
                 boolean isLastPartition = i == partitions.size() - 1;
                 List<Page> partition = partitions.get(i);
-                long rows = reduce(partition, Page::getPositionCount);
-                long size = reduce(partition, Page::getSizeInBytes);
+                long rows = 0;
+                long size = 0;
+                long retainedSize = 0;
+                for (Page page : partition) {
+                    rows += page.getPositionCount();
+                    size += page.getSizeInBytes();
+                    retainedSize += page.getRetainedSizeInBytes();
+                }
 
-                if (lastPage && inliningEnabled && isLastPartition && size < SPOOLING_THRESHOLD) {
-                    // If the last partition is small enough, inline it to save the overhead of spooling
+                if (lastPage && isLastPartition && size < SPOOLING_THRESHOLD && pipelineController.tryInlineTail(rows, size)) {
+                    // controller.finish() already accounted buffered rows as spooled; move them to inline metrics
+                    operatorController.subtractSpooled(rows, size);
                     spooledMetadataBuilder.addAll(inline(partition));
                     continue;
                 }
 
-                if (!lastPage && isLastPartition && size < minSegmentSize) {
+                if (!lastPage && isLastPartition && size < minSegmentSize && retainedSize < maxBufferRetainedBytes) {
                     // Add remaining pages to the buffer to be spooled or inlined later and resync controller state
                     buffer.addAll(partition);
                     operatorController.subtractSpooled(rows, size);
-                    controller.execute(BUFFER, rows, size);
+                    pipelineController.execute(BUFFER, rows, size);
                     continue;
                 }
 

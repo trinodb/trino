@@ -130,12 +130,12 @@ class TestSpoolingController
         assertThat(positionsDriver2.nextMode(40, 400)).isEqualTo(INLINE);
         // Zero-row page at exact limit is still allowed
         assertThat(positionsDriver2.nextMode(0, 0)).isEqualTo(INLINE);
-        // Each driver crosses the limit once, then sets its local exhausted flag
+        // Each driver fails the reservation once without charging rejected rows, then sets its local exhausted flag
         assertThat(positionsDriver1.nextMode(50, 500)).isEqualTo(BUFFER);
         assertThat(positionsDriver2.nextMode(50, 500)).isEqualTo(BUFFER);
         long positionsAfterExhaustion = totalInlinedPositions.get();
         long sizeAfterExhaustion = totalInlinedSize.get();
-        assertThat(positionsAfterExhaustion).isEqualTo(200);
+        assertThat(positionsAfterExhaustion).isEqualTo(100);
         assertThat(sizeAfterExhaustion).isEqualTo(1000);
 
         for (int i = 0; i < 100; i++) {
@@ -170,8 +170,8 @@ class TestSpoolingController
         assertThat(sizeDriver2.nextMode(10, 500)).isEqualTo(BUFFER);
         long sizeLimitPositionsAfterExhaustion = sizeLimitPositions.get();
         long sizeLimitBytesAfterExhaustion = sizeLimitBytes.get();
-        assertThat(sizeLimitPositionsAfterExhaustion).isEqualTo(30);
-        assertThat(sizeLimitBytesAfterExhaustion).isEqualTo(1600);
+        assertThat(sizeLimitPositionsAfterExhaustion).isEqualTo(10);
+        assertThat(sizeLimitBytesAfterExhaustion).isEqualTo(600);
 
         for (int i = 0; i < 100; i++) {
             assertThat(sizeDriver1.nextMode(10, 500)).isIn(BUFFER, SPOOL);
@@ -214,6 +214,39 @@ class TestSpoolingController
                 .verifyNextMode(80, 1000, SPOOL)
                 .verifyEmptyBuffer()
                 .verifySpooled(2, 230, 3200);
+    }
+
+    @Test
+    public void testTryInlineTailRespectsSharedBudgetAfterRejectedPage()
+    {
+        AtomicLong totalInlinedPositions = new AtomicLong();
+        AtomicLong totalInlinedSize = new AtomicLong();
+        PipelineSpoolingController driver1 = new PipelineSpoolingController(
+                totalInlinedPositions,
+                totalInlinedSize,
+                true,
+                100,
+                1_000,
+                new OperatorSpoolingController(900, 16_000));
+        PipelineSpoolingController driver2 = new PipelineSpoolingController(
+                totalInlinedPositions,
+                totalInlinedSize,
+                true,
+                100,
+                1_000,
+                new OperatorSpoolingController(900, 16_000));
+
+        // Oversized page is spooled without permanently exhausting the shared pipeline budget
+        assertThat(driver1.nextMode(150, 1_500)).isEqualTo(SPOOL);
+        assertThat(totalInlinedPositions.get()).isZero();
+        assertThat(totalInlinedSize.get()).isZero();
+
+        // A smaller trailing partition that fits alone can still be inlined, but a second one cannot exceed the shared budget
+        assertThat(driver1.tryInlineTail(60, 600)).isTrue();
+        assertThat(driver2.tryInlineTail(60, 600)).isFalse();
+        assertThat(driver2.tryInlineTail(40, 400)).isTrue();
+        assertThat(totalInlinedPositions.get()).isEqualTo(100);
+        assertThat(totalInlinedSize.get()).isEqualTo(1_000);
     }
 
     private record SpoolingControllerAssertions(SpoolingController controller)
