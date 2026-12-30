@@ -505,11 +505,12 @@ public final class IrExpressions
     {
         return switch (expression) {
             // These expressions never fail
-            case Bind _, Constant _, Lambda _, Reference _ -> false;
+            case Constant _, Lambda _, Reference _ -> false;
             case FieldReference e -> mayFail(plannerContext, charVarcharCoercion, e.base());
 
             // These expressions need to verify their operands
             case Array e -> e.elements().stream().anyMatch(element -> mayFail(plannerContext, charVarcharCoercion, element));
+            case Bind e -> e.values().stream().anyMatch(value -> mayFail(plannerContext, charVarcharCoercion, value));
             case Call e -> switch (matchComparison(e)) {
                 case null -> mayFail(e) || e.arguments().stream().anyMatch(argument -> mayFail(plannerContext, charVarcharCoercion, argument));
                 case Comparison comparison -> mayFail(plannerContext, charVarcharCoercion, comparison.left()) || mayFail(plannerContext, charVarcharCoercion, comparison.right());
@@ -523,7 +524,8 @@ public final class IrExpressions
             case Let e -> mayFail(plannerContext, charVarcharCoercion, e.value()) || mayFail(plannerContext, charVarcharCoercion, e.body());
             case Logical e -> e.terms().stream().anyMatch(argument -> mayFail(plannerContext, charVarcharCoercion, argument));
             case Row e -> e.items().stream().anyMatch(argument -> mayFail(plannerContext, charVarcharCoercion, argument));
-            case Match e -> mayFail(plannerContext, charVarcharCoercion, e.operand()) || e.clauses().stream().anyMatch(clause -> mayFail(plannerContext, charVarcharCoercion, clause.lambda().body()) || mayFail(plannerContext, charVarcharCoercion, clause.result())) ||
+            case Match e -> mayFail(plannerContext, charVarcharCoercion, e.operand()) ||
+                    e.clauses().stream().anyMatch(clause -> mayFail(plannerContext, charVarcharCoercion, clause.predicate()) || mayFail(plannerContext, charVarcharCoercion, clause.lambda().body()) || mayFail(plannerContext, charVarcharCoercion, clause.result())) ||
                     mayFail(plannerContext, charVarcharCoercion, e.defaultValue());
         };
     }

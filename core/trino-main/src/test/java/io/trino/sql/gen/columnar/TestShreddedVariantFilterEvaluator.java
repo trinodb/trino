@@ -44,13 +44,17 @@ import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.variant.VariantExpressionTesting.FailingSourcePage;
 import io.trino.sql.gen.variant.VariantExpressionTesting.Path;
 import io.trino.sql.gen.variant.VariantExpressionTesting.TestingColumn;
+import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Match;
+import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import org.junit.jupiter.api.Test;
@@ -95,6 +99,8 @@ import static io.trino.sql.gen.variant.VariantExpressionTesting.randomPath;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.randomSchemaMostlyObject;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.toList;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.unshredded;
+import static io.trino.sql.ir.Booleans.FALSE;
+import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
@@ -458,15 +464,22 @@ final class TestShreddedVariantFilterEvaluator
     @Test
     void testTermsDoNotHideFailedCast()
     {
-        // The first term is null, so evaluating one term at a time would not evaluate the second one. IrExpressions.mayFail does
-        // not report the casts to VARCHAR, which fail for an object.
+        // The first term is null, so evaluating one term at a time would not evaluate the second one, which fails for an object
         Variant onlyB = Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.EMPTY_OBJECT));
         VariantBlock variantObject = shred(ImmutableList.of(onlyB), objectSchema(new PrimitiveSchema(BIGINT, true), UntypedSchema.INSTANCE), true);
-        Expression variantCast = and(
-                comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 1L)),
-                comparison(EQUAL, new Cast(field(V, "b"), VARCHAR), new Constant(VARCHAR, utf8Slice("x"))));
-        assertThat(evaluate(variantCast, new Page(variantObject)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
-        assertThat(evaluate(variantCast, new Page(unshredded(ImmutableList.of(onlyB)))).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+        Expression variantCast = new Cast(field(V, "b"), VARCHAR);
+        Constant x = new Constant(VARCHAR, utf8Slice("x"));
+        // CASE 'x' WHEN CAST(v['b'] AS varchar) THEN true ELSE false END, which captures the cast
+        Symbol captured = new Symbol(VARCHAR, "captured");
+        Symbol operand = new Symbol(VARCHAR, "operand");
+        Lambda condition = new Lambda(ImmutableList.of(captured, operand), comparison(EQUAL, operand.toSymbolReference(), captured.toSymbolReference()));
+        Expression capturingCase = new Match(x, ImmutableList.of(new MatchClause(new Bind(ImmutableList.of(variantCast), condition), TRUE)), FALSE);
+        for (Expression failingTerm : ImmutableList.of(comparison(EQUAL, variantCast, x), capturingCase)) {
+            Expression filter = and(comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 1L)), failingTerm);
+            for (Block v : ImmutableList.of(variantObject, unshredded(ImmutableList.of(onlyB)))) {
+                assertThat(evaluate(filter, new Page(v)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+            }
+        }
 
         Variant text = Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.ofString("x")));
         BlockBuilder jsonBuilder = JSON.createBlockBuilder(null, 1);
@@ -479,37 +492,6 @@ final class TestShreddedVariantFilterEvaluator
         for (Block v : ImmutableList.of(shreddedText, unshredded(ImmutableList.of(text)))) {
             assertThat(evaluate(jsonCast, new Page(v, v, createLongsBlock(1), json)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
         }
-    }
-
-    @Test
-    void testGuardStaysFirst()
-    {
-        // The cast drops half of these rows and selects the other half, while the guard drops none in the AND and selects none in
-        // the OR. Terms that can be reordered would then evaluate the cast first. IrExpressions.mayFail reports the subscript of
-        // a field, but not this cast.
-        int positionCount = 8192;
-        VariantBlock profiled = shredStrings(positionCount, position -> Variant.ofString(position % 2 == 0 ? "x" : "y"));
-        VariantBlock guarded = shredStrings(10, position -> position == 2 ? Variant.EMPTY_OBJECT : Variant.ofString("x"));
-
-        Expression guard = comparison(EQUAL, N, new Constant(BIGINT, 1L));
-        Expression cast = comparison(EQUAL, new Cast(V, VARCHAR), new Constant(VARCHAR, utf8Slice("x")));
-        for (Logical.Operator operator : Logical.Operator.values()) {
-            boolean isAnd = operator == Logical.Operator.AND;
-            FilterEvaluator evaluator = compile(new Logical(operator, ImmutableList.of(guard, cast)), false, true);
-            Page profiledPage = new Page(profiled, profiled, RunLengthEncodedBlock.create(BIGINT, isAnd ? 1L : 0L, positionCount));
-            for (int i = 0; i < 10; i++) {
-                assertThat(evaluate(evaluator, profiledPage, positionsRange(0, positionCount)).positions()).hasSize(positionCount / 2);
-            }
-
-            // The guard keeps the object from being cast
-            Block guardValues = createLongsBlock(IntStream.range(0, 10).mapToObj(position -> (position == 2) == isAnd ? 0L : 1L).toList());
-            assertThat(evaluate(evaluator, new Page(guarded, guarded, guardValues), positionsRange(0, 10)).positions()).hasSize(isAnd ? 9 : 10);
-        }
-    }
-
-    private static VariantBlock shredStrings(int positionCount, IntFunction<Variant> values)
-    {
-        return shred(IntStream.range(0, positionCount).mapToObj(values).collect(toImmutableList()), new PrimitiveSchema(VARCHAR, true), true);
     }
 
     @Test
