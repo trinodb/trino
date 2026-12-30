@@ -17,6 +17,7 @@ import io.trino.spi.block.MapHashTables.HashBuildMode;
 import io.trino.spi.type.MapType;
 
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.spi.block.BlockUtil.buildBlockRegion;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
@@ -94,8 +95,8 @@ public class BufferedMapValueBuilder
         int endSize = keyBlockBuilder.getPositionCount();
 
         // build the map block
-        Block keyBlock = keyBlockBuilder.build().getRegion(startSize, endSize - startSize);
-        Block valueBlock = valueBlockBuilder.build().getRegion(startSize, endSize - startSize);
+        Block keyBlock = buildBlockRegion(keyBlockBuilder, startSize, endSize - startSize);
+        Block valueBlock = buildBlockRegion(valueBlockBuilder, startSize, endSize - startSize);
         return new SqlMap(mapType, hashBuildMode, keyBlock, valueBlock);
     }
 
