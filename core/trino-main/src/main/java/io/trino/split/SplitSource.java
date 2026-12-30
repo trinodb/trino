@@ -16,23 +16,20 @@ package io.trino.split;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.connector.CatalogHandle;
 import io.trino.metadata.Split;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.metrics.Metrics;
 
-import java.io.Closeable;
 import java.util.List;
 import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
 public interface SplitSource
-        extends Closeable
+        extends UncheckedCloseable
 {
     CatalogHandle getCatalogHandle();
 
     ListenableFuture<SplitBatch> getNextBatch(int maxSize);
-
-    @Override
-    void close();
 
     boolean isFinished();
 

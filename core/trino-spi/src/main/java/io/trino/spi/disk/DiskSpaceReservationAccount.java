@@ -14,9 +14,9 @@
 package io.trino.spi.disk;
 
 import com.google.errorprone.annotations.ThreadSafe;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.Unstable;
 
-import java.io.Closeable;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -34,7 +34,7 @@ import java.util.concurrent.CompletableFuture;
 @ThreadSafe
 @Unstable
 public interface DiskSpaceReservationAccount
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Reserves bytes ahead of writing them.

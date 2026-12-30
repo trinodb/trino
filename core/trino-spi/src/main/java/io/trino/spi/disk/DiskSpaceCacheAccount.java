@@ -14,9 +14,9 @@
 package io.trino.spi.disk;
 
 import com.google.errorprone.annotations.ThreadSafe;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.Unstable;
 
-import java.io.Closeable;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -25,7 +25,7 @@ import java.util.concurrent.CompletableFuture;
 @ThreadSafe
 @Unstable
 public interface DiskSpaceCacheAccount
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Returns the bytes the cache may hold now, between 0 and its maximum.
