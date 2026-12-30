@@ -26,7 +26,6 @@ import io.trino.sql.gen.variant.ShreddedVariantReader.ShreddedInput;
 import io.trino.sql.gen.variant.ShreddedVariantReader.SplitPositions;
 import io.trino.sql.gen.variant.VariantPaths;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.ir.Logical;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
 
@@ -37,14 +36,18 @@ import java.util.function.Supplier;
 
 import static io.trino.sql.gen.columnar.ColumnarFilterEvaluators.createColumnarFilterEvaluator;
 import static io.trino.sql.gen.variant.VariantPaths.extractVariantPaths;
-import static io.trino.sql.ir.IrExpressions.mayFail;
-import static io.trino.sql.ir.IrUtils.preOrder;
 import static java.util.Objects.requireNonNull;
 
 /// Evaluates a filter on the shredded columns of its `VARIANT` inputs, where they have the fields that the filter reads.
 ///
 /// Rows with a value that is not in a shredded column, or that does not fit the integer type it is cast to, are evaluated by the
 /// original filter, as is every row of a page that is not shredded.
+///
+/// The terms of an AND or OR on the shredded columns are evaluated like those on ordinary columns, see [AndFilterEvaluator]. A term
+/// of an AND is then not evaluated for the rows where an earlier term is NULL. The second bound of a range is evaluated together with
+/// the first one, see [SameColumnRange], so the terms between them are not evaluated for the rows that it excludes. The original
+/// filter does evaluate the terms for these rows, so an error in such a row may not be reported. This includes NOT (x OR y), which is
+/// evaluated as an AND.
 @NotThreadSafe
 final class ShreddedVariantFilterEvaluator
         implements FilterEvaluator
@@ -73,10 +76,6 @@ final class ShreddedVariantFilterEvaluator
             Expression rewritten = paths.rewrite(types, plannerContext.getMetadata(), plannerContext.getTypeManager(), charVarcharCoercion);
             Map<Symbol, Integer> rewrittenLayout = paths.rewrittenLayout(types);
             FallbackFilterCompiler rowWiseCompiler = FallbackFilterCompiler.pageFiltersOnly(pageFilterCompiler, rewrittenLayout);
-            // The terms of a logical expression are not evaluated for the same rows as in the original filter, which can hide an error
-            if (preOrder(rewritten).anyMatch(Logical.class::isInstance) && mayFail(plannerContext, charVarcharCoercion, rewritten)) {
-                return rowWiseCompiler.compile(rewritten);
-            }
             return createColumnarFilterEvaluator(charVarcharCoercion, rewritten, rewrittenLayout, compiler, Optional.of(rowWiseCompiler), filterReorderingEnabled, false)
                     .orElseGet(() -> rowWiseCompiler.compile(rewritten));
         });
