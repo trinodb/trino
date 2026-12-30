@@ -15,6 +15,7 @@ package io.trino.server.protocol;
 
 import io.trino.client.QueryData;
 import io.trino.server.ExternalUriInfo;
+import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 
 import java.util.function.Consumer;
@@ -24,6 +25,16 @@ import static io.trino.spi.StandardErrorCode.SERIALIZATION_ERROR;
 public interface QueryDataProducer
 {
     QueryData produce(ExternalUriInfo uriInfo, QueryResultRows rows, Consumer<TrinoException> throwableConsumer);
+
+    default int targetSegmentsPerResponse()
+    {
+        return Integer.MAX_VALUE;
+    }
+
+    default int countSpooledSegments(Page page)
+    {
+        return 0;
+    }
 
     default void close() {}
 

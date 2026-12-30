@@ -26,6 +26,9 @@ import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.client.Column;
 import io.trino.client.QueryResults;
+import io.trino.client.spooling.DataAttributes;
+import io.trino.client.spooling.EncodedQueryData;
+import io.trino.client.spooling.Segment;
 import io.trino.exchange.ExchangeDataSource;
 import io.trino.exchange.ExchangeInput;
 import io.trino.execution.BaseTestSqlTaskManager.MockLocationFactory;
@@ -37,6 +40,8 @@ import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.QueryState;
 import io.trino.execution.StageId;
 import io.trino.execution.StageState;
+import io.trino.execution.buffer.PageSerializer;
+import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
 import io.trino.memory.ClusterMemoryManager;
 import io.trino.memory.MemoryInfo;
@@ -48,6 +53,10 @@ import io.trino.server.BasicQueryStats;
 import io.trino.server.ExternalUriInfo;
 import io.trino.server.ResultQueryInfo;
 import io.trino.server.ServerConfig;
+import io.trino.server.protocol.spooling.SpooledMetadataBlock;
+import io.trino.server.protocol.spooling.SpooledMetadataBlockSerde;
+import io.trino.server.protocol.spooling.SpoolingQueryDataProducer;
+import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import org.junit.jupiter.api.Test;
 import org.weakref.jmx.MBeanExporter;
@@ -62,6 +71,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -73,8 +83,14 @@ import java.util.concurrent.atomic.AtomicInteger;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.tracing.Tracing.noopTracer;
+import static io.trino.client.spooling.DataAttribute.EXPIRES_AT;
+import static io.trino.client.spooling.DataAttribute.ROWS_COUNT;
+import static io.trino.client.spooling.DataAttribute.SEGMENT_SIZE;
+import static io.trino.client.spooling.DataAttribute.UNCOMPRESSED_SIZE;
 import static io.trino.execution.BasicStageStats.EMPTY_STAGE_STATS;
+import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.plugin.base.util.JsonUtils.jsonFactory;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -82,10 +98,115 @@ import static io.trino.testing.TestingSession.testSessionBuilder;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 class TestQuery
 {
+    @Test
+    void testSpooledSegmentBatchTargetAndFullDrain()
+            throws Exception
+    {
+        Session session = testSessionBuilder()
+                .setQueryDataEncoding(Optional.of("json+zstd"))
+                .build();
+        List<Slice> serializedPages = createSpooledPages(session, 2_000);
+        int targetSegments = SpoolingQueryDataProducer.TARGET_SPOOLED_SEGMENTS_PER_RESPONSE;
+
+        try (QueryFixture fixture = createQueryFixture(session, serializedPages, true)) {
+            ExternalUriInfo externalUriInfo = new ExternalUriInfo(MockUriInfo.from("http://coordinator:8080/v1/statement/executing/q/s/0"), "");
+
+            int totalSegments = 0;
+            long expectedOffset = 0;
+            int responses = 0;
+            long token = 0;
+            while (totalSegments < 2_000) {
+                QueryResultsResponse response = fixture.query.waitForResults(token++, externalUriInfo, new Duration(1, SECONDS)).get();
+                EncodedQueryData data = (EncodedQueryData) response.queryResults().getData();
+                if (responses == 0) {
+                    assertThat(data.getSegments()).hasSize(targetSegments);
+                    assertThat(response.queryResults().getNextUri()).isNotNull();
+                }
+                assertThat(data.getSegments().size()).isLessThanOrEqualTo(targetSegments);
+                for (Segment segment : data.getSegments()) {
+                    assertThat(segment.getOffset()).isEqualTo(expectedOffset);
+                    expectedOffset += segment.getRowsCount();
+                }
+                totalSegments += data.getSegments().size();
+                responses++;
+            }
+
+            assertThat(totalSegments).isEqualTo(2_000);
+            assertThat(responses).isEqualTo((2_000 + targetSegments - 1) / targetSegments);
+            assertThat(fixture.dataSource.isFinished()).isTrue();
+            fixture.query.dispose();
+            assertThat(fixture.dataSource.closed).isTrue();
+        }
+    }
+
+    @Test
+    void testMultiSegmentPagesCrossingTargetAndInlinePagesNotCounted()
+            throws Exception
+    {
+        Session session = testSessionBuilder()
+                .setQueryDataEncoding(Optional.of("json+zstd"))
+                .build();
+        PagesSerdeFactory serdeFactory = createExchangePagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, session);
+        PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
+
+        List<SpooledMetadataBlock> page1Blocks = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+            page1Blocks.add(spooledBlock(i));
+        }
+        for (int i = 0; i < 5; i++) {
+            page1Blocks.add(inlineBlock(i));
+        }
+        List<SpooledMetadataBlock> page2Blocks = new ArrayList<>();
+        for (int i = 40; i < 70; i++) {
+            page2Blocks.add(spooledBlock(i));
+        }
+        List<SpooledMetadataBlock> page3Blocks = new ArrayList<>();
+        for (int i = 70; i < 80; i++) {
+            page3Blocks.add(spooledBlock(i));
+        }
+
+        List<Slice> spooledMix = List.of(
+                serializer.serialize(SpooledMetadataBlockSerde.serialize(page1Blocks)),
+                serializer.serialize(SpooledMetadataBlockSerde.serialize(page2Blocks)),
+                serializer.serialize(SpooledMetadataBlockSerde.serialize(page3Blocks)));
+
+        try (QueryFixture fixture = createQueryFixture(session, spooledMix, true)) {
+            ExternalUriInfo externalUriInfo = new ExternalUriInfo(MockUriInfo.from("http://coordinator:8080/v1/statement/executing/q/s/0"), "");
+
+            // Page 1 has 40 spooled + 5 inline (below 64 target), so page 2 (30 spooled) is also included (70 spooled + 5 inline = 75)
+            QueryResultsResponse first = fixture.query.waitForResults(0, externalUriInfo, new Duration(1, SECONDS)).get();
+            EncodedQueryData firstData = (EncodedQueryData) first.queryResults().getData();
+            assertThat(firstData.getSegments()).hasSize(75);
+            assertThat(first.queryResults().getNextUri()).isNotNull();
+
+            // Page 3 begins the next response
+            QueryResultsResponse second = fixture.query.waitForResults(1, externalUriInfo, new Duration(1, SECONDS)).get();
+            EncodedQueryData secondData = (EncodedQueryData) second.queryResults().getData();
+            assertThat(secondData.getSegments()).hasSize(10);
+            assertThat(secondData.getSegments().getFirst().getOffset())
+                    .isEqualTo(firstData.getSegments().stream().mapToLong(Segment::getRowsCount).sum());
+            assertThat(fixture.dataSource.isFinished()).isTrue();
+        }
+
+        // Inline-only pages do not count toward the spooled segment target
+        List<Slice> inlinePages = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            inlinePages.add(serializer.serialize(SpooledMetadataBlockSerde.serialize(inlineBlock(i))));
+        }
+        try (QueryFixture fixture = createQueryFixture(session, inlinePages, true)) {
+            ExternalUriInfo externalUriInfo = new ExternalUriInfo(MockUriInfo.from("http://coordinator:8080/v1/statement/executing/q/s/0"), "");
+            QueryResultsResponse response = fixture.query.waitForResults(0, externalUriInfo, new Duration(1, SECONDS)).get();
+            EncodedQueryData data = (EncodedQueryData) response.queryResults().getData();
+            assertThat(data.getSegments()).hasSize(100);
+            assertThat(fixture.dataSource.isFinished()).isTrue();
+        }
+    }
+
     @Test
     void testMarkResultsConsumedIfReadyOnlyInvokesOnce()
     {
@@ -126,6 +247,42 @@ class TestQuery
             assertThat(output.toString(StandardCharsets.UTF_8))
                     .isEqualTo("[[\"added_files_count\",3]]");
         }
+    }
+
+    private static SpooledMetadataBlock spooledBlock(int index)
+    {
+        DataAttributes attributes = DataAttributes.builder()
+                .set(ROWS_COUNT, 10_000L)
+                .set(SEGMENT_SIZE, 4_000_000)
+                .set(UNCOMPRESSED_SIZE, 16_000_000)
+                .set(EXPIRES_AT, "2026-12-29T12:00:00Z")
+                .build();
+        return new SpooledMetadataBlock.Spooled(
+                attributes,
+                utf8Slice("encodedIdentifierPayload_" + index + "_ABCDEFGHJKMNPQRSTVWXYZ0123456789-_="),
+                Optional.empty(),
+                ImmutableMap.of());
+    }
+
+    private static SpooledMetadataBlock inlineBlock(int index)
+    {
+        DataAttributes attributes = DataAttributes.builder()
+                .set(ROWS_COUNT, 1L)
+                .set(SEGMENT_SIZE, 8)
+                .build();
+        return SpooledMetadataBlock.forInlineData(attributes, utf8Slice("row-" + index));
+    }
+
+    private static List<Slice> createSpooledPages(Session session, int count)
+    {
+        PagesSerdeFactory serdeFactory = createExchangePagesSerdeFactory(TESTING_BLOCK_ENCODING_SERDE, session);
+        PageSerializer serializer = serdeFactory.createSerializer(Optional.empty());
+        List<Slice> serializedPages = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {
+            Page page = SpooledMetadataBlockSerde.serialize(spooledBlock(i));
+            serializedPages.add(serializer.serialize(page));
+        }
+        return serializedPages;
     }
 
     private static QueryFixture createQueryFixture(Session session, List<Slice> pages, boolean setOutputInfo)
