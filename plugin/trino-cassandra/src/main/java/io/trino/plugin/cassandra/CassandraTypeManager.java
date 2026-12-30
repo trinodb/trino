@@ -357,6 +357,25 @@ public class CassandraTypeManager
         };
     }
 
+    public static boolean isFloatingPointZero(CassandraType type, Object trinoNativeValue)
+    {
+        return switch (type.kind()) {
+            case DOUBLE -> (double) trinoNativeValue == 0;
+            case FLOAT -> intBitsToFloat(toIntExact((long) trinoNativeValue)) == 0;
+            default -> false;
+        };
+    }
+
+    /// Trino equates signed zeros, while Cassandra stores them as different keys and orders -0.0 before 0.0.
+    public static Object floatingPointZero(CassandraType type, boolean negative)
+    {
+        return switch (type.kind()) {
+            case DOUBLE -> negative ? -0.0 : 0.0;
+            case FLOAT -> (long) floatToRawIntBits(negative ? -0.0f : 0.0f);
+            default -> throw new IllegalArgumentException("Not a floating point type: " + type.kind());
+        };
+    }
+
     // TODO unify with getColumnValueForCql
     public String toCqlLiteral(CassandraType type, Object trinoNativeValue)
     {

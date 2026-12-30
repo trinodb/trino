@@ -38,7 +38,9 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Predicates.in;
 import static com.google.common.base.Predicates.not;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.plugin.cassandra.CassandraTypeManager.floatingPointZero;
 import static io.trino.plugin.cassandra.CassandraTypeManager.isCqlLiteralSupported;
+import static io.trino.plugin.cassandra.CassandraTypeManager.isFloatingPointZero;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toList;
 
@@ -100,7 +102,8 @@ public class CassandraPartitionManager
                 CassandraColumnHandle column = (CassandraColumnHandle) entry.getKey();
                 Domain domain = entry.getValue();
                 if (column.indexed() && isCqlLiteralSupported(column.cassandraType()) && domain.isSingleValue() &&
-                        !(domain.getValues() instanceof FloatingPointValueSet floatingPoint && floatingPoint.isNaNAllowed())) {
+                        !(domain.getValues() instanceof FloatingPointValueSet floatingPoint && floatingPoint.isNaNAllowed()) &&
+                        !isFloatingPointZero(column.cassandraType(), domain.getSingleValue())) {
                     sb.append(CassandraCqlUtils.validColumnName(column.name()))
                             .append(" = ")
                             .append(cassandraTypeManager.toCqlLiteral(column.cassandraType(), entry.getValue().getSingleValue()));
@@ -164,7 +167,11 @@ public class CassandraPartitionManager
                             Object value = range.getSingleValue();
 
                             CassandraType valueType = columnHandle.cassandraType();
-                            if (valueType.kind().isSupportedPartitionKey()) {
+                            if (isFloatingPointZero(valueType, value)) {
+                                columnValues.add(floatingPointZero(valueType, true));
+                                columnValues.add(floatingPointZero(valueType, false));
+                            }
+                            else if (valueType.kind().isSupportedPartitionKey()) {
                                 columnValues.add(value);
                             }
                         }

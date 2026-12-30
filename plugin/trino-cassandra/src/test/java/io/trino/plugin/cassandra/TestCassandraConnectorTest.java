@@ -804,6 +804,37 @@ public class TestCassandraConnectorTest
     }
 
     @Test
+    public void testPredicateOnSignedZero()
+    {
+        for (String type : List.of("double", "float")) {
+            String trinoType = type.equals("float") ? "REAL" : "DOUBLE";
+            try (TestCassandraTable partitioned = testTable("zero_partition", List.of(partitionColumn("x", type), generalColumn("n", "int")), List.of("-1.0, 1", "-0.0, 2", "0.0, 3", "1.0, 4"));
+                    TestCassandraTable clustering = testTable("zero_clustering", List.of(partitionColumn("id", "int"), clusterColumn("x", type), generalColumn("n", "int")), List.of("1, -1.0, 1", "1, -0.0, 2", "1, 0.0, 3", "1, 1.0, 4"));
+                    TestCassandraTable indexed = testTable("zero_indexed", List.of(partitionColumn("n", "int"), generalColumn("x", type)), List.of("1, -1.0", "2, -0.0", "3, 0.0", "4, 1.0"))) {
+                onCassandra("CREATE INDEX ON %s (x)".formatted(indexed.getTableName()));
+                for (String from : List.of(partitioned.getTableName() + " WHERE", clustering.getTableName() + " WHERE id = 1 AND", indexed.getTableName() + " WHERE")) {
+                    for (String zero : List.of("%s '0.0'".formatted(trinoType), "%s '-0.0'".formatted(trinoType))) {
+                        String select = "SELECT n FROM " + from + " x ";
+                        String one = "%s '1.0'".formatted(trinoType);
+                        assertThat(query(select + "= " + zero)).matches("VALUES 2, 3");
+                        assertThat(query(select + "<> " + zero)).matches("VALUES 1, 4");
+                        assertThat(query(select + "IN (" + zero + ", " + one + ")")).matches("VALUES 2, 3, 4");
+                        assertThat(query(select + ">= " + zero)).matches("VALUES 2, 3, 4");
+                        assertThat(query(select + "> " + zero)).matches("VALUES 4");
+                        assertThat(query(select + "<= " + zero)).matches("VALUES 1, 2, 3");
+                        assertThat(query(select + "< " + zero)).matches("VALUES 1");
+                        assertThat(query(select + "BETWEEN " + zero + " AND " + one)).matches("VALUES 2, 3, 4");
+                    }
+                }
+                assertUpdate("DELETE FROM " + partitioned.getTableName() + " WHERE x = " + trinoType + " '0.0'");
+                assertQuery("SELECT n FROM " + partitioned.getTableName(), "VALUES 1, 4");
+                assertUpdate("DELETE FROM " + clustering.getTableName() + " WHERE id = 1 AND x = " + trinoType + " '0.0'");
+                assertQuery("SELECT n FROM " + clustering.getTableName(), "VALUES 1, 4");
+            }
+        }
+    }
+
+    @Test
     public void testMultiplePartitionClusteringPredicates()
     {
         try (TestCassandraTable testCassandraTable = testTable(

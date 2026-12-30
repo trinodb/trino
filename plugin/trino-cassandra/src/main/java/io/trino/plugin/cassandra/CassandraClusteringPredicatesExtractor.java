@@ -27,7 +27,9 @@ import java.util.List;
 import java.util.Set;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.plugin.cassandra.CassandraTypeManager.floatingPointZero;
 import static io.trino.plugin.cassandra.CassandraTypeManager.isCqlLiteralSupported;
+import static io.trino.plugin.cassandra.CassandraTypeManager.isFloatingPointZero;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
@@ -84,7 +86,7 @@ public class CassandraClusteringPredicatesExtractor
                         }
                         if (ranges.getOrderedRanges().stream().allMatch(Range::isSingleValue)) {
                             String inValues = ranges.getOrderedRanges().stream()
-                                    .map(range -> toCqlLiteral(columnHandle, range.getSingleValue()))
+                                    .flatMap(range -> toCqlLiterals(columnHandle, range.getSingleValue()).stream())
                                     .collect(joining(","));
                             fullyPushedColumnPredicates.add(columnHandle);
                             return CassandraCqlUtils.validColumnName(columnHandle.name()) + " IN (" + inValues + ")";
@@ -133,16 +135,37 @@ public class CassandraClusteringPredicatesExtractor
         return cassandraTypeManager.toCqlLiteral(columnHandle.cassandraType(), value);
     }
 
+    private List<String> toCqlLiterals(CassandraColumnHandle columnHandle, Object value)
+    {
+        CassandraType type = columnHandle.cassandraType();
+        if (isFloatingPointZero(type, value)) {
+            return ImmutableList.of(
+                    toCqlLiteral(columnHandle, floatingPointZero(type, true)),
+                    toCqlLiteral(columnHandle, floatingPointZero(type, false)));
+        }
+        return ImmutableList.of(toCqlLiteral(columnHandle, value));
+    }
+
+    private static Object withZeroSign(CassandraColumnHandle columnHandle, Object value, boolean negative)
+    {
+        CassandraType type = columnHandle.cassandraType();
+        return isFloatingPointZero(type, value) ? floatingPointZero(type, negative) : value;
+    }
+
     private String translateRangeIntoCql(CassandraColumnHandle columnHandle, Range range)
     {
         if (range.isAll()) {
             return null;
         }
         if (range.isSingleValue()) {
+            List<String> literals = toCqlLiterals(columnHandle, range.getSingleValue());
+            if (literals.size() > 1) {
+                return format("%s IN (%s)", CassandraCqlUtils.validColumnName(columnHandle.name()), String.join(",", literals));
+            }
             return format(
                     "%s = %s",
                     CassandraCqlUtils.validColumnName(columnHandle.name()),
-                    toCqlLiteral(columnHandle, range.getSingleValue()));
+                    getOnlyElement(literals));
         }
 
         if (!isOrderedLikeTrino(columnHandle.cassandraType().kind())) {
@@ -152,7 +175,7 @@ public class CassandraClusteringPredicatesExtractor
         String lowerBoundPredicate = null;
         String upperBoundPredicate = null;
         if (!range.isLowUnbounded()) {
-            String lowBound = toCqlLiteral(columnHandle, range.getLowBoundedValue());
+            String lowBound = toCqlLiteral(columnHandle, withZeroSign(columnHandle, range.getLowBoundedValue(), range.isLowInclusive()));
             lowerBoundPredicate = format(
                     "%s %s %s",
                     CassandraCqlUtils.validColumnName(columnHandle.name()),
@@ -160,7 +183,7 @@ public class CassandraClusteringPredicatesExtractor
                     lowBound);
         }
         if (!range.isHighUnbounded()) {
-            String highBound = toCqlLiteral(columnHandle, range.getHighBoundedValue());
+            String highBound = toCqlLiteral(columnHandle, withZeroSign(columnHandle, range.getHighBoundedValue(), !range.isHighInclusive()));
             upperBoundPredicate = format(
                     "%s %s %s",
                     CassandraCqlUtils.validColumnName(columnHandle.name()),
