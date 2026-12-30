@@ -182,4 +182,7 @@ public class ScaledWriterScheduler
 
         return tasks.build();
     }
+
+    @Override
+    public void close() {}
 }

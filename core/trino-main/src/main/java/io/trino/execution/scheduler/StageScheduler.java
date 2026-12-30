@@ -37,7 +37,4 @@ public interface StageScheduler
      * scheduler may call the schedule method at any time.
      */
     ScheduleResult schedule();
-
-    @Override
-    default void close() {}
 }

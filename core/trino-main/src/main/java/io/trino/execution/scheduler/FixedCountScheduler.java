@@ -61,4 +61,7 @@ public class FixedCountScheduler
 
         return new ScheduleResult(true, newTasks, 0);
     }
+
+    @Override
+    public void close() {}
 }
