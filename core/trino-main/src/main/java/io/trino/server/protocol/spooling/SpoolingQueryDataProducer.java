@@ -53,19 +53,31 @@ public class SpoolingQueryDataProducer
             return null;
         }
         EncodedQueryData.Builder builder = EncodedQueryData.builder(encoding);
-        UriBuilder uriBuilder = spooledSegmentUriBuilder(uriInfo);
+        String downloadUriPrefix = null;
+        String ackUriPrefix = null;
         for (Page page : rows.getPages()) {
             for (SpooledMetadataBlock metadataBlock : SpooledMetadataBlockSerde.deserialize(page)) {
                 DataAttributes attributes = metadataBlock.attributes().toBuilder()
                         .set(ROW_OFFSET, currentOffset)
                         .build();
                 switch (metadataBlock) {
-                    case SpooledMetadataBlock.Spooled spooled -> builder.withSegment(spooled(
-                            spooled.directUri().orElseGet(() -> buildSegmentDownloadURI(uriBuilder, spooled.identifier())),
-                            buildSegmentAckURI(uriBuilder, spooled.identifier()),
-                            attributes,
-                            spooled.headers()));
-                    case SpooledMetadataBlock.Inlined inlined -> builder.withSegment(inlined(inlined.data().getBytes(), attributes));
+                    case SpooledMetadataBlock.Spooled spooled -> {
+                        if (downloadUriPrefix == null) {
+                            UriBuilder uriBuilder = spooledSegmentUriBuilder(uriInfo);
+                            String baseUri = uriBuilder.build().toString();
+                            downloadUriPrefix = baseUri + "/download/";
+                            ackUriPrefix = baseUri + "/ack/";
+                        }
+                        // SpoolingManagerBridge encodes identifiers as URL-safe Base64, so no URI escaping is needed
+                        String identifier = spooled.identifier().toStringUtf8();
+                        String downloadPrefix = downloadUriPrefix;
+                        builder.withSegment(spooled(
+                                spooled.directUri().orElseGet(() -> URI.create(downloadPrefix + identifier)),
+                                URI.create(ackUriPrefix + identifier),
+                                attributes,
+                                spooled.headers()));
+                    }
+                    case SpooledMetadataBlock.Inlined inlined -> builder.withSegment(inlined(extractBytes(inlined.data()), attributes));
                 }
                 currentOffset += attributes.get(ROWS_COUNT, Long.class);
             }
@@ -73,13 +85,9 @@ public class SpoolingQueryDataProducer
         return builder.build();
     }
 
-    private URI buildSegmentDownloadURI(UriBuilder builder, Slice identifier)
+    private static byte[] extractBytes(Slice data)
     {
-        return builder.clone().path("download/{identifier}").build(identifier.toStringUtf8());
-    }
-
-    private URI buildSegmentAckURI(UriBuilder builder, Slice identifier)
-    {
-        return builder.clone().path("ack/{identifier}").build(identifier.toStringUtf8());
+        // May share the page's backing array; safe because the deserialized block owns a fresh array that nothing writes
+        return data.isCompact() ? data.byteArray() : data.getBytes();
     }
 }
