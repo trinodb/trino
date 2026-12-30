@@ -35,6 +35,7 @@ import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.lang.System.arraycopy;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestColumnarFilterEvaluator
 {
@@ -142,5 +143,47 @@ public class TestColumnarFilterEvaluator
         evaluator.evaluate(SESSION, positionsRange(0, 4), new TestingSourcePage(4, RunLengthEncodedBlock.create(BIGINT, 1L, 4)));
         evaluator.evaluate(SESSION, positionsRange(0, 4), new TestingSourcePage(4, DictionaryBlock.create(4, dictionary, new int[] {3, 2, 1, 0})));
         assertThat(dictionaryFilterCount.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testDictionaryInterruptionSkipsFallback()
+    {
+        Block dictionary = createLongSequenceBlock(0, 3);
+        AtomicInteger calls = new AtomicInteger();
+        ColumnarFilter filter = new ColumnarFilter()
+        {
+            @Override
+            public InputChannels getInputChannels()
+            {
+                return new InputChannels(0);
+            }
+
+            @Override
+            public int filterPositionsRange(ConnectorSession session, int[] outputPositions, int offset, int size, SourcePage loadedPage)
+            {
+                calls.incrementAndGet();
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("interrupted");
+            }
+
+            @Override
+            public int filterPositionsList(ConnectorSession session, int[] outputPositions, int[] activePositions, int offset, int size, SourcePage loadedPage)
+            {
+                throw new UnsupportedOperationException();
+            }
+        };
+        ColumnarFilterEvaluator evaluator = new ColumnarFilterEvaluator(new DictionaryAwareColumnarFilter(filter));
+        SourcePage page = new TestingSourcePage(4, DictionaryBlock.create(4, dictionary, new int[] {0, 1, 2, 0}));
+
+        try {
+            assertThatThrownBy(() -> evaluator.evaluate(SESSION, positionsRange(0, 4), page))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessage("interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+        assertThat(calls.get()).isEqualTo(1);
     }
 }

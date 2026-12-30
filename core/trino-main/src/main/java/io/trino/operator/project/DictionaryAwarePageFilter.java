@@ -130,7 +130,10 @@ public class DictionaryAwarePageFilter
             SelectedPositions selectedDictionaryPositions = filter.filter(session, SourcePage.create(dictionary));
             lastOutputDictionary = toPositionsMask(selectedDictionaryPositions, dictionary.getPositionCount());
         }
-        catch (Exception _) {
+        catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw e;
+            }
             // Processing of dictionary failed, but we ignore the exception here
             // and force reprocessing of the active positions using the normal code.
             // The second pass may not fail if the failing entry is not referenced by active positions.

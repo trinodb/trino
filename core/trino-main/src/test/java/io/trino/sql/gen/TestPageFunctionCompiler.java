@@ -100,6 +100,7 @@ import io.trino.sql.ir.WhenClause;
 import io.trino.sql.planner.Symbol;
 import io.trino.testing.TestingConnectorSession;
 import io.trino.transaction.TransactionManager;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
@@ -133,6 +134,7 @@ import static io.trino.operator.scalar.ApplyFunction.APPLY_FUNCTION;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JoniRegexpCasts.joniRegexp;
 import static io.trino.operator.scalar.StringFunctions.castVarcharToCodePoints;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
@@ -141,6 +143,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationArgumentConve
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -158,6 +161,7 @@ import static io.trino.sql.gen.ColumnarProjectionAssertions.dictionaryOverRegion
 import static io.trino.sql.gen.ColumnarProjectionAssertions.longBlock;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.sql.gen.ExpressionBytecodeCompiler.MEGAMORPHIC_FIELD_COUNT;
+import static io.trino.sql.gen.PageFunctionCompiler.INTERRUPT_CHECK_INTERVAL;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
@@ -1497,6 +1501,225 @@ public class TestPageFunctionCompiler
         assertThat(BIGINT.getLong(result, 1)).isEqualTo(201L);
         assertThat(result.isNull(2)).isTrue();
         assertThat(someTaken.wasLoaded(1)).isTrue();
+    }
+
+    @Test
+    public void testProjectionInterruption()
+    {
+        AtomicInteger invocations = new AtomicInteger();
+        MethodHandle handle = insertArguments(
+                methodHandle(TestPageFunctionCompiler.class, "interruptAfterTwoPositions", AtomicInteger.class, long.class),
+                0,
+                invocations);
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(
+                InternalFunctionBundle.builder()
+                        .function(new HiddenFunction("test_interrupt_projection", BIGINT, handle, ImmutableList.of(BIGINT)))
+                        .build());
+
+        ResolvedFunction function = functionResolution.resolveFunction("test_interrupt_projection", fromTypes(BIGINT));
+        PageProjection projection = functionResolution.getPageFunctionCompiler()
+                .compileProjection(
+                        call(function, new Reference(BIGINT, "$col_0")),
+                        CHANNEL_ZERO_LAYOUT,
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        int totalPositions = INTERRUPT_CHECK_INTERVAL * 2 + 50;
+        Page page = new Page(createLongSequenceBlock(0, totalPositions * 2));
+
+        // Pre-existing interrupt aborts before evaluating row 0
+        Thread.currentThread().interrupt();
+        assertInterrupted(() -> project(projection, page, SelectedPositions.positionsRange(0, totalPositions)));
+        assertThat(invocations.get()).isEqualTo(0);
+
+        // Range-based loop stops at the end of the current strip after interruption
+        assertInterrupted(() -> project(projection, page, SelectedPositions.positionsRange(0, totalPositions)));
+        assertThat(invocations.get()).isEqualTo(INTERRUPT_CHECK_INTERVAL);
+
+        // Positions-list loop stops at the end of the current strip after interruption
+        int[] evenPositions = IntStream.range(0, totalPositions).map(index -> index * 2).toArray();
+        invocations.set(0);
+        assertInterrupted(() -> project(projection, page, SelectedPositions.positionsList(evenPositions, 0, evenPositions.length)));
+        assertThat(invocations.get()).isEqualTo(INTERRUPT_CHECK_INTERVAL);
+
+        // Batch smaller than INTERRUPT_CHECK_INTERVAL still throws on interruption at end of strip
+        invocations.set(0);
+        assertInterrupted(() -> project(projection, page, SelectedPositions.positionsRange(0, 6)));
+        assertThat(invocations.get()).isEqualTo(6);
+
+        // Subsequent evaluation after clearing interrupt status remains usable
+        invocations.set(10);
+        Block result = project(projection, new Page(createLongSequenceBlock(10, 12)), SelectedPositions.positionsRange(0, 2));
+        assertBlockValues(result, 11L, 12L);
+    }
+
+    @Test
+    public void testFilterInterruption()
+    {
+        AtomicInteger invocations = new AtomicInteger();
+        MethodHandle handle = insertArguments(
+                methodHandle(TestPageFunctionCompiler.class, "interruptFilterAfterTwoPositions", AtomicInteger.class, long.class),
+                0,
+                invocations);
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution(
+                InternalFunctionBundle.builder()
+                        .function(new HiddenFunction("test_interrupt_filter", BOOLEAN, handle, ImmutableList.of(BIGINT)))
+                        .build());
+
+        ResolvedFunction function = functionResolution.resolveFunction("test_interrupt_filter", fromTypes(BIGINT));
+        PageFilter filter = functionResolution.getPageFunctionCompiler()
+                .compileFilter(
+                        call(function, new Reference(BIGINT, "$col_0")),
+                        CHANNEL_ZERO_LAYOUT,
+                        SQL_STANDARD,
+                        Optional.empty())
+                .get();
+
+        int totalPositions = INTERRUPT_CHECK_INTERVAL * 2 + 50;
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, totalPositions * 2))));
+
+        // Pre-existing interrupt aborts before evaluating row 0
+        Thread.currentThread().interrupt();
+        assertInterrupted(() -> filter.filter(SESSION, inputPage, SelectedPositions.positionsRange(0, totalPositions)));
+        assertThat(invocations.get()).isEqualTo(0);
+
+        // Range-based loop stops at the end of the current strip after interruption
+        assertInterrupted(() -> filter.filter(SESSION, inputPage, SelectedPositions.positionsRange(0, totalPositions)));
+        assertThat(invocations.get()).isEqualTo(INTERRUPT_CHECK_INTERVAL);
+
+        // Positions-list loop stops at the end of the current strip after interruption
+        int[] evenPositions = IntStream.range(0, totalPositions).map(index -> index * 2).toArray();
+        invocations.set(0);
+        assertInterrupted(() -> filter.filter(SESSION, inputPage, SelectedPositions.positionsList(evenPositions, 0, evenPositions.length)));
+        assertThat(invocations.get()).isEqualTo(INTERRUPT_CHECK_INTERVAL);
+
+        // Page smaller than INTERRUPT_CHECK_INTERVAL still throws on interruption at end of strip
+        invocations.set(0);
+        assertInterrupted(() -> filter.filter(SESSION, inputPage, SelectedPositions.positionsRange(0, 6)));
+        assertThat(invocations.get()).isEqualTo(6);
+
+        invocations.set(10);
+        SourcePage smallPage = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(createLongSequenceBlock(0, 4))));
+        assertThat(filter.filter(SESSION, smallPage).size()).isEqualTo(4);
+    }
+
+    @Test
+    public void testStripMinedProjectionBoundaries()
+    {
+        PageProjection projection = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileProjection(ADD_10_EXPRESSION, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty(), false)
+                .get();
+        assertThat(projection).isInstanceOf(GeneratedPageProjection.class);
+
+        int offset = 37;
+        int[] boundarySizes = {
+                0,
+                1,
+                INTERRUPT_CHECK_INTERVAL - 1,
+                INTERRUPT_CHECK_INTERVAL,
+                INTERRUPT_CHECK_INTERVAL + 1,
+                INTERRUPT_CHECK_INTERVAL * 2,
+                (INTERRUPT_CHECK_INTERVAL * 2) + 50,
+        };
+        int maxSize = (INTERRUPT_CHECK_INTERVAL * 2) + 50;
+        Page page = new Page(createLongSequenceBlock(100, 100 + ((offset + maxSize) * 4)));
+
+        for (int size : boundarySizes) {
+            Block rangeResult = project(projection, page, SelectedPositions.positionsRange(offset, size));
+            assertBlockEquals(BIGINT, rangeResult, createLongSequenceBlock(110 + offset, 110 + offset + size));
+
+            int[] positions = new int[offset + size + 19];
+            Arrays.fill(positions, -1);
+            for (int index = 0; index < size; index++) {
+                positions[offset + index] = (index * 3) + (index % 2) + 7;
+            }
+            Block listResult = project(projection, page, SelectedPositions.positionsList(positions, offset, size));
+            long[] expected = IntStream.range(0, size)
+                    .mapToLong(index -> 100L + positions[offset + index] + 10L)
+                    .toArray();
+            assertBlockEquals(BIGINT, listResult, createLongBlockPage(expected).getBlock(0));
+        }
+    }
+
+    @Test
+    public void testStripMinedFilterBoundaries()
+    {
+        Expression moduloThreeEqualsZero = comparison(
+                EQUAL,
+                call(
+                        FUNCTION_RESOLUTION.resolveOperator(MODULO, ImmutableList.of(BIGINT, BIGINT)),
+                        new Reference(BIGINT, "$col_0"),
+                        new Constant(BIGINT, 3L)),
+                new Constant(BIGINT, 0L));
+        PageFilter filter = FUNCTION_RESOLUTION.getPageFunctionCompiler()
+                .compileFilter(moduloThreeEqualsZero, CHANNEL_ZERO_LAYOUT, SQL_STANDARD, Optional.empty())
+                .get();
+
+        int offset = 37;
+        int[] boundarySizes = {
+                0,
+                1,
+                INTERRUPT_CHECK_INTERVAL - 1,
+                INTERRUPT_CHECK_INTERVAL,
+                INTERRUPT_CHECK_INTERVAL + 1,
+                INTERRUPT_CHECK_INTERVAL * 2,
+                (INTERRUPT_CHECK_INTERVAL * 2) + 50,
+        };
+        int maxSize = (INTERRUPT_CHECK_INTERVAL * 2) + 50;
+        Block block = createLongSequenceBlock(100, 100 + ((offset + maxSize) * 4));
+        SourcePage inputPage = filter.getInputChannels().getInputChannels(SourcePage.create(new Page(block)));
+
+        for (int size : boundarySizes) {
+            SelectedPositions rangeSelected = filter.filter(SESSION, inputPage, SelectedPositions.positionsRange(offset, size));
+            int[] actualRangePositions = IntStream.range(0, rangeSelected.size()).map(rangeSelected::position).toArray();
+            int[] expectedRangePositions = IntStream.range(offset, offset + size)
+                    .filter(position -> BIGINT.getLong(block, position) % 3 == 0)
+                    .toArray();
+            assertThat(actualRangePositions).isEqualTo(expectedRangePositions);
+
+            int[] positions = new int[offset + size + 19];
+            Arrays.fill(positions, -1);
+            for (int index = 0; index < size; index++) {
+                positions[offset + index] = (index * 3) + (index % 2) + 7;
+            }
+            SelectedPositions listSelected = filter.filter(SESSION, inputPage, SelectedPositions.positionsList(positions, offset, size));
+            int[] actualListPositions = IntStream.range(0, listSelected.size()).map(listSelected::position).toArray();
+            int[] expectedListPositions = IntStream.range(0, size)
+                    .map(index -> positions[offset + index])
+                    .filter(position -> BIGINT.getLong(block, position) % 3 == 0)
+                    .toArray();
+            assertThat(actualListPositions).isEqualTo(expectedListPositions);
+        }
+    }
+
+    private static void assertInterrupted(ThrowingCallable callable)
+    {
+        try {
+            assertTrinoExceptionThrownBy(callable)
+                    .hasErrorCode(GENERIC_INTERNAL_ERROR)
+                    .hasMessage("Page processing was interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+    }
+
+    public static long interruptAfterTwoPositions(AtomicInteger invocations, long value)
+    {
+        if (invocations.incrementAndGet() == 3) {
+            Thread.currentThread().interrupt();
+        }
+        return value + 1;
+    }
+
+    public static boolean interruptFilterAfterTwoPositions(AtomicInteger invocations, long value)
+    {
+        if (invocations.incrementAndGet() == 3) {
+            Thread.currentThread().interrupt();
+        }
+        return value >= 0;
     }
 
     @Test

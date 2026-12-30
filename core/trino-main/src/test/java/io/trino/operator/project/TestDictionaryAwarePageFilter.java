@@ -309,6 +309,46 @@ public class TestDictionaryAwarePageFilter
         assertThat(visited).containsExactly(5L, 6L, 7L);
     }
 
+    @Test
+    public void testDictionaryInterruptionSkipsFallback()
+    {
+        var visited = new ArrayList<Long>();
+        DictionaryAwarePageFilter filter = new DictionaryAwarePageFilter(new PageFilter()
+        {
+            @Override
+            public boolean isDeterministic()
+            {
+                return true;
+            }
+
+            @Override
+            public InputChannels getInputChannels()
+            {
+                return new InputChannels(ImmutableList.of(0), ImmutableSet.of(0));
+            }
+
+            @Override
+            public SelectedPositions filter(ConnectorSession session, SourcePage page, SelectedPositions activePositions)
+            {
+                visited.add((long) activePositions.size());
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("interrupted");
+            }
+        });
+
+        SourcePage page = dictionaryPage(createLongsBlock(1, 2, 3), 0, 1, 2, 0);
+        try {
+            assertThatThrownBy(() -> filter.filter(SESSION, page, positionsRange(0, 4)))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessage("interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+        assertThat(visited).containsExactly(3L);
+    }
+
     private static SourcePage dictionaryPage(Block dictionary, int... ids)
     {
         return SourcePage.create(DictionaryBlock.create(ids.length, dictionary, ids));

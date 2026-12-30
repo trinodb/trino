@@ -94,7 +94,10 @@ public class DictionaryAwarePageProjection
                 lastOutputDictionary = dictionaryOutput;
             }
         }
-        catch (Exception _) {
+        catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw e;
+            }
             // Processing of dictionary failed, but we ignore the exception here
             // and force reprocessing of the whole block using the normal code.
             // The second pass may not fail due to filtering.

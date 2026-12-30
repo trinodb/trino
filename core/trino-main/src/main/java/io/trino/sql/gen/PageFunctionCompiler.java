@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Suppliers;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
@@ -26,6 +27,7 @@ import io.airlift.classfile.ForLoop;
 import io.airlift.classfile.IfStatement;
 import io.airlift.classfile.MethodDefinition;
 import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Statement;
 import io.airlift.classfile.Variable;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
@@ -122,6 +124,9 @@ import static java.util.Objects.requireNonNull;
 
 public class PageFunctionCompiler
 {
+    @VisibleForTesting
+    public static final int INTERRUPT_CHECK_INTERVAL = 1024;
+
     private final FunctionManager functionManager;
     private final Metadata metadata;
     private final TypeManager typeManager;
@@ -655,36 +660,70 @@ public class PageFunctionCompiler
             FieldDefinition selectedPositions,
             MethodDefinition evaluateMethod)
     {
+        MethodDefinition processPositionsMethod = generateProcessPositionsMethod(definition, session, selectedPositions, evaluateMethod);
+        MethodDefinition processRangeMethod = generateProcessRangeMethod(definition, session, evaluateMethod);
+
         MethodDefinition method = definition.method("process", Block.class).access(PUBLIC);
         CodeBlock.Builder body = method.body();
         Variable thisVariable = method.thisVariable();
 
         Variable from = body.declare("from", thisVariable.getField(selectedPositions).invoke("getOffset", int.class));
         Variable to = body.declare("to", from.add(thisVariable.getField(selectedPositions).invoke("size", int.class)));
-        Variable positions = body.declare(int[].class, "positions");
-        Variable index = body.declare(int.class, "index");
 
         body.append(IfStatement.builder()
                         .condition(thisVariable.getField(selectedPositions).invoke("isList", boolean.class))
-                        .then(CodeBlock.blockBuilder()
-                                .append(positions.set(thisVariable.getField(selectedPositions).invoke("getPositions", int[].class)))
-                                .append(ForLoop.builder()
-                                        .description("positions loop")
-                                        .initialize(index.set(from))
-                                        .condition(index.lessThan(to))
-                                        .update(index.increment())
-                                        .body(thisVariable.invoke(evaluateMethod, thisVariable.getField(session), positions.getElement(index)))
-                                        .build())
-                                .build())
-                        .otherwise(ForLoop.builder()
-                                .description("range based loop")
-                                .initialize(index.set(from))
-                                .condition(index.lessThan(to))
-                                .update(index.increment())
-                                .body(thisVariable.invoke(evaluateMethod, thisVariable.getField(session), index))
-                                .build())
+                        .then(thisVariable.invoke(processPositionsMethod, from, to))
+                        .otherwise(thisVariable.invoke(processRangeMethod, from, to))
                         .build())
                 .ret(thisVariable.getField(blockBuilder).invoke("build", Block.class));
+    }
+
+    private static MethodDefinition generateProcessPositionsMethod(
+            ClassDefinition definition,
+            FieldDefinition session,
+            FieldDefinition selectedPositions,
+            MethodDefinition evaluateMethod)
+    {
+        Parameter from = arg("from", int.class);
+        Parameter to = arg("to", int.class);
+        MethodDefinition method = definition.method("processPositions", void.class, from, to).access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
+
+        Variable positions = body.declare("positions", thisVariable.getField(selectedPositions).invoke("getPositions", int[].class));
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "positions loop",
+                index,
+                from,
+                to,
+                () -> thisVariable.invoke(evaluateMethod, thisVariable.getField(session), positions.getElement(index)));
+        body.ret();
+        return method;
+    }
+
+    private static MethodDefinition generateProcessRangeMethod(
+            ClassDefinition definition,
+            FieldDefinition session,
+            MethodDefinition evaluateMethod)
+    {
+        Parameter from = arg("from", int.class);
+        Parameter to = arg("to", int.class);
+        MethodDefinition method = definition.method("processRange", void.class, from, to).access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
+
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "range based loop",
+                index,
+                from,
+                to,
+                () -> thisVariable.invoke(evaluateMethod, thisVariable.getField(session), index));
+        body.ret();
+        return method;
     }
 
     private MethodDefinition generateEvaluateMethod(
@@ -867,6 +906,9 @@ public class PageFunctionCompiler
 
     private static void generatePageFilterMethod(ClassDefinition definition, FieldDefinition selectedPositionsField, MethodDefinition filterRowMethod)
     {
+        MethodDefinition filterPositionsMethod = generateFilterPositionsMethod(definition, filterRowMethod);
+        MethodDefinition filterRangeMethod = generateFilterRangeMethod(definition, filterRowMethod);
+
         Parameter session = arg("session", ConnectorSession.class);
         Parameter page = arg("page", SourcePage.class);
         Parameter activePositions = arg("activePositions", SelectedPositions.class);
@@ -887,33 +929,25 @@ public class PageFunctionCompiler
                 .build());
 
         Variable selectedPositions = body.declare("selectedPositions", thisVariable.getField(selectedPositionsField));
-        Variable index = body.declare(int.class, "index");
-        Variable positions = body.declare(int[].class, "positions");
 
         body.append(IfStatement.builder()
                 .description("iterate activePositions")
                 .condition(activePositions.invoke("isList", boolean.class))
-                .then(CodeBlock.blockBuilder()
-                        .append(positions.set(activePositions.invoke("getPositions", int[].class)))
-                        .append(ForLoop.builder()
-                                .description("positions loop")
-                                .initialize(index.set(constantInt(0)))
-                                .condition(index.lessThan(size))
-                                .update(index.increment())
-                                .body(selectedPositions.setElement(
-                                        index,
-                                        thisVariable.invoke(filterRowMethod, session, page, positions.getElement(offset.add(index)))))
-                                .build())
-                        .build())
-                .otherwise(ForLoop.builder()
-                        .description("range based loop")
-                        .initialize(index.set(constantInt(0)))
-                        .condition(index.lessThan(size))
-                        .update(index.increment())
-                        .body(selectedPositions.setElement(
-                                index,
-                                thisVariable.invoke(filterRowMethod, session, page, offset.add(index))))
-                        .build())
+                .then(thisVariable.invoke(
+                        filterPositionsMethod,
+                        session,
+                        page,
+                        selectedPositions,
+                        activePositions.invoke("getPositions", int[].class),
+                        offset,
+                        size))
+                .otherwise(thisVariable.invoke(
+                        filterRangeMethod,
+                        session,
+                        page,
+                        selectedPositions,
+                        offset,
+                        size))
                 .build());
 
         body.ret(invokeStatic(
@@ -922,6 +956,108 @@ public class PageFunctionCompiler
                 SelectedPositions.class,
                 selectedPositions,
                 activePositions));
+    }
+
+    private static MethodDefinition generateFilterPositionsMethod(ClassDefinition definition, MethodDefinition filterRowMethod)
+    {
+        Parameter session = arg("session", ConnectorSession.class);
+        Parameter page = arg("page", SourcePage.class);
+        Parameter selectedPositions = arg("selectedPositions", boolean[].class);
+        Parameter positions = arg("positions", int[].class);
+        Parameter offset = arg("offset", int.class);
+        Parameter size = arg("size", int.class);
+
+        MethodDefinition method = definition.method("filterPositions", void.class, session, page, selectedPositions, positions, offset, size)
+                .access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
+
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "positions loop",
+                index,
+                constantInt(0),
+                size,
+                () -> selectedPositions.setElement(
+                        index,
+                        thisVariable.invoke(filterRowMethod, session, page, positions.getElement(offset.add(index)))));
+        body.ret();
+        return method;
+    }
+
+    private static MethodDefinition generateFilterRangeMethod(ClassDefinition definition, MethodDefinition filterRowMethod)
+    {
+        Parameter session = arg("session", ConnectorSession.class);
+        Parameter page = arg("page", SourcePage.class);
+        Parameter selectedPositions = arg("selectedPositions", boolean[].class);
+        Parameter offset = arg("offset", int.class);
+        Parameter size = arg("size", int.class);
+
+        MethodDefinition method = definition.method("filterRange", void.class, session, page, selectedPositions, offset, size)
+                .access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
+
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "range based loop",
+                index,
+                constantInt(0),
+                size,
+                () -> selectedPositions.setElement(
+                        index,
+                        thisVariable.invoke(filterRowMethod, session, page, offset.add(index))));
+        body.ret();
+        return method;
+    }
+
+    // Strip-mine interrupt checks into constant-sized full strips plus a tail loop so HotSpot C2
+    // sees canonical counted loops with no per-row volatile barrier and no Math.min bounds node.
+    private static void appendInterruptibleLoop(
+            CodeBlock.Builder body,
+            String description,
+            Variable index,
+            BytecodeExpression start,
+            BytecodeExpression end,
+            Supplier<Statement> iterationBody)
+    {
+        body.append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class));
+        Variable fullStripLimit = body.declare("fullStripLimit", end.subtract(constantInt(INTERRUPT_CHECK_INTERVAL)));
+        Variable chunkStart = body.declare(int.class, "chunkStart");
+        Variable chunkEnd = body.declare(int.class, "chunkEnd");
+        body.append(ForLoop.builder()
+                .description(description + " full strips")
+                .initialize(chunkStart.set(start))
+                .condition(chunkStart.lessThanOrEqual(fullStripLimit))
+                .update(chunkStart.set(chunkEnd))
+                .body(CodeBlock.blockBuilder()
+                        .append(chunkEnd.set(chunkStart.add(constantInt(INTERRUPT_CHECK_INTERVAL))))
+                        .append(ForLoop.builder()
+                                .description(description)
+                                .initialize(index.set(chunkStart))
+                                .condition(index.lessThan(chunkEnd))
+                                .update(index.increment())
+                                .body(iterationBody.get())
+                                .build())
+                        .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
+                        .build())
+                .build());
+        body.append(IfStatement.builder()
+                .description(description + " tail strip")
+                .condition(chunkStart.lessThan(end))
+                .then(CodeBlock.blockBuilder()
+                        .append(ForLoop.builder()
+                                .description(description + " tail")
+                                .initialize(index.set(chunkStart))
+                                .condition(index.lessThan(end))
+                                .update(index.increment())
+                                .body(iterationBody.get())
+                                .build())
+                        .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
+                        .build())
+                .build());
     }
 
     private MethodDefinition generateFilterMethod(

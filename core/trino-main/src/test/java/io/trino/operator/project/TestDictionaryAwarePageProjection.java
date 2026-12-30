@@ -31,6 +31,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Arrays;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -347,6 +348,36 @@ public class TestDictionaryAwarePageProjection
                 SelectedPositions.positionsList(new int[] {2, 5}, 0, 2));
         assertBlockEquals(BIGINT, thirdOutputBlock, createLongsBlock(102, 104));
         assertBlockEquals(BIGINT, ((DictionaryBlock) thirdOutputBlock).getDictionary(), createLongsBlock(104, 103, 102, 101, 100, 104));
+    }
+
+    @Test
+    public void testDictionaryInterruptionSkipsFallback()
+    {
+        AtomicInteger calls = new AtomicInteger();
+        DictionaryAwarePageProjection projection = new DictionaryAwarePageProjection(
+                new TestPageProjection()
+                {
+                    @Override
+                    public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
+                    {
+                        calls.incrementAndGet();
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException("interrupted");
+                    }
+                },
+                _ -> randomDictionaryId());
+
+        Block input = DictionaryBlock.create(4, createLongsBlock(10, 20, 30), new int[] {0, 1, 2, 0});
+        try {
+            assertThatThrownBy(() -> projection.project(null, SourcePage.create(input), SelectedPositions.positionsRange(0, 4)))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessage("interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+        assertThat(calls.get()).isEqualTo(1);
     }
 
     // The projection returns a dictionary over its own values, as the columnar array element functions do
