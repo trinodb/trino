@@ -46,7 +46,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
 
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.cost.PlanNodeStatsEstimate.unknown;
 import static io.trino.cost.StatsAndCosts.empty;
 import static io.trino.metadata.AbstractMockMetadata.dummyMetadata;
@@ -93,7 +92,7 @@ public class TestJoinNodeFlattener
     @AfterAll
     public void tearDown()
     {
-        closeAllRuntimeException(queryRunner);
+        queryRunner.close();
         queryRunner = null;
     }
 

@@ -16,9 +16,9 @@ package io.trino.operator;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.log.Logger;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ScheduledExecutorService;
@@ -33,7 +33,7 @@ import static java.util.concurrent.TimeUnit.MILLISECONDS;
  */
 @ThreadSafe
 public final class DriverYieldScanner
-        implements Closeable
+        implements UncheckedCloseable
 {
     private static final Logger log = Logger.get(DriverYieldScanner.class);
     private static final long SCAN_INTERVAL_MILLIS = 20;

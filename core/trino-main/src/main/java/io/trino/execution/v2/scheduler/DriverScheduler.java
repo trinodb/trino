@@ -55,7 +55,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /// Owned by the driver thread. Only cancel and reclaim signals may be called from another thread.
 public final class DriverScheduler
-        implements DriverControl, AutoCloseable
+        implements DriverControl, UncheckedCloseable
 {
     private static final ThreadMXBean THREAD_MX_BEAN = ManagementFactory.getThreadMXBean();
 

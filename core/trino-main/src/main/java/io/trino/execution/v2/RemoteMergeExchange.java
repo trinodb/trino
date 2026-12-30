@@ -158,7 +158,7 @@ public final class RemoteMergeExchange
         if (fetchGate != null) {
             client.setFetchGate(fetchGate);
         }
-        resources.register(client::close);
+        resources.register(client);
         client.addLocation(input.getTaskId(), URI.create(input.getLocation()), input.getNodeInstanceId());
         client.noMoreLocations();
         streams.put(input.getTaskId(), client);

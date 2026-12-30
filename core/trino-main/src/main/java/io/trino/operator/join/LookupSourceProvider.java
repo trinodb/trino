@@ -13,16 +13,15 @@
  */
 package io.trino.operator.join;
 
+import io.trino.spi.UncheckedCloseable;
+
 import java.util.function.Function;
 import java.util.function.IntPredicate;
 
 public interface LookupSourceProvider
-        extends AutoCloseable
+        extends UncheckedCloseable
 {
     <R> R withLease(Function<LookupSourceLease, R> action);
-
-    @Override
-    void close();
 
     interface LookupSourceLease
     {

@@ -16,12 +16,12 @@ package io.trino.operator;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.execution.TaskId;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.util.List;
 
 public interface DirectExchangeBuffer
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * This method may be called by multiple independent client concurrently.
@@ -67,7 +67,4 @@ public interface DirectExchangeBuffer
     long getSpilledBytes();
 
     int getSpilledPageCount();
-
-    @Override
-    void close();
 }

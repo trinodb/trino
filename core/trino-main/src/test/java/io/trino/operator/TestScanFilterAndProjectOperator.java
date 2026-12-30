@@ -73,7 +73,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
 
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -126,7 +125,7 @@ public class TestScanFilterAndProjectOperator
     @AfterAll
     public void tearDown()
     {
-        closeAllRuntimeException(runner);
+        runner.close();
         runner = null;
 
         executor.shutdownNow();

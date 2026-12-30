@@ -25,10 +25,10 @@ import io.trino.operator.WorkProcessor.Transformation;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode;
 
-import java.io.Closeable;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -37,7 +37,7 @@ import static com.google.common.base.Verify.verify;
 import static java.util.Objects.requireNonNull;
 
 public class MergingHashAggregationBuilder
-        implements Closeable
+        implements UncheckedCloseable
 {
     private final List<AggregatorFactory> aggregatorFactories;
     private final AggregationNode.Step step;

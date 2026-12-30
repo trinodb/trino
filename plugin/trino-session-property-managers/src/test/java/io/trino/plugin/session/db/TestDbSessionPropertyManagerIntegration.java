@@ -103,7 +103,9 @@ public class TestDbSessionPropertyManagerIntegration
             throws IOException
     {
         try (Closer closer = Closer.create()) {
-            closer.register(queryRunner);
+            if (queryRunner != null) {
+                closer.register(queryRunner::close);
+            }
             closer.register(mysqlContainer::close);
         }
         queryRunner = null;

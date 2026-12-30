@@ -17,6 +17,7 @@ import com.google.common.annotations.VisibleForTesting;
 import io.airlift.slice.SizeOf;
 import io.trino.array.IntBigArray;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.util.LongBigArrayFIFOQueue;
 import it.unimi.dsi.fastutil.ints.IntIterator;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -192,7 +193,7 @@ public final class RowReferencePageManager
      * quickly skip positions that won't be needed.
      */
     public static final class LoadCursor
-            implements RowReference, AutoCloseable
+            implements RowReference, UncheckedCloseable
     {
         private final PageAccounting pageAccounting;
         private final Runnable closeCallback;

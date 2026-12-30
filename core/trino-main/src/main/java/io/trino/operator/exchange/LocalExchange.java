@@ -27,13 +27,13 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PartitionFunction;
 import io.trino.operator.output.SkewedPartitionRebalancer;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.MergePartitioningHandle;
 import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.SystemPartitioningHandle;
 
-import java.io.Closeable;
 import java.util.HashSet;
 import java.util.List;
 import java.util.OptionalInt;
@@ -451,7 +451,7 @@ public class LocalExchange
     // by operator factories (e.g., duplicate and noMoreSinkFactories).
     @ThreadSafe
     public static class LocalExchangeSinkFactory
-            implements Closeable
+            implements UncheckedCloseable
     {
         private final LocalExchange exchange;
 

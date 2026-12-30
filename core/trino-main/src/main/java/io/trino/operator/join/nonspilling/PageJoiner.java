@@ -23,10 +23,10 @@ import io.trino.operator.join.JoinType;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.nonspilling.JoinProbe.JoinProbeFactory;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
 import java.util.List;
 
 import static com.google.common.base.Verify.verifyNotNull;
@@ -43,7 +43,7 @@ import static io.trino.operator.join.JoinType.PROBE_OUTER;
 import static java.util.Objects.requireNonNull;
 
 public class PageJoiner
-        implements WorkProcessor.Transformation<Page, Page>, Closeable
+        implements WorkProcessor.Transformation<Page, Page>, UncheckedCloseable
 {
     private final JoinProbeFactory joinProbeFactory;
     private final ListenableFuture<LookupSource> lookupSourceFuture;

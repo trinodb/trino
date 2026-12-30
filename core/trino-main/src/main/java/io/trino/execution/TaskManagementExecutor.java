@@ -14,6 +14,7 @@
 package io.trino.execution;
 
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.PreDestroy;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
@@ -28,7 +29,7 @@ import static java.util.concurrent.Executors.newScheduledThreadPool;
  * Holder of {@link ScheduledExecutorService} used for task management.
  */
 public final class TaskManagementExecutor
-        implements AutoCloseable
+        implements UncheckedCloseable
 {
     private final ScheduledExecutorService taskManagementExecutor;
     private final ThreadPoolExecutorMBean taskManagementExecutorMBean;

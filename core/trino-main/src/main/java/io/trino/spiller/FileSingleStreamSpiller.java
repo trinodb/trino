@@ -171,7 +171,9 @@ public class FileSingleStreamSpiller
         try {
             ImmutableList.Builder<SpillFile> builder = ImmutableList.builderWithExpectedSize(spillDirectories.size());
             for (SpillDirectory directory : spillDirectories) {
-                builder.add(closer.register(new SpillFile(Files.createTempFile(directory.path(), SPILL_FILE_PREFIX, SPILL_FILE_SUFFIX))));
+                SpillFile spillFile = new SpillFile(Files.createTempFile(directory.path(), SPILL_FILE_PREFIX, SPILL_FILE_SUFFIX));
+                closer.register(spillFile::close);
+                builder.add(spillFile);
             }
             this.spillFiles = builder.build();
         }
@@ -528,7 +530,7 @@ public class FileSingleStreamSpiller
     private void closeResources()
             throws IOException
     {
-        closer.register(localSpillContext);
+        closer.register(localSpillContext::close);
         closer.register(this::releaseMemory);
         closer.close();
     }

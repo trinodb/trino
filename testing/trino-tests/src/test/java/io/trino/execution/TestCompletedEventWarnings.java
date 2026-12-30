@@ -14,10 +14,10 @@
 package io.trino.execution;
 
 import com.google.common.collect.ImmutableMap;
-import com.google.common.io.Closer;
 import io.trino.execution.EventsCollector.QueryEvents;
 import io.trino.execution.TestEventListenerPlugin.TestingEventListenerPlugin;
 import io.trino.execution.warnings.WarningCollectorConfig;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.TrinoWarning;
 import io.trino.spi.WarningCode;
 import io.trino.testing.DistributedQueryRunner;
@@ -32,7 +32,6 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
-import java.io.IOException;
 import java.util.List;
 import java.util.Set;
 
@@ -50,14 +49,14 @@ public class TestCompletedEventWarnings
 
     private final EventsCollector generatedEvents = new EventsCollector();
 
-    private Closer closer;
+    private UncheckedCloser closer;
     private EventsAwaitingQueries queries;
 
     @BeforeAll
     public void setUp()
             throws Exception
     {
-        closer = Closer.create();
+        closer = UncheckedCloser.create();
         QueryRunner queryRunner = DistributedQueryRunner.builder(TEST_SESSION)
                 .setExtraProperties(ImmutableMap.of("testing-warning-collector.preloaded-warnings", String.valueOf(TEST_WARNINGS)))
                 .setWorkerCount(0)
@@ -69,7 +68,6 @@ public class TestCompletedEventWarnings
 
     @AfterAll
     public void tearDown()
-            throws IOException
     {
         if (closer != null) {
             closer.close();

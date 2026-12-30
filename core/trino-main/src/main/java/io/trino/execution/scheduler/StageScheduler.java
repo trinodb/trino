@@ -13,10 +13,10 @@
  */
 package io.trino.execution.scheduler;
 
-import java.io.Closeable;
+import io.trino.spi.UncheckedCloseable;
 
 public interface StageScheduler
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Called by the query scheduler when the scheduling process begins.

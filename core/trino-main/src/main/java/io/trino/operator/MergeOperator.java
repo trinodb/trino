@@ -13,7 +13,6 @@
  */
 package io.trino.operator;
 
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
@@ -23,6 +22,7 @@ import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.Split;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.exchange.ExchangeId;
@@ -32,8 +32,6 @@ import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.util.Ciphers;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
@@ -135,7 +133,7 @@ public class MergeOperator
     private final SettableFuture<Void> blockedOnSplits = SettableFuture.create();
 
     private final List<WorkProcessor<Page>> pageProducers = new ArrayList<>();
-    private final Closer closer = Closer.create();
+    private final UncheckedCloser closer = UncheckedCloser.create();
     private final LocalMemoryContext deserializerMemoryContext;
 
     private WorkProcessor<Page> mergedPages;
@@ -283,12 +281,7 @@ public class MergeOperator
     @Override
     public void close()
     {
-        try {
-            closer.close();
-            closed = true;
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        closer.close();
+        closed = true;
     }
 }

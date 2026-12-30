@@ -16,11 +16,10 @@ package io.trino.execution;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Span;
-
-import java.io.Closeable;
+import io.trino.spi.UncheckedCloseable;
 
 public interface SplitRunner
-        extends Closeable
+        extends UncheckedCloseable
 {
     int getPipelineId();
 
@@ -37,9 +36,6 @@ public interface SplitRunner
     }
 
     String getInfo();
-
-    @Override
-    void close();
 
     // Declared in increasing precedence when several operators block at once.
     enum BlockedReason

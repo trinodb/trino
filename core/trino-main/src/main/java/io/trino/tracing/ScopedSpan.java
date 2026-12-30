@@ -17,11 +17,12 @@ import com.google.errorprone.annotations.MustBeClosed;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.context.Scope;
+import io.trino.spi.UncheckedCloseable;
 
 import static java.util.Objects.requireNonNull;
 
 public final class ScopedSpan
-        implements AutoCloseable
+        implements UncheckedCloseable
 {
     private final Span span;
     private final Scope scope;

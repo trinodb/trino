@@ -17,9 +17,10 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.Work;
 import io.trino.operator.WorkProcessor;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 
 public interface HashAggregationBuilder
-        extends AutoCloseable
+        extends UncheckedCloseable
 {
     Work<?> processPage(Page page);
 
@@ -28,9 +29,6 @@ public interface HashAggregationBuilder
     boolean isFull();
 
     void updateMemory();
-
-    @Override
-    void close();
 
     ListenableFuture<Void> startMemoryRevoke();
 

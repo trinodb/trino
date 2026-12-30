@@ -15,7 +15,6 @@ package io.trino.spiller;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
@@ -24,13 +23,13 @@ import io.airlift.units.DataSize;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.PartitionFunction;
 import io.trino.operator.SpillContext;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.Type;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -56,7 +55,7 @@ public class GenericPartitioningSpiller
 
     private final List<Type> types;
     private final PartitionFunction partitionFunction;
-    private final Closer closer = Closer.create();
+    private final UncheckedCloser closer = UncheckedCloser.create();
     private final SingleStreamSpillerFactory spillerFactory;
     private final SpillContext spillContext;
     private final AggregatedMemoryContext memoryContext;
@@ -219,7 +218,6 @@ public class GenericPartitioningSpiller
 
     @Override
     public synchronized void close()
-            throws IOException
     {
         closer.close();
     }

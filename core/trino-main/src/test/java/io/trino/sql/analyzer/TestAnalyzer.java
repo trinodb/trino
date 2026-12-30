@@ -17,7 +17,6 @@ import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.io.Closer;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.opentelemetry.api.OpenTelemetry;
 import io.trino.FeaturesConfig;
@@ -64,6 +63,7 @@ import io.trino.metadata.ViewDefinition;
 import io.trino.metadata.ViewPropertyManager;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
 import io.trino.plugin.base.security.DefaultSystemAccessControl;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.security.AccessControl;
 import io.trino.security.AccessControlConfig;
 import io.trino.security.AccessControlManager;
@@ -259,7 +259,7 @@ public class TestAnalyzer
 
     private static final SqlParser SQL_PARSER = new SqlParser();
 
-    private Closer closer;
+    private UncheckedCloser closer;
     private TransactionManager transactionManager;
     private AccessControl accessControl;
     private PlannerContext plannerContext;
@@ -8687,7 +8687,7 @@ public class TestAnalyzer
     @BeforeAll
     public void setup()
     {
-        closer = Closer.create();
+        closer = UncheckedCloser.create();
         PlanTester planTester = PlanTester.create(TEST_SESSION);
         closer.register(planTester);
         transactionManager = planTester.getTransactionManager();
@@ -9180,7 +9180,6 @@ public class TestAnalyzer
 
     @AfterAll
     public void tearDown()
-            throws Exception
     {
         closer.close();
         closer = null;

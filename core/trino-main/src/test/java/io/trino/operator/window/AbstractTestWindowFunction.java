@@ -27,7 +27,6 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -49,7 +48,7 @@ public abstract class AbstractTestWindowFunction
     @AfterAll
     public final void destroyTestWindowFunction()
     {
-        closeAllRuntimeException(queryRunner);
+        queryRunner.close();
         queryRunner = null;
     }
 

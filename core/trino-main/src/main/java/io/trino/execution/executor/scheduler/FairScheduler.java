@@ -20,6 +20,7 @@ import com.google.common.util.concurrent.ListeningExecutorService;
 import com.google.common.util.concurrent.MoreExecutors;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
+import io.trino.spi.UncheckedCloseable;
 
 import java.util.Set;
 import java.util.StringJoiner;
@@ -48,7 +49,7 @@ import static java.util.Objects.requireNonNull;
 ///     handoff, so no runnable task waits while a slot is free.
 @ThreadSafe
 public final class FairScheduler
-        implements AutoCloseable
+        implements UncheckedCloseable
 {
     public static final long QUANTUM_NANOS = TimeUnit.MILLISECONDS.toNanos(1000);
 
