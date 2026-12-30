@@ -792,7 +792,7 @@ public final class VariantBlock
             if (startOffset == 0 && length == positionCount && newValueIsValid == valueIsValid && newMetadata == metadata && newShreddedRoot == shreddedRoot) {
                 return this;
             }
-            return createShreddedInternal(length, newValueIsValid, newMetadata, shreddingSchema, newShreddedRoot);
+            return createShreddedInternal(length, newValueIsValid, newMetadata, shreddingSchema, newShreddedRoot.copyObjectNodes());
         }
 
         Block newMetadata = metadata.copyRegion(startOffset + positionOffset, length);
