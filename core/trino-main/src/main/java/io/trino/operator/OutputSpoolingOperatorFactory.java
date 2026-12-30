@@ -14,56 +14,72 @@
 package io.trino.operator;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.ListeningExecutorService;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.log.Logger;
 import io.airlift.slice.DynamicSliceOutput;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.opentelemetry.context.Context;
 import io.trino.Session;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.OperationTimer.OperationTiming;
 import io.trino.operator.SpoolingController.MetricSnapshot;
+import io.trino.operator.SpoolingSegmentWriter.SegmentWriteResult;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
 import io.trino.server.protocol.spooling.SpooledMetadataBlock;
 import io.trino.spi.Mergeable;
 import io.trino.spi.Page;
-import io.trino.spi.QueryId;
 import io.trino.spi.UncheckedCloseable;
-import io.trino.spi.spool.SpooledSegmentHandle;
-import io.trino.spi.spool.SpoolingContext;
 import io.trino.spi.spool.SpoolingManager;
 import io.trino.sql.planner.plan.PlanNodeId;
-import org.assertj.core.util.VisibleForTesting;
+import jakarta.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
-import java.time.ZoneId;
-import java.time.ZonedDateTime;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
+import java.util.IdentityHashMap;
 import java.util.List;
-import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Supplier;
-import java.util.function.ToLongFunction;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.base.Verify.verify;
+import static com.google.common.math.LongMath.saturatedAdd;
 import static com.google.common.math.LongMath.saturatedMultiply;
 import static com.google.common.primitives.Ints.saturatedCast;
+import static com.google.common.util.concurrent.Futures.getDone;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static com.google.common.util.concurrent.Futures.nonCancellationPropagating;
+import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
+import static io.airlift.concurrent.Threads.virtualThreadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.Duration.succinctDuration;
-import static io.trino.client.spooling.DataAttribute.EXPIRES_AT;
 import static io.trino.client.spooling.DataAttribute.ROWS_COUNT;
 import static io.trino.client.spooling.DataAttribute.SEGMENT_SIZE;
+import static io.trino.operator.Operator.NOT_BLOCKED;
 import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.FINISHED;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.HAS_LAST_OUTPUT;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.HAS_OUTPUT;
-import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.NEEDS_INPUT;
+import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.FINISHING;
+import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.RUNNING;
 import static io.trino.operator.SpoolingController.Mode.BUFFER;
 import static io.trino.operator.SpoolingController.Mode.INLINE;
 import static io.trino.operator.SpoolingController.Mode.SPOOL;
@@ -72,29 +88,42 @@ import static io.trino.server.protocol.spooling.SpoolingSessionProperties.getIni
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.getMaxSegmentSize;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.isInliningEnabled;
 import static java.lang.Math.min;
+import static java.util.Collections.newSetFromMap;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.Executors.newThreadPerTaskExecutor;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 public class OutputSpoolingOperatorFactory
         implements OperatorFactory
 {
+    private static final int DEFAULT_MAX_CONCURRENT_UPLOADS = 4;
+
     private final int operatorId;
     private final PlanNodeId planNodeId;
     private final SpoolingManager spoolingManager;
     private final Supplier<QueryDataEncoder> queryDataEncoderSupplier;
     private final QueryDataEncoder queryDataEncoder;
+    private final int maxConcurrentUploads;
     private final AtomicInteger encoderReferencesCount = new AtomicInteger(1);
 
     private boolean closed;
 
     public OutputSpoolingOperatorFactory(int operatorId, PlanNodeId planNodeId, Supplier<QueryDataEncoder> queryDataEncoderSupplier, SpoolingManager spoolingManager)
     {
+        this(operatorId, planNodeId, queryDataEncoderSupplier, spoolingManager, DEFAULT_MAX_CONCURRENT_UPLOADS);
+    }
+
+    @VisibleForTesting
+    OutputSpoolingOperatorFactory(int operatorId, PlanNodeId planNodeId, Supplier<QueryDataEncoder> queryDataEncoderSupplier, SpoolingManager spoolingManager, int maxConcurrentUploads)
+    {
         this.operatorId = operatorId;
         this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
         this.queryDataEncoderSupplier = requireNonNull(queryDataEncoderSupplier, "queryDataEncoder is null");
-        this.queryDataEncoder = queryDataEncoderSupplier.get();
         this.spoolingManager = requireNonNull(spoolingManager, "spoolingManager is null");
+        checkArgument(maxConcurrentUploads >= 1, "maxConcurrentUploads must be at least 1: %s", maxConcurrentUploads);
+        this.maxConcurrentUploads = maxConcurrentUploads;
+        this.queryDataEncoder = queryDataEncoderSupplier.get();
     }
 
     @Override
@@ -129,7 +158,7 @@ public class OutputSpoolingOperatorFactory
                 return queryDataEncoder.encoding();
             }
         };
-        return new OutputSpoolingOperator(operatorContext, trackingQueryDataEncoder, spoolingManager);
+        return new OutputSpoolingOperator(operatorContext, trackingQueryDataEncoder, spoolingManager, maxConcurrentUploads);
     }
 
     @Override
@@ -149,7 +178,7 @@ public class OutputSpoolingOperatorFactory
     @Override
     public OperatorFactory duplicate()
     {
-        return new OutputSpoolingOperatorFactory(operatorId, planNodeId, queryDataEncoderSupplier, spoolingManager);
+        return new OutputSpoolingOperatorFactory(operatorId, planNodeId, queryDataEncoderSupplier, spoolingManager, maxConcurrentUploads);
     }
 
     static class OutputSpoolingOperator
@@ -158,14 +187,15 @@ public class OutputSpoolingOperatorFactory
         private final OperatorContext operatorContext;
         private final OutputSpooler spooler;
 
-        public OutputSpoolingOperator(OperatorContext operatorContext, QueryDataEncoder queryDataEncoder, SpoolingManager spoolingManager)
+        public OutputSpoolingOperator(OperatorContext operatorContext, QueryDataEncoder queryDataEncoder, SpoolingManager spoolingManager, int maxConcurrentUploads)
         {
             this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
             this.spooler = new OutputSpooler(
                     operatorContext.getDriverContext().getPipelineContext(),
                     operatorContext.newAggregateUserMemoryContext(),
                     queryDataEncoder,
-                    spoolingManager);
+                    spoolingManager,
+                    maxConcurrentUploads);
             operatorContext.setInfoSupplier(spooler.infoSupplier());
         }
 
@@ -173,6 +203,18 @@ public class OutputSpoolingOperatorFactory
         public OperatorContext getOperatorContext()
         {
             return operatorContext;
+        }
+
+        @Override
+        public ListenableFuture<Void> isBlocked()
+        {
+            return spooler.isBlocked();
+        }
+
+        @Override
+        public ListenableFuture<Void> stateChange()
+        {
+            return spooler.stateChange();
         }
 
         @Override
@@ -207,7 +249,6 @@ public class OutputSpoolingOperatorFactory
 
         @Override
         public void close()
-                throws Exception
         {
             spooler.close();
         }
@@ -218,41 +259,51 @@ public class OutputSpoolingOperatorFactory
     {
         // The logger and the memory context tag keep the operator's name on purpose
         private static final Logger log = Logger.get(OutputSpoolingOperator.class);
+        private static final ThreadFactory UPLOAD_THREADS = virtualThreadsNamed("spooling-upload#v%s");
         @VisibleForTesting
         static final long SPOOLING_THRESHOLD = DataSize.of(2, MEGABYTE).toBytes(); // this roughly translates to 400 KB compressed segment
 
         private final OperatorSpoolingController operatorController;
         private final PipelineSpoolingController pipelineController;
-        private final ZoneId clientZoneId;
         private final AtomicLong spooledSegmentsCount = new AtomicLong();
         private final AtomicLong inlinedSegmentsCount = new AtomicLong();
         private final long maxSegmentSize;
         private final long minSegmentSize;
-        // 2x maxSegmentSize gives headroom for buffering across segment boundaries while bounding retained memory on sliced/dictionary pages
+        // 2x maxSegmentSize gives headroom across segment boundaries while bounding retained memory on sliced/dictionary pages
         private final long maxBufferRetainedBytes;
+        // (N + 1)x maxSegmentSize allows N concurrent uploads plus one segment of headroom
+        private final long maxInFlightRetainedBytes;
         private final boolean inliningEnabled;
+        private final int maxConcurrentUploads;
 
         enum State
         {
-            NEEDS_INPUT, // output is not ready
-            HAS_OUTPUT, // output page ready
-            HAS_LAST_OUTPUT, // last output page ready
+            RUNNING, // accepting input while pipeline slots are available
+            FINISHING, // no more input accepted; draining pending and in-flight segments
             FINISHED, // no more pages will be ever produced
         }
 
-        private State state = NEEDS_INPUT;
-        private final QueryId queryId;
+        private State state = RUNNING;
         private final AggregatedMemoryContext aggregatedMemoryContext;
         private final LocalMemoryContext localMemoryContext;
         private final QueryDataEncoder queryDataEncoder;
-        private final SpoolingManager spoolingManager;
+        private final SpoolingSegmentWriter segmentWriter;
+        @Nullable
+        private final ListeningExecutorService uploadExecutor;
         private final PageBuffer buffer;
         private final OperationTiming spoolingTiming = new OperationTiming();
         private final AtomicLong spooledEncodedBytes = new AtomicLong();
         private final AtomicLong inlinedEncodedBytes = new AtomicLong();
         private final OutputSpoolingInfoSupplier infoSupplier;
 
-        private Page outputPage;
+        private final Deque<PendingPartition> pendingPartitions = new ArrayDeque<>();
+        private final Deque<InFlightSegment> inFlight = new ArrayDeque<>();
+        private final IdentityHashMap<RetainedMemory, Integer> inFlightFallbackMemories = new IdentityHashMap<>();
+        private long trackedRetainedBytes;
+        private long inFlightEncodedRetainedBytes;
+        private long inFlightFallbackRetainedBytes;
+
+        private final AtomicBoolean closed = new AtomicBoolean();
 
         public OutputSpooler(
                 PipelineContext pipelineContext,
@@ -260,18 +311,44 @@ public class OutputSpoolingOperatorFactory
                 QueryDataEncoder queryDataEncoder,
                 SpoolingManager spoolingManager)
         {
+            // Keep the public constructor synchronous for callers such as the V2 operator that drain once per input/finish
+            this(pipelineContext, aggregatedMemoryContext, queryDataEncoder, spoolingManager, 0);
+        }
+
+        OutputSpooler(
+                PipelineContext pipelineContext,
+                AggregatedMemoryContext aggregatedMemoryContext,
+                QueryDataEncoder queryDataEncoder,
+                SpoolingManager spoolingManager,
+                int maxConcurrentUploads)
+        {
+            requireNonNull(pipelineContext, "pipelineContext is null");
+            requireNonNull(aggregatedMemoryContext, "aggregatedMemoryContext is null");
+            requireNonNull(queryDataEncoder, "queryDataEncoder is null");
+            requireNonNull(spoolingManager, "spoolingManager is null");
+            checkArgument(maxConcurrentUploads >= 0, "maxConcurrentUploads must be non-negative: %s", maxConcurrentUploads);
+
             Session session = pipelineContext.getSession();
-            this.queryId = session.getQueryId();
-            this.clientZoneId = session.getTimeZoneKey().getZoneId();
             this.maxSegmentSize = getMaxSegmentSize(session).toBytes();
             this.minSegmentSize = min(getInitialSegmentSize(session).toBytes(), maxSegmentSize);
+            this.maxConcurrentUploads = maxConcurrentUploads;
             this.maxBufferRetainedBytes = saturatedMultiply(maxSegmentSize, 2);
+            int inFlightSlotLimit = maxConcurrentUploads == 0 ? 1 : maxConcurrentUploads;
+            this.maxInFlightRetainedBytes = saturatedAdd(saturatedMultiply(maxSegmentSize, inFlightSlotLimit), maxSegmentSize);
             this.inliningEnabled = isInliningEnabled(session);
             this.operatorController = new OperatorSpoolingController(minSegmentSize, maxSegmentSize);
             this.pipelineController = new PipelineSpoolingController(pipelineContext, operatorController);
-            this.aggregatedMemoryContext = requireNonNull(aggregatedMemoryContext, "aggregatedMemoryContext is null");
-            this.queryDataEncoder = requireNonNull(queryDataEncoder, "queryDataEncoder is null");
-            this.spoolingManager = requireNonNull(spoolingManager, "spoolingManager is null");
+            this.aggregatedMemoryContext = aggregatedMemoryContext;
+            this.queryDataEncoder = queryDataEncoder;
+            this.segmentWriter = new SpoolingSegmentWriter(
+                    spoolingManager,
+                    session.getQueryId(),
+                    session.getTimeZoneKey().getZoneId(),
+                    queryDataEncoder.encoding(),
+                    spoolingTiming);
+            this.uploadExecutor = maxConcurrentUploads > 0
+                    ? listeningDecorator(newThreadPerTaskExecutor(UPLOAD_THREADS))
+                    : null;
             this.buffer = PageBuffer.create();
             this.localMemoryContext = aggregatedMemoryContext.newLocalMemoryContext(OutputSpoolingOperator.class.getSimpleName());
 
@@ -283,35 +360,64 @@ public class OutputSpoolingOperatorFactory
             return infoSupplier;
         }
 
+        ListenableFuture<Void> isBlocked()
+        {
+            if (state == FINISHED) {
+                return NOT_BLOCKED;
+            }
+            InFlightSegment head = inFlight.peekFirst();
+            if (head != null && head.isDone()) {
+                return NOT_BLOCKED;
+            }
+            if (!needsInput()) {
+                verify(head != null, "Expected in-flight segment when blocked");
+                return head.completionSignal();
+            }
+            return NOT_BLOCKED;
+        }
+
+        ListenableFuture<Void> stateChange()
+        {
+            if (state == FINISHED) {
+                return NOT_BLOCKED;
+            }
+            InFlightSegment head = inFlight.peekFirst();
+            if (head != null && !head.isDone()) {
+                return head.completionSignal();
+            }
+            return NOT_BLOCKED;
+        }
+
         boolean needsInput()
         {
-            return state == NEEDS_INPUT;
+            if (state != RUNNING || !pendingPartitions.isEmpty()) {
+                return false;
+            }
+            if (maxConcurrentUploads == 0) {
+                return inFlight.isEmpty();
+            }
+            return canSubmitNext(List.of());
         }
 
         public void addInput(Page page)
         {
-            checkState(needsInput(), "Operator is already finishing");
+            checkState(needsInput(), "Operator cannot accept input");
             requireNonNull(page, "page is null");
 
-            outputPage = switch (pipelineController.nextMode(page)) {
+            switch (pipelineController.nextMode(page)) {
                 case SPOOL -> {
-                    buffer.add(page);
-                    yield spoolOrInline(false);
+                    addToBuffer(page);
+                    spoolOrInline(false);
                 }
                 case BUFFER -> {
-                    buffer.add(page);
+                    addToBuffer(page);
                     // Flush when retained memory exceeds the soft cap (may overshoot by one page) so sliced/dictionary pages cannot blow memory limits
                     if (buffer.getSize() >= maxBufferRetainedBytes) {
                         pipelineController.execute(SPOOL, 0, 0);
-                        yield spoolOrInline(false);
+                        spoolOrInline(false);
                     }
-                    yield null;
                 }
-                case INLINE -> serialize(inline(List.of(page)));
-            };
-
-            if (outputPage != null) {
-                state = HAS_OUTPUT;
+                case INLINE -> enqueueCompleted(encodeInline(List.of(page), page.getPositionCount(), page.getSizeInBytes()));
             }
 
             updateMemoryReservation();
@@ -319,32 +425,50 @@ public class OutputSpoolingOperatorFactory
 
         public Page getOutput()
         {
-            if (state != HAS_OUTPUT && state != HAS_LAST_OUTPUT) {
+            if (state == FINISHED || inFlight.isEmpty() || !inFlight.peekFirst().isDone()) {
                 return null;
             }
 
-            Page toReturn = outputPage;
-            outputPage = null;
-            state = state == HAS_LAST_OUTPUT ? FINISHED : NEEDS_INPUT;
-            updateMemoryReservation();
-            return toReturn;
+            ImmutableList.Builder<SpooledMetadataBlock> blocks = ImmutableList.builder();
+            try {
+                while (!inFlight.isEmpty() && inFlight.peekFirst().isDone()) {
+                    InFlightSegment head = inFlight.removeFirst();
+                    releaseInFlight(head);
+                    blocks.addAll(resolveCompleted(head));
+                }
+
+                submitPendingPartitions();
+
+                if (state == FINISHING && pendingPartitions.isEmpty() && inFlight.isEmpty()) {
+                    state = FINISHED;
+                }
+            }
+            finally {
+                updateMemoryReservation();
+            }
+
+            List<SpooledMetadataBlock> outputBlocks = blocks.build();
+            if (outputBlocks.isEmpty()) {
+                return null;
+            }
+            recordOutputMetrics(outputBlocks);
+            return serialize(outputBlocks);
         }
 
         public void finish()
         {
-            if (state == NEEDS_INPUT) {
-                if (!buffer.isEmpty()) {
-                    pipelineController.finish();
-                    outputPage = spoolOrInline(true);
-                }
-                if (outputPage != null) {
-                    state = HAS_LAST_OUTPUT;
-                }
-                else {
-                    state = FINISHED;
-                }
-                updateMemoryReservation();
+            if (state != RUNNING) {
+                return;
             }
+            state = FINISHING;
+            if (!buffer.isEmpty()) {
+                pipelineController.finish();
+                spoolOrInline(true);
+            }
+            if (pendingPartitions.isEmpty() && inFlight.isEmpty()) {
+                state = FINISHED;
+            }
+            updateMemoryReservation();
         }
 
         boolean isFinished()
@@ -352,108 +476,162 @@ public class OutputSpoolingOperatorFactory
             return state == FINISHED;
         }
 
-        private Page spoolOrInline(boolean lastPage)
+        private void addToBuffer(Page page)
         {
-            if (buffer.isEmpty()) {
-                return null;
-            }
-            List<List<Page>> partitions = SpoolingPagePartitioner.partition(buffer.removeAll(), maxSegmentSize);
-            ImmutableList.Builder<SpooledMetadataBlock> spooledMetadataBuilder = ImmutableList.builderWithExpectedSize(partitions.size());
-
-            for (int i = 0; i < partitions.size(); i++) {
-                boolean isLastPartition = i == partitions.size() - 1;
-                List<Page> partition = partitions.get(i);
-                long rows = 0;
-                long size = 0;
-                long retainedSize = 0;
-                for (Page page : partition) {
-                    rows += page.getPositionCount();
-                    size += page.getSizeInBytes();
-                    retainedSize += page.getRetainedSizeInBytes();
-                }
-
-                if (lastPage && isLastPartition && size < SPOOLING_THRESHOLD && pipelineController.tryInlineTail(rows, size)) {
-                    // controller.finish() already accounted buffered rows as spooled; move them to inline metrics
-                    operatorController.subtractSpooled(rows, size);
-                    spooledMetadataBuilder.addAll(inline(partition));
-                    continue;
-                }
-
-                if (!lastPage && isLastPartition && size < minSegmentSize && retainedSize < maxBufferRetainedBytes) {
-                    // Add remaining pages to the buffer to be spooled or inlined later and resync controller state
-                    buffer.addAll(partition);
-                    operatorController.subtractSpooled(rows, size);
-                    pipelineController.execute(BUFFER, rows, size);
-                    continue;
-                }
-
-                // Spool the partition as it is large enough, falling back to inlining on recoverable failures
-                try {
-                    spooledMetadataBuilder.add(spool(partition, rows, size));
-                }
-                catch (IOException e) {
-                    if (!inliningEnabled || !spoolingManager.isRecoverableException(e)) {
-                        throw new UncheckedIOException(e);
-                    }
-                    log.warn(e, "Failed to spool segment of %s rows (%s bytes), falling back to inlining", rows, size);
-                    spooledMetadataBuilder.addAll(inlineFallback(partition));
-                }
-            }
-
-            return serialize(spooledMetadataBuilder.build());
+            RetainedMemory memory = new RetainedMemory(page.getRetainedSizeInBytes());
+            retain(memory);
+            buffer.add(new TrackedPage(page, memory));
         }
 
-        // Spools a single partition and returns its metadata. The segment is recorded only after the stream
-        // is closed and the location resolved, so a failure at any step here can safely fall back to inlining.
-        private SpooledMetadataBlock spool(List<Page> partition, long rows, long size)
-                throws IOException
+        private void spoolOrInline(boolean lastPage)
         {
-            SpooledSegmentHandle segmentHandle = spoolingManager.create(new SpoolingContext(
-                    queryDataEncoder.encoding(),
-                    queryId,
-                    rows,
-                    size));
+            List<TrackedPage> batch = buffer.removeAll();
+            List<List<TrackedPage>> partitions = SpoolingPagePartitioner.partition(
+                    batch,
+                    maxSegmentSize,
+                    TrackedPage::page,
+                    (entry, region) -> new TrackedPage(region, entry.memory()));
+            try {
+                for (int i = 0; i < partitions.size(); i++) {
+                    boolean isLastPartition = i == partitions.size() - 1;
+                    List<TrackedPage> partition = partitions.get(i);
+                    long rows = 0;
+                    long size = 0;
+                    long retainedSize = 0;
+                    ImmutableList.Builder<Page> pagesBuilder = ImmutableList.builderWithExpectedSize(partition.size());
+                    Set<RetainedMemory> partitionMemories = newSetFromMap(new IdentityHashMap<>(partition.size()));
+                    for (TrackedPage entry : partition) {
+                        Page page = entry.page();
+                        rows += page.getPositionCount();
+                        size += page.getSizeInBytes();
+                        retainedSize += page.getRetainedSizeInBytes();
+                        pagesBuilder.add(page);
+                        partitionMemories.add(entry.memory());
+                    }
+                    List<Page> pages = pagesBuilder.build();
 
-            OperationTimer overallTimer = new OperationTimer(false);
-            DataAttributes attributes;
-            try (OutputStream output = spoolingManager.createOutputStream(segmentHandle)) {
-                attributes = queryDataEncoder.encodeTo(output, partition)
-                        .toBuilder()
-                        .set(ROWS_COUNT, rows)
-                        .set(EXPIRES_AT, ZonedDateTime.ofInstant(segmentHandle.expirationTime(), clientZoneId).toLocalDateTime().toString())
-                        .build();
+                    if (lastPage && isLastPartition) {
+                        // Drain earlier partitions of this batch into upload slots first so tail inlining
+                        // can proceed when slots are open without ever overtaking pending partitions
+                        submitPendingPartitions();
+                        if (pendingPartitions.isEmpty() && size < SPOOLING_THRESHOLD && pipelineController.tryInlineTail(rows, size)) {
+                            // pipelineController.finish() already accounted buffered rows as spooled; move them to inline metrics
+                            operatorController.subtractSpooled(rows, size);
+                            enqueueCompleted(encodeInline(pages, rows, size));
+                            continue;
+                        }
+                    }
+
+                    if (!lastPage && isLastPartition && size < minSegmentSize && retainedSize < maxBufferRetainedBytes) {
+                        // Add remaining pages back to the buffer with only their own source memory tokens and resync controller state
+                        for (TrackedPage entry : partition) {
+                            retain(entry.memory());
+                        }
+                        buffer.addAll(partition);
+                        operatorController.subtractSpooled(rows, size);
+                        pipelineController.execute(BUFFER, rows, size);
+                        continue;
+                    }
+
+                    List<RetainedMemory> distinctMemories = ImmutableList.copyOf(partitionMemories);
+                    retainAll(distinctMemories);
+                    pendingPartitions.addLast(new PendingPartition(pages, distinctMemories, rows, size));
+                }
             }
             finally {
-                overallTimer.end(spoolingTiming);
+                // Release the buffer's original references; surviving partitions and rebuffered pages hold their own
+                for (TrackedPage entry : batch) {
+                    release(entry.memory());
+                }
             }
 
-            SpooledMetadataBlock block = SpooledMetadataBlock.forSpooledLocation(spoolingManager.location(segmentHandle), attributes);
-            spooledSegmentsCount.incrementAndGet();
-            spooledEncodedBytes.addAndGet(attributes.get(SEGMENT_SIZE, Integer.class));
-            return block;
+            submitPendingPartitions();
         }
 
-        // Splits a partition that failed to spool into chunks small enough to inline as individual segments.
-        private List<SpooledMetadataBlock> inlineFallback(List<Page> partition)
+        private void enqueueCompleted(List<SpooledMetadataBlock> blocks)
         {
-            ImmutableList.Builder<SpooledMetadataBlock> builder = ImmutableList.builder();
-            for (List<Page> chunk : SpoolingPagePartitioner.partition(partition, SPOOLING_THRESHOLD)) {
-                builder.addAll(inline(chunk));
+            verify(pendingPartitions.isEmpty(), "Cannot enqueue completed segment ahead of pending partitions");
+            long retained = retainedBytes(blocks);
+            inFlightEncodedRetainedBytes += retained;
+            inFlight.addLast(InFlightSegment.completed(blocks, retained));
+        }
+
+        private void submitPendingPartitions()
+        {
+            while (!pendingPartitions.isEmpty() && canSubmitNext(pendingPartitions.peekFirst().memories())) {
+                PendingPartition next = pendingPartitions.peekFirst();
+                submitUpload(next);
+                pendingPartitions.removeFirst();
             }
-            return builder.build();
         }
 
-        private List<SpooledMetadataBlock> inline(List<Page> pages)
+        private boolean canSubmitNext(List<RetainedMemory> memories)
         {
-            inlinedSegmentsCount.incrementAndGet();
+            if (maxConcurrentUploads == 0 || inFlight.isEmpty()) {
+                return true;
+            }
+            if (inFlight.size() >= maxConcurrentUploads || inFlightEncodedRetainedBytes >= maxInFlightRetainedBytes) {
+                return false;
+            }
+            return !inliningEnabled
+                    || inFlightFallbackRetainedBytes < maxInFlightRetainedBytes
+                    || sharesRetainedMemoryWithInFlight(memories);
+        }
+
+        private boolean sharesRetainedMemoryWithInFlight(List<RetainedMemory> memories)
+        {
+            for (RetainedMemory memory : memories) {
+                if (inFlightFallbackMemories.containsKey(memory)) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        private void submitUpload(PendingPartition partition)
+        {
+            long rows = partition.rows();
+            long size = partition.size();
+            // Encode on the driver thread so encoding CPU stays within query limits and task executor scheduling
+            EncodedSegment encoded = encodeSegment(partition.pages(), rows, size);
+
+            boolean keepFallback;
+            long encodedRetainedBytes;
+            ListenableFuture<SegmentWriteResult> future;
+            if (uploadExecutor == null) {
+                SegmentWriteResult writeResult = segmentWriter.write(encoded.data(), encoded.attributes(), rows, size, closed::get);
+                future = immediateFuture(writeResult);
+                // Synchronous writes are already complete, so the encoded bytes are no longer retained
+                encodedRetainedBytes = 0;
+                keepFallback = inliningEnabled && writeResult instanceof SegmentWriteResult.RecoverableFailure;
+            }
+            else {
+                encodedRetainedBytes = encoded.data().getRetainedSize();
+                keepFallback = inliningEnabled;
+                Context traceContext = Context.current();
+                future = uploadExecutor.submit(traceContext.wrap(() ->
+                        segmentWriter.write(encoded.data(), encoded.attributes(), rows, size, closed::get)));
+            }
+
+            List<Page> fallbackPages = keepFallback ? partition.pages() : ImmutableList.of();
+            List<RetainedMemory> fallbackMemories = keepFallback ? partition.memories() : ImmutableList.of();
+            if (!keepFallback) {
+                releaseAll(partition.memories());
+            }
+            inFlightEncodedRetainedBytes += encodedRetainedBytes;
+            trackFallbackMemories(fallbackMemories);
+            inFlight.addLast(InFlightSegment.upload(future, encodedRetainedBytes, fallbackPages, fallbackMemories, rows, size));
+        }
+
+        private EncodedSegment encodeSegment(List<Page> pages, long rows, long rawSize)
+        {
             OperationTimer overallTimer = new OperationTimer(false);
-            try (DynamicSliceOutput output = new DynamicSliceOutput(saturatedCast(reduce(pages, Page::getSizeInBytes)))) {
+            try (DynamicSliceOutput output = new DynamicSliceOutput(saturatedCast(rawSize))) {
                 DataAttributes attributes = queryDataEncoder.encodeTo(output, pages)
                         .toBuilder()
-                        .set(ROWS_COUNT, reduce(pages, Page::getPositionCount))
+                        .set(ROWS_COUNT, rows)
                         .build();
-                inlinedEncodedBytes.addAndGet(attributes.get(SEGMENT_SIZE, Integer.class));
-                return ImmutableList.of(SpooledMetadataBlock.forInlineData(attributes, output.slice()));
+                return new EncodedSegment(output.slice(), attributes);
             }
             catch (IOException e) {
                 throw new UncheckedIOException(e);
@@ -463,68 +641,363 @@ public class OutputSpoolingOperatorFactory
             }
         }
 
-        private void updateMemoryReservation()
+        private List<SpooledMetadataBlock> encodeInline(List<Page> pages, long rows, long rawSize)
         {
-            localMemoryContext.setBytes(buffer.getSize() + Optional.ofNullable(outputPage)
-                    .map(Page::getRetainedSizeInBytes)
-                    .orElse(0L));
+            EncodedSegment encoded = encodeSegment(pages, rows, rawSize);
+            return ImmutableList.of(SpooledMetadataBlock.forInlineData(encoded.attributes(), encoded.data()));
         }
 
-        static long reduce(List<Page> page, ToLongFunction<Page> reduce)
+        private List<SpooledMetadataBlock> resolveCompleted(InFlightSegment segment)
         {
-            return page.stream()
-                    .mapToLong(reduce)
-                    .sum();
+            return switch (segment.result()) {
+                case SegmentWriteResult.Cancelled _ -> ImmutableList.of();
+                case SegmentWriteResult.Spooled spooled -> ImmutableList.of(spooled.block());
+                case SegmentWriteResult.Inlined inlined -> inlined.blocks();
+                case SegmentWriteResult.RecoverableFailure failure -> {
+                    if (!inliningEnabled) {
+                        throw new UncheckedIOException(failure.cause());
+                    }
+                    log.warn(failure.cause(), "Failed to spool segment of %s rows (%s bytes), falling back to inlining", segment.rows(), segment.size());
+                    yield inlineFallback(segment.fallbackPages());
+                }
+            };
+        }
+
+        // Splits a partition that failed to spool into chunks small enough to inline as individual segments.
+        private List<SpooledMetadataBlock> inlineFallback(List<Page> partition)
+        {
+            ImmutableList.Builder<SpooledMetadataBlock> builder = ImmutableList.builder();
+            for (List<Page> chunk : SpoolingPagePartitioner.partition(partition, SPOOLING_THRESHOLD)) {
+                long rows = 0;
+                long size = 0;
+                for (Page page : chunk) {
+                    rows += page.getPositionCount();
+                    size += page.getSizeInBytes();
+                }
+                builder.addAll(encodeInline(chunk, rows, size));
+            }
+            return builder.build();
+        }
+
+        private void recordOutputMetrics(List<SpooledMetadataBlock> blocks)
+        {
+            long spooledCount = 0;
+            long spooledBytes = 0;
+            long inlinedCount = 0;
+            long inlinedBytes = 0;
+            for (SpooledMetadataBlock block : blocks) {
+                int encodedBytes = block.attributes().get(SEGMENT_SIZE, Integer.class);
+                if (block instanceof SpooledMetadataBlock.Spooled) {
+                    spooledCount++;
+                    spooledBytes += encodedBytes;
+                }
+                else {
+                    inlinedCount++;
+                    inlinedBytes += encodedBytes;
+                }
+            }
+            if (spooledCount > 0) {
+                spooledSegmentsCount.addAndGet(spooledCount);
+                spooledEncodedBytes.addAndGet(spooledBytes);
+            }
+            if (inlinedCount > 0) {
+                inlinedSegmentsCount.addAndGet(inlinedCount);
+                inlinedEncodedBytes.addAndGet(inlinedBytes);
+            }
+        }
+
+        private void releaseInFlight(InFlightSegment segment)
+        {
+            inFlightEncodedRetainedBytes -= segment.encodedRetainedBytes();
+            untrackFallbackMemories(segment.fallbackMemories());
+            releaseAll(segment.fallbackMemories());
+        }
+
+        private void trackFallbackMemories(List<RetainedMemory> memories)
+        {
+            for (RetainedMemory memory : memories) {
+                if (inFlightFallbackMemories.merge(memory, 1, Integer::sum) == 1) {
+                    inFlightFallbackRetainedBytes += memory.bytes();
+                }
+            }
+        }
+
+        private void untrackFallbackMemories(List<RetainedMemory> memories)
+        {
+            for (RetainedMemory memory : memories) {
+                Integer remaining = inFlightFallbackMemories.computeIfPresent(memory, (_, count) -> count == 1 ? null : count - 1);
+                if (remaining == null) {
+                    inFlightFallbackRetainedBytes -= memory.bytes();
+                }
+            }
+        }
+
+        private void retain(RetainedMemory memory)
+        {
+            trackedRetainedBytes += memory.retain();
+        }
+
+        private void release(RetainedMemory memory)
+        {
+            trackedRetainedBytes -= memory.release();
+        }
+
+        private void retainAll(List<RetainedMemory> memories)
+        {
+            for (RetainedMemory memory : memories) {
+                retain(memory);
+            }
+        }
+
+        private void releaseAll(List<RetainedMemory> memories)
+        {
+            for (RetainedMemory memory : memories) {
+                release(memory);
+            }
+        }
+
+        private void updateMemoryReservation()
+        {
+            if (closed.get()) {
+                return;
+            }
+            localMemoryContext.setBytes(trackedRetainedBytes + inFlightEncodedRetainedBytes);
+        }
+
+        private static long retainedBytes(List<SpooledMetadataBlock> blocks)
+        {
+            long size = 0;
+            for (SpooledMetadataBlock block : blocks) {
+                if (block instanceof SpooledMetadataBlock.Inlined inlined) {
+                    size += inlined.data().getRetainedSize();
+                }
+            }
+            return size;
         }
 
         @Override
         public void close()
         {
-            aggregatedMemoryContext.close();
-            queryDataEncoder.close();
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+
+            try (UncheckedCloser closer = UncheckedCloser.create()) {
+                closer.register(queryDataEncoder::close);
+                closer.register(aggregatedMemoryContext::close);
+                if (uploadExecutor != null) {
+                    // Use shutdown() rather than shutdownNow() so running S3 multipart close()/abort() calls are not broken by thread interruption
+                    closer.register(uploadExecutor::shutdown);
+                }
+
+                for (InFlightSegment segment : inFlight) {
+                    segment.cancel();
+                    releaseAll(segment.fallbackMemories());
+                }
+                inFlight.clear();
+                inFlightFallbackMemories.clear();
+                inFlightEncodedRetainedBytes = 0;
+                inFlightFallbackRetainedBytes = 0;
+
+                for (PendingPartition partition : pendingPartitions) {
+                    releaseAll(partition.memories());
+                }
+                pendingPartitions.clear();
+
+                for (TrackedPage entry : buffer.clear()) {
+                    release(entry.memory());
+                }
+            }
+        }
+    }
+
+    private record EncodedSegment(Slice data, DataAttributes attributes) {}
+
+    private record TrackedPage(Page page, RetainedMemory memory) {}
+
+    private record PendingPartition(List<Page> pages, List<RetainedMemory> memories, long rows, long size) {}
+
+    // Counts the retained bytes of a source page once across all split regions that reference it.
+    private static final class RetainedMemory
+    {
+        private final long bytes;
+        private int references;
+
+        private RetainedMemory(long bytes)
+        {
+            this.bytes = bytes;
+        }
+
+        long bytes()
+        {
+            return bytes;
+        }
+
+        long retain()
+        {
+            references++;
+            return references == 1 ? bytes : 0;
+        }
+
+        long release()
+        {
+            verify(references > 0, "RetainedMemory released too many times");
+            references--;
+            return references == 0 ? bytes : 0;
+        }
+    }
+
+    private static final class InFlightSegment
+    {
+        private final ListenableFuture<SegmentWriteResult> future;
+        private final long encodedRetainedBytes;
+        private final List<Page> fallbackPages;
+        private final List<RetainedMemory> fallbackMemories;
+        private final long rows;
+        private final long size;
+        @Nullable
+        private ListenableFuture<Void> completionSignal;
+
+        private InFlightSegment(
+                ListenableFuture<SegmentWriteResult> future,
+                long encodedRetainedBytes,
+                List<Page> fallbackPages,
+                List<RetainedMemory> fallbackMemories,
+                long rows,
+                long size)
+        {
+            this.future = requireNonNull(future, "future is null");
+            this.encodedRetainedBytes = encodedRetainedBytes;
+            this.fallbackPages = requireNonNull(fallbackPages, "fallbackPages is null");
+            this.fallbackMemories = requireNonNull(fallbackMemories, "fallbackMemories is null");
+            this.rows = rows;
+            this.size = size;
+        }
+
+        static InFlightSegment completed(List<SpooledMetadataBlock> blocks, long encodedRetainedBytes)
+        {
+            return new InFlightSegment(immediateFuture(new SegmentWriteResult.Inlined(blocks)), encodedRetainedBytes, ImmutableList.of(), ImmutableList.of(), 0, 0);
+        }
+
+        static InFlightSegment upload(
+                ListenableFuture<SegmentWriteResult> future,
+                long encodedRetainedBytes,
+                List<Page> fallbackPages,
+                List<RetainedMemory> fallbackMemories,
+                long rows,
+                long size)
+        {
+            return new InFlightSegment(future, encodedRetainedBytes, fallbackPages, fallbackMemories, rows, size);
+        }
+
+        boolean isDone()
+        {
+            return future.isDone();
+        }
+
+        ListenableFuture<Void> completionSignal()
+        {
+            if (future.isDone()) {
+                return NOT_BLOCKED;
+            }
+            if (completionSignal == null) {
+                SettableFuture<Void> signal = SettableFuture.create();
+                future.addListener(() -> signal.set(null), directExecutor());
+                completionSignal = nonCancellationPropagating(signal);
+            }
+            return completionSignal;
+        }
+
+        long encodedRetainedBytes()
+        {
+            return encodedRetainedBytes;
+        }
+
+        List<Page> fallbackPages()
+        {
+            return fallbackPages;
+        }
+
+        List<RetainedMemory> fallbackMemories()
+        {
+            return fallbackMemories;
+        }
+
+        long rows()
+        {
+            return rows;
+        }
+
+        long size()
+        {
+            return size;
+        }
+
+        SegmentWriteResult result()
+        {
+            try {
+                return getDone(future);
+            }
+            catch (ExecutionException e) {
+                throwIfUnchecked(e.getCause());
+                throw new RuntimeException(e.getCause());
+            }
+        }
+
+        void cancel()
+        {
+            future.cancel(false);
         }
     }
 
     private static class PageBuffer
     {
-        private final List<Page> buffer = new ArrayList<>();
+        private final List<TrackedPage> buffer = new ArrayList<>();
         private long sizeInBytes;
 
         private PageBuffer() {}
 
-        public static PageBuffer create()
+        static PageBuffer create()
         {
             return new PageBuffer();
         }
 
-        public synchronized void add(Page page)
+        void add(TrackedPage entry)
         {
-            buffer.add(page);
-            sizeInBytes += page.getRetainedSizeInBytes();
+            buffer.add(entry);
+            sizeInBytes += entry.page().getRetainedSizeInBytes();
         }
 
-        public synchronized void addAll(List<Page> pages)
+        void addAll(List<TrackedPage> entries)
         {
-            buffer.addAll(pages);
-            for (Page page : pages) {
-                sizeInBytes += page.getRetainedSizeInBytes();
+            buffer.addAll(entries);
+            for (TrackedPage entry : entries) {
+                sizeInBytes += entry.page().getRetainedSizeInBytes();
             }
         }
 
-        public boolean isEmpty()
+        boolean isEmpty()
         {
             return buffer.isEmpty();
         }
 
-        public synchronized List<Page> removeAll()
+        List<TrackedPage> removeAll()
         {
-            List<Page> pages = ImmutableList.copyOf(buffer);
+            List<TrackedPage> entries = ImmutableList.copyOf(buffer);
             buffer.clear();
             sizeInBytes = 0;
-            return pages;
+            return entries;
         }
 
-        public synchronized long getSize()
+        List<TrackedPage> clear()
+        {
+            List<TrackedPage> remaining = ImmutableList.copyOf(buffer);
+            buffer.clear();
+            sizeInBytes = 0;
+            return remaining;
+        }
+
+        long getSize()
         {
             return sizeInBytes;
         }

@@ -18,6 +18,8 @@ import io.trino.spi.Page;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static java.lang.Math.clamp;
@@ -32,30 +34,36 @@ public final class SpoolingPagePartitioner
 
     public static List<List<Page>> partition(List<Page> pages, long targetSize)
     {
+        return partition(pages, targetSize, Function.identity(), (_, region) -> region);
+    }
+
+    static <T> List<List<T>> partition(List<T> entries, long targetSize, Function<T, Page> pageExtractor, BiFunction<T, Page, T> regionMapper)
+    {
         checkArgument(targetSize > 0, "targetSize must be greater than zero: %s", targetSize);
 
-        if (pages.isEmpty()) {
+        if (entries.isEmpty()) {
             return ImmutableList.of();
         }
 
         long totalSize = 0;
-        for (Page page : pages) {
-            totalSize += page.getSizeInBytes();
+        for (T entry : entries) {
+            totalSize += pageExtractor.apply(entry).getSizeInBytes();
             if (totalSize > targetSize) {
                 break;
             }
         }
         if (totalSize <= targetSize) {
-            return ImmutableList.of(ImmutableList.copyOf(pages));
+            return ImmutableList.of(ImmutableList.copyOf(entries));
         }
 
         double lowerThreshold = targetSize * (1 - LOWER_BOUND);
         double upperThreshold = targetSize * (1 + UPPER_BOUND);
-        List<Page> currentPartition = new ArrayList<>();
+        List<T> currentPartition = new ArrayList<>();
         long currentPartitionSize = 0;
-        ImmutableList.Builder<List<Page>> partitions = ImmutableList.builder();
+        ImmutableList.Builder<List<T>> partitions = ImmutableList.builder();
 
-        for (Page page : pages) {
+        for (T entry : entries) {
+            Page page = pageExtractor.apply(entry);
             int totalPositions = page.getPositionCount();
             int offset = 0;
             long remainingPageSize = page.getSizeInBytes();
@@ -90,7 +98,7 @@ public final class SpoolingPagePartitioner
                     currentPartitionSize = 0;
                 }
 
-                currentPartition.add(slice);
+                currentPartition.add(slice == page ? entry : regionMapper.apply(entry, slice));
                 currentPartitionSize += sliceSize;
                 if (currentPartitionSize >= lowerThreshold) {
                     partitions.add(ImmutableList.copyOf(currentPartition));
