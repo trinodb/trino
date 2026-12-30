@@ -505,6 +505,11 @@ following data types:
 
 No other data types are supported for predicate push down.
 
+Floating-point predicates with a zero range bound are processed in Trino because
+OpenSearch distinguishes positive and negative zero, while Trino treats them
+as equal. Predicates with nonzero bounds and null checks remain eligible for
+push down.
+
 Predicate push down requires indexed values that match the values read by Trino.
 Predicates are processed in Trino for fields with a `null_value` replacement or
 `ignore_malformed: true`, `keyword` fields with `ignore_above` or a

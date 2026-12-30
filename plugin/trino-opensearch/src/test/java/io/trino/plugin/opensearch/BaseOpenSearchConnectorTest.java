@@ -961,6 +961,72 @@ public abstract class BaseOpenSearchConnectorTest
     }
 
     @Test
+    public void testDoublePredicateOnSignedZero()
+            throws IOException
+    {
+        testPredicateOnSignedZero("double", "DOUBLE");
+    }
+
+    @Test
+    public void testFloatPredicateOnSignedZero()
+            throws IOException
+    {
+        testPredicateOnSignedZero("float", "REAL");
+    }
+
+    private void testPredicateOnSignedZero(String openSearchType, String trinoType)
+            throws IOException
+    {
+        String tableName = "signed_zero_" + openSearchType + "_" + randomNameSuffix();
+        createIndex(tableName,
+                """
+                {"properties": {"id": {"type": "long"}, "x": {"type": "%s"}}}
+                """.formatted(openSearchType));
+        try {
+            index(tableName, ImmutableMap.of("id", 1, "x", -1.0));
+            index(tableName, ImmutableMap.of("id", 2, "x", -0.0));
+            index(tableName, ImmutableMap.of("id", 3, "x", 0.0));
+            index(tableName, ImmutableMap.of("id", 4, "x", 1.0));
+
+            String select = "SELECT id FROM " + tableName + " WHERE x ";
+            for (String zero : List.of(trinoType + " '0.0'", trinoType + " '-0.0'")) {
+                assertThat(query(select + "= " + zero))
+                        .matches("VALUES BIGINT '2', BIGINT '3'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query(select + "<> " + zero))
+                        .matches("VALUES BIGINT '1', BIGINT '4'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query(select + "IN (" + zero + ", " + trinoType + " '1.0')"))
+                        .matches("VALUES BIGINT '2', BIGINT '3', BIGINT '4'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query(select + ">= " + zero))
+                        .matches("VALUES BIGINT '2', BIGINT '3', BIGINT '4'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query(select + "> " + zero))
+                        .matches("VALUES BIGINT '4'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query(select + "<= " + zero))
+                        .matches("VALUES BIGINT '1', BIGINT '2', BIGINT '3'")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertThat(query(select + "< " + zero))
+                        .matches("VALUES BIGINT '1'")
+                        .isNotFullyPushedDown(FilterNode.class);
+            }
+
+            // Nonzero bounds and null checks are still pushed down
+            assertThat(query(select + "< " + trinoType + " '1.0'"))
+                    .matches("VALUES BIGINT '1', BIGINT '2', BIGINT '3'")
+                    .isFullyPushedDown();
+            assertThat(query(select + "IS NOT NULL"))
+                    .matches("VALUES BIGINT '1', BIGINT '2', BIGINT '3', BIGINT '4'")
+                    .isFullyPushedDown();
+        }
+        finally {
+            deleteIndex(tableName);
+        }
+    }
+
+    @Test
     public void testEmptyNumericFields()
             throws IOException
     {
