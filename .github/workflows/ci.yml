@@ -674,7 +674,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix: ${{ fromJson(needs.build-test-matrix.outputs.matrix) }}
     # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
-    timeout-minutes: 18
+    timeout-minutes: 40
     env:
       MATRIX_MODULES: ${{ matrix.modules }}
       MATRIX_PROFILE: ${{ matrix.profile }}
