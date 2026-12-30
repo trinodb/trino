@@ -19,6 +19,7 @@ import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
 import io.trino.spi.variant.Header;
+import io.trino.spi.variant.Metadata;
 import jakarta.annotation.Nullable;
 
 import java.util.Optional;
@@ -27,6 +28,7 @@ import java.util.function.UnaryOperator;
 
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.spi.block.Bitmap.checkBitRange;
 import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBitmapAndAppendUnset;
@@ -38,6 +40,7 @@ import static io.trino.spi.block.BlockUtil.arraySame;
 import static io.trino.spi.block.BlockUtil.checkValidPosition;
 import static io.trino.spi.block.BlockUtil.compactOffsets;
 import static io.trino.spi.block.BlockUtil.copyOffsetsAndAppendNull;
+import static io.trino.spi.block.VariantMetadataCache.METADATA_ENTRY_SIZE;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.variant.Header.BasicType.OBJECT;
 import static java.util.Objects.requireNonNull;
@@ -197,6 +200,10 @@ public abstract sealed class ShreddedVariantNode
 
     abstract ShreddedVariantNode copyWithAppendedNull();
 
+    /// Returns a node with the same columns whose object nodes are new. An object node remembers the metadata it was last read
+    /// with, so a block with a copied metadata column must not share it with the original block.
+    abstract ShreddedVariantNode copyObjectNodes();
+
     long getRegionSizeInBytes(int offset, int length)
     {
         return untypedValues == null ? 0 : untypedValues.getRegionSizeInBytes(offset, length);
@@ -353,6 +360,12 @@ public abstract sealed class ShreddedVariantNode
         }
 
         @Override
+        UntypedNode copyObjectNodes()
+        {
+            return this;
+        }
+
+        @Override
         void retainedBytesForEachPart(ObjLongConsumer<Object> consumer)
         {
             super.retainedBytesForEachPart(consumer);
@@ -428,6 +441,12 @@ public abstract sealed class ShreddedVariantNode
         }
 
         @Override
+        PrimitiveNode copyObjectNodes()
+        {
+            return this;
+        }
+
+        @Override
         long getRegionSizeInBytes(int offset, int length)
         {
             return super.getRegionSizeInBytes(offset, length) + typedValues.getRegionSizeInBytes(offset, length);
@@ -481,6 +500,13 @@ public abstract sealed class ShreddedVariantNode
         @Nullable
         private final long[] objectIsPresent;
         private final ShreddedVariantNode[] fieldNodes;
+        /// Several threads can use this without synchronization, because the fields of the object are final, and an id that more
+        /// than one thread writes to its array is the same.
+        ///
+        /// This keeps the metadata of the last row that was read. Its bytes belong to the metadata column of the block, because a
+        /// block with a copied metadata column has its own object nodes, see [#copyObjectNodes()].
+        @Nullable
+        private FieldIds fieldIds;
 
         /// @param objectIsPresent the positions with a shredded object, using the [Bitmap] encoding, or empty if every
         ///         position whose parent has a value is a shredded object. This tells an empty object from a missing one.
@@ -520,6 +546,23 @@ public abstract sealed class ShreddedVariantNode
         public ShreddedVariantNode getFieldNode(int fieldIndex)
         {
             return fieldNodes[fieldIndex];
+        }
+
+        /// Returns the ids of the fields in the metadata. They are only remembered from the second object with the same metadata on,
+        /// because every row can have its own.
+        FieldIds getFieldIds(ObjectSchema schema, Metadata metadata)
+        {
+            FieldIds fieldIds = this.fieldIds;
+            // The same node can be used for several fields, which have their own schemas
+            if (fieldIds == null || fieldIds.metadata != metadata || fieldIds.schema != schema) {
+                fieldIds = new FieldIds(schema, metadata, null);
+                this.fieldIds = fieldIds;
+            }
+            else if (fieldIds.idsPlusOne == null) {
+                fieldIds = new FieldIds(schema, metadata, new int[fieldNodes.length]);
+                this.fieldIds = fieldIds;
+            }
+            return fieldIds;
         }
 
         @Override
@@ -576,6 +619,12 @@ public abstract sealed class ShreddedVariantNode
         }
 
         @Override
+        ObjectNode copyObjectNodes()
+        {
+            return new ObjectNode(getPositionCount(), getUntypedValues(), objectIsPresent, mapFields(ShreddedVariantNode::copyObjectNodes));
+        }
+
+        @Override
         long getRegionSizeInBytes(int offset, int length)
         {
             long size = super.getRegionSizeInBytes(offset, length) + Byte.BYTES * (long) length;
@@ -606,7 +655,8 @@ public abstract sealed class ShreddedVariantNode
             for (ShreddedVariantNode fieldNode : fieldNodes) {
                 fieldNode.retainedBytesForEachPart(consumer);
             }
-            consumer.accept(this, INSTANCE_SIZE);
+            // The remembered ids are always included, because a size must not change after it was added to a total
+            consumer.accept(this, INSTANCE_SIZE + FieldIds.INSTANCE_SIZE + sizeOfIntArray(fieldNodes.length) + METADATA_ENTRY_SIZE);
         }
 
         @Override
@@ -630,6 +680,42 @@ public abstract sealed class ShreddedVariantNode
             long[] fieldParentHasValue = objectIsPresent == null ? parentHasValue : objectIsPresent;
             for (int i = 0; i < fieldNodes.length; i++) {
                 fieldNodes[i].validate(objectSchema.fields().get(i).schema(), fieldParentHasValue);
+            }
+        }
+
+        /// Finds the ids that the names of the fields of an object schema have in one metadata, and may remember them.
+        static final class FieldIds
+        {
+            private static final int INSTANCE_SIZE = instanceSize(FieldIds.class);
+
+            private final ObjectSchema schema;
+            private final Metadata metadata;
+            /// The id of each field plus one, or zero if it was not found yet. Null if the ids are not remembered.
+            @Nullable
+            private final int[] idsPlusOne;
+
+            private FieldIds(ObjectSchema schema, Metadata metadata, @Nullable int[] idsPlusOne)
+            {
+                this.schema = requireNonNull(schema, "schema is null");
+                this.metadata = requireNonNull(metadata, "metadata is null");
+                this.idsPlusOne = idsPlusOne;
+            }
+
+            /// Returns the id of a field, or -1 if its name is not in the metadata.
+            int get(int fieldIndex)
+            {
+                if (idsPlusOne == null) {
+                    return metadata.id(schema.fields().get(fieldIndex).name());
+                }
+                int id = idsPlusOne[fieldIndex] - 1;
+                if (id < 0) {
+                    id = metadata.id(schema.fields().get(fieldIndex).name());
+                    // A missing name is searched again each time on purpose, because valid metadata has all names
+                    if (id >= 0) {
+                        idsPlusOne[fieldIndex] = id + 1;
+                    }
+                }
+                return id;
             }
         }
     }
@@ -756,7 +842,17 @@ public abstract sealed class ShreddedVariantNode
                     copyBlockWithAppendedNull(getUntypedValues()),
                     appendUnset(arrayIsPresent, getPositionCount()),
                     copyOffsetsAndAppendNull(offsets, 0, getPositionCount()),
-                    elementNode);
+                    elementNode.copyObjectNodes());
+        }
+
+        @Override
+        ArrayNode copyObjectNodes()
+        {
+            ShreddedVariantNode newElementNode = elementNode.copyObjectNodes();
+            if (newElementNode == elementNode) {
+                return this;
+            }
+            return new ArrayNode(getPositionCount(), getUntypedValues(), arrayIsPresent, offsets, newElementNode);
         }
 
         @Override

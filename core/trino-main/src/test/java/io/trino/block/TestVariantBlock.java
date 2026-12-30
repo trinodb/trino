@@ -25,6 +25,7 @@ import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShreddedVariantNode;
 import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
@@ -592,6 +593,38 @@ class TestVariantBlock
     }
 
     @Test
+    void testShreddedFieldsShareNode()
+    {
+        // The names of the nested fields come from the schema, so the same columns can hold {"x": 1} and {"y": 1}
+        Slice a = utf8Slice("a");
+        Slice b = utf8Slice("b");
+        Slice x = utf8Slice("x");
+        Slice y = utf8Slice("y");
+        PrimitiveSchema integerSchema = new PrimitiveSchema(INTEGER, false);
+        ShreddedVariantNode nested = new ObjectNode(3, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {new PrimitiveNode(Optional.empty(), createIntsBlock(1, 2, 3))});
+        VariantBlock block = VariantBlock.createShredded(
+                3,
+                RunLengthEncodedBlock.create(VARBINARY, Metadata.of(ImmutableList.of(a, b, x, y)).toSlice(), 3),
+                new ObjectSchema(
+                        ImmutableList.of(
+                                new ObjectSchema.Field(a, new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(x, integerSchema)), false)),
+                                new ObjectSchema.Field(b, new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(y, integerSchema)), false))),
+                        false),
+                new ObjectNode(3, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {nested, nested}),
+                Optional.empty());
+
+        // Reads all rows of one field before the other field, so ids are remembered when the schema changes
+        assertSameFields(block);
+        assertVariants(
+                block,
+                IntStream.rangeClosed(1, 3)
+                        .mapToObj(value -> Variant.ofObject(ImmutableMap.of(
+                                a, Variant.ofObject(ImmutableMap.of(x, Variant.ofInt(value))),
+                                b, Variant.ofObject(ImmutableMap.of(y, Variant.ofInt(value))))))
+                        .toArray(Variant[]::new));
+    }
+
+    @Test
     void testShreddedArray()
     {
         // [1, "x", null, null], where the last element has neither a typed nor an untyped value, then [], null and SQL null
@@ -648,6 +681,36 @@ class TestVariantBlock
         int metadataLength = EMPTY_METADATA_SLICE.length();
         assertThat(block.getEstimatedDataSizeForStats(0)).isEqualTo(metadataLength + Integer.BYTES + 2 + 1);
         assertThat(block.getEstimatedDataSizeForStats(1)).isEqualTo(metadataLength);
+    }
+
+    @Test
+    void testShreddedCopyHasOwnObjectNodes()
+    {
+        // [{"a": 1}], then a large string that the copy of the first row leaves behind
+        Slice a = utf8Slice("a");
+        Variant array = Variant.ofArray(ImmutableList.of(Variant.ofObject(ImmutableMap.of(a, Variant.ofInt(1)))));
+        Variant largeString = Variant.ofString("x".repeat(1000));
+        PrimitiveNode field = new PrimitiveNode(Optional.empty(), new IntArrayBlock(1, Optional.empty(), new int[] {1}));
+        ObjectNode element = new ObjectNode(1, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {field});
+        VariantBlock block = VariantBlock.createShredded(
+                2,
+                metadataBlock(array, largeString),
+                new ArraySchema(new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(a, new PrimitiveSchema(INTEGER, false))), false), true),
+                new ArrayNode(2, Optional.of(untypedBlock(null, largeString)), Optional.of(bitmap(1, 0)), new int[] {0, 1, 1}, element),
+                Optional.empty());
+        assertThat(block.getVariant(0)).isEqualTo(array);
+
+        // The object nodes remember the metadata they were read with, so a copy shares only the columns
+        VariantBlock region = block.copyRegion(0, 1);
+        VariantBlock appended = block.copyWithAppendedNull();
+        for (VariantBlock copy : List.of(region, appended)) {
+            ObjectNode copiedElement = (ObjectNode) ((ArrayNode) copy.getShreddedRoot()).getElementNode();
+            assertThat(copiedElement).isNotSameAs(element);
+            assertThat(((PrimitiveNode) copiedElement.getFieldNode(0)).getTypedValues()).isSameAs(field.getTypedValues());
+        }
+        assertVariants(region, array);
+        assertVariants(appended, array, largeString, null);
+        assertThat(region.copyRegion(0, 1)).isSameAs(region);
     }
 
     @Test

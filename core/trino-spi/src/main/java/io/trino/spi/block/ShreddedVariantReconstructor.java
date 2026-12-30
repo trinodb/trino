@@ -17,6 +17,7 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
 import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
+import io.trino.spi.block.ShreddedVariantNode.ObjectNode.FieldIds;
 import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
 import io.trino.spi.block.ShreddedVariantNode.UntypedNode;
 import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
@@ -337,6 +338,7 @@ final class ShreddedVariantReconstructor
         reserve(fieldCount * EXPECTED_BYTES_PER_FIELD);
 
         // Both lists are sorted by name, and do not have a name in common
+        FieldIds fieldIds = null;
         int presentIndex = 0;
         int residualIndex = 0;
         for (int i = 0; i < fieldCount; i++) {
@@ -353,7 +355,13 @@ final class ShreddedVariantReconstructor
                 int fieldIndex = presentFields[presentIndex];
                 presentIndex++;
                 appendValue(schemaFields.get(fieldIndex).schema(), node.getFieldNode(fieldIndex), nodePosition);
-                id = fieldId(schemaFields.get(fieldIndex).name());
+                if (fieldIds == null) {
+                    fieldIds = node.getFieldIds(schema, storedMetadata());
+                }
+                id = fieldIds.get(fieldIndex);
+                if (id < 0) {
+                    id = addedFieldId(schemaFields.get(fieldIndex).name());
+                }
             }
             ids[i] = id;
             lengths[i] = size - valueStart;
@@ -425,12 +433,9 @@ final class ShreddedVariantReconstructor
         return storedMetadata;
     }
 
-    private int fieldId(Slice name)
+    /// Returns the id of a name that the stored metadata lacks.
+    private int addedFieldId(Slice name)
     {
-        int id = storedMetadata().id(name);
-        if (id >= 0) {
-            return id;
-        }
         if (addedFieldIds == null) {
             addedFieldIds = new LinkedHashMap<>();
         }
