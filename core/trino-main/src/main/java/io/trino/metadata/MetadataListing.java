@@ -16,6 +16,7 @@ package io.trino.metadata;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ImmutableSortedSet;
+import io.airlift.log.Logger;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.security.AccessControl;
@@ -53,6 +54,8 @@ import static java.util.function.Function.identity;
 
 public final class MetadataListing
 {
+    private static final Logger log = Logger.get(MetadataListing.class);
+
     private MetadataListing() {}
 
     public static SortedSet<String> listCatalogNames(Session session, Metadata metadata, AccessControl accessControl, Domain catalogDomain)
@@ -361,7 +364,15 @@ public final class MetadataListing
                         throw e;
                     }
 
-                    List<ColumnMetadata> columns = metadata.getTableMetadata(session, targetTableHandle).columns();
+                    List<ColumnMetadata> columns;
+                    try {
+                        columns = metadata.getTableMetadata(session, targetTableHandle).columns();
+                    }
+                    catch (RuntimeException e) {
+                        // One table with damaged or unsupported metadata must not fail the listing of the other tables
+                        log.warn(e, "Failed to get metadata for redirected table: %s", originalTableName);
+                        return;
+                    }
 
                     Set<String> allowedColumns = accessControl.filterColumns(
                                     session.toSecurityContext(),
