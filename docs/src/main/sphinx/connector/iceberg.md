@@ -98,6 +98,11 @@ implementation is used:
     * `ORC`
     * `AVRO`
   - `PARQUET`
+* - `iceberg.format-version`
+  - Default Iceberg format version for new tables. Possible values are `1`, `2`,
+    and `3`. The `format_version` [table property](iceberg-table-properties)
+    overrides it for a specific table.
+  - `2`
 * - `iceberg.compression-codec`
   - The compression codec used when writing files. Possible values are:
 
