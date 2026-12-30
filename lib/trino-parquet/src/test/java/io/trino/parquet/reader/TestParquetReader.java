@@ -114,6 +114,7 @@ import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.memory.context.AggregatedMemoryContext.newRootAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.AbstractParquetDataSource.PREFETCHED_BYTES_UNUSED;
+import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
 import static io.trino.parquet.ParquetTestUtils.createArrayBlock;
 import static io.trino.parquet.ParquetTestUtils.createParquetReader;
 import static io.trino.parquet.ParquetTestUtils.generateInputPages;
@@ -1137,6 +1138,61 @@ public class TestParquetReader
                 rows += page.getPositionCount();
             }
             assertThat(rows).isEqualTo(300);
+        }
+    }
+
+    @Test
+    public void testOnlyNullPredicate()
+            throws IOException
+    {
+        // Only the second page of 100 rows has nulls
+        int rowCount = 400;
+        List<Long> nullRows = ImmutableList.of(130L, 131L, 170L);
+        BlockBuilder nullable = BIGINT.createFixedSizeBlockBuilder(rowCount);
+        for (long row = 0; row < rowCount; row++) {
+            if (nullRows.contains(row)) {
+                nullable.appendNull();
+            }
+            else {
+                BIGINT.writeLong(nullable, row % 10);
+            }
+        }
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        List<String> columnNames = ImmutableList.of("nullable", "row");
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        List<Long> readOffsets = new ArrayList<>();
+        ParquetDataSource dataSource = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(50).build(),
+                        types,
+                        columnNames,
+                        ImmutableList.of(new Page(rowCount, nullable.build(), sequentialBigints(rowCount)))),
+                options)
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    throws IOException
+            {
+                readOffsets.add(position);
+                super.readInternal(position, buffer, bufferOffset, bufferLength);
+            }
+        };
+        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        ColumnChunkMetadata nullableChunk = metadata.getBlocks().getFirst().columns().getFirst();
+        assertThat(isOnlyDictionaryEncodingPages(nullableChunk)).isTrue();
+
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of("nullable", Domain.onlyNull(BIGINT)));
+        readOffsets.clear();
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(dataSource, metadata, options, types, columnNames, ImmutableList.of(predicate))) {
+            // The dictionary is not read to filter the row groups, as it does not tell whether there are nulls
+            assertThat(readOffsets).doesNotContain(nullableChunk.getStartingPos());
+
+            List<Long> rows = new ArrayList<>();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                rows.addAll(blockValues(page.getBlock(1)));
+            }
+            assertThat(rows).isEqualTo(LongStream.range(100, 200).boxed().toList());
+            assertThat(reader.getMetrics().getMetrics()).containsEntry(COLUMN_INDEX_ROWS_FILTERED, new LongCount(300));
         }
     }
 

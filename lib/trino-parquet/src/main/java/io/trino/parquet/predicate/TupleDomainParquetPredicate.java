@@ -1024,7 +1024,8 @@ public class TupleDomainParquetPredicate
                     columnDomain.getType(),
                     ImmutableList.of(min instanceof Binary minBinary ? Slices.wrappedBuffer(minBinary.getBytes()) : min),
                     ImmutableList.of(max instanceof Binary maxBinary ? Slices.wrappedBuffer(maxBinary.getBytes()) : max),
-                    true,
+                    // The column index filter calls this method only for pages without nulls when the domain accepts null
+                    false,
                     timeZone);
             return !columnDomain.overlaps(domain);
         }
