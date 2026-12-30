@@ -20,6 +20,7 @@ import io.trino.spi.block.SqlRow;
 import io.trino.spi.connector.BucketFunction;
 
 import static io.trino.plugin.hive.HivePageSourceProvider.BUCKET_CHANNEL;
+import static io.trino.plugin.hive.util.AcidBucketCodec.decodeBucketId;
 import static io.trino.spi.type.IntegerType.INTEGER;
 
 public class HiveUpdateBucketFunction
@@ -37,7 +38,8 @@ public class HiveUpdateBucketFunction
     {
         Block block = page.getBlock(0);
         SqlRow bucketRow = ((RowBlock) block.getUnderlyingValueBlock()).getRow(block.getUnderlyingValuePosition(position));
-        long value = INTEGER.getInt(bucketRow.getRawFieldBlock(BUCKET_CHANNEL), bucketRow.getRawIndex());
-        return (int) (value & Integer.MAX_VALUE) % bucketCount;
+        int value = INTEGER.getInt(bucketRow.getRawFieldBlock(BUCKET_CHANNEL), bucketRow.getRawIndex());
+        // Route rows by bucket without statement ID, so one writer writes the delete delta file of each bucket
+        return decodeBucketId(value) % bucketCount;
     }
 }

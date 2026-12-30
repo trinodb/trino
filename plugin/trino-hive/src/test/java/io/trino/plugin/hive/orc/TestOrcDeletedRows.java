@@ -159,7 +159,6 @@ public class TestOrcDeletedRows
                 ConnectorIdentity.ofUser("test"),
                 HDFS_FILE_SYSTEM_FACTORY,
                 acidInfo,
-                OptionalInt.of(0),
                 newSimpleAggregatedMemoryContext());
 
         // ensure deletedRows is loaded
