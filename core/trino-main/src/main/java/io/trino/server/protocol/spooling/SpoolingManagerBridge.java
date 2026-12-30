@@ -112,7 +112,7 @@ public class SpoolingManagerBridge
     {
         return switch (retrievalMode) {
             case STORAGE -> toUri(secretKey, directLocation(handle)
-                    .orElseThrow(() -> new ServiceUnavailableException("Retrieval mode is DIRECT but cannot generate pre-signed URI")));
+                    .orElseThrow(() -> new ServiceUnavailableException("Retrieval mode is STORAGE but cannot generate pre-signed URI")));
             case COORDINATOR_STORAGE_REDIRECT, WORKER_PROXY, COORDINATOR_PROXY -> switch (delegate().location(handle)) {
                 case DirectLocation _ -> throw new IllegalStateException("Expected coordinator location but got direct one");
                 case CoordinatorLocation coordinatorLocation -> coordinatorLocation(toUri(secretKey, coordinatorLocation.identifier()), coordinatorLocation.headers());
@@ -152,19 +152,18 @@ public class SpoolingManagerBridge
     private static Slice toUri(SecretKey secretKey, Slice input)
     {
         try {
-            byte[] plaintext = input.getBytes();
             byte[] iv = new byte[GCM_IV_LENGTH];
             SECURE_RANDOM.nextBytes(iv);
 
             Cipher cipher = Cipher.getInstance(CIPHER_TRANSFORMATION);
             cipher.init(ENCRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv));
 
-            byte[] output = new byte[HEADER_LENGTH + plaintext.length + GCM_TAG_LENGTH_BYTES];
+            byte[] output = new byte[HEADER_LENGTH + input.length() + GCM_TAG_LENGTH_BYTES];
             output[0] = FORMAT_VERSION;
             System.arraycopy(iv, 0, output, VERSION_LENGTH, GCM_IV_LENGTH);
 
             cipher.updateAAD(output, 0, VERSION_LENGTH);
-            cipher.doFinal(plaintext, 0, plaintext.length, output, HEADER_LENGTH);
+            cipher.doFinal(input.byteArray(), input.byteArrayOffset(), input.length(), output, HEADER_LENGTH);
             return wrappedBuffer(URL_ENCODER.encode(output));
         }
         catch (GeneralSecurityException e) {
@@ -181,7 +180,8 @@ public class SpoolingManagerBridge
     {
         byte[] decoded;
         try {
-            decoded = URL_DECODER.decode(input.getBytes());
+            byte[] encoded = input.isCompact() ? input.byteArray() : input.getBytes();
+            decoded = URL_DECODER.decode(encoded);
         }
         catch (IllegalArgumentException e) {
             throw new BadRequestException("Invalid segment identifier");

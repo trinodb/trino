@@ -90,6 +90,26 @@ class TestSpoolingManagerBridge
     }
 
     @Test
+    void testRoundTripNonCompactSlices()
+            throws IOException
+    {
+        SpoolingManagerBridge bridge = createBridge(createRandomAesEncryptionKey(), COORDINATOR_PROXY);
+
+        byte[] paddedRaw = "prefix-query1/segment-0123456789-suffix".getBytes(UTF_8);
+        Slice nonCompactRawIdentifier = wrappedBuffer(paddedRaw, 7, paddedRaw.length - 14);
+        TestingSpooledSegmentHandle original = new TestingSpooledSegmentHandle(nonCompactRawIdentifier, SAMPLE_HEADERS);
+
+        CoordinatorLocation location = (CoordinatorLocation) bridge.location(original);
+        assertThat(bridge.handle(location.identifier(), SAMPLE_HEADERS)).isEqualTo(original);
+
+        byte[] encodedBytes = location.identifier().getBytes();
+        byte[] paddedEncoded = new byte[encodedBytes.length + 10];
+        System.arraycopy(encodedBytes, 0, paddedEncoded, 5, encodedBytes.length);
+        Slice nonCompactEncoded = wrappedBuffer(paddedEncoded, 5, encodedBytes.length);
+        assertThat(bridge.handle(nonCompactEncoded, SAMPLE_HEADERS)).isEqualTo(original);
+    }
+
+    @Test
     void testRoundTripStorageLocation()
             throws IOException
     {
