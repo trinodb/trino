@@ -13,6 +13,7 @@
  */
 package io.trino.parquet.writer;
 
+import io.trino.parquet.writer.BenchmarkShreddedVariantWriter.MetadataSharing;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -25,12 +26,15 @@ class TestShreddedVariantWriterBenchmark
     void testShreddedVariantWriterBenchmark()
             throws IOException
     {
-        BenchmarkShreddedVariantWriter benchmark = new BenchmarkShreddedVariantWriter();
-        benchmark.fieldCount = 50;
-        benchmark.setup(1000);
-        assertThat(benchmark.writeUnshredded()).isPositive();
-        assertThat(benchmark.copyShredded()).isPositive();
-        // The inferred schema has the type of every field
-        assertThat(benchmark.inferAndShred()).isEqualTo(benchmark.shred());
+        for (MetadataSharing metadata : MetadataSharing.values()) {
+            BenchmarkShreddedVariantWriter benchmark = new BenchmarkShreddedVariantWriter();
+            benchmark.fieldCount = 50;
+            benchmark.metadata = metadata;
+            benchmark.setup(1000);
+            assertThat(benchmark.writeUnshredded()).isPositive();
+            assertThat(benchmark.copyShredded()).isPositive();
+            // The inferred schema has the type of every field
+            assertThat(benchmark.inferAndShred()).isEqualTo(benchmark.shred());
+        }
     }
 }

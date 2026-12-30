@@ -17,17 +17,22 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.CountingOutputStream;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.TestingParquetDataSource;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.VariantBlock;
 import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
 import org.apache.parquet.format.CompressionCodec;
 import org.apache.parquet.schema.MessageType;
@@ -49,6 +54,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Random;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -60,8 +66,11 @@ import static io.trino.parquet.ParquetTestUtils.writeParquetFile;
 import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.shredVariantType;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.spi.variant.VariantEncoder.encodeObject;
+import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static java.io.OutputStream.nullOutputStream;
 import static java.util.Comparator.comparing;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
@@ -81,8 +90,19 @@ public class BenchmarkShreddedVariantWriter
     private static final List<Type> FIELD_TYPES = ImmutableList.of(BIGINT, DOUBLE, VARCHAR);
     private static final MessageType UNSHREDDED_SCHEMA = new MessageType("schema", createVariantGroup("v", OPTIONAL));
 
+    public enum MetadataSharing
+    {
+        // Every row has its own metadata, with only the names of its fields
+        PER_ROW,
+        // All rows have the same metadata, with the names of all fields
+        SHARED,
+    }
+
     @Param({"50", "200"})
     public int fieldCount;
+
+    @Param
+    public MetadataSharing metadata;
 
     private MessageType shreddedSchema;
     private List<Page> unshreddedPages;
@@ -114,15 +134,18 @@ public class BenchmarkShreddedVariantWriter
             for (int i = 0; i < ROWS_PER_PAGE; i++) {
                 VARIANT.writeObject(builder, createVariant(random));
             }
-            unshreddedPages.add(new Page(builder.build()));
+            unshreddedPages.add(new Page(switch (metadata) {
+                case PER_ROW -> builder.build();
+                case SHARED -> shareMetadata((VariantBlock) builder.build());
+            }));
         }
 
         // A copy gets the pages of the reader
         shreddedPages = new ArrayList<>();
         Slice file = writeParquetFile(ParquetWriterOptions.builder().build(), shreddedSchema, ImmutableMap.of(), unshreddedPages);
         TestingParquetDataSource dataSource = new TestingParquetDataSource(file, ParquetReaderOptions.defaultOptions());
-        ParquetMetadata metadata = MetadataReader.readFooter(dataSource, Optional.empty());
-        try (ParquetReader reader = createParquetReader(dataSource, metadata, ImmutableList.of(VARIANT), ImmutableList.of("v"))) {
+        ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
+        try (ParquetReader reader = createParquetReader(dataSource, parquetMetadata, ImmutableList.of(VARIANT), ImmutableList.of("v"))) {
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 shreddedPages.add(page.getPage());
             }
@@ -192,13 +215,39 @@ public class BenchmarkShreddedVariantWriter
             });
         }
         // Too rare for a column
-        fields.put(utf8Slice("rare" + random.nextInt(RARE_FIELDS)), Variant.ofLong(random.nextLong()));
+        fields.put(rareFieldName(random.nextInt(RARE_FIELDS)), Variant.ofLong(random.nextLong()));
         return Variant.ofObject(fields.buildOrThrow());
+    }
+
+    /// Returns the same variants with a single metadata value.
+    private Block shareMetadata(VariantBlock block)
+    {
+        Metadata shared = Metadata.of(Stream.concat(
+                        IntStream.range(0, fieldCount).mapToObj(BenchmarkShreddedVariantWriter::fieldName),
+                        IntStream.range(0, RARE_FIELDS).mapToObj(BenchmarkShreddedVariantWriter::rareFieldName))
+                .sorted()
+                .collect(toImmutableList()));
+        BlockBuilder values = VARBINARY.createBlockBuilder(null, block.getPositionCount());
+        for (int position = 0; position < block.getPositionCount(); position++) {
+            Variant variant = block.getVariant(position);
+            int[] ids = variant.objectFieldNames().mapToInt(shared::id).toArray();
+            List<Slice> fields = variant.objectValues().map(Variant::data).collect(toImmutableList());
+            Slice value = Slices.allocate(encodedObjectSize(shared.dictionarySize() - 1, ids.length, fields.stream().mapToInt(Slice::length).sum()));
+            int length = encodeObject(ids.length, i -> ids[i], fields::get, value, 0);
+            VARBINARY.writeSlice(values, value, 0, length);
+        }
+        Block metadataBlock = RunLengthEncodedBlock.create(VARBINARY, shared.toSlice(), block.getPositionCount());
+        return VariantBlock.create(block.getPositionCount(), metadataBlock, values.build(), Optional.empty());
     }
 
     private static Slice fieldName(int index)
     {
         return utf8Slice("field" + index);
+    }
+
+    private static Slice rareFieldName(int index)
+    {
+        return utf8Slice("rare" + index);
     }
 
     static void main()
