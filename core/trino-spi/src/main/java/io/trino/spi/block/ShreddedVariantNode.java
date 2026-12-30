@@ -91,6 +91,12 @@ public abstract sealed class ShreddedVariantNode
     /// variant is not SQL null.
     public abstract boolean hasTypedValue(int position);
 
+    /// Returns whether the position holds a typed or an untyped value.
+    final boolean hasValue(int position)
+    {
+        return hasTypedValue(position) || (untypedValues != null && !untypedValues.isNull(position));
+    }
+
     @Nullable
     final Slice getUntypedValue(int position)
     {

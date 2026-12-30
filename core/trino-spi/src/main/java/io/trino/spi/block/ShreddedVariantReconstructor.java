@@ -55,6 +55,7 @@ import java.util.Map;
 import java.util.Optional;
 
 import static io.trino.spi.block.BlockUtil.MAX_ARRAY_SIZE;
+import static io.trino.spi.block.BlockUtil.calculateNewArraySize;
 import static io.trino.spi.type.Decimals.MAX_SHORT_PRECISION;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
@@ -63,16 +64,45 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.variant.Header.metadataHeader;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_BOOLEAN_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_BYTE_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DATE_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL16_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL4_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL8_SIZE;
-import static io.trino.spi.variant.VariantEncoder.encodeArray;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_DOUBLE_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_FLOAT_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_INT_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_LONG_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_SHORT_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_TIME_SIZE;
+import static io.trino.spi.variant.VariantEncoder.ENCODED_UUID_SIZE;
+import static io.trino.spi.variant.VariantEncoder.encodeArrayHeading;
+import static io.trino.spi.variant.VariantEncoder.encodeBinary;
+import static io.trino.spi.variant.VariantEncoder.encodeBoolean;
+import static io.trino.spi.variant.VariantEncoder.encodeByte;
+import static io.trino.spi.variant.VariantEncoder.encodeDate;
 import static io.trino.spi.variant.VariantEncoder.encodeDecimal16;
 import static io.trino.spi.variant.VariantEncoder.encodeDecimal4;
 import static io.trino.spi.variant.VariantEncoder.encodeDecimal8;
-import static io.trino.spi.variant.VariantEncoder.encodeObject;
+import static io.trino.spi.variant.VariantEncoder.encodeDouble;
+import static io.trino.spi.variant.VariantEncoder.encodeFloat;
+import static io.trino.spi.variant.VariantEncoder.encodeInt;
+import static io.trino.spi.variant.VariantEncoder.encodeLong;
+import static io.trino.spi.variant.VariantEncoder.encodeObjectHeading;
+import static io.trino.spi.variant.VariantEncoder.encodeShort;
+import static io.trino.spi.variant.VariantEncoder.encodeString;
+import static io.trino.spi.variant.VariantEncoder.encodeTimeMicrosNtz;
+import static io.trino.spi.variant.VariantEncoder.encodeTimestampMicrosNtz;
+import static io.trino.spi.variant.VariantEncoder.encodeTimestampMicrosUtc;
+import static io.trino.spi.variant.VariantEncoder.encodeTimestampNanosNtz;
+import static io.trino.spi.variant.VariantEncoder.encodeTimestampNanosUtc;
+import static io.trino.spi.variant.VariantEncoder.encodeUuid;
 import static io.trino.spi.variant.VariantEncoder.encodedArraySize;
+import static io.trino.spi.variant.VariantEncoder.encodedBinarySize;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
+import static io.trino.spi.variant.VariantEncoder.encodedStringSize;
 import static io.trino.spi.variant.VariantUtils.getOffsetSize;
 import static io.trino.spi.variant.VariantUtils.writeOffset;
 import static java.lang.Math.addExact;
@@ -90,6 +120,7 @@ import static java.util.Objects.requireNonNull;
 final class ShreddedVariantReconstructor
 {
     private static final int EXPECTED_BYTES_PER_ENTRY = 32;
+    private static final int EXPECTED_BYTES_PER_FIELD = 16;
     private static final int MAX_DECIMAL4_PRECISION = 9;
 
     private final VariantMetadataCache metadataCache;
@@ -98,6 +129,9 @@ final class ShreddedVariantReconstructor
     private Metadata storedMetadata;
     @Nullable
     private Map<Slice, Integer> addedFieldIds;
+    /// The value is encoded in the first `size` bytes. The other bytes are not zero if the buffer was used for another row.
+    private Slice buffer = Slices.EMPTY_SLICE;
+    private int size;
 
     private ShreddedVariantReconstructor(VariantMetadataCache metadataCache, int position)
     {
@@ -108,7 +142,10 @@ final class ShreddedVariantReconstructor
     static Variant reconstruct(VariantMetadataCache metadataCache, VariantShreddingSchema schema, ShreddedVariantNode root, int position)
     {
         ShreddedVariantReconstructor reconstructor = new ShreddedVariantReconstructor(metadataCache, position);
-        return reconstructor.toVariant(reconstructor.encodeRoot(schema, root));
+        if (!root.hasTypedValue(position)) {
+            return reconstructor.toVariant(untypedRoot(root, position));
+        }
+        return reconstructor.toVariant(reconstructor.encodeTypedValue(schema, root, position));
     }
 
     /// Returns a single field of a shredded object, or empty if the object does not have the field.
@@ -133,7 +170,8 @@ final class ShreddedVariantReconstructor
         int start = node.getRawOffsets()[position];
         checkIndex(index, node.getRawOffsets()[position + 1] - start);
         ShreddedVariantReconstructor reconstructor = new ShreddedVariantReconstructor(metadataCache, position);
-        return reconstructor.toVariant(reconstructor.encodeOrVariantNull(schema.elementSchema(), node.getElementNode(), start + index));
+        Slice value = reconstructor.encode(schema.elementSchema(), node.getElementNode(), start + index);
+        return value == null ? Variant.NULL_VALUE : reconstructor.toVariant(value);
     }
 
     /// Builds the unshredded equivalent of a shredded block. The stored metadata column is used as is, unless some row
@@ -148,13 +186,21 @@ final class ShreddedVariantReconstructor
     {
         VariableWidthBlockBuilder valuesBuilder = new VariableWidthBlockBuilder(null, positionCount, (int) min(MAX_ARRAY_SIZE, (long) positionCount * EXPECTED_BYTES_PER_ENTRY));
         Slice[] extendedMetadata = null;
+        Slice buffer = Slices.EMPTY_SLICE;
         for (int position = 0; position < positionCount; position++) {
             if (valueIsValid != null && !Bitmap.isSet(valueIsValid, 0, position)) {
                 valuesBuilder.appendNull();
                 continue;
             }
+            if (!root.hasTypedValue(position)) {
+                valuesBuilder.writeEntry(untypedRoot(root, position));
+                continue;
+            }
             ShreddedVariantReconstructor reconstructor = new ShreddedVariantReconstructor(metadataCache, position);
-            valuesBuilder.writeEntry(reconstructor.encodeRoot(schema, root));
+            reconstructor.buffer = buffer;
+            reconstructor.appendTypedValue(schema, root, position);
+            buffer = reconstructor.buffer;
+            valuesBuilder.writeEntry(buffer, 0, reconstructor.size);
             if (reconstructor.addedFieldIds != null) {
                 if (extendedMetadata == null) {
                     extendedMetadata = new Slice[positionCount];
@@ -189,19 +235,11 @@ final class ShreddedVariantReconstructor
         return Variant.from(container ? metadata() : EMPTY_METADATA, value);
     }
 
-    private Slice encodeRoot(VariantShreddingSchema schema, ShreddedVariantNode root)
+    /// Returns the value of a row that is entirely in binary form. Like the row of an unshredded block, it is checked by the code
+    /// that reads it.
+    private static Slice untypedRoot(ShreddedVariantNode root, int position)
     {
-        if (!root.hasTypedValue(position)) {
-            // The whole row is in binary form, so like the row of an unshredded block, it is checked by the code that reads it
-            Slice value = root.getUntypedValue(position);
-            return value == null ? Variant.NULL_VALUE.data() : value;
-        }
-        return encode(schema, root, position);
-    }
-
-    private Slice encodeOrVariantNull(VariantShreddingSchema schema, ShreddedVariantNode node, int nodePosition)
-    {
-        Slice value = encode(schema, node, nodePosition);
+        Slice value = root.getUntypedValue(position);
         return value == null ? Variant.NULL_VALUE.data() : value;
     }
 
@@ -213,12 +251,58 @@ final class ShreddedVariantReconstructor
             Slice value = node.getUntypedValue(nodePosition);
             return value == null ? null : checkComplete(value);
         }
-        return switch (node) {
+        return encodeTypedValue(schema, node, nodePosition);
+    }
+
+    private Slice encodeTypedValue(VariantShreddingSchema schema, ShreddedVariantNode node, int nodePosition)
+    {
+        appendTypedValue(schema, node, nodePosition);
+        // A single primitive value fills the buffer exactly
+        return buffer.length() == size ? buffer : buffer.copy(0, size);
+    }
+
+    /// Appends the value at the position to the buffer, and returns false if it is missing.
+    private boolean appendValue(VariantShreddingSchema schema, ShreddedVariantNode node, int nodePosition)
+    {
+        if (node.hasTypedValue(nodePosition)) {
+            appendTypedValue(schema, node, nodePosition);
+            return true;
+        }
+        Slice value = node.getUntypedValue(nodePosition);
+        if (value == null) {
+            return false;
+        }
+        appendBytes(checkComplete(value));
+        return true;
+    }
+
+    private void appendTypedValue(VariantShreddingSchema schema, ShreddedVariantNode node, int nodePosition)
+    {
+        switch (node) {
             case UntypedNode _ -> throw new IllegalStateException("Untyped node has a typed value");
-            case PrimitiveNode primitiveNode -> encodePrimitive(((PrimitiveSchema) schema).typedValueType(), primitiveNode.getTypedValues(), nodePosition);
-            case ObjectNode objectNode -> encodeShreddedObject((ObjectSchema) schema, objectNode, nodePosition);
-            case ArrayNode arrayNode -> encodeShreddedArray((ArraySchema) schema, arrayNode, nodePosition);
-        };
+            case PrimitiveNode primitiveNode -> appendPrimitive(((PrimitiveSchema) schema).typedValueType(), primitiveNode.getTypedValues(), nodePosition);
+            case ObjectNode objectNode -> appendObject((ObjectSchema) schema, objectNode, nodePosition);
+            case ArrayNode arrayNode -> appendArray((ArraySchema) schema, arrayNode, nodePosition);
+        }
+    }
+
+    private void appendBytes(Slice value)
+    {
+        reserve(value.length()).setBytes(size, value);
+        size += value.length();
+    }
+
+    /// Returns the buffer with room for more bytes at the end of the value. The first buffer has exactly the requested size, and is
+    /// not too large for a single primitive value.
+    private Slice reserve(int length)
+    {
+        int requiredSize = addExact(size, length);
+        if (buffer.length() < requiredSize) {
+            Slice newBuffer = Slices.allocate(buffer.length() == 0 ? requiredSize : calculateNewArraySize(buffer.length(), requiredSize));
+            newBuffer.setBytes(0, buffer, 0, size);
+            buffer = newBuffer;
+        }
+        return buffer;
     }
 
     /// Verifies that an untyped value from the file does not end early, and returns it without any extra bytes that follow
@@ -232,65 +316,105 @@ final class ShreddedVariantReconstructor
         return size == value.length() ? value : value.slice(0, size);
     }
 
-    private record ObjectField(Slice name, int id, Slice value) {}
-
-    private Slice encodeShreddedObject(ObjectSchema schema, ObjectNode node, int nodePosition)
+    private void appendObject(ObjectSchema schema, ObjectNode node, int nodePosition)
     {
-        List<ObjectField> fields = new ArrayList<>(schema.fields().size());
-        for (int i = 0; i < schema.fields().size(); i++) {
-            ObjectSchema.Field field = schema.fields().get(i);
-            Slice value = encode(field.schema(), node.getFieldNode(i), nodePosition);
-            if (value != null) {
-                fields.add(new ObjectField(field.name(), fieldId(field.name()), value));
+        List<ObjectSchema.Field> schemaFields = schema.fields();
+        List<ResidualField> residualFields = residualFields(schema, node, nodePosition);
+        // Find the present fields first, because an object can have only a few of many columns
+        int[] presentFields = new int[schemaFields.size()];
+        int presentCount = 0;
+        for (int i = 0; i < presentFields.length; i++) {
+            if (node.getFieldNode(i).hasValue(nodePosition)) {
+                presentFields[presentCount] = i;
+                presentCount++;
             }
         }
-
-        Slice residual = node.getUntypedValue(nodePosition);
-        if (residual != null) {
-            Metadata metadata = storedMetadata();
-            Variant.from(metadata, checkComplete(residual)).objectFields().forEach(field -> {
-                // TODO: a malformed field id still fails here with IndexOutOfBoundsException
-                Slice name = metadata.get(field.fieldId());
-                // A residual object must not contain a field that has its own column. If it does anyway, the column wins,
-                // which is also the rule for reading a single field.
-                if (schema.fieldIndex(name) < 0) {
-                    fields.add(new ObjectField(name, field.fieldId(), checkComplete(field.value().data())));
-                }
-            });
-            fields.sort(Comparator.comparing(ObjectField::name));
-        }
-        if (fields.isEmpty()) {
-            return Variant.EMPTY_OBJECT.data();
-        }
-
+        int fieldCount = presentCount + residualFields.size();
+        int[] ids = new int[fieldCount];
+        int[] lengths = new int[fieldCount];
         int maxFieldId = 0;
-        int totalValuesLength = 0;
-        for (ObjectField field : fields) {
-            maxFieldId = max(maxFieldId, field.id());
-            totalValuesLength = addExact(totalValuesLength, field.value().length());
+        int start = size;
+        reserve(fieldCount * EXPECTED_BYTES_PER_FIELD);
+
+        // Both lists are sorted by name, and do not have a name in common
+        int presentIndex = 0;
+        int residualIndex = 0;
+        for (int i = 0; i < fieldCount; i++) {
+            int valueStart = size;
+            int id;
+            if (presentIndex == presentCount ||
+                    (residualIndex < residualFields.size() && residualFields.get(residualIndex).name().compareTo(schemaFields.get(presentFields[presentIndex]).name()) < 0)) {
+                ResidualField field = residualFields.get(residualIndex);
+                residualIndex++;
+                appendBytes(field.value());
+                id = field.id();
+            }
+            else {
+                int fieldIndex = presentFields[presentIndex];
+                presentIndex++;
+                appendValue(schemaFields.get(fieldIndex).schema(), node.getFieldNode(fieldIndex), nodePosition);
+                id = fieldId(schemaFields.get(fieldIndex).name());
+            }
+            ids[i] = id;
+            lengths[i] = size - valueStart;
+            maxFieldId = max(maxFieldId, id);
         }
-        Slice output = Slices.allocate(encodedObjectSize(maxFieldId, fields.size(), totalValuesLength));
-        encodeObject(fields.size(), i -> fields.get(i).id(), i -> fields.get(i).value(), output, 0);
-        return output;
+
+        makeRoomForHeading(start, encodedObjectSize(maxFieldId, fieldCount, size - start));
+        encodeObjectHeading(fieldCount, i -> ids[i], i -> lengths[i], buffer, start);
     }
 
-    private Slice encodeShreddedArray(ArraySchema schema, ArrayNode node, int nodePosition)
+    private record ResidualField(Slice name, int id, Slice value) {}
+
+    /// Returns the fields of the residual object that do not have their own column, sorted by name.
+    private List<ResidualField> residualFields(ObjectSchema schema, ObjectNode node, int nodePosition)
     {
-        int start = node.getRawOffsets()[nodePosition];
-        int end = node.getRawOffsets()[nodePosition + 1];
-        if (start == end) {
-            return Variant.EMPTY_ARRAY.data();
+        Slice residual = node.getUntypedValue(nodePosition);
+        if (residual == null) {
+            return List.of();
         }
-        List<Slice> elements = new ArrayList<>(end - start);
-        int totalElementsLength = 0;
-        for (int elementPosition = start; elementPosition < end; elementPosition++) {
-            Slice element = encodeOrVariantNull(schema.elementSchema(), node.getElementNode(), elementPosition);
-            elements.add(element);
-            totalElementsLength = addExact(totalElementsLength, element.length());
+        List<ResidualField> fields = new ArrayList<>();
+        Metadata metadata = storedMetadata();
+        Variant.from(metadata, checkComplete(residual)).objectFields().forEach(field -> {
+            // TODO: a malformed field id still fails here with IndexOutOfBoundsException
+            Slice name = metadata.get(field.fieldId());
+            // A residual object must not contain a field that has its own column. If it does anyway, the column wins,
+            // which is also the rule for reading a single field.
+            if (schema.fieldIndex(name) < 0) {
+                fields.add(new ResidualField(name, field.fieldId(), checkComplete(field.value().data())));
+            }
+        });
+        // The fields of a valid object are already sorted, but the file may be invalid
+        fields.sort(Comparator.comparing(ResidualField::name));
+        return fields;
+    }
+
+    private void appendArray(ArraySchema schema, ArrayNode node, int nodePosition)
+    {
+        int firstElement = node.getRawOffsets()[nodePosition];
+        int elementCount = node.getRawOffsets()[nodePosition + 1] - firstElement;
+        int[] lengths = new int[elementCount];
+        int start = size;
+        for (int i = 0; i < elementCount; i++) {
+            int valueStart = size;
+            if (!appendValue(schema.elementSchema(), node.getElementNode(), firstElement + i)) {
+                appendBytes(Variant.NULL_VALUE.data());
+            }
+            lengths[i] = size - valueStart;
         }
-        Slice output = Slices.allocate(encodedArraySize(elements.size(), totalElementsLength));
-        encodeArray(elements, output, 0);
-        return output;
+
+        makeRoomForHeading(start, encodedArraySize(elementCount, size - start));
+        encodeArrayHeading(elementCount, i -> lengths[i], buffer, start);
+    }
+
+    /// Moves the values of a container to the end of its encoded form. The size of the heading in front of them is only known once
+    /// they are written.
+    private void makeRoomForHeading(int start, int encodedSize)
+    {
+        int valuesSize = size - start;
+        int headingSize = encodedSize - valuesSize;
+        reserve(headingSize).setBytes(start + headingSize, buffer, start, valuesSize);
+        size += headingSize;
     }
 
     private Metadata storedMetadata()
@@ -348,62 +472,65 @@ final class ShreddedVariantReconstructor
         return Metadata.from(output);
     }
 
-    private static Slice encodePrimitive(Type type, Block block, int position)
+    private void appendPrimitive(Type type, Block block, int position)
     {
-        return switch (type) {
-            case BooleanType booleanType -> Variant.ofBoolean(booleanType.getBoolean(block, position)).data();
-            case TinyintType tinyintType -> Variant.ofByte(tinyintType.getByte(block, position)).data();
-            case SmallintType smallintType -> Variant.ofShort(smallintType.getShort(block, position)).data();
-            case IntegerType integerType -> Variant.ofInt(integerType.getInt(block, position)).data();
-            case BigintType bigintType -> Variant.ofLong(bigintType.getLong(block, position)).data();
-            case RealType realType -> Variant.ofFloat(realType.getFloat(block, position)).data();
-            case DoubleType doubleType -> Variant.ofDouble(doubleType.getDouble(block, position)).data();
+        size += switch (type) {
+            case BooleanType booleanType -> encodeBoolean(booleanType.getBoolean(block, position), reserve(ENCODED_BOOLEAN_SIZE), size);
+            case TinyintType tinyintType -> encodeByte(tinyintType.getByte(block, position), reserve(ENCODED_BYTE_SIZE), size);
+            case SmallintType smallintType -> encodeShort(smallintType.getShort(block, position), reserve(ENCODED_SHORT_SIZE), size);
+            case IntegerType integerType -> encodeInt(integerType.getInt(block, position), reserve(ENCODED_INT_SIZE), size);
+            case BigintType bigintType -> encodeLong(bigintType.getLong(block, position), reserve(ENCODED_LONG_SIZE), size);
+            case RealType realType -> encodeFloat(realType.getFloat(block, position), reserve(ENCODED_FLOAT_SIZE), size);
+            case DoubleType doubleType -> encodeDouble(doubleType.getDouble(block, position), reserve(ENCODED_DOUBLE_SIZE), size);
             case DecimalType decimalType -> encodeDecimal(decimalType, block, position);
-            case DateType dateType -> Variant.ofDate(dateType.getInt(block, position)).data();
-            case TimeType timeType -> Variant.ofTimeMicrosNtz(timeType.getLong(block, position) / PICOSECONDS_PER_MICROSECOND).data();
+            case DateType dateType -> encodeDate(dateType.getInt(block, position), reserve(ENCODED_DATE_SIZE), size);
+            case TimeType timeType -> encodeTimeMicrosNtz(timeType.getLong(block, position) / PICOSECONDS_PER_MICROSECOND, reserve(ENCODED_TIME_SIZE), size);
             case TimestampType timestampType -> encodeTimestamp(timestampType, block, position);
             case TimestampWithTimeZoneType timestampType -> encodeTimestampWithTimeZone(timestampType, block, position);
-            case VarcharType varcharType -> Variant.ofString(varcharType.getSlice(block, position)).data();
-            case VarbinaryType varbinaryType -> Variant.ofBinary(varbinaryType.getSlice(block, position)).data();
-            case UuidType uuidType -> Variant.ofUuid(uuidType.getSlice(block, position)).data();
+            case VarcharType varcharType -> {
+                Slice value = varcharType.getSlice(block, position);
+                yield encodeString(value, reserve(encodedStringSize(value.length())), size);
+            }
+            case VarbinaryType varbinaryType -> {
+                Slice value = varbinaryType.getSlice(block, position);
+                yield encodeBinary(value, reserve(encodedBinarySize(value.length())), size);
+            }
+            case UuidType uuidType -> encodeUuid(uuidType.getSlice(block, position), reserve(ENCODED_UUID_SIZE), size);
             default -> throw new IllegalArgumentException("Variant values cannot be shredded as " + type);
         };
     }
 
     /// The shredding specification ties the binary decimal width to the precision of the column, not of the value.
-    private static Slice encodeDecimal(DecimalType type, Block block, int position)
+    private int encodeDecimal(DecimalType type, Block block, int position)
     {
         if (type.getPrecision() <= MAX_DECIMAL4_PRECISION) {
-            Slice output = Slices.allocate(ENCODED_DECIMAL4_SIZE);
-            encodeDecimal4(toIntExact(type.getLong(block, position)), type.getScale(), output, 0);
-            return output;
+            return encodeDecimal4(toIntExact(type.getLong(block, position)), type.getScale(), reserve(ENCODED_DECIMAL4_SIZE), size);
         }
         if (type.getPrecision() <= MAX_SHORT_PRECISION) {
-            Slice output = Slices.allocate(ENCODED_DECIMAL8_SIZE);
-            encodeDecimal8(type.getLong(block, position), type.getScale(), output, 0);
-            return output;
+            return encodeDecimal8(type.getLong(block, position), type.getScale(), reserve(ENCODED_DECIMAL8_SIZE), size);
         }
-        Slice output = Slices.allocate(ENCODED_DECIMAL16_SIZE);
-        encodeDecimal16((Int128) type.getObject(block, position), type.getScale(), output, 0);
-        return output;
+        return encodeDecimal16((Int128) type.getObject(block, position), type.getScale(), reserve(ENCODED_DECIMAL16_SIZE), size);
     }
 
-    private static Slice encodeTimestamp(TimestampType type, Block block, int position)
+    private int encodeTimestamp(TimestampType type, Block block, int position)
     {
         if (type.isShort()) {
-            return Variant.ofTimestampMicrosNtz(type.getLong(block, position)).data();
+            return encodeTimestampMicrosNtz(type.getLong(block, position), reserve(ENCODED_TIMESTAMP_SIZE), size);
         }
         LongTimestamp timestamp = (LongTimestamp) type.getObject(block, position);
-        return Variant.ofTimestampNanosNtz(rescale(timestamp.getEpochMicros(), NANOSECONDS_PER_MICROSECOND, timestamp.getPicosOfMicro() / PICOSECONDS_PER_NANOSECOND)).data();
+        long nanos = rescale(timestamp.getEpochMicros(), NANOSECONDS_PER_MICROSECOND, timestamp.getPicosOfMicro() / PICOSECONDS_PER_NANOSECOND);
+        return encodeTimestampNanosNtz(nanos, reserve(ENCODED_TIMESTAMP_SIZE), size);
     }
 
-    private static Slice encodeTimestampWithTimeZone(TimestampWithTimeZoneType type, Block block, int position)
+    private int encodeTimestampWithTimeZone(TimestampWithTimeZoneType type, Block block, int position)
     {
         LongTimestampWithTimeZone timestamp = (LongTimestampWithTimeZone) type.getObject(block, position);
         if (type.getPrecision() == 6) {
-            return Variant.ofTimestampMicrosUtc(rescale(timestamp.getEpochMillis(), MICROSECONDS_PER_MILLISECOND, timestamp.getPicosOfMilli() / PICOSECONDS_PER_MICROSECOND)).data();
+            long micros = rescale(timestamp.getEpochMillis(), MICROSECONDS_PER_MILLISECOND, timestamp.getPicosOfMilli() / PICOSECONDS_PER_MICROSECOND);
+            return encodeTimestampMicrosUtc(micros, reserve(ENCODED_TIMESTAMP_SIZE), size);
         }
-        return Variant.ofTimestampNanosUtc(rescale(timestamp.getEpochMillis(), NANOSECONDS_PER_MILLISECOND, timestamp.getPicosOfMilli() / PICOSECONDS_PER_NANOSECOND)).data();
+        long nanos = rescale(timestamp.getEpochMillis(), NANOSECONDS_PER_MILLISECOND, timestamp.getPicosOfMilli() / PICOSECONDS_PER_NANOSECOND);
+        return encodeTimestampNanosUtc(nanos, reserve(ENCODED_TIMESTAMP_SIZE), size);
     }
 
     private static long rescale(long value, int factor, long fraction)
