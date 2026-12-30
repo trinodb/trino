@@ -19,6 +19,7 @@ import io.trino.metadata.PolymorphicScalarFunctionBuilder;
 import io.trino.metadata.PolymorphicScalarFunctionBuilder.SpecializeContext;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.TrinoException;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.Signature;
@@ -39,6 +40,7 @@ import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
 import static io.trino.spi.function.OperatorType.NEGATION;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static io.trino.spi.type.Int128Math.add;
 import static io.trino.spi.type.Int128Math.divideRoundUp;
@@ -100,6 +102,7 @@ public final class DecimalOperators
                         .returnType(decimalResultSignature)
                         .build())
                 .deterministic(true)
+                .neverFails(DecimalOperators::isInfallibleAddOrSubtract)
                 .choice(choice -> choice
                         .implementation(methodsGroup -> methodsGroup
                                 .methods("addShortShortShort")
@@ -196,6 +199,7 @@ public final class DecimalOperators
                         .returnType(decimalResultSignature)
                         .build())
                 .deterministic(true)
+                .neverFails(DecimalOperators::isInfallibleAddOrSubtract)
                 .choice(choice -> choice
                         .implementation(methodsGroup -> methodsGroup
                                 .methods("subtractShortShortShort")
@@ -579,6 +583,16 @@ public final class DecimalOperators
                                         "moduloLongShortLong")
                                 .withExtraParameters(DecimalOperators::moduloRescaleParameters)))
                 .build();
+    }
+
+    /// Overflow is possible only when the result precision had to be capped at [Decimals#MAX_PRECISION].
+    private static boolean isInfallibleAddOrSubtract(BoundSignature signature)
+    {
+        DecimalType left = (DecimalType) signature.getArgumentType(0);
+        DecimalType right = (DecimalType) signature.getArgumentType(1);
+        int integralDigits = max(left.getPrecision() - left.getScale(), right.getPrecision() - right.getScale());
+        int scale = max(left.getScale(), right.getScale());
+        return integralDigits + scale + 1 <= MAX_PRECISION;
     }
 
     private static List<Object> calculateShortRescaleParameters(SpecializeContext context)

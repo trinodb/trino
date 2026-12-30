@@ -282,6 +282,74 @@ public class TestDecimalOperators
     }
 
     @Test
+    public void testAddNeverFailsBoundaries()
+    {
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '99999999.99'")
+                .binding("b", "DECIMAL '99999999.99'"))
+                .neverFails()
+                .isEqualTo(decimal("199999999.98", createDecimalType(11, 2)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '9999999999999999999999999999999999999'")
+                .binding("b", "DECIMAL '9999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("19999999999999999999999999999999999998", createDecimalType(38)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '.99999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("099999999999999999999.99999999999999999", createDecimalType(38, 17)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '.999999999999999999'"))
+                .couldFail()
+                .isEqualTo(decimal("99999999999999999999.999999999999999999", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "CAST(1 AS decimal(38, 0))")
+                .binding("b", "CAST(1 AS decimal(38, 0))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000000000000000000002", createDecimalType(38)));
+    }
+
+    @Test
+    public void testSubtractNeverFailsBoundaries()
+    {
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '99999999.99'")
+                .binding("b", "DECIMAL '-99999999.99'"))
+                .neverFails()
+                .isEqualTo(decimal("199999999.98", createDecimalType(11, 2)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '9999999999999999999999999999999999999'")
+                .binding("b", "DECIMAL '-9999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("19999999999999999999999999999999999998", createDecimalType(38)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '-.99999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("099999999999999999999.99999999999999999", createDecimalType(38, 17)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '-.999999999999999999'"))
+                .couldFail()
+                .isEqualTo(decimal("99999999999999999999.999999999999999999", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "CAST(1 AS decimal(38, 0))")
+                .binding("b", "CAST(1 AS decimal(38, 0))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000000000000000000000", createDecimalType(38)));
+    }
+
+    @Test
     public void testMultiply()
     {
         // short short -> short
