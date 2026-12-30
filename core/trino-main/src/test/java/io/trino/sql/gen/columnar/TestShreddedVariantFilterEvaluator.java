@@ -13,8 +13,11 @@
  */
 package io.trino.sql.gen.columnar;
 
+import com.google.common.collect.HashMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.SetMultimap;
+import com.google.common.primitives.Ints;
 import io.airlift.slice.Slice;
 import io.trino.metadata.InternalFunctionBundle;
 import io.trino.metadata.TestingFunctionResolution;
@@ -25,7 +28,6 @@ import io.trino.operator.project.SelectedPositions;
 import io.trino.simd.SimdSupport;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
-import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShreddedVariantNode;
@@ -46,6 +48,7 @@ import io.trino.sql.gen.variant.VariantExpressionTesting.FailingSourcePage;
 import io.trino.sql.gen.variant.VariantExpressionTesting.Path;
 import io.trino.sql.gen.variant.VariantExpressionTesting.TestingColumn;
 import io.trino.sql.ir.Bind;
+import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -58,20 +61,25 @@ import io.trino.sql.ir.Match;
 import io.trino.sql.ir.MatchClause;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
+import io.trino.testing.services.junit.SequentialMethods;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiFunction;
+import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -93,6 +101,8 @@ import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
+import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
+import static io.trino.sql.gen.columnar.SameColumnRange.fuseTerms;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.columnsWithOneSeven;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.createIntegersBlock;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.describeFailure;
@@ -116,10 +126,10 @@ import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
-import static io.trino.type.JsonType.JSON;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+@SequentialMethods // several tests count the calls of the same function
 final class TestShreddedVariantFilterEvaluator
 {
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution(InternalFunctionBundle.builder()
@@ -128,8 +138,7 @@ final class TestShreddedVariantFilterEvaluator
     private static final Reference V = new Reference(VARIANT, "v");
     private static final Reference W = new Reference(VARIANT, "w");
     private static final Reference N = new Reference(BIGINT, "n");
-    private static final Reference J = new Reference(JSON, "j");
-    private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.of(Symbol.from(V), 0, Symbol.from(W), 1, Symbol.from(N), 2, Symbol.from(J), 3);
+    private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.of(Symbol.from(V), 0, Symbol.from(W), 1, Symbol.from(N), 2);
 
     @Test
     void testShreddedMatchesUnshredded()
@@ -164,15 +173,33 @@ final class TestShreddedVariantFilterEvaluator
         Supplier<FilterEvaluator> evaluators = compile(compilers, filter, vectorized, filterReorderingEnabled);
         FilterEvaluator evaluator = evaluators.get();
         FilterEvaluator expectedEvaluator = evaluators.get();
-        FilterEvaluator rowWiseEvaluator = new PageFilterEvaluator(compilers.pageFunctionCompiler().compileFilter(filter, LAYOUT, SQL_STANDARD, Optional.empty()).get());
+        Function<Expression, FilterEvaluator> rowWiseCompiler = expression -> new PageFilterEvaluator(compilers.pageFunctionCompiler().compileFilter(expression, LAYOUT, SQL_STANDARD, Optional.empty()).get());
+        FilterEvaluator rowWiseEvaluator = rowWiseCompiler.apply(filter);
+        Map<Expression, FilterEvaluator> termEvaluators = new HashMap<>();
 
         // The evaluators keep state between pages, and each page can come from another file
         for (TestingPage page : pages) {
             int positionCount = page.shredded().getPositionCount();
             int[] allPositions = IntStream.range(0, positionCount).toArray();
+            // As for ordinary columns, a term of an AND does not have to be evaluated for a row where an earlier term is NULL, or where a
+            // later range bound that is evaluated together with an earlier one is not TRUE, so its error may not be reported. Only for
+            // the rows with such a skipped error, the filter can either fail like the original filter, or have the outcome of
+            // evaluating one term at a time. For all other rows, shredding must not change the outcome.
+            List<Outcome> rowWiseOutcomes = IntStream.of(allPositions)
+                    .mapToObj(position -> evaluate(rowWiseEvaluator, page.unshredded(), positionsRange(position, 1)))
+                    .collect(toImmutableList());
+            SetMultimap<Integer, String> skippedFailures = HashMultimap.create();
+            List<Outcome> termOutcomes = IntStream.of(allPositions)
+                    .mapToObj(position -> {
+                        if (rowWiseOutcomes.get(position).failure().isEmpty()) {
+                            return rowWiseOutcomes.get(position);
+                        }
+                        return evaluateTerms(term -> termEvaluators.computeIfAbsent(term, rowWiseCompiler), filter, page.unshredded(), position, failure -> skippedFailures.put(position, failure));
+                    })
+                    .collect(toImmutableList());
             // Many filters fail for some row, so also filter only the rows that do not
             int[] validPositions = IntStream.of(allPositions)
-                    .filter(position -> evaluate(rowWiseEvaluator, page.unshredded(), positionsRange(position, 1)).failure().isEmpty())
+                    .filter(position -> rowWiseOutcomes.get(position).failure().isEmpty())
                     .toArray();
             double rate = random.nextDouble();
             int offset = random.nextInt(positionCount);
@@ -185,7 +212,20 @@ final class TestShreddedVariantFilterEvaluator
                     toList(IntStream.of(validPositions).filter(_ -> random.nextDouble() < rate).toArray()),
                     toList(IntStream.of(allPositions).filter(_ -> random.nextInt(10) == 0).toArray()))) {
                 Outcome expected = evaluate(expectedEvaluator, page.unshredded(), positions);
-                assertThat(evaluate(evaluator, page.shredded(), positions)).describedAs("%s", filter).isEqualTo(expected);
+                Outcome actual = evaluate(evaluator, page.shredded(), positions);
+                List<Integer> rows = IntStream.range(0, positions.size()).map(positions::position).boxed().collect(toImmutableList());
+                if (rows.stream().noneMatch(skippedFailures::containsKey)) {
+                    assertThat(actual).describedAs("%s", filter).isEqualTo(expected);
+                }
+                else if (actual.failure().isPresent()) {
+                    assertThat(rows.stream().flatMap(row -> Stream.concat(skippedFailures.get(row).stream(), termOutcomes.get(row).failure().stream())))
+                            .describedAs("%s", filter)
+                            .contains(actual.failure().orElseThrow());
+                }
+                else {
+                    assertThat(rows).describedAs("%s", filter).allMatch(row -> termOutcomes.get(row).failure().isEmpty());
+                    assertThat(actual.positions()).describedAs("%s", filter).isEqualTo(rows.stream().filter(row -> !termOutcomes.get(row).positions().isEmpty()).toList());
+                }
 
                 // Evaluating one term at a time can fail for another row, but not select another one
                 Outcome rowWise = evaluate(rowWiseEvaluator, page.unshredded(), positions);
@@ -194,6 +234,40 @@ final class TestShreddedVariantFilterEvaluator
                 }
             }
         }
+    }
+
+    /// Returns the outcome for a row when a term of an AND is only evaluated if the earlier ones are TRUE, and a term of an OR if they
+    /// are not.
+    ///
+    /// @param skippedFailures receives the errors of the terms that an AND does not evaluate
+    private static Outcome evaluateTerms(Function<Expression, FilterEvaluator> compiler, Expression filter, Page page, int position, Consumer<String> skippedFailures)
+    {
+        if (filter instanceof Call call && isNotExpression(call) && call.arguments().getFirst() instanceof Logical(Logical.Operator operator, List<Expression> terms)) {
+            Expression pushedDown = new Logical(operator.flip(), terms.stream().map(TestShreddedVariantFilterEvaluator::not).collect(toImmutableList()));
+            return evaluateTerms(compiler, pushedDown, page, position, skippedFailures);
+        }
+        if (!(filter instanceof Logical(Logical.Operator operator, List<Expression> terms))) {
+            return evaluate(compiler.apply(filter), page, positionsRange(position, 1));
+        }
+        boolean isAnd = operator == Logical.Operator.AND;
+        Outcome result = null;
+        // The second bound of a range is evaluated with the first one, and so before the terms between them
+        for (Expression term : isAnd ? fuseTerms(terms) : terms) {
+            Outcome outcome = evaluateTerms(compiler, term, page, position, skippedFailures);
+            if (result == null || result.positions().isEmpty() != isAnd) {
+                result = outcome;
+                if (result.failure().isPresent() || (!isAnd && !result.positions().isEmpty())) {
+                    break;
+                }
+            }
+            else if (outcome.failure().isPresent()) {
+                // An earlier term of the AND is NULL or FALSE. The original filter only evaluates this term after a NULL, but the
+                // outcome does not tell them apart, so the error is also accepted after a FALSE.
+                skippedFailures.accept(outcome.failure().orElseThrow());
+                break;
+            }
+        }
+        return result;
     }
 
     private record TestingPage(Page shredded, Page unshredded) {}
@@ -259,6 +333,9 @@ final class TestShreddedVariantFilterEvaluator
 
     private static Expression not(Expression expression)
     {
+        if (expression instanceof Call call && isNotExpression(call)) {
+            return call.arguments().getFirst();
+        }
         return IrExpressions.not(FUNCTIONS.getMetadata(), SQL_STANDARD, expression);
     }
 
@@ -423,6 +500,49 @@ final class TestShreddedVariantFilterEvaluator
     }
 
     @Test
+    void testTermOrder()
+    {
+        // The first term is true for most rows, and the second one, which may fail, is false for most rows
+        int positionCount = 10_000;
+        Slice a = utf8Slice("a");
+        Slice b = utf8Slice("b");
+        Variant six = Variant.ofString("6");
+        Variant seven = Variant.ofString("7");
+        Page page = new Page(shred(
+                IntStream.range(0, positionCount)
+                        .mapToObj(position -> Variant.ofObject(switch (position) {
+                            case 0 -> ImmutableMap.of(a, Variant.ofLong(1), b, seven);
+                            case 1 -> ImmutableMap.of(a, Variant.ofLong(2), b, seven);
+                            case 2 -> ImmutableMap.of(b, seven);
+                            case 3 -> ImmutableMap.of(a, Variant.ofLong(2), b, six);
+                            case 4 -> ImmutableMap.of(b, six);
+                            default -> ImmutableMap.of(a, Variant.ofLong(1), b, six);
+                        }))
+                        .collect(toImmutableList()),
+                objectSchema(new PrimitiveSchema(BIGINT, true), new PrimitiveSchema(VARCHAR, true)),
+                true));
+        Expression isOne = comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 1L));
+        Expression isSeven = call(FUNCTIONS.resolveFunction("is_seven", fromTypes(VARCHAR)), new Cast(field(V, "b"), VARCHAR));
+        assertColumnar(and(isOne, isSeven), page, 2, 0);
+
+        // An AND only evaluates the second term for the rows where the first one is TRUE. The negated AND is an OR of the negated terms,
+        // which also evaluates it for the rows where the first one is NULL.
+        assertSecondTermCalls(and(isOne, isSeven), page, positionCount - 4, 0);
+        assertSecondTermCalls(not(and(isOne, isSeven)), page, positionCount - 2, IntStream.range(0, positionCount).filter(row -> row != 0 && row != 2).toArray());
+    }
+
+    private static void assertSecondTermCalls(Expression filter, Page page, int expectedCalls, int... selectedPositions)
+    {
+        // Terms that can not fail would be reordered by their cost after the first page
+        FilterEvaluator evaluator = compile(filter, false, true);
+        for (int i = 0; i < 3; i++) {
+            IsSevenFunction.CALLS.set(0);
+            assertThat(evaluate(evaluator, page, positionsRange(0, page.getPositionCount())).positions()).isEqualTo(Ints.asList(selectedPositions));
+            assertThat(IsSevenFunction.CALLS).describedAs("%s", filter).hasValue(expectedCalls);
+        }
+    }
+
+    @Test
     void testDictionary()
     {
         // A dictionary is filtered once for each entry
@@ -523,35 +643,40 @@ final class TestShreddedVariantFilterEvaluator
     }
 
     @Test
-    void testTermsDoNotHideFailedCast()
+    void testFailingTerm()
     {
-        // The first term is null, so evaluating one term at a time would not evaluate the second one, which fails for an object
-        Variant onlyB = Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.EMPTY_OBJECT));
-        VariantBlock variantObject = shred(ImmutableList.of(onlyB), objectSchema(new PrimitiveSchema(BIGINT, true), UntypedSchema.INSTANCE), true);
-        Expression variantCast = new Cast(field(V, "b"), VARCHAR);
+        // The second term fails for an object. It is only evaluated if the first one does not decide the result, and as for ordinary
+        // columns, a NULL decides that an AND does not select the row.
+        Expression isOne = comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 1L));
+        Expression failingCast = new Cast(field(V, "b"), VARCHAR);
         Constant x = new Constant(VARCHAR, utf8Slice("x"));
         // CASE 'x' WHEN CAST(v['b'] AS varchar) THEN true ELSE false END, which captures the cast
         Symbol captured = new Symbol(VARCHAR, "captured");
         Symbol operand = new Symbol(VARCHAR, "operand");
         Lambda condition = new Lambda(ImmutableList.of(captured, operand), comparison(EQUAL, operand.toSymbolReference(), captured.toSymbolReference()));
-        Expression capturingCase = new Match(x, ImmutableList.of(new MatchClause(new Bind(ImmutableList.of(variantCast), condition), TRUE)), FALSE);
-        for (Expression failingTerm : ImmutableList.of(comparison(EQUAL, variantCast, x), capturingCase)) {
-            Expression filter = and(comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 1L)), failingTerm);
-            for (Block v : ImmutableList.of(variantObject, unshredded(ImmutableList.of(onlyB)))) {
-                assertThat(evaluate(filter, new Page(v)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
-            }
-        }
+        Expression capturingCase = new Match(x, ImmutableList.of(new MatchClause(new Bind(ImmutableList.of(failingCast), condition), TRUE)), FALSE);
 
-        Variant text = Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.ofString("x")));
-        BlockBuilder jsonBuilder = JSON.createBlockBuilder(null, 1);
-        JSON.writeSlice(jsonBuilder, utf8Slice("{}"));
-        Block json = jsonBuilder.build();
-        Expression jsonCast = and(
-                comparison(EQUAL, new Cast(field(V, "a"), BIGINT), N),
-                comparison(EQUAL, new Cast(J, VARCHAR), new Cast(field(V, "b"), VARCHAR)));
-        VariantBlock shreddedText = shred(ImmutableList.of(text), objectSchema(new PrimitiveSchema(BIGINT, true), new PrimitiveSchema(VARCHAR, true)), true);
-        for (Block v : ImmutableList.of(shreddedText, unshredded(ImmutableList.of(text)))) {
-            assertThat(evaluate(jsonCast, new Page(v, v, createLongsBlock(1), json)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+        ObjectSchema schema = objectSchema(new PrimitiveSchema(BIGINT, true), UntypedSchema.INSTANCE);
+        Page isTrue = new Page(shred(ImmutableList.of(Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofLong(1), utf8Slice("b"), Variant.EMPTY_OBJECT))), schema, true));
+        Variant onlyB = Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.EMPTY_OBJECT));
+        Page isNull = new Page(shred(ImmutableList.of(onlyB), schema, true));
+        Page aboveRange = new Page(shred(ImmutableList.of(Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofLong(100), utf8Slice("b"), Variant.EMPTY_OBJECT))), schema, true));
+        Expression a = new Cast(field(V, "a"), BIGINT);
+        for (Expression failing : ImmutableList.of(comparison(EQUAL, failingCast, x), capturingCase)) {
+            assertThat(evaluate(and(isOne, failing), isTrue).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+            assertThat(evaluate(or(isOne, failing), isTrue).positions()).containsExactly(0);
+            assertThat(evaluate(and(isOne, failing), isNull)).isEqualTo(new Outcome(ImmutableList.of(), Optional.empty()));
+            assertThat(evaluate(or(isOne, failing), isNull).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+            // A negated OR is an AND of the negated terms
+            assertThat(evaluate(not(or(isOne, failing)), isNull)).isEqualTo(new Outcome(ImmutableList.of(), Optional.empty()));
+            // A NULL does not decide an AND that is not used as a filter
+            assertThat(evaluate(new IsNull(and(isOne, failing)), isNull).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+            // Without shredding, the filter is evaluated row by row
+            assertThat(evaluate(and(isOne, failing), new Page(unshredded(ImmutableList.of(onlyB)))).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+
+            // The second bound of a range is evaluated with the first one, and so before the term between them
+            Expression range = and(comparison(GREATER_THAN_OR_EQUAL, a, new Constant(BIGINT, 5L)), failing, comparison(LESS_THAN_OR_EQUAL, a, new Constant(BIGINT, 9L)));
+            assertThat(evaluate(range, aboveRange)).isEqualTo(new Outcome(ImmutableList.of(), Optional.empty()));
         }
     }
 
