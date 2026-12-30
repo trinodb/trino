@@ -67,6 +67,7 @@ public class AzureFileSystemFactory
     private final EventLoopGroup eventLoopGroup;
     private final boolean multipart;
     private final ConcurrencyLimitHttpPipelinePolicy concurrencyPolicy;
+    private final AzureUserDelegationKeys userDelegationKeys = new AzureUserDelegationKeys();
 
     @Inject
     public AzureFileSystemFactory(OpenTelemetry openTelemetry, AzureAuth azureAuth, AzureFileSystemConfig config)
@@ -186,7 +187,7 @@ public class AzureFileSystemFactory
         if (!sasTokens.isEmpty()) {
             effectiveAuth = new AzureAuthSasToken(sasTokens);
         }
-        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart);
+        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart, userDelegationKeys);
     }
 
     @Override
@@ -197,7 +198,7 @@ public class AzureFileSystemFactory
         if (!sasTokens.isEmpty()) {
             effectiveAuth = new AzureAuthRefreshingSasToken(sasTokens, identitySupplier);
         }
-        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart);
+        return new AzureFileSystem(httpClient, concurrencyPolicy, uploadExecutor, tracingOptions, effectiveAuth, endpoint, serviceEndpoint, readBlockSize, writeBlockSize, maxWriteConcurrency, maxSingleUploadSize, multipart, userDelegationKeys);
     }
 
     public static HttpClient createAzureHttpClient(ConnectionProvider connectionProvider, EventLoopGroup eventLoopGroup, HttpClientOptions clientOptions)

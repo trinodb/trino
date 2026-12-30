@@ -105,6 +105,7 @@ public class AzureFileSystem
     private final int maxWriteConcurrency;
     private final long maxSingleUploadSizeBytes;
     private final boolean multipartWriteEnabled;
+    private final AzureUserDelegationKeys userDelegationKeys;
 
     public AzureFileSystem(
             HttpClient httpClient,
@@ -118,7 +119,8 @@ public class AzureFileSystem
             DataSize writeBlockSize,
             int maxWriteConcurrency,
             DataSize maxSingleUploadSize,
-            boolean multipartWriteEnabled)
+            boolean multipartWriteEnabled,
+            AzureUserDelegationKeys userDelegationKeys)
     {
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
         this.concurrencyPolicy = requireNonNull(concurrencyPolicy, "concurrencyPolicy is null");
@@ -133,6 +135,7 @@ public class AzureFileSystem
         this.maxWriteConcurrency = maxWriteConcurrency;
         this.maxSingleUploadSizeBytes = maxSingleUploadSize.toBytes();
         this.multipartWriteEnabled = multipartWriteEnabled;
+        this.userDelegationKeys = requireNonNull(userDelegationKeys, "userDelegationKeys is null");
     }
 
     @Override
@@ -563,11 +566,23 @@ public class AzureFileSystem
             throws IOException
     {
         AzureLocation azureLocation = new AzureLocation(location);
-        BlobContainerClient client = createBlobContainerClient(azureLocation, Optional.empty());
+        String blobEndpoint = blobEndpoint(azureLocation);
 
-        OffsetDateTime startTime = OffsetDateTime.now();
+        OffsetDateTime startTime = userDelegationKeys.now();
         OffsetDateTime expiryTime = startTime.plus(ttl.toMillis(), MILLIS);
-        UserDelegationKey userDelegationKey = client.getServiceClient().getUserDelegationKey(startTime, expiryTime);
+        UserDelegationKey userDelegationKey;
+        try {
+            userDelegationKey = userDelegationKeys.userDelegationKey(
+                    blobEndpoint,
+                    startTime,
+                    expiryTime,
+                    (keyStart, keyExpiry) -> createBlobContainerClient(azureLocation, Optional.empty())
+                            .getServiceClient()
+                            .getUserDelegationKey(keyStart, keyExpiry));
+        }
+        catch (RuntimeException e) {
+            throw handleAzureException(e, "generating pre-signed URI for", azureLocation);
+        }
 
         BlobSasPermission blobSasPermission = new BlobSasPermission()
                 .setReadPermission(true);
@@ -594,7 +609,7 @@ public class AzureFileSystem
         BlobSasPermission blobSasPermission = new BlobSasPermission()
                 .setReadPermission(true);
 
-        OffsetDateTime startTime = OffsetDateTime.now();
+        OffsetDateTime startTime = userDelegationKeys.now();
         OffsetDateTime expiryTime = startTime.plus(ttl.toMillis(), MILLIS);
 
         BlobServiceSasSignatureValues values = new BlobServiceSasSignatureValues(expiryTime, blobSasPermission)
@@ -602,7 +617,6 @@ public class AzureFileSystem
                 .setExpiryTime(expiryTime)
                 .setPermissions(blobSasPermission);
 
-        createBlobContainerClient(azureLocation, key).generateSas(values);
         try {
             return Optional.of(new UriLocation(URI.create(client.getBlobUrl() + "?" + client.generateSas(values)), preSignedHeaders(key)));
         }
