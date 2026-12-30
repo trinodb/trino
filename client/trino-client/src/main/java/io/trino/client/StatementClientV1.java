@@ -147,8 +147,6 @@ class StatementClientV1
                 supportsVariantBinary);
 
         Request request = buildQueryRequest(session, query, session.getEncoding());
-        // Pass empty as materializedJsonSizeLimit to always materialize the first response
-        // to avoid losing the response body if the initial response parsing fails
         executeRequest(request, "starting query", this::isTransient);
     }
 
