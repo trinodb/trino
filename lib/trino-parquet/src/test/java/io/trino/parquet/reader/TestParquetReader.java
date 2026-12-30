@@ -126,6 +126,7 @@ import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.parquet.reader.ParquetReader.COLUMN_INDEX_ROWS_FILTERED;
+import static io.trino.parquet.reader.ParquetReader.DEFINITION_LEVEL_ROWS_FILTERED;
 import static io.trino.parquet.reader.ParquetReader.SELECTED_POSITIONS_PUSHDOWNS;
 import static io.trino.parquet.reader.ParquetReader.isRowSelectionBeneficial;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -1188,11 +1189,29 @@ public class TestParquetReader
             assertThat(readOffsets).doesNotContain(nullableChunk.getStartingPos());
 
             List<Long> rows = new ArrayList<>();
+            List<Long> rowNumbers = new ArrayList<>();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    assertThat(page.getBlock(0).isNull(position)).isTrue();
+                }
+                rows.addAll(blockValues(page.getBlock(1)));
+                rowNumbers.addAll(blockValues(page.getBlock(2)));
+            }
+            assertThat(rows).isEqualTo(nullRows);
+            assertThat(rowNumbers).isEqualTo(nullRows);
+            assertThat(reader.getMetrics().getMetrics())
+                    .containsEntry(COLUMN_INDEX_ROWS_FILTERED, new LongCount(300))
+                    .containsEntry(DEFINITION_LEVEL_ROWS_FILTERED, new LongCount(97));
+        }
+
+        // A row that is not null can match another predicate
+        TupleDomain<String> rowPredicate = TupleDomain.withColumnDomains(ImmutableMap.of("row", Domain.singleValue(BIGINT, 350L)));
+        try (ParquetReader reader = createParquetReaderWithRowNumbers(dataSource, metadata, options, types, columnNames, ImmutableList.of(predicate, rowPredicate))) {
+            List<Long> rows = new ArrayList<>();
             for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
                 rows.addAll(blockValues(page.getBlock(1)));
             }
-            assertThat(rows).isEqualTo(LongStream.range(100, 200).boxed().toList());
-            assertThat(reader.getMetrics().getMetrics()).containsEntry(COLUMN_INDEX_ROWS_FILTERED, new LongCount(300));
+            assertThat(rows).isEqualTo(LongStream.range(100, 400).filter(row -> row < 200 || row >= 300).boxed().toList());
         }
     }
 

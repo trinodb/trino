@@ -81,6 +81,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.variant.Variant;
 import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
+import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.filter2.compat.FilterCompat;
 import org.apache.parquet.filter2.predicate.FilterPredicate;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
@@ -126,7 +127,9 @@ import static io.trino.parquet.reader.VariantColumnReader.calculateContainerPres
 import static io.trino.parquet.reader.VariantColumnReader.calculatePresence;
 import static io.trino.parquet.reader.VariantColumnReader.containsLevel;
 import static io.trino.parquet.reader.VariantColumnReader.countPositions;
+import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
+import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Math.max;
@@ -148,6 +151,7 @@ public class ParquetReader
     private static final int MAX_FIXED_WIDTH_SELECTED_PERCENTAGE = 5;
     private static final int MAX_NULLABLE_FIXED_WIDTH_SELECTED_PERCENTAGE = 20;
     private static final int MAX_DICTIONARY_SELECTED_PERCENTAGE = 10;
+    private static final int MAX_NULL_FILTER_SELECTED_PERCENTAGE = 20;
     private static final int MAX_BINARY_SELECTED_PERCENTAGE = 25;
     private static final long VERY_WIDE_BINARY_BYTES = 1_024;
     private static final int MAX_VERY_WIDE_BINARY_PROJECTED_COLUMNS = 4;
@@ -157,6 +161,7 @@ public class ParquetReader
     private static final int MAX_RETAINED_TO_LOGICAL_SIZE_RATIO = 2;
     public static final String PARQUET_CODEC_METRIC_PREFIX = "ParquetReaderCompressionFormat_";
     public static final String COLUMN_INDEX_ROWS_FILTERED = "ParquetColumnIndexRowsFiltered";
+    public static final String DEFINITION_LEVEL_ROWS_FILTERED = "ParquetDefinitionLevelRowsFiltered";
     public static final String SELECTED_POSITIONS_PUSHDOWNS = "ParquetSelectedPositionsPushdowns";
 
     private final Optional<String> fileCreatedBy;
@@ -216,8 +221,14 @@ public class ParquetReader
     private int selectedPositionsPushdownCount;
 
     private long columnIndexRowsFiltered = -1;
+    private long definitionLevelRowsFiltered = -1;
     private final Optional<FileDecryptionContext> decryptionContext;
     private final boolean forceSelectedPositionsPushdown;
+
+    // The channels whose predicate accepts only nulls, and those of them which select the rows of the current row group.
+    // Other predicates only prune, and leave the rows that do not match to the engine.
+    private final List<OnlyNullChannel> onlyNullChannels;
+    private List<OnlyNullChannel> currentNullFilters = ImmutableList.of();
 
     // The primitive fields under each column field, empty when prefetch is disabled
     private final List<List<PrimitiveField>> columnPrimitiveFields;
@@ -305,6 +316,8 @@ public class ParquetReader
 
         requireNonNull(parquetPredicates, "parquetPredicates is null");
         this.blockRowRanges = calculateFilteredRowRanges(rowGroups, options.isUseColumnIndex() ? parquetPredicates : ImmutableList.of(), primitiveFields);
+
+        this.onlyNullChannels = findOnlyNullChannels(parquetPredicates);
 
         this.exceptionTransform = exceptionTransform;
         ListMultimap<ChunkKey, DiskRange> ranges = ArrayListMultimap.create();
@@ -431,15 +444,20 @@ public class ParquetReader
     public SourcePage nextPage()
             throws IOException
     {
-        int batchSize = nextBatch();
-        if (batchSize <= 0) {
-            return null;
+        while (true) {
+            int batchSize = nextBatch();
+            if (batchSize <= 0) {
+                return null;
+            }
+            // create a lazy page
+            currentPageId++;
+            ParquetSourcePage page = new ParquetSourcePage(batchSize);
+            if (!currentNullFilters.isEmpty() && !page.selectNulls()) {
+                continue;
+            }
+            validateWritePageChecksum(page);
+            return page;
         }
-        // create a lazy page
-        currentPageId++;
-        SourcePage page = new ParquetSourcePage(batchSize);
-        validateWritePageChecksum(page);
-        return page;
     }
 
     /// Returns the bytes of dictionary storage held in this reader's memory context that the loaded blocks of the
@@ -481,6 +499,9 @@ public class ParquetReader
         private SelectedPositionsReadMode[] selectedPositionsReadModes;
         private int unloadedSelectedColumns;
         private boolean selectedPositionsPushedDown;
+        // The batches of a row group share the dictionary of a column, so the engine can reuse what it computed for the dictionary, unless
+        // each batch is compacted. The engine expects it from the pages it filters itself, and from those the reader filtered for it.
+        private boolean keepSharedDictionaries;
 
         private long sizeInBytes;
         private long retainedSizeInBytes;
@@ -491,6 +512,45 @@ public class ParquetReader
         {
             selectedPositions = SelectedPositions.allPositions(positionCount);
             retainedSizeInBytes = shallowRetainedSizeInBytes();
+        }
+
+        /// Keeps the rows whose columns are null where the predicate accepts only nulls, and returns whether there are any
+        private boolean selectNulls()
+        {
+            int positionCount = selectedPositions.positionCount();
+            long[] valueIsValid = new long[wordsForBits(positionCount)];
+            try {
+                for (OnlyNullChannel nullFilter : currentNullFilters) {
+                    long[] columnIsValid = initializeColumnReader(nullFilter.field()).readValidity();
+                    for (int word = 0; word < valueIsValid.length; word++) {
+                        valueIsValid[word] |= columnIsValid[word];
+                    }
+                }
+            }
+            catch (IOException | RuntimeException e) {
+                throw transformException(e);
+            }
+
+            int[] nullPositions = unsetPositions(valueIsValid, positionCount);
+            definitionLevelRowsFiltered += positionCount - nullPositions.length;
+            if (nullPositions.length == 0) {
+                return false;
+            }
+            if (nullPositions.length < positionCount) {
+                selectedPositions = new SelectedPositions(positionCount, nullPositions.length, nullPositions, 0, new SelectionAnalysis());
+                keepSharedDictionaries = true;
+            }
+            retainedSizeInBytes = shallowRetainedSizeInBytes();
+            for (OnlyNullChannel nullFilter : currentNullFilters) {
+                Block block = RunLengthEncodedBlock.create(nullFilter.field().getType(), null, nullPositions.length);
+                blocks[nullFilter.channel()] = block;
+                sizeInBytes += block.getSizeInBytes();
+                retainedSizeInBytes += block.getRetainedSizeInBytes();
+            }
+            if (selectedPositions.hasPositions()) {
+                resetSelectionTracking();
+            }
+            return true;
         }
 
         @Override
@@ -571,7 +631,7 @@ public class ParquetReader
                                 ? getSelectedPositionsReadMode(field, selectedPositions, unloadedSelectedColumns)
                                 : requireNonNull(selectedPositionsReadModes[channel], "selected positions read mode is null");
                         block = switch (readMode) {
-                            case FULL -> compactIfRetainingExcessData(selectedPositions.apply(readBlock(field)));
+                            case FULL -> selectPositionsOfFullRead(field, readBlock(field));
                             case PAGE -> compactIfRetainingExcessData(readPrimitivePageFiltered((PrimitiveField) field, selectedPositions).getBlock());
                             case ROW -> compactIfRetainingExcessData(readPrimitive((PrimitiveField) field, selectedPositions).getBlock());
                         };
@@ -687,6 +747,7 @@ public class ParquetReader
             }
 
             selectedPositionsReadModes = readModes;
+            keepSharedDictionaries = true;
             SelectedPositions retainedSelectedPositions = selectedPositions.hasPositions()
                     ? newSelectedPositions
                     : newSelectedPositions.retainedCopy();
@@ -699,6 +760,7 @@ public class ParquetReader
         public void selectPositions(int[] positions, int offset, int size)
         {
             selectedPositionsReadModes = null;
+            keepSharedDictionaries = false;
             SelectedPositions newSelectedPositions = selectedPositions.selectPositions(positions, offset, size);
             selectPositions(newSelectedPositions, positions, offset, size);
             resetSelectionTracking();
@@ -779,6 +841,20 @@ public class ParquetReader
             }
         }
 
+        private Block selectPositionsOfFullRead(Field field, Block block)
+        {
+            if (keepSharedDictionaries) {
+                if (field instanceof PrimitiveField && block instanceof DictionaryBlock) {
+                    return selectedPositions.apply(block);
+                }
+                if (block instanceof ValueBlock && selectedPositions.positionCount() < block.getPositionCount() / MAX_RETAINED_TO_LOGICAL_SIZE_RATIO) {
+                    // Copying the few selected values is faster than compacting a view of them
+                    return block.copyPositions(selectedPositions.positions(), selectedPositions.positionsOffset(), selectedPositions.positionCount());
+                }
+            }
+            return compactIfRetainingExcessData(selectedPositions.apply(block));
+        }
+
         private Block compactIfRetainingExcessData(Block block)
         {
             if (!selectedPositions.hasPositions()) {
@@ -795,6 +871,27 @@ public class ParquetReader
             return block;
         }
     }
+
+    private static int[] unsetPositions(long[] words, int bitCount)
+    {
+        int unsetCount = bitCount;
+        for (int word = 0; word < wordsForBits(bitCount); word++) {
+            unsetCount -= Long.bitCount(getBits(words, 0, word * Long.SIZE, min(Long.SIZE, bitCount - word * Long.SIZE)));
+        }
+        int[] positions = new int[unsetCount];
+        int count = 0;
+        for (int word = 0; count < unsetCount; word++) {
+            long unsetBits = ~words[word];
+            while (unsetBits != 0 && count < unsetCount) {
+                positions[count] = word * Long.SIZE + Long.numberOfTrailingZeros(unsetBits);
+                count++;
+                unsetBits &= unsetBits - 1;
+            }
+        }
+        return positions;
+    }
+
+    private record OnlyNullChannel(int channel, PrimitiveField field) {}
 
     private record SelectedPositions(
             int originalPositionCount,
@@ -1914,12 +2011,16 @@ public class ParquetReader
         if (columnIndexRowsFiltered >= 0) {
             metrics.put(COLUMN_INDEX_ROWS_FILTERED, new LongCount(columnIndexRowsFiltered));
         }
+        if (definitionLevelRowsFiltered >= 0) {
+            metrics.put(DEFINITION_LEVEL_ROWS_FILTERED, new LongCount(definitionLevelRowsFiltered));
+        }
         metrics.putAll(dataSource.getMetrics().getMetrics());
 
         return new Metrics(metrics.buildOrThrow());
     }
 
     private void initializeColumnReaders()
+            throws IOException
     {
         completedRowGroupDataPageReadCount += columnReaders.values().stream()
                 .mapToInt(ColumnReader::getDataPageReadCount)
@@ -1933,11 +2034,52 @@ public class ParquetReader
                     field.getId(),
                     columnReaderFactory.create(field, currentRowGroupMemoryContext));
         }
+        ImmutableList.Builder<OnlyNullChannel> nullFilters = ImmutableList.builder();
+        for (OnlyNullChannel channel : onlyNullChannels) {
+            if (hasFewNulls(channel.field())) {
+                nullFilters.add(channel);
+                columnReaders.put(
+                        channel.field().getId(),
+                        columnReaderFactory.createNullsReader(channel.field(), currentRowGroupMemoryContext));
+                definitionLevelRowsFiltered = max(definitionLevelRowsFiltered, 0);
+            }
+        }
+        currentNullFilters = nullFilters.build();
         for (PresenceField field : presenceFields) {
             levelsReaders.put(
                     field.id(),
                     columnReaderFactory.createLevelsReader(field, currentRowGroupMemoryContext));
         }
+    }
+
+    /// The engine filters rows with less work than the reader selects them when most rows remain
+    private boolean hasFewNulls(PrimitiveField field)
+            throws IOException
+    {
+        ColumnChunkMetadata metadata = currentBlockMetadata.getColumnChunkMetaData(field.getDescriptor());
+        Statistics<?> statistics = metadata.getStatistics();
+        return statistics != null
+                && statistics.isNumNullsSet()
+                && statistics.getNumNulls() * 100 <= metadata.getValueCount() * MAX_NULL_FILTER_SELECTED_PERCENTAGE;
+    }
+
+    private List<OnlyNullChannel> findOnlyNullChannels(List<TupleDomainParquetPredicate> predicates)
+    {
+        // Rows that one of several predicates rejects can match another one, and write validation checks every row
+        if (!options.isSelectedPositionsPushdownEnabled() || writeValidation.isPresent() || predicates.size() != 1 || predicates.getFirst().hasGuardedDomains()) {
+            return ImmutableList.of();
+        }
+        Map<ColumnDescriptor, Domain> domains = predicates.getFirst().getEffectivePredicate().getDomains().orElse(ImmutableMap.of());
+        ImmutableList.Builder<OnlyNullChannel> channels = ImmutableList.builder();
+        for (int channel = 0; channel < columnFields.size(); channel++) {
+            if (columnFields.get(channel).field() instanceof PrimitiveField field && isFlatColumn(field.getDescriptor())) {
+                Domain domain = domains.get(field.getDescriptor());
+                if (domain != null && domain.isOnlyNull()) {
+                    channels.add(new OnlyNullChannel(channel, field));
+                }
+            }
+        }
+        return channels.build();
     }
 
     public static List<PrimitiveField> getPrimitiveFields(List<Field> fields)

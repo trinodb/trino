@@ -168,7 +168,7 @@ public class TupleDomainParquetPredicate
         return !guardedDomains.isEmpty();
     }
 
-    TupleDomain<ColumnDescriptor> getEffectivePredicate()
+    public TupleDomain<ColumnDescriptor> getEffectivePredicate()
     {
         checkState(guardedDomains.isEmpty(), "Guarded domains must be checked for a row group first");
         return effectivePredicate;

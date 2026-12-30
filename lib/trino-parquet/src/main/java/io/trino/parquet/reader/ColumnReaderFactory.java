@@ -18,6 +18,7 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.PresenceField;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.reader.decoders.ValueDecoder.EmptyValueDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.decoders.ValueDecoders;
 import io.trino.parquet.reader.flat.ColumnAdapter;
@@ -49,6 +50,7 @@ import org.joda.time.DateTimeZone;
 
 import java.util.Optional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.reader.decoders.ValueDecoder.createLevelsDecoder;
 import static io.trino.parquet.reader.decoders.VectorizedDecodingSupport.isVectorizedDecodingSupported;
@@ -105,6 +107,21 @@ public final class ColumnReaderFactory
                 field,
                 maxLevel -> createLevelsDecoder(maxLevel, vectorizedDecodingEnabled),
                 memoryContext);
+    }
+
+    /// Creates a reader of only the nulls of a flat column, which reads them with [ColumnReader#readValidity()]
+    ColumnReader createNullsReader(PrimitiveField field, AggregatedMemoryContext aggregatedMemoryContext)
+    {
+        checkArgument(isFlatColumn(field.getDescriptor()), "Not a flat column: %s", field);
+        return new FlatColumnReader<>(
+                field,
+                _ -> new EmptyValueDecoder<>(),
+                (_, _) -> {
+                    throw new IllegalStateException("The dictionary is not read");
+                },
+                BYTE_ADAPTER,
+                true,
+                aggregatedMemoryContext.newLocalMemoryContext(ColumnReader.class.getSimpleName()));
     }
 
     public ColumnReader create(PrimitiveField field, AggregatedMemoryContext aggregatedMemoryContext)

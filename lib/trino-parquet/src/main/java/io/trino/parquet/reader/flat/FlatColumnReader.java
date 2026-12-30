@@ -28,6 +28,7 @@ import io.trino.parquet.reader.FilteredRowRanges;
 import io.trino.parquet.reader.PageReader;
 import io.trino.parquet.reader.PageReader.IndexedPage;
 import io.trino.parquet.reader.decoders.ValueDecoder;
+import io.trino.parquet.reader.decoders.ValueDecoder.EmptyValueDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.flat.DictionaryDecoder.DictionaryDecoderProvider;
 import io.trino.spi.block.Block;
@@ -45,6 +46,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static io.trino.parquet.ParquetEncoding.RLE;
 import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
+import static io.trino.parquet.reader.flat.RowRangesIterator.createRowRangesIterator;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static java.lang.Math.max;
@@ -63,6 +65,7 @@ public class FlatColumnReader<BufferType>
     private static final int MAX_PAGE_LOOKAHEAD = 8;
 
     private final LocalMemoryContext memoryContext;
+    private final boolean nullsOnly;
 
     private int remainingPageValueCount;
     private int deferredPageValueCount;
@@ -82,7 +85,20 @@ public class FlatColumnReader<BufferType>
             ColumnAdapter<BufferType> columnAdapter,
             LocalMemoryContext memoryContext)
     {
+        this(field, decodersProvider, dictionaryDecoderProvider, columnAdapter, false, memoryContext);
+    }
+
+    /// @param nullsOnly whether only the nulls of the column are read, with [#readValidity()]
+    public FlatColumnReader(
+            PrimitiveField field,
+            ValueDecodersProvider<BufferType> decodersProvider,
+            DictionaryDecoderProvider<BufferType> dictionaryDecoderProvider,
+            ColumnAdapter<BufferType> columnAdapter,
+            boolean nullsOnly,
+            LocalMemoryContext memoryContext)
+    {
         super(field, decodersProvider, dictionaryDecoderProvider, columnAdapter);
+        this.nullsOnly = nullsOnly;
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
     }
 
@@ -95,7 +111,14 @@ public class FlatColumnReader<BufferType>
     @Override
     public void setPageReader(PageReader pageReader, Optional<FilteredRowRanges> rowRanges)
     {
-        super.setPageReader(pageReader, rowRanges);
+        if (nullsOnly) {
+            this.pageReader = requireNonNull(pageReader, "pageReader is null");
+            this.rowRanges = createRowRangesIterator(rowRanges);
+            pageReader.skipDictionaryPage();
+        }
+        else {
+            super.setPageReader(pageReader, rowRanges);
+        }
         updateMemoryUsage();
     }
 
@@ -108,6 +131,7 @@ public class FlatColumnReader<BufferType>
     @Override
     public ColumnChunk readPrimitive()
     {
+        checkState(!nullsOnly, "Only the nulls can be read");
         seek();
         ColumnChunk columnChunk;
         if (isNonNull()) {
@@ -125,9 +149,43 @@ public class FlatColumnReader<BufferType>
     }
 
     @Override
+    public long[] readValidity()
+    {
+        checkState(nullsOnly, "Not a reader of only nulls");
+        seek();
+        long[] valueIsValid = new long[wordsForBits(nextBatchSize)];
+        int remainingInBatch = nextBatchSize;
+        int offset = 0;
+        while (remainingInBatch > 0) {
+            if (remainingPageValueCount == 0) {
+                if (!readNextPage()) {
+                    throwEndOfBatchException(remainingInBatch);
+                }
+            }
+
+            if (skipToRowRangesStart()) {
+                continue;
+            }
+            int chunkSize = rowRanges.advanceRange(min(remainingPageValueCount, remainingInBatch));
+            if (isNonNull() || definitionLevelDecoder.readNext(valueIsValid, offset, chunkSize) == chunkSize) {
+                setBits(valueIsValid, 0, offset, chunkSize);
+            }
+
+            offset += chunkSize;
+            remainingInBatch -= chunkSize;
+            remainingPageValueCount -= chunkSize;
+        }
+
+        readOffset = 0;
+        nextBatchSize = 0;
+        updateMemoryUsage();
+        return valueIsValid;
+    }
+
+    @Override
     public boolean supportsSelectedPositions()
     {
-        return true;
+        return !nullsOnly;
     }
 
     @Override
@@ -294,6 +352,7 @@ public class FlatColumnReader<BufferType>
     @Override
     public ColumnChunk readPrimitive(int[] positions, int offset, int positionCount)
     {
+        checkState(!nullsOnly, "Only the nulls can be read");
         checkFromIndexSize(offset, positionCount, positions.length);
 
         seek();
@@ -704,14 +763,22 @@ public class FlatColumnReader<BufferType>
             }
         }
 
-        valueDecoder = createValueDecoder(decodersProvider, page.getValueEncoding(), buffer.slice(alreadyRead, buffer.length() - alreadyRead));
+        valueDecoder = createFlatValueDecoder(page.getValueEncoding(), buffer.slice(alreadyRead, buffer.length() - alreadyRead));
     }
 
     private void readFlatPageV2(DataPageV2 page)
     {
         definitionLevelDecoder = getFlatDefinitionLevelDecoder(field.getDescriptor().getMaxDefinitionLevel());
         definitionLevelDecoder.init(page.getDefinitionLevels());
-        valueDecoder = createValueDecoder(decodersProvider, page.getDataEncoding(), page.getSlice());
+        valueDecoder = createFlatValueDecoder(page.getDataEncoding(), page.getSlice());
+    }
+
+    private ValueDecoder<BufferType> createFlatValueDecoder(ParquetEncoding encoding, Slice data)
+    {
+        if (nullsOnly) {
+            return new EmptyValueDecoder<>();
+        }
+        return createValueDecoder(decodersProvider, encoding, data);
     }
 
     private NonNullValuesBuffer<BufferType> createNonNullValuesBuffer(int batchSize)
