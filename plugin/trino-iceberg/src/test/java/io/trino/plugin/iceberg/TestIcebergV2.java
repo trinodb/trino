@@ -2077,7 +2077,7 @@ public class TestIcebergV2
     @Test
     public void testStatsManifestDecoding()
     {
-        int threshold = TableStatisticsReader.INLINE_MANIFEST_DECODE_THRESHOLD;
+        int threshold = IcebergUtil.INLINE_MANIFEST_DECODE_THRESHOLD;
         IcebergColumnHandle column = IcebergColumnHandle.optional(ColumnIdentity.primitiveColumnIdentity(1, "a")).columnType(INTEGER).build();
         try (TestTable testTable = newTrinoTable("test_stats_manifest_decoding_", "(a INT)")) {
             for (int i = 0; i < threshold - 1; i++) {

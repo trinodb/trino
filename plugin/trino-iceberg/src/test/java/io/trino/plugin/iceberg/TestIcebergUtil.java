@@ -19,7 +19,9 @@ import com.google.common.collect.ImmutableSet;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
+import io.trino.plugin.iceberg.IcebergUtil.SnapshotManifests;
 import io.trino.spi.connector.ColumnMetadata;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
@@ -27,16 +29,19 @@ import org.apache.iceberg.types.Types.NestedField;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergTestUtils.SESSION;
+import static io.trino.plugin.iceberg.IcebergTestUtils.manifestFile;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnMetadatas;
 import static io.trino.plugin.iceberg.IcebergUtil.getLatestMetadataLocation;
 import static io.trino.plugin.iceberg.IcebergUtil.getParquetDictionaryDisabledColumnNames;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
+import static io.trino.plugin.iceberg.IcebergUtil.hasFewManifests;
 import static io.trino.plugin.iceberg.IcebergUtil.parseVersion;
 import static io.trino.plugin.iceberg.IcebergUtil.resolveParquetDictionaryDisabledColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.schemaFromHandles;
@@ -44,6 +49,10 @@ import static io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter.convert
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static java.util.Collections.nCopies;
+import static org.apache.iceberg.ManifestFile.ADDED_FILES_COUNT;
+import static org.apache.iceberg.ManifestFile.DELETED_FILES_COUNT;
+import static org.apache.iceberg.ManifestFile.EXISTING_FILES_COUNT;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -126,6 +135,30 @@ public class TestIcebergUtil
         assertTrinoExceptionThrownBy(() -> getLatestMetadataLocation(fileSystem, invalidDir))
                 .hasErrorCode(ICEBERG_INVALID_METADATA)
                 .hasMessageContaining("Invalid metadata file name: not-a-version.metadata.json");
+    }
+
+    @Test
+    public void testHasFewManifests()
+    {
+        ManifestFile small = manifest(1, 1, 1);
+        assertThat(hasFewManifests(new SnapshotManifests(nCopies(3, small), nCopies(3, small)))).isTrue();
+        assertThat(hasFewManifests(new SnapshotManifests(nCopies(4, small), List.of()))).isFalse();
+        assertThat(hasFewManifests(new SnapshotManifests(List.of(small), nCopies(4, small)))).isFalse();
+
+        // The files of all manifests count, including deleted entries, which are decoded too
+        assertThat(hasFewManifests(new SnapshotManifests(List.of(manifest(1000, 1000, 1000)), List.of(manifest(1095, 0, 0))))).isTrue();
+        assertThat(hasFewManifests(new SnapshotManifests(List.of(manifest(1000, 1000, 1000)), List.of(manifest(1096, 0, 0))))).isFalse();
+        assertThat(hasFewManifests(new SnapshotManifests(List.of(manifest(100, 0, 10_000)), List.of()))).isFalse();
+
+        // Any missing count may hide many files
+        assertThat(hasFewManifests(new SnapshotManifests(List.of(manifestFile("manifest", ImmutableMap.of(EXISTING_FILES_COUNT, 1, DELETED_FILES_COUNT, 1))), List.of()))).isFalse();
+        assertThat(hasFewManifests(new SnapshotManifests(List.of(manifestFile("manifest", ImmutableMap.of(ADDED_FILES_COUNT, 1, DELETED_FILES_COUNT, 1))), List.of()))).isFalse();
+        assertThat(hasFewManifests(new SnapshotManifests(List.of(manifestFile("manifest", ImmutableMap.of(ADDED_FILES_COUNT, 1, EXISTING_FILES_COUNT, 1))), List.of()))).isFalse();
+    }
+
+    private static ManifestFile manifest(int addedFiles, int existingFiles, int deletedFiles)
+    {
+        return manifestFile("manifest", ImmutableMap.of(ADDED_FILES_COUNT, addedFiles, EXISTING_FILES_COUNT, existingFiles, DELETED_FILES_COUNT, deletedFiles));
     }
 
     @Test

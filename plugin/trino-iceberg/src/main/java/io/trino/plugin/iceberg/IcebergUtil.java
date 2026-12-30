@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
@@ -114,6 +115,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.IntPredicate;
 import java.util.function.Predicate;
@@ -127,7 +129,9 @@ import static com.google.common.collect.ImmutableList.builderWithExpectedSize;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Iterables.concat;
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.metastore.Table.TABLE_COMMENT;
 import static io.trino.parquet.writer.ParquetWriter.SUPPORTED_BLOOM_FILTER_TYPES;
@@ -271,6 +275,10 @@ public final class IcebergUtil
     public static final String METADATA_FILE_EXTENSION = ".metadata.json";
     public static final String TRINO_QUERY_ID_NAME = "trino_query_id";
     public static final String TRINO_USER_NAME = "trino_user";
+    // Fewer manifests than this are read one after another on the calling thread, as a pool costs them more than it saves
+    public static final int INLINE_MANIFEST_DECODE_THRESHOLD = 4;
+    // Manifests listing this many files are read faster in parallel than one after another on the calling thread
+    private static final long INLINE_SCAN_PLANNING_MAX_FILES = 4096;
     // For backward compatibility only. DO NOT USE.
     private static final String BROKEN_ORC_BLOOM_FILTER_FPP_KEY = "orc.bloom.filter.fpp";
     // For backward compatibility only. DO NOT USE.
@@ -1630,6 +1638,53 @@ public final class IcebergUtil
         synchronized (snapshot) {
             return new SnapshotManifests(snapshot.dataManifests(fileIo), snapshot.deleteManifests(fileIo));
         }
+    }
+
+    /**
+     * Returns the executor to plan a scan of the snapshot with. Iceberg plans a snapshot with more than one data or
+     * delete manifest through a {@code ParallelIterable}, which sleeps 10 ms whenever its queue is empty while
+     * manifests are still being read, so a scan of a few manifests mostly waits. Such a snapshot is planned on the
+     * calling thread instead, reading its manifests one after another, unless they list so many files that reading them
+     * in parallel is faster. Even on the calling thread, the iterable sleeps once when no file matches the scan, because
+     * its first check counts tasks that are already done as running.
+     */
+    public static ExecutorService scanPlanningExecutor(@Nullable Snapshot snapshot, FileIO fileIo, ExecutorService planningExecutor)
+    {
+        if (hasFewManifests(snapshot, fileIo)) {
+            return newDirectExecutorService();
+        }
+        return planningExecutor;
+    }
+
+    /**
+     * Whether a scan of the snapshot should be planned on the calling thread, as described in {@link #scanPlanningExecutor}.
+     */
+    public static boolean hasFewManifests(@Nullable Snapshot snapshot, FileIO fileIo)
+    {
+        if (snapshot == null) {
+            return false;
+        }
+        return hasFewManifests(loadManifests(snapshot, fileIo));
+    }
+
+    @VisibleForTesting
+    static boolean hasFewManifests(SnapshotManifests manifests)
+    {
+        if (manifests.dataManifests().size() >= INLINE_MANIFEST_DECODE_THRESHOLD || manifests.deleteManifests().size() >= INLINE_MANIFEST_DECODE_THRESHOLD) {
+            return false;
+        }
+        long files = 0;
+        for (ManifestFile manifest : concat(manifests.dataManifests(), manifests.deleteManifests())) {
+            Integer addedFiles = manifest.addedFilesCount();
+            Integer existingFiles = manifest.existingFilesCount();
+            // Reading a manifest decodes its deleted entries too
+            Integer deletedFiles = manifest.deletedFilesCount();
+            if (addedFiles == null || existingFiles == null || deletedFiles == null) {
+                return false;
+            }
+            files += (long) addedFiles + existingFiles + deletedFiles;
+        }
+        return files < INLINE_SCAN_PLANNING_MAX_FILES;
     }
 
     public record SnapshotManifests(List<ManifestFile> dataManifests, List<ManifestFile> deleteManifests)

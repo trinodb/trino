@@ -66,6 +66,7 @@ import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergUtil.getIdentityPartitions;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionKeys;
 import static io.trino.plugin.iceberg.IcebergUtil.loadManifests;
+import static io.trino.plugin.iceberg.IcebergUtil.scanPlanningExecutor;
 import static io.trino.plugin.iceberg.TableType.DATA;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.lang.Double.isNaN;
@@ -378,7 +379,7 @@ final class IcebergMetadataAggregation
         TableScan scan = icebergTable.newScan()
                 .useSnapshot(snapshotId)
                 .filter(toIcebergExpression(table.getEnforcedPredicate(), snapshotSchema))
-                .planWith(planningExecutor);
+                .planWith(scanPlanningExecutor(icebergTable.snapshot(snapshotId), icebergTable.io(), planningExecutor));
         List<NestedField> statisticsFields = aggregates.stream().flatMap(aggregate -> aggregate.field().stream()).distinct().collect(toImmutableList());
         // A column added after the snapshot is not in its schema
         if (statisticsFields.stream().anyMatch(field -> snapshotSchema.findField(field.fieldId()) == null)) {

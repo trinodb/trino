@@ -403,6 +403,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.getTopLevelColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.isGcEnabled;
 import static io.trino.plugin.iceberg.IcebergUtil.loadDataManifestsFromSnapshot;
 import static io.trino.plugin.iceberg.IcebergUtil.newCreateTableTransaction;
+import static io.trino.plugin.iceberg.IcebergUtil.scanPlanningExecutor;
 import static io.trino.plugin.iceberg.IcebergUtil.schemaFromMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.validateOrcBloomFilterColumns;
 import static io.trino.plugin.iceberg.IcebergUtil.validateParquetBloomFilterColumns;
@@ -1099,7 +1100,7 @@ public class IcebergMetadata
                 TableScan tableScan = icebergTable.newScan()
                         .useSnapshot(snapshotId)
                         .filter(toIcebergExpression(enforcedPredicate, schemaFor(icebergTable, snapshotId)))
-                        .planWith(icebergPlanningExecutor);
+                        .planWith(scanPlanningExecutor(icebergTable.snapshot(snapshotId), icebergTable.io(), icebergPlanningExecutor));
 
                 Map<Integer, PartitionSpec> specsById = icebergTable.specs();
                 try (CloseableIterable<FileScanTask> fileScanTasks = tableScan.planFiles()) {

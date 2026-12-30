@@ -90,6 +90,7 @@ import static io.trino.plugin.base.util.ExecutorUtil.processWithAdditionalThread
 import static io.trino.plugin.iceberg.ExpressionConverter.toIcebergExpression;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_INVALID_METADATA;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.FILE_MODIFIED_TIME;
+import static io.trino.plugin.iceberg.IcebergUtil.INLINE_MANIFEST_DECODE_THRESHOLD;
 import static io.trino.plugin.iceberg.IcebergUtil.getPathDomain;
 import static io.trino.plugin.iceberg.IcebergUtil.loadDataManifests;
 import static io.trino.plugin.iceberg.NdvSketchAlgorithm.HLL;
@@ -112,9 +113,6 @@ public final class TableStatisticsReader
     private static final Logger log = Logger.get(TableStatisticsReader.class);
 
     public static final String NDV_PROPERTY = "ndv";
-
-    @VisibleForTesting
-    static final int INLINE_MANIFEST_DECODE_THRESHOLD = 4;
 
     private static final long TABLE_STATISTICS_INSTANCE_SIZE = instanceSize(TableStatistics.class) + instanceSize(Estimate.class);
     private static final long COLUMN_STATISTICS_INSTANCE_SIZE = instanceSize(ColumnStatistics.class) + 4 * instanceSize(Estimate.class) + instanceSize(DoubleRange.class);
