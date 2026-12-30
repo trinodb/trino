@@ -13,14 +13,15 @@
  */
 package io.trino.spi.exchange;
 
-import java.io.Closeable;
+import io.trino.spi.UncheckedCloseable;
+
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 
 import static java.util.Objects.requireNonNull;
 
 public interface ExchangeSourceHandleSource
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Returns a next batch of {@link ExchangeSourceHandle}s.
@@ -32,9 +33,6 @@ public interface ExchangeSourceHandleSource
      * @return a future containing a batch of {@link ExchangeSourceHandle}s.
      */
     CompletableFuture<ExchangeSourceHandleBatch> getNextBatch();
-
-    @Override
-    void close();
 
     record ExchangeSourceHandleBatch(List<ExchangeSourceHandle> handles, boolean lastBatch)
     {

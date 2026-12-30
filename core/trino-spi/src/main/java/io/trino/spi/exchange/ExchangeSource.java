@@ -15,17 +15,17 @@ package io.trino.spi.exchange;
 
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.slice.Slice;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.metrics.Metrics;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 
 @ThreadSafe
 public interface ExchangeSource
-        extends Closeable
+        extends UncheckedCloseable
 {
     CompletableFuture<Void> NOT_BLOCKED = CompletableFuture.completedFuture(null);
 
@@ -100,7 +100,4 @@ public interface ExchangeSource
     {
         return Optional.empty();
     }
-
-    @Override
-    void close();
 }

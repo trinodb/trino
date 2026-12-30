@@ -13,9 +13,9 @@
  */
 package io.trino.spi.connector;
 
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.metrics.Metrics;
 
-import java.io.Closeable;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
@@ -26,7 +26,7 @@ import java.util.concurrent.CompletableFuture;
  * Thread-safety: the implementations are not required to be thread-safe.
  */
 public interface ConnectorSplitSource
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Returns the next batch of splits.
@@ -53,9 +53,6 @@ public interface ConnectorSplitSource
      * should retry. No more batches will be produced once {@link #isFinished()} returns {@code true}.
      */
     CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot);
-
-    @Override
-    void close();
 
     /**
      * Returns whether any more {@link ConnectorSplit} may be produced.

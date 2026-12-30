@@ -86,6 +86,7 @@ import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.operator.RetryPolicy;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.server.DynamicFilterService;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
@@ -119,8 +120,6 @@ import it.unimi.dsi.fastutil.ints.IntSet;
 import jakarta.annotation.Nullable;
 
 import java.io.Closeable;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.lang.ref.SoftReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -1548,7 +1547,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 boolean speculative,
                 boolean eager)
         {
-            Closer closer = Closer.create();
+            UncheckedCloser closer = UncheckedCloser.create();
 
             try {
                 PlanFragment fragment = subPlan.getFragment();
@@ -2863,14 +2862,9 @@ public class EventDrivenFaultTolerantQueryScheduler
 
         public void abort()
         {
-            Closer closer = createStageExecutionCloser();
+            UncheckedCloser closer = createStageExecutionCloser();
             closer.register(stage::abort);
-            try {
-                closer.close();
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closer.close();
         }
 
         public void fail(Throwable t)
@@ -2879,20 +2873,15 @@ public class EventDrivenFaultTolerantQueryScheduler
                 // stage already done; ignore
                 return;
             }
-            Closer closer = createStageExecutionCloser();
+            UncheckedCloser closer = createStageExecutionCloser();
             closer.register(() -> stage.fail(t));
-            try {
-                closer.close();
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closer.close();
             taskDescriptorLoadingComplete();
         }
 
-        private Closer createStageExecutionCloser()
+        private UncheckedCloser createStageExecutionCloser()
         {
-            Closer closer = Closer.create();
+            UncheckedCloser closer = UncheckedCloser.create();
             closer.register(taskSource);
             closer.register(this::closeExchange);
             return closer;
