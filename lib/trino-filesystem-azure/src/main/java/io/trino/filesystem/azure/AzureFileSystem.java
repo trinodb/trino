@@ -26,9 +26,11 @@ import com.azure.core.util.ClientOptions;
 import com.azure.core.util.TracingOptions;
 import com.azure.core.util.UrlBuilder;
 import com.azure.storage.blob.BlobClient;
+import com.azure.storage.blob.BlobContainerAsyncClient;
 import com.azure.storage.blob.BlobContainerClient;
 import com.azure.storage.blob.BlobContainerClientBuilder;
 import com.azure.storage.blob.models.BlobItem;
+import com.azure.storage.blob.models.BlobStorageException;
 import com.azure.storage.blob.models.ListBlobsOptions;
 import com.azure.storage.blob.models.UserDelegationKey;
 import com.azure.storage.blob.sas.BlobSasPermission;
@@ -48,8 +50,11 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.CharMatcher;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.concurrent.AsyncSemaphore;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.opentelemetry.context.Context;
 import io.trino.filesystem.EmulatedListFilesStartingFromIterator;
 import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
@@ -62,21 +67,30 @@ import io.trino.filesystem.encryption.EncryptionKey;
 import reactor.core.publisher.Mono;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.net.URI;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 
 import static com.azure.core.http.HttpPipelinePosition.PER_CALL;
 import static com.azure.storage.common.implementation.Constants.HeaderConstants.ETAG_WILDCARD;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.util.concurrent.Futures.immediateFuture;
+import static io.airlift.concurrent.MoreFutures.toListenableFuture;
 import static io.trino.filesystem.TrinoFileSystem.checkStartingFrom;
 import static io.trino.filesystem.azure.AzureUtils.blobCustomerProvidedKey;
 import static io.trino.filesystem.azure.AzureUtils.encodedKey;
@@ -86,12 +100,16 @@ import static io.trino.filesystem.azure.AzureUtils.lakeCustomerProvidedKey;
 import static java.lang.Math.toIntExact;
 import static java.time.temporal.ChronoUnit.MILLIS;
 import static java.util.Objects.requireNonNull;
+import static java.util.Objects.requireNonNullElse;
 import static java.util.UUID.randomUUID;
 import static java.util.function.Predicate.not;
 
 public class AzureFileSystem
         implements TrinoFileSystem
 {
+    @VisibleForTesting
+    static final int DELETE_MAX_CONCURRENCY = 64;
+
     private final HttpClient httpClient;
     private final HttpPipelinePolicy concurrencyPolicy;
     private final ExecutorService uploadExecutor;
@@ -214,6 +232,69 @@ public class AzureFileSystem
         }
         catch (RuntimeException e) {
             throw handleAzureException(e, "deleting file", azureLocation);
+        }
+    }
+
+    @Override
+    public void deleteFiles(Collection<Location> locations)
+            throws IOException
+    {
+        if (locations.isEmpty()) {
+            return;
+        }
+        if (locations.size() == 1) {
+            deleteFile(locations.iterator().next());
+            return;
+        }
+
+        Map<ContainerKey, BlobContainerAsyncClient> containerClients = new HashMap<>();
+        List<DeleteTarget> targets = new ArrayList<>(locations.size());
+        for (Location location : locations) {
+            location.verifyValidFileLocation();
+            AzureLocation azureLocation = new AzureLocation(location);
+            String endpointUrl = blobEndpoint(azureLocation);
+            BlobContainerAsyncClient containerClient = containerClients.computeIfAbsent(
+                    new ContainerKey(endpointUrl, azureLocation.container()),
+                    _ -> createBlobContainerAsyncClient(azureLocation, Optional.empty()));
+            targets.add(new DeleteTarget(azureLocation, containerClient));
+        }
+
+        Executor deleteExecutor = Context.current().wrap(uploadExecutor);
+        ListenableFuture<List<Optional<DeleteFailure>>> deleteFuture = AsyncSemaphore.processAll(
+                targets,
+                target -> {
+                    try {
+                        return toListenableFuture(
+                                target.containerClient().getBlobAsyncClient(target.location().path())
+                                        .deleteIfExists()
+                                        .thenReturn(Optional.<DeleteFailure>empty())
+                                        .onErrorResume(RuntimeException.class, error -> Mono.just(Optional.of(new DeleteFailure(target.location(), deleteFailureMessage(error)))))
+                                        .toFuture());
+                    }
+                    catch (RuntimeException e) {
+                        return immediateFuture(Optional.of(new DeleteFailure(target.location(), deleteFailureMessage(e))));
+                    }
+                },
+                DELETE_MAX_CONCURRENCY,
+                deleteExecutor);
+
+        Map<String, String> failures = new LinkedHashMap<>();
+        try {
+            for (Optional<DeleteFailure> result : deleteFuture.get()) {
+                result.ifPresent(failure -> failures.put(failure.location().toString(), failure.message()));
+            }
+        }
+        catch (InterruptedException _) {
+            deleteFuture.cancel(true);
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException();
+        }
+        catch (ExecutionException e) {
+            throw new IOException("Failed to delete files", e.getCause());
+        }
+
+        if (!failures.isEmpty()) {
+            throw new IOException("Failed to delete one or more files: " + failures);
         }
     }
 
@@ -717,6 +798,16 @@ public class AzureFileSystem
     @VisibleForTesting
     BlobContainerClient createBlobContainerClient(AzureLocation location, Optional<EncryptionKey> key)
     {
+        return createBlobContainerClientBuilder(location, key).buildClient();
+    }
+
+    private BlobContainerAsyncClient createBlobContainerAsyncClient(AzureLocation location, Optional<EncryptionKey> key)
+    {
+        return createBlobContainerClientBuilder(location, key).buildAsyncClient();
+    }
+
+    private BlobContainerClientBuilder createBlobContainerClientBuilder(AzureLocation location, Optional<EncryptionKey> key)
+    {
         requireNonNull(location, "location is null");
 
         BlobContainerClientBuilder builder = new BlobContainerClientBuilder()
@@ -729,7 +820,7 @@ public class AzureFileSystem
 
         azureAuth.setAuth(location.account(), builder);
         location.container().ifPresent(builder::containerName);
-        return builder.buildClient();
+        return builder;
     }
 
     @VisibleForTesting
@@ -825,4 +916,21 @@ public class AzureFileSystem
                 })
                 .orElseGet(() -> "https://%s.blob.%s".formatted(location.account(), validatedEndpoint));
     }
+
+    private static String deleteFailureMessage(Throwable error)
+    {
+        if (error instanceof BlobStorageException blobStorageException) {
+            if (blobStorageException.getErrorCode() != null) {
+                return "%s (%s)".formatted(blobStorageException.getErrorCode(), blobStorageException.getStatusCode());
+            }
+            return "HTTP " + blobStorageException.getStatusCode();
+        }
+        return requireNonNullElse(error.getMessage(), error.getClass().getSimpleName());
+    }
+
+    private record ContainerKey(String blobEndpoint, Optional<String> container) {}
+
+    private record DeleteTarget(AzureLocation location, BlobContainerAsyncClient containerClient) {}
+
+    private record DeleteFailure(AzureLocation location, String message) {}
 }
