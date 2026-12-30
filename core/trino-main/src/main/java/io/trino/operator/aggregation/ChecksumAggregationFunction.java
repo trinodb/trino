@@ -63,13 +63,15 @@ public final class ChecksumAggregationFunction
             throws Throwable
     {
         state.setNull(false);
+        long term;
         if (block.isNull(position)) {
-            state.setValue(state.getValue() + PRIME64);
+            term = PRIME64;
         }
         else {
             long valueHash = (long) xxHash64Operator.invokeExact(block, position);
-            state.setValue(state.getValue() + valueHash * PRIME64);
+            term = valueHash * PRIME64;
         }
+        state.setValue(state.getValue() + term);
     }
 
     @CombineFunction
