@@ -28,17 +28,19 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.DoubleType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarbinaryType;
 import io.trino.spi.type.VarcharType;
-import io.trino.type.BlockTypeOperators;
 import it.unimi.dsi.fastutil.ints.IntArrayList;
 import org.junit.jupiter.api.Test;
 
@@ -72,9 +74,16 @@ import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RowType.anonymousRow;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_PICOS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static java.util.Objects.requireNonNull;
@@ -82,7 +91,14 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPositionsAppender
 {
-    private static final PositionsAppenderFactory POSITIONS_APPENDER_FACTORY = new PositionsAppenderFactory(new BlockTypeOperators());
+    private static final PositionsAppenderFactory POSITIONS_APPENDER_FACTORY = new PositionsAppenderFactory();
+    // values no wider than an id and rows are flattened rather than kept in a local dictionary
+    private static final Set<TestType> FLATTENED_TYPES = ImmutableSet.of(
+            TestType.BOOLEAN,
+            TestType.INTEGER,
+            TestType.SMALLINT,
+            TestType.TINYINT,
+            TestType.ROW_BIGINT_VARCHAR);
 
     @Test
     public void testMixedBlockTypes()
@@ -128,6 +144,7 @@ public class TestPositionsAppender
     @Test
     public void testRleSwitchToFlat()
     {
+        DictionarySealScratch scratch = new DictionarySealScratch();
         for (TestType type : TestType.values()) {
             List<BlockView> inputs = ImmutableList.of(
                     input(rleBlock(type, 3), 0, 1),
@@ -137,7 +154,25 @@ public class TestPositionsAppender
             List<BlockView> dictionaryInputs = ImmutableList.of(
                     input(rleBlock(type, 3), 0, 1),
                     input(dictionaryBlock(type, 2, 4, 0), 0, 1));
-            testAppend(type, dictionaryInputs);
+            if (FLATTENED_TYPES.contains(type)) {
+                testAppend(type, dictionaryInputs);
+            }
+            else {
+                // RLE followed by a sealable dictionary stays in a local dictionary when the runs save space
+                int[] twentyPositions = IntStream.range(0, 20).toArray();
+                List<BlockView> encodedInputs = ImmutableList.of(
+                        input(rleBlock(type, 20), twentyPositions),
+                        input(dictionaryBlock(type, 20, 2, 0), twentyPositions));
+                UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+                for (BlockView input : encodedInputs) {
+                    positionsAppender.append(input.positions(), 0, input.positions().length, input.block());
+                }
+                positionsAppender.finishLocalDictionary(scratch);
+                Block actual = positionsAppender.build();
+                assertThat(actual).as(type.name()).isInstanceOf(DictionaryBlock.class);
+                assertBlockEquals(type.getType(), actual, appendInputs(type.getType(), encodedInputs).build());
+                testAppendSingle(type, dictionaryInputs);
+            }
         }
     }
 
@@ -180,7 +215,166 @@ public class TestPositionsAppender
         List<BlockView> input = ImmutableList.of(
                 input(rleBlock(value1, 3), 0, 1),
                 input(rleBlock(value2, 3), 0, 1));
-        testAppend(type, input);
+        if (FLATTENED_TYPES.contains(type)) {
+            testAppend(type, input);
+            return;
+        }
+
+        // types that allow a local dictionary keep the two RLE entries plus 4 ids
+        long expectedEncodedSize = value1.getSizeInBytes() + value2.getSizeInBytes() + 4L * Integer.BYTES;
+        Block expected = appendInputs(type.getType(), input).build();
+        for (boolean range : List.of(false, true)) {
+            UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+            long initialRetainedSize = positionsAppender.getRetainedSizeInBytes();
+            for (BlockView view : input) {
+                if (range) {
+                    positionsAppender.appendRange(view.block(), 0, view.positions().length);
+                }
+                else {
+                    positionsAppender.append(view.positions(), 0, view.positions().length, view.block());
+                }
+            }
+            assertThat(positionsAppender.getSizeInBytes()).isEqualTo(expectedEncodedSize);
+            assertThat(positionsAppender.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(expectedEncodedSize);
+            Block actual = positionsAppender.build();
+            assertThat(actual).as(type.name()).isInstanceOf(DictionaryBlock.class);
+            assertBlockEquals(type.getType(), actual, expected);
+            assertThat(positionsAppender.getSizeInBytes()).isEqualTo(0);
+            assertThat(positionsAppender.getRetainedSizeInBytes()).isEqualTo(initialRetainedSize);
+        }
+        testAppendSingle(type, input);
+    }
+
+    @Test
+    public void testRleDoesNotMergeEqualValuesWithDifferentRepresentation()
+    {
+        // TIMESTAMP WITH TIME ZONE values representing the same instant in different zones must not merge
+        long epochMillis = 1_704_070_800_000L; // 2024-01-01 01:00:00 UTC / 02:00:00 Europe/Warsaw
+        ValueBlock utcBlock = createLongsBlock(packDateTimeWithZone(epochMillis, UTC_KEY));
+        ValueBlock warsawBlock = createLongsBlock(packDateTimeWithZone(epochMillis, getTimeZoneKey("Europe/Warsaw")));
+
+        UnnestingPositionsAppender tzAppender = POSITIONS_APPENDER_FACTORY.create(TIMESTAMP_TZ_MILLIS, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        tzAppender.appendRange(rleBlock(utcBlock, 10), 0, 10);
+        tzAppender.appendRange(rleBlock(warsawBlock, 10), 0, 10);
+        tzAppender.finishLocalDictionary(new DictionarySealScratch());
+        Block tzActual = tzAppender.build();
+        assertThat(tzActual).isInstanceOf(DictionaryBlock.class);
+        assertThat(TIMESTAMP_TZ_MILLIS.getObjectValue(tzActual, 0)).isEqualTo(TIMESTAMP_TZ_MILLIS.getObjectValue(utcBlock, 0));
+        assertThat(TIMESTAMP_TZ_MILLIS.getObjectValue(tzActual, 10)).isEqualTo(TIMESTAMP_TZ_MILLIS.getObjectValue(warsawBlock, 0));
+        assertThat(TIMESTAMP_TZ_MILLIS.getObjectValue(tzActual, 0)).isNotEqualTo(TIMESTAMP_TZ_MILLIS.getObjectValue(tzActual, 10));
+
+        // TIMESTAMP(12) WITH TIME ZONE uses Fixed12Block: values differing only in time zone or fractional picoseconds must not merge
+        BlockBuilder utcPicosBuilder = TIMESTAMP_TZ_PICOS.createBlockBuilder(null, 1);
+        TIMESTAMP_TZ_PICOS.writeObject(utcPicosBuilder, LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 123_456, UTC_KEY));
+        Block utcPicosBlock = utcPicosBuilder.build();
+
+        BlockBuilder warsawPicosBuilder = TIMESTAMP_TZ_PICOS.createBlockBuilder(null, 1);
+        TIMESTAMP_TZ_PICOS.writeObject(warsawPicosBuilder, LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 123_456, getTimeZoneKey("Europe/Warsaw")));
+        Block warsawPicosBlock = warsawPicosBuilder.build();
+
+        UnnestingPositionsAppender longTzAppender = POSITIONS_APPENDER_FACTORY.create(TIMESTAMP_TZ_PICOS, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        longTzAppender.appendRange(rleBlock(utcPicosBlock, 10), 0, 10);
+        longTzAppender.appendRange(rleBlock(warsawPicosBlock, 10), 0, 10);
+        longTzAppender.finishLocalDictionary(new DictionarySealScratch());
+        Block longTzActual = longTzAppender.build();
+        assertThat(longTzActual).isInstanceOf(DictionaryBlock.class);
+        assertThat(TIMESTAMP_TZ_PICOS.getObjectValue(longTzActual, 0)).isEqualTo(TIMESTAMP_TZ_PICOS.getObjectValue(utcPicosBlock, 0));
+        assertThat(TIMESTAMP_TZ_PICOS.getObjectValue(longTzActual, 10)).isEqualTo(TIMESTAMP_TZ_PICOS.getObjectValue(warsawPicosBlock, 0));
+        assertThat(TIMESTAMP_TZ_PICOS.getObjectValue(longTzActual, 0)).isNotEqualTo(TIMESTAMP_TZ_PICOS.getObjectValue(longTzActual, 10));
+
+        BlockBuilder otherPicosBuilder = TIMESTAMP_TZ_PICOS.createBlockBuilder(null, 1);
+        TIMESTAMP_TZ_PICOS.writeObject(otherPicosBuilder, LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, 123_457, UTC_KEY));
+        Block otherPicosBlock = otherPicosBuilder.build();
+
+        UnnestingPositionsAppender picosAppender = POSITIONS_APPENDER_FACTORY.create(TIMESTAMP_TZ_PICOS, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        picosAppender.appendRange(rleBlock(utcPicosBlock, 10), 0, 10);
+        picosAppender.appendRange(rleBlock(otherPicosBlock, 10), 0, 10);
+        picosAppender.finishLocalDictionary(new DictionarySealScratch());
+        Block picosActual = picosAppender.build();
+        assertThat(picosActual).isInstanceOf(DictionaryBlock.class);
+        assertThat(TIMESTAMP_TZ_PICOS.getObjectValue(picosActual, 0)).isEqualTo(TIMESTAMP_TZ_PICOS.getObjectValue(utcPicosBlock, 0));
+        assertThat(TIMESTAMP_TZ_PICOS.getObjectValue(picosActual, 10)).isEqualTo(TIMESTAMP_TZ_PICOS.getObjectValue(otherPicosBlock, 0));
+
+        // long DECIMAL uses Int128ArrayBlock: values differing only in the high word must not merge
+        DecimalType longDecimalType = createDecimalType(38, 0);
+        BlockBuilder high1Builder = longDecimalType.createBlockBuilder(null, 1);
+        longDecimalType.writeObject(high1Builder, Int128.valueOf(1, 42));
+        Block high1Block = high1Builder.build();
+
+        BlockBuilder high2Builder = longDecimalType.createBlockBuilder(null, 1);
+        longDecimalType.writeObject(high2Builder, Int128.valueOf(2, 42));
+        Block high2Block = high2Builder.build();
+
+        UnnestingPositionsAppender decimalAppender = POSITIONS_APPENDER_FACTORY.create(longDecimalType, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        decimalAppender.appendRange(rleBlock(high1Block, 10), 0, 10);
+        decimalAppender.appendRange(rleBlock(high2Block, 10), 0, 10);
+        decimalAppender.finishLocalDictionary(new DictionarySealScratch());
+        Block decimalActual = decimalAppender.build();
+        assertThat(decimalActual).isInstanceOf(DictionaryBlock.class);
+        assertThat(longDecimalType.getObjectValue(decimalActual, 0)).isEqualTo(longDecimalType.getObjectValue(high1Block, 0));
+        assertThat(longDecimalType.getObjectValue(decimalActual, 10)).isEqualTo(longDecimalType.getObjectValue(high2Block, 0));
+
+        // +0.0 and -0.0 compare IDENTICAL but have distinct IEEE 754 bit representations
+        ValueBlock positiveZero = createDoublesBlock(0.0);
+        ValueBlock negativeZero = createDoublesBlock(-0.0);
+
+        UnnestingPositionsAppender doubleAppender = POSITIONS_APPENDER_FACTORY.create(DOUBLE, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        doubleAppender.appendRange(rleBlock(positiveZero, 10), 0, 10);
+        doubleAppender.appendRange(rleBlock(negativeZero, 10), 0, 10);
+        doubleAppender.finishLocalDictionary(new DictionarySealScratch());
+        Block doubleActual = doubleAppender.build();
+        assertThat(doubleActual).isInstanceOf(DictionaryBlock.class);
+        assertThat(Double.doubleToRawLongBits((double) DOUBLE.getObjectValue(doubleActual, 0)))
+                .isEqualTo(Double.doubleToRawLongBits(0.0));
+        assertThat(Double.doubleToRawLongBits((double) DOUBLE.getObjectValue(doubleActual, 10)))
+                .isEqualTo(Double.doubleToRawLongBits(-0.0));
+    }
+
+    @Test
+    public void testRleMergesEqualValuesInSeparateBlocks()
+    {
+        // separate blocks with identical raw bits or slice bytes merge into one RLE run and reuse the last local dictionary entry
+        assertSeparateRleBlocksMerge(DATE, createIntsBlock(19723), createIntsBlock(19723));
+        assertSeparateRleBlocksMerge(BIGINT, createLongsBlock(42L), createLongsBlock(42L));
+        assertSeparateRleBlocksMerge(VARCHAR, createStringsBlock("same-value"), createStringsBlock("same-value"));
+        assertSeparateRleBlocksMerge(BooleanType.BOOLEAN, createBooleansBlock(true), createBooleansBlock(true));
+        assertSeparateRleBlocksMerge(TinyintType.TINYINT, createTinyintsBlock(7), createTinyintsBlock(7));
+        assertSeparateRleBlocksMerge(SmallintType.SMALLINT, createSmallintsBlock(7), createSmallintsBlock(7));
+        assertSeparateRleBlocksMerge(createTimestampType(9), createLongTimestampBlock(createTimestampType(9), new LongTimestamp(123, 456_000)), createLongTimestampBlock(createTimestampType(9), new LongTimestamp(123, 456_000)));
+        assertSeparateRleBlocksMerge(createDecimalType(Decimals.MAX_SHORT_PRECISION + 1), createLongDecimalsBlock("1234567890123456789"), createLongDecimalsBlock("1234567890123456789"));
+        assertSeparateRleBlocksMerge(
+                VARCHAR,
+                new VariableWidthBlock(1, EMPTY_SLICE, new int[] {0, 0}, Optional.of(new long[1])),
+                new VariableWidthBlock(1, EMPTY_SLICE, new int[] {0, 0}, Optional.of(new long[1])));
+
+        // local dictionary reuses the last entry when an equal value arrives in a separate block
+        UnnestingPositionsAppender appender = POSITIONS_APPENDER_FACTORY.create(VARCHAR, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        appender.appendRange(rleBlock(createStringsBlock("first".repeat(20)), 20), 0, 20);
+        appender.appendRange(rleBlock(createStringsBlock("second".repeat(20)), 20), 0, 20);
+        appender.appendRange(rleBlock(createStringsBlock("second".repeat(20)), 20), 0, 20);
+        appender.finishLocalDictionary(new DictionarySealScratch());
+        Block actual = appender.build();
+        assertThat(actual).isInstanceOf(DictionaryBlock.class);
+        assertThat(((DictionaryBlock) actual).getDictionary().getPositionCount()).isEqualTo(2);
+
+        // non-null complex types stay reference-only and do not merge separate blocks
+        UnnestingPositionsAppender arrayAppender = POSITIONS_APPENDER_FACTORY.create(TestType.ARRAY_BIGINT.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        arrayAppender.appendRange(rleBlock(createArrayBigintBlock(ImmutableList.of(ImmutableList.of(1L))), 10), 0, 10);
+        arrayAppender.appendRange(rleBlock(createArrayBigintBlock(ImmutableList.of(ImmutableList.of(1L))), 10), 0, 10);
+        arrayAppender.finishLocalDictionary(new DictionarySealScratch());
+        assertThat(arrayAppender.build()).isInstanceOf(DictionaryBlock.class);
+    }
+
+    private static void assertSeparateRleBlocksMerge(Type type, Block firstValue, Block secondValue)
+    {
+        assertThat(firstValue).isNotSameAs(secondValue);
+        UnnestingPositionsAppender appender = POSITIONS_APPENDER_FACTORY.create(type, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+        appender.appendRange(rleBlock(firstValue, 10), 0, 10);
+        appender.appendRange(rleBlock(secondValue, 5), 0, 5);
+        Block actual = appender.build();
+        assertThat(actual).isInstanceOf(RunLengthEncodedBlock.class);
+        assertThat(actual.getPositionCount()).isEqualTo(15);
+        assertBlockEquals(type, actual, RunLengthEncodedBlock.create(firstValue, 15));
     }
 
     @Test
@@ -221,7 +415,7 @@ public class TestPositionsAppender
     }
 
     @Test
-    public void testRleAppendedWithSinglePositionDoesNotProduceRle()
+    public void testSinglePositionOfSameRleProducesRle()
     {
         for (TestType type : TestType.values()) {
             UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
@@ -233,9 +427,15 @@ public class TestPositionsAppender
 
             Block actual = positionsAppender.build();
             assertThat(actual.getPositionCount()).isEqualTo(6);
-            assertThat(actual instanceof RunLengthEncodedBlock)
-                    .describedAs(actual.getClass().getSimpleName())
-                    .isFalse();
+            assertThat(actual).isInstanceOf(RunLengthEncodedBlock.class);
+            assertBlockEquals(type.getType(), actual, RunLengthEncodedBlock.create(value, 6));
+
+            // starting from an empty appender with single-position appends goes direct rather than starting an RLE run
+            positionsAppender.append(0, rleBlock(value, 2));
+            positionsAppender.append(1, rleBlock(value, 2));
+            Block direct = positionsAppender.build();
+            assertThat(direct.getPositionCount()).isEqualTo(2);
+            assertThat(direct).isInstanceOf(ValueBlock.class);
         }
     }
 
@@ -286,7 +486,7 @@ public class TestPositionsAppender
     public void testRetainedSizeWithoutDictionary()
     {
         TypedPositionsAppender delegate = new TypedPositionsAppender(BIGINT, 10);
-        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, Optional.of(new BlockTypeOperators().getIdenticalOperator(BIGINT)), true);
+        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, true, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         int instanceSize = instanceSize(UnnestingPositionsAppender.class);
         assertThat(appender.getRetainedSizeInBytes()).isEqualTo(instanceSize + delegate.getRetainedSizeInBytes());
 
@@ -302,7 +502,7 @@ public class TestPositionsAppender
     public void testReleaseDictionaryIdsOnResetAndFlatten()
     {
         TypedPositionsAppender delegate = new TypedPositionsAppender(BIGINT, 10);
-        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, Optional.empty(), true);
+        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, true, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         long emptySize = appender.getRetainedSizeInBytes();
         Block source = dictionaryBlock(createLongsBlock(11, 22), new int[] {1, 0, 1});
         appender.appendRange(source, 0, 3);
@@ -321,7 +521,7 @@ public class TestPositionsAppender
     @Test
     public void testKeepDictionaryIdsCapacityAfterReset()
     {
-        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(new TypedPositionsAppender(BIGINT, 10), Optional.empty(), true);
+        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(new TypedPositionsAppender(BIGINT, 10), true, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         long emptySize = appender.getRetainedSizeInBytes();
         Block source = dictionaryBlock(createLongsBlock(11, 22), new int[2000]);
         appender.appendRange(source, 0, source.getPositionCount());
@@ -367,8 +567,6 @@ public class TestPositionsAppender
     @Test
     public void testLocalDictionary()
     {
-        // values no wider than an id and rows are flattened rather than sealed
-        Set<TestType> flattenedTypes = ImmutableSet.of(TestType.BOOLEAN, TestType.INTEGER, TestType.SMALLINT, TestType.TINYINT, TestType.ROW_BIGINT_VARCHAR);
         DictionarySealScratch scratch = new DictionarySealScratch();
         int[] allPositions = IntStream.range(0, 100).toArray();
         for (TestType type : TestType.values()) {
@@ -382,9 +580,9 @@ public class TestPositionsAppender
 
             List<BlockView> inputs = ImmutableList.of(firstNullRun, secondNullRun, mixedRun);
             appendSealingStaleDictionaries(positionsAppender, inputs, scratch);
-            positionsAppender.finishLocalDictionary(scratch, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+            positionsAppender.finishLocalDictionary(scratch);
             Block actual = positionsAppender.build();
-            if (flattenedTypes.contains(type)) {
+            if (FLATTENED_TYPES.contains(type)) {
                 assertThat(actual).as(type.name()).isInstanceOf(ValueBlock.class);
             }
             else {
@@ -399,11 +597,56 @@ public class TestPositionsAppender
         }
     }
 
+    @Test
+    public void testRleLocalDictionary()
+    {
+        DictionarySealScratch scratch = new DictionarySealScratch();
+        int[] allPositions = IntStream.range(0, 100).toArray();
+        for (TestType type : TestType.values()) {
+            Block firstRun = nullRleBlock(type, 100);
+            Block secondValue = notNullBlock(type, 1);
+            Block secondRun = rleBlock(secondValue, 100);
+            // shares secondValue to cover consecutive entry reuse in the local dictionary
+            Block repeatedSecondRun = rleBlock(secondValue, 100);
+            List<BlockView> inputs = ImmutableList.of(
+                    input(firstRun, allPositions),
+                    input(secondRun, allPositions),
+                    input(repeatedSecondRun, allPositions));
+
+            UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+            for (BlockView input : inputs) {
+                positionsAppender.append(input.positions(), 0, input.positions().length, input.block());
+            }
+            positionsAppender.finishLocalDictionary(scratch);
+            Block actual = positionsAppender.build();
+            if (FLATTENED_TYPES.contains(type)) {
+                assertThat(actual).as(type.name()).isInstanceOf(ValueBlock.class);
+                if (actual instanceof RowBlock rowBlock) {
+                    for (Block fieldBlock : rowBlock.getFieldBlocks()) {
+                        assertThat(fieldBlock).isInstanceOf(ValueBlock.class);
+                    }
+                }
+            }
+            else {
+                assertThat(actual).as(type.name()).isInstanceOf(DictionaryBlock.class);
+                assertThat(((DictionaryBlock) actual).getDictionary().getPositionCount()).as(type.name()).isEqualTo(2);
+            }
+            assertBlockEquals(type.getType(), actual, appendInputs(type.getType(), inputs).build());
+
+            // a flat block flattens RLE runs held in a local dictionary
+            List<BlockView> flattenedInputs = ImmutableList.of(
+                    input(nullRleBlock(type, 4), 0, 1, 2),
+                    input(rleBlock(type, 4), 0, 1),
+                    input(notNullBlock(type, 2), 0, 1));
+            testAppend(type, flattenedInputs);
+        }
+    }
+
     private static void appendSealingStaleDictionaries(UnnestingPositionsAppender positionsAppender, List<BlockView> inputs, DictionarySealScratch scratch)
     {
         for (int i = 0; i < inputs.size(); i++) {
             BlockView input = inputs.get(i);
-            positionsAppender.sealStaleDictionaries(input.block(), scratch, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+            positionsAppender.sealStaleDictionaries(input.block(), scratch);
             int[] positions = input.positions();
             int offset = 0;
             if (i > 0) {

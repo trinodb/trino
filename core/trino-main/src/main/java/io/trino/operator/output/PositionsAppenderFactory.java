@@ -19,36 +19,27 @@ import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
-import io.trino.type.BlockTypeOperators;
-import io.trino.type.BlockTypeOperators.BlockPositionIsIdentical;
-
-import java.util.Optional;
 
 import static io.trino.operator.output.PositionsAppenderUtil.MAX_ARRAY_SIZE;
 import static java.lang.Math.min;
-import static java.util.Objects.requireNonNull;
 
 public class PositionsAppenderFactory
 {
-    private final BlockTypeOperators blockTypeOperators;
     private static final int EXPECTED_VARIABLE_WIDTH_BYTES_PER_ENTRY = 32;
-
-    public PositionsAppenderFactory(BlockTypeOperators blockTypeOperators)
-    {
-        this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
-    }
 
     public UnnestingPositionsAppender create(Type type, int expectedPositions, long maxPageSizeInBytes)
     {
-        Optional<BlockPositionIsIdentical> distinctFromOperator = Optional.empty();
-        if (type.isComparable()) {
-            distinctFromOperator = Optional.of(blockTypeOperators.getIdenticalOperator(type));
-        }
+        return create(type, expectedPositions, maxPageSizeInBytes, true);
+    }
+
+    UnnestingPositionsAppender create(Type type, int expectedPositions, long maxPageSizeInBytes, boolean allowLocalDictionary)
+    {
         // a local dictionary id takes 4 bytes, so it cannot shrink values that take no more; a dictionary of rows is flattened
         // rather than sealed, and row field appenders only ever flatten
-        boolean allowLocalDictionary = type.getValueBlockType() != RowBlock.class &&
+        boolean useLocalDictionary = allowLocalDictionary &&
+                type.getValueBlockType() != RowBlock.class &&
                 !(type instanceof FixedWidthType fixedWidthType && fixedWidthType.getFixedSize() <= Integer.BYTES);
-        return new UnnestingPositionsAppender(createPrimitiveAppender(type, expectedPositions, maxPageSizeInBytes), distinctFromOperator, allowLocalDictionary);
+        return new UnnestingPositionsAppender(createPrimitiveAppender(type, expectedPositions, maxPageSizeInBytes), useLocalDictionary, maxPageSizeInBytes);
     }
 
     private PositionsAppender createPrimitiveAppender(Type type, int expectedPositions, long maxPageSizeInBytes)

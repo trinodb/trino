@@ -542,7 +542,7 @@ public class LocalExecutionPlanner
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
-        this.positionsAppenderFactory = new PositionsAppenderFactory(blockTypeOperators);
+        this.positionsAppenderFactory = new PositionsAppenderFactory();
         this.version = requireNonNull(version, "version is null");
         this.specializeAggregationLoops = compilerConfig.isSpecializeAggregationLoops();
     }

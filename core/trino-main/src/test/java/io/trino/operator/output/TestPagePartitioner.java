@@ -79,7 +79,6 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
 import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import io.trino.testing.TestingTaskContext;
 import io.trino.testing.services.junit.SequentialMethods;
-import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -753,6 +752,60 @@ public class TestPagePartitioner
             assertThat(enqueued).hasSize(1);
             assertThat(PAGE_DESERIALIZER.deserialize(enqueued.getFirst()).getPositionCount()).isEqualTo(13);
             assertThat((long) enqueued.getFirst().length()).isLessThan(2 * dictionary.getSizeInBytes());
+        }
+    }
+
+    @Test
+    public void testRowWiseAppendKeepsRleLocalDictionary()
+    {
+        TestOutputBuffer outputBuffer = new TestOutputBuffer();
+        // with 2 partitions, the first two 1,000-row RLE pages accumulate ~2 MB of direct bytes per partition (above
+        // maxPageSizeInBytes if flattened, below maxDirectPageSizeInBytes while encoded), and the trailing 2-row RLE
+        // and dictionary pages take the row-wise path; wide values must stay encoded instead of expanding past the limit
+        PagePartitioner pagePartitioner = pagePartitioner(outputBuffer, BIGINT, VARCHAR).build();
+        OperatorContext operatorContext = operatorContext();
+
+        String first = "a".repeat(2_000);
+        String second = "b".repeat(2_000);
+        String third = "c".repeat(2_000);
+        String fourth = "d".repeat(2_000);
+        String fifth = "e".repeat(2_000);
+        pagePartitioner.partitionPage(new Page(createLongSequenceBlock(0, 1000), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(first), 1000)), operatorContext);
+        pagePartitioner.partitionPage(new Page(createLongSequenceBlock(0, 1000), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(second), 1000)), operatorContext);
+        pagePartitioner.partitionPage(new Page(createLongSequenceBlock(0, 2), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(third), 2)), operatorContext);
+        Block smallDictionary = DictionaryBlock.create(2, createStringsBlock(fourth, fifth), new int[] {0, 1});
+        pagePartitioner.partitionPage(new Page(createLongSequenceBlock(0, 2), smallDictionary), operatorContext);
+        assertThat(outputBuffer.getEnqueued()).isEmpty();
+
+        pagePartitioner.close();
+        for (int partition = 0; partition < PARTITION_COUNT; partition++) {
+            List<Slice> enqueued = outputBuffer.getEnqueued(partition);
+            assertThat(enqueued).hasSize(1);
+            Page page = PAGE_DESERIALIZER.deserialize(enqueued.getFirst());
+            assertThat(page.getPositionCount()).isEqualTo(1002);
+            assertThat((long) enqueued.getFirst().length()).isLessThan(100_000);
+            assertThat(VARCHAR.getSlice(page.getBlock(1), 0).toStringUtf8()).isEqualTo(first);
+            assertThat(VARCHAR.getSlice(page.getBlock(1), 500).toStringUtf8()).isEqualTo(second);
+            assertThat(VARCHAR.getSlice(page.getBlock(1), 1000).toStringUtf8()).isEqualTo(third);
+            assertThat(VARCHAR.getSlice(page.getBlock(1), 1001).toStringUtf8()).isEqualTo(partition == 0 ? fourth : fifth);
+        }
+
+        // a small row-wise dictionary page directly after a single RLE page also opens a dictionary run from RLE state
+        outputBuffer.clear();
+        PagePartitioner rleToDictionaryPartitioner = pagePartitioner(outputBuffer, BIGINT, VARCHAR).build();
+        rleToDictionaryPartitioner.partitionPage(new Page(createLongSequenceBlock(0, 1000), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(first), 1000)), operatorContext);
+        rleToDictionaryPartitioner.partitionPage(new Page(createLongSequenceBlock(0, 2), smallDictionary), operatorContext);
+        assertThat(outputBuffer.getEnqueued()).isEmpty();
+
+        rleToDictionaryPartitioner.close();
+        for (int partition = 0; partition < PARTITION_COUNT; partition++) {
+            List<Slice> enqueued = outputBuffer.getEnqueued(partition);
+            assertThat(enqueued).hasSize(1);
+            Page page = PAGE_DESERIALIZER.deserialize(enqueued.getFirst());
+            assertThat(page.getPositionCount()).isEqualTo(501);
+            assertThat((long) enqueued.getFirst().length()).isLessThan(100_000);
+            assertThat(VARCHAR.getSlice(page.getBlock(1), 0).toStringUtf8()).isEqualTo(first);
+            assertThat(VARCHAR.getSlice(page.getBlock(1), 500).toStringUtf8()).isEqualTo(partition == 0 ? fourth : fifth);
         }
     }
 
@@ -1975,7 +2028,7 @@ public class TestPagePartitioner
 
     public static class PagePartitionerBuilder
     {
-        public static final PositionsAppenderFactory POSITIONS_APPENDER_FACTORY = new PositionsAppenderFactory(new BlockTypeOperators());
+        public static final PositionsAppenderFactory POSITIONS_APPENDER_FACTORY = new PositionsAppenderFactory();
         private final OutputBuffer outputBuffer;
         private final DriverContextBuilder driverContextBuilder;
 

@@ -66,7 +66,7 @@ public final class RowPositionsAppender
     {
         UnnestingPositionsAppender[] fields = new UnnestingPositionsAppender[type.getFields().size()];
         for (int i = 0; i < fields.length; i++) {
-            fields[i] = positionsAppenderFactory.create(type.getFields().get(i).getType(), expectedPositions, maxPageSizeInBytes);
+            fields[i] = positionsAppenderFactory.create(type.getFields().get(i).getType(), expectedPositions, maxPageSizeInBytes, false);
         }
         return new RowPositionsAppender(type, fields, expectedPositions);
     }
@@ -279,6 +279,20 @@ public final class RowPositionsAppender
 
         sizeInBytes = size;
         return sizeInBytes;
+    }
+
+    /**
+     * True when appending positions from {@code source} flattens an encoded field block into flat rows.
+     */
+    boolean flattensEncodedInput(RowBlock source)
+    {
+        Block[] rawFieldBlocks = source.getRawFieldBlocks();
+        for (int i = 0; i < fieldAppenders.length; i++) {
+            if (fieldAppenders[i].flattensEncodedInput(rawFieldBlocks[i])) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

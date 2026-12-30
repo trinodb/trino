@@ -45,7 +45,6 @@ import io.trino.sql.planner.PartitioningScheme;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanNodeId;
-import io.trino.type.BlockTypeOperators;
 import io.trino.util.Ciphers;
 
 import java.util.List;
@@ -87,10 +86,10 @@ public final class TaskOutputEndpoints
     private final PositionsAppenderFactory positionsAppenderFactory;
     private final DataSize maxPartitioningBufferSize;
 
-    public TaskOutputEndpoints(PartitionFunctionProvider partitionFunctionProvider, BlockTypeOperators blockTypeOperators, TaskManagerConfig taskManagerConfig)
+    public TaskOutputEndpoints(PartitionFunctionProvider partitionFunctionProvider, TaskManagerConfig taskManagerConfig)
     {
         this.partitionFunctionProvider = requireNonNull(partitionFunctionProvider, "partitionFunctionProvider is null");
-        this.positionsAppenderFactory = new PositionsAppenderFactory(blockTypeOperators);
+        this.positionsAppenderFactory = new PositionsAppenderFactory();
         this.maxPartitioningBufferSize = taskManagerConfig.getMaxPagePartitioningBufferSize();
     }
 

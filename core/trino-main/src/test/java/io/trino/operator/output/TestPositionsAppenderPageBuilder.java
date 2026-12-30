@@ -24,7 +24,6 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
-import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -49,7 +48,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestPositionsAppenderPageBuilder
 {
-    private static final PositionsAppenderFactory POSITIONS_APPENDER_FACTORY = new PositionsAppenderFactory(new BlockTypeOperators());
+    private static final PositionsAppenderFactory POSITIONS_APPENDER_FACTORY = new PositionsAppenderFactory();
 
     @Test
     public void testFullOnPositionCountLimit()
@@ -60,7 +59,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
 
         RunLengthEncodedBlock rleBlock = (RunLengthEncodedBlock) RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("test"), 10);
         Page inputPage = new Page(rleBlock);
@@ -100,7 +99,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
 
         PositionsAppenderSizeAccumulator sizeAccumulator = pageBuilder.computeAppenderSizes();
         assertThat(sizeAccumulator.getSizeInBytes()).isEqualTo(0L);
@@ -153,7 +152,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
 
         BlockBuilder dictionaryBuilder = VARCHAR.createBlockBuilder(null, 2);
         VARCHAR.writeString(dictionaryBuilder, "first");
@@ -197,7 +196,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
 
         int[] ids = new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1};
         Page inputPage = new Page(DictionaryBlock.create(10, createVarcharDictionary(), ids));
@@ -229,7 +228,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR, VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
         DictionarySealScratch scratch = new DictionarySealScratch();
 
         // each page has a new dictionary in the first channel, whose 10 rows reference 2 of its 3 entries and flatten to
@@ -267,7 +266,7 @@ public class TestPositionsAppenderPageBuilder
     @Test
     public void testFlushSealedRowsThatFillPageOnceFlattened()
     {
-        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(1000, 8000, List.of(VARCHAR), new PositionsAppenderFactory(new BlockTypeOperators()));
+        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(1000, 8000, List.of(VARCHAR), POSITIONS_APPENDER_FACTORY);
         DictionarySealScratch scratch = new DictionarySealScratch();
         List<Page> pages = new ArrayList<>();
         // the 10 rows of each run flatten to 105 bytes, so 9 sealed runs and the open one fill the page once flattened
@@ -281,6 +280,163 @@ public class TestPositionsAppenderPageBuilder
         assertBlockEquals(VARCHAR, pages.getFirst().getBlock(0), createStringsBlock(IntStream.range(0, 100).mapToObj(position -> position % 2 == 0 ? "first" : "second").toList()));
     }
 
+    @Test
+    public void testKeepRleRunsInLocalDictionary()
+    {
+        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                10_000,
+                80_000,
+                List.of(VARCHAR),
+                POSITIONS_APPENDER_FACTORY);
+        DictionarySealScratch scratch = new DictionarySealScratch();
+        List<Page> pages = new ArrayList<>();
+
+        String first = "a".repeat(200);
+        String second = "b".repeat(200);
+        String third = "c".repeat(200);
+        ValueBlock secondValue = createStringsBlock(second);
+        ValueBlock thirdValue = createStringsBlock(third);
+
+        // first, second, second, third, third verifies that rleValue updates on each new entry and reuses the last entry
+        // even when equal values arrive in separate blocks
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(first), 20)), scratch, pages);
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(secondValue, 20)), scratch, pages);
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(createStringsBlock(second), 20)), scratch, pages);
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(thirdValue, 20)), scratch, pages);
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(createStringsBlock(third), 20)), scratch, pages);
+        assertThat(pages).isEmpty();
+
+        // 3 entries of 205 bytes + 100 ids of 4 bytes = 1,015 bytes vs 20,500 bytes flattened
+        PositionsAppenderSizeAccumulator sizes = pageBuilder.computeAppenderSizes();
+        assertThat(sizes.getSizeInBytes()).isEqualTo(3 * 205L + 100 * Integer.BYTES);
+        assertThat(sizes.getDirectSizeInBytes()).isEqualTo(100 * 205L);
+
+        // a fully sealed local dictionary holds no open input dictionary and stays buffered across release
+        assertThat(pageBuilder.flushOrFlattenBeforeRelease(scratch)).isEmpty();
+
+        Block built = pageBuilder.build(scratch).getBlock(0);
+        assertThat(built).isInstanceOf(DictionaryBlock.class);
+        DictionaryBlock dictionaryBlock = (DictionaryBlock) built;
+        assertThat(dictionaryBlock.getDictionary().getPositionCount()).isEqualTo(3);
+
+        ImmutableList.Builder<String> expected = ImmutableList.builder();
+        IntStream.range(0, 20).forEach(_ -> expected.add(first));
+        IntStream.range(0, 40).forEach(_ -> expected.add(second));
+        IntStream.range(0, 40).forEach(_ -> expected.add(third));
+        assertBlockEquals(VARCHAR, dictionaryBlock, createStringsBlock(expected.build()));
+    }
+
+    @Test
+    public void testRleFollowedByDictionary()
+    {
+        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                10_000,
+                80_000,
+                List.of(VARCHAR),
+                POSITIONS_APPENDER_FACTORY);
+        DictionarySealScratch scratch = new DictionarySealScratch();
+        List<Page> pages = new ArrayList<>();
+
+        String first = "a".repeat(100);
+        String second = "b".repeat(100);
+        String third = "c".repeat(100);
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(first), 20)), scratch, pages);
+        Block dictionaryBlock = DictionaryBlock.create(20, createStringsBlock(second, third), IntStream.range(0, 20).map(i -> i % 2).toArray());
+        assertThat(dictionaryBlock).isInstanceOf(DictionaryBlock.class);
+        appendAsPartitioner(pageBuilder, new Page(dictionaryBlock), scratch, pages);
+        assertThat(pages).isEmpty();
+
+        Block result = pageBuilder.build(scratch).getBlock(0);
+        assertThat(result).isInstanceOf(DictionaryBlock.class);
+        assertThat(((DictionaryBlock) result).getDictionary().getPositionCount()).isEqualTo(3);
+
+        ImmutableList.Builder<String> expected = ImmutableList.builder();
+        IntStream.range(0, 20).forEach(_ -> expected.add(first));
+        IntStream.range(0, 20).mapToObj(i -> i % 2 == 0 ? second : third).forEach(expected::add);
+        assertBlockEquals(VARCHAR, result, createStringsBlock(expected.build()));
+    }
+
+    @ParameterizedTest
+    @CsvSource({
+            "100000, 255, true, true",
+            "100000, 256, true, false",
+            "100000, 255, false, false",
+            "16000, 100, true, false",
+    })
+    public void testRleLocalDictionaryFallback(int maxPageBytes, int uniqueRunCount, boolean appendRepeatedRun, boolean encoded)
+    {
+        // distinct 1-row runs of 40-byte strings cost 49 bytes/row as local dictionary vs 45 bytes/row flat, so fallback
+        // triggers once buffered rows reach 256 or the local dictionary's encoded size reaches a quarter of maxPageBytes;
+        // without a later repeated run, finishing the page also flattens the local dictionary
+        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                maxPageBytes,
+                maxPageBytes * 8L,
+                List.of(VARCHAR),
+                POSITIONS_APPENDER_FACTORY);
+        DictionarySealScratch scratch = new DictionarySealScratch();
+        List<Page> pages = new ArrayList<>();
+        ImmutableList.Builder<String> expected = ImmutableList.builder();
+        int[] firstPosition = {0};
+        for (int i = 0; i < uniqueRunCount; i++) {
+            String value = "%040d".formatted(i);
+            Page page = new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(value), 2));
+            pageBuilder.flushOrSealStaleDictionaries(page, scratch).ifPresent(pages::add);
+            pageBuilder.appendToOutputPartition(page, firstPosition, 0, 1);
+            expected.add(value);
+        }
+        if (appendRepeatedRun) {
+            String repeated = "r".repeat(40);
+            appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(repeated), 200)), scratch, pages);
+            IntStream.range(0, 200).forEach(_ -> expected.add(repeated));
+        }
+
+        assertThat(pages).isEmpty();
+        Block result = pageBuilder.build(scratch).getBlock(0);
+        assertThat(result).isInstanceOf(encoded ? DictionaryBlock.class : ValueBlock.class);
+        assertBlockEquals(VARCHAR, result, createStringsBlock(expected.build()));
+    }
+
+    @Test
+    public void testMixedDictionaryAndRleRunsInLocalDictionary()
+    {
+        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
+                10_000,
+                80_000,
+                List.of(VARCHAR),
+                POSITIONS_APPENDER_FACTORY);
+        DictionarySealScratch scratch = new DictionarySealScratch();
+        List<Page> pages = new ArrayList<>();
+
+        String first = "a".repeat(100);
+        String second = "b".repeat(100);
+        String third = "c".repeat(100);
+        String fourth = "d".repeat(100);
+
+        // open dictionary run -> sealed on RLE -> RLE run -> reopened dictionary run -> repeat earlier RLE block (must not
+        // reuse the dictionary run's entry because startDictionary cleared rleValue)
+        Block firstDictionary = createStringsBlock(first, second);
+        appendAsPartitioner(pageBuilder, new Page(DictionaryBlock.create(10, firstDictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1})), scratch, pages);
+        ValueBlock thirdValue = createStringsBlock(third);
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(thirdValue, 10)), scratch, pages);
+        assertThat(pageBuilder.retainsDictionary(firstDictionary)).isFalse();
+        Block fourthBlock = DictionaryBlock.create(10, createStringsBlock(fourth, "unused"), new int[10]);
+        assertThat(fourthBlock).isInstanceOf(DictionaryBlock.class);
+        appendAsPartitioner(pageBuilder, new Page(fourthBlock), scratch, pages);
+        appendAsPartitioner(pageBuilder, new Page(RunLengthEncodedBlock.create(thirdValue, 10)), scratch, pages);
+
+        assertThat(pages).isEmpty();
+        Block result = pageBuilder.build(scratch).getBlock(0);
+        assertThat(result).isInstanceOf(DictionaryBlock.class);
+        assertThat(((DictionaryBlock) result).getDictionary().getPositionCount()).isEqualTo(5);
+
+        ImmutableList.Builder<String> expected = ImmutableList.builder();
+        IntStream.range(0, 10).mapToObj(i -> i % 2 == 0 ? first : second).forEach(expected::add);
+        IntStream.range(0, 10).forEach(_ -> expected.add(third));
+        IntStream.range(0, 10).forEach(_ -> expected.add(fourth));
+        IntStream.range(0, 10).forEach(_ -> expected.add(third));
+        assertBlockEquals(VARCHAR, result, createStringsBlock(expected.build()));
+    }
+
     @ParameterizedTest
     @CsvSource({"100000, 3, 4, false", "100000, 3, 3, false", "16000, 1, 2, false", "100000, 1, 4, true"})
     public void testLocalDictionaryFallback(int maxPageBytes, int uniquePageCount, int pageCount, boolean encoded)
@@ -290,7 +446,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
         DictionarySealScratch scratch = new DictionarySealScratch();
 
         // each row of the unique pages references its own 40 byte entry, so the local dictionary is larger than the flat rows,
@@ -332,7 +488,7 @@ public class TestPositionsAppenderPageBuilder
                     maxPageBytes,
                     maxDirectSize,
                     List.of(VARCHAR),
-                    new PositionsAppenderFactory(new BlockTypeOperators()));
+                    POSITIONS_APPENDER_FACTORY);
             DictionarySealScratch scratch = new DictionarySealScratch();
             List<Page> pages = new ArrayList<>();
             appendAsPartitioner(pageBuilder, smallDictionaryPage, scratch, pages);
@@ -363,7 +519,7 @@ public class TestPositionsAppenderPageBuilder
     @Test
     public void testFlattenFirstRunOfDictionaryTooLargeToSeal()
     {
-        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(100_000, 800_000, List.of(VARCHAR), new PositionsAppenderFactory(new BlockTypeOperators()));
+        PositionsAppenderPageBuilder pageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(100_000, 800_000, List.of(VARCHAR), POSITIONS_APPENDER_FACTORY);
         DictionarySealScratch scratch = new DictionarySealScratch();
         List<Page> pages = new ArrayList<>();
         Block largeDictionary = createStringsBlock(IntStream.range(0, 65_537).mapToObj("%040d"::formatted).toList());
@@ -388,7 +544,7 @@ public class TestPositionsAppenderPageBuilder
                     100_000,
                     800_000,
                     List.of(BIGINT),
-                    new PositionsAppenderFactory(new BlockTypeOperators()));
+                    POSITIONS_APPENDER_FACTORY);
             DictionarySealScratch scratch = new DictionarySealScratch();
             List<Page> pages = new ArrayList<>();
             appendAsPartitioner(pageBuilder, firstPage, scratch, pages);
@@ -427,7 +583,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
 
         // the average entry estimates the 4 buffered ids at 510 bytes, but each references the 250 byte entry
         // (245 bytes plus 5 bytes of offset and null flag), so together they reach exactly the 1000 byte page
@@ -446,7 +602,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
         int[] smallEntryIds = new int[8];
         pageBuilder.appendToOutputPartition(new Page(DictionaryBlock.create(8, dictionary, smallEntryIds)), new int[] {0, 1, 2, 3, 4, 5, 6, 7}, 0, 8);
         assertThat(pageBuilder.isFull()).isFalse();
@@ -475,7 +631,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
 
         BlockBuilder dictionaryBuilder = VARCHAR.createBlockBuilder(null, 2);
         VARCHAR.writeString(dictionaryBuilder, "first");
@@ -508,7 +664,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(RowType.anonymous(List.of(VARCHAR))),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
         rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
         assertThat(rowPageBuilder.isFull()).isFalse();
 
@@ -516,22 +672,26 @@ public class TestPositionsAppenderPageBuilder
         assertThat(flushedField).isInstanceOf(DictionaryBlock.class);
         assertBlockEquals(VARCHAR, flushedField, dictionaryBlock);
 
-        // the runs of two dictionaries are sealed into a local dictionary of 122 bytes, less than the 210 bytes of flat rows, so
-        // it is flushed with its encoding preserved
+        // the runs of two dictionaries are sealed into a local dictionary of 122 bytes, less than the 210 bytes of flat rows,
+        // and hold no references to input pages, so release keeps them buffered without flushing
         PositionsAppenderPageBuilder localDictionaryPageBuilder = PositionsAppenderPageBuilder.withMaxPageSize(
                 1000,
                 8000,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
         DictionarySealScratch scratch = new DictionarySealScratch();
         List<Page> pages = new ArrayList<>();
+        Block secondDictionary = createVarcharDictionary();
         appendAsPartitioner(localDictionaryPageBuilder, inputPage, scratch, pages);
-        appendAsPartitioner(localDictionaryPageBuilder, new Page(DictionaryBlock.create(10, createVarcharDictionary(), new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1})), scratch, pages);
+        appendAsPartitioner(localDictionaryPageBuilder, new Page(DictionaryBlock.create(10, secondDictionary, new int[] {0, 1, 0, 1, 0, 1, 0, 1, 0, 1})), scratch, pages);
         assertThat(pages).isEmpty();
 
-        Block flushedLocalDictionary = localDictionaryPageBuilder.flushOrFlattenBeforeRelease(scratch).orElseThrow().getBlock(0);
-        assertThat(flushedLocalDictionary).isInstanceOf(DictionaryBlock.class);
-        assertBlockEquals(VARCHAR, flushedLocalDictionary, createStringsBlock(IntStream.range(0, 20).mapToObj(position -> position % 2 == 0 ? "first" : "second").toList()));
+        assertThat(localDictionaryPageBuilder.flushOrFlattenBeforeRelease(scratch)).isEmpty();
+        assertThat(localDictionaryPageBuilder.retainsDictionary(valueBlock)).isFalse();
+        assertThat(localDictionaryPageBuilder.retainsDictionary(secondDictionary)).isFalse();
+        Block builtLocalDictionary = localDictionaryPageBuilder.build(scratch).getBlock(0);
+        assertThat(builtLocalDictionary).isInstanceOf(DictionaryBlock.class);
+        assertBlockEquals(VARCHAR, builtLocalDictionary, createStringsBlock(IntStream.range(0, 20).mapToObj(position -> position % 2 == 0 ? "first" : "second").toList()));
     }
 
     @Test
@@ -549,7 +709,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(VARCHAR),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
 
         pageBuilder.appendToOutputPartition(inputPage, new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
         assertThat(pageBuilder.getSizeInBytes()).isEqualTo(Integer.BYTES * 10);
@@ -572,7 +732,7 @@ public class TestPositionsAppenderPageBuilder
                 maxPageBytes,
                 maxDirectSize,
                 List.of(RowType.anonymous(List.of(VARCHAR))),
-                new PositionsAppenderFactory(new BlockTypeOperators()));
+                POSITIONS_APPENDER_FACTORY);
         rowPageBuilder.appendToOutputPartition(new Page(RowBlock.fromFieldBlocks(10, new Block[] {dictionaryBlock})), new int[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, 0, 10);
 
         assertThat(rowPageBuilder.flushOrFlattenBeforeRelease(new DictionarySealScratch())).isEmpty();

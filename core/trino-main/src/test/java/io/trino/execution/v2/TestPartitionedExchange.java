@@ -65,7 +65,6 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ValuesNode;
-import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
@@ -260,7 +259,6 @@ public class TestPartitionedExchange
         var types = new TypeOperators();
         var endpoints = new TaskOutputEndpoints(
                 new PartitionFunctionProvider(new NullSafeHashCompiler(types), CatalogServiceProvider.fail()),
-                new BlockTypeOperators(types),
                 new TaskManagerConfig().setMaxPagePartitioningBufferSize(ONE_BYTE));
         return submit(producer, ValuesSource.createOperatorFactory(0, id, input), endpoints.sink(1, producer, fragment, identity(), ImmutableList.of(0), SERDE, output));
     }

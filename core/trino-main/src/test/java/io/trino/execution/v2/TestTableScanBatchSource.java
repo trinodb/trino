@@ -95,7 +95,6 @@ import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.TestingSplit;
-import io.trino.type.BlockTypeOperators;
 import io.trino.util.DynamicFiltersTestUtil.TestingDynamicFilter;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
@@ -1428,7 +1427,7 @@ final class TestTableScanBatchSource
                             serde,
                             ImmutableList.of(BIGINT, BIGINT),
                             DataSize.of(1, MEGABYTE),
-                            new PositionsAppenderFactory(new BlockTypeOperators()),
+                            new PositionsAppenderFactory(),
                             Optional.empty(),
                             task.newAggregateMemoryContext(),
                             true)),
