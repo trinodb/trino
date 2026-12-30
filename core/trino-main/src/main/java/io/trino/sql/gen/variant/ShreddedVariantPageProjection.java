@@ -24,11 +24,12 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.sql.gen.variant.ShreddedVariantReader.ShreddedInput;
 import io.trino.sql.gen.variant.ShreddedVariantReader.SplitPositions;
 import io.trino.sql.ir.Expression;
+import jakarta.annotation.Nullable;
 
 import java.util.Optional;
+import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
-import static com.google.common.base.Preconditions.checkArgument;
 import static java.util.Objects.requireNonNull;
 
 /// Evaluates an expression on the shredded columns of its `VARIANT` inputs, where they have the fields that the expression reads.
@@ -44,16 +45,18 @@ public final class ShreddedVariantPageProjection
 
     private final Expression projection;
     private final InputChannels inputChannels;
-    private final PageProjection originalProjection;
+    private final Supplier<PageProjection> originalProjectionSupplier;
     private final ShreddedVariantReader<PageProjection> reader;
 
-    /// @param originalProjection evaluates the expression as written. It reads the page that contains only the input channels of
-    ///         the paths, as channels `0..n-1`.
-    public ShreddedVariantPageProjection(Expression projection, PageProjection originalProjection, ShreddedVariantPlans<PageProjection> plans)
+    @Nullable
+    private PageProjection originalProjection;
+
+    /// @param originalProjectionSupplier called when a page first needs it, for a projection that evaluates the expression as
+    ///         written. It reads the page that contains only the input channels of the paths, as channels `0..n-1`.
+    public ShreddedVariantPageProjection(Expression projection, Supplier<PageProjection> originalProjectionSupplier, ShreddedVariantPlans<PageProjection> plans)
     {
         this.projection = requireNonNull(projection, "projection is null");
-        this.originalProjection = requireNonNull(originalProjection, "originalProjection is null");
-        checkArgument(originalProjection.isDeterministic(), "originalProjection must be deterministic");
+        this.originalProjectionSupplier = requireNonNull(originalProjectionSupplier, "originalProjectionSupplier is null");
         this.inputChannels = plans.paths().inputChannels();
         this.reader = new ShreddedVariantReader<>(plans);
     }
@@ -61,6 +64,7 @@ public final class ShreddedVariantPageProjection
     @Override
     public boolean isDeterministic()
     {
+        // Only a deterministic expression has paths, see VariantPaths#extractVariantPaths
         return true;
     }
 
@@ -75,15 +79,19 @@ public final class ShreddedVariantPageProjection
     {
         Optional<ShreddedInput<PageProjection>> shreddedInput = reader.read(page, selectedPositions);
         if (shreddedInput.isEmpty()) {
-            return originalProjection.project(session, page, selectedPositions);
+            return originalProjection().project(session, page, selectedPositions);
         }
 
         ShreddedInput<PageProjection> input = shreddedInput.orElseThrow();
         int unshreddedCount = input.unshreddedCount();
         if ((long) unshreddedCount * MIN_ROWS_PER_UNSHREDDED_ROW > selectedPositions.size()) {
-            return originalProjection.project(session, page, selectedPositions);
+            return originalProjection().project(session, page, selectedPositions);
         }
 
+        if (unshreddedCount > 0) {
+            // A failure to compile the original projection must not be caught below, which would compile it again
+            originalProjection();
+        }
         try {
             if (unshreddedCount == 0) {
                 return projectShredded(session, input, selectedPositions);
@@ -94,7 +102,7 @@ public final class ShreddedVariantPageProjection
             input.throwIfLoadFailed();
             // The rows were not evaluated in order, so another row may have to fail first. The original projection reports the
             // error of the first row that fails.
-            return originalProjection.project(session, page, selectedPositions);
+            return originalProjection().project(session, page, selectedPositions);
         }
     }
 
@@ -108,7 +116,7 @@ public final class ShreddedVariantPageProjection
     {
         SplitPositions positions = input.splitPositions();
         Block shreddedResult = projectShredded(session, input, positions.shredded());
-        Block unshreddedResult = originalProjection.project(session, input.page(), positions.unshredded());
+        Block unshreddedResult = originalProjection().project(session, input.page(), positions.unshredded());
 
         int positionCount = input.selectedPositions().size();
         BlockBuilder output = projection.type().createBlockBuilder(null, positionCount);
@@ -134,6 +142,14 @@ public final class ShreddedVariantPageProjection
             output.appendBlockRange(shreddedResult, shreddedIndex, shreddedResult.getPositionCount() - shreddedIndex);
         }
         return output.build();
+    }
+
+    private PageProjection originalProjection()
+    {
+        if (originalProjection == null) {
+            originalProjection = originalProjectionSupplier.get();
+        }
+        return originalProjection;
     }
 
     @Override

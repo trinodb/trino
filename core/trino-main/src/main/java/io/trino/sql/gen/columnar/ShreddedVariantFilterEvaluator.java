@@ -13,6 +13,7 @@
  */
 package io.trino.sql.gen.columnar;
 
+import com.google.common.base.Suppliers;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.project.InputChannels;
 import io.trino.operator.project.PageFilter;
@@ -28,6 +29,7 @@ import io.trino.sql.gen.variant.VariantPaths;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
+import jakarta.annotation.Nullable;
 
 import java.util.Map;
 import java.util.Optional;
@@ -71,7 +73,8 @@ final class ShreddedVariantFilterEvaluator
 
         VariantPaths paths = variantPaths.orElseThrow();
         PlannerContext plannerContext = compiler.getPlannerContext();
-        Supplier<PageFilter> originalFilter = pageFilterCompiler.apply(filter, paths.layout());
+        // Often every page is shredded, so the original filter is compiled when a page first needs it, once for all drivers
+        Supplier<Supplier<PageFilter>> originalFilter = Suppliers.memoize(() -> pageFilterCompiler.apply(filter, paths.layout()));
         ShreddedVariantPlans<FilterEvaluator> plans = new ShreddedVariantPlans<>(paths, types -> {
             Expression rewritten = paths.rewrite(types, plannerContext.getMetadata(), plannerContext.getTypeManager(), charVarcharCoercion);
             Map<Symbol, Integer> rewrittenLayout = paths.rewrittenLayout(types);
@@ -79,18 +82,22 @@ final class ShreddedVariantFilterEvaluator
             return createColumnarFilterEvaluator(charVarcharCoercion, rewritten, rewrittenLayout, compiler, Optional.of(rowWiseCompiler), filterReorderingEnabled, false)
                     .orElseGet(() -> rowWiseCompiler.compile(rewritten));
         });
-        return Optional.of(() -> new ShreddedVariantFilterEvaluator(paths.inputChannels(), new PageFilterEvaluator(originalFilter.get()), new ShreddedVariantReader<>(plans)));
+        return Optional.of(() -> new ShreddedVariantFilterEvaluator(paths.inputChannels(), () -> new PageFilterEvaluator(originalFilter.get().get()), new ShreddedVariantReader<>(plans)));
     }
 
     private final InputChannels inputChannels;
-    // Evaluates the filter as written on the input channels
-    private final FilterEvaluator originalEvaluator;
+    private final Supplier<FilterEvaluator> originalEvaluatorSupplier;
     private final ShreddedVariantReader<FilterEvaluator> reader;
 
-    private ShreddedVariantFilterEvaluator(InputChannels inputChannels, FilterEvaluator originalEvaluator, ShreddedVariantReader<FilterEvaluator> reader)
+    @Nullable
+    private FilterEvaluator originalEvaluator;
+
+    /// @param originalEvaluatorSupplier called when a page first needs it, for an evaluator of the filter as written on the input
+    ///         channels
+    private ShreddedVariantFilterEvaluator(InputChannels inputChannels, Supplier<FilterEvaluator> originalEvaluatorSupplier, ShreddedVariantReader<FilterEvaluator> reader)
     {
         this.inputChannels = requireNonNull(inputChannels, "inputChannels is null");
-        this.originalEvaluator = requireNonNull(originalEvaluator, "originalEvaluator is null");
+        this.originalEvaluatorSupplier = requireNonNull(originalEvaluatorSupplier, "originalEvaluatorSupplier is null");
         this.reader = requireNonNull(reader, "reader is null");
     }
 
@@ -111,15 +118,19 @@ final class ShreddedVariantFilterEvaluator
         SourcePage inputPage = inputChannels.getInputChannels(page);
         Optional<ShreddedInput<FilterEvaluator>> shreddedInput = reader.read(inputPage, activePositions);
         if (shreddedInput.isEmpty()) {
-            return originalEvaluator.evaluate(session, activePositions, inputPage);
+            return originalEvaluator().evaluate(session, activePositions, inputPage);
         }
 
         ShreddedInput<FilterEvaluator> input = shreddedInput.orElseThrow();
         int unshreddedCount = input.unshreddedCount();
         if ((long) unshreddedCount * MIN_ROWS_PER_UNSHREDDED_ROW > activePositions.size()) {
-            return originalEvaluator.evaluate(session, activePositions, inputPage);
+            return originalEvaluator().evaluate(session, activePositions, inputPage);
         }
 
+        if (unshreddedCount > 0) {
+            // A failure to compile the original filter must not be caught below, which would compile it again
+            originalEvaluator();
+        }
         try {
             if (unshreddedCount == 0) {
                 return evaluateShredded(session, activePositions, input);
@@ -130,7 +141,7 @@ final class ShreddedVariantFilterEvaluator
             input.throwIfLoadFailed();
             // The rows were not evaluated in order, so another row may have to fail first. The original filter reports the
             // error of the first row that fails.
-            return originalEvaluator.evaluate(session, activePositions, inputPage);
+            return originalEvaluator().evaluate(session, activePositions, inputPage);
         }
     }
 
@@ -143,9 +154,17 @@ final class ShreddedVariantFilterEvaluator
     {
         SplitPositions positions = input.splitPositions();
         SelectionResult shredded = evaluateShredded(session, positions.shredded(), input);
-        SelectionResult unshredded = originalEvaluator.evaluate(session, positions.unshredded(), input.page());
+        SelectionResult unshredded = originalEvaluator().evaluate(session, positions.unshredded(), input.page());
         return new SelectionResult(
                 shredded.selectedPositions().union(unshredded.selectedPositions()),
                 shredded.filterTimeNanos() + unshredded.filterTimeNanos());
+    }
+
+    private FilterEvaluator originalEvaluator()
+    {
+        if (originalEvaluator == null) {
+            originalEvaluator = originalEvaluatorSupplier.get();
+        }
+        return originalEvaluator;
     }
 }

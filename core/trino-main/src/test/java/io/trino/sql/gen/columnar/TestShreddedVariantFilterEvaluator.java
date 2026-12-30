@@ -112,6 +112,7 @@ import static io.trino.sql.gen.variant.VariantExpressionTesting.randomPath;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.randomSchemaMostlyObject;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.toList;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.unshredded;
+import static io.trino.sql.gen.variant.VariantPaths.extractVariantPaths;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
@@ -711,7 +712,8 @@ final class TestShreddedVariantFilterEvaluator
                     return FUNCTIONS.getPageFunctionCompiler().compileFilter(expression, layout, SQL_STANDARD, Optional.empty());
                 },
                 true).orElseThrow().get();
-        // The filter as written is always compiled, for the rows that are not shredded
+        // A filter that reads a variant is not compiled as written, because every row is shredded
+        assertThat(rowWiseFilters).noneMatch(expression -> extractVariantPaths(expression, LAYOUT).isPresent());
         rowWiseFilters.clear();
         long compiled = compiler.getFilterCache().getRequestCount();
         assertThat(evaluate(evaluator, page, positionsRange(0, page.getPositionCount())).positions()).containsExactly(selectedPositions);
