@@ -301,13 +301,22 @@ class TestDeltaLakeInsertCompatibility
             env.executeTrinoUpdate("INSERT INTO " + trinoTableName + " VALUES (1, CAST(JSON '{\"a\":1}' AS VARIANT)), (2, CAST(JSON 'null' AS VARIANT)), (3, NULL)");
             env.executeSparkUpdate("INSERT INTO " + sparkTableName + " VALUES (4, parse_json('{\"a\":4}')), (5, parse_json('null')), (6, NULL)");
 
+            // The property asks Spark to shred the variants it writes. Trino never shreds them
+            env.executeSparkUpdate("ALTER TABLE " + sparkTableName + " SET TBLPROPERTIES ('delta.enableVariantShredding' = 'true')");
+            env.executeSparkUpdate("INSERT INTO " + sparkTableName + " VALUES (7, parse_json('{\"a\":7}')), (8, parse_json('{\"a\":8}'))");
+            env.executeTrinoUpdate("INSERT INTO " + trinoTableName + " VALUES (9, CAST(JSON '{\"a\":9}' AS VARIANT))");
+            // Row 7 stays, so Trino has to keep a variant that Spark wrote
+            env.executeTrinoUpdate("DELETE FROM " + trinoTableName + " WHERE id = 8");
+
             List<Row> expectedRows = ImmutableList.of(
                     row(1, "{\"a\":1}", false),
                     row(2, "null", false),
                     row(3, null, true),
                     row(4, "{\"a\":4}", false),
                     row(5, "null", false),
-                    row(6, null, true));
+                    row(6, null, true),
+                    row(7, "{\"a\":7}", false),
+                    row(9, "{\"a\":9}", false));
             assertThat(env.executeSpark("SELECT id, to_json(v), v IS NULL FROM " + sparkTableName)).containsOnly(expectedRows);
             assertThat(env.executeTrino("SELECT id, json_format(CAST(v AS JSON)), v IS NULL FROM " + trinoTableName)).containsOnly(expectedRows);
         }

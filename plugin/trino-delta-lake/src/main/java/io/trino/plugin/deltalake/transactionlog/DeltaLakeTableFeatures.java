@@ -38,6 +38,8 @@ public final class DeltaLakeTableFeatures
     public static final String TYPE_WIDENING_FEATURE_NAME = "typeWidening";
     public static final String TYPE_WIDENING_PREVIEW_FEATURE_NAME = "typeWidening-preview";
     public static final String VACUUM_PROTOCOL_CHECK_FEATURE_NAME = "vacuumProtocolCheck";
+    public static final String VARIANT_SHREDDING_FEATURE_NAME = "variantShredding";
+    public static final String VARIANT_SHREDDING_PREVIEW_FEATURE_NAME = "variantShredding-preview";
     public static final String VARIANT_TYPE_FEATURE_NAME = "variantType";
     public static final String VARIANT_TYPE_PREVIEW_FEATURE_NAME = "variantType-preview";
     public static final String V2_CHECKPOINT_FEATURE_NAME = "v2Checkpoint";
@@ -49,6 +51,8 @@ public final class DeltaLakeTableFeatures
             .add(TYPE_WIDENING_PREVIEW_FEATURE_NAME)
             .add(DELETION_VECTORS_FEATURE_NAME)
             .add(VACUUM_PROTOCOL_CHECK_FEATURE_NAME)
+            .add(VARIANT_SHREDDING_FEATURE_NAME)
+            .add(VARIANT_SHREDDING_PREVIEW_FEATURE_NAME)
             .add(VARIANT_TYPE_FEATURE_NAME)
             .add(VARIANT_TYPE_PREVIEW_FEATURE_NAME)
             .add(V2_CHECKPOINT_FEATURE_NAME)
@@ -64,6 +68,8 @@ public final class DeltaLakeTableFeatures
             .add(IDENTITY_COLUMNS_FEATURE_NAME)
             .add(TIMESTAMP_NTZ_FEATURE_NAME)
             .add(VACUUM_PROTOCOL_CHECK_FEATURE_NAME)
+            .add(VARIANT_SHREDDING_FEATURE_NAME)
+            .add(VARIANT_SHREDDING_PREVIEW_FEATURE_NAME)
             .add(VARIANT_TYPE_FEATURE_NAME)
             .add(VARIANT_TYPE_PREVIEW_FEATURE_NAME)
             .build();
