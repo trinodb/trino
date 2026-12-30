@@ -196,7 +196,6 @@ import static java.util.stream.Collectors.toUnmodifiableList;
 
 class QueryPlanner
 {
-    private static final int MAX_BIGINT_PRECISION = 19;
     private final Analysis analysis;
     private final SymbolAllocator symbolAllocator;
     private final PlanNodeIdAllocator idAllocator;
@@ -1910,23 +1909,13 @@ class QueryPlanner
         Expression offsetToBigint;
 
         if (offsetType instanceof DecimalType decimalType && !decimalType.isShort()) {
-            int actualPrecision = decimalType.getPrecision();
-
-            if (actualPrecision < MAX_BIGINT_PRECISION) {
-                offsetToBigint = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), offsetSymbol.toSymbolReference(), BIGINT);
-            }
-            else if (actualPrecision > MAX_BIGINT_PRECISION) {
-                // If the offset value exceeds max bigint, it implies that the frame bound falls beyond the partition bound.
-                // In such case, the frame bound is set to the partition bound. Passing max bigint as the offset value has
-                // the same effect. The offset value can be truncated to max bigint for the purpose of cast.
-                offsetToBigint = new Constant(BIGINT, Long.MAX_VALUE);
-            }
-            else {
-                offsetToBigint = ifExpression(
-                        comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, offsetSymbol.toSymbolReference(), new Constant(decimalType, Int128.valueOf(Long.MAX_VALUE))),
-                        cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), offsetSymbol.toSymbolReference(), BIGINT),
-                        new Constant(BIGINT, Long.MAX_VALUE));
-            }
+            // If the offset value exceeds max bigint, it implies that the frame bound falls beyond the partition bound.
+            // In such case, the frame bound is set to the partition bound. Passing max bigint as the offset value has
+            // the same effect. The offset value can be truncated to max bigint for the purpose of cast.
+            offsetToBigint = ifExpression(
+                    comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, offsetSymbol.toSymbolReference(), new Constant(decimalType, Int128.valueOf(Long.MAX_VALUE))),
+                    cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), offsetSymbol.toSymbolReference(), BIGINT),
+                    new Constant(BIGINT, Long.MAX_VALUE));
         }
         else {
             offsetToBigint = cast(plannerContext.getTypeManager(), getCharVarcharCoercion(session), offsetSymbol.toSymbolReference(), BIGINT);

@@ -982,6 +982,21 @@ public class TestRowPatternMatchingInWindow
     }
 
     @Test
+    public void testWideDecimalFrameBound()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT count(*) OVER (
+                    ORDER BY v
+                    ROWS BETWEEN CURRENT ROW AND CAST(1 AS decimal(38, 0)) FOLLOWING
+                    PATTERN (A+)
+                    DEFINE A AS true)
+                FROM (VALUES 1, 2, 3, 4) t(v)
+                """))
+                .matches("VALUES BIGINT '2', BIGINT '0', BIGINT '2', BIGINT '0'");
+    }
+
+    @Test
     public void testCaseSensitiveLabels()
     {
         assertThat(assertions.query("SELECT id, label OVER w " +

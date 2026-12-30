@@ -105,6 +105,32 @@ public class TestWindowFrameRows
     }
 
     @Test
+    public void testWideDecimalOffset()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT array_agg(a) OVER (ORDER BY a ROWS BETWEEN CAST(1 AS decimal(38, 0)) PRECEDING AND CAST(1 AS decimal(20, 0)) FOLLOWING)
+                FROM (VALUES 1, 2, 3, 4) t(a)
+                """))
+                .matches("VALUES ARRAY[1, 2], ARRAY[1, 2, 3], ARRAY[2, 3, 4], ARRAY[3, 4]");
+    }
+
+    @Test
+    public void testNonConstantWideDecimalOffset()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT array_agg(a) OVER (ORDER BY a ROWS BETWEEN x PRECEDING AND y FOLLOWING)
+                FROM (VALUES
+                    (1, DECIMAL '00000000000000000000000000000000000000', DECIMAL '00000000000000000001'),
+                    (2, DECIMAL '99999999999999999999999999999999999999', DECIMAL '00000000000000000000'),
+                    (3, DECIMAL '00000000000000000000000000000000000001', DECIMAL '99999999999999999999'),
+                    (4, DECIMAL '00000000000000000000000000000000000002', DECIMAL '00000000000000000000')) t(a, x, y)
+                """))
+                .matches("VALUES ARRAY[1, 2], ARRAY[1, 2], ARRAY[2, 3, 4], ARRAY[2, 3, 4]");
+    }
+
+    @Test
     public void testEmptyFrame()
     {
         // PRECEDING to PRECEDING: both offsets before partition start
