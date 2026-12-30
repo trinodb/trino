@@ -13,13 +13,12 @@
  */
 package io.trino.operator;
 
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spiller.LocalSpillContext;
-
-import java.io.Closeable;
 
 @FunctionalInterface
 public interface SpillContext
-        extends Closeable
+        extends UncheckedCloseable
 {
     void updateBytes(long bytes);
 

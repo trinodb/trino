@@ -13,16 +13,15 @@
  */
 package io.trino.spiller;
 
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.SpillContext;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 
-import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.List;
@@ -40,7 +39,7 @@ public class GenericSpiller
     private final SpillContext spillContext;
     private final AggregatedMemoryContext aggregatedMemoryContext;
     private final SingleStreamSpillerFactory singleStreamSpillerFactory;
-    private final Closer closer = Closer.create();
+    private final UncheckedCloser closer = UncheckedCloser.create();
     private ListenableFuture<DataSize> previousSpill = immediateFuture(DataSize.ofBytes(0));
     private final List<SingleStreamSpiller> singleStreamSpillers = new ArrayList<>();
 
@@ -79,12 +78,7 @@ public class GenericSpiller
     @Override
     public void close()
     {
-        try {
-            closer.close();
-        }
-        catch (IOException e) {
-            throw new RuntimeException("could not close some single stream spillers", e);
-        }
+        closer.close();
     }
 
     private void checkNoSpillInProgress()

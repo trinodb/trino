@@ -30,8 +30,8 @@ import io.trino.execution.SplitRunner;
 import io.trino.metadata.Split;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -65,7 +65,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 // time and state changer threads are not blocked.
 //
 public class Driver
-        implements Closeable
+        implements UncheckedCloseable
 {
     private static final Logger log = Logger.get(Driver.class);
 

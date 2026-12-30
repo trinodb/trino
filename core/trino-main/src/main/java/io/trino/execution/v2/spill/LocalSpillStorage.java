@@ -268,12 +268,9 @@ public final class LocalSpillStorage
             return;
         }
         // Release the spill space even when the file cannot be deleted.
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             closer.register(run.spillContext());
             closer.register(() -> deleteFile(run.path()));
-        }
-        catch (IOException e) {
-            throw spillFailure("Failed to delete spill run", run.path(), e);
         }
     }
 
@@ -478,7 +475,7 @@ public final class LocalSpillStorage
             writers.remove(this);
             // Release the spill space even when the file cannot be deleted.
             try (Closer closer = Closer.create()) {
-                closer.register(spillContext);
+                closer.register(spillContext::close);
                 closer.register(() -> deleteFile(path));
                 closer.register(channel);
             }

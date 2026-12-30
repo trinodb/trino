@@ -50,7 +50,6 @@ import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -100,7 +99,7 @@ public class TestLocalExecutionPlanner
     @AfterAll
     public void cleanup()
     {
-        closeAllRuntimeException(runner);
+        runner.close();
         runner = null;
     }
 

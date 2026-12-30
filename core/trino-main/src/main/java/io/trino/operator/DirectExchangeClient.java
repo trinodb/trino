@@ -32,9 +32,9 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.PageBufferClient.ClientCallback;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.plugin.base.metrics.TDigestHistogram;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
 import java.net.URI;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
@@ -55,7 +55,7 @@ import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
 public class DirectExchangeClient
-        implements Closeable
+        implements UncheckedCloseable
 {
     public interface FetchGate
     {

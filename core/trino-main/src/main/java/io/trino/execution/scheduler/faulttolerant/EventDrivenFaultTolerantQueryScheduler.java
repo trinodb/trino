@@ -26,7 +26,6 @@ import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Multimaps;
 import com.google.common.collect.SetMultimap;
 import com.google.common.collect.Sets;
-import com.google.common.io.Closer;
 import com.google.common.primitives.ImmutableLongArray;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -91,6 +90,7 @@ import io.trino.server.DynamicFilterService;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeContext;
 import io.trino.spi.exchange.ExchangeId;
@@ -119,7 +119,6 @@ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
 import java.lang.ref.SoftReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -350,7 +349,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 nodePartitioningManager,
                 session,
                 maxPartitionCount);
-        Closer closer = Closer.create();
+        UncheckedCloser closer = UncheckedCloser.create();
         NodeAllocator nodeAllocator = closer.register(nodeAllocatorService.getNodeAllocator(session));
         try {
             scheduler = new Scheduler(
@@ -1001,7 +1000,7 @@ public class EventDrivenFaultTolerantQueryScheduler
             }
         }
 
-        private Optional<Throwable> closeAndAddSuppressed(Optional<Throwable> existingFailure, Closeable closeable)
+        private Optional<Throwable> closeAndAddSuppressed(Optional<Throwable> existingFailure, UncheckedCloseable closeable)
         {
             try {
                 closeable.close();

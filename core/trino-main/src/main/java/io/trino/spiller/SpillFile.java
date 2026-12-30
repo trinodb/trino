@@ -18,8 +18,8 @@ import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.slice.OutputStreamSliceOutput;
 import io.airlift.slice.Slice;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -32,7 +32,7 @@ import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
 final class SpillFile
-        implements Closeable
+        implements UncheckedCloseable
 {
     @VisibleForTesting
     static final int BUFFER_SIZE = 4 * 1024;

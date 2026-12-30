@@ -60,6 +60,7 @@ import io.trino.operator.scalar.JoniRegexpFunctions;
 import io.trino.operator.scalar.JoniRegexpReplaceLambdaFunction;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.VersionEmbedder;
 import io.trino.spi.catalog.CatalogProperties;
 import io.trino.spi.connector.ConnectorTableCredentials;
@@ -78,7 +79,6 @@ import org.weakref.jmx.Flatten;
 import org.weakref.jmx.Managed;
 import org.weakref.jmx.Nested;
 
-import java.io.Closeable;
 import java.time.Instant;
 import java.util.HashSet;
 import java.util.List;
@@ -124,7 +124,7 @@ import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 
 public class SqlTaskManager
-        implements Closeable
+        implements UncheckedCloseable
 {
     private static final Logger log = Logger.get(SqlTaskManager.class);
     private static final Set<String> JONI_REGEXP_FUNCTION_CLASS_NAMES = ImmutableSet.of(

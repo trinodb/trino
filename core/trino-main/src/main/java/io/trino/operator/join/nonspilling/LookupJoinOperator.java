@@ -14,7 +14,6 @@
 package io.trino.operator.join.nonspilling;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.OperatorInfo;
@@ -24,10 +23,10 @@ import io.trino.operator.join.JoinStatisticsCounter;
 import io.trino.operator.join.JoinType;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.nonspilling.JoinProbe.JoinProbeFactory;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 
-import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 
@@ -126,15 +125,12 @@ public class LookupJoinOperator
         }
         closed = true;
 
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             // `afterClose` must be run last.
             // Closer is documented to mimic try-with-resource, which implies close will happen in reverse order.
             closer.register(afterClose::run);
 
             closer.register(sourcePagesJoiner);
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
         }
     }
 }

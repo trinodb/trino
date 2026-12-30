@@ -26,6 +26,7 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.OperatorContext;
 import io.trino.operator.PartitionFunction;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.metrics.Metrics;
@@ -35,7 +36,6 @@ import io.trino.util.Ciphers;
 import it.unimi.dsi.fastutil.ints.IntArrays;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
@@ -54,7 +54,7 @@ import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 public class PagePartitioner
-        implements Closeable
+        implements UncheckedCloseable
 {
     private static final int COLUMNAR_STRATEGY_COEFFICIENT = 2;
     // partition of a position that goes to every partition because its null channel value is null

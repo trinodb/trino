@@ -30,6 +30,7 @@ import io.trino.server.protocol.spooling.SpooledMetadataBlock;
 import io.trino.spi.Mergeable;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.spool.SpooledSegmentHandle;
 import io.trino.spi.spool.SpoolingContext;
 import io.trino.spi.spool.SpoolingManager;
@@ -210,7 +211,7 @@ public class OutputSpoolingOperatorFactory
     }
 
     public static final class OutputSpooler
-            implements AutoCloseable
+            implements UncheckedCloseable
     {
         // The logger and the memory context tag keep the operator's name on purpose
         private static final Logger log = Logger.get(OutputSpoolingOperator.class);

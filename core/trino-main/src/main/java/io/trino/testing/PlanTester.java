@@ -16,7 +16,6 @@ package io.trino.testing;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.io.Closer;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
@@ -142,6 +141,7 @@ import io.trino.operator.scalar.json.JsonQueryFunction;
 import io.trino.operator.scalar.json.JsonValueFunction;
 import io.trino.operator.table.ExcludeColumnsFunction;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.security.AllowAllAccessControl;
 import io.trino.security.GroupProviderManager;
 import io.trino.server.PluginManager;
@@ -160,6 +160,7 @@ import io.trino.spi.NodeVersion;
 import io.trino.spi.PageIndexerFactory;
 import io.trino.spi.PageSorter;
 import io.trino.spi.Plugin;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.block.Block;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.Connector;
@@ -237,9 +238,6 @@ import io.trino.util.FinalizerService;
 import org.intellij.lang.annotations.Language;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.io.Closeable;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -294,7 +292,7 @@ import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 
 public class PlanTester
-        implements Closeable
+        implements UncheckedCloseable
 {
     public static final BlockEncodingManager TESTING_BLOCK_ENCODING_MANAGER = new BlockEncodingManager(new BlockEncodingSimdSupport(true));
 
@@ -770,7 +768,7 @@ public class PlanTester
         accessControl.checkCanExecuteQuery(defaultSession.getIdentity(), defaultSession.getQueryId());
 
         return inTransaction(defaultSession, session -> {
-            try (Closer closer = Closer.create()) {
+            try (UncheckedCloser closer = UncheckedCloser.create()) {
                 Plan plan = planFactory.apply(session);
                 List<Driver> drivers = createDrivers(session, plan, output.outputFactory());
                 drivers.forEach(closer::register);
@@ -788,9 +786,6 @@ public class PlanTester
                 }
 
                 return output.result(((OutputNode) plan.getRoot()).getColumnNames());
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
             }
         });
     }

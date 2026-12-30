@@ -15,12 +15,12 @@ package io.trino.operator;
 
 import io.airlift.slice.Slice;
 import io.trino.execution.TaskId;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.util.List;
 
 public interface PageBufferClient
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * For each request, the addPages method will be called zero or more times,
@@ -51,7 +51,4 @@ public interface PageBufferClient
     long getAverageRequestSizeInBytes();
 
     PageBufferClientStatus getStatus();
-
-    @Override
-    void close();
 }

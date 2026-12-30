@@ -35,7 +35,6 @@ import java.util.List;
 import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
 import static io.trino.plugin.geospatial.GeometryType.GEOMETRY;
@@ -61,7 +60,7 @@ public abstract class AbstractTestGeoAggregationFunctions
     @AfterAll
     public final void destroyTestFunctions()
     {
-        closeAllRuntimeException(runner);
+        runner.close();
         runner = null;
     }
 

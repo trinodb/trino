@@ -16,16 +16,15 @@ package io.trino.spiller;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
-import java.io.IOException;
 import java.util.Iterator;
 import java.util.function.IntPredicate;
 
 import static java.util.Objects.requireNonNull;
 
 public interface PartitioningSpiller
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Partition page and enqueue partitioned pages to spill writers.
@@ -50,8 +49,7 @@ public interface PartitioningSpiller
      * Closes and removes all underlying resources used during spilling.
      */
     @Override
-    void close()
-            throws IOException;
+    void close();
 
     class PartitioningSpillResult
     {

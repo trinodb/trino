@@ -17,10 +17,10 @@ import com.google.common.annotations.VisibleForTesting;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import io.trino.util.MergeSortedPages.PageBreakPredicate;
 
-import java.io.Closeable;
 import java.util.List;
 import java.util.stream.IntStream;
 
@@ -35,7 +35,7 @@ import static io.trino.util.MergeSortedPages.mergeSortedPages;
  * stream of Pages can have interleaved positions with same hash value.
  */
 public class MergeHashSort
-        implements Closeable
+        implements UncheckedCloseable
 {
     private final AggregatedMemoryContext memoryContext;
 

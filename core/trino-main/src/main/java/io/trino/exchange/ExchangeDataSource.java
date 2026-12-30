@@ -16,13 +16,13 @@ package io.trino.exchange;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.operator.OperatorInfo;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.metrics.Metrics;
 
-import java.io.Closeable;
 import java.util.Optional;
 
 public interface ExchangeDataSource
-        extends Closeable
+        extends UncheckedCloseable
 {
     Slice pollPage();
 
@@ -51,7 +51,4 @@ public interface ExchangeDataSource
     }
 
     boolean usesExternalStorage();
-
-    @Override
-    void close();
 }

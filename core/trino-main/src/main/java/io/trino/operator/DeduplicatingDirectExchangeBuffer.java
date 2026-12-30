@@ -16,7 +16,6 @@ package io.trino.operator;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.ListMultimap;
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.FluentFuture;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -37,8 +36,10 @@ import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeId;
 import io.trino.spi.exchange.ExchangeManager;
@@ -48,9 +49,6 @@ import io.trino.spi.exchange.ExchangeSinkInstanceHandle;
 import io.trino.spi.exchange.ExchangeSource;
 import io.trino.spi.exchange.ExchangeSourceOutputSelector;
 
-import java.io.Closeable;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -412,12 +410,11 @@ public class DeduplicatingDirectExchangeBuffer
     @GuardedBy("this")
     private void closeAndUnblock()
     {
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             closer.register(pageBuffer);
-            closer.register(outputSource);
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
+            if (outputSource != null) {
+                closer.register(outputSource);
+            }
         }
         finally {
             unblock(outputReady);
@@ -437,7 +434,7 @@ public class DeduplicatingDirectExchangeBuffer
 
     @ThreadSafe
     private static class PageBuffer
-            implements Closeable
+            implements UncheckedCloseable
     {
         private final ExchangeManagerRegistry exchangeManagerRegistry;
         private final Optional<ExchangeMetricsCollector> exchangeMetricsCollector;
@@ -786,7 +783,7 @@ public class DeduplicatingDirectExchangeBuffer
 
     @NotThreadSafe
     private interface OutputSource
-            extends Closeable
+            extends UncheckedCloseable
     {
         Slice getNext();
 

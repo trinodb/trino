@@ -54,7 +54,6 @@ import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.ir.Booleans.TRUE;
@@ -89,7 +88,7 @@ public class TestJoinEnumerator
     @AfterAll
     public void tearDown()
     {
-        closeAllRuntimeException(planTester);
+        planTester.close();
         planTester = null;
     }
 

@@ -52,7 +52,6 @@ import java.util.stream.Stream;
 import java.util.stream.StreamSupport;
 
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.execution.warnings.WarningCollector.NOOP;
 import static io.trino.spi.NodeVersion.UNKNOWN;
@@ -113,7 +112,7 @@ public class BasePlanTest
     @AfterAll
     public final void destroyPlanTest()
     {
-        closeAllRuntimeException(planTester);
+        planTester.close();
         planTester = null;
     }
 

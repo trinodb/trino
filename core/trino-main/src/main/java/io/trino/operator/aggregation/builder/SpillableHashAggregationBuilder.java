@@ -14,7 +14,6 @@
 package io.trino.operator.aggregation.builder;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.CoarseGrainLocalMemoryContext;
@@ -26,13 +25,13 @@ import io.trino.operator.OperatorContext;
 import io.trino.operator.Work;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.aggregation.AggregatorFactory;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.type.Type;
 import io.trino.spiller.Spiller;
 import io.trino.spiller.SpillerFactory;
 import io.trino.sql.planner.plan.AggregationNode;
 
-import java.io.IOException;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -230,18 +229,15 @@ public class SpillableHashAggregationBuilder
     @Override
     public void close()
     {
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             if (hashAggregationBuilder != null) {
-                closer.register(hashAggregationBuilder::close);
+                closer.register(hashAggregationBuilder);
             }
             merger.ifPresent(closer::register);
             spiller.ifPresent(closer::register);
             mergeHashSort.ifPresent(closer::register);
             closer.register(() -> localUserMemoryContext.setBytes(0));
             closer.register(() -> localRevocableMemoryContext.setBytes(0));
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
         }
     }
 
