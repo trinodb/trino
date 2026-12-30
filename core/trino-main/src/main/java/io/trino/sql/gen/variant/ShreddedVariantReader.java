@@ -40,7 +40,9 @@ import io.trino.sql.gen.variant.VariantPaths.ShreddedField;
 import io.trino.sql.gen.variant.VariantPaths.VariantPath;
 import jakarta.annotation.Nullable;
 
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.function.ObjLongConsumer;
@@ -72,6 +74,9 @@ public final class ShreddedVariantReader<T>
     private static final int MIN_ROWS_PER_UNCOVERED_VALUE = 8;
     // The first batches of a driver only have a few rows, where a single value would decide
     private static final int MIN_ROWS_PER_DECISION = 1024;
+    // Pages of files with different column types can alternate. The limit is low, because a compiled form can hold on to its last
+    // dictionary, and that memory is not counted anywhere.
+    private static final int MAX_RECENT_PLANS = 4;
 
     private final ShreddedVariantPlans<T> plans;
     private final List<VariantPath> paths;
@@ -90,6 +95,16 @@ public final class ShreddedVariantReader<T>
     // starts over, so that the files before do not hide a file with many uncovered values.
     private long narrowingCastRows;
     private long uncoveredValues;
+    // The last plans by the types they were created for, which keep their state while pages of other types are read. The first one
+    // was not used for the longest time.
+    private final Map<List<Optional<Type>>, T> recentPlans = new LinkedHashMap<>(MAX_RECENT_PLANS, 0.75f, true)
+    {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<List<Optional<Type>>, T> eldest)
+        {
+            return size() > MAX_RECENT_PLANS;
+        }
+    };
 
     public ShreddedVariantReader(ShreddedVariantPlans<T> plans)
     {
@@ -148,6 +163,8 @@ public final class ShreddedVariantReader<T>
         if (readsNarrowingCast && hasManyUncoveredValues(selectedPositions.size())) {
             // This happens only once, because the narrowing casts do not use the columns after it
             readNarrowingCasts = false;
+            // The plans that read these columns are not used again, but can hold on to a dictionary
+            recentPlans.clear();
             resolvePaths();
             return read(page, selectedPositions);
         }
@@ -200,7 +217,8 @@ public final class ShreddedVariantReader<T>
         plan = null;
         types = ImmutableList.of();
         if (newTypes.stream().anyMatch(Optional::isPresent)) {
-            plan = plans.createPlan(newTypes).orElse(null);
+            // Nothing is kept for types that can not be compiled. The shared plans remember them.
+            plan = recentPlans.computeIfAbsent(newTypes, key -> plans.createPlan(key).orElse(null));
         }
         types = newTypes;
     }

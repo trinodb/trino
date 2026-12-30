@@ -525,8 +525,12 @@ final class TestShreddedVariantPageProjection
         assertThat(projectAll(compile(new Cast(field(V, "b"), VARCHAR), true), block)).isSameAs(b);
         assertThat(((PrimitiveNode) ((VariantBlock) projectAll(compile(field(V, "a"), true), block)).getShreddedRoot()).getTypedValues()).isSameAs(a);
         // Evaluated once for each value of the dictionary
-        Expression upper = call(FUNCTIONS.resolveFunction("upper", fromTypes(VARCHAR)), new Cast(field(V, "b"), VARCHAR));
-        assertThat(((DictionaryBlock) projectAll(compile(upper, true), block)).getDictionary().getPositionCount()).isEqualTo(2);
+        PageProjection reverse = compile(call(FUNCTIONS.resolveFunction("reverse", fromTypes(VARCHAR)), new Cast(field(V, "b"), VARCHAR)), true);
+        Block reversedDictionary = ((DictionaryBlock) projectAll(reverse, block)).getDictionary();
+        assertThat(reversedDictionary.getPositionCount()).isEqualTo(2);
+        // Values are not evaluated again after a page of a file that has another column type
+        projectAll(reverse, shred(values, objectSchema("a", BIGINT, "b", BIGINT), true));
+        assertThat(((DictionaryBlock) projectAll(reverse, block)).getDictionary()).isSameAs(reversedDictionary);
         assertNotConvertedAndConvert(block);
 
         // The value under a null does not have to fit the type of the cast
