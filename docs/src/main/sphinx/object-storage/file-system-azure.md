@@ -45,7 +45,9 @@ system support:
 * - `azure.max-write-concurrency`
   - Maximum number of concurrent write operations. Defaults to 8.
 * - `azure.max-single-upload-size`
-  - [Data size](prop-type-data-size) Defaults to `4MB`.
+  - [Data size](prop-type-data-size) of the largest file uploaded in a single
+    request. Larger files are uploaded in blocks of `azure.write-block-size`.
+    Defaults to `4MB`. Not used when `azure.multipart-write-enabled` is `true`.
 * - `azure.max-http-requests`
   - Maximum [integer](prop-type-integer) number of concurrent HTTP requests to
     Azure from every node. Defaults to double the number of processors on the
