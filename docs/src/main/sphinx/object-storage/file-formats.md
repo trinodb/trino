@@ -16,14 +16,14 @@ with ORC files performed by supported object storage connectors:
 * - Property Name
   - Description
   - Default
-* - `orc.time-zone`
+* - `hive.orc.time-zone`
   - Sets the default time zone for legacy ORC files that did not declare a time
     zone.
   - JVM default
-* - `orc.bloom-filters.enabled`
+* - `hive.orc.bloom-filters.enabled`
   - Enable bloom filters for predicate pushdown.
   - `false`
-* - `orc.read-legacy-short-zone-id`
+* - `hive.orc.read-legacy-short-zone-id`
   - Allow reads on ORC files with short zone ID in the stripe footer.
   - `false`
 :::
