@@ -35,6 +35,8 @@ public class FileSystemSpoolingConfig
     private Duration directAccessTtl = new Duration(1, HOURS);
     private boolean encryptionEnabled = true;
     private boolean explicitAckEnabled = true;
+    private int explicitAckMaxPending = 65536;
+    private int explicitAckThreads = 4;
     private boolean pruningEnabled = true;
     private Duration pruningInterval = new Duration(5, MINUTES);
     private long pruningBatchSize = 1000;
@@ -150,6 +152,36 @@ public class FileSystemSpoolingConfig
     public FileSystemSpoolingConfig setExplicitAckEnabled(boolean explicitAckEnabled)
     {
         this.explicitAckEnabled = explicitAckEnabled;
+        return this;
+    }
+
+    @Min(1)
+    @Max(1_000_000)
+    public int getExplicitAckMaxPending()
+    {
+        return explicitAckMaxPending;
+    }
+
+    @Config("fs.segment.explicit-ack.max-pending")
+    @ConfigDescription("Maximum number of acknowledged segments buffered for asynchronous deletion")
+    public FileSystemSpoolingConfig setExplicitAckMaxPending(int explicitAckMaxPending)
+    {
+        this.explicitAckMaxPending = explicitAckMaxPending;
+        return this;
+    }
+
+    @Min(1)
+    @Max(1024)
+    public int getExplicitAckThreads()
+    {
+        return explicitAckThreads;
+    }
+
+    @Config("fs.segment.explicit-ack.threads")
+    @ConfigDescription("Number of background threads used to delete acknowledged segment batches")
+    public FileSystemSpoolingConfig setExplicitAckThreads(int explicitAckThreads)
+    {
+        this.explicitAckThreads = explicitAckThreads;
         return this;
     }
 

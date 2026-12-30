@@ -68,10 +68,15 @@ public class FileSystemSpoolingManager
     private final MonotonicULID uuidGenerator;
     private final Duration directAccessTtl;
     private final boolean encryptionEnabled;
-    private final boolean explicitAckEnabled;
+    private final Optional<AsyncSegmentDeleter> segmentDeleter;
 
     @Inject
-    public FileSystemSpoolingManager(FileSystemSpoolingConfig config, TrinoFileSystemFactory fileSystemFactory, FileSystemLayout fileSystemLayout, Node currentNode)
+    public FileSystemSpoolingManager(
+            FileSystemSpoolingConfig config,
+            TrinoFileSystemFactory fileSystemFactory,
+            FileSystemLayout fileSystemLayout,
+            Node currentNode,
+            Optional<AsyncSegmentDeleter> segmentDeleter)
     {
         requireNonNull(config, "config is null");
         this.location = Location.of(config.getLocation());
@@ -83,7 +88,7 @@ public class FileSystemSpoolingManager
         this.uuidGenerator = new MonotonicULID(new TimeToLiveClock(config.getTtl()), new SecureRandom());
         this.directAccessTtl = config.getDirectAccessTtl();
         this.encryptionEnabled = config.isEncryptionEnabled();
-        this.explicitAckEnabled = config.isExplicitAckEnabled();
+        this.segmentDeleter = requireNonNull(segmentDeleter, "segmentDeleter is null");
     }
 
     @Override
@@ -147,12 +152,11 @@ public class FileSystemSpoolingManager
 
     @Override
     public void acknowledge(SpooledSegmentHandle handle)
-            throws IOException
     {
-        if (!explicitAckEnabled) {
+        if (segmentDeleter.isEmpty()) {
             return; // Let the segment pruning do the magic
         }
-        fileSystem.deleteFile(fileSystemLayout.location(location, (FileSystemSpooledSegmentHandle) handle));
+        segmentDeleter.get().enqueue(fileSystemLayout.location(location, (FileSystemSpooledSegmentHandle) handle));
     }
 
     @Override
