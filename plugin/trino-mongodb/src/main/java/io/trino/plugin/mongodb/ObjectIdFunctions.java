@@ -32,7 +32,6 @@ import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
-import static java.util.concurrent.TimeUnit.SECONDS;
 
 public final class ObjectIdFunctions
 {
@@ -59,8 +58,8 @@ public final class ObjectIdFunctions
     @SqlType("timestamp(3) with time zone") // ObjectId's timestamp is a point in time
     public static long objectidTimestamp(@SqlType("ObjectId") Slice value)
     {
-        int epochSeconds = new ObjectId(value.getBytes()).getTimestamp();
-        return packDateTimeWithZone(SECONDS.toMillis(epochSeconds), UTC_KEY);
+        long epochMillis = new ObjectId(value.getBytes()).getDate().getTime();
+        return packDateTimeWithZone(epochMillis, UTC_KEY);
     }
 
     @Description("Mongodb ObjectId from the given timestamp")
