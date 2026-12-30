@@ -24,10 +24,14 @@ import io.trino.plugin.jdbc.JdbcExpression;
 import io.trino.plugin.jdbc.JdbcJoinCondition;
 import io.trino.plugin.jdbc.JdbcStatisticsConfig;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
+import io.trino.plugin.jdbc.QueryParameter;
+import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.expression.Call;
 import io.trino.spi.expression.ConnectorExpression;
+import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.Type;
@@ -41,6 +45,8 @@ import java.util.Optional;
 import static io.trino.plugin.jdbc.CaseSensitivity.CASE_SENSITIVE;
 import static io.trino.spi.connector.JoinCondition.Operator.EQUAL;
 import static io.trino.spi.connector.JoinCondition.Operator.NOT_EQUAL;
+import static io.trino.spi.expression.StandardFunctions.IDENTICAL_OPERATOR_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.NOT_FUNCTION_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
@@ -110,6 +116,63 @@ public class TestSqlServerClient
 
         assertThat(client.isSupportedJoinCondition(SESSION, new JdbcJoinCondition(charColumn, EQUAL, charColumn))).isTrue();
         assertThat(client.isSupportedJoinCondition(SESSION, new JdbcJoinCondition(charColumn, NOT_EQUAL, charColumn))).isTrue();
+    }
+
+    @Test
+    public void testConvertIdenticalPredicate()
+    {
+        JdbcColumnHandle otherBigintColumn = JdbcColumnHandle.builder()
+                .setColumnName("c_bigint_2")
+                .setColumnType(BIGINT)
+                .setJdbcTypeHandle(new JdbcTypeHandle(Types.BIGINT, Optional.of("int8"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty()))
+                .build();
+        JdbcColumnHandle varcharColumn = characterColumn("c_varchar", createVarcharType(10), CASE_SENSITIVE);
+
+        Variable left = new Variable("v_left", BIGINT);
+        Variable right = new Variable("v_right", BIGINT);
+
+        // Two numeric columns: strictly 2-valued SQL Server rewrite
+        Optional<ParameterizedExpression> identicalColumns = JDBC_CLIENT.convertPredicate(
+                SESSION,
+                new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, List.of(left, right)),
+                Map.of(left.getName(), BIGINT_COLUMN, right.getName(), otherBigintColumn));
+        assertThat(identicalColumns).isPresent();
+        assertThat(identicalColumns.get().expression())
+                .isEqualTo("(((\"c_bigint\") IS NOT NULL AND (\"c_bigint_2\") IS NOT NULL AND (\"c_bigint\") = (\"c_bigint_2\")) OR ((\"c_bigint\") IS NULL AND (\"c_bigint_2\") IS NULL))");
+        assertThat(identicalColumns.get().parameters()).isEmpty();
+
+        // Negated $identical (IS DISTINCT FROM)
+        Optional<ParameterizedExpression> distinctColumns = JDBC_CLIENT.convertPredicate(
+                SESSION,
+                new Call(BOOLEAN, NOT_FUNCTION_NAME, List.of(new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, List.of(left, right)))),
+                Map.of(left.getName(), BIGINT_COLUMN, right.getName(), otherBigintColumn));
+        assertThat(distinctColumns).isPresent();
+        assertThat(distinctColumns.get().expression())
+                .isEqualTo("NOT ((((\"c_bigint\") IS NOT NULL AND (\"c_bigint_2\") IS NOT NULL AND (\"c_bigint\") = (\"c_bigint_2\")) OR ((\"c_bigint\") IS NULL AND (\"c_bigint_2\") IS NULL)))");
+        assertThat(distinctColumns.get().parameters()).isEmpty();
+
+        // Numeric column with constant repeats query parameter in positional order
+        Optional<ParameterizedExpression> identicalWithConstant = JDBC_CLIENT.convertPredicate(
+                SESSION,
+                new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, List.of(left, new Constant(42L, BIGINT))),
+                Map.of(left.getName(), BIGINT_COLUMN));
+        assertThat(identicalWithConstant).isPresent();
+        assertThat(identicalWithConstant.get().expression())
+                .isEqualTo("(((\"c_bigint\") IS NOT NULL AND (?) IS NOT NULL AND (\"c_bigint\") = (?)) OR ((\"c_bigint\") IS NULL AND (?) IS NULL))");
+        assertThat(identicalWithConstant.get().parameters())
+                .isEqualTo(List.of(
+                        new QueryParameter(BIGINT, Optional.of(42L)),
+                        new QueryParameter(BIGINT, Optional.of(42L)),
+                        new QueryParameter(BIGINT, Optional.of(42L))));
+
+        // Non-numeric type (varchar) is not converted
+        Variable varcharLeft = new Variable("v_varchar_left", createVarcharType(10));
+        Variable varcharRight = new Variable("v_varchar_right", createVarcharType(10));
+        assertThat(JDBC_CLIENT.convertPredicate(
+                SESSION,
+                new Call(BOOLEAN, IDENTICAL_OPERATOR_FUNCTION_NAME, List.of(varcharLeft, varcharRight)),
+                Map.of(varcharLeft.getName(), varcharColumn, varcharRight.getName(), varcharColumn)))
+                .isEmpty();
     }
 
     @Test
