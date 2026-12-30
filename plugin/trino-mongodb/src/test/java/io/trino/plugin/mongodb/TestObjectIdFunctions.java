@@ -78,6 +78,26 @@ public class TestObjectIdFunctions
     }
 
     @Test
+    public void testObjectidTimestampAroundSignedIntegerLimit()
+    {
+        assertThat(assertions.function("objectid_timestamp", "ObjectId('7fffffffffffffffffffffff')"))
+                .hasType(TIMESTAMP_TZ_MILLIS)
+                .isEqualTo(toTimestampWithTimeZone(ZonedDateTime.of(2038, 1, 19, 3, 14, 7, 0, UTC)));
+
+        assertThat(assertions.function("objectid_timestamp", "ObjectId('800000000000000000000000')"))
+                .hasType(TIMESTAMP_TZ_MILLIS)
+                .isEqualTo(toTimestampWithTimeZone(ZonedDateTime.of(2038, 1, 19, 3, 14, 8, 0, UTC)));
+    }
+
+    @Test
+    public void testObjectidTimestampMaximum()
+    {
+        assertThat(assertions.function("objectid_timestamp", "ObjectId('ffffffffffffffffffffffff')"))
+                .hasType(TIMESTAMP_TZ_MILLIS)
+                .isEqualTo(toTimestampWithTimeZone(ZonedDateTime.of(2106, 2, 7, 6, 28, 15, 0, UTC)));
+    }
+
+    @Test
     public void testTimestampObjectid()
     {
         assertThat(assertions.function("timestamp_objectid", "TIMESTAMP '1979-09-05 22:51:36 +00:00'"))
