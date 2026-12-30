@@ -15,6 +15,7 @@ package io.trino.operator.scalar.interval;
 
 import io.trino.sql.query.QueryAssertions;
 import io.trino.type.SqlIntervalYearMonth;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -267,6 +268,10 @@ public class TestIntervalYearMonth
                 .hasType(createIntervalYearMonthType(MONTH, MONTH))
                 .isEqualTo(new SqlIntervalYearMonth(0, 24));
 
+        assertThat(assertions.operator(DIVIDE, "INTERVAL '7' MONTH", "-4E0"))
+                .hasType(createIntervalYearMonthType(MONTH, MONTH))
+                .isEqualTo(new SqlIntervalYearMonth(-1));
+
         // a year divided down keeps the YEAR qualifier, truncating sub-year content
         assertThat(assertions.operator(DIVIDE, "INTERVAL '3' YEAR", "2"))
                 .hasType(createIntervalYearMonthType(YEAR, YEAR))
@@ -287,6 +292,94 @@ public class TestIntervalYearMonth
 
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "INTERVAL '6' YEAR", "0")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+    }
+
+    @Test
+    public void testMultiplyByDoubleRange()
+    {
+        assertThat(assertions.operator(MULTIPLY, "INTERVAL '1' MONTH", "2147483647.9E0"))
+                .hasType(createIntervalYearMonthType(MONTH, MONTH))
+                .isEqualTo(new SqlIntervalYearMonth(Integer.MAX_VALUE));
+        assertThat(assertions.operator(MULTIPLY, "2147483647.9E0", "INTERVAL '1' MONTH"))
+                .isEqualTo(new SqlIntervalYearMonth(Integer.MAX_VALUE));
+        assertThat(assertions.operator(MULTIPLY, "INTERVAL '1' MONTH", "-2147483648.9E0"))
+                .isEqualTo(new SqlIntervalYearMonth(Integer.MIN_VALUE));
+        assertThat(assertions.operator(MULTIPLY, "-2147483648.9E0", "INTERVAL '1' MONTH"))
+                .isEqualTo(new SqlIntervalYearMonth(Integer.MIN_VALUE));
+
+        assertThat(assertions.operator(MULTIPLY, "INTERVAL '1' YEAR", "178956970.9E0"))
+                .hasType(createIntervalYearMonthType(YEAR, YEAR))
+                .isEqualTo(interval(178956970, 0));
+        assertThat(assertions.operator(MULTIPLY, "INTERVAL '1' YEAR", "-178956970.9E0"))
+                .isEqualTo(interval(-178956970, 0));
+
+        assertMultiplyByDoubleOverflow("INTERVAL '1' MONTH", "2147483648E0", "1 * 2.147483648E9", "2.147483648E9 * 1");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' MONTH", "-2147483649E0", "1 * -2.147483649E9", "-2.147483649E9 * 1");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' YEAR TO MONTH", "178956970.9E0", "12 * 1.789569709E8", "1.789569709E8 * 12");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' MONTH", "4294967297E0", "1 * 4.294967297E9", "4.294967297E9 * 1");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' YEAR", "178956971E0", "12 * 1.78956971E8", "1.78956971E8 * 12");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' YEAR", "-178956971E0", "12 * -1.78956971E8", "-1.78956971E8 * 12");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' MONTH", "1E300", "1 * 1.0E300", "1.0E300 * 1");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' MONTH", "infinity()", "1 * Infinity", "Infinity * 1");
+        assertMultiplyByDoubleOverflow("INTERVAL '1' MONTH", "-infinity()", "1 * -Infinity", "-Infinity * 1");
+        assertMultiplyByDoubleOverflow("INTERVAL '0' MONTH", "infinity()", "0 * Infinity", "Infinity * 0");
+        assertMultiplyByDoubleOverflow("INTERVAL '0' YEAR", "-infinity()", "0 * -Infinity", "-Infinity * 0");
+
+        assertTrinoExceptionThrownBy(assertions.expression("INTERVAL '1' YEAR * 1E9 < INTERVAL '1' YEAR")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("interval year to month multiplication overflow: 12 * 1.0E9");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(1E9 * INTERVAL '1' YEAR AS varchar)")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("interval year to month multiplication overflow: 1.0E9 * 12");
+    }
+
+    private void assertMultiplyByDoubleOverflow(@Language("SQL") String interval, @Language("SQL") String factor, String intervalFirst, String factorFirst)
+    {
+        assertTrinoExceptionThrownBy(assertions.operator(MULTIPLY, interval, factor)::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("interval year to month multiplication overflow: " + intervalFirst);
+        assertTrinoExceptionThrownBy(assertions.operator(MULTIPLY, factor, interval)::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("interval year to month multiplication overflow: " + factorFirst);
+    }
+
+    @Test
+    public void testDivideByDoubleRange()
+    {
+        assertThat(assertions.operator(DIVIDE, "INTERVAL '1073741823' MONTH", "0.5E0"))
+                .hasType(createIntervalYearMonthType(MONTH, MONTH))
+                .isEqualTo(new SqlIntervalYearMonth(2147483646));
+        assertThat(assertions.operator(DIVIDE, "INTERVAL '2147483647' MONTH", "-1E0"))
+                .isEqualTo(new SqlIntervalYearMonth(-2147483647));
+        assertThat(assertions.operator(DIVIDE, "INTERVAL '1073741824' MONTH", "-0.5E0"))
+                .isEqualTo(new SqlIntervalYearMonth(Integer.MIN_VALUE));
+        assertThat(assertions.operator(DIVIDE, "INTERVAL '89478485' YEAR", "0.5E0"))
+                .hasType(createIntervalYearMonthType(YEAR, YEAR))
+                .isEqualTo(interval(178956970, 0));
+        assertThat(assertions.operator(DIVIDE, "INTERVAL '7' MONTH", "infinity()"))
+                .isEqualTo(new SqlIntervalYearMonth(0));
+        assertThat(assertions.operator(DIVIDE, "INTERVAL '7' YEAR", "-infinity()"))
+                .isEqualTo(interval(0, 0));
+
+        assertDivideByDoubleOverflow("INTERVAL '1073741824' MONTH", "0.5E0", "1073741824 / 0.5");
+        assertDivideByDoubleOverflow("INTERVAL '1073741825' MONTH", "-0.5E0", "1073741825 / -0.5");
+        assertDivideByDoubleOverflow("INTERVAL '-1073741825' MONTH", "0.5E0", "-1073741825 / 0.5");
+        assertDivideByDoubleOverflow("INTERVAL '89478486' YEAR", "0.5E0", "1073741832 / 0.5");
+        assertDivideByDoubleOverflow("INTERVAL '-89478486' YEAR", "0.5E0", "-1073741832 / 0.5");
+        assertDivideByDoubleOverflow("INTERVAL '1' MONTH", "1E-300", "1 / 1.0E-300");
+        assertDivideByDoubleOverflow("INTERVAL '-1' MONTH", "1E-300", "-1 / 1.0E-300");
+        assertDivideByDoubleOverflow("INTERVAL '1' YEAR", "4.9E-324", "12 / 4.9E-324");
+
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(INTERVAL '1' MONTH / 1E-300 AS varchar)")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("interval year to month division overflow: 1 / 1.0E-300");
+    }
+
+    private void assertDivideByDoubleOverflow(@Language("SQL") String interval, @Language("SQL") String divisor, String operation)
+    {
+        assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, interval, divisor)::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("interval year to month division overflow: " + operation);
     }
 
     @Test
