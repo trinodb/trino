@@ -738,7 +738,11 @@ public class TestSqlTask
 
         // Destroy output to finish the task, then verify TaskInfo.summarize() final semantics are preserved
         sqlTask.destroyTaskResults(OUT);
+        // The FLUSHING info may carry the version of the drained split queue report, so the next version can still be FLUSHING
         TaskInfo finishedSummarized = sqlTask.getTaskInfo(flushingSummarized.taskStatus().version(), true).get();
+        while (finishedSummarized.taskStatus().state() == TaskState.FLUSHING) {
+            finishedSummarized = sqlTask.getTaskInfo(finishedSummarized.taskStatus().version(), true).get();
+        }
         assertThat(finishedSummarized.taskStatus().state()).isEqualTo(TaskState.FINISHED);
         TaskInfo finishedExpected = sqlTask.getTaskInfo(false).summarize();
         assertThat(finishedSummarized.stats().pipelines()).isNotEmpty();
