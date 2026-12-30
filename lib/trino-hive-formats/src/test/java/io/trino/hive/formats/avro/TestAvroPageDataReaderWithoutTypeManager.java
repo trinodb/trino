@@ -26,12 +26,14 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.VarcharType;
 import org.apache.avro.Schema;
 import org.apache.avro.SchemaBuilder;
+import org.apache.avro.generic.GenericData;
 import org.apache.avro.generic.GenericRecord;
 import org.apache.avro.util.RandomData;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -42,6 +44,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -88,6 +91,68 @@ public class TestAvroPageDataReaderWithoutTypeManager
                 totalRecords += p.getPositionCount();
             }
             assertThat(totalRecords).isEqualTo(count);
+        }
+    }
+
+    @Test
+    public void testSkipRecursiveWriterField()
+            throws IOException, AvroTypeException
+    {
+        Schema writerSchema = new Schema.Parser().parse(
+                """
+                {
+                  "type": "record",
+                  "name": "wrapper",
+                  "fields": [
+                    {"name": "id", "type": "int"},
+                    {"name": "node", "type": {
+                      "type": "record",
+                      "name": "Node",
+                      "fields": [
+                        {"name": "value", "type": "int"},
+                        {"name": "label", "type": "string"},
+                        {"name": "children", "type": {"type": "array", "items": ["null", "Node"]}}
+                      ]
+                    }},
+                    {"name": "trailer", "type": "int"}
+                  ]
+                }
+                """);
+        Schema nodeSchema = writerSchema.getField("node").schema();
+
+        int recordCount = 100;
+        ImmutableList.Builder<GenericRecord> records = ImmutableList.builder();
+        for (int i = 0; i < recordCount; i++) {
+            // the shape of the skipped value differs from record to record, including null and empty children
+            List<GenericRecord> children = new ArrayList<>();
+            for (int child = 0; child < i % 4; child++) {
+                children.add(child % 2 == 0 ? node(nodeSchema, child, "child " + child, ImmutableList.of()) : null);
+            }
+            GenericRecord record = new GenericData.Record(writerSchema);
+            record.put("id", i);
+            record.put("node", node(nodeSchema, i, "x".repeat(i), children));
+            record.put("trailer", i * 2);
+            records.add(record);
+        }
+        TrinoInputFile input = createWrittenFileWithData(writerSchema, records.build());
+
+        // the reader schema does not contain the recursive field, so it is skipped using the writer schema
+        Schema readerSchema = SchemaBuilder.builder().record("wrapper").fields()
+                .requiredInt("id")
+                .requiredInt("trailer")
+                .endRecord();
+        try (AvroFileReader avroFileReader = new AvroFileReader(input, readerSchema, new BaseAvroTypeBlockHandler())) {
+            int totalRecords = 0;
+            while (avroFileReader.hasNext()) {
+                Page page = avroFileReader.next();
+                for (int position = 0; position < page.getPositionCount(); position++) {
+                    int id = totalRecords + position;
+                    assertThat(INTEGER.getInt(page.getBlock(0), position)).isEqualTo(id);
+                    assertThat(INTEGER.getInt(page.getBlock(1), position)).isEqualTo(id * 2);
+                }
+                totalRecords += page.getPositionCount();
+            }
+            assertThat(totalRecords).isEqualTo(recordCount);
         }
     }
 
@@ -266,5 +331,14 @@ public class TestAvroPageDataReaderWithoutTypeManager
                 assertThat(avroFileReader.next()).isNotNull();
             }
         }
+    }
+
+    private static GenericRecord node(Schema nodeSchema, int value, String label, List<GenericRecord> children)
+    {
+        GenericRecord node = new GenericData.Record(nodeSchema);
+        node.put("value", value);
+        node.put("label", label);
+        node.put("children", new GenericData.Array<>(nodeSchema.getField("children").schema(), children));
+        return node;
     }
 }
