@@ -14,14 +14,13 @@
 
 package io.trino.spi.block;
 
-import io.airlift.slice.SizeOf;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.MapHashTables.HashBuildMode;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
+import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandle;
-import java.util.Optional;
 import java.util.function.ObjLongConsumer;
 
 import static io.airlift.slice.SizeOf.instanceSize;
@@ -57,7 +56,7 @@ public class SqlMap
         this.offset = 0;
         this.size = keyBlock.getPositionCount();
 
-        this.hashTablesSupplier = new HashTableSupplier(createSingleTable(mapType, mode, keyBlock).get());
+        this.hashTablesSupplier = new HashTableSupplier(createSingleTable(mapType, mode, keyBlock));
     }
 
     SqlMap(MapType mapType, Block rawKeyBlock, Block rawValueBlock, HashTableSupplier hashTablesSupplier, int offset, int size)
@@ -502,11 +501,10 @@ public class SqlMap
 
     public long getRetainedSizeInBytes()
     {
-        long size = INSTANCE_SIZE +
+        return INSTANCE_SIZE +
                 rawKeyBlock.getRetainedSizeInBytes() +
                 rawValueBlock.getRetainedSizeInBytes() +
-                hashTablesSupplier.tryGetHashTable().map(SizeOf::sizeOf).orElse(0L);
-        return size;
+                hashTablesSupplier.getMapHashTables().getRetainedSizeInBytes();
     }
 
     public void retainedBytesForEachPart(ObjLongConsumer<Object> consumer)
@@ -514,40 +512,43 @@ public class SqlMap
         consumer.accept(this, INSTANCE_SIZE);
         consumer.accept(rawKeyBlock, rawKeyBlock.getRetainedSizeInBytes());
         consumer.accept(rawValueBlock, rawValueBlock.getRetainedSizeInBytes());
-        hashTablesSupplier.tryGetHashTable().ifPresent(hashTables -> consumer.accept(hashTables, SizeOf.sizeOf(hashTables)));
+        MapHashTables mapHashTables = hashTablesSupplier.getMapHashTables();
+        consumer.accept(mapHashTables, mapHashTables.getRetainedSizeInBytes());
     }
 
     static class HashTableSupplier
     {
+        private final MapHashTables mapHashTables;
+        @Nullable
         private MapBlock mapBlock;
+        @Nullable
         private int[] hashTables;
 
         public HashTableSupplier(MapBlock mapBlock)
         {
-            hashTables = mapBlock.getHashTables().tryGet().orElse(null);
+            this.mapHashTables = mapBlock.getHashTables();
+            this.hashTables = mapHashTables.tryGet().orElse(null);
             if (hashTables == null) {
                 this.mapBlock = mapBlock;
             }
         }
 
-        public HashTableSupplier(int[] hashTables)
+        public HashTableSupplier(MapHashTables mapHashTables)
         {
-            this.hashTables = requireNonNull(hashTables, "hashTables is null");
+            this.mapHashTables = requireNonNull(mapHashTables, "mapHashTables is null");
+            this.hashTables = mapHashTables.get();
         }
 
-        public Optional<int[]> tryGetHashTable()
+        public MapHashTables getMapHashTables()
         {
-            if (hashTables == null) {
-                hashTables = mapBlock.getHashTables().tryGet().orElse(null);
-            }
-            return Optional.ofNullable(hashTables);
+            return mapHashTables;
         }
 
         public int[] getHashTables()
         {
             if (hashTables == null) {
                 mapBlock.ensureHashTableLoaded();
-                hashTables = mapBlock.getHashTables().get();
+                hashTables = mapHashTables.get();
             }
             return hashTables;
         }

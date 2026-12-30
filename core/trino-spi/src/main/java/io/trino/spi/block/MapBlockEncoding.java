@@ -113,7 +113,7 @@ public class MapBlockEncoding
         int[] offsets = new int[positionCount + 1];
         sliceInput.readInts(offsets);
         long[] valueIsValid = decodeValidityAsLongs(sliceInput, positionCount);
-        MapHashTables hashTables = new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, positionCount, Optional.ofNullable(hashTable));
+        MapHashTables hashTables = new MapHashTables(mapType, DUPLICATE_NOT_CHECKED, positionCount, keyBlock.getPositionCount() * HASH_MULTIPLIER, Optional.ofNullable(hashTable));
         return createMapBlockInternal(mapType, 0, positionCount, Optional.ofNullable(valueIsValid), offsets, keyBlock, valueBlock, hashTables);
     }
 }
