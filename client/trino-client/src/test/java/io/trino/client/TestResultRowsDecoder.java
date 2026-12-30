@@ -217,6 +217,19 @@ class TestResultRowsDecoder
     }
 
     @Test
+    public void testVarbinaryWithAndWithoutPadding()
+            throws Exception
+    {
+        List<Column> columns = ImmutableList.of(new Column("value", "varbinary", new ClientTypeSignature("varbinary", ImmutableList.of())));
+        QueryData data = fromSegments(inlined("[[\"AQI=\"],[\"AQI\"]]".getBytes(UTF_8), DataAttributes.builder().set(DataAttribute.ROWS_COUNT, 2L).build())).getData();
+        try (ResultRowsDecoder decoder = new ResultRowsDecoder()) {
+            assertThat(eagerlyMaterialize(decoder.toRows(columns, data)))
+                    .extracting(row -> row.get(0))
+                    .containsExactly(new byte[] {1, 2}, new byte[] {1, 2});
+        }
+    }
+
+    @Test
     public void testRejectsSegmentWithMoreRowsThanDeclared()
             throws Exception
     {

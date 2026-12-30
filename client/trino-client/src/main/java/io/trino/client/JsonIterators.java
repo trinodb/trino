@@ -30,6 +30,7 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 
+import static com.fasterxml.jackson.core.JsonFactory.Feature.INTERN_FIELD_NAMES;
 import static com.fasterxml.jackson.core.JsonToken.END_ARRAY;
 import static com.fasterxml.jackson.core.JsonToken.START_ARRAY;
 import static com.fasterxml.jackson.core.StreamReadFeature.AUTO_CLOSE_SOURCE;
@@ -202,6 +203,8 @@ public final class JsonIterators
         return JsonFactory.builder()
                 .enable(USE_FAST_DOUBLE_PARSER)
                 .enable(USE_FAST_BIG_NUMBER_PARSER)
+                // The field names of result data are the keys of maps, which are data and not worth interning
+                .disable(INTERN_FIELD_NAMES)
                 .disable(AUTO_CLOSE_SOURCE) // We want to close source explicitly
                 .streamReadConstraints(UNLIMITED_READ_CONSTRAINTS)
                 .build();

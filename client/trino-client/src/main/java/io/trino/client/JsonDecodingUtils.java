@@ -13,6 +13,8 @@
  */
 package io.trino.client;
 
+import com.fasterxml.jackson.core.Base64Variant;
+import com.fasterxml.jackson.core.Base64Variants;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.JsonParser;
 import com.fasterxml.jackson.core.JsonToken;
@@ -21,9 +23,9 @@ import com.google.common.collect.ImmutableList;
 
 import java.io.IOException;
 import java.io.StringWriter;
+import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -91,6 +93,8 @@ public final class JsonDecodingUtils
     private static final StringDecoder STRING_DECODER = new StringDecoder();
     private static final VariantJsonDecoder VARIANT_JSON_DECODER = new VariantJsonDecoder();
     private static final VariantBinaryDecoder VARIANT_BINARY_DECODER = new VariantBinaryDecoder();
+    // Accepts values with or without padding
+    private static final Base64Variant BASE_64_VARIANT = Base64Variants.MIME_NO_LINEFEEDS.withPaddingAllowed();
     private static final Base64Decoder BASE_64_DECODER = new Base64Decoder();
     private static final ObjectDecoder OBJECT_DECODER = new ObjectDecoder();
 
@@ -339,10 +343,10 @@ public final class JsonDecodingUtils
 
                 switch (fieldName) {
                     case "metadata":
-                        metadataBytes = Base64.getDecoder().decode(parser.getValueAsString());
+                        metadataBytes = parser.getBinaryValue(BASE_64_VARIANT);
                         break;
                     case "value":
-                        valueBytes = Base64.getDecoder().decode(parser.getValueAsString());
+                        valueBytes = parser.getBinaryValue(BASE_64_VARIANT);
                         break;
                 }
             }
@@ -361,7 +365,7 @@ public final class JsonDecodingUtils
         public Object decode(JsonParser parser)
                 throws IOException
         {
-            return Base64.getDecoder().decode(parser.getValueAsString());
+            return parser.getBinaryValue(BASE_64_VARIANT);
         }
     }
 
@@ -385,7 +389,7 @@ public final class JsonDecodingUtils
                 throw illegalToken(parser);
             }
 
-            List<Object> values = new LinkedList<>(); // nulls allowed
+            List<Object> values = new ArrayList<>(); // nulls allowed
             while (true) {
                 switch (parser.nextToken()) {
                     case END_ARRAY:
