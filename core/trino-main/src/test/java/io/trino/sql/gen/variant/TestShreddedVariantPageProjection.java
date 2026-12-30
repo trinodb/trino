@@ -301,34 +301,19 @@ final class TestShreddedVariantPageProjection
         assertThat(comparedTypes).containsExactlyInAnyOrder(BOOLEAN, TINYINT, SMALLINT, INTEGER, BIGINT, DOUBLE, DATE, TIMESTAMP_MICROS, VARCHAR, UUID);
     }
 
-    /// Returns a projection that fails if it does not only read shredded columns.
+    /// Returns a projection that fails if it needs the original expression.
     private static PageProjection compileShreddedOnly(Expression expression)
     {
-        PageProjection original = new PageProjection()
-        {
-            @Override
-            public boolean isDeterministic()
-            {
-                return true;
-            }
-
-            @Override
-            public InputChannels getInputChannels()
-            {
-                throw new UnsupportedOperationException();
-            }
-
-            @Override
-            public Block project(ConnectorSession session, SourcePage page, SelectedPositions selectedPositions)
-            {
-                throw new AssertionError("The original expression was evaluated");
-            }
-        };
-        return compileShredded(expression, original, _ -> {});
+        return compileShredded(
+                expression,
+                () -> {
+                    throw new AssertionError("The original expression was needed");
+                },
+                _ -> {});
     }
 
     /// @param columnTypes accepts the types of the columns that the paths are read from, whenever the expression is compiled for them
-    private static PageProjection compileShredded(Expression expression, PageProjection originalProjection, Consumer<List<Optional<Type>>> columnTypes)
+    private static PageProjection compileShredded(Expression expression, Supplier<PageProjection> originalProjection, Consumer<List<Optional<Type>>> columnTypes)
     {
         VariantPaths paths = extractVariantPaths(expression, LAYOUT).orElseThrow();
         ShreddedVariantPlans<PageProjection> plans = new ShreddedVariantPlans<>(paths, types -> {
@@ -437,7 +422,7 @@ final class TestShreddedVariantPageProjection
     {
         List<List<Optional<Type>>> columnTypes = new ArrayList<>();
         PageProjection original = compile(expression, false);
-        PageProjection projection = compileShredded(expression, compile(expression, false), columnTypes::add);
+        PageProjection projection = compileShredded(expression, () -> compile(expression, false), columnTypes::add);
         for (SelectedPositions positions : batches) {
             assertThat(project(projection, expression.type(), new Page(shredded), positions))
                     .isEqualTo(project(original, expression.type(), new Page(unshredded), positions));
@@ -559,18 +544,23 @@ final class TestShreddedVariantPageProjection
         VariantBlock otherBlock = shred(values, objectSchema("b", BIGINT, "c", VARCHAR), true);
 
         PageProjection projection = projections.get();
-        long compiled = compiler.getProjectionCache().getRequestCount();
+        assertThat(compiler.getProjectionCache().getRequestCount()).isEqualTo(0);
         assertThat(BIGINT.getLong(projectAll(projection, block), 0)).isEqualTo(2);
-        compiled++;
-        assertThat(compiler.getProjectionCache().getRequestCount()).isEqualTo(compiled);
+        assertThat(compiler.getProjectionCache().getRequestCount()).isEqualTo(1);
 
         // Neither an equal schema, another schema with the same column type, nor another driver compiles the expression again
         assertThat(BIGINT.getLong(projectAll(projection, copyViaExchange(block)), 0)).isEqualTo(2);
         assertThat(BIGINT.getLong(projectAll(projection, otherBlock), 0)).isEqualTo(2);
         assertThat(BIGINT.getLong(projectAll(projections.get(), otherBlock), 0)).isEqualTo(2);
-        assertThat(compiler.getProjectionCache().getRequestCount()).isEqualTo(compiled);
+        assertThat(compiler.getProjectionCache().getRequestCount()).isEqualTo(1);
         assertNotConvertedAndConvert(block);
         assertNotConvertedAndConvert(otherBlock);
+
+        // The original expression is compiled when a page first needs it, once for all drivers
+        Block unshreddedBlock = unshredded(values);
+        assertThat(BIGINT.getLong(projectAll(projection, unshreddedBlock), 0)).isEqualTo(2);
+        assertThat(BIGINT.getLong(projectAll(projections.get(), unshreddedBlock), 0)).isEqualTo(2);
+        assertThat(compiler.getProjectionCache().getRequestCount()).isEqualTo(2);
     }
 
     @Test
@@ -587,7 +577,7 @@ final class TestShreddedVariantPageProjection
 
         // The original expression is evaluated instead, and other drivers do not try again
         for (int driver = 0; driver < 2; driver++) {
-            PageProjection projection = new ShreddedVariantPageProjection(expression, compile(expression, false), plans);
+            PageProjection projection = new ShreddedVariantPageProjection(expression, () -> compile(expression, false), plans);
             for (int page = 0; page < 2; page++) {
                 assertThat(BIGINT.getLong(projectAll(projection, block), 0)).isEqualTo(1);
             }
@@ -604,11 +594,24 @@ final class TestShreddedVariantPageProjection
                 throw failure;
             });
             for (int driver = 0; driver < 2; driver++) {
-                PageProjection projection = new ShreddedVariantPageProjection(expression, compile(expression, false), failingPlans);
+                PageProjection projection = new ShreddedVariantPageProjection(expression, () -> compile(expression, false), failingPlans);
                 assertThatThrownBy(() -> projectAll(projection, block)).isSameAs(failure);
             }
             assertThat(compiled).hasValue(2);
         }
+
+        // A failure to compile the original expression for a part of the rows is not followed by another attempt
+        compiled.set(0);
+        TrinoException failure = new TrinoException(COMPILER_ERROR, "Broken");
+        PageProjection projection = compileShredded(
+                expression,
+                () -> {
+                    compiled.incrementAndGet();
+                    throw failure;
+                },
+                _ -> {});
+        assertThatThrownBy(() -> projectAll(projection, columnsWithOneSeven().getLast())).isSameAs(failure);
+        assertThat(compiled).hasValue(1);
     }
 
     @Test

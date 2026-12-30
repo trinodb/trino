@@ -84,7 +84,7 @@ public final class VariantPaths
     private final InputChannels inputChannels;
     private final List<VariantPath> paths;
 
-    /// Returns the paths of the expression, or empty if it has none.
+    /// Returns the paths of the expression, or empty if it has none or is not deterministic.
     ///
     /// A column that the expression may not need is ignored, because it has to be loaded to find out whether it is shredded.
     ///
