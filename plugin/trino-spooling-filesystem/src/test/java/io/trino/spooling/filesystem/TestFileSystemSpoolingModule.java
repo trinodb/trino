@@ -104,6 +104,17 @@ class TestFileSystemSpoolingModule
                 .hasMessageContaining("s3.presigned-uri.lifetime-validation.enabled requires s3.auth-type=IAM_ROLE, s3.auth-type=WEB_IDENTITY, or s3.aws-access-key and s3.aws-secret-key");
     }
 
+    @Test
+    void testCoordinatorBindingsInitialize()
+    {
+        assertThat(createSpoolingManager(with(S3_WEB_IDENTITY_WITH_VALIDATION, ImmutableMap.of(
+                "s3.auth-type", "DEFAULT",
+                "s3.aws-access-key", "access",
+                "s3.aws-secret-key", "secret",
+                "fs.segment.pruning.enabled", "false")), true))
+                .isInstanceOf(FileSystemSpoolingManager.class);
+    }
+
     private static Map<String, String> with(Map<String, String> base, Map<String, String> overrides)
     {
         return ImmutableMap.<String, String>builder()
@@ -113,6 +124,11 @@ class TestFileSystemSpoolingModule
     }
 
     private static SpoolingManager createSpoolingManager(Map<String, String> properties)
+    {
+        return createSpoolingManager(properties, false);
+    }
+
+    private static SpoolingManager createSpoolingManager(Map<String, String> properties, boolean coordinator)
     {
         return new FileSystemSpoolingManagerFactory().create(properties, new SpoolingManagerContext()
         {
@@ -131,7 +147,7 @@ class TestFileSystemSpoolingModule
             @Override
             public boolean isCoordinator()
             {
-                return false;
+                return coordinator;
             }
 
             @Override
