@@ -14,6 +14,7 @@
 package io.trino.plugin.deltalake.metastore;
 
 import io.trino.annotation.NotThreadSafe;
+import io.trino.metastore.Table;
 import io.trino.spi.connector.SchemaTableName;
 
 import java.util.Optional;
@@ -21,6 +22,11 @@ import java.util.Optional;
 @NotThreadSafe
 public interface DeltaLakeTableOperations
 {
+    /**
+     * Fetches the current state of the table from the metastore, bypassing all metastore caches.
+     */
+    Optional<Table> fetchCurrentTable(SchemaTableName schemaTableName);
+
     /**
      * @throws io.trino.spi.connector.TableNotFoundException if the table does not exist
      */

@@ -396,6 +396,12 @@ public class TransactionLogAccess
 
     public MetadataEntry getMetadataEntry(ConnectorSession session, TrinoFileSystem fileSystem, TableSnapshot tableSnapshot)
     {
+        return findMetadataEntry(session, fileSystem, tableSnapshot)
+                .orElseThrow(() -> new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Metadata not found in transaction log for " + tableSnapshot.getTable()));
+    }
+
+    private Optional<MetadataEntry> findMetadataEntry(ConnectorSession session, TrinoFileSystem fileSystem, TableSnapshot tableSnapshot)
+    {
         if (tableSnapshot.getCachedMetadata().isEmpty()) {
             Optional<MetadataEntry> latestMetadataEntry = tableSnapshot.getTransactions().reversed().stream()
                     .map(transaction -> transaction.transactionEntries().getMetadataAndProtocol(fileSystem))
@@ -419,8 +425,7 @@ public class TransactionLogAccess
 
             tableSnapshot.setCachedMetadata(latestMetadataEntry);
         }
-        return tableSnapshot.getCachedMetadata()
-                .orElseThrow(() -> new TrinoException(DELTA_LAKE_INVALID_SCHEMA, "Metadata not found in transaction log for " + tableSnapshot.getTable()));
+        return tableSnapshot.getCachedMetadata();
     }
 
     public Stream<AddFileEntry> getActiveFiles(
@@ -572,7 +577,8 @@ public class TransactionLogAccess
         }
 
         if (tableSnapshot.getCachedMetadata().isEmpty()) {
-            getMetadataEntry(session, fileSystem, tableSnapshot);
+            // The metadata can be missing in a damaged transaction log, and the caller still needs the protocol
+            findMetadataEntry(session, fileSystem, tableSnapshot);
         }
         else if (tableSnapshot.getCachedProtocol().isEmpty()) {
             getProtocolEntry(session, fileSystem, tableSnapshot);
@@ -600,6 +606,10 @@ public class TransactionLogAccess
             }
         }
 
+        // Keep the protocol for the caller in case the checkpoint cannot be read. Do not clear a protocol that a concurrent lookup found in the checkpoint
+        if (latestProtocolEntry.isPresent()) {
+            tableSnapshot.setCachedProtocol(latestProtocolEntry);
+        }
         MetadataAndProtocolEntries checkpointEntries = getCheckpointEntry(
                 session,
                 tableSnapshot,

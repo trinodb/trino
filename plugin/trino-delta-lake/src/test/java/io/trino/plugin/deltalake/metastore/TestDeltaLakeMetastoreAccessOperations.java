@@ -401,7 +401,8 @@ public class TestDeltaLakeMetastoreAccessOperations
 
         assertMetastoreInvocations("DROP TABLE test_drop_table",
                 ImmutableMultiset.<MetastoreMethod>builder()
-                        .add(GET_TABLE)
+                        // The second lookup bypasses the caches to check that the table was not changed concurrently
+                        .addCopies(GET_TABLE, 2)
                         .add(DROP_TABLE)
                         .build());
     }

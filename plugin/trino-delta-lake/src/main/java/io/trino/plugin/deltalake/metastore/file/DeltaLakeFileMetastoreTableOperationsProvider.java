@@ -15,9 +15,11 @@ package io.trino.plugin.deltalake.metastore.file;
 
 import com.google.inject.Inject;
 import io.trino.metastore.HiveMetastoreFactory;
+import io.trino.metastore.RawHiveMetastoreFactory;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableOperations;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableOperationsProvider;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.security.ConnectorIdentity;
 
 import java.util.Optional;
 
@@ -27,16 +29,19 @@ public class DeltaLakeFileMetastoreTableOperationsProvider
         implements DeltaLakeTableOperationsProvider
 {
     private final HiveMetastoreFactory hiveMetastoreFactory;
+    private final HiveMetastoreFactory rawHiveMetastoreFactory;
 
     @Inject
-    public DeltaLakeFileMetastoreTableOperationsProvider(HiveMetastoreFactory hiveMetastoreFactory)
+    public DeltaLakeFileMetastoreTableOperationsProvider(HiveMetastoreFactory hiveMetastoreFactory, @RawHiveMetastoreFactory HiveMetastoreFactory rawHiveMetastoreFactory)
     {
         this.hiveMetastoreFactory = requireNonNull(hiveMetastoreFactory, "hiveMetastoreFactory is null");
+        this.rawHiveMetastoreFactory = requireNonNull(rawHiveMetastoreFactory, "rawHiveMetastoreFactory is null");
     }
 
     @Override
     public DeltaLakeTableOperations createTableOperations(ConnectorSession session)
     {
-        return new DeltaLakeFileMetastoreTableOperations(hiveMetastoreFactory.createMetastore(Optional.of(session.getIdentity())));
+        Optional<ConnectorIdentity> identity = Optional.of(session.getIdentity());
+        return new DeltaLakeFileMetastoreTableOperations(hiveMetastoreFactory.createMetastore(identity), rawHiveMetastoreFactory.createMetastore(identity));
     }
 }

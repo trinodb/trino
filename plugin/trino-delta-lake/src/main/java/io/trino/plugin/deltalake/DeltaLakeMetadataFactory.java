@@ -19,6 +19,7 @@ import io.airlift.json.JsonCodec;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.cache.CachingHiveMetastore;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler;
+import io.trino.plugin.deltalake.metastore.DeltaLakeTableOperationsProvider;
 import io.trino.plugin.deltalake.metastore.HiveMetastoreBackedDeltaLakeMetastore;
 import io.trino.plugin.deltalake.statistics.CachingExtendedStatisticsAccess;
 import io.trino.plugin.deltalake.statistics.CachingTableStatisticsProvider;
@@ -62,6 +63,7 @@ public class DeltaLakeMetadataFactory
     private final boolean deleteSchemaLocationsFallback;
     private final boolean useUniqueTableLocation;
     private final DeltaLakeTableMetadataScheduler metadataScheduler;
+    private final DeltaLakeTableOperationsProvider tableOperationsProvider;
     private final Executor metadataFetchingExecutor;
     private final boolean allowManagedTableRename;
     private final boolean usingSystemSecurity;
@@ -88,6 +90,7 @@ public class DeltaLakeMetadataFactory
             @UsingSystemSecurity boolean useSystemSecurity,
             NodeVersion nodeVersion,
             DeltaLakeTableMetadataScheduler metadataScheduler,
+            DeltaLakeTableOperationsProvider tableOperationsProvider,
             @ForDeltaLakeMetadata ExecutorService executorService,
             TransactionLogReaderFactory transactionLogReaderFactory,
             ConnectorExpressionEvaluator evaluator,
@@ -114,6 +117,7 @@ public class DeltaLakeMetadataFactory
         this.usingSystemSecurity = useSystemSecurity;
         this.trinoVersion = requireNonNull(nodeVersion, "nodeVersion is null").toString();
         this.metadataScheduler = requireNonNull(metadataScheduler, "metadataScheduler is null");
+        this.tableOperationsProvider = requireNonNull(tableOperationsProvider, "tableOperationsProvider is null");
         if (deltaLakeConfig.getMetadataParallelism() == 1) {
             this.metadataFetchingExecutor = directExecutor();
         }
@@ -154,6 +158,7 @@ public class DeltaLakeMetadataFactory
                 deleteSchemaLocationsFallback,
                 statisticsAccess,
                 metadataScheduler,
+                tableOperationsProvider,
                 useUniqueTableLocation,
                 allowManagedTableRename,
                 metadataFetchingExecutor,

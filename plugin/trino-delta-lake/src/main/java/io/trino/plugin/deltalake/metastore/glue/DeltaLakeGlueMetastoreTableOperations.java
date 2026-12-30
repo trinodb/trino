@@ -17,11 +17,14 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.plugin.deltalake.metastore.DeltaLakeTableOperations;
 import io.trino.plugin.hive.metastore.glue.GlueCache;
 import io.trino.plugin.hive.metastore.glue.GlueMetastoreStats;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.connector.TableNotFoundException;
+import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.glue.GlueClient;
 import software.amazon.awssdk.services.glue.model.EntityNotFoundException;
 import software.amazon.awssdk.services.glue.model.GetTableRequest;
+import software.amazon.awssdk.services.glue.model.GetTableResponse;
 import software.amazon.awssdk.services.glue.model.Table;
 import software.amazon.awssdk.services.glue.model.TableInput;
 
@@ -29,6 +32,8 @@ import java.util.Map;
 import java.util.Optional;
 
 import static io.trino.plugin.deltalake.metastore.DeltaLakeTableMetadataScheduler.tableMetadataParameters;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_METASTORE_ERROR;
+import static io.trino.plugin.hive.metastore.glue.GlueConverter.fromGlueTable;
 import static io.trino.plugin.hive.metastore.glue.GlueHiveMetastore.asTableInputBuilder;
 import static java.util.Objects.requireNonNull;
 
@@ -47,6 +52,25 @@ public class DeltaLakeGlueMetastoreTableOperations
         this.glueClient = requireNonNull(glueClient, "glueClient is null");
         this.glueCache = requireNonNull(glueCache, "glueCache is null");
         this.stats = requireNonNull(stats, "stats is null");
+    }
+
+    @Override
+    public Optional<io.trino.metastore.Table> fetchCurrentTable(SchemaTableName schemaTableName)
+    {
+        // The caller may find that the cached table is outdated, so do not keep it
+        glueCache.invalidateTable(schemaTableName.getSchemaName(), schemaTableName.getTableName(), false);
+        try {
+            GetTableResponse response = stats.getGetTable().call(() -> glueClient.getTable(builder -> builder
+                    .databaseName(schemaTableName.getSchemaName())
+                    .name(schemaTableName.getTableName())));
+            return Optional.of(fromGlueTable(response.table(), schemaTableName.getSchemaName()));
+        }
+        catch (EntityNotFoundException e) {
+            return Optional.empty();
+        }
+        catch (SdkException e) {
+            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        }
     }
 
     @Override
