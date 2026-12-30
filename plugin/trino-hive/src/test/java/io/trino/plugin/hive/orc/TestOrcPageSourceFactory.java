@@ -55,7 +55,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
@@ -198,7 +197,6 @@ public class TestOrcPageSourceFactory
                                 createBaseColumn("distinct_name", 1, toHiveType(VARCHAR), VARCHAR, REGULAR, Optional.empty())),
                         TupleDomain.all(),
                         Optional.empty(),
-                        OptionalInt.empty(),
                         NO_ACID_TRANSACTION,
                         splitMemory)
                 .orElseThrow();
@@ -457,7 +455,6 @@ public class TestOrcPageSourceFactory
                         columnHandles,
                         tupleDomain,
                         acidInfo,
-                        OptionalInt.empty(),
                         NO_ACID_TRANSACTION,
                         memoryContext)
                 .orElseThrow();

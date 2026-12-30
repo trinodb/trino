@@ -405,7 +405,6 @@ final class TestHiveScanOpenMemory
                 List.of(invalid),
                 TupleDomain.withColumnDomains(Map.of(COLUMN, Domain.singleValue(BIGINT, 1L))),
                 Optional.empty(),
-                OptionalInt.empty(),
                 NO_ACID_TRANSACTION,
                 _ -> {}));
         assertThat(rejected.getErrorCode()).isEqualTo(HIVE_BAD_DATA.toErrorCode());

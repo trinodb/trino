@@ -23,7 +23,6 @@ import io.trino.spi.predicate.TupleDomain;
 
 import java.util.List;
 import java.util.Optional;
-import java.util.OptionalInt;
 
 public interface HivePageSourceFactory
 {
@@ -39,7 +38,6 @@ public interface HivePageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
             AcidTransaction transaction)
     {
         throw new UnsupportedOperationException("This page source factory does not implement createPageSource overload not accepting MemoryContext: " + getClass());
@@ -56,11 +54,10 @@ public interface HivePageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
             AcidTransaction transaction,
             MemoryContext memoryContext)
     {
-        return createPageSource(session, path, start, length, estimatedFileSize, fileModifiedTime, schema, columns, effectivePredicate, acidInfo, bucketNumber, transaction)
+        return createPageSource(session, path, start, length, estimatedFileSize, fileModifiedTime, schema, columns, effectivePredicate, acidInfo, transaction)
                 .map(pageSource -> new MemoryUsageReportingPageSource(pageSource, memoryContext));
     }
 }
