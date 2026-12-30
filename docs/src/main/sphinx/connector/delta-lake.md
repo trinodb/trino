@@ -213,6 +213,10 @@ values. Typical usage does not require you to configure them.
   - Number of threads used for retrieving metadata. Currently, only table loading 
     is parallelized.
   - `8`
+* - `delta.metadata.virtual-threads-enabled`
+  - Run the blocking I/O for retrieving metadata on virtual threads. The number
+    of concurrent operations is still limited by `delta.metadata.parallelism`.
+  - `true`
 * - `delta.checkpoint-processing.parallelism`
   - Number of threads used for retrieving checkpoint files of each table. Currently, only 
     retrievals of V2 Checkpoint's sidecar files are parallelized.
