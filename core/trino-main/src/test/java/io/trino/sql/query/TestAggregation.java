@@ -225,8 +225,9 @@ public class TestAggregation
                         ('cell_id', 'Rest', TIMESTAMP '2005-09-10 13:31:00.123 Europe/Warsaw'),
                         ('cell_id', 'Rest', TIMESTAMP '2005-09-10 13:31:00.123 Europe/Warsaw')
                     ) AS t(cell_id, step_type, update_ts)
-                -- UNNEST to produce DictionaryBlock
-                CROSS JOIN UNNEST (sequence(1, 1000)) AS a(e)
+                -- Both input rows fit in one 800-row UNNEST batch (< 1,000), producing a DictionaryBlock,
+                -- while staying above the 100-row threshold below which the planner folds UNNEST over VALUES.
+                CROSS JOIN UNNEST (sequence(1, 400)) AS a(e)
                 GROUP BY cell_id
                 """))
                 .matches("VALUES TIMESTAMP '2005-09-10 13:31:00.123 Europe/Warsaw'");
