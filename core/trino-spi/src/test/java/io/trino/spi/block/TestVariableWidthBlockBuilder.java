@@ -309,6 +309,10 @@ final class TestVariableWidthBlockBuilder
 
         List<String> strings = toStrings(blockBuilder.buildValueBlock());
         assertThat(strings).isEqualTo(nCopies(10, ""));
+
+        blockBuilder.appendNull();
+        blockBuilder.appendRepeated(value, 1, 2);
+        assertThat(blockToValues(blockBuilder.buildValueBlock())).endsWith(null, "", "");
     }
 
     @Test
