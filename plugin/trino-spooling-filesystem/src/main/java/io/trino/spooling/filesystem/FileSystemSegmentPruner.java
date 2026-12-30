@@ -50,8 +50,6 @@ public class FileSystemSegmentPruner
     private final long batchSize;
     private boolean closed;
 
-    private boolean filesAreOrdered = true;
-
     @Inject
     public FileSystemSegmentPruner(FileSystemSpoolingConfig config, TrinoFileSystemFactory fileSystemFactory, FileSystemLayout layout, @ForSegmentPruner ScheduledExecutorService executor)
     {
@@ -111,7 +109,7 @@ public class FileSystemSegmentPruner
 
         try {
             List<Location> expiredSegments = new ArrayList<>();
-            FileIterator iterator = orderDetectingIterator(fileSystem.listFiles(location));
+            OrderDetectingFileIterator iterator = new OrderDetectingFileIterator(fileSystem.listFiles(location));
             while (iterator.hasNext()) {
                 FileEntry file = iterator.next();
                 Optional<Instant> handle = layout.getExpiration(file.location());
@@ -128,9 +126,9 @@ public class FileSystemSegmentPruner
                         expiredSegments.clear();
                     }
                 }
-                else if (filesAreOrdered) {
+                else if (iterator.isOrdered()) {
                     // First non expired segment was found, no need to check the rest
-                    // since we know that files are lexicographically ordered.
+                    // since no out-of-order entries have been seen so far.
                     pruneExpiredSegments(expiredBefore, expiredSegments);
                     return pruned + expiredSegments.size();
                 }
@@ -168,31 +166,42 @@ public class FileSystemSegmentPruner
         }
     }
 
-    private FileIterator orderDetectingIterator(FileIterator delegate)
+    private static class OrderDetectingFileIterator
+            implements FileIterator
     {
-        return new FileIterator()
+        private final FileIterator delegate;
+        private String lastFileName;
+        private boolean ordered = true;
+
+        public OrderDetectingFileIterator(FileIterator delegate)
         {
-            private FileEntry last;
+            this.delegate = requireNonNull(delegate, "delegate is null");
+        }
 
-            @Override
-            public boolean hasNext()
-                    throws IOException
-            {
-                return delegate.hasNext();
-            }
+        @Override
+        public boolean hasNext()
+                throws IOException
+        {
+            return delegate.hasNext();
+        }
 
-            @Override
-            public FileEntry next()
-                    throws IOException
-            {
-                FileEntry next = delegate.next();
-                // Switch the filesAreOrdered if the files listing order is broken
-                if (filesAreOrdered && last != null && last.location().fileName().compareTo(next.location().fileName()) > 0) {
-                    filesAreOrdered = false;
-                    last = next;
-                }
-                return next;
+        @Override
+        public FileEntry next()
+                throws IOException
+        {
+            FileEntry next = delegate.next();
+            String fileName = next.location().fileName();
+            // Switch ordered to false if the files listing order is broken
+            if (ordered && lastFileName != null && lastFileName.compareTo(fileName) > 0) {
+                ordered = false;
             }
-        };
+            lastFileName = fileName;
+            return next;
+        }
+
+        public boolean isOrdered()
+        {
+            return ordered;
+        }
     }
 }
