@@ -14,7 +14,7 @@
 package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
-import io.trino.operator.aggregation.state.LongState;
+import io.trino.operator.aggregation.state.CountIfState;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
@@ -34,7 +34,7 @@ public final class CountIfAggregation
     private CountIfAggregation() {}
 
     @InputFunction
-    public static void input(@AggregationState LongState state, @SqlType(StandardTypes.BOOLEAN) boolean value)
+    public static void input(@AggregationState CountIfState state, @SqlType(StandardTypes.BOOLEAN) boolean value)
     {
         if (value) {
             state.setValue(state.getValue() + 1);
@@ -42,13 +42,13 @@ public final class CountIfAggregation
     }
 
     @CombineFunction
-    public static void combine(@AggregationState LongState state, @AggregationState LongState otherState)
+    public static void combine(@AggregationState CountIfState state, @AggregationState CountIfState otherState)
     {
         state.setValue(state.getValue() + otherState.getValue());
     }
 
     @OutputFunction(StandardTypes.BIGINT)
-    public static void output(@AggregationState LongState state, BlockBuilder out)
+    public static void output(@AggregationState CountIfState state, BlockBuilder out)
     {
         BIGINT.writeLong(out, state.getValue());
     }

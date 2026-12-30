@@ -379,7 +379,7 @@ public class InMemoryHashAggregationBuilder
     /**
      * Returns whether generated loops can add the raw input of an aggregation over flat states: its input function adds
      * input without the accumulator, and its states have views. {@code InOut} states, such as those of min and max, have
-     * no views.
+     * no views, and neither have conditionally updated states, such as those of count_if and bool_and.
      */
     private static boolean isFusable(AggregatorFactory aggregatorFactory, List<FlatStateFactory<?>> stateFactories)
     {

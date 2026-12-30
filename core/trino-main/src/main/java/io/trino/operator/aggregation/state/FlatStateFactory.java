@@ -155,7 +155,7 @@ public final class FlatStateFactory<T extends AccumulatorState>
 
     /**
      * Returns whether {@link #generateViewConstructor} can generate views of the state. An
-     * {@link InOut} state has none.
+     * {@link InOut} state has none, and neither has a {@link ConditionallyUpdated} state.
      */
     public boolean hasViews()
     {

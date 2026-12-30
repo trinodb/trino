@@ -94,7 +94,8 @@ import static java.util.Objects.requireNonNull;
  * the row. To keep the view removable, a view accessor reads and writes the slab itself rather
  * than calling a helper the JIT may not inline. {@link InOut} states, such as those of min and
  * max, have no views: on x86, C2 did not remove their views, and updating them through views was
- * slower in every shape measured.
+ * slower in every shape measured. {@link ConditionallyUpdated} states have no views either, since
+ * the JIT may judge their accessors too rare to inline.
  */
 final class FlatStateCompiler
 {
@@ -507,7 +508,7 @@ final class FlatStateCompiler
          * Generates the getter and setter of a view's {@code long} field that is almost always zero,
          * which read and write the field of the row's group through the flat state that keeps it,
          * moving that state to the row's group. They call only the owner, so the view never escapes,
-         * and stay small enough to inline even where they run rarely.
+         * and stay small enough to inline.
          */
         private void generateOwnerAccessors(Class<?> stateInterface, String fieldName, FieldDefinition ownerField)
         {

@@ -18,6 +18,8 @@ import io.trino.spi.function.AccumulatorState;
 import io.trino.spi.function.AccumulatorStateMetadata;
 import io.trino.spi.type.Type;
 
+// bool_and writes the state for false values and reads it for true ones, and bool_or the reverse
+@ConditionallyUpdated
 @AccumulatorStateMetadata(stateSerializerClass = TriStateBooleanStateSerializer.class)
 public interface TriStateBooleanState
         extends AccumulatorState

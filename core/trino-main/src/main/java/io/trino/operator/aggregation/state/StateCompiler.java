@@ -923,7 +923,14 @@ public final class StateCompiler
     private static <T extends AccumulatorState> Function<AccumulatorStateFactory<T>, AccumulatorStateFactory<T>> flatStateFactories(Class<T> clazz)
     {
         FlatStateDefinition definition = FlatStateDefinition.BY_STATE_INTERFACE.get(clazz);
-        return factory -> new FlatStateFactory<>(factory, definition.fields(), definition.constructor(), Optional.of(definition.viewConstructor()));
+        Optional<Function<StatePlacement, MethodHandle>> viewConstructor;
+        if (clazz.isAnnotationPresent(ConditionallyUpdated.class)) {
+            viewConstructor = Optional.empty();
+        }
+        else {
+            viewConstructor = Optional.of(definition.viewConstructor());
+        }
+        return factory -> new FlatStateFactory<>(factory, definition.fields(), definition.constructor(), viewConstructor);
     }
 
     private static FlatStateDefinition flatStateDefinition(Class<? extends AccumulatorState> clazz)
