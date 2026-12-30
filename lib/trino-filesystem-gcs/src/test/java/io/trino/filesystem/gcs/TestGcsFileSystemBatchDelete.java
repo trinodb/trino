@@ -24,6 +24,8 @@ import com.google.cloud.http.HttpTransportOptions;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageOptions;
 import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoFileSystemException;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -74,6 +76,37 @@ final class TestGcsFileSystemBatchDelete
         }
     }
 
+    @Test
+    void testDeleteFileErrorClassification()
+            throws Exception
+    {
+        MockHttpTransport transport = new MockHttpTransport()
+        {
+            @Override
+            public LowLevelHttpRequest buildRequest(String method, String url)
+            {
+                assertThat(method).isEqualTo("DELETE");
+                int statusCode = url.contains("/o/forbidden") ? 403 : 500;
+                return new MockLowLevelHttpRequest(url)
+                        .setResponse(new MockLowLevelHttpResponse()
+                                .setStatusCode(statusCode)
+                                .setContentType("application/json")
+                                .setContent("{\"error\":{\"code\":%d,\"message\":\"error\"}}".formatted(statusCode)));
+            }
+        };
+
+        try (Storage storage = createStorage(transport)) {
+            GcsFileSystem fileSystem = fileSystem(storage);
+            assertThatThrownBy(() -> fileSystem.deleteFile(Location.of("gs://bucket/forbidden")))
+                    .isInstanceOf(TrinoFileSystemException.class)
+                    .satisfies(e -> assertThat(TrinoFileSystem.isUnrecoverableException(e)).isTrue());
+            assertThatThrownBy(() -> fileSystem.deleteFile(Location.of("gs://bucket/transient")))
+                    .isInstanceOf(IOException.class)
+                    .isNotInstanceOf(TrinoFileSystemException.class)
+                    .satisfies(e -> assertThat(TrinoFileSystem.isUnrecoverableException(e)).isFalse());
+        }
+    }
+
     private static GcsFileSystem fileSystem(Storage storage)
     {
         return new GcsFileSystem(newDirectExecutorService(), storage, 1024, 1024, 100, 100, Optional.empty());
@@ -105,6 +138,11 @@ final class TestGcsFileSystemBatchDelete
                 };
             }
         };
+        return createStorage(transport);
+    }
+
+    private static Storage createStorage(MockHttpTransport transport)
+    {
         return StorageOptions.newBuilder()
                 .setProjectId("test")
                 .setCredentials(NoCredentials.getInstance())
