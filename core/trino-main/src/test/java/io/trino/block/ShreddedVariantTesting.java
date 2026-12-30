@@ -53,6 +53,7 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -120,9 +121,12 @@ public final class ShreddedVariantTesting
             VARBINARY,
             UUID);
 
-    /// Valid values at the limits of a variant, which can be beyond the limits of the Trino type.
+    /// Valid values at the limits of a variant, which can be beyond the limits of the Trino type, and integers at the limits of the
+    /// next narrower type.
     private static final Map<Type, List<Variant>> BOUNDARY_VALUES = ImmutableMap.<Type, List<Variant>>builder()
-            .put(BIGINT, ImmutableList.of(Variant.ofLong(Long.MIN_VALUE), Variant.ofLong(Long.MAX_VALUE)))
+            .put(SMALLINT, IntStream.of(Short.MIN_VALUE, Short.MAX_VALUE, Byte.MIN_VALUE, Byte.MAX_VALUE, Byte.MIN_VALUE - 1, Byte.MAX_VALUE + 1).mapToObj(value -> Variant.ofShort((short) value)).collect(toImmutableList()))
+            .put(INTEGER, IntStream.of(Integer.MIN_VALUE, Integer.MAX_VALUE, Short.MIN_VALUE, Short.MAX_VALUE, Short.MIN_VALUE - 1, Short.MAX_VALUE + 1).mapToObj(Variant::ofInt).collect(toImmutableList()))
+            .put(BIGINT, LongStream.of(Long.MIN_VALUE, Long.MAX_VALUE, Integer.MIN_VALUE, Integer.MAX_VALUE, Integer.MIN_VALUE - 1L, Integer.MAX_VALUE + 1L).mapToObj(Variant::ofLong).collect(toImmutableList()))
             .put(REAL, ImmutableList.of(Variant.ofFloat(-0.0f), Variant.ofFloat(Float.NEGATIVE_INFINITY)))
             .put(DOUBLE, ImmutableList.of(Variant.ofDouble(-0.0), Variant.ofDouble(Double.NEGATIVE_INFINITY)))
             .put(DATE, ImmutableList.of(Variant.ofDate(Integer.MIN_VALUE), Variant.ofDate(Integer.MAX_VALUE)))
@@ -410,7 +414,9 @@ public final class ShreddedVariantTesting
     public static VariantShreddingSchema randomShreddingSchema(Random random, int maxDepth)
     {
         if (maxDepth == 0 || random.nextInt(4) == 0) {
-            return new PrimitiveSchema(PRIMITIVE_TYPES.get(random.nextInt(PRIMITIVE_TYPES.size())), true);
+            // Variants made from BIGINT values are shredded to BIGINT columns
+            Type type = random.nextInt(5) == 0 ? BIGINT : PRIMITIVE_TYPES.get(random.nextInt(PRIMITIVE_TYPES.size()));
+            return new PrimitiveSchema(type, true);
         }
         if (random.nextInt(3) == 0) {
             return new ArraySchema(randomNestedSchema(random, maxDepth - 1), true);
@@ -495,9 +501,10 @@ public final class ShreddedVariantTesting
         return switch (type) {
             case Type _ when type == BOOLEAN -> Variant.ofBoolean(random.nextBoolean());
             case Type _ when type == TINYINT -> Variant.ofByte((byte) random.nextInt());
-            case Type _ when type == SMALLINT -> Variant.ofShort((short) random.nextInt());
-            case Type _ when type == INTEGER -> Variant.ofInt(random.nextInt());
-            case Type _ when type == BIGINT -> Variant.ofLong(random.nextLong());
+            // Many of the integers also fit a narrower type
+            case Type _ when type == SMALLINT -> Variant.ofShort((short) (random.nextInt() >> random.nextInt(Short.SIZE, Integer.SIZE)));
+            case Type _ when type == INTEGER -> Variant.ofInt(random.nextInt() >> random.nextInt(Integer.SIZE));
+            case Type _ when type == BIGINT -> Variant.ofLong(random.nextInt(16) == 0 ? random.nextLong() : random.nextInt() >> random.nextInt(Integer.SIZE));
             case Type _ when type == REAL -> Variant.ofFloat(random.nextInt(8) == 0 ? Float.NaN : random.nextFloat(-1000, 1000));
             case Type _ when type == DOUBLE -> Variant.ofDouble(random.nextInt(8) == 0 ? Double.NaN : random.nextDouble(-1000, 1000));
             case DecimalType decimalType -> {

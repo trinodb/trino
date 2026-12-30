@@ -20,7 +20,10 @@ import io.trino.spi.Page;
 import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.IntArrayBlock;
+import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShortArrayBlock;
 import io.trino.spi.block.ShreddedVariantNode;
 import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
 import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
@@ -28,9 +31,11 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariantBlock;
 import io.trino.spi.block.VariantShreddingSchema;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.type.FixedWidthType;
 import io.trino.spi.type.Type;
 import io.trino.spi.variant.Header.PrimitiveType;
 import io.trino.sql.gen.variant.VariantPaths.FieldUse;
+import io.trino.sql.gen.variant.VariantPaths.FieldUse.CastTo;
 import io.trino.sql.gen.variant.VariantPaths.ShreddedField;
 import io.trino.sql.gen.variant.VariantPaths.VariantPath;
 import jakarta.annotation.Nullable;
@@ -51,6 +56,7 @@ import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.spi.variant.Header.primitiveHeader;
+import static io.trino.sql.gen.variant.ShreddedVariantConversions.isNarrowingIntegerCast;
 import static java.util.Objects.requireNonNull;
 
 /// Reads the paths of an expression from the shredded columns of each page, for one driver.
@@ -60,6 +66,12 @@ import static java.util.Objects.requireNonNull;
 public final class ShreddedVariantReader<T>
 {
     private static final byte VARIANT_NULL_HEADER = primitiveHeader(PrimitiveType.NULL);
+    // A value is uncovered if a narrowing cast can not read it from the column, because it is not in the column or does not fit
+    // the type of the cast. The original expression evaluates these rows. It reads every field from the variant, which costs more
+    // than only reading the fields of the narrowing casts as variants.
+    private static final int MIN_ROWS_PER_UNCOVERED_VALUE = 8;
+    // The first batches of a driver only have a few rows, where a single value would decide
+    private static final int MIN_ROWS_PER_DECISION = 1024;
 
     private final ShreddedVariantPlans<T> plans;
     private final List<VariantPath> paths;
@@ -71,6 +83,13 @@ public final class ShreddedVariantReader<T>
     private List<Optional<Type>> types;
     @Nullable
     private T plan;
+    // Whether casts to a narrower integer type use the shredded column. This ends when many of their values are uncovered. The
+    // expression normally does not cast these, for example because another field tells what the value means.
+    private boolean readNarrowingCasts = true;
+    // The rows that narrowing casts read from columns since the last decision, and the uncovered values in them. Every decision
+    // starts over, so that the files before do not hide a file with many uncovered values.
+    private long narrowingCastRows;
+    private long uncoveredValues;
 
     public ShreddedVariantReader(ShreddedVariantPlans<T> plans)
     {
@@ -98,6 +117,7 @@ public final class ShreddedVariantReader<T>
 
         long[] unshredded = new long[wordsForBits(selectedPositions.size())];
         Block[] fieldBlocks = new Block[paths.size()];
+        boolean readsNarrowingCast = false;
         for (int channel : variantChannels) {
             Block block = page.getBlock(channel);
             VariantBlock variantBlock = (VariantBlock) block.getUnderlyingValueBlock();
@@ -110,15 +130,43 @@ public final class ShreddedVariantReader<T>
             for (int index = 0; index < fieldBlocks.length; index++) {
                 Optional<ShreddedField> field = fields.get(index);
                 if (paths.get(index).channel() == channel && field.isPresent()) {
-                    fieldBlocks[index] = wrapLike(block, readField(variantBlock, field.orElseThrow(), paths.get(index).use(), variantPositions, variantUnshredded));
+                    FieldUse use = paths.get(index).use();
+                    Type type = field.orElseThrow().type();
+                    FieldColumn column = readField(variantBlock, field.orElseThrow(), use, variantPositions, variantUnshredded);
+                    if (use instanceof CastTo(Type targetType) && isNarrowingIntegerCast(type, targetType)) {
+                        int count = column.untypedCount() + markOutOfRangeValues(column.values(), type, targetType, variantPositions, variantUnshredded);
+                        uncoveredValues += isRun ? (long) count * selectedPositions.size() : count;
+                        readsNarrowingCast = true;
+                    }
+                    fieldBlocks[index] = wrapLike(block, column.values());
                 }
             }
             if (isRun && Bitmap.isSet(variantUnshredded, 0, 0)) {
                 setBits(unshredded, 0, 0, selectedPositions.size());
             }
         }
+        if (readsNarrowingCast && hasManyUncoveredValues(selectedPositions.size())) {
+            // This happens only once, because the narrowing casts do not use the columns after it
+            readNarrowingCasts = false;
+            resolvePaths();
+            return read(page, selectedPositions);
+        }
         ShreddedFieldsSourcePage shreddedPage = new ShreddedFieldsSourcePage(page, plans.paths().inputChannels().size(), fieldBlocks);
         return Optional.of(new ShreddedInput<>(plan, shreddedPage, selectedPositions, unshredded));
+    }
+
+    /// Adds rows that a narrowing cast read from a column, and returns whether enough rows were read to find that many of their
+    /// values are uncovered.
+    private boolean hasManyUncoveredValues(int rows)
+    {
+        narrowingCastRows += rows;
+        if (narrowingCastRows < MIN_ROWS_PER_DECISION) {
+            return false;
+        }
+        boolean many = uncoveredValues * MIN_ROWS_PER_UNCOVERED_VALUE > narrowingCastRows;
+        narrowingCastRows = 0;
+        uncoveredValues = 0;
+        return many;
     }
 
     private void updatePlan(SourcePage page)
@@ -132,12 +180,15 @@ public final class ShreddedVariantReader<T>
                 schemas[i] = schema;
             }
         }
-        if (!changed) {
-            return;
+        if (changed) {
+            resolvePaths();
         }
+    }
 
+    private void resolvePaths()
+    {
         fields = paths.stream()
-                .map(path -> path.resolve(getSchema(path.channel())))
+                .map(path -> path.resolve(getSchema(path.channel()), readNarrowingCasts))
                 .collect(toImmutableList());
         List<Optional<Type>> newTypes = fields.stream()
                 .map(field -> field.map(ShreddedField::type))
@@ -188,7 +239,7 @@ public final class ShreddedVariantReader<T>
     }
 
     /// Returns the column of the field, and marks the selected positions that it does not cover.
-    private static Block readField(VariantBlock block, ShreddedField field, FieldUse use, SelectedPositions positions, long[] unshredded)
+    private static FieldColumn readField(VariantBlock block, ShreddedField field, FieldUse use, SelectedPositions positions, long[] unshredded)
     {
         ShreddedVariantNode node = block.getShreddedRoot();
         List<Integer> fieldIndexes = field.fieldIndexes();
@@ -209,11 +260,11 @@ public final class ShreddedVariantReader<T>
             }
         }
         if (field.type() == VARIANT) {
-            return block;
+            return new FieldColumn(block, 0);
         }
         PrimitiveNode primitiveNode = (PrimitiveNode) node;
-        markUntypedValues(primitiveNode, use.variantNullIsNull(), positions, unshredded);
-        return primitiveNode.getTypedValues();
+        int untypedCount = markUntypedValues(primitiveNode, use.variantNullIsNull(), positions, unshredded);
+        return new FieldColumn(primitiveNode.getTypedValues(), untypedCount);
     }
 
     /// Marks the positions where the variant is not SQL null, but is not a shredded object. Reading a field of these fails, unless
@@ -255,21 +306,23 @@ public final class ShreddedVariantReader<T>
         }
     }
 
-    /// Marks the positions with a value that did not fit the typed column. A Variant null is only marked if it must be
-    /// distinguished from the null that the typed column holds.
-    private static void markUntypedValues(PrimitiveNode node, boolean variantNullIsNull, SelectedPositions positions, long[] unshredded)
+    /// Marks the positions with a value that did not fit the typed column, and returns their number. A Variant null is only marked
+    /// if it must be distinguished from the null that the typed column holds.
+    private static int markUntypedValues(PrimitiveNode node, boolean variantNullIsNull, SelectedPositions positions, long[] unshredded)
     {
         Block untypedValues = node.getUntypedValues();
         if (untypedValues == null || isNullRun(untypedValues)) {
-            return;
+            return 0;
         }
         VariableWidthBlock values = (VariableWidthBlock) untypedValues.getUnderlyingValueBlock();
         if (untypedValues instanceof RunLengthEncodedBlock) {
             if (!variantNullIsNull || !isVariantNull(values, 0)) {
                 setBits(unshredded, 0, 0, positions.size());
+                return positions.size();
             }
-            return;
+            return 0;
         }
+        int untypedCount = 0;
         for (int index = 0; index < positions.size(); index += Long.SIZE) {
             int count = Math.min(Long.SIZE, positions.size() - index);
             long untyped = getNonNullBits(untypedValues, positions, index, count);
@@ -282,7 +335,83 @@ public final class ShreddedVariantReader<T>
                 remaining &= remaining - 1;
             }
             orPackedBits(unshredded, 0, index, untyped, count);
+            untypedCount += Long.bitCount(untyped);
         }
+        return untypedCount;
+    }
+
+    /// Marks the positions with an integer that does not fit the narrower integer type, and returns their number.
+    private static int markOutOfRangeValues(Block typedValues, Type type, Type targetType, SelectedPositions positions, long[] unshredded)
+    {
+        int bitCount = ((FixedWidthType) targetType).getFixedSize() * Byte.SIZE;
+        if (typedValues instanceof RunLengthEncodedBlock) {
+            Block value = typedValues.getUnderlyingValueBlock();
+            if (!value.isNull(0) && getBitsOutOfRange(type.getLong(value, 0), bitCount) != 0) {
+                setBits(unshredded, 0, 0, positions.size());
+                return positions.size();
+            }
+            return 0;
+        }
+        int outOfRangeCount = 0;
+        for (int index = 0; index < positions.size(); index += Long.SIZE) {
+            int count = Math.min(Long.SIZE, positions.size() - index);
+            if (!mayHaveOutOfRangeValue(typedValues, bitCount, positions, index, count)) {
+                continue;
+            }
+            // The values under a null are arbitrary
+            long outOfRange = getNonNullBits(typedValues, positions, index, count);
+            long remaining = outOfRange;
+            while (remaining != 0) {
+                int bit = Long.numberOfTrailingZeros(remaining);
+                if (getBitsOutOfRange(type.getLong(typedValues, positions.position(index + bit)), bitCount) == 0) {
+                    outOfRange &= ~(1L << bit);
+                }
+                remaining &= remaining - 1;
+            }
+            orPackedBits(unshredded, 0, index, outOfRange, count);
+            outOfRangeCount += Long.bitCount(outOfRange);
+        }
+        return outOfRangeCount;
+    }
+
+    /// Returns false if none of up to 64 selected positions can have a value that does not fit. The loops do not have a branch for
+    /// each value, because the values normally fit.
+    private static boolean mayHaveOutOfRangeValue(Block typedValues, int bitCount, SelectedPositions positions, int index, int count)
+    {
+        long outOfRange = 0;
+        switch (typedValues) {
+            case LongArrayBlock block -> {
+                long[] values = block.getRawValues();
+                int offset = block.getRawValuesOffset();
+                for (int i = 0; i < count; i++) {
+                    outOfRange |= getBitsOutOfRange(values[offset + positions.position(index + i)], bitCount);
+                }
+            }
+            case IntArrayBlock block -> {
+                int[] values = block.getRawValues();
+                int offset = block.getRawValuesOffset();
+                for (int i = 0; i < count; i++) {
+                    outOfRange |= getBitsOutOfRange(values[offset + positions.position(index + i)], bitCount);
+                }
+            }
+            case ShortArrayBlock block -> {
+                short[] values = block.getRawValues();
+                int offset = block.getRawValuesOffset();
+                for (int i = 0; i < count; i++) {
+                    outOfRange |= getBitsOutOfRange(values[offset + positions.position(index + i)], bitCount);
+                }
+            }
+            default -> {
+                return true;
+            }
+        }
+        return outOfRange != 0;
+    }
+
+    /// Returns zero exactly if the value fits a signed integer with the number of bits, which must be less than 64.
+    private static long getBitsOutOfRange(long value, int bitCount)
+    {
+        return (value + (1L << (bitCount - 1))) >>> bitCount;
     }
 
     private static boolean isVariantNull(VariableWidthBlock values, int position)
@@ -331,6 +460,10 @@ public final class ShreddedVariantReader<T>
         return bits;
     }
 
+    /// @param untypedCount the number of selected positions with a value of the field that is not in the typed column. This does not
+    ///         include the positions that are not covered because of an object above the field.
+    private record FieldColumn(Block values, int untypedCount) {}
+
     /// The input of the compiled form for the selected positions of a page.
     public static final class ShreddedInput<T>
     {
@@ -368,7 +501,8 @@ public final class ShreddedVariantReader<T>
         }
 
         /// Returns the indexes in the selected positions where the original expression must be evaluated instead, using the
-        /// [Bitmap] encoding.
+        /// [Bitmap] encoding. These rows have a value that is not in a shredded column, or that does not fit the integer type it is
+        /// cast to.
         public long[] unshreddedBitmap()
         {
             return unshreddedBitmap;

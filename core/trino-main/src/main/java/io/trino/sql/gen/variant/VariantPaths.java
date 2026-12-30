@@ -15,6 +15,7 @@ package io.trino.sql.gen.variant;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 import io.airlift.slice.Slice;
 import io.trino.metadata.Metadata;
@@ -45,6 +46,7 @@ import io.trino.sql.planner.VariantFieldChain;
 import io.trino.type.CharVarcharCoercion;
 import jakarta.annotation.Nullable;
 
+import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -56,9 +58,10 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.sql.gen.variant.ShreddedVariantConversions.convertInteger;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.isExactCast;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.isIntegerType;
-import static io.trino.sql.gen.variant.ShreddedVariantConversions.narrowInteger;
+import static io.trino.sql.gen.variant.ShreddedVariantConversions.isNarrowingIntegerCast;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.toShreddedConstant;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.cast;
@@ -93,7 +96,7 @@ public final class VariantPaths
         }
         PageFieldsToInputParametersRewriter.Result input = rewritePageFieldsToInputParameters(expression, layout);
         Set<VariantPath> paths = new LinkedHashSet<>();
-        rewritePaths(expression, input.compactLayout(), (path, node) -> {
+        rewritePaths(expression, input.compactLayout(), ImmutableSet.of(), (path, node) -> {
             if (input.inputChannels().isEagerlyLoaded(path.channel())) {
                 paths.add(path);
             }
@@ -139,13 +142,15 @@ public final class VariantPaths
                 .collect(toImmutableSet());
     }
 
-    /// Returns the expression that reads the paths from their additional input channels.
+    /// Returns the expression that reads the paths from their additional input channels. It must not be evaluated for the rows that
+    /// [ShreddedVariantReader] marks as unshredded.
     ///
     /// @param types the type of each additional channel, or empty for a path that stays as written
     public Expression rewrite(List<Optional<Type>> types, Metadata metadata, TypeManager typeManager, CharVarcharCoercion charVarcharCoercion)
     {
         checkArgument(types.size() == paths.size(), "Expected %s types, but found %s", paths.size(), types.size());
-        Expression rewritten = rewritePaths(expression, layout, (path, node) -> {
+        Set<Cast> pathCasts = new HashSet<>();
+        Expression rewritten = rewritePaths(expression, layout, pathCasts, (path, node) -> {
             int index = paths.indexOf(path);
             if (index < 0 || types.get(index).isEmpty()) {
                 return node;
@@ -154,17 +159,24 @@ public final class VariantPaths
             return switch (path.use()) {
                 case AsVariant _ -> field;
                 case CastTo(Type type) when type.equals(field.type()) -> field;
-                case CastTo(Type type) -> cast(typeManager, charVarcharCoercion, field, type);
+                case CastTo(Type type) -> {
+                    Cast cast = cast(typeManager, charVarcharCoercion, field, type);
+                    pathCasts.add(cast);
+                    yield cast;
+                }
                 case EqualTo(Constant value) when field.type().equals(VARIANT) -> comparison(metadata, charVarcharCoercion, EQUAL, field, value);
                 case EqualTo(Constant value) -> comparison(metadata, charVarcharCoercion, EQUAL, field, toShreddedConstant((Variant) value.value(), field.type()).orElseThrow());
             };
         });
-        return unwrapIntegerCasts(rewritten, metadata, charVarcharCoercion);
+        return unwrapIntegerCasts(rewritten, pathCasts, metadata, charVarcharCoercion);
     }
 
-    /// Compares a column directly with constants of its own type, instead of casting it to the wider integer type of the constants.
-    /// The planner does this for ordinary columns. Only a comparison of a column is evaluated as a columnar filter.
-    private static Expression unwrapIntegerCasts(Expression expression, Metadata metadata, CharVarcharCoercion charVarcharCoercion)
+    /// Compares a column directly with constants of its own type, instead of casting it to the integer type of the constants. The
+    /// planner does this for ordinary columns that are cast to a wider type. Only a comparison of a column is evaluated as a
+    /// columnar filter.
+    ///
+    /// @param pathCasts the casts created for rewritten paths
+    private static Expression unwrapIntegerCasts(Expression expression, Set<Cast> pathCasts, Metadata metadata, CharVarcharCoercion charVarcharCoercion)
     {
         return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
         {
@@ -175,10 +187,10 @@ public final class VariantPaths
                 if (comparison == null) {
                     return null;
                 }
-                if (widenedIntegerColumn(comparison.left()) instanceof Reference column && narrowInteger(comparison.right(), column.type()).orElse(null) instanceof Constant constant) {
+                if (castIntegerColumn(comparison.left(), pathCasts) instanceof Reference column && convertInteger(comparison.right(), column.type()).orElse(null) instanceof Constant constant) {
                     return comparison(metadata, charVarcharCoercion, comparison.operator(), column, constant);
                 }
-                if (widenedIntegerColumn(comparison.right()) instanceof Reference column && narrowInteger(comparison.left(), column.type()).orElse(null) instanceof Constant constant) {
+                if (castIntegerColumn(comparison.right(), pathCasts) instanceof Reference column && convertInteger(comparison.left(), column.type()).orElse(null) instanceof Constant constant) {
                     return comparison(metadata, charVarcharCoercion, comparison.operator(), constant, column);
                 }
                 return null;
@@ -187,12 +199,12 @@ public final class VariantPaths
             @Override
             public Expression rewriteIn(In node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
             {
-                if (!(widenedIntegerColumn(node.value()) instanceof Reference column)) {
+                if (!(castIntegerColumn(node.value(), pathCasts) instanceof Reference column)) {
                     return null;
                 }
                 ImmutableList.Builder<Expression> constants = ImmutableList.builder();
                 for (Expression value : node.valueList()) {
-                    Optional<Constant> constant = narrowInteger(value, column.type());
+                    Optional<Constant> constant = convertInteger(value, column.type());
                     if (constant.isEmpty()) {
                         return null;
                     }
@@ -203,12 +215,19 @@ public final class VariantPaths
         }, expression);
     }
 
-    /// Returns the integer column that the expression casts to a wider integer type, or null if it is another expression. A cast
-    /// to a narrower type can fail.
+    /// Returns the integer column that the expression casts to another integer type, or null if it is another expression or the
+    /// cast can fail.
+    ///
+    /// A cast to a narrower type can fail, unless it is the cast of a path, because the rows with a value that does not fit are
+    /// then not evaluated. In `CAST(CAST(v['a'] AS BIGINT) AS INTEGER)`, only the inner cast is that of a path.
     @Nullable
-    private static Reference widenedIntegerColumn(Expression expression)
+    private static Reference castIntegerColumn(Expression expression, Set<Cast> pathCasts)
     {
-        if (expression instanceof Cast(Reference column, Type type, _) && isIntegerType(column.type()) && isIntegerType(type) && isExactCast(column.type(), type)) {
+        if (expression instanceof Cast cast &&
+                cast.expression() instanceof Reference column &&
+                isIntegerType(column.type()) &&
+                isIntegerType(cast.type()) &&
+                (isExactCast(column.type(), cast.type()) || pathCasts.contains(cast))) {
             return column;
         }
         return null;
@@ -235,9 +254,10 @@ public final class VariantPaths
         return new Symbol(type, "$variant_field_" + index);
     }
 
-    private static Expression rewritePaths(Expression expression, Map<Symbol, Integer> layout, BiFunction<VariantPath, Expression, Expression> replacement)
+    /// @param pathCasts the casts that the replacement creates, which it adds before it returns them
+    private static Expression rewritePaths(Expression expression, Map<Symbol, Integer> layout, Set<Cast> pathCasts, BiFunction<VariantPath, Expression, Expression> replacement)
     {
-        return ExpressionTreeRewriter.rewriteWith(new PathRewriter(replacement), expression, layout);
+        return ExpressionTreeRewriter.rewriteWith(new PathRewriter(pathCasts, replacement), expression, layout);
     }
 
     /// Returns whether the expression is a cast of a variant column or of one of its fields.
@@ -291,7 +311,9 @@ public final class VariantPaths
         }
 
         /// Returns the shredded field that holds the values of this path, or empty if the path must be evaluated as written.
-        Optional<ShreddedField> resolve(@Nullable VariantShreddingSchema schema)
+        ///
+        /// @param narrowingCasts whether a cast to a narrower integer type can use the column, which can have values that do not fit
+        Optional<ShreddedField> resolve(@Nullable VariantShreddingSchema schema, boolean narrowingCasts)
         {
             ImmutableList.Builder<Integer> fieldIndexes = ImmutableList.builder();
             VariantShreddingSchema fieldSchema = schema;
@@ -309,7 +331,7 @@ public final class VariantPaths
             if (fieldSchema instanceof PrimitiveSchema(Type typedValueType, _)) {
                 boolean convertible = switch (use) {
                     case AsVariant _ -> false;
-                    case CastTo(Type type) -> isExactCast(typedValueType, type);
+                    case CastTo(Type type) -> isExactCast(typedValueType, type) || (narrowingCasts && isNarrowingIntegerCast(typedValueType, type));
                     case EqualTo(Constant value) -> toShreddedConstant((Variant) value.value(), typedValueType).isPresent();
                 };
                 if (convertible) {
@@ -326,6 +348,9 @@ public final class VariantPaths
 
     /// A field of a shredded variant.
     ///
+    /// The column does not have the values of every row. For a cast to a narrower integer type, it can also have values that the
+    /// cast fails for. The reader marks these rows as unshredded.
+    ///
     /// @param type the type of the column that is read, or `VARIANT` to read the field as a variant
     /// @param fieldIndexes the index of the field in each object, starting at the root. Empty for the root itself.
     record ShreddedField(Type type, List<Integer> fieldIndexes)
@@ -340,10 +365,12 @@ public final class VariantPaths
     private static final class PathRewriter
             extends ExpressionRewriter<Map<Symbol, Integer>>
     {
+        private final Set<Cast> pathCasts;
         private final BiFunction<VariantPath, Expression, Expression> replacement;
 
-        private PathRewriter(BiFunction<VariantPath, Expression, Expression> replacement)
+        private PathRewriter(Set<Cast> pathCasts, BiFunction<VariantPath, Expression, Expression> replacement)
         {
+            this.pathCasts = requireNonNull(pathCasts, "pathCasts is null");
             this.replacement = requireNonNull(replacement, "replacement is null");
         }
 
@@ -411,7 +438,7 @@ public final class VariantPaths
             if (value == node.value() && body == node.body()) {
                 return node;
             }
-            if (value != node.value() && (value instanceof Reference || widenedIntegerColumn(value) != null)) {
+            if (value != node.value() && (value instanceof Reference || castIntegerColumn(value, pathCasts) != null)) {
                 // The planner only binds the value of a BETWEEN if it is not a column, and a range is only recognized on a column
                 return inlineSymbols(symbol -> symbol.equals(node.name()) ? value : symbol.toSymbolReference(), body);
             }
