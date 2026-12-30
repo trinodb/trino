@@ -439,6 +439,14 @@ properties:
     Hive Connector backed by Glue will not skip the archival of older table
     versions.
   - `false`
+* - `hive.metastore.glue.threads`
+  - Number of threads used to run Glue operations in parallel.
+  - `40`
+* - `hive.metastore.glue.assume-canonical-partition-keys`
+  - Push predicates on partition columns of non-character types, such as `BIGINT`
+    or `DATE`, to Glue. Only enable this if the partition values are stored in
+    their canonical string format.
+  - `false`
 :::
 
 (iceberg-glue-catalog)=
