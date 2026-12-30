@@ -31,6 +31,7 @@ import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.ProjectNode;
+import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
@@ -91,7 +92,7 @@ public class UseNonPartitionedJoinLookupSource
 
         double buildSideRowCount = getSourceTablesRowCount(build, context.getLookup(), context.getStatsProvider());
         if (Double.isNaN(buildSideRowCount)) {
-            // buildSideRowCount = NaN means stats are not available or build side contains join
+            // buildSideRowCount = NaN means stats are not available or build side contains join, unnest or table function
             return Result.empty();
         }
         if (buildSideRowCount >= getJoinPartitionedBuildMinRowCount(context.getSession())) {
@@ -153,7 +154,7 @@ public class UseNonPartitionedJoinLookupSource
     static double getSourceTablesRowCount(PlanNode node, Lookup lookup, StatsProvider statsProvider)
     {
         boolean hasExpandingNodes = PlanNodeSearcher.searchFrom(node, lookup)
-                .whereIsInstanceOfAny(JoinNode.class, UnnestNode.class)
+                .whereIsInstanceOfAny(JoinNode.class, UnnestNode.class, TableFunctionProcessorNode.class)
                 .matches();
         if (hasExpandingNodes) {
             return Double.NaN;

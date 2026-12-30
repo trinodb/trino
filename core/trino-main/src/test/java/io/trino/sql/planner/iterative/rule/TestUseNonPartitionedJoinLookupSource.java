@@ -203,6 +203,46 @@ public class TestUseNonPartitionedJoinLookupSource
     }
 
     @Test
+    public void testRepartitioningExchangeNotChangedIfBuildSideContainsTableFunction()
+    {
+        tester()
+                .assertThat(new UseNonPartitionedJoinLookupSource())
+                .on(p -> {
+                    Symbol a = p.symbol("a");
+                    Symbol b = p.symbol("b");
+                    return p.join(
+                            INNER,
+                            p.values(a),
+                            repartitioningExchange(p, b, p.tableFunctionProcessor(function -> function
+                                    .name("test_function")
+                                    .properOutputs(b))));
+                })
+                .doesNotFire();
+    }
+
+    @Test
+    public void testAggregationOverLocalRepartitioningExchangeNotChangedIfBuildSideContainsTableFunction()
+    {
+        tester()
+                .assertThat(new UseNonPartitionedJoinLookupSource())
+                .on(p -> {
+                    Symbol a = p.symbol("a");
+                    Symbol b = p.symbol("b");
+                    Symbol c = p.symbol("c");
+                    return p.join(
+                            INNER,
+                            p.values(a),
+                            p.aggregation(aggregation -> aggregation
+                                    .singleGroupingSet(b)
+                                    .source(repartitioningExchange(p, b, p.tableFunctionProcessor(function -> function
+                                            .name("test_function")
+                                            .properOutputs(b)
+                                            .source(p.values(c)))))));
+                })
+                .doesNotFire();
+    }
+
+    @Test
     public void testRepartitioningExchangeNotChangedIfBuildSideRowCountUnknown()
     {
         tester()
