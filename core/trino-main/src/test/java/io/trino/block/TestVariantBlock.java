@@ -612,6 +612,16 @@ class TestVariantBlock
                 Variant.NULL_VALUE,
                 null);
 
+        // An array with more than 255 elements has a larger heading
+        assertVariants(
+                VariantBlock.createShredded(
+                        1,
+                        metadataBlock(Variant.NULL_VALUE),
+                        new ArraySchema(new PrimitiveSchema(INTEGER, true), false),
+                        new ArrayNode(1, Optional.empty(), Optional.empty(), new int[] {0, 256}, new PrimitiveNode(Optional.empty(), RunLengthEncodedBlock.create(INTEGER, 1L, 256))),
+                        Optional.empty()),
+                Variant.ofArray(nCopies(256, Variant.ofInt(1))));
+
         assertThat(block.getShreddedArrayLength(0)).isEqualTo(4);
         assertThat(block.hasShreddedValue(1)).isTrue();
         assertThat(block.hasShreddedValue(2)).isFalse();
