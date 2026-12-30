@@ -107,6 +107,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -116,7 +117,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.stream.Stream;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -133,6 +133,7 @@ import static java.lang.String.format;
 import static java.util.Collections.unmodifiableList;
 import static java.util.Collections.unmodifiableMap;
 import static java.util.Collections.unmodifiableSet;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 
 public class Analysis
@@ -1354,16 +1355,9 @@ public class Analysis
                     NodeRef<Table> table = entry.getKey();
 
                     TableAndBranch tableAndBranch = new TableAndBranch(entry.getValue().getName(), entry.getValue().getBranch());
-                    List<ColumnInfo> columns = tableColumnReferences.values().stream()
-                            .map(tablesToColumns -> tablesToColumns.get(tableAndBranch))
-                            .filter(Objects::nonNull)
-                            .flatMap(Collection::stream)
-                            .distinct()
-                            .map(fieldName -> new ColumnInfo(
-                                    fieldName,
-                                    resolveColumnMask(table.getNode().getName(), fieldName, columnMasks.getOrDefault(table, ImmutableMap.of()))
-                                            .map(Expression::toString)))
-                            .collect(toImmutableList());
+                    Set<String> referencedColumns = referencedColumns(tableAndBranch);
+                    Map<Field, Expression> masks = columnMasks.getOrDefault(table, ImmutableMap.of());
+                    List<ColumnInfo> columns = resolveColumns(table.getNode().getName(), referencedColumns, masks);
 
                     TableEntry info = entry.getValue();
                     return new TableInfo(
@@ -1382,21 +1376,70 @@ public class Analysis
                 .collect(toImmutableList());
     }
 
-    private static Optional<Expression> resolveColumnMask(QualifiedName tableName, String fieldName, Map<Field, Expression> expressions)
+    private Set<String> referencedColumns(TableAndBranch tableAndBranch)
     {
-        QualifiedName qualifiedFieldName = concatIdentifier(tableName, fieldName);
-        return expressions.entrySet().stream()
-                .filter(fieldExpression -> fieldExpression.getKey().canResolve(qualifiedFieldName))
-                .collect(toOptional())
-                .map(Map.Entry::getValue);
+        Set<String> first = null;
+        Set<String> merged = null;
+        for (Map<TableAndBranch, Set<String>> tablesToColumns : tableColumnReferences.values()) {
+            Set<String> columns = tablesToColumns.get(tableAndBranch);
+            if (columns == null || columns.isEmpty()) {
+                continue;
+            }
+            if (first == null) {
+                first = columns;
+            }
+            else {
+                if (merged == null) {
+                    merged = new LinkedHashSet<>(first);
+                }
+                merged.addAll(columns);
+            }
+        }
+        if (merged != null) {
+            return merged;
+        }
+        if (first != null) {
+            return first;
+        }
+        return ImmutableSet.of();
     }
 
-    private static QualifiedName concatIdentifier(QualifiedName tableName, String fieldName)
+    private static List<ColumnInfo> resolveColumns(QualifiedName tableName, Set<String> referencedColumns, Map<Field, Expression> masks)
     {
-        return QualifiedName.of(Stream.concat(
-                        tableName.getOriginalParts().stream(),
-                        Stream.of(new Identifier(fieldName)))
-                .collect(toImmutableList()));
+        if (referencedColumns.isEmpty()) {
+            return ImmutableList.of();
+        }
+        if (masks.isEmpty()) {
+            ImmutableList.Builder<ColumnInfo> columns = ImmutableList.builderWithExpectedSize(referencedColumns.size());
+            for (String fieldName : referencedColumns) {
+                columns.add(new ColumnInfo(fieldName, Optional.empty()));
+            }
+            return columns.build();
+        }
+
+        Optional<QualifiedName> tablePrefix = Optional.of(tableName);
+        Map<String, List<Map.Entry<Field, Expression>>> masksByName = HashMap.newHashMap(masks.size());
+        for (Map.Entry<Field, Expression> entry : masks.entrySet()) {
+            Field field = entry.getKey();
+            if (field.getName().isPresent() && field.matchesPrefix(tablePrefix)) {
+                String key = Field.canonicalize(field.getName().get());
+                masksByName.computeIfAbsent(key, _ -> new ArrayList<>(1)).add(entry);
+            }
+        }
+
+        ImmutableList.Builder<ColumnInfo> columns = ImmutableList.builderWithExpectedSize(referencedColumns.size());
+        for (String fieldName : referencedColumns) {
+            // QualifiedName lowercases identifiers with Locale.ENGLISH before Field.canResolve compares them
+            List<Map.Entry<Field, Expression>> matches = masksByName.get(Field.canonicalize(fieldName.toLowerCase(ENGLISH)));
+            Optional<Expression> mask = Optional.empty();
+            if (matches != null) {
+                mask = matches.stream()
+                        .collect(toOptional())
+                        .map(Map.Entry::getValue);
+            }
+            columns.add(new ColumnInfo(fieldName, mask.map(Expression::toString)));
+        }
+        return columns.build();
     }
 
     public List<RoutineInfo> getRoutines()
