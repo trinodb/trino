@@ -1820,20 +1820,38 @@ public class TestParquetWriter
         // A row can have two fields with the same name, and the cast to a variant keeps both
         Slice object = Slices.allocate(encodedObjectSize(1, 4, 8));
         encodeObject(4, field -> field / 2, field -> Variant.ofByte((byte) field).data(), object, 0);
-        Variant value = Variant.from(Metadata.of(ImmutableList.of(Slices.utf8Slice("a"), Slices.utf8Slice("b"))), object);
-
-        // The first value is written, both for a field with its own column and for the other fields
-        ObjectSchema schema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(Slices.utf8Slice("a"), new PrimitiveSchema(TINYINT, true))), true);
-        MessageType shredded = new MessageType("schema", shredVariantType(createVariantGroup("v", OPTIONAL), schema));
-        assertThat(writeAndReadColumn(shredded, ImmutableMap.of(), VARIANT, variantBlock(ImmutableList.of(value))))
-                .containsExactly(Variant.ofObject(ImmutableMap.of(Slices.utf8Slice("a"), Variant.ofByte((byte) 0), Slices.utf8Slice("b"), Variant.ofByte((byte) 2))));
+        List<Slice> names = ImmutableList.of(Slices.utf8Slice("a"), Slices.utf8Slice("b"));
+        Variant value = Variant.from(Metadata.of(names), object);
+        List<Slice> manyNames = ImmutableList.<Slice>builder()
+                .addAll(names)
+                .addAll(IntStream.range(0, 5000).mapToObj(name -> Slices.utf8Slice("name" + name)).iterator())
+                .build();
+        Variant valueWithManyNames = Variant.from(Metadata.of(manyNames), object);
 
         // Metadata from other writers can have a name twice, so a repeated field can have two ids
         Slice repeatedField = Slices.allocate(encodedObjectSize(1, 2, 4));
         encodeObject(2, field -> field, field -> Variant.ofByte((byte) field).data(), repeatedField, 0);
         Variant repeatedName = Variant.from(Metadata.from(Slices.wrappedBuffer(metadataHeader(false, 1), (byte) 2, (byte) 0, (byte) 1, (byte) 2, (byte) 'b', (byte) 'b')), repeatedField);
-        assertThat(writeAndReadColumn(shredded, ImmutableMap.of(), VARIANT, variantBlock(ImmutableList.of(repeatedName))))
-                .containsExactly(Variant.ofObject(ImmutableMap.of(Slices.utf8Slice("b"), Variant.ofByte((byte) 0))));
+
+        // The first value is written, both for a field with its own column and for the other fields. The same ids can have other
+        // names in the next rows.
+        ObjectSchema schema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(Slices.utf8Slice("a"), new PrimitiveSchema(TINYINT, true))), true);
+        MessageType shredded = new MessageType("schema", shredVariantType(createVariantGroup("v", OPTIONAL), schema));
+        Variant expectedValue = Variant.ofObject(ImmutableMap.of(Slices.utf8Slice("a"), Variant.ofByte((byte) 0), Slices.utf8Slice("b"), Variant.ofByte((byte) 2)));
+        Variant expectedRepeatedName = Variant.ofObject(ImmutableMap.of(Slices.utf8Slice("b"), Variant.ofByte((byte) 0)));
+        List<Variant> values = ImmutableList.<Variant>builder()
+                // The columns of the names are remembered from the second row on, and used in the third
+                .addAll(nCopies(3, value))
+                .addAll(nCopies(3, repeatedName))
+                // There are too many names to remember
+                .addAll(nCopies(2, valueWithManyNames))
+                .build();
+        assertThat(writeAndReadColumn(shredded, ImmutableMap.of(), VARIANT, variantBlock(values)))
+                .containsExactlyElementsOf(ImmutableList.<Variant>builder()
+                        .addAll(nCopies(3, expectedValue))
+                        .addAll(nCopies(3, expectedRepeatedName))
+                        .addAll(nCopies(2, expectedValue))
+                        .build());
 
         // A field name can be empty
         ObjectSchema emptyName = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(Slices.EMPTY_SLICE, new PrimitiveSchema(TINYINT, true))), true);
