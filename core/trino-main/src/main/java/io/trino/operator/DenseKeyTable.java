@@ -145,7 +145,7 @@ final class DenseKeyTable
     }
 
     @Override
-    public long getGrownSizeInBytes()
+    public long getGrowthInBytes()
     {
         return sizeOfIntArray(calculateGrownKeysLength());
     }

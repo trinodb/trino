@@ -178,8 +178,8 @@ public final class GroupByHashYieldAssertion
                     // Hash table capacity should not have changed, because memory must be allocated first
                     assertThat(oldCapacity).isEqualTo((long) getHashCapacity.apply(operator));
 
-                    // The increase in hash memory should be twice the current capacity.
-                    long expectedHashBytes = getHashTableSizeInBytes(hashKeyType, oldCapacity * 2);
+                    // The increase in hash memory should be for a table of twice the current capacity.
+                    long expectedHashBytes = getHashTableGrowthInBytes(hashKeyType, oldCapacity);
                     assertThat(actualHashIncreased).isBetween(expectedHashBytes, expectedHashBytes + additionalMemoryInBytes);
 
                     // Output should be blocked as well
@@ -228,16 +228,30 @@ public final class GroupByHashYieldAssertion
         }
     }
 
+    private static long getHashTableGrowthInBytes(Type hashKeyType, int oldCapacity)
+    {
+        if (LongGroupByHash.isSupportedType(hashKeyType)) {
+            // the old slots, which have the key and an int, are free before the other copy of the keys is allocated
+            long oldSlotsSize = oldCapacity * (long) (getLongHashKeySize(hashKeyType) + Integer.BYTES);
+            return max(oldSlotsSize * 2, getHashTableSizeInBytes(hashKeyType, oldCapacity * 2) - oldSlotsSize);
+        }
+        return getHashTableSizeInBytes(hashKeyType, oldCapacity * 2);
+    }
+
     private static long getHashTableSizeInBytes(Type hashKeyType, int capacity)
     {
         if (LongGroupByHash.isSupportedType(hashKeyType)) {
             // the table has the key and an int for each slot, and there is another copy of the key for each group, of which there are at most capacity * 0.75
-            int keySize = LongGroupByHash.is64BitType(hashKeyType) ? Long.BYTES : Integer.BYTES;
-            return capacity * (long) (keySize * 1.75 + Integer.BYTES);
+            return capacity * (long) (getLongHashKeySize(hashKeyType) * 1.75 + Integer.BYTES);
         }
 
         // the directory of FlatHash has a control byte and an int group id for each slot
         return (long) capacity * (Byte.BYTES + Integer.BYTES);
+    }
+
+    private static int getLongHashKeySize(Type hashKeyType)
+    {
+        return LongGroupByHash.is64BitType(hashKeyType) ? Long.BYTES : Integer.BYTES;
     }
 
     public record GroupByHashYieldResult(int yieldCount, long maxReservedBytes, List<Page> output)

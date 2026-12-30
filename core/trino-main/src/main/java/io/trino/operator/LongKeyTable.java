@@ -76,18 +76,24 @@ final class LongKeyTable
     public static long getInitialSizeInBytes(int expectedSize)
     {
         int capacity = calculateCapacity(expectedSize);
-        return getArraysSizeInBytes(capacity, calculateMaxFill(capacity));
+        return sizeOfSlots(capacity) + sizeOfLongArray(calculateMaxFill(capacity));
     }
 
     @Override
-    protected long getSizeInBytes(int capacity, int maxFill)
+    protected long getSlotsSizeInBytes(int capacity)
     {
-        return getArraysSizeInBytes(capacity, maxFill);
+        return sizeOfSlots(capacity);
     }
 
-    private static long getArraysSizeInBytes(int capacity, int maxFill)
+    private static long sizeOfSlots(int capacity)
     {
-        return sizeOfLongArray(capacity) + sizeOfIntArray(capacity) + sizeOfLongArray(maxFill);
+        return sizeOfLongArray(capacity) + sizeOfIntArray(capacity);
+    }
+
+    @Override
+    protected long getKeysSizeInBytes(int maxFill)
+    {
+        return sizeOfLongArray(maxFill);
     }
 
     @Override
@@ -265,7 +271,7 @@ final class LongKeyTable
     }
 
     @Override
-    protected void rehash(int newCapacity, int newMaxFill)
+    protected void rehash(int newCapacity)
     {
         int newMask = newCapacity - 1;
         long[] oldKeys = keys;
@@ -287,6 +293,11 @@ final class LongKeyTable
         }
         keys = newKeys;
         groupIdsPlusOne = newGroupIdsPlusOne;
+    }
+
+    @Override
+    protected void growKeysByGroupId(int newMaxFill)
+    {
         keysByGroupId = Arrays.copyOf(keysByGroupId, newMaxFill);
     }
 }

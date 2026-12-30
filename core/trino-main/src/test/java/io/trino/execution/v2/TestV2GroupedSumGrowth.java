@@ -86,14 +86,16 @@ final class TestV2GroupedSumGrowth
     private static final long SEGMENTS = sizeOfLongArray(SEGMENT_SIZE) + sizeOfBooleanArray(SEGMENT_SIZE);
     private static final long IDS_STEP = sizeOfIntArray(CANCEL_IDS_ROWS) - sizeOfIntArray(ROWS);
     private static final DataSize LIMIT = DataSize.of(1408, KILOBYTE);
-    // Between NET_HASH_STEP (128 KiB) and REHASH_STEP (192 KiB).
+    // Less than REHASH_STEP (128 KiB), so the pool is short of memory during the rehash.
+    private static final long REHASH_HEADROOM = 98_304;
+    // What is left for the rest of the page: more than NET_HASH_STEP (128 KiB) and less than GROWTH_NET_STEP (384 KiB).
     private static final long HEADROOM = 163_840;
     private static final long GRANT = DataSize.of(2, MEGABYTE).toBytes();
 
     // Both inputs take the BIGINT hash from 4,096 to 8,192 slots on the
-    // second page (+147,456 B temporary rehash, +73,728 B net hash growth),
+    // second page (+98,304 B temporary rehash, +73,728 B net hash growth),
     // quantized to 64 KiB steps above the warmed builder.
-    private static final long REHASH_STEP = 196_608;
+    private static final long REHASH_STEP = 131_072;
     private static final long NET_HASH_STEP = 131_072;
     private static final long GROWTH_NET_STEP = 393_216;
 
@@ -302,12 +304,13 @@ final class TestV2GroupedSumGrowth
                     warm = aggregateBytes();
                     assertThat(warm).isPositive().isLessThan(LIMIT.toBytes());
                     assertThat(pressure.pool().getReservedBytes()).isEqualTo(warm + scanCharged);
-                    long headroom = mode == Mode.CANCEL_IDS ? IDS_STEP - 1 : HEADROOM;
+                    long headroom = mode == Mode.CANCEL_IDS ? IDS_STEP - 1 : REHASH_HEADROOM;
                     getDone(pressure.leave(headroom));
                     recorder = pressure.record(aggregation(), HashAggregationOperator.class, warm)
                             .onCharge((charge, current) -> {
                                 if (charge.method().equals("update")) {
-                                    assertThat(current.getFreeBytes()).isEqualTo(HEADROOM - REHASH_STEP).isNegative();
+                                    assertThat(current.getFreeBytes()).isEqualTo(REHASH_HEADROOM - REHASH_STEP).isNegative();
+                                    pressure.relieveBy(HEADROOM - REHASH_HEADROOM);
                                 }
                             });
                     pressure.onReserve(current -> {
