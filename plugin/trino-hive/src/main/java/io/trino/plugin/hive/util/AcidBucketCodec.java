@@ -57,6 +57,11 @@ public enum AcidBucketCodec
         };
     }
 
+    public static int decodeBucketId(int bucketProperty)
+    {
+        return forBucket(bucketProperty).decodeWriterId(bucketProperty);
+    }
+
     public abstract int decodeWriterId(int bucketProperty);
 
     public abstract int decodeStatementId(int bucketProperty);

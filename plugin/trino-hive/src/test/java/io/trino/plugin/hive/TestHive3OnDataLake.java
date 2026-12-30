@@ -461,6 +461,45 @@ class TestHive3OnDataLake
     }
 
     @Test
+    void testDeleteFromOriginalFilesInUnbucketedTable()
+    {
+        Session session = Session.builder(getQueryRunner().getDefaultSession())
+                .setCatalogSessionProperty("hive", "insert_existing_partitions_behavior", "APPEND")
+                .build();
+        String tableName = "test_delete_original_files_" + randomNameSuffix();
+        String hiveTable = getHiveTestTableName(tableName);
+        String testTable = getFullyQualifiedTestTableName(tableName);
+
+        hiveFlociDataLake.runOnHive("CREATE TABLE " + hiveTable + " (k int) STORED AS ORC TBLPROPERTIES ('transactional'='false')");
+        try {
+            // Hive fails to gather statistics of the non-transactional table
+            hiveFlociDataLake.runOnHive("SET hive.stats.autogather=false; INSERT INTO " + hiveTable + " VALUES (3), (4)");
+            hiveFlociDataLake.runOnHive("SET hive.stats.autogather=false; INSERT INTO " + hiveTable + " VALUES (1), (2)");
+            // Move the second file to bucket 1, so both files have the same synthetic row IDs except for the bucket
+            String key = hiveFlociDataLake.floci().listObjects(bucketName, HIVE_TEST_SCHEMA + "/" + tableName + "/").stream()
+                    .filter(name -> name.endsWith("/000000_0_copy_1"))
+                    .findFirst()
+                    .orElseThrow();
+            hiveFlociDataLake.floci().copyObject(bucketName, key, bucketName, key.replace("/000000_0_copy_1", "/000001_0"));
+            hiveFlociDataLake.floci().deleteObject(bucketName, key);
+            hiveFlociDataLake.runOnHive("ALTER TABLE " + hiveTable + " SET TBLPROPERTIES ('transactional'='true')");
+            assertThat((String) computeScalar("SELECT \"$path\" FROM " + testTable + " WHERE k = 1")).endsWith("/000001_0");
+
+            hiveFlociDataLake.runOnHive("DELETE FROM " + hiveTable + " WHERE k = 1");
+            assertQuery("SELECT k FROM " + testTable, "VALUES 2, 3, 4");
+
+            assertUpdate(session, "DELETE FROM " + testTable + " WHERE k = 2", 1);
+            assertQuery("SELECT k FROM " + testTable, "VALUES 3, 4");
+            assertThat(hiveFlociDataLake.runOnHive("SELECT k, count(*) OVER () FROM " + hiveTable))
+                    .containsPattern("[ |]+3[ |]+2[ |]+")
+                    .containsPattern("[ |]+4[ |]+2[ |]+");
+        }
+        finally {
+            hiveFlociDataLake.runOnHive("DROP TABLE " + hiveTable);
+        }
+    }
+
+    @Test
     void testSqlStandardAdminDdlAndOwnerPrivilegesOnRealHms()
     {
         Session adminRoleNone = sqlStandardSession("hive", new SelectedRole(NONE, Optional.empty()));
