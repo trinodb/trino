@@ -22,7 +22,7 @@ import java.util.Arrays;
 import java.util.Optional;
 
 import static io.airlift.slice.SizeOf.instanceSize;
-import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static java.lang.String.format;
@@ -43,6 +43,7 @@ public final class MapHashTables
     private final MapType mapType;
     private final HashBuildMode mode;
     private final int hashTableCount;
+    private final long retainedSizeInBytes;
 
     @SuppressWarnings("VolatileArrayField")
     @Nullable
@@ -53,27 +54,52 @@ public final class MapHashTables
         int[] hashTables = new int[keyBlock.getPositionCount() * HASH_MULTIPLIER];
         Arrays.fill(hashTables, -1);
         buildHashTable(mode, mapType, keyBlock, 0, keyBlock.getPositionCount(), hashTables);
-        return new MapHashTables(mapType, mode, 1, Optional.of(hashTables));
+        return new MapHashTables(mapType, mode, 1, hashTables.length, Optional.of(hashTables));
     }
 
     static MapHashTables create(HashBuildMode mode, MapType mapType, int hashTableCount, Block keyBlock, int[] offsets, @Nullable long[] valueIsValid)
     {
-        MapHashTables hashTables = new MapHashTables(mapType, mode, hashTableCount, Optional.empty());
-        hashTables.buildAllHashTables(keyBlock, offsets, valueIsValid);
+        MapHashTables hashTables = new MapHashTables(mapType, mode, hashTableCount, keyBlock.getPositionCount() * HASH_MULTIPLIER, Optional.empty());
+        switch (mode) {
+            case DUPLICATE_NOT_CHECKED -> {
+                // Validate that no key is null at build time; hash table construction waits for the first lookup.
+                if (keyBlock.mayHaveNull()) {
+                    verifyNoNullKeys(keyBlock, offsets, hashTableCount);
+                }
+            }
+            // Strict modes validate duplicates and null keys when the block is built.
+            case STRICT_EQUALS, STRICT_NOT_DISTINCT_FROM -> hashTables.buildAllHashTables(keyBlock, offsets, valueIsValid);
+        }
         return hashTables;
     }
 
-    MapHashTables(MapType mapType, HashBuildMode mode, int hashTableCount, Optional<int[]> hashTables)
+    private static void verifyNoNullKeys(Block keyBlock, int[] offsets, int hashTableCount)
+    {
+        for (int i = 0; i < hashTableCount; i++) {
+            int keyOffset = offsets[i];
+            int keyCount = offsets[i + 1] - keyOffset;
+            for (int j = 0; j < keyCount; j++) {
+                if (keyBlock.isNull(keyOffset + j)) {
+                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "map key cannot be null");
+                }
+            }
+        }
+    }
+
+    MapHashTables(MapType mapType, HashBuildMode mode, int hashTableCount, int expectedHashTableSize, Optional<int[]> hashTables)
     {
         this.mapType = mapType;
         this.mode = mode;
         this.hashTableCount = hashTableCount;
         this.hashTables = hashTables.orElse(null);
+        // Charge the table size up front so MapBlock and SqlMap retained sizes remain constant when tables are built lazily.
+        int tableSize = this.hashTables != null ? this.hashTables.length : expectedHashTableSize;
+        this.retainedSizeInBytes = INSTANCE_SIZE + sizeOfIntArray(tableSize);
     }
 
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + sizeOf(hashTables);
+        return retainedSizeInBytes;
     }
 
     /**

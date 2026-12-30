@@ -14,6 +14,11 @@
 
 package io.trino.block;
 
+import io.trino.array.BlockBigArray;
+import io.trino.array.ReferenceCountMap;
+import io.trino.array.SqlMapBigArray;
+import io.trino.array.SqlRowBigArray;
+import io.trino.spi.block.ArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ByteArrayBlock;
@@ -21,6 +26,7 @@ import io.trino.spi.block.DuplicateMapKeyException;
 import io.trino.spi.block.MapBlock;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.SqlMap;
+import io.trino.spi.block.SqlRow;
 import io.trino.spi.type.MapType;
 import org.junit.jupiter.api.Test;
 
@@ -32,6 +38,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
 
+import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
@@ -419,6 +426,73 @@ public class TestMapBlock
             int expectedSize = getExpectedEstimatedDataSize(expectedValues[i]);
             assertThat(block.getEstimatedDataSizeForStats(i)).isEqualTo(expectedSize);
         }
+    }
+
+    @Test
+    public void testMapRegionsWithLazyHashTablesInReferenceCountMap()
+    {
+        Map<String, Long>[] expectedValues = createTestMap(3, 4, 2, 5);
+        MapBlock mapBlock = (MapBlock) createBlockBuilderWithValues(expectedValues).build();
+        assertThat(mapBlock.isHashTablesPresent()).isFalse();
+
+        MapBlock firstRegion = mapBlock.getRegion(0, 2);
+        MapBlock secondRegion = mapBlock.getRegion(2, 2);
+
+        // Cold MapBlock region stored in BlockBigArray, warmed by lookup, then cleared: sizeOf() must return to initialSize
+        BlockBigArray bigArray = new BlockBigArray();
+        bigArray.ensureCapacity(2);
+        long initialBigArraySize = bigArray.sizeOf();
+        bigArray.set(0, firstRegion);
+        long sizeWithColdRegion = bigArray.sizeOf();
+        assertThat(firstRegion.getMap(0).seekKey(utf8Slice("key0"))).isNotEqualTo(-1);
+        assertThat(firstRegion.isHashTablesPresent()).isTrue();
+        assertThat(secondRegion.isHashTablesPresent()).isTrue();
+        bigArray.set(0, null);
+        assertThat(bigArray.sizeOf()).isEqualTo(initialBigArraySize);
+
+        // Warmed regions sharing MapHashTables count shared parts once and return sizeOf() to initialSize on clear
+        bigArray.set(0, firstRegion);
+        assertThat(bigArray.sizeOf()).isEqualTo(sizeWithColdRegion);
+        bigArray.set(1, secondRegion);
+        assertThat(bigArray.sizeOf() - sizeWithColdRegion).isEqualTo(instanceSize(MapBlock.class));
+        bigArray.set(0, null);
+        bigArray.set(1, null);
+        assertThat(bigArray.sizeOf()).isEqualTo(initialBigArraySize);
+
+        // Cold SqlMap stored in SqlMapBigArray, warmed by lookup, then cleared: sizeOf() must return to initialSize
+        MapBlock coldForSqlMap = (MapBlock) createBlockBuilderWithValues(expectedValues).build();
+        assertThat(coldForSqlMap.isHashTablesPresent()).isFalse();
+        SqlMap coldSqlMap = coldForSqlMap.getMap(0);
+        SqlMapBigArray sqlMapBigArray = new SqlMapBigArray();
+        sqlMapBigArray.ensureCapacity(1);
+        long initialSqlMapArraySize = sqlMapBigArray.sizeOf();
+        sqlMapBigArray.set(0, coldSqlMap);
+        assertThat(coldSqlMap.seekKey(utf8Slice("key0"))).isNotEqualTo(-1);
+        assertThat(coldForSqlMap.isHashTablesPresent()).isTrue();
+        sqlMapBigArray.set(0, null);
+        assertThat(sqlMapBigArray.sizeOf()).isEqualTo(initialSqlMapArraySize);
+
+        // Cold SqlRow with direct MapBlock and ArrayBlock(MapBlock) fields stored in SqlRowBigArray, warmed, then cleared
+        MapBlock coldForRow = (MapBlock) createBlockBuilderWithValues(expectedValues).build();
+        ArrayBlock coldArrayOfMap = ArrayBlock.fromElementBlock(1, Optional.empty(), new int[] {0, coldForRow.getPositionCount()}, coldForRow);
+        assertThat(coldForRow.isHashTablesPresent()).isFalse();
+        SqlRow coldSqlRow = new SqlRow(0, new Block[] {coldForRow, coldArrayOfMap});
+        SqlRowBigArray sqlRowBigArray = new SqlRowBigArray();
+        sqlRowBigArray.ensureCapacity(1);
+        long initialSqlRowArraySize = sqlRowBigArray.sizeOf();
+        sqlRowBigArray.set(0, coldSqlRow);
+        assertThat(coldForRow.getMap(0).seekKey(utf8Slice("key0"))).isNotEqualTo(-1);
+        assertThat(coldForRow.isHashTablesPresent()).isTrue();
+        sqlRowBigArray.set(0, null);
+        assertThat(sqlRowBigArray.sizeOf()).isEqualTo(initialSqlRowArraySize);
+
+        // ReferenceCountMap tracking keys stay stable across lazy build
+        MapBlock coldForRefCount = (MapBlock) createBlockBuilderWithValues(expectedValues).build();
+        ReferenceCountMap referenceCountMap = new ReferenceCountMap();
+        coldForRefCount.retainedBytesForEachPart((part, _) -> referenceCountMap.incrementAndGet(part));
+        assertThat(coldForRefCount.getMap(0).seekKey(utf8Slice("key0"))).isNotEqualTo(-1);
+        coldForRefCount.retainedBytesForEachPart((part, _) -> assertThat(referenceCountMap.decrementAndGet(part)).isEqualTo(0));
+        assertThat(referenceCountMap).isEmpty();
     }
 
     private static int getExpectedEstimatedDataSize(Map<String, Long> map)

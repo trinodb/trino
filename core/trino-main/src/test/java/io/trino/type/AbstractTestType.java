@@ -20,6 +20,7 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
+import io.trino.block.BlockAssertions;
 import io.trino.json.Json;
 import io.trino.json.JsonItems;
 import io.trino.spi.block.Block;
@@ -416,7 +417,7 @@ public abstract class AbstractTestType
                 assertThat((Slice) readFlatMethod.invokeExact(fixed, elementFixedOffset, variable, variableOffset)).isEqualTo(expectedStackValue);
             }
             else if (type.getJavaType() == Block.class) {
-                assertBlockEquals((Block) readFlatMethod.invokeExact(fixed, elementFixedOffset, variable, variableOffset), (Block) expectedStackValue);
+                BlockAssertions.assertBlockEquals(((ArrayType) type).getElementType(), (Block) readFlatMethod.invokeExact(fixed, elementFixedOffset, variable, variableOffset), (Block) expectedStackValue);
             }
             else if (stackStackEqualOperator != null) {
                 assertThat((Boolean) stackStackEqualOperator.invoke(readFlatMethod.invoke(fixed, elementFixedOffset, variable, variableOffset), expectedStackValue)).isTrue();
@@ -602,12 +603,12 @@ public abstract class AbstractTestType
             assertThat((Slice) readBlockMethod.invokeExact(block, position)).isEqualTo(expectedStackValue);
         }
         else if (type.getJavaType() == Block.class) {
-            assertBlockEquals((Block) type.getObject(block, position), (Block) expectedStackValue);
+            BlockAssertions.assertBlockEquals(((ArrayType) type).getElementType(), (Block) type.getObject(block, position), (Block) expectedStackValue);
             assertThatThrownBy(() -> type.getBoolean(block, position)).isInstanceOf(UnsupportedOperationException.class);
             assertThatThrownBy(() -> type.getLong(block, position)).isInstanceOf(UnsupportedOperationException.class);
             assertThatThrownBy(() -> type.getDouble(block, position)).isInstanceOf(UnsupportedOperationException.class);
             assertThatThrownBy(() -> type.getSlice(block, position)).isInstanceOf(UnsupportedOperationException.class);
-            assertBlockEquals((Block) readBlockMethod.invokeExact(block, position), (Block) expectedStackValue);
+            BlockAssertions.assertBlockEquals(((ArrayType) type).getElementType(), (Block) readBlockMethod.invokeExact(block, position), (Block) expectedStackValue);
         }
         else {
             if (stackStackEqualOperator != null) {
