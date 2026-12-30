@@ -223,6 +223,15 @@ with Parquet files performed by supported object storage connectors:
   - Maximum allowed size of a parquet page during reads. Files with parquet pages
     larger than this will generate an exception on read.
   - `500MB`
+* - `parquet.max-read-block-size`
+  - Soft maximum [data size](prop-type-data-size) of the blocks of data produced by
+    the reader. The equivalent catalog session property is
+    `parquet_max_read_block_size`.
+  - `16MB`
+* - `parquet.max-merge-distance`
+  - Maximum [data size](prop-type-data-size) of the gap between two ranges of a file
+    for them to be merged into a single read request.
+  - `1MB`
 :::
 
 [](file-compression) is automatically performed and some details can be
