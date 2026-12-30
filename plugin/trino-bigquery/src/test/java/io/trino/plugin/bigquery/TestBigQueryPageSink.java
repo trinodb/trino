@@ -34,7 +34,15 @@ import com.google.protobuf.DynamicMessage;
 import com.google.protobuf.InvalidProtocolBufferException;
 import com.google.rpc.Status;
 import io.airlift.slice.Slice;
+import io.grpc.CallOptions;
+import io.grpc.Channel;
+import io.grpc.ClientCall;
+import io.grpc.ClientInterceptor;
+import io.grpc.ForwardingClientCall.SimpleForwardingClientCall;
+import io.grpc.ForwardingClientCallListener.SimpleForwardingClientCallListener;
 import io.grpc.ManagedChannel;
+import io.grpc.Metadata;
+import io.grpc.MethodDescriptor;
 import io.grpc.Server;
 import io.grpc.StatusRuntimeException;
 import io.grpc.inprocess.InProcessChannelBuilder;
@@ -268,6 +276,7 @@ final class TestBigQueryPageSink
         private final List<RowData> receivedRows = synchronizedList(new ArrayList<>());
         private final CountDownLatch requestReceived = new CountDownLatch(1);
         private final AtomicReference<CountDownLatch> streamClosed = new AtomicReference<>(new CountDownLatch(1));
+        private final AtomicReference<CountDownLatch> clientStreamClosed = new AtomicReference<>(new CountDownLatch(1));
         private final AtomicReference<StreamObserver<AppendRowsResponse>> activeResponseObserver = new AtomicReference<>();
         private final Server server;
         private final ManagedChannel channel;
@@ -378,6 +387,36 @@ final class TestBigQueryPageSink
                     .start();
             channel = InProcessChannelBuilder.forName(serverName)
                     .directExecutor()
+                    .intercept(new ClientInterceptor()
+                    {
+                        @Override
+                        public <ReqT, RespT> ClientCall<ReqT, RespT> interceptCall(MethodDescriptor<ReqT, RespT> method, CallOptions callOptions, Channel next)
+                        {
+                            ClientCall<ReqT, RespT> call = next.newCall(method, callOptions);
+                            if (!method.getFullMethodName().equals(BigQueryWriteGrpc.getAppendRowsMethod().getFullMethodName())) {
+                                return call;
+                            }
+                            CountDownLatch currentClientStreamClosed = new CountDownLatch(1);
+                            clientStreamClosed.set(currentClientStreamClosed);
+                            return new SimpleForwardingClientCall<>(call)
+                            {
+                                @Override
+                                public void start(Listener<RespT> responseListener, Metadata headers)
+                                {
+                                    super.start(new SimpleForwardingClientCallListener<>(responseListener)
+                                    {
+                                        @Override
+                                        public void onClose(io.grpc.Status status, Metadata trailers)
+                                        {
+                                            // The writer records the close inside super.onClose, so count down after it
+                                            super.onClose(status, trailers);
+                                            currentClientStreamClosed.countDown();
+                                        }
+                                    }, headers);
+                                }
+                            };
+                        }
+                    })
                     .build();
             BigQueryWriteSettings settings = BigQueryWriteSettings.newBuilder()
                     .setCredentialsProvider(NoCredentialsProvider.create())
@@ -406,8 +445,12 @@ final class TestBigQueryPageSink
         }
 
         public void failActiveStream(io.grpc.Status status)
+                throws InterruptedException
         {
+            CountDownLatch closed = clientStreamClosed.get();
             activeResponseObserver.get().onError(status.asRuntimeException());
+            // The in-process transport can deliver the close to the writer after onError returns
+            assertThat(closed.await(10, SECONDS)).isTrue();
         }
 
         public int createWriteStreamCalls()
