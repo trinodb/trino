@@ -31,6 +31,7 @@ import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.TableWriterNode;
 import io.trino.testing.PlanTester;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
@@ -40,21 +41,26 @@ import java.util.OptionalInt;
 
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.SystemSessionProperties.DETERMINE_PARTITION_COUNT_FOR_WRITE_ENABLED;
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_MIN_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.MAX_HASH_PARTITION_COUNT;
+import static io.trino.SystemSessionProperties.MAX_WRITER_TASK_COUNT;
 import static io.trino.SystemSessionProperties.MIN_HASH_PARTITION_COUNT;
+import static io.trino.SystemSessionProperties.MIN_HASH_PARTITION_COUNT_FOR_WRITE;
 import static io.trino.SystemSessionProperties.MIN_INPUT_ROWS_PER_TASK;
 import static io.trino.SystemSessionProperties.MIN_INPUT_SIZE_PER_TASK;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
+import static io.trino.SystemSessionProperties.SCALE_WRITERS;
 import static io.trino.spi.statistics.TableStatistics.empty;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUTION;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
@@ -524,6 +530,35 @@ public class TestDeterminePartitionCount
                                                 node(FilterNode.class,
                                                         tableScan("table_with_stats_a", ImmutableMap.of("column_a", "column_a", "column_b_0", "column_b")))))),
                                 tableScan("table_with_stats_b", ImmutableMap.of("column_b_4", "column_b")))));
+    }
+
+    @Test
+    public void testPartitionCountDoesNotExceedMaxWriterTaskCount()
+    {
+        assertWriterPartitionCount(100, 10);
+        assertWriterPartitionCount(5, 5);
+    }
+
+    private void assertWriterPartitionCount(int maxWriterTaskCount, int expectedPartitionCount)
+    {
+        assertDistributedPlan(
+                "INSERT INTO table_without_stats_a SELECT * FROM table_with_stats_a",
+                Session.builder(getPlanTester().getDefaultSession())
+                        .setSystemProperty(DETERMINE_PARTITION_COUNT_FOR_WRITE_ENABLED, "true")
+                        .setSystemProperty(MAX_HASH_PARTITION_COUNT, "100")
+                        .setSystemProperty(MIN_HASH_PARTITION_COUNT_FOR_WRITE, "4")
+                        .setSystemProperty(MIN_INPUT_SIZE_PER_TASK, "20MB")
+                        .setSystemProperty(MIN_INPUT_ROWS_PER_TASK, "400")
+                        .setSystemProperty(SCALE_WRITERS, "false")
+                        .setSystemProperty(MAX_WRITER_TASK_COUNT, Integer.toString(maxWriterTaskCount))
+                        .build(),
+                anyTree(
+                        node(TableWriterNode.class,
+                                exchange(LOCAL,
+                                        exchange(REMOTE,
+                                                REPARTITION,
+                                                OptionalInt.of(expectedPartitionCount),
+                                                node(TableScanNode.class))))));
     }
 
     @Test
