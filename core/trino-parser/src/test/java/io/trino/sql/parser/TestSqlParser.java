@@ -1420,6 +1420,21 @@ public class TestSqlParser
     }
 
     @Test
+    public void testTrailingSemicolon()
+    {
+        assertThat(statement("SELECT 1;")).isEqualTo(SQL_PARSER.createStatement("SELECT 1"));
+        assertThat(statement("SELECT ';' AS value;")).isEqualTo(SQL_PARSER.createStatement("SELECT ';' AS value"));
+        assertThat(statement("SELECT 1; -- end")).isEqualTo(SQL_PARSER.createStatement("SELECT 1"));
+    }
+
+    @Test
+    public void testSingleStatementRejectsAdditionalInput()
+    {
+        assertStatementIsInvalid("SELECT 1; SELECT 2");
+        assertStatementIsInvalid("SELECT 1;;");
+    }
+
+    @Test
     public void testSelectWithLimit()
     {
         assertThat(statement("SELECT * FROM table1 LIMIT 2"))
@@ -2151,7 +2166,7 @@ public class TestSqlParser
                         location(1, 1),
                         QualifiedName.of(ImmutableList.of(new Identifier(location(1, 15), "foo-bar", true), new Identifier(location(1, 25), "baz", false)))));
         assertStatementIsInvalid("RESET SESSION foo-bar.name")
-                .withMessage("line 1:18: mismatched input '-'. Expecting: '.', <EOF>");
+                .withMessage("line 1:18: mismatched input '-'. Expecting: '.', ';', <EOF>");
     }
 
     @Test
@@ -6073,7 +6088,7 @@ public class TestSqlParser
                         new PathElement(location(1, 39), Optional.empty(), new Identifier(location(1, 39), "their!names", true))))));
 
         assertStatementIsInvalid("SET PATH one.too.many, qualifiers")
-                .withMessage("line 1:17: mismatched input '.'. Expecting: ',', <EOF>");
+                .withMessage("line 1:17: mismatched input '.'. Expecting: ',', ';', <EOF>");
 
         assertThatThrownBy(() -> SQL_PARSER.createStatement("SET PATH "))
                 .isInstanceOf(ParsingException.class)
@@ -6907,7 +6922,7 @@ public class TestSqlParser
                                         new Identifier(location(1, 60), "test", true),
                                         new Identifier(location(1, 67), "foo", true))), true)));
         assertStatementIsInvalid("PREPARE statement1 FROM DROP VIEW IF EXISTS catalog-test.test.foo")
-                .withMessage("line 1:52: mismatched input '-'. Expecting: '.', <EOF>");
+                .withMessage("line 1:52: mismatched input '-'. Expecting: '.', ';', <EOF>");
     }
 
     @Test
@@ -9780,7 +9795,7 @@ public class TestSqlParser
         assertThat(statement("SET SESSION AUTHORIZATION 'user'"))
                 .isEqualTo(new SetSessionAuthorization(location(1, 1), new StringLiteral(location(1, 27), "user")));
 
-        assertStatementIsInvalid("SET SESSION AUTHORIZATION user-a").withMessage("line 1:31: mismatched input '-'. Expecting: <EOF>");
+        assertStatementIsInvalid("SET SESSION AUTHORIZATION user-a").withMessage("line 1:31: mismatched input '-'. Expecting: ';', <EOF>");
         assertThat(statement("SET SESSION AUTHORIZATION \"user-a\""))
                 .isEqualTo(new SetSessionAuthorization(location(1, 1), new Identifier(location(1, 27), "user-a", true)));
         assertThat(statement("SET SESSION AUTHORIZATION 'user-a'"))
