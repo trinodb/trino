@@ -218,18 +218,15 @@ public class VariableWidthBlockBuilder
                     previousOffset += length;
                     offsets[positionCount + i + 1] = previousOffset;
                 }
-                if (valueIsValid != null) {
-                    setBits(valueIsValid, 0, positionCount, count);
-                }
             }
             else {
                 // zero length array
                 Arrays.fill(offsets, positionCount + 1, positionCount + count + 1, offsets[positionCount]);
-                if (valueIsValid != null) {
-                    setBits(valueIsValid, 0, positionCount, count);
-                }
             }
 
+            if (valueIsValid != null) {
+                setBits(valueIsValid, 0, positionCount, count);
+            }
             hasNonNullValue = true;
         }
         positionCount += count;
