@@ -116,6 +116,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
+import static io.trino.parquet.ParquetReaderUtils.isOnlyPlainEncodingPages;
 import static io.trino.parquet.ParquetValidationUtils.validateParquet;
 import static io.trino.parquet.ParquetWriteValidation.StatisticsValidation.createStatisticsValidationBuilder;
 import static io.trino.parquet.ParquetWriteValidation.WriteChecksumBuilder.createWriteChecksumBuilder;
@@ -1106,7 +1107,8 @@ public class ParquetReader
             PrimitiveTypeName primitiveType,
             long estimatedUncompressedBytesPerValue,
             boolean dictionaryEncoded,
-            boolean hasNulls) {}
+            boolean hasNulls,
+            boolean randomAccess) {}
 
     private enum SelectedPositionsReadMode
     {
@@ -1143,8 +1145,16 @@ public class ParquetReader
                     primitiveField.getDescriptor().getPrimitiveType().getPrimitiveTypeName(),
                     valueCount == 0 ? 1 : max(1, metadata.getTotalUncompressedSize() / valueCount),
                     isOnlyDictionaryEncodingPages(metadata),
-                    hasNulls);
+                    hasNulls,
+                    isOnlyPlainEncodingPages(metadata) && columnReaders.get(primitiveField.getId()).isPlainRandomAccess());
             selectedPositionsPushdownCharacteristics.put(primitiveField.getId(), characteristics);
+        }
+        // Selected values that are read without decoding the ones between them do not have to be close to each other
+        if (characteristics.randomAccess()
+                && selectedPercentageAtMost(batchSize, selectedPositions.positionCount(), MAX_FIXED_WIDTH_SELECTED_PERCENTAGE)
+                && selectedPositions.strictlyAscending()
+                && !selectedPositions.isSingleRunAtPageEdge()) {
+            return SelectedPositionsReadMode.ROW;
         }
         boolean potentiallyRowSelectionBeneficial = isRowSelectionBeneficial(
                 batchSize,

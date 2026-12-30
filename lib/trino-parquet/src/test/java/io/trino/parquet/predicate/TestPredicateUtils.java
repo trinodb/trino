@@ -26,6 +26,7 @@ import java.util.Set;
 
 import static com.google.common.collect.Sets.union;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
+import static io.trino.parquet.ParquetReaderUtils.isOnlyPlainEncodingPages;
 import static io.trino.parquet.predicate.PredicateUtils.isStatisticsOverflow;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -118,6 +119,15 @@ public class TestPredicateUtils
 
         // Simulate fallback to plain encoding e.g. too many unique entries
         assertThat(isOnlyDictionaryEncodingPages(createColumnMetaDataV2(RLE_DICTIONARY, PLAIN))).isFalse();
+    }
+
+    @Test
+    public void testPlainEncoding()
+    {
+        assertThat(isOnlyPlainEncodingPages(createColumnMetaDataV1(ImmutableSet.of(BIT_PACKED, RLE, PLAIN)))).isTrue();
+        assertThat(isOnlyPlainEncodingPages(createColumnMetaDataV1(ImmutableSet.of(BIT_PACKED, RLE, PLAIN_DICTIONARY, PLAIN)))).isFalse();
+        assertThat(isOnlyPlainEncodingPages(createColumnMetaDataV2(PLAIN))).isTrue();
+        assertThat(isOnlyPlainEncodingPages(createColumnMetaDataV2(RLE_DICTIONARY, PLAIN))).isFalse();
     }
 
     private ColumnChunkMetadata createColumnMetaDataV2(Encoding... dataEncodings)

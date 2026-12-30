@@ -67,7 +67,9 @@ public class TestBenchmarkParquetSelectedPositions
         assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.INTEGER, 0.10, 0, 0, false);
         assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.INTEGER, 0.05, 20, 0, 0, true);
         assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.INTEGER, 0.05, 24, 0, 0, true);
-        assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.INTEGER, 0.05, 28, 0, 0, false);
+        // Plain integers are randomly accessible, so the selected runs do not have to be far apart
+        assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.INTEGER, 0.05, 28, 0, 0, true);
+        assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.VARCHAR, 0.05, 28, 0, 0, false);
         assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.INTEGER, 0.20, 0, 50, true);
         assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.VARCHAR, 0.25, 0, 0, true);
         assertAdaptiveDecision(BenchmarkParquetSelectedPositions.DataType.VARCHAR, 0.50, 0, 0, false);
@@ -125,11 +127,11 @@ public class TestBenchmarkParquetSelectedPositions
             throws Exception
     {
         assertAdaptiveDecision(
-                BenchmarkParquetSelectedPositions.DataType.INTEGER,
+                BenchmarkParquetSelectedPositions.DataType.VARCHAR,
                 BenchmarkParquetSelectedPositions.SelectionShape.RUNS,
                 true);
         assertAdaptiveDecision(
-                BenchmarkParquetSelectedPositions.DataType.INTEGER,
+                BenchmarkParquetSelectedPositions.DataType.VARCHAR,
                 BenchmarkParquetSelectedPositions.SelectionShape.SKEWED_RUNS,
                 false);
     }

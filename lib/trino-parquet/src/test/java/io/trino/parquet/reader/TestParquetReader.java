@@ -1328,13 +1328,13 @@ public class TestParquetReader
     }
 
     @Test
-    public void testUnselectedReadsShareDictionary()
+    public void testReadsShareDictionary()
             throws IOException
     {
         int rowCount = 8_192;
         int dictionarySize = 1_024;
-        List<Type> types = ImmutableList.of(VARCHAR);
-        List<String> columnNames = ImmutableList.of("value");
+        List<Type> types = ImmutableList.of(VARCHAR, BIGINT);
+        List<String> columnNames = ImmutableList.of("value", "row");
         BlockBuilder values = VARCHAR.createBlockBuilder(null, rowCount);
         for (int position = 0; position < rowCount; position++) {
             VARCHAR.writeSlice(values, utf8Slice("%04d".formatted(position % dictionarySize) + "x".repeat(60)));
@@ -1344,7 +1344,7 @@ public class TestParquetReader
                         ParquetWriterOptions.builder().setMaxPageValueCount(rowCount).build(),
                         types,
                         columnNames,
-                        ImmutableList.of(new Page(values.build()))),
+                        ImmutableList.of(new Page(values.build(), sequentialBigints(rowCount)))),
                 ParquetReaderOptions.defaultOptions());
         ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, Optional.empty());
         try (ParquetReader reader = createParquetReader(dataSource, parquetMetadata, newSimpleAggregatedMemoryContext(), types, columnNames)) {
@@ -1360,6 +1360,19 @@ public class TestParquetReader
             assertThat(second.getDictionary()).isSameAs(first.getDictionary());
             assertThat(VARCHAR.getSlice(first, 0).toStringUtf8()).isEqualTo("%04d".formatted(firstPosition % dictionarySize) + "x".repeat(60));
             assertThat(VARCHAR.getSlice(second, 0).toStringUtf8()).isEqualTo("%04d".formatted((firstPosition + first.getPositionCount()) % dictionarySize) + "x".repeat(60));
+
+            // The scattered rows of the plain column are read one by one, and the other column is read in full
+            int[] positions = {10, 100, 200};
+            for (int batch = 0; batch < 2; batch++) {
+                page = reader.nextPage();
+                assertThat(page.trySelectPositions(positions, 0, positions.length)).isTrue();
+                DictionaryBlock selected = (DictionaryBlock) page.getBlock(0);
+                assertThat(selected.getDictionary()).isSameAs(first.getDictionary());
+                for (int position = 0; position < positions.length; position++) {
+                    assertThat(VARCHAR.getSlice(selected, position).toStringUtf8())
+                            .isEqualTo("%04d".formatted(BIGINT.getLong(page.getBlock(1), position) % dictionarySize) + "x".repeat(60));
+                }
+            }
         }
     }
 
