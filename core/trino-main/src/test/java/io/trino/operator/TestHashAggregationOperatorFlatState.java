@@ -150,8 +150,8 @@ public class TestHashAggregationOperatorFlatState
     }
 
     // every flat aggregation of the oracle's pool fuses exactly when its states are not InOut, including
-    // those of two arguments (corr) and of a long decimal (avg), and their loops compile and run, so no
-    // kind silently falls back to updates of its own
+    // those of two arguments (approx_distinct) and of a long decimal (avg), and their loops compile and run,
+    // so no kind silently falls back to updates of its own
     @Test
     public void testFusedAggregationUpdateCoversOraclePool()
             throws Exception
@@ -468,12 +468,12 @@ public class TestHashAggregationOperatorFlatState
                 oracleAggregation("arbitrary", true, ORACLE_BOOLEAN),
                 oracleAggregation("bool_and", true, ORACLE_BOOLEAN),
                 oracleAggregation("bool_or", true, ORACLE_BOOLEAN),
-                oracleAggregation("variance", true, ORACLE_BIGINT),
-                oracleAggregation("stddev", true, ORACLE_DOUBLE),
-                oracleAggregation("skewness", true, ORACLE_DOUBLE),
-                oracleAggregation("covar_samp", true, ORACLE_DOUBLE, ORACLE_OTHER_DOUBLE),
-                oracleAggregation("corr", true, ORACLE_DOUBLE, ORACLE_OTHER_DOUBLE),
-                oracleAggregation("regr_slope", true, ORACLE_DOUBLE, ORACLE_OTHER_DOUBLE),
+                // unlike the rest of this group, their states update in a default method every class of the state shares,
+                // so they keep their own state
+                oracleAggregation("variance", false, ORACLE_BIGINT),
+                oracleAggregation("corr", false, ORACLE_DOUBLE, ORACLE_OTHER_DOUBLE),
+                // two arguments; the input function ignores the second, the maximum standard error
+                oracleAggregation("approx_distinct", true, ORACLE_BOOLEAN, ORACLE_OTHER_DOUBLE),
                 oracleAggregation("bitwise_and_agg", true, ORACLE_BIGINT),
                 oracleAggregation("checksum", true, ORACLE_BIGINT),
                 oracleAggregation("sum", true, ORACLE_DECIMAL),

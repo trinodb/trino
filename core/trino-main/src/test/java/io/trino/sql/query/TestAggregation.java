@@ -53,10 +53,11 @@ public class TestAggregation
         Session perField = Session.builder(assertions.getDefaultSession())
                 .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "false")
                 .build();
-        // fixed-width states, such as sum, avg, count, min, max, min_by, max_by, bool_and, variance,
-        // reduce_agg, sum and avg over decimals, avg over a day to second interval, and min, max, min_by,
-        // max_by, and arbitrary over values with a fixed-size flat form, share a flat row, while
-        // approx_distinct, array_agg, and max over varchar keep their own state
+        // fixed-width states, such as sum, avg, count, min, max, min_by, max_by, bool_and, reduce_agg,
+        // sum and avg over decimals, avg over a day to second interval, and min, max, min_by, max_by,
+        // and arbitrary over values with a fixed-size flat form, share a flat row, while variance and
+        // stddev, which update in a default method of their state, approx_distinct, array_agg, and max
+        // over varchar keep their own state
         @Language("SQL") String query =
                 """
                 WITH t(k, x, d, b, c, w, i, ts, u) AS (

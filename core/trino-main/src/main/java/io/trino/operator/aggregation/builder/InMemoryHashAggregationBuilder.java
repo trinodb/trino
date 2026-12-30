@@ -297,7 +297,7 @@ public class InMemoryHashAggregationBuilder
     }
 
     /**
-     * Places the states of every aggregation whose states are all fixed-width in one flat row per
+     * Places the states of every aggregation that has flat state factories in one flat row per
      * group, if they {@link #shouldUseFlatState should use flat state}.
      */
     private static FlatStates createFlatStates(List<AggregatorFactory> aggregatorFactories, boolean flatAggregationStateEnabled, boolean fuseUpdates)
