@@ -63,6 +63,8 @@ class SpooledSegmentIterator
         try {
             InputStream stream = closer.register(loader.load(segment)); // close stream when exhausted
             iterator = closer.register(decoder.decode(stream, segment.getMetadata()));
+            // A segment that declares no rows has no last row to make this check with
+            verify(rowsCount > 0 || !iterator.hasNext(), "Segment has more rows than the %s declared", rowsCount);
             loaded = true;
         }
         catch (IOException e) {
@@ -109,6 +111,7 @@ class SpooledSegmentIterator
             verify(iterator.hasNext(), "Iterator should have more rows, current: %s, count: %s", currentRow, rowsCount);
             List<Object> rows = iterator.next();
             if (currentRow == this.rowsCount) {
+                verify(!iterator.hasNext(), "Segment has more rows than the %s declared", rowsCount);
                 unload(); // Unload when the last row was fetched
             }
             return rows;

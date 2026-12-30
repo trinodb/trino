@@ -21,8 +21,9 @@ import com.google.common.base.VerifyException;
 import com.google.common.collect.AbstractIterator;
 import com.google.common.io.Closer;
 import io.trino.client.JsonDecodingUtils.TypeDecoder;
-import org.gaul.modernizer_maven_annotations.SuppressModernizer;
+import jakarta.annotation.Nullable;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
@@ -58,32 +59,48 @@ public final class JsonIterators
         public JsonIterator(JsonParser parser, TypeDecoder[] decoders)
                 throws IOException
         {
+            this(parser, null, decoders);
+        }
+
+        private JsonIterator(JsonParser parser, @Nullable InputStream stream, TypeDecoder[] decoders)
+                throws IOException
+        {
             requireNonNull(decoders, "decoders is null");
 
             this.parser = requireNonNull(parser, "parser is null");
             this.decoders = decoders;
+            if (stream != null) {
+                closer.register(stream);
+            }
             closer.register(parser);
 
-            // Non-empty result set starts with [[
-            verify(parser.nextToken() == START_ARRAY, "Expected start of an array, but got %s", parser.currentToken());
+            try {
+                // Non-empty result set starts with [[
+                verify(parser.nextToken() == START_ARRAY, "Expected start of an array, but got %s", parser.currentToken());
 
-            switch (parser.nextToken()) {
-                case END_ARRAY: // No data
-                    closed = true;
-                    break;
-                case START_ARRAY:
-                    // ok, we have a row
-                    break;
-                default:
-                    throw new VerifyException("Expected start of the data array, but got " + parser.currentToken());
+                switch (parser.nextToken()) {
+                    case END_ARRAY: // No data
+                        closeAtEndOfContent();
+                        break;
+                    case START_ARRAY:
+                        // ok, we have a row
+                        break;
+                    default:
+                        throw new VerifyException("Expected start of the data array, but got " + parser.currentToken());
+                }
+            }
+            catch (Throwable t) {
+                closeAndSuppress(closer, t);
+                throw t;
             }
         }
 
-        public JsonIterator(InputStream stream, TypeDecoder[] decoders)
+        private void closeAtEndOfContent()
                 throws IOException
         {
-            this(JSON_MAPPER.createParser(requireNonNull(stream, "stream is null")), decoders);
-            closer.register(stream);
+            JsonToken trailing = parser.nextToken();
+            close();
+            verify(trailing == null, "Expected end of JSON content, but got %s", trailing);
         }
 
         private void checkIfClosed()
@@ -92,7 +109,7 @@ public final class JsonIterators
                 verify(parser.nextToken() == END_ARRAY, "Expected end of data array, but got %s", parser.currentToken());
                 switch (parser.nextToken()) {
                     case END_ARRAY:
-                        close();
+                        closeAtEndOfContent();
                         break;
                     case START_ARRAY:
                         break;
@@ -148,10 +165,38 @@ public final class JsonIterators
     public static CloseableIterator<List<Object>> forInputStream(InputStream stream, TypeDecoder[] decoders)
             throws IOException
     {
-        return new JsonIterator(stream, decoders);
+        requireNonNull(stream, "stream is null");
+        JsonParser parser;
+        try {
+            parser = JSON_MAPPER.createParser(stream);
+        }
+        catch (Throwable t) {
+            closeAndSuppress(stream, t);
+            throw t;
+        }
+        return new JsonIterator(parser, stream, decoders);
     }
 
-    @SuppressModernizer // There is no JsonFactory in the client module
+    /**
+     * The rows are parsed from {@code data} as they are iterated, so the caller must not change it
+     * until iteration completes or the iterator is closed.
+     */
+    public static CloseableIterator<List<Object>> forBytes(byte[] data, TypeDecoder[] decoders)
+            throws IOException
+    {
+        return new JsonIterator(JSON_MAPPER.createParser(data), decoders);
+    }
+
+    private static void closeAndSuppress(Closeable closeable, Throwable failure)
+    {
+        try {
+            closeable.close();
+        }
+        catch (Throwable closeFailure) {
+            failure.addSuppressed(closeFailure);
+        }
+    }
+
     static JsonFactory createJsonFactory()
     {
         return JsonFactory.builder()
