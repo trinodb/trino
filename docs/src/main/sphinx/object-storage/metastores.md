@@ -312,6 +312,11 @@ properties:
       specified by `hive.metastore.client.principal`. This file must be
       readable by the operating system user running Trino.
   -
+* - `hive.metastore.client.credential-cache.location`
+  - The path to the Kerberos credential cache used to authenticate to the Hive
+    metastore. Exactly one of this property and `hive.metastore.client.keytab` must
+    be set when using `KERBEROS` authentication.
+  -
 :::
 
 The following sections describe the configuration properties and values needed
