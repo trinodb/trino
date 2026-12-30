@@ -491,25 +491,26 @@ public class TestTupleDomainOrcPredicate
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(10L, null, null)))
                 .isEqualTo(notNull(TIMESTAMP_TZ_MILLIS));
 
-        long instant13 = packDateTimeWithZone(13, UTC_KEY);
-        long instant100 = packDateTimeWithZone(100, UTC_KEY);
+        long low13 = packDateTimeWithZone(13, UTC_KEY);
+        long low100 = packDateTimeWithZone(100, UTC_KEY);
+        long high100 = packDateTimeWithZone(101, UTC_KEY);
 
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(10L, 100L, 100L)))
-                .isEqualTo(singleValue(TIMESTAMP_TZ_MILLIS, instant100));
+                .isEqualTo(create(ValueSet.ofRanges(range(TIMESTAMP_TZ_MILLIS, low100, true, high100, true)), false));
 
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(10L, 13L, 100L)))
-                .isEqualTo(create(ValueSet.ofRanges(range(TIMESTAMP_TZ_MILLIS, instant13, true, instant100, true)), false));
+                .isEqualTo(create(ValueSet.ofRanges(range(TIMESTAMP_TZ_MILLIS, low13, true, high100, true)), false));
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(10L, null, 100L)))
-                .isEqualTo(create(ValueSet.ofRanges(lessThanOrEqual(TIMESTAMP_TZ_MILLIS, instant100)), false));
+                .isEqualTo(create(ValueSet.ofRanges(lessThanOrEqual(TIMESTAMP_TZ_MILLIS, high100)), false));
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(10L, 13L, null)))
-                .isEqualTo(create(ValueSet.ofRanges(greaterThanOrEqual(TIMESTAMP_TZ_MILLIS, instant13)), false));
+                .isEqualTo(create(ValueSet.ofRanges(greaterThanOrEqual(TIMESTAMP_TZ_MILLIS, low13)), false));
 
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(5L, 13L, 100L)))
-                .isEqualTo(create(ValueSet.ofRanges(range(TIMESTAMP_TZ_MILLIS, instant13, true, instant100, true)), true));
+                .isEqualTo(create(ValueSet.ofRanges(range(TIMESTAMP_TZ_MILLIS, low13, true, high100, true)), true));
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(5L, null, 100L)))
-                .isEqualTo(create(ValueSet.ofRanges(lessThanOrEqual(TIMESTAMP_TZ_MILLIS, instant100)), true));
+                .isEqualTo(create(ValueSet.ofRanges(lessThanOrEqual(TIMESTAMP_TZ_MILLIS, high100)), true));
         assertThat(getDomain(TIMESTAMP_TZ_MILLIS, 10, timeStampColumnStats(5L, 13L, null)))
-                .isEqualTo(create(ValueSet.ofRanges(greaterThanOrEqual(TIMESTAMP_TZ_MILLIS, instant13)), true));
+                .isEqualTo(create(ValueSet.ofRanges(greaterThanOrEqual(TIMESTAMP_TZ_MILLIS, low13)), true));
     }
 
     @Test
@@ -534,7 +535,7 @@ public class TestTupleDomainOrcPredicate
 
         LongTimestampWithTimeZone low13 = LongTimestampWithTimeZone.fromEpochMillisAndFraction(13L, 0, UTC_KEY);
         LongTimestampWithTimeZone low100 = LongTimestampWithTimeZone.fromEpochMillisAndFraction(100L, 0, UTC_KEY);
-        LongTimestampWithTimeZone high100 = LongTimestampWithTimeZone.fromEpochMillisAndFraction(100L, 999_000_000, UTC_KEY);
+        LongTimestampWithTimeZone high100 = LongTimestampWithTimeZone.fromEpochMillisAndFraction(101L, 0, UTC_KEY);
 
         assertThat(getDomain(TIMESTAMP_TZ_MICROS, 10, timeStampColumnStats(10L, 100L, 100L)))
                 .isEqualTo(create(ValueSet.ofRanges(range(TIMESTAMP_TZ_MICROS, low100, true, high100, true)), false));

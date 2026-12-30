@@ -289,7 +289,13 @@ public class TupleDomainOrcPredicate
                     max -> new LongTimestamp((max + 1) * MICROSECONDS_PER_MILLISECOND, 0));
         }
         else if (type.equals(TIMESTAMP_TZ_MILLIS) && columnStatistics.getTimestampStatistics() != null) {
-            return createDomain(type, hasNullValue, columnStatistics.getTimestampStatistics(), value -> packDateTimeWithZone(value, UTC_KEY));
+            // Reads round up to the next millisecond, see above
+            return createDomain(
+                    type,
+                    hasNullValue,
+                    columnStatistics.getTimestampStatistics(),
+                    min -> packDateTimeWithZone(min, UTC_KEY),
+                    max -> packDateTimeWithZone(max + 1, UTC_KEY));
         }
         else if (type.equals(TIMESTAMP_TZ_MICROS) && (columnStatistics.getTimestampStatistics() != null)) {
             return createDomain(
@@ -297,7 +303,7 @@ public class TupleDomainOrcPredicate
                     hasNullValue,
                     columnStatistics.getTimestampStatistics(),
                     min -> LongTimestampWithTimeZone.fromEpochMillisAndFraction(min, 0, UTC_KEY),
-                    max -> LongTimestampWithTimeZone.fromEpochMillisAndFraction(max, 999_000_000, UTC_KEY));
+                    max -> LongTimestampWithTimeZone.fromEpochMillisAndFraction(max + 1, 0, UTC_KEY));
         }
         else if (type.equals(TIMESTAMP_TZ_NANOS) && columnStatistics.getTimestampStatistics() != null) {
             return createDomain(

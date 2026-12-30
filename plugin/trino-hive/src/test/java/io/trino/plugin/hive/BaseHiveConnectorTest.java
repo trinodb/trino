@@ -40,6 +40,14 @@ import io.trino.metastore.PrincipalPrivileges;
 import io.trino.metastore.Storage;
 import io.trino.metastore.Table;
 import io.trino.operator.OperatorStats;
+import io.trino.orc.OrcWriter;
+import io.trino.orc.OrcWriterOptions;
+import io.trino.orc.OrcWriterStats;
+import io.trino.orc.OutputStreamOrcDataSink;
+import io.trino.orc.metadata.CompressionKind;
+import io.trino.orc.metadata.OrcType;
+import io.trino.spi.Page;
+import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Constraint;
@@ -50,6 +58,7 @@ import io.trino.spi.security.SelectedRole;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.DateType;
+import io.trino.spi.type.LongTimestampWithTimeZone;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.Plan;
@@ -148,6 +157,7 @@ import static io.trino.SystemSessionProperties.USE_TABLE_SCAN_NODE_PARTITIONING;
 import static io.trino.SystemSessionProperties.WRITER_SCALING_MIN_DATA_PROCESSED;
 import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
 import static io.trino.metastore.Table.TABLE_COMMENT;
+import static io.trino.orc.OrcWriteValidation.OrcWriteValidationMode.BOTH;
 import static io.trino.plugin.hive.HiveColumnHandle.BUCKET_COLUMN_NAME;
 import static io.trino.plugin.hive.HiveColumnHandle.FILE_MODIFIED_TIME_COLUMN_NAME;
 import static io.trino.plugin.hive.HiveColumnHandle.FILE_SIZE_COLUMN_NAME;
@@ -187,6 +197,8 @@ import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
@@ -9103,29 +9115,7 @@ public abstract class BaseHiveConnectorTest
         String tableLocation = getTableLocation("test_timestamptz_base");
 
         Session session = withTimestampPrecision(getSession(), timestampPrecision);
-        String catalog = session.getCatalog().orElseThrow();
-        // TIMESTAMP WITH LOCAL TIME ZONE is not mapped to any Trino type, so we need to create the metastore entry manually
-        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
-                .createMetastore(Optional.of(session.getIdentity().toConnectorIdentity(catalog)));
-        metastore.createTable(
-                new Table(
-                        "tpch",
-                        "test_timestamptz",
-                        Optional.of("hive"),
-                        "EXTERNAL_TABLE",
-                        new Storage(
-                                HiveStorageFormat.PARQUET.toStorageFormat(),
-                                Optional.of(tableLocation),
-                                Optional.empty(),
-                                false,
-                                ImmutableMap.of()),
-                        List.of(new Column("t", HiveType.HIVE_TIMESTAMPLOCALTZ, Optional.empty(), Map.of())),
-                        List.of(),
-                        ImmutableMap.of(),
-                        Optional.empty(),
-                        Optional.empty(),
-                        OptionalLong.empty()),
-                PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
+        createTimestampWithLocalTimeZoneTable(session, "test_timestamptz", HiveStorageFormat.PARQUET, tableLocation);
 
         long microsFraction = switch (timestampPrecision) {
             case MILLISECONDS -> 123;
@@ -9144,6 +9134,78 @@ public abstract class BaseHiveConnectorTest
 
         assertUpdate("DROP TABLE test_timestamptz");
         assertUpdate("DROP TABLE test_timestamptz_base");
+    }
+
+    @Test
+    public void testOrcTimestampWithTimeZonePredicate()
+            throws IOException
+    {
+        TrinoFileSystem fileSystem = getTrinoFileSystem();
+        Location tableLocation = Location.of("local:///temp_" + UUID.randomUUID());
+        fileSystem.createDirectory(tableLocation);
+
+        // Trino cannot write TIMESTAMP WITH LOCAL TIME ZONE to Hive tables, so write the file directly
+        List<String> columnNames = ImmutableList.of("t");
+        List<Type> columnTypes = ImmutableList.of(TIMESTAMP_TZ_NANOS);
+        try (OrcWriter writer = new OrcWriter(
+                OutputStreamOrcDataSink.create(fileSystem.newOutputFile(tableLocation.appendPath("data.orc"))),
+                columnNames,
+                columnTypes,
+                OrcType.createRootOrcType(columnNames, columnTypes),
+                CompressionKind.NONE,
+                new OrcWriterOptions(),
+                ImmutableMap.of(),
+                false,
+                BOTH,
+                new OrcWriterStats())) {
+            BlockBuilder values = TIMESTAMP_TZ_NANOS.createBlockBuilder(null, 1);
+            // 2022-07-26 17:13:14.123999999 UTC
+            TIMESTAMP_TZ_NANOS.writeObject(values, LongTimestampWithTimeZone.fromEpochMillisAndFraction(1658855594123L, 999_999_000, UTC_KEY));
+            writer.write(new Page(values.build()));
+        }
+
+        String tableName = "test_orc_timestamptz_predicate_" + randomNameSuffix();
+        createTimestampWithLocalTimeZoneTable(getSession(), tableName, HiveStorageFormat.ORC, tableLocation.toString());
+
+        for (HiveTimestampPrecision precision : HiveTimestampPrecision.values()) {
+            Session session = withTimestampPrecision(getSession(), precision);
+            String expected = precision == HiveTimestampPrecision.NANOSECONDS ? "14.123999999" : "14.124";
+            String type = "timestamp(%s) with time zone".formatted(precision.getPrecision());
+            String values = "VALUES CAST(TIMESTAMP '2022-07-26 17:13:%s UTC' AS %s)".formatted(expected, type);
+            assertThat(query(session, "SELECT * FROM " + tableName)).matches(values);
+            assertThat(query(session, "SELECT * FROM %s WHERE t = TIMESTAMP '2022-07-26 17:13:%s UTC'".formatted(tableName, expected))).matches(values);
+            assertThat(query(session, "SELECT * FROM %s WHERE t >= TIMESTAMP '2022-07-26 17:13:%s UTC'".formatted(tableName, expected))).matches(values);
+        }
+
+        assertUpdate("DROP TABLE " + tableName);
+        fileSystem.deleteDirectory(tableLocation);
+    }
+
+    private void createTimestampWithLocalTimeZoneTable(Session session, String tableName, HiveStorageFormat storageFormat, String tableLocation)
+    {
+        String catalog = session.getCatalog().orElseThrow();
+        // Trino cannot create tables with TIMESTAMP WITH LOCAL TIME ZONE columns, so we need to create the metastore entry manually
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.of(session.getIdentity().toConnectorIdentity(catalog)));
+        metastore.createTable(
+                new Table(
+                        "tpch",
+                        tableName,
+                        Optional.of("hive"),
+                        "EXTERNAL_TABLE",
+                        new Storage(
+                                storageFormat.toStorageFormat(),
+                                Optional.of(tableLocation),
+                                Optional.empty(),
+                                false,
+                                ImmutableMap.of()),
+                        List.of(new Column("t", HiveType.HIVE_TIMESTAMPLOCALTZ, Optional.empty(), Map.of())),
+                        List.of(),
+                        ImmutableMap.of(),
+                        Optional.empty(),
+                        Optional.empty(),
+                        OptionalLong.empty()),
+                PrincipalPrivileges.fromHivePrivilegeInfos(ImmutableSet.of()));
     }
 
     @Test
