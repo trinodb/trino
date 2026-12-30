@@ -83,6 +83,8 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
 import static java.math.RoundingMode.HALF_DOWN;
 import static java.math.RoundingMode.HALF_UP;
@@ -459,8 +461,8 @@ final class TrinoTypes
                     long millis = roundDiv(micros, MICROSECONDS_PER_MILLISECOND);
                     yield packDateTimeWithZone(millis, zoneKey);
                 }
-                long millis = micros / MICROSECONDS_PER_MILLISECOND;
-                int picos = (int) (micros % MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
+                long millis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                int picos = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
                 yield LongTimestampWithTimeZone.fromEpochMillisAndFraction(millis, picos, zoneKey);
             }
             default -> binaryToJavaSimple(type, input);

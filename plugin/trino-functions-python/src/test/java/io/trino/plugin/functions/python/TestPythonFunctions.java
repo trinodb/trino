@@ -17,8 +17,10 @@ import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.sql.query.QueryAssertions;
+import io.trino.sql.query.QueryAssertions.QueryAssert;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
+import org.assertj.core.api.AssertProvider;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -1499,6 +1501,43 @@ public class TestPythonFunctions
     }
 
     @Test
+    public void testReturnTimestampWithTimeZoneAroundEpoch()
+    {
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(3, "1969, 12, 31, 23, 59, 59, 123456, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.123 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(3, "1969, 12, 31, 23, 59, 59, 123500, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.124 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(3, "1969, 12, 31, 23, 59, 59, 999999, timezone.utc"))
+                .matches("VALUES timestamp '1970-01-01 00:00:00.000 UTC'");
+
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(5, "1969, 12, 31, 23, 59, 59, 123456, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.12346 UTC'");
+
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1, 1, 1, 0, 0, 0, 1, timezone.utc"))
+                .matches("VALUES timestamp '0001-01-01 00:00:00.000001 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1969, 12, 31, 23, 59, 59, 123456, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.123456 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1969, 12, 31, 23, 59, 59, 123000, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.123000 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1969, 12, 31, 23, 59, 59, 456, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.000456 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1969, 12, 31, 23, 59, 59, 999999, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.999999 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1970, 1, 1, 0, 0, 0, 0, timezone.utc"))
+                .matches("VALUES timestamp '1970-01-01 00:00:00.000000 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1970, 1, 1, 0, 0, 0, 123456, timezone.utc"))
+                .matches("VALUES timestamp '1970-01-01 00:00:00.123456 UTC'");
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(6, "1970, 1, 1, 1, 0, 0, 123456, timezone(timedelta(hours=2))"))
+                .matches("VALUES timestamp '1970-01-01 01:00:00.123456 +02:00'");
+
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(9, "1969, 12, 31, 23, 59, 59, 123456, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.123456000 UTC'");
+
+        assertThat(pythonDatetimeAsTimestampWithTimeZone(12, "1969, 12, 31, 23, 59, 59, 123456, timezone.utc"))
+                .matches("VALUES timestamp '1969-12-31 23:59:59.123456000000 UTC'");
+    }
+
+    @Test
     public void testTypeIntervalYearToMonth()
     {
         assertThat(assertions.query(
@@ -2115,5 +2154,22 @@ public class TestPythonFunctions
                             uuid '6b5f5b65-67e4-43b0-8ee3-586cd49f58a1',
                             ipaddress '12.34.56.78')
                         """);
+    }
+
+    private AssertProvider<QueryAssert> pythonDatetimeAsTimestampWithTimeZone(int precision, String datetimeArguments)
+    {
+        return assertions.query(
+                """
+                WITH FUNCTION python_datetime()
+                RETURNS timestamp(%s) with time zone
+                LANGUAGE PYTHON
+                WITH (handler = 'python_datetime')
+                AS $$
+                from datetime import datetime, timedelta, timezone
+                def python_datetime():
+                    return datetime(%s)
+                $$
+                SELECT python_datetime()
+                """.formatted(precision, datetimeArguments));
     }
 }
