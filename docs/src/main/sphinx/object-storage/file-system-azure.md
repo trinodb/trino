@@ -192,9 +192,6 @@ make the following edits to your catalog configuration:
    * - `hive.azure.abfs.oauth.secret`
      - `azure.oauth.secret`
      -
-   * - `hive.azure.abfs.oauth2.passthrough`
-     - `azure.use-oauth-passthrough-token`
-     -
   :::
 
 5. Remove the following legacy configuration properties if they exist in your
