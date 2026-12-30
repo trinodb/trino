@@ -341,7 +341,7 @@ public class SqlServerClient
                 .addStandardRules(this::quoted)
                 .add(new RewriteSqlServerIn())
                 .add(new RewriteSqlServerNullIf())
-                .add(new RewriteLikeWithCaseSensitivity(SqlServerClient::translateLikePattern))
+                .add(new RewriteLikeWithCaseSensitivity(SqlServerClient::translateLikePattern, Optional.empty()))
                 .add(new RewriteLikeEscapeWithCaseSensitivity(SqlServerClient::translateLikePattern))
                 .withTypeClass("integer_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint"))
                 .withTypeClass("numeric_type", ImmutableSet.of("tinyint", "smallint", "integer", "bigint", "decimal", "real", "double"))

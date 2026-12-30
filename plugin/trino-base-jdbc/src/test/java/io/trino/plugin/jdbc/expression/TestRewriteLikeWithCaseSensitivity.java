@@ -34,7 +34,8 @@ import static org.assertj.core.api.Assertions.assertThat;
 public class TestRewriteLikeWithCaseSensitivity
         extends BaseTestRewriteLikeWithCaseSensitivity
 {
-    private final RewriteLikeWithCaseSensitivity rewrite = new RewriteLikeWithCaseSensitivity(pattern -> pattern.replace("[", "[[]"));
+    private final RewriteLikeWithCaseSensitivity rewrite = new RewriteLikeWithCaseSensitivity(pattern -> pattern.replace("[", "[[]"), Optional.empty());
+    private final RewriteLikeWithCaseSensitivity rewriteWithEscape = new RewriteLikeWithCaseSensitivity(pattern -> pattern.replace("\\", "\\\\"), Optional.of('\\'));
 
     @Override
     protected ConnectorExpressionRule<Call, ParameterizedExpression> getRewrite()
@@ -129,6 +130,41 @@ public class TestRewriteLikeWithCaseSensitivity
         assertThat(rewritten.parameters()).isEqualTo(List.of(
                 new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
                 new QueryParameter(createVarcharType(5), Optional.of(utf8Slice("a[[]%")))));
+    }
+
+    @Test
+    public void testRewriteLikeCallWithEscapeInTranslatedPattern()
+    {
+        Call expression = new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(utf8Slice("%a\\_b\\"), VARCHAR)));
+
+        ParameterizedExpression rewritten = apply(rewriteWithEscape, expression).orElseThrow();
+        assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE ? ESCAPE ?");
+        assertThat(rewritten.parameters()).isEqualTo(List.of(
+                new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
+                new QueryParameter(createVarcharType(8), Optional.of(utf8Slice("%a\\\\_b\\\\"))),
+                new QueryParameter(createVarcharType(1), Optional.of(utf8Slice("\\")))));
+    }
+
+    @Test
+    public void testRewriteLikeCallWithoutEscapeInTranslatedPattern()
+    {
+        Call expression = new Call(
+                BOOLEAN,
+                new FunctionName("$like"),
+                List.of(
+                        new Variable("case_sensitive_value", VARCHAR),
+                        new Constant(utf8Slice("a_b%"), VARCHAR)));
+
+        ParameterizedExpression rewritten = apply(rewriteWithEscape, expression).orElseThrow();
+        assertThat(rewritten.expression()).isEqualTo("\"case_sensitive_value\" LIKE ?");
+        assertThat(rewritten.parameters()).isEqualTo(List.of(
+                new QueryParameter(VARCHAR, Optional.of("case_sensitive_value")),
+                new QueryParameter(createVarcharType(4), Optional.of(utf8Slice("a_b%")))));
     }
 
     @Test

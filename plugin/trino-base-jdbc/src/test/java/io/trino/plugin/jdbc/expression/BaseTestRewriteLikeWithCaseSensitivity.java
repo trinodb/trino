@@ -43,14 +43,19 @@ public abstract class BaseTestRewriteLikeWithCaseSensitivity
 
     protected Optional<ParameterizedExpression> apply(Call expression)
     {
-        MatchCursor cursor = getRewrite().getPattern().matchCursor(expression);
+        return apply(getRewrite(), expression);
+    }
+
+    protected Optional<ParameterizedExpression> apply(ConnectorExpressionRule<Call, ParameterizedExpression> rewrite, Call expression)
+    {
+        MatchCursor cursor = rewrite.getPattern().matchCursor(expression);
         if (!cursor.matches()) {
             return Optional.empty();
         }
         Captures captures = cursor.current();
         assertThat(cursor.matches()).isFalse();
 
-        return getRewrite().rewrite(expression, captures, new ConnectorExpressionRule.RewriteContext<>()
+        return rewrite.rewrite(expression, captures, new ConnectorExpressionRule.RewriteContext<>()
         {
             @Override
             public Map<String, ColumnHandle> getAssignments()

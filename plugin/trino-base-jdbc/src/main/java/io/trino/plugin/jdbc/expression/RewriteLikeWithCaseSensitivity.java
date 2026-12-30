@@ -61,13 +61,16 @@ public class RewriteLikeWithCaseSensitivity
             .with(argument(1).matching(constant().with(type().matching(VarcharType.class::isInstance)).capturedAs(LIKE_PATTERN)));
 
     private final UnaryOperator<String> patternTranslator;
+    private final Optional<Character> escape;
 
     /**
      * @param patternTranslator converts a Trino pattern to the remote {@code LIKE} dialect
+     * @param escape escape character of the translated pattern, sent as {@code ESCAPE} when the translated pattern contains it
      */
-    public RewriteLikeWithCaseSensitivity(UnaryOperator<String> patternTranslator)
+    public RewriteLikeWithCaseSensitivity(UnaryOperator<String> patternTranslator, Optional<Character> escape)
     {
         this.patternTranslator = requireNonNull(patternTranslator, "patternTranslator is null");
+        this.escape = requireNonNull(escape, "escape is null");
     }
 
     @Override
@@ -89,13 +92,26 @@ public class RewriteLikeWithCaseSensitivity
         }
 
         String translatedPattern = patternTranslator.apply(likePattern.toStringUtf8());
+        // ESCAPE adds a query parameter, so it is sent only when the translated pattern needs it
+        Optional<Character> remoteEscape = escape.filter(character -> translatedPattern.indexOf(character) >= 0);
         return context.defaultRewrite(likeValue).flatMap(value ->
-                context.defaultRewrite(new Constant(utf8Slice(translatedPattern), createVarcharType(translatedPattern.length()))).map(pattern ->
-                        new ParameterizedExpression(
+                context.defaultRewrite(new Constant(utf8Slice(translatedPattern), createVarcharType(translatedPattern.length()))).flatMap(pattern -> {
+                    if (remoteEscape.isEmpty()) {
+                        return Optional.of(new ParameterizedExpression(
                                 format("%s LIKE %s", value.expression(), pattern.expression()),
                                 ImmutableList.<QueryParameter>builder()
                                         .addAll(value.parameters())
                                         .addAll(pattern.parameters())
-                                        .build())));
+                                        .build()));
+                    }
+                    return context.defaultRewrite(new Constant(utf8Slice(remoteEscape.get().toString()), createVarcharType(1))).map(escapeCharacter ->
+                            new ParameterizedExpression(
+                                    format("%s LIKE %s ESCAPE %s", value.expression(), pattern.expression(), escapeCharacter.expression()),
+                                    ImmutableList.<QueryParameter>builder()
+                                            .addAll(value.parameters())
+                                            .addAll(pattern.parameters())
+                                            .addAll(escapeCharacter.parameters())
+                                            .build()));
+                }));
     }
 }

@@ -124,7 +124,6 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
-import java.util.function.UnaryOperator;
 import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -318,7 +317,7 @@ public class MySqlClient
                 .map("$less_than_or_equal(left: numeric_type, right: numeric_type)").to("left <= right")
                 .map("$greater_than(left: numeric_type, right: numeric_type)").to("left > right")
                 .map("$greater_than_or_equal(left: numeric_type, right: numeric_type)").to("left >= right")
-                .add(new RewriteLikeWithCaseSensitivity(UnaryOperator.identity()))
+                .add(new RewriteLikeWithCaseSensitivity(MySqlClient::translateLikePattern, Optional.of('\\')))
                 .add(new RewriteLikeEscapeWithCaseSensitivity((pattern, _) -> pattern))
                 .build();
 
@@ -556,6 +555,12 @@ public class MySqlClient
                 quoted(columnName),
                 toWriteMapping(session, column.getType()).getDataType(),
                 column.isNullable() ? "NULL" : "NOT NULL");
+    }
+
+    private static String translateLikePattern(String pattern)
+    {
+        // MySQL reads \ as the escape character unless sql_mode has NO_BACKSLASH_ESCAPES, so it is escaped and sent with an explicit ESCAPE
+        return pattern.replace("\\", "\\\\");
     }
 
     private static String mysqlVarcharLiteral(String value)
