@@ -109,6 +109,7 @@ class SplitProcessor
                 return;
             }
 
+            Runnable reinterruptSplit = split::reinterrupt;
             while (!split.isFinished()) {
                 try (var ignored2 = processSpan.makeCurrent()) {
                     processCalls++;
@@ -120,7 +121,8 @@ class SplitProcessor
                             threadId,
                             Thread.currentThread(),
                             taskId,
-                            () -> formatSplitInfo(firstStartNanos, cpuNanosSnapshot, waitNanosSnapshot, calls));
+                            () -> formatSplitInfo(firstStartNanos, cpuNanosSnapshot, waitNanosSnapshot, calls),
+                            reinterruptSplit);
                     runningSplitInfos.add(splitInfo);
                     long quantumStartNanos = System.nanoTime();
                     long quantumNanos;

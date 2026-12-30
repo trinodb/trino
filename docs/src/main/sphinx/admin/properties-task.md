@@ -160,10 +160,18 @@ resource utilization.
 - **Type:** {ref}`prop-type-boolean`
 - **Default value:** `true`
 
-Enables Trino detecting and failing tasks containing splits that have been stuck. Can be
-specified by `task.interrupt-stuck-split-tasks-timeout` and
-`task.interrupt-stuck-split-tasks-detection-interval`. Only applies to threads that
-are blocked by the third-party Joni regular expression library.
+Enables periodic worker detection of long-running split processing calls at the
+`task.interrupt-stuck-split-tasks-detection-interval` cadence:
+
+- Logs a warning with the thread call stack once a processing call exceeds
+  `task.interrupt-stuck-split-tasks-warning-threshold`.
+- Fails running tasks whose processing call exceeds
+  `task.interrupt-stuck-split-tasks-timeout` while stuck in the third-party
+  Joni regular expression library.
+- Re-interrupts active splits of already-terminating tasks (such as cancelled or
+  failed tasks) once a processing call exceeds the smaller of
+  `task.termination-timeout` and `task.interrupt-stuck-split-tasks-timeout`,
+  regardless of what code is on the stack.
 
 ## `task.interrupt-stuck-split-tasks-warning-threshold`
 
@@ -171,8 +179,9 @@ are blocked by the third-party Joni regular expression library.
 - **Minimum value:** `1m`
 - **Default value:** `10m`
 
-Print out call stacks at `/v1/maxActiveSplits` endpoint and generate JMX metrics
-for splits running longer than the threshold.
+Log long-running split call stacks in the server log, expose them at the
+`/v1/maxActiveSplits` endpoint, and count them in JMX metrics once a continuous
+split processing call exceeds this threshold.
 
 ## `task.interrupt-stuck-split-tasks-timeout`
 
@@ -181,8 +190,9 @@ for splits running longer than the threshold.
 - **Default value:** `15m`
 
 The length of time Trino waits for a blocked split processing thread before failing the
-task. Only applies to threads that are blocked by the third-party Joni regular
-expression library.
+task. Failing running tasks only applies to threads that are blocked by the third-party
+Joni regular expression library; splits of already-terminating tasks are re-interrupted
+regardless of stack trace.
 
 ## `task.interrupt-stuck-split-tasks-detection-interval`
 
@@ -190,6 +200,18 @@ expression library.
 - **Minimum value:** `1m`
 - **Default value:** `2m`
 
-The interval at which Trino checks for splits whose processing time exceeds
-`task.interrupt-stuck-split-tasks-timeout`. Only applies to threads that are
-blocked by the third-party Joni regular expression library.
+The interval at which Trino checks active splits against
+`task.interrupt-stuck-split-tasks-warning-threshold`, `task.termination-timeout`,
+and `task.interrupt-stuck-split-tasks-timeout`.
+
+## `task.termination-timeout`
+
+- **Type:** {ref}`prop-type-duration`
+- **Minimum value:** `1ms`
+- **Default value:** `5m`
+
+Maximum duration the coordinator waits for a remote task to finish terminating
+before marking it failed locally. When `task.interrupt-stuck-split-tasks-enabled`
+is `true`, workers also re-interrupt active splits of already-terminating tasks
+once a single processing call exceeds the smaller of `task.termination-timeout`
+and `task.interrupt-stuck-split-tasks-timeout`.

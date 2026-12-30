@@ -918,8 +918,8 @@ public class SqlTaskExecution
         @Nullable
         private final ScheduledSplit partitionedSplit;
 
-        @GuardedBy("this")
-        private Driver driver;
+        // Assigned under synchronized (this); volatile for lock-free reinterrupt()
+        private volatile Driver driver;
 
         private DriverSplitRunner(DriverSplitRunnerFactory driverSplitRunnerFactory, DriverContext driverContext, @Nullable ScheduledSplit partitionedSplit)
         {
@@ -988,6 +988,15 @@ public class SqlTaskExecution
         public String getInfo()
         {
             return (partitionedSplit == null) ? "" : partitionedSplit.split().toString();
+        }
+
+        @Override
+        public void reinterrupt()
+        {
+            Driver driver = this.driver;
+            if (driver != null) {
+                driver.reinterrupt();
+            }
         }
 
         @Override

@@ -184,6 +184,11 @@ public class Driver
         tryWithLockUninterruptibly(() -> TRUE);
     }
 
+    public void reinterrupt()
+    {
+        exclusiveLock.interruptCurrentOwner();
+    }
+
     public boolean isFinished()
     {
         checkLockNotHeld("Cannot check finished status while holding the driver lock");
@@ -899,7 +904,7 @@ public class Driver
 
         public synchronized void interruptCurrentOwner()
         {
-            if (!currentOwnerInterruptionAllowed) {
+            if (!currentOwnerInterruptionAllowed || state.get() != State.NEED_DESTRUCTION) {
                 return;
             }
             // there is a benign race condition here were the lock holder

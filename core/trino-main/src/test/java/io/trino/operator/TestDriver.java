@@ -228,6 +228,42 @@ public class TestDriver
     }
 
     @Test
+    @Timeout(30)
+    public void testReinterruptStuckOperatorWhileDestroying()
+            throws Exception
+    {
+        SwallowingFirstInterruptOperator operator = new SwallowingFirstInterruptOperator(driverContext.addOperatorContext(0, new PlanNodeId("test"), "source"));
+        Driver driver = Driver.createDriver(driverContext, operator, createSinkOperator(ImmutableList.of()));
+
+        try {
+            Future<Boolean> driverProcessFor = executor.submit(() -> driver.processForDuration(new Duration(1, TimeUnit.SECONDS)).isDone());
+            assertThat(operator.started.await(10, TimeUnit.SECONDS)).isTrue();
+
+            driver.close();
+            assertThat(operator.firstInterruptSwallowed.await(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(driver.isFinished()).isTrue();
+            assertThat(driver.getDestroyedFuture().isDone()).isFalse();
+            assertThat(driverProcessFor.isDone()).isFalse();
+
+            // A repeat close() on an already-destroying driver is a no-op; reinterrupt() re-interrupts the stuck owner
+            driver.close();
+            assertThat(operator.secondInterruptReceived.getCount()).isEqualTo(1);
+            assertThat(driverProcessFor.isDone()).isFalse();
+
+            driver.reinterrupt();
+            assertThat(operator.secondInterruptReceived.await(10, TimeUnit.SECONDS)).isTrue();
+
+            assertThatThrownBy(() -> driverProcessFor.get(10, TimeUnit.SECONDS))
+                    .isInstanceOf(ExecutionException.class)
+                    .hasCause(new TrinoException(GENERIC_INTERNAL_ERROR, "Driver was interrupted"));
+            assertThat(driver.getDestroyedFuture().isDone()).isTrue();
+        }
+        finally {
+            operator.unblock.countDown();
+        }
+    }
+
+    @Test
     public void testBrokenOperatorProcessWhileClosing()
             throws Exception
     {
@@ -769,6 +805,69 @@ public class TestDriver
         public ListenableFuture<Void> startMemoryRevoke()
         {
             return revoked;
+        }
+    }
+
+    private static class SwallowingFirstInterruptOperator
+            implements Operator
+    {
+        private final OperatorContext operatorContext;
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch firstInterruptSwallowed = new CountDownLatch(1);
+        private final CountDownLatch secondInterruptReceived = new CountDownLatch(1);
+        private final CountDownLatch unblock = new CountDownLatch(1);
+
+        private SwallowingFirstInterruptOperator(OperatorContext operatorContext)
+        {
+            this.operatorContext = operatorContext;
+        }
+
+        @Override
+        public OperatorContext getOperatorContext()
+        {
+            return operatorContext;
+        }
+
+        @Override
+        public void finish() {}
+
+        @Override
+        public boolean isFinished()
+        {
+            return false;
+        }
+
+        @Override
+        public boolean needsInput()
+        {
+            return false;
+        }
+
+        @Override
+        public void addInput(Page page) {}
+
+        @Override
+        public Page getOutput()
+        {
+            started.countDown();
+            try {
+                unblock.await();
+                return null;
+            }
+            catch (InterruptedException _) {
+                // Swallow the first interrupt without restoring the interrupted flag
+                firstInterruptSwallowed.countDown();
+            }
+
+            try {
+                unblock.await();
+            }
+            catch (InterruptedException e) {
+                secondInterruptReceived.countDown();
+                Thread.currentThread().interrupt();
+                throw new RuntimeException("Interrupted on reinterrupt", e);
+            }
+            return null;
         }
     }
 
