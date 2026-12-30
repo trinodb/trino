@@ -20,6 +20,7 @@ import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.common.AttributesBuilder;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskState;
+import io.trino.execution.buffer.BufferState;
 import io.trino.spi.QueryId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.tests.v2.ExecutionRoute.OperatorStep;
@@ -262,6 +263,15 @@ public class TestExecutionEvidence
         TaskRoute unplanned = new TaskRoute(JOIN_TASK, CANCELED, Optional.of(SINGLE_DISTRIBUTION), ImmutableList.of(), Optional.empty(), Optional.empty());
         assertThat(routeViolations(ExecutionRoute.join(QUERY, ImmutableList.of(valuesTask(1), unplanned), spans.subList(0, 2)), ImmutableMap.of(2, Pattern.compile(join))))
                 .containsExactly(JOIN_TASK + ": never planned (CANCELED)");
+
+        // An upstream task canceled once every driver completed and its buffer finished passes, but not one canceled with a driver still running
+        TaskEnd finished = new TaskEnd(0, 0, 0, BufferState.FINISHED, 3, 1, 0, ImmutableSet.of(new PlanNodeId("0")));
+        TaskRoute workDone = new TaskRoute(TASK, CANCELED, Optional.of(SINGLE_DISTRIBUTION), valuesTask(1).pipelines(), Optional.of(finished), Optional.empty());
+        assertThat(routeViolations(ExecutionRoute.join(QUERY, ImmutableList.of(workDone), spans.subList(0, 2)), ImmutableMap.of())).isEmpty();
+        PipelineRoute running = new PipelineRoute(0, 1, 0, 1, 0, valuesTask(1).pipelines().getFirst().operators(), Optional.empty());
+        TaskRoute cutShort = new TaskRoute(TASK, CANCELED, Optional.of(SINGLE_DISTRIBUTION), ImmutableList.of(running), Optional.of(finished), Optional.empty());
+        assertThat(routeViolations(ExecutionRoute.join(QUERY, ImmutableList.of(cutShort), spans.subList(0, 2)), ImmutableMap.of()))
+                .containsExactly(TASK + ": ended CANCELED");
         List<SpanView> missing = ImmutableList.of(spans.getFirst(), span(PIPELINE_SPAN, pipelineAttributes(TASK).build(), 0));
         assertThat(routeViolations(ExecutionRoute.join(QUERY, ImmutableList.of(valuesTask(1)), missing), ImmutableMap.of()))
                 .containsExactly(TASK + " pipeline 0: 1 drivers but 0 V2 driver entries", TASK + " pipeline 0: no native operator attribute");
