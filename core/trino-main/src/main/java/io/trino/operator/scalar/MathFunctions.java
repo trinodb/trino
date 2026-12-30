@@ -90,11 +90,11 @@ public final class MathFunctions
     private static final Int128[] DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE;
 
     static {
-        DECIMAL_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION];
-        DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION];
+        DECIMAL_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION + 1];
+        DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION + 1];
         DECIMAL_HALF_UNSCALED_FOR_SCALE[0] = Int128.ZERO;
         DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE[0] = Int128.ZERO;
-        for (int scale = 1; scale < Decimals.MAX_PRECISION; ++scale) {
+        for (int scale = 1; scale <= Decimals.MAX_PRECISION; ++scale) {
             DECIMAL_HALF_UNSCALED_FOR_SCALE[scale] = Int128.valueOf(
                     BigInteger.TEN
                             .pow(scale)

@@ -571,6 +571,37 @@ public class TestMathFunctions
     }
 
     @Test
+    public void testCeilDecimalMaxScale()
+    {
+        assertThat(assertions.function("ceiling", "DECIMAL '.00000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+    }
+
+    @Test
     public void testTruncate()
     {
         // DOUBLE
@@ -1084,6 +1115,37 @@ public class TestMathFunctions
 
         assertThat(assertions.function("floor", "NUMBER '-Infinity'"))
                 .isEqualTo(number(Double.NEGATIVE_INFINITY));
+    }
+
+    @Test
+    public void testFloorDecimalMaxScale()
+    {
+        assertThat(assertions.function("floor", "DECIMAL '.00000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
     }
 
     @Test
