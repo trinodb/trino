@@ -212,13 +212,24 @@ final class ShreddedVariantReconstructor
 
         Block metadata = storedMetadata;
         if (extendedMetadata != null) {
-            VariableWidthBlockBuilder metadataBuilder = new VariableWidthBlockBuilder(null, positionCount, (int) min(MAX_ARRAY_SIZE, storedMetadata.getSizeInBytes()));
+            VariableWidthBlock storedEntries = (VariableWidthBlock) storedMetadata.getUnderlyingValueBlock();
+            // Add the length at each position, because a dictionary can have a long entry that few rows use
+            long metadataSize = 0;
+            for (int position = 0; position < positionCount; position++) {
+                if (extendedMetadata[position] != null) {
+                    metadataSize += extendedMetadata[position].length();
+                }
+                else if (!storedMetadata.isNull(position)) {
+                    metadataSize += storedEntries.getSliceLength(storedMetadata.getUnderlyingValuePosition(position));
+                }
+            }
+            VariableWidthBlockBuilder metadataBuilder = new VariableWidthBlockBuilder(null, positionCount, (int) min(MAX_ARRAY_SIZE, metadataSize));
             for (int position = 0; position < positionCount; position++) {
                 if (extendedMetadata[position] != null) {
                     metadataBuilder.writeEntry(extendedMetadata[position]);
                 }
                 else {
-                    metadataBuilder.append(storedMetadata.getUnderlyingValueBlock(), storedMetadata.getUnderlyingValuePosition(position));
+                    metadataBuilder.append(storedEntries, storedMetadata.getUnderlyingValuePosition(position));
                 }
             }
             metadata = metadataBuilder.buildValueBlock();

@@ -14,22 +14,36 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.block.BlockAssertions;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.PageIndexer;
+import io.trino.spi.block.Bitmap;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.DictionaryId;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShreddedVariantNode;
+import io.trino.spi.block.ShreddedVariantNode.ArrayNode;
+import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
+import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.block.VariableWidthBlock;
+import io.trino.spi.block.VariantBlock;
+import io.trino.spi.block.VariantShreddingSchema;
+import io.trino.spi.block.VariantShreddingSchema.ArraySchema;
+import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
+import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.spi.variant.Metadata;
+import io.trino.spi.variant.Variant;
 import io.trino.testing.TestingSession;
 import org.junit.jupiter.api.Test;
 
@@ -46,6 +60,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
+import java.util.function.IntFunction;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
@@ -55,13 +70,18 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfCharArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.SizeOf.sizeOfLongArray;
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SystemSessionProperties.DICTIONARY_AGGREGATION;
 import static io.trino.block.BlockAssertions.createIntsBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createSlicesBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.block.BlockAssertions.createTypedLongsBlock;
+import static io.trino.block.ShreddedVariantTesting.assertNotConvertedAndConvert;
+import static io.trino.block.ShreddedVariantTesting.createVariantBlock;
+import static io.trino.block.ShreddedVariantTesting.shred;
 import static io.trino.operator.GroupByHash.createGroupByHash;
 import static io.trino.operator.GroupByHash.shouldCacheHashValue;
 import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGenerator;
@@ -75,11 +95,15 @@ import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
 import static java.lang.Math.clamp;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.util.Collections.nCopies;
+import static java.util.Collections.singletonList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -1363,6 +1387,209 @@ public class TestGroupByHash
             assertThat(added.whenDone()).isEqualTo(compactAdded.getEstimatedSize());
             assertThat(groupIds.whenDone()).isEqualTo(compactAdded.getEstimatedSize());
         }
+    }
+
+    @Test
+    public void testShreddedVariantKey()
+    {
+        // a SQL null, a value without a shredded column, or an object that repeats after 300 rows
+        List<Variant> values = IntStream.range(0, 1_000)
+                .mapToObj(position -> switch (position % 10) {
+                    case 0 -> null;
+                    case 1 -> Variant.ofLong(position % 3);
+                    default -> Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofLong(position % 300), utf8Slice("b"), Variant.ofString("value")));
+                })
+                .toList();
+        ObjectSchema schema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(utf8Slice("a"), new PrimitiveSchema(BIGINT, true))), true);
+        VariantBlock shredded = shred(values, schema, true);
+        Page shreddedPage = new Page(shredded);
+        Page unshreddedPage = new Page(createVariantBlock(values));
+        Function<UpdateMemory, GroupByHash> groupByHashFactory = updateMemory -> createGroupByHash(ImmutableList.of(VARIANT), true, 1, true, HASH_STRATEGY_COMPILER, updateMemory);
+
+        int[] expectedGroupIds = getGroupIds(groupByHashFactory.apply(NOOP), unshreddedPage);
+        GroupByHash groupByHash = groupByHashFactory.apply(NOOP);
+        assertThat(getGroupIds(groupByHash, shreddedPage)).isEqualTo(expectedGroupIds);
+        assertThat(getGroupIds(groupByHash, unshreddedPage)).isEqualTo(expectedGroupIds);
+
+        // the binary form of the rows is charged until the page is done, and the input block does not keep it
+        long binarySize = shred(values, schema, true).getValues().getRetainedSizeInBytes();
+        // the owner of a borrowed page charges for the page, but not for the binary form
+        Function<UpdateMemory, GroupByHash> borrowedFactory = updateMemory -> groupByHashFactory.apply(new BorrowedMemory()
+        {
+            @Override
+            public boolean update()
+            {
+                return updateMemory.update();
+            }
+        });
+        for (boolean getGroupIds : new boolean[] {false, true}) {
+            PageCharges shreddedCharges = measurePageCharges(groupByHashFactory, shreddedPage, getGroupIds);
+            PageCharges unshreddedCharges = measurePageCharges(groupByHashFactory, unshreddedPage, getGroupIds);
+            assertThat(shreddedCharges.whileWaiting() - unshreddedCharges.whileWaiting())
+                    .isEqualTo(shreddedPage.getRetainedSizeInBytes() + binarySize - unshreddedPage.getRetainedSizeInBytes());
+            assertThat(shreddedCharges.whenDone()).isEqualTo(unshreddedCharges.whenDone());
+            assertThat(measurePageCharges(borrowedFactory, shreddedPage, getGroupIds).whileWaiting())
+                    .isEqualTo(measurePageCharges(borrowedFactory, unshreddedPage, getGroupIds).whileWaiting() + binarySize);
+        }
+        assertNotConvertedAndConvert(shredded);
+
+        // every row is built once, before the first one is hashed, so later changes to the shredded column have no effect
+        VariantBlock overwritten = shred(values, schema, true);
+        Work<int[]> work = groupByHashFactory.apply(NOOP).getGroupIds(new Page(overwritten));
+        LongArrayBlock column = (LongArrayBlock) ((PrimitiveNode) ((ObjectNode) overwritten.getShreddedRoot()).getFieldNode(0)).getTypedValues();
+        Arrays.fill(column.getRawValues(), -1);
+        assertThat(work.process()).isTrue();
+        assertThat(work.getResult()).isEqualTo(expectedGroupIds);
+    }
+
+    @Test
+    public void testShreddedVariantKeyWithRepeatedValues()
+    {
+        // The dictionary has 1 MB, but the binary form of the page would have 40 MB, because 40 rows repeat the one long entry. The
+        // average entry is short, so it does not show this.
+        int positionCount = 540;
+        int shortEntryCount = 500;
+        List<String> entries = new ArrayList<>(IntStream.range(0, shortEntryCount).mapToObj(Integer::toString).toList());
+        entries.add("x".repeat(1024 * 1024));
+        int[] ids = IntStream.range(0, positionCount)
+                .map(position -> min(position, shortEntryCount))
+                .toArray();
+        VariantBlock longStrings = VariantBlock.createShredded(
+                positionCount,
+                RunLengthEncodedBlock.create(VARBINARY, EMPTY_METADATA_SLICE, positionCount),
+                new PrimitiveSchema(VARCHAR, true),
+                new PrimitiveNode(Optional.empty(), DictionaryBlock.create(positionCount, createStringsBlock(entries), ids)),
+                Optional.empty());
+        // the groups are numbered in the order of their first rows, which is the order of the entries
+        assertShreddedVariantKey("repeated long string", longStrings, ids, false);
+
+        // the page has the elements of the arrays only once
+        int[] arrayGroupIds = IntStream.range(0, positionCount).toArray();
+        PrimitiveSchema bigintSchema = new PrimitiveSchema(BIGINT, false);
+        IntFunction<ShreddedVariantNode> ones = count -> new PrimitiveNode(Optional.empty(), RunLengthEncodedBlock.create(BIGINT, 1L, count));
+        IntFunction<ShreddedVariantNode> missing = count -> new PrimitiveNode(Optional.empty(), RunLengthEncodedBlock.create(BIGINT, null, count));
+        assertShreddedVariantKey("equal array elements", createArrays(4_000, bigintSchema, ones), arrayGroupIds, false);
+        assertShreddedVariantKey("missing array elements", createArrays(16_000, bigintSchema, missing), arrayGroupIds, false);
+        ObjectSchema objectSchema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(utf8Slice("a"), bigintSchema)), false);
+        IntFunction<ShreddedVariantNode> emptyObjects = count -> new ObjectNode(count, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {missing.apply(count)});
+        assertShreddedVariantKey("empty objects in arrays", createArrays(8_000, objectSchema, emptyObjects), arrayGroupIds, false);
+        assertShreddedVariantKey("few array elements", createArrays(10, bigintSchema, ones), arrayGroupIds, true);
+    }
+
+    /**
+     * Creates 540 arrays. Each array has one element more than the one before.
+     */
+    private static VariantBlock createArrays(int minElementCount, VariantShreddingSchema elementSchema, IntFunction<ShreddedVariantNode> createElements)
+    {
+        int positionCount = 540;
+        int[] offsets = IntStream.rangeClosed(0, positionCount)
+                .map(position -> position * minElementCount + position * (position - 1) / 2)
+                .toArray();
+        return VariantBlock.createShredded(
+                positionCount,
+                RunLengthEncodedBlock.create(VARBINARY, EMPTY_METADATA_SLICE, positionCount),
+                new ArraySchema(elementSchema, false),
+                new ArrayNode(positionCount, Optional.empty(), Optional.empty(), offsets, createElements.apply(offsets[positionCount])),
+                Optional.empty());
+    }
+
+    @Test
+    public void testShreddedVariantKeyWithLongFieldNames()
+    {
+        int positionCount = 540;
+        Slice a = utf8Slice("a");
+        Slice b = utf8Slice("b");
+        Slice c = utf8Slice("c");
+        // 16 MiB has room for the name in less than half of the rows
+        Slice longName = utf8Slice("a".repeat(64 * 1024));
+        Slice shortMetadata = Metadata.of(ImmutableList.of(a, c)).toSlice();
+        Slice longMetadata = Metadata.of(ImmutableList.of(a, c, longName)).toSlice();
+        Slice longMetadataWithB = Metadata.of(ImmutableList.of(a, b, c, longName)).toSlice();
+        int[] otherRowsShareEntry = IntStream.range(0, positionCount).map(position -> min(position, 1)).toArray();
+        int[] alternatingEntries = IntStream.range(0, positionCount).map(position -> position % 2).toArray();
+        int[] rowsHaveOwnEntry = IntStream.range(0, positionCount).toArray();
+        int[] expectedGroupIds = IntStream.range(0, positionCount).toArray();
+
+        // one row needs a name that the metadata lacks, and then the binary form of the page would have the metadata of every row
+        Block metadata = DictionaryBlock.create(positionCount, createSlicesBlock(EMPTY_METADATA_SLICE, longMetadata), otherRowsShareEntry);
+        assertShreddedVariantKey("repeated metadata lacks a name", createShreddedObjects(metadata, a, b, 1), expectedGroupIds, false);
+        // every row needs a name that the metadata lacks, and then the binary form of the page would have the name in every row
+        metadata = createSlicesBlock(nCopies(positionCount, shortMetadata));
+        assertShreddedVariantKey("plain metadata lacks a long name", createShreddedObjects(metadata, longName, b, null), expectedGroupIds, false);
+
+        // the binary form shares the metadata when it has the names of all fields that the rows have
+        metadata = DictionaryBlock.create(positionCount, createSlicesBlock(EMPTY_METADATA_SLICE, longMetadataWithB), otherRowsShareEntry);
+        assertShreddedVariantKey("repeated metadata has all names", createShreddedObjects(metadata, a, b, 1), expectedGroupIds, true);
+        metadata = DictionaryBlock.create(
+                positionCount,
+                createSlicesBlock(longMetadataWithB, Metadata.of(ImmutableList.of(longName, c, b)).toSlice()),
+                alternatingEntries);
+        assertShreddedVariantKey("alternating metadata has all names", createShreddedObjects(metadata, longName, b, 1), expectedGroupIds, true);
+        metadata = DictionaryBlock.create(positionCount, createSlicesBlock(EMPTY_METADATA_SLICE, longMetadata), otherRowsShareEntry);
+        assertShreddedVariantKey("repeated metadata lacks the name of a missing field", createShreddedObjects(metadata, a, b, null), expectedGroupIds, true);
+        metadata = DictionaryBlock.create(positionCount, createSlicesBlock(nCopies(positionCount, shortMetadata)), rowsHaveOwnEntry);
+        assertShreddedVariantKey("metadata of each row lacks the long name of a missing field", createShreddedObjects(metadata, a, longName, null), expectedGroupIds, true);
+
+        // the binary form has its own metadata, which is small because only one row has the long entry
+        metadata = DictionaryBlock.create(positionCount, createSlicesBlock(longMetadata, shortMetadata), otherRowsShareEntry);
+        assertShreddedVariantKey("short metadata lacks a name", createShreddedObjects(metadata, a, b, 1), expectedGroupIds, true);
+    }
+
+    private static void assertShreddedVariantKey(String description, VariantBlock block, int[] expectedGroupIds, boolean rebuiltAtOnce)
+    {
+        Function<UpdateMemory, GroupByHash> groupByHashFactory = updateMemory -> createGroupByHash(ImmutableList.of(VARIANT), true, 1, true, HASH_STRATEGY_COMPILER, updateMemory);
+        Page page = new Page(block);
+        assertThat(getGroupIds(groupByHashFactory.apply(NOOP), page)).as(description).isEqualTo(expectedGroupIds);
+        long charge = measurePageCharges(groupByHashFactory, page, false).whileWaiting();
+        assertThat(charge).as(description).isLessThan(16 * 1024 * 1024);
+
+        // the hash is charged for the binary form of the page only when the page is rebuilt at once
+        Page binaryPage = new Page(VariantBlock.create(block.getPositionCount(), block.getMetadata(), block.getValues(), Optional.ofNullable(block.getRawValueIsValid())));
+        long expectedDifference = page.getRetainedSizeInBytes() - binaryPage.getRetainedSizeInBytes();
+        if (rebuiltAtOnce) {
+            expectedDifference += block.getValues().getRetainedSizeInBytes();
+            if (block.getMetadata() != block.getShreddedMetadata()) {
+                expectedDifference += block.getMetadata().getRetainedSizeInBytes();
+            }
+        }
+        assertThat(charge - measurePageCharges(groupByHashFactory, binaryPage, false).whileWaiting()).as(description).isEqualTo(expectedDifference);
+    }
+
+    /**
+     * Creates a SQL null, then objects that have the first field. The first object also has the field c, which is an array with one
+     * object. The nested field of that object is missing if the value is null.
+     */
+    private static VariantBlock createShreddedObjects(Block metadata, Slice firstName, Slice nestedName, Integer nestedValue)
+    {
+        int positionCount = metadata.getPositionCount();
+        List<Integer> firstField = new ArrayList<>(IntStream.range(0, positionCount).boxed().toList());
+        firstField.set(0, null);
+        ShreddedVariantNode element = new ObjectNode(1, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {new PrimitiveNode(Optional.empty(), createIntsBlock(singletonList(nestedValue)))});
+        long[] arrayIsPresent = Bitmap.allocateWords(positionCount, false);
+        Bitmap.set(arrayIsPresent, 0, 1);
+        int[] arrayOffsets = IntStream.rangeClosed(0, positionCount).map(position -> position < 2 ? 0 : 1).toArray();
+        long[] valueIsValid = Bitmap.allocateWords(positionCount, true);
+        Bitmap.clear(valueIsValid, 0, 0);
+
+        PrimitiveSchema integerSchema = new PrimitiveSchema(INTEGER, false);
+        ObjectSchema elementSchema = new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(nestedName, integerSchema)), false);
+        return VariantBlock.createShredded(
+                positionCount,
+                metadata,
+                new ObjectSchema(
+                        ImmutableList.of(
+                                new ObjectSchema.Field(firstName, integerSchema),
+                                new ObjectSchema.Field(utf8Slice("c"), new ArraySchema(elementSchema, false))),
+                        false),
+                new ObjectNode(
+                        positionCount,
+                        Optional.empty(),
+                        Optional.empty(),
+                        new ShreddedVariantNode[] {
+                                new PrimitiveNode(Optional.empty(), createIntsBlock(firstField)),
+                                new ArrayNode(positionCount, Optional.empty(), Optional.of(arrayIsPresent), arrayOffsets, element),
+                        }),
+                Optional.of(valueIsValid));
     }
 
     @Test
