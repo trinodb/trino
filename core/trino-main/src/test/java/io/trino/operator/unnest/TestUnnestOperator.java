@@ -24,6 +24,7 @@ import io.trino.operator.unnest.TestingUnnesterUtil.UnnestedLengths;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
@@ -46,6 +47,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.operator.OperatorAssertion.assertOperatorEquals;
 import static io.trino.operator.OperatorAssertion.toPages;
 import static io.trino.operator.PageAssertions.assertSameDataInOrder;
@@ -498,6 +500,38 @@ public class TestUnnestOperator
         testUnnest(input, ImmutableList.of(replicatedType), ImmutableList.of(unnestType), false, false);
     }
 
+    @Test
+    public void testUnnestLargeArrays()
+            throws Exception
+    {
+        List<Type> replicatedTypes = ImmutableList.of(BIGINT, VARCHAR);
+        Type arrayType = new ArrayType(BIGINT);
+        List<Type> unnestTypes = ImmutableList.of(arrayType);
+
+        Object[] largeArrayWithNulls = IntStream.range(0, 1050)
+                .mapToObj(i -> i % 3 == 0 ? null : (long) i)
+                .toArray();
+
+        Page inputPage = rowPagesBuilder(BIGINT, VARCHAR, arrayType)
+                .row(1L, "first", createLongSequenceBlock(0, 1200))
+                .row(null, null, arrayBlockOf(BIGINT, largeArrayWithNulls))
+                .row(3L, "empty", arrayBlockOf(BIGINT))
+                .row(4L, "null-array", null)
+                .row(5L, "small", arrayBlockOf(BIGINT, 10L, 20L))
+                .buildPage();
+
+        for (boolean withOrdinality : new boolean[] {false, true}) {
+            for (boolean outer : new boolean[] {false, true}) {
+                List<Page> outputPages = runUnnest(List.of(inputPage), replicatedTypes, unnestTypes, withOrdinality, outer);
+                assertThat(outputPages).extracting(Page::getPositionCount).containsExactly(1200, 1050, outer ? 4 : 2);
+                assertThat(outputPages.get(0).getBlock(0)).isInstanceOf(RunLengthEncodedBlock.class);
+                assertThat(outputPages.get(0).getBlock(1)).isInstanceOf(RunLengthEncodedBlock.class);
+                assertThat(outputPages.get(1).getBlock(0)).isInstanceOf(RunLengthEncodedBlock.class);
+                assertThat(outputPages.get(1).getBlock(1)).isInstanceOf(RunLengthEncodedBlock.class);
+            }
+        }
+    }
+
     protected void testUnnest(List<Type> replicatedTypes, List<Type> unnestTypes)
             throws Exception
     {
@@ -542,9 +576,18 @@ public class TestUnnestOperator
     private void testUnnest(List<Page> inputPages, List<Type> replicatedTypes, List<Type> unnestTypes, boolean withOrdinality, boolean outer)
             throws Exception
     {
+        for (Page outputPage : runUnnest(inputPages, replicatedTypes, unnestTypes, withOrdinality, outer)) {
+            assertThat(outputPage.getPositionCount() <= 1000).isTrue();
+        }
+    }
+
+    private List<Page> runUnnest(List<Page> inputPages, List<Type> replicatedTypes, List<Type> unnestTypes, boolean withOrdinality, boolean outer)
+            throws Exception
+    {
         List<Integer> replicatedChannels = IntStream.range(0, replicatedTypes.size()).boxed().collect(toImmutableList());
         List<Integer> unnestChannels = IntStream.range(replicatedTypes.size(), replicatedTypes.size() + unnestTypes.size()).boxed().collect(toImmutableList());
 
+        List<Page> allOutputPages = new ArrayList<>();
         try (Operator unnestOperator = new UnnestOperator.UnnestOperatorFactory(
                 0,
                 new PlanNodeId("test"),
@@ -571,8 +614,6 @@ public class TestUnnestOperator
                         break;
                     }
 
-                    assertThat(outputPage.getPositionCount() <= 1000).isTrue();
-
                     outputPages.add(outputPage);
                 }
 
@@ -584,8 +625,11 @@ public class TestUnnestOperator
                     System.out.println("Last index: " + (outputTypes.size() - 1));
                     throw e;
                 }
+
+                allOutputPages.addAll(outputPages);
             }
         }
+        return allOutputPages;
     }
 
     private DriverContext createDriverContext()

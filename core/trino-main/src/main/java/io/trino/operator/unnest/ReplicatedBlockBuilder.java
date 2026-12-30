@@ -15,6 +15,9 @@ package io.trino.operator.unnest;
 
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ValueBlock;
 
 import java.util.Arrays;
 
@@ -23,25 +26,35 @@ import static java.util.Objects.requireNonNull;
 public class ReplicatedBlockBuilder
 {
     private Block source;
-    private int sourcePosition;
 
     public void resetInputBlock(Block source)
     {
         this.source = requireNonNull(source, "source is null");
-        sourcePosition = 0;
     }
 
     public Block buildOutputBlock(int[] outputEntriesPerPosition, int offset, int inputBatchSize, int outputRowCount)
     {
+        ValueBlock underlyingValueBlock = source.getUnderlyingValueBlock();
+        if (outputRowCount == 0) {
+            return underlyingValueBlock.copyRegion(0, 0);
+        }
+
+        // Keep DictionaryBlock for single-row batches over a multi-position RowBlock so downstream partitioned output
+        // shares the source RowBlock dictionary across batches (partitioned output has no local dictionary for ROW).
+        if (source instanceof RunLengthEncodedBlock ||
+                (inputBatchSize == 1 && !(underlyingValueBlock instanceof RowBlock && underlyingValueBlock.getPositionCount() > 1))) {
+            return RunLengthEncodedBlock.create(source.getSingleValueBlock(offset), outputRowCount);
+        }
+
         int[] ids = new int[outputRowCount];
 
         int fromPosition = 0;
         for (int i = 0; i < inputBatchSize; i++) {
             int toPosition = fromPosition + outputEntriesPerPosition[offset + i];
-            Arrays.fill(ids, fromPosition, toPosition, sourcePosition++);
+            Arrays.fill(ids, fromPosition, toPosition, source.getUnderlyingValuePosition(offset + i));
             fromPosition = toPosition;
         }
 
-        return DictionaryBlock.create(outputRowCount, source, ids);
+        return DictionaryBlock.create(outputRowCount, underlyingValueBlock, ids);
     }
 }
