@@ -83,10 +83,11 @@ final class TestV2GroupedSumGrowth
     private static final int CALLS = 32;
     private static final int COLUMNS = 1 + CALLS;
     private static final long IDS_STEP = sizeOfIntArray(CANCEL_IDS_ROWS) - sizeOfIntArray(ROWS);
-    // Between the builder after the second page without growth (warm + NET_HASH_STEP) and with it (warm + GROWTH_NET_STEP).
+    // Between the builder after the second page without growth (warm + REHASHED_STEP) and with it (warm + GROWTH_NET_STEP).
     // The flat builder warms at 960 KiB, below the per-field builder's more than 1 MiB, so the limit is warm + 256 KiB.
     private static final DataSize LIMIT = DataSize.of(1216, KILOBYTE);
-    // Between NET_HASH_STEP (128 KiB) and REHASH_STEP (192 KiB).
+    // Between REHASHED_STEP (64 KiB) and REHASH_STEP (192 KiB), so the rehash outgrows the pool and the rehashed builder
+    // fits in it, unless its rows grow.
     private static final long HEADROOM = 163_840;
     private static final long GRANT = DataSize.of(2, MEGABYTE).toBytes();
 
@@ -94,8 +95,9 @@ final class TestV2GroupedSumGrowth
     // second page (+147,456 B temporary rehash, +73,728 B net hash growth),
     // quantized to 64 KiB steps above the warmed builder.
     private static final long REHASH_STEP = 196_608;
-    private static final long NET_HASH_STEP = 131_072;
-    // Once the rehash frees the old table, the builder with the group ids of the page is one step above the warm builder.
+    // Once the rehash frees the old table, the builder with the group ids of the page is one step above the warm builder:
+    // the warm builder measures 973,512 B, with the held group-id scratch, and the net hash growth takes it to 1,047,240 B,
+    // between warm (983,040 B) and warm + 64 KiB.
     private static final long REHASHED_STEP = 65_536;
     // In GROWTH the fourth slab of flat state rows, 1,024 rows of 288 bytes, adds 294,928 B to the net hash growth.
     private static final long GROWTH_NET_STEP = 393_216;
@@ -375,7 +377,10 @@ final class TestV2GroupedSumGrowth
 
         private long expectedNetStep()
         {
-            return rowsGrow() ? GROWTH_NET_STEP : NET_HASH_STEP;
+            // Without growth the builder stays at warm + REHASHED_STEP after the page, because the page allocates nothing
+            // that outlives the rehash: its group ids fit the scratch held since the warm page, the flat state rows keep
+            // their three slabs, and the fused update keeps no per-position state.
+            return rowsGrow() ? GROWTH_NET_STEP : REHASHED_STEP;
         }
 
         private boolean rowsGrow()
@@ -414,9 +419,9 @@ final class TestV2GroupedSumGrowth
             outputBytes = page.getRetainedSizeInBytes();
             long outputCharged = roundUp64KiB(outputBytes);
             long scanCharged = roundUp64KiB(inputs.retained);
-            // Releasing the held group-id scratch on flush drops OUTPUT by one 64 KiB step.
+            // Releasing the held group-id scratch (12,312 B) on flush leaves either builder in its 64 KiB step.
             // The hash releases its slots (98,304 B) before the first output page, which is one step less for OUTPUT and two for GROWTH.
-            long flushStart = mode == Mode.OUTPUT ? warm + NET_HASH_STEP - 65_536 - 65_536 : warm + GROWTH_NET_STEP - 131_072;
+            long flushStart = mode == Mode.OUTPUT ? warm + REHASHED_STEP - 65_536 : warm + GROWTH_NET_STEP - 131_072;
             assertThat(flushBytes).containsExactly(flushStart, outputCharged);
             assertThat(aggregateBytes()).isEqualTo(outputCharged);
             assertThat(scanBytes()).isEqualTo(inputs.closed ? 0 : scanCharged);
@@ -484,11 +489,7 @@ final class TestV2GroupedSumGrowth
                     // The old hash arrays have gone. The rows report their fourth slab before they allocate it.
                     expected.add(new Charge("update", REHASHED_STEP, GROWTH_NET_STEP));
                 }
-                else {
-                    // The fused update allocates a selection for the page, on which the sum over nulls selects no
-                    // position, and the selection is measured after the page.
-                    expected.add(new Charge("process", REHASHED_STEP, NET_HASH_STEP));
-                }
+                // Without growth nothing outlives the rehash, so measuring the builder after the page charges nothing.
             }
             switch (mode) {
                 case CANCEL_IDS -> assertThat(awaits).containsExactly("accumulate");

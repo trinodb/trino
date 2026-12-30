@@ -36,7 +36,6 @@ import java.util.stream.IntStream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.operator.aggregation.builder.FusedBatchPlanner.planBatches;
 import static java.util.Objects.requireNonNull;
 
@@ -112,17 +111,6 @@ final class FusedAggregationUpdate
                 .collect(toImmutableList());
     }
 
-    long getRetainedSizeInBytes()
-    {
-        long size = 0;
-        if (batchUpdates != null) {
-            for (BatchUpdate batch : batchUpdates) {
-                size += sizeOf(batch.selection);
-            }
-        }
-        return size;
-    }
-
     /**
      * Returns whether {@link #fuse} runs the loop of at least one batch on the page. Always false
      * once the loops could not be generated.
@@ -152,10 +140,10 @@ final class FusedAggregationUpdate
      * it selects every position of the page, and a batch runs a loop only if all of its members fuse
      * or at least two do. The array holds one input, first, that runs those loops, then the other
      * inputs in order, then the raw inputs of the members that do not fuse, in member order. The
-     * fused input is valid until the next call. The first call generates the loops, so callers make
-     * it only for a page on which {@link #canFuse} returns true.
+     * first call generates the loops, so callers make it only for a page on which {@link #canFuse}
+     * returns true.
      */
-    Optional<PageInput[]> fuse(PageInput[] pageInputs, int positionCount)
+    Optional<PageInput[]> fuse(PageInput[] pageInputs)
     {
         if (batchUpdates == null) {
             batchUpdates = compile();
@@ -165,15 +153,14 @@ final class FusedAggregationUpdate
         for (int member = 0; member < memberInputs.length; member++) {
             // the members take raw input
             memberInputs[member] = (RawInput) pageInputs[memberIndexes.get(member)];
-            // fused, a member that skips scattered positions measured slower than on its own input whenever it
-            // selected up to 90% of the positions, and about level at 95%: the gaps make the per-position
-            // selection test mispredict, so a member fuses only if it selects every position
+            // the loop takes one mask of its members for the whole call, so a member fuses only if it selects
+            // every position
             fused[member] = memberInputs[member].mask().isSelectAll();
         }
 
         List<BatchInput> batchInputs = new ArrayList<>(batchUpdates.size());
         for (BatchUpdate batch : batchUpdates) {
-            batch.prepareInput(memberInputs, fused, positionCount).ifPresent(batchInputs::add);
+            batch.prepareInput(memberInputs, fused).ifPresent(batchInputs::add);
         }
         if (batchInputs.isEmpty()) {
             return Optional.empty();
@@ -234,7 +221,7 @@ final class FusedAggregationUpdate
                     // a loop can return before toPosition (see FusedAggregationCompiler)
                     int position = fromPosition;
                     while (position < toPosition) {
-                        position = (int) input.loop().invokeExact(slabs, groupIds, position, toPosition, input.arguments(), input.selection(), input.owners());
+                        position = (int) input.loop().invokeExact(slabs, groupIds, position, toPosition, input.arguments(), input.fusedMembers(), input.owners());
                     }
                 }
                 catch (Throwable e) {
@@ -245,16 +232,15 @@ final class FusedAggregationUpdate
         };
     }
 
-    // a batch's loop for the page, and its arguments; the selection is null for the loop over every position
-    private record BatchInput(MethodHandle loop, Block[] arguments, byte[] selection, GroupedAccumulatorState[] owners) {}
+    // a batch's loop for the page, its arguments, and the bits of its fused members,
+    // which only the loop over the selected members reads
+    private record BatchInput(MethodHandle loop, Block[] arguments, int fusedMembers, GroupedAccumulatorState[] owners) {}
 
     private static final class BatchUpdate
     {
         private final Batch batch;
         private final int argumentCount;
         private final GroupedAccumulatorState[] owners;
-        // one byte per position, with the bit of each member that adds the position
-        private byte[] selection = new byte[0];
 
         private BatchUpdate(Batch batch, GroupedAccumulatorState[] owners)
         {
@@ -264,21 +250,22 @@ final class FusedAggregationUpdate
         }
 
         /**
-         * Returns the batch's loop and arguments for the page: the loop over every position when all of
-         * its members fuse, or the loop over the selected positions when at least two do. Otherwise,
-         * clears the fused flags of the batch's members, which add their own inputs, and returns empty:
-         * a lone fused member gains nothing from the loop over the selected positions, which would
-         * test its bit at each position.
+         * Returns the batch's loop, arguments and fused members' mask for the page: the loop that adds
+         * to every member when all of its members fuse, or the loop over the selected members when at
+         * least two do. Otherwise, clears the fused flags of the batch's members, which add their own
+         * inputs, and returns empty: a lone fused member gains nothing from the loop over the selected
+         * members, which would test its bit at each position.
          */
-        private Optional<BatchInput> prepareInput(RawInput[] memberInputs, boolean[] fused, int positionCount)
+        private Optional<BatchInput> prepareInput(RawInput[] memberInputs, boolean[] fused)
         {
             List<Integer> members = batch.members();
-            int fusedCount = 0;
-            for (int member : members) {
-                if (fused[member]) {
-                    fusedCount++;
+            int fusedMembers = 0;
+            for (int i = 0; i < members.size(); i++) {
+                if (fused[members.get(i)]) {
+                    fusedMembers |= 1 << i;
                 }
             }
+            int fusedCount = Integer.bitCount(fusedMembers);
             if (!runsLoop(fusedCount, members.size())) {
                 for (int member : members) {
                     fused[member] = false;
@@ -303,29 +290,10 @@ final class FusedAggregationUpdate
             }
             Loops loops = encoded ? batch.encodedLoops() : batch.valueLoops();
             if (fusedCount == members.size()) {
-                return Optional.of(new BatchInput(loops.allPositions(), arguments, null, owners));
+                return Optional.of(new BatchInput(loops.allPositions(), arguments, fusedMembers, owners));
             }
-            // the loop over every position would add the positions of the members that add their own inputs
-            return Optional.of(new BatchInput(loops.selectedPositions(), arguments, select(fused, positionCount), owners));
-        }
-
-        // a fused member selects every position, so each position has the bits of the fused members,
-        // and the bits of the members that add their own inputs stay clear; the loop still reads a byte
-        // per position, so the fill repeats the same bits
-        private byte[] select(boolean[] fused, int positionCount)
-        {
-            List<Integer> members = batch.members();
-            byte fusedBits = 0;
-            for (int i = 0; i < members.size(); i++) {
-                if (fused[members.get(i)]) {
-                    fusedBits |= (byte) (1 << i);
-                }
-            }
-            if (selection.length < positionCount) {
-                selection = new byte[positionCount];
-            }
-            Arrays.fill(selection, 0, positionCount, fusedBits);
-            return selection;
+            // the loop that adds to every member would also add the positions of the members that add their own inputs
+            return Optional.of(new BatchInput(loops.selectedMembers(), arguments, fusedMembers, owners));
         }
     }
 }

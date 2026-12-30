@@ -78,18 +78,19 @@ import static java.util.concurrent.TimeUnit.HOURS;
  * function inlined, the JIT removes the views, leaving loads and stores at constant offsets from
  * the row.
  * <p>
- * The members are split into batches ({@link FusedBatchPlanner}). The loops of a batch come in pairs,
- * one over every position in a range and one over the positions any member selects, each added
- * to the members whose bit is set in the position's selection byte. The loops are public static
- * methods of one generated class, called through method handles rather than from one generated
- * method, so the JIT compiles each loop on its own instead of inlining all of them into one method
- * too large for it to inline the members. A loop takes {@code (slabs, groupIds, fromPosition,
- * toPosition, arguments, selection, owners)}: the slabs of the rows, the group id of each
- * position, the range of positions, the argument blocks of the members in batch order, the
- * selection byte of each position (ignored by the loop over every position), and the flat states
- * of the members in batch order, which keep any field a view reads outside the row. A loop can
- * stop before the end of the range; it returns the next position to add, which is
- * {@code toPosition} once it has added the whole range.
+ * The members are split into batches ({@link FusedBatchPlanner}). The loops of a batch come in pairs
+ * over the positions in a range: one adds each position to every member, and the other, the loop
+ * over the selected members, adds each position to the members whose bits are set in
+ * {@code fusedMembers}, a mask of the batch's members given once per call. The loops are public
+ * static methods of one generated class, called through method handles rather than from one
+ * generated method, so the JIT compiles each loop on its own instead of inlining all of them into
+ * one method too large for it to inline the members. A loop takes
+ * {@code (slabs, groupIds, fromPosition, toPosition, arguments, fusedMembers, owners)}: the
+ * slabs of the rows, the group id of each position, the range of positions, the argument blocks
+ * of the members in batch order, the bits of the fused members (ignored by the loop that adds to
+ * every member), and the flat states of the members in batch order, which keep any field a view
+ * reads outside the row. A loop can stop before the end of the range; it returns the next
+ * position to add, which is {@code toPosition} once it has added the whole range.
  * <p>
  * Each batch has one pair for when every argument of the batch is a value block, and another for
  * when an argument of the batch is dictionary or run-length encoded. The loops for value blocks
@@ -121,7 +122,7 @@ public final class FusedAggregationCompiler
             int.class,
             int.class,
             Block[].class,
-            byte[].class,
+            int.class,
             GroupedAccumulatorState[].class);
 
     private final NonEvictableLoadingCache<CacheKey, Optional<CompiledFusedUpdate>> fusedUpdates;
@@ -192,7 +193,7 @@ public final class FusedAggregationCompiler
     {
         return new Loops(
                 lookup.findStatic(loopsClass, allPositionsName(batch, encoded), LOOP_TYPE),
-                lookup.findStatic(loopsClass, selectedPositionsName(batch, encoded), LOOP_TYPE));
+                lookup.findStatic(loopsClass, selectedMembersName(batch, encoded), LOOP_TYPE));
     }
 
     /**
@@ -249,8 +250,8 @@ public final class FusedAggregationCompiler
 
     /**
      * A batch of members updated by the batch's loops, as indexes into the compiled members. The
-     * member at index {@code i} of the batch is selected by bit {@code 1 << i} of a position's
-     * selection byte.
+     * member at index {@code i} of the batch is selected by bit {@code 1 << i} of the mask given to
+     * the loop over the selected members.
      *
      * @param argumentCounts the number of arguments of each member's input function
      * @param valueLoops the loops for when every argument of the batch is a value block
@@ -273,16 +274,18 @@ public final class FusedAggregationCompiler
     /**
      * The two loops of a batch for one kind of page.
      *
-     * @param allPositions a loop that adds the positions of the range up to the one it returns
-     * @param selectedPositions a loop that adds the positions of the range up to the one it returns
-     *         to the members selected by the position's selection byte
+     * @param allPositions a loop that adds the positions of the range up to the one it returns to
+     *         every member
+     * @param selectedMembers a loop that adds the positions of the range up to the one it returns
+     *         to the members whose bits are set in its {@code fusedMembers} argument, a mask of the
+     *         batch's members given once per call
      */
-    record Loops(MethodHandle allPositions, MethodHandle selectedPositions)
+    record Loops(MethodHandle allPositions, MethodHandle selectedMembers)
     {
         Loops
         {
             requireNonNull(allPositions, "allPositions is null");
-            requireNonNull(selectedPositions, "selectedPositions is null");
+            requireNonNull(selectedMembers, "selectedMembers is null");
         }
     }
 
@@ -302,9 +305,9 @@ public final class FusedAggregationCompiler
         return (encoded ? "addAllEncodedPositions" : "addAllPositions") + batch;
     }
 
-    private static String selectedPositionsName(int batch, boolean encoded)
+    private static String selectedMembersName(int batch, boolean encoded)
     {
-        return (encoded ? "addSelectedEncodedPositions" : "addSelectedPositions") + batch;
+        return (encoded ? "addSelectedEncodedMembers" : "addSelectedMembers") + batch;
     }
 
     private static final class LoopGenerator
@@ -337,7 +340,7 @@ public final class FusedAggregationCompiler
                         .collect(toImmutableList());
                 for (boolean encoded : new boolean[] {false, true}) {
                     generateLoop(allPositionsName(batch, encoded), batches.get(batch), views, false, encoded);
-                    generateLoop(selectedPositionsName(batch, encoded), batches.get(batch), views, true, encoded);
+                    generateLoop(selectedMembersName(batch, encoded), batches.get(batch), views, true, encoded);
                 }
             }
             return compileHiddenClassUnit(definition.build());
@@ -350,9 +353,9 @@ public final class FusedAggregationCompiler
             Parameter fromPosition = arg("fromPosition", int.class);
             Parameter toPosition = arg("toPosition", int.class);
             Parameter arguments = arg("arguments", Block[].class);
-            Parameter selection = arg("selection", byte[].class);
+            Parameter fusedMembers = arg("fusedMembers", int.class);
             Parameter owners = arg("owners", GroupedAccumulatorState[].class);
-            MethodDefinition method = definition.method(name, int.class, slabs, groupIds, fromPosition, toPosition, arguments, selection, owners).access(PUBLIC, STATIC);
+            MethodDefinition method = definition.method(name, int.class, slabs, groupIds, fromPosition, toPosition, arguments, fusedMembers, owners).access(PUBLIC, STATIC);
             CodeBlock.Builder body = method.body();
 
             // per call: each argument's value block, and in the loops for encoded pages the block and
@@ -394,11 +397,6 @@ public final class FusedAggregationCompiler
 
             int argumentIndex = 0;
             int stateIndex = 0;
-            CodeBlock.Builder loopBody = CodeBlock.blockBuilder();
-            Variable selectedMembers = null;
-            if (selected) {
-                selectedMembers = loopBody.declare("selectedMembers", selection.getElement(position).cast(int.class));
-            }
             for (int batchMember = 0; batchMember < batch.size(); batchMember++) {
                 Member member = members.get(batch.get(batchMember));
                 // a view whose pending sums the loop reads stays in a local of the member's block, and the
@@ -441,7 +439,7 @@ public final class FusedAggregationCompiler
                 }
                 if (selected) {
                     positionBody.append(IfStatement.builder()
-                            .condition(selectedMembers.bitwiseAnd(constantInt(1 << batchMember)).notEqual(constantInt(0)))
+                            .condition(fusedMembers.bitwiseAnd(constantInt(1 << batchMember)).notEqual(constantInt(0)))
                             .then(update)
                             .build());
                 }
@@ -471,22 +469,11 @@ public final class FusedAggregationCompiler
                                 .build());
             }
 
-            if (selected) {
-                // a position no member selects does not touch its row
-                loopBody.append(IfStatement.builder()
-                        .condition(selectedMembers.notEqual(constantInt(0)))
-                        .then(positionBody.build())
-                        .build());
-            }
-            else {
-                loopBody.append(positionBody.build());
-            }
-
             body.append(position.set(fromPosition))
                     .append(positions
                             .condition(position.lessThan(toPosition))
                             .update(position.increment())
-                            .body(loopBody.build())
+                            .body(positionBody.build())
                             .build());
             if (!pendingSums.isEmpty()) {
                 // the loop over positions stopped at a row with a pending sum: pass each sum other than

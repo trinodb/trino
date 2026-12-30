@@ -544,7 +544,7 @@ public class InMemoryHashAggregationBuilder
             stripPositions = STATE_ROWS_STRIP_POSITIONS;
         }
         else if (fusedUpdate.isPresent() && fusedUpdate.get().canFuse(inputs)) {
-            Optional<PageInput[]> fusedInputs = fusedUpdate.get().fuse(inputs, positionCount);
+            Optional<PageInput[]> fusedInputs = fusedUpdate.get().fuse(inputs);
             if (fusedInputs.isPresent()) {
                 inputs = fusedInputs.get();
                 fusedPageCount++;
@@ -635,9 +635,6 @@ public class InMemoryHashAggregationBuilder
         }
         if (stateRows.isPresent()) {
             sizeInMemory += stateRows.get().retainedSizeInBytes();
-        }
-        if (fusedUpdate.isPresent()) {
-            sizeInMemory += fusedUpdate.get().getRetainedSizeInBytes();
         }
         sizeInMemory += pendingStateRowsBytes;
 

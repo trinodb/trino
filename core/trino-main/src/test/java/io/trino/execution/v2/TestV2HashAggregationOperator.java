@@ -78,7 +78,6 @@ import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
-import static io.trino.SystemSessionProperties.FUSED_AGGREGATION_UPDATE_ENABLED;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
@@ -134,10 +133,6 @@ final class TestV2HashAggregationOperator
     private static final long DISTANT_KEY_STEP = 40_000;
     // the flat row of count and sum over bigint: the count's long, then the sum's long and its null flag
     private static final int COUNT_AND_SUM_ROW_BYTES = 17;
-    // a fused update allocates buffers of its own on the first page it fuses, which the reports of the rows do not include
-    private static final Session UNFUSED_SESSION = testSessionBuilder()
-            .setSystemProperty(FUSED_AGGREGATION_UPDATE_ENABLED, "false")
-            .build();
     private static final Session FLAT_STATE_OFF_SESSION = testSessionBuilder()
             .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "false")
             .build();
@@ -669,7 +664,7 @@ final class TestV2HashAggregationOperator
     void testStateRowsGrowthIsReportedBeforeAllocation()
     {
         RecordingMemory memory = new RecordingMemory();
-        try (InMemoryHashAggregationBuilder builder = countAndSum(UNFUSED_SESSION, 64, memory)) {
+        try (InMemoryHashAggregationBuilder builder = countAndSum(TEST_SESSION, 64, memory)) {
             FlatStateRows rows = builder.getStateRows().orElseThrow();
             assertThat(rows.rowSize()).isEqualTo(COUNT_AND_SUM_ROW_BYTES);
 
@@ -700,6 +695,7 @@ final class TestV2HashAggregationOperator
             assertThat(memory.takeSizes()).isEmpty();
             assertThat(builder.getSizeInMemory()).isEqualTo(afterSecond);
             assertThat(rows.rowCount()).isEqualTo(2_048);
+            assertThat(builder.getFusedPageCount()).isEqualTo(3);
         }
     }
 
