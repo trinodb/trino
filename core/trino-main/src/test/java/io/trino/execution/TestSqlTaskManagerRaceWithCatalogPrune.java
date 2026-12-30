@@ -183,6 +183,12 @@ public class TestSqlTaskManagerRaceWithCatalogPrune
         }
 
         @Override
+        public String getMaxActiveSplitsInfo()
+        {
+            return "";
+        }
+
+        @Override
         public void start() {}
 
         @Override

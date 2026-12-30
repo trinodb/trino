@@ -26,12 +26,14 @@ import io.opentelemetry.context.Context;
 import io.trino.execution.SplitRunner;
 import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.TaskId;
+import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.scheduler.Schedulable;
 import io.trino.execution.executor.scheduler.SchedulerContext;
 import io.trino.execution.v2.scheduler.DriverScheduler;
 import io.trino.execution.v2.scheduler.SynchronousSplitRunner;
 import io.trino.tracing.TrinoAttributes;
 
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Function;
@@ -52,17 +54,29 @@ class SplitProcessor
     private final int splitId;
     private final SplitRunner split;
     private final Tracer tracer;
+    private final Ticker ticker;
+    private final Set<RunningSplitInfo> runningSplitInfos;
     // Accounts for the split blocking and returns the action that undoes it once the split unblocks.
     private final Function<BlockedReason, Runnable> splitBlocked;
     // Receives the scheduled time of each processing quantum.
     private final LongConsumer quantumProcessed;
 
-    public SplitProcessor(TaskId taskId, int splitId, SplitRunner split, Tracer tracer, Function<BlockedReason, Runnable> splitBlocked, LongConsumer quantumProcessed)
+    public SplitProcessor(
+            TaskId taskId,
+            int splitId,
+            SplitRunner split,
+            Tracer tracer,
+            Ticker ticker,
+            Set<RunningSplitInfo> runningSplitInfos,
+            Function<BlockedReason, Runnable> splitBlocked,
+            LongConsumer quantumProcessed)
     {
         this.taskId = requireNonNull(taskId, "taskId is null");
         this.splitId = splitId;
         this.split = requireNonNull(split, "split is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
+        this.ticker = requireNonNull(ticker, "ticker is null");
+        this.runningSplitInfos = requireNonNull(runningSplitInfos, "runningSplitInfos is null");
         this.splitBlocked = requireNonNull(splitBlocked, "splitBlocked is null");
         this.quantumProcessed = requireNonNull(quantumProcessed, "quantumProcessed is null");
     }
@@ -81,10 +95,13 @@ class SplitProcessor
 
         Span processSpan = newSpan(splitSpan, null);
 
-        CpuTimer timer = new CpuTimer(Ticker.systemTicker(), false);
+        CpuTimer timer = new CpuTimer(ticker, false);
+        long firstStartNanos = ticker.read();
         long previousCpuNanos = 0;
         long previousScheduledNanos = 0;
-        try (SetThreadName _ = new SetThreadName("SplitRunner-" + taskId + "-" + splitId)) {
+        long processCalls = 0;
+        String threadId = "SplitRunner-" + taskId + "-" + splitId;
+        try (SetThreadName _ = new SetThreadName(threadId)) {
             if (split instanceof SynchronousSplitRunner synchronous) {
                 try (var scope = processSpan.makeCurrent()) {
                     synchronous.run(driver -> new DriverScheduler(driver, context, splitBlocked, quantumProcessed));
@@ -94,9 +111,28 @@ class SplitProcessor
 
             while (!split.isFinished()) {
                 try (var ignored2 = processSpan.makeCurrent()) {
+                    processCalls++;
+                    long calls = processCalls;
+                    long cpuNanosSnapshot = previousCpuNanos;
+                    long waitNanosSnapshot = context.getWaitNanos();
+                    RunningSplitInfo splitInfo = new RunningSplitInfo(
+                            ticker.read(),
+                            threadId,
+                            Thread.currentThread(),
+                            taskId,
+                            () -> formatSplitInfo(firstStartNanos, cpuNanosSnapshot, waitNanosSnapshot, calls));
+                    runningSplitInfos.add(splitInfo);
                     long quantumStartNanos = System.nanoTime();
-                    ListenableFuture<Void> blocked = split.processFor(SPLIT_RUN_QUANTA);
-                    quantumProcessed.accept(System.nanoTime() - quantumStartNanos);
+                    long quantumNanos;
+                    ListenableFuture<Void> blocked;
+                    try {
+                        blocked = split.processFor(SPLIT_RUN_QUANTA);
+                        quantumNanos = System.nanoTime() - quantumStartNanos;
+                    }
+                    finally {
+                        runningSplitInfos.remove(splitInfo);
+                    }
+                    quantumProcessed.accept(quantumNanos);
                     CpuTimer.CpuDuration elapsed = timer.elapsedTime();
 
                     long scheduledNanos = elapsed.wall().roundTo(NANOSECONDS);
@@ -155,6 +191,19 @@ class SplitProcessor
             splitSpan.setAttribute(TrinoAttributes.SPLIT_START_TIME_NANOS, context.getStartNanos());
             splitSpan.end();
         }
+    }
+
+    private String formatSplitInfo(long firstStartNanos, long cpuNanos, long waitNanos, long processCalls)
+    {
+        return "Split %-15s-%d %s (start = %s, wall = %s ms, cpu = %s ms, wait = %s ms, calls = %s)".formatted(
+                taskId,
+                splitId,
+                split.getInfo(),
+                firstStartNanos / 1.0e6,
+                (int) ((ticker.read() - firstStartNanos) / 1.0e6),
+                (int) (cpuNanos / 1.0e6),
+                (int) (waitNanos / 1.0e6),
+                processCalls);
     }
 
     private Span newSpan(Span parent, Span previous)

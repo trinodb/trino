@@ -322,6 +322,8 @@ public class ServerMainModule
 
         // TODO: use conditional module
         TaskManagerConfig taskManagerConfig = buildConfigObject(TaskManagerConfig.class);
+        jaxrsBinder(binder).bind(TaskExecutorResource.class);
+        newExporter(binder).export(TaskExecutorResource.class).withGeneratedName();
         if (taskManagerConfig.isThreadPerDriverSchedulerEnabled()) {
             newExporter(binder).export(ThreadPerDriverTaskExecutor.class).withGeneratedName();
 
@@ -331,8 +333,6 @@ public class ServerMainModule
             binder.bind(ThreadPerDriverTaskExecutor.class).in(Scopes.SINGLETON);
         }
         else {
-            jaxrsBinder(binder).bind(TaskExecutorResource.class);
-            newExporter(binder).export(TaskExecutorResource.class).withGeneratedName();
             newExporter(binder).export(TimeSharingTaskExecutor.class).withGeneratedName();
 
             binder.bind(TaskExecutor.class)
