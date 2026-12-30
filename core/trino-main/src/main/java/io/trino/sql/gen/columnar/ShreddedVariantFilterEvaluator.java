@@ -25,9 +25,7 @@ import io.trino.sql.gen.variant.ShreddedVariantReader;
 import io.trino.sql.gen.variant.ShreddedVariantReader.ShreddedInput;
 import io.trino.sql.gen.variant.ShreddedVariantReader.SplitPositions;
 import io.trino.sql.gen.variant.VariantPaths;
-import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.planner.Symbol;
 import io.trino.type.CharVarcharCoercion;
@@ -37,11 +35,10 @@ import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
-import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.gen.columnar.ColumnarFilterEvaluators.createColumnarFilterEvaluator;
 import static io.trino.sql.gen.variant.VariantPaths.extractVariantPaths;
+import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrUtils.preOrder;
-import static io.trino.type.JsonType.JSON;
 import static java.util.Objects.requireNonNull;
 
 /// Evaluates a filter on the shredded columns of its `VARIANT` inputs, where they have the fields that the filter reads.
@@ -84,13 +81,6 @@ final class ShreddedVariantFilterEvaluator
                     .orElseGet(() -> rowWiseCompiler.compile(rewritten));
         });
         return Optional.of(() -> new ShreddedVariantFilterEvaluator(paths.inputChannels(), new PageFilterEvaluator(originalFilter.get()), new ShreddedVariantReader<>(plans)));
-    }
-
-    private static boolean mayFail(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, Expression expression)
-    {
-        // A cast of a VARIANT or JSON object to VARCHAR fails, while casts to VARCHAR are normally assumed to never fail
-        return preOrder(expression).anyMatch(node -> node instanceof Cast cast && (cast.expression().type().equals(VARIANT) || cast.expression().type().equals(JSON))) ||
-                IrExpressions.mayFail(plannerContext, charVarcharCoercion, expression);
     }
 
     private final InputChannels inputChannels;
