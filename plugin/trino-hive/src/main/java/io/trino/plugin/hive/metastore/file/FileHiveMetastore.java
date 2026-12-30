@@ -78,6 +78,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Collectors;
@@ -149,7 +152,13 @@ public class FileHiveMetastore
 
     private final String currentVersion;
     private final VersionCompatibility versionCompatibility;
-    @GuardedBy("this") // filesystem is thread safe, but file system access needs to be synchronized to avoid dirty reads
+    // The file system is thread safe, but reads must not see an unfinished update. Reads share the lock, as each
+    // is a round trip to the file system and queries look up their tables concurrently. Error Prone does not check
+    // guards of type ReadWriteLock, so only the helpers guarded by the write lock are verified at compile time.
+    private final ReadWriteLock lock = new ReentrantReadWriteLock();
+    private final Lock readLock = lock.readLock();
+    private final Lock writeLock = lock.writeLock();
+    @GuardedBy("lock")
     private final TrinoFileSystem fileSystem;
     private final Location catalogDirectory;
     private final boolean disableLocationChecks;
@@ -174,112 +183,142 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized void createDatabase(Database database)
+    public void createDatabase(Database database)
     {
-        requireNonNull(database, "database is null");
-        database = new Database(
-                // Store name in lowercase for compatibility with HMS (and Glue)
-                database.getDatabaseName().toLowerCase(ENGLISH),
-                database.getLocation(),
-                database.getOwnerName(),
-                database.getOwnerType(),
-                database.getComment(),
-                database.getParameters());
+        writeLock.lock();
+        try {
+            requireNonNull(database, "database is null");
+            database = new Database(
+                    // Store name in lowercase for compatibility with HMS (and Glue)
+                    database.getDatabaseName().toLowerCase(ENGLISH),
+                    database.getLocation(),
+                    database.getOwnerName(),
+                    database.getOwnerType(),
+                    database.getComment(),
+                    database.getParameters());
 
-        verifyDatabaseNameLength(database.getDatabaseName());
+            verifyDatabaseNameLength(database.getDatabaseName());
 
-        Optional<Database> existingDatabase = getDatabase(database.getDatabaseName());
-        if (existingDatabase.isPresent()) {
-            // Do not throw SchemaAlreadyExistsException if this query has already created the database.
-            // This may happen when an actually successful metastore create call is retried
-            // because of a timeout on our side.
-            String expectedQueryId = database.getParameters().get(TRINO_QUERY_ID_NAME);
-            if (expectedQueryId != null && expectedQueryId.equals(existingDatabase.get().getParameters().get(TRINO_QUERY_ID_NAME))) {
-                return;
+            Optional<Database> existingDatabase = getDatabase(database.getDatabaseName());
+            if (existingDatabase.isPresent()) {
+                // Do not throw SchemaAlreadyExistsException if this query has already created the database.
+                // This may happen when an actually successful metastore create call is retried
+                // because of a timeout on our side.
+                String expectedQueryId = database.getParameters().get(TRINO_QUERY_ID_NAME);
+                if (expectedQueryId != null && expectedQueryId.equals(existingDatabase.get().getParameters().get(TRINO_QUERY_ID_NAME))) {
+                    return;
+                }
+                throw new SchemaAlreadyExistsException(database.getDatabaseName());
             }
-            throw new SchemaAlreadyExistsException(database.getDatabaseName());
-        }
 
-        Location databaseMetadataDirectory = getDatabaseMetadataDirectory(database.getDatabaseName());
-        writeSchemaFile(DATABASE, databaseMetadataDirectory, databaseCodec, new DatabaseMetadata(currentVersion, database), false);
+            Location databaseMetadataDirectory = getDatabaseMetadataDirectory(database.getDatabaseName());
+            writeSchemaFile(DATABASE, databaseMetadataDirectory, databaseCodec, new DatabaseMetadata(currentVersion, database), false);
+            try {
+                fileSystem.createDirectory(databaseMetadataDirectory);
+            }
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write database", e);
+            }
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public void dropDatabase(String databaseName, boolean deleteData)
+    {
+        writeLock.lock();
         try {
-            fileSystem.createDirectory(databaseMetadataDirectory);
-        }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write database", e);
-        }
-    }
+            requireNonNull(databaseName, "databaseName is null");
 
-    @Override
-    public synchronized void dropDatabase(String databaseName, boolean deleteData)
-    {
-        requireNonNull(databaseName, "databaseName is null");
+            // Database names are stored lowercase. Accept non-lowercase name for compatibility with HMS (and Glue)
+            databaseName = databaseName.toLowerCase(ENGLISH);
 
-        // Database names are stored lowercase. Accept non-lowercase name for compatibility with HMS (and Glue)
-        databaseName = databaseName.toLowerCase(ENGLISH);
+            getRequiredDatabase(databaseName);
+            if (!getTables(databaseName).isEmpty()) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, "Database " + databaseName + " is not empty");
+            }
 
-        getRequiredDatabase(databaseName);
-        if (!getTables(databaseName).isEmpty()) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, "Database " + databaseName + " is not empty");
+            // Either delete the entire database directory or just its metadata files
+            if (deleteData) {
+                deleteDirectoryAndSchema(DATABASE, getDatabaseMetadataDirectory(databaseName));
+            }
+            else {
+                deleteSchemaFile(DATABASE, getDatabaseMetadataDirectory(databaseName));
+            }
         }
-
-        // Either delete the entire database directory or just its metadata files
-        if (deleteData) {
-            deleteDirectoryAndSchema(DATABASE, getDatabaseMetadataDirectory(databaseName));
-        }
-        else {
-            deleteSchemaFile(DATABASE, getDatabaseMetadataDirectory(databaseName));
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized void renameDatabase(String databaseName, String newDatabaseName)
+    public void renameDatabase(String databaseName, String newDatabaseName)
     {
-        requireNonNull(databaseName, "databaseName is null");
-        requireNonNull(newDatabaseName, "newDatabaseName is null");
-
-        verifyDatabaseNameLength(newDatabaseName);
-        getRequiredDatabase(databaseName);
-        verifyDatabaseNotExists(newDatabaseName);
-
-        Location oldDatabaseMetadataDirectory = getDatabaseMetadataDirectory(databaseName);
-        Location newDatabaseMetadataDirectory = getDatabaseMetadataDirectory(newDatabaseName);
+        writeLock.lock();
         try {
-            renameSchemaFile(DATABASE, oldDatabaseMetadataDirectory, newDatabaseMetadataDirectory);
-            fileSystem.renameDirectory(oldDatabaseMetadataDirectory, newDatabaseMetadataDirectory);
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(newDatabaseName, "newDatabaseName is null");
+
+            verifyDatabaseNameLength(newDatabaseName);
+            getRequiredDatabase(databaseName);
+            verifyDatabaseNotExists(newDatabaseName);
+
+            Location oldDatabaseMetadataDirectory = getDatabaseMetadataDirectory(databaseName);
+            Location newDatabaseMetadataDirectory = getDatabaseMetadataDirectory(newDatabaseName);
+            try {
+                renameSchemaFile(DATABASE, oldDatabaseMetadataDirectory, newDatabaseMetadataDirectory);
+                fileSystem.renameDirectory(oldDatabaseMetadataDirectory, newDatabaseMetadataDirectory);
+            }
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, e);
+            }
         }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized void setDatabaseOwner(String databaseName, HivePrincipal principal)
+    public void setDatabaseOwner(String databaseName, HivePrincipal principal)
     {
-        Database database = getRequiredDatabase(databaseName);
-        Location databaseMetadataDirectory = getDatabaseMetadataDirectory(database.getDatabaseName());
-        Database newDatabase = Database.builder(database)
-                .setOwnerName(Optional.of(principal.getName()))
-                .setOwnerType(Optional.of(principal.getType()))
-                .build();
+        writeLock.lock();
+        try {
+            Database database = getRequiredDatabase(databaseName);
+            Location databaseMetadataDirectory = getDatabaseMetadataDirectory(database.getDatabaseName());
+            Database newDatabase = Database.builder(database)
+                    .setOwnerName(Optional.of(principal.getName()))
+                    .setOwnerType(Optional.of(principal.getType()))
+                    .build();
 
-        writeSchemaFile(DATABASE, databaseMetadataDirectory, databaseCodec, new DatabaseMetadata(currentVersion, newDatabase), true);
+            writeSchemaFile(DATABASE, databaseMetadataDirectory, databaseCodec, new DatabaseMetadata(currentVersion, newDatabase), true);
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
     @Override
-    public synchronized Optional<Database> getDatabase(String databaseName)
+    public Optional<Database> getDatabase(String databaseName)
     {
-        requireNonNull(databaseName, "databaseName is null");
+        readLock.lock();
+        try {
+            requireNonNull(databaseName, "databaseName is null");
 
-        // Database names are stored lowercase. Accept non-lowercase name for compatibility with HMS (and Glue)
-        String normalizedName = databaseName.toLowerCase(ENGLISH);
+            // Database names are stored lowercase. Accept non-lowercase name for compatibility with HMS (and Glue)
+            String normalizedName = databaseName.toLowerCase(ENGLISH);
 
-        Location databaseMetadataDirectory = getDatabaseMetadataDirectory(normalizedName);
-        return readSchemaFile(DATABASE, databaseMetadataDirectory, databaseCodec)
-                .map(databaseMetadata -> {
-                    checkVersion(databaseMetadata.getWriterVersion());
-                    return databaseMetadata.toDatabase(normalizedName, databaseMetadataDirectory.toString());
-                });
+            Location databaseMetadataDirectory = getDatabaseMetadataDirectory(normalizedName);
+            return readSchemaFile(DATABASE, databaseMetadataDirectory, databaseCodec)
+                    .map(databaseMetadata -> {
+                        checkVersion(databaseMetadata.getWriterVersion());
+                        return databaseMetadata.toDatabase(normalizedName, databaseMetadataDirectory.toString());
+                    });
+        }
+        finally {
+            readLock.unlock();
+        }
     }
 
     private Database getRequiredDatabase(String databaseName)
@@ -310,8 +349,9 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized List<String> getAllDatabases()
+    public List<String> getAllDatabases()
     {
+        readLock.lock();
         try {
             String prefix = catalogDirectory.toString();
             Set<String> databases = new HashSet<>();
@@ -337,118 +377,152 @@ public class FileHiveMetastore
         catch (IOException e) {
             throw new TrinoException(HIVE_METASTORE_ERROR, e);
         }
+        finally {
+            readLock.unlock();
+        }
     }
 
     @Override
-    public synchronized void createTable(Table table, PrincipalPrivileges principalPrivileges)
+    public void createTable(Table table, PrincipalPrivileges principalPrivileges)
     {
-        verifyTableNameLength(table.getTableName());
-        verifyDatabaseExists(table.getDatabaseName());
+        writeLock.lock();
+        try {
+            verifyTableNameLength(table.getTableName());
+            verifyDatabaseExists(table.getDatabaseName());
 
-        Optional<Table> existingTable = getTable(table.getDatabaseName(), table.getTableName());
-        if (existingTable.isPresent()) {
-            // Do not throw TableAlreadyExistsException if this query has already created the table.
-            // This may happen when an actually successful metastore create call is retried
-            // because of a timeout on our side.
-            String expectedQueryId = table.getParameters().get(TRINO_QUERY_ID_NAME);
-            if (expectedQueryId != null && expectedQueryId.equals(existingTable.get().getParameters().get(TRINO_QUERY_ID_NAME))) {
-                return;
+            Optional<Table> existingTable = getTable(table.getDatabaseName(), table.getTableName());
+            if (existingTable.isPresent()) {
+                // Do not throw TableAlreadyExistsException if this query has already created the table.
+                // This may happen when an actually successful metastore create call is retried
+                // because of a timeout on our side.
+                String expectedQueryId = table.getParameters().get(TRINO_QUERY_ID_NAME);
+                if (expectedQueryId != null && expectedQueryId.equals(existingTable.get().getParameters().get(TRINO_QUERY_ID_NAME))) {
+                    return;
+                }
+                throw new TableAlreadyExistsException(new SchemaTableName(table.getDatabaseName(), table.getTableName()));
             }
-            throw new TableAlreadyExistsException(new SchemaTableName(table.getDatabaseName(), table.getTableName()));
-        }
 
-        Location tableMetadataDirectory = getTableMetadataDirectory(table);
+            Location tableMetadataDirectory = getTableMetadataDirectory(table);
 
-        // validate table location
-        if (isSomeKindOfAView(table)) {
-            checkArgument(table.getStorage().getLocation().isEmpty(), "Storage location for view must be empty");
-        }
-        else if (table.getTableType().equals(MANAGED_TABLE.name())) {
-            if (!disableLocationChecks && !table.getStorage().getLocation().contains(tableMetadataDirectory.toString())) {
-                throw new TrinoException(HIVE_METASTORE_ERROR, "Table directory must be " + tableMetadataDirectory);
+            // validate table location
+            if (isSomeKindOfAView(table)) {
+                checkArgument(table.getStorage().getLocation().isEmpty(), "Storage location for view must be empty");
             }
-        }
-        else if (table.getTableType().equals(EXTERNAL_TABLE.name())) {
-            if (!disableLocationChecks) {
-                try {
-                    Location externalLocation = Location.of(table.getStorage().getLocation());
-                    if (!fileSystem.directoryExists(externalLocation).orElse(true)) {
-                        throw new TrinoException(HIVE_METASTORE_ERROR, "External table location does not exist");
+            else if (table.getTableType().equals(MANAGED_TABLE.name())) {
+                if (!disableLocationChecks && !table.getStorage().getLocation().contains(tableMetadataDirectory.toString())) {
+                    throw new TrinoException(HIVE_METASTORE_ERROR, "Table directory must be " + tableMetadataDirectory);
+                }
+            }
+            else if (table.getTableType().equals(EXTERNAL_TABLE.name())) {
+                if (!disableLocationChecks) {
+                    try {
+                        Location externalLocation = Location.of(table.getStorage().getLocation());
+                        if (!fileSystem.directoryExists(externalLocation).orElse(true)) {
+                            throw new TrinoException(HIVE_METASTORE_ERROR, "External table location does not exist");
+                        }
+                    }
+                    catch (IOException e) {
+                        throw new TrinoException(HIVE_METASTORE_ERROR, "Could not validate external location", e);
                     }
                 }
-                catch (IOException e) {
-                    throw new TrinoException(HIVE_METASTORE_ERROR, "Could not validate external location", e);
-                }
+            }
+            else if (!table.getTableType().equals(MATERIALIZED_VIEW.name())) {
+                throw new TrinoException(NOT_SUPPORTED, "Table type not supported: " + table.getTableType());
+            }
+
+            writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, new TableMetadata(currentVersion, table), false);
+
+            for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getUserPrivileges().asMap().entrySet()) {
+                setTablePrivileges(new HivePrincipal(USER, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
+            }
+            for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getRolePrivileges().asMap().entrySet()) {
+                setTablePrivileges(new HivePrincipal(ROLE, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
             }
         }
-        else if (!table.getTableType().equals(MATERIALIZED_VIEW.name())) {
-            throw new TrinoException(NOT_SUPPORTED, "Table type not supported: " + table.getTableType());
-        }
-
-        writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, new TableMetadata(currentVersion, table), false);
-
-        for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getUserPrivileges().asMap().entrySet()) {
-            setTablePrivileges(new HivePrincipal(USER, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
-        }
-        for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getRolePrivileges().asMap().entrySet()) {
-            setTablePrivileges(new HivePrincipal(ROLE, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized Optional<Table> getTable(String databaseName, String tableName)
+    public Optional<Table> getTable(String databaseName, String tableName)
     {
-        requireNonNull(databaseName, "databaseName is null");
-        requireNonNull(tableName, "tableName is null");
+        readLock.lock();
+        try {
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(tableName, "tableName is null");
 
-        Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
-        return readSchemaFile(TABLE, tableMetadataDirectory, tableCodec)
-                .map(tableMetadata -> {
-                    checkVersion(tableMetadata.getWriterVersion());
-                    return tableMetadata.toTable(databaseName, tableName, tableMetadataDirectory.toString());
-                });
-    }
-
-    @Override
-    public synchronized void setTableOwner(String databaseName, String tableName, HivePrincipal principal)
-    {
-        // TODO Add role support https://github.com/trinodb/trino/issues/5706
-        if (principal.getType() != USER) {
-            throw new TrinoException(NOT_SUPPORTED, "Setting table owner type as a role is not supported");
+            Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
+            return readSchemaFile(TABLE, tableMetadataDirectory, tableCodec)
+                    .map(tableMetadata -> {
+                        checkVersion(tableMetadata.getWriterVersion());
+                        return tableMetadata.toTable(databaseName, tableName, tableMetadataDirectory.toString());
+                    });
         }
-
-        Table table = getRequiredTable(databaseName, tableName);
-        Location tableMetadataDirectory = getTableMetadataDirectory(table);
-        Table newTable = Table.builder(table)
-                .setOwner(Optional.of(principal.getName()))
-                .build();
-
-        writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, new TableMetadata(currentVersion, newTable), true);
-    }
-
-    @Override
-    public synchronized Map<String, HiveColumnStatistics> getTableColumnStatistics(String databaseName, String tableName, Set<String> columnNames)
-    {
-        checkArgument(!columnNames.isEmpty(), "columnNames is empty");
-        Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
-        TableMetadata tableMetadata = readSchemaFile(TABLE, tableMetadataDirectory, tableCodec)
-                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
-        checkVersion(tableMetadata.getWriterVersion());
-        return toHiveColumnStats(columnNames, tableMetadata.getParameters(), tableMetadata.getColumnStatistics());
-    }
-
-    @Override
-    public synchronized Map<String, Map<String, HiveColumnStatistics>> getPartitionColumnStatistics(String databaseName, String tableName, Set<String> partitionNames, Set<String> columnNames)
-    {
-        checkArgument(!columnNames.isEmpty(), "columnNames is empty");
-        ImmutableMap.Builder<String, Map<String, HiveColumnStatistics>> result = ImmutableMap.builder();
-        for (String partitionName : partitionNames) {
-            result.put(partitionName, getPartitionStatisticsInternal(databaseName, tableName, partitionName, columnNames));
+        finally {
+            readLock.unlock();
         }
-        return result.buildOrThrow();
     }
 
-    private synchronized Map<String, HiveColumnStatistics> getPartitionStatisticsInternal(String databaseName, String tableName, String partitionName, Set<String> columnNames)
+    @Override
+    public void setTableOwner(String databaseName, String tableName, HivePrincipal principal)
+    {
+        writeLock.lock();
+        try {
+            // TODO Add role support https://github.com/trinodb/trino/issues/5706
+            if (principal.getType() != USER) {
+                throw new TrinoException(NOT_SUPPORTED, "Setting table owner type as a role is not supported");
+            }
+
+            Table table = getRequiredTable(databaseName, tableName);
+            Location tableMetadataDirectory = getTableMetadataDirectory(table);
+            Table newTable = Table.builder(table)
+                    .setOwner(Optional.of(principal.getName()))
+                    .build();
+
+            writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, new TableMetadata(currentVersion, newTable), true);
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public Map<String, HiveColumnStatistics> getTableColumnStatistics(String databaseName, String tableName, Set<String> columnNames)
+    {
+        readLock.lock();
+        try {
+            checkArgument(!columnNames.isEmpty(), "columnNames is empty");
+            Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
+            TableMetadata tableMetadata = readSchemaFile(TABLE, tableMetadataDirectory, tableCodec)
+                    .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
+            checkVersion(tableMetadata.getWriterVersion());
+            return toHiveColumnStats(columnNames, tableMetadata.getParameters(), tableMetadata.getColumnStatistics());
+        }
+        finally {
+            readLock.unlock();
+        }
+    }
+
+    @Override
+    public Map<String, Map<String, HiveColumnStatistics>> getPartitionColumnStatistics(String databaseName, String tableName, Set<String> partitionNames, Set<String> columnNames)
+    {
+        readLock.lock();
+        try {
+            checkArgument(!columnNames.isEmpty(), "columnNames is empty");
+            ImmutableMap.Builder<String, Map<String, HiveColumnStatistics>> result = ImmutableMap.builder();
+            for (String partitionName : partitionNames) {
+                result.put(partitionName, getPartitionStatisticsInternal(databaseName, tableName, partitionName, columnNames));
+            }
+            return result.buildOrThrow();
+        }
+        finally {
+            readLock.unlock();
+        }
+    }
+
+    @GuardedBy("lock")
+    private Map<String, HiveColumnStatistics> getPartitionStatisticsInternal(String databaseName, String tableName, String partitionName, Set<String> columnNames)
     {
         Location partitionDirectory = getPartitionMetadataDirectory(databaseName, tableName, partitionName);
         PartitionMetadata partitionMetadata = readSchemaFile(PARTITION, partitionDirectory, partitionCodec)
@@ -477,58 +551,83 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized void updateTableStatistics(String databaseName, String tableName, OptionalLong acidWriteId, StatisticsUpdateMode mode, PartitionStatistics statisticsUpdate)
+    public void updateTableStatistics(String databaseName, String tableName, OptionalLong acidWriteId, StatisticsUpdateMode mode, PartitionStatistics statisticsUpdate)
     {
-        Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
-        TableMetadata tableMetadata = readSchemaFile(TABLE, tableMetadataDirectory, tableCodec)
-                .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
-        checkVersion(tableMetadata.getWriterVersion());
+        writeLock.lock();
+        try {
+            Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
+            TableMetadata tableMetadata = readSchemaFile(TABLE, tableMetadataDirectory, tableCodec)
+                    .orElseThrow(() -> new TableNotFoundException(new SchemaTableName(databaseName, tableName)));
+            checkVersion(tableMetadata.getWriterVersion());
 
-        PartitionStatistics originalStatistics = toHivePartitionStatistics(tableMetadata.getParameters(), tableMetadata.getColumnStatistics());
-        PartitionStatistics updatedStatistics = mode.updatePartitionStatistics(originalStatistics, statisticsUpdate);
+            PartitionStatistics originalStatistics = toHivePartitionStatistics(tableMetadata.getParameters(), tableMetadata.getColumnStatistics());
+            PartitionStatistics updatedStatistics = mode.updatePartitionStatistics(originalStatistics, statisticsUpdate);
 
-        TableMetadata updatedMetadata = tableMetadata
-                .withParameters(currentVersion, updateStatisticsParameters(tableMetadata.getParameters(), updatedStatistics.basicStatistics()))
-                .withColumnStatistics(currentVersion, fromHiveColumnStats(updatedStatistics.columnStatistics()));
+            TableMetadata updatedMetadata = tableMetadata
+                    .withParameters(currentVersion, updateStatisticsParameters(tableMetadata.getParameters(), updatedStatistics.basicStatistics()))
+                    .withColumnStatistics(currentVersion, fromHiveColumnStats(updatedStatistics.columnStatistics()));
 
-        writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, updatedMetadata, true);
+            writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, updatedMetadata, true);
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
     @Override
-    public synchronized void updatePartitionStatistics(Table table, StatisticsUpdateMode mode, Map<String, PartitionStatistics> partitionUpdates)
+    public void updatePartitionStatistics(Table table, StatisticsUpdateMode mode, Map<String, PartitionStatistics> partitionUpdates)
     {
-        partitionUpdates.forEach((partitionName, partitionUpdate) -> {
-            Location partitionDirectory = getPartitionMetadataDirectory(table, partitionName);
-            PartitionMetadata partitionMetadata = readSchemaFile(PARTITION, partitionDirectory, partitionCodec)
-                    .orElseThrow(() -> new PartitionNotFoundException(table.getSchemaTableName(), extractPartitionValues(partitionName)));
-            PartitionStatistics originalStatistics = toHivePartitionStatistics(partitionMetadata.getParameters(), partitionMetadata.getColumnStatistics());
+        writeLock.lock();
+        try {
+            partitionUpdates.forEach((partitionName, partitionUpdate) -> {
+                Location partitionDirectory = getPartitionMetadataDirectory(table, partitionName);
+                PartitionMetadata partitionMetadata = readSchemaFile(PARTITION, partitionDirectory, partitionCodec)
+                        .orElseThrow(() -> new PartitionNotFoundException(table.getSchemaTableName(), extractPartitionValues(partitionName)));
+                PartitionStatistics originalStatistics = toHivePartitionStatistics(partitionMetadata.getParameters(), partitionMetadata.getColumnStatistics());
 
-            PartitionStatistics updatedStatistics = mode.updatePartitionStatistics(originalStatistics, partitionUpdate);
+                PartitionStatistics updatedStatistics = mode.updatePartitionStatistics(originalStatistics, partitionUpdate);
 
-            PartitionMetadata updatedMetadata = partitionMetadata
-                    .withParameters(updateStatisticsParameters(partitionMetadata.getParameters(), updatedStatistics.basicStatistics()))
-                    .withColumnStatistics(fromHiveColumnStats(updatedStatistics.columnStatistics()));
+                PartitionMetadata updatedMetadata = partitionMetadata
+                        .withParameters(updateStatisticsParameters(partitionMetadata.getParameters(), updatedStatistics.basicStatistics()))
+                        .withColumnStatistics(fromHiveColumnStats(updatedStatistics.columnStatistics()));
 
-            writeSchemaFile(PARTITION, partitionDirectory, partitionCodec, updatedMetadata, true);
-        });
+                writeSchemaFile(PARTITION, partitionDirectory, partitionCodec, updatedMetadata, true);
+            });
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
     @Override
-    public synchronized List<TableInfo> getTables(String databaseName)
+    public List<TableInfo> getTables(String databaseName)
     {
-        return doListAllTables(databaseName, _ -> true);
+        readLock.lock();
+        try {
+            return doListAllTables(databaseName, _ -> true);
+        }
+        finally {
+            readLock.unlock();
+        }
     }
 
     @Override
-    public synchronized List<String> getTableNamesWithParameters(String databaseName, String parameterKey, Set<String> parameterValues)
+    public List<String> getTableNamesWithParameters(String databaseName, String parameterKey, Set<String> parameterValues)
     {
-        requireNonNull(parameterKey, "parameterKey is null");
-        return doListAllTables(databaseName, table -> parameterValues.contains(table.getParameters().get(parameterKey))).stream()
-                .map(tableInfo -> tableInfo.tableName().getTableName())
-                .collect(toImmutableList());
+        readLock.lock();
+        try {
+            requireNonNull(parameterKey, "parameterKey is null");
+            return doListAllTables(databaseName, table -> parameterValues.contains(table.getParameters().get(parameterKey))).stream()
+                    .map(tableInfo -> tableInfo.tableName().getTableName())
+                    .collect(toImmutableList());
+        }
+        finally {
+            readLock.unlock();
+        }
     }
 
-    private synchronized List<TableInfo> doListAllTables(String databaseName, Predicate<TableMetadata> tableMetadataPredicate)
+    @GuardedBy("lock")
+    private List<TableInfo> doListAllTables(String databaseName, Predicate<TableMetadata> tableMetadataPredicate)
     {
         requireNonNull(databaseName, "databaseName is null");
 
@@ -571,103 +670,133 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized void dropTable(String databaseName, String tableName, boolean deleteData)
+    public void dropTable(String databaseName, String tableName, boolean deleteData)
     {
-        requireNonNull(databaseName, "databaseName is null");
-        requireNonNull(tableName, "tableName is null");
-
-        Table table = getRequiredTable(databaseName, tableName);
-
-        Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
-
-        if (deleteData) {
-            deleteDirectoryAndSchema(TABLE, tableMetadataDirectory);
-        }
-        else {
-            deleteSchemaFile(TABLE, tableMetadataDirectory);
-            deleteTablePrivileges(table);
-        }
-    }
-
-    @Override
-    public synchronized void replaceTable(String databaseName, String tableName, Table newTable, PrincipalPrivileges principalPrivileges, Map<String, String> environmentContext)
-    {
-        Table table = getRequiredTable(databaseName, tableName);
-        if (!table.getDatabaseName().equals(databaseName) || !table.getTableName().equals(tableName)) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, "Replacement table must have same name");
-        }
-
-        if (isIcebergTable(table) && !Objects.equals(table.getParameters().get("metadata_location"), newTable.getParameters().get("previous_metadata_location"))) {
-            throw new TrinoException(HIVE_CONCURRENT_MODIFICATION_DETECTED, "Cannot update Iceberg table: supplied previous location does not match current location");
-        }
-
-        Location tableMetadataDirectory = getTableMetadataDirectory(table);
-        writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, new TableMetadata(currentVersion, newTable), true);
-
-        // replace existing permissions
-        deleteTablePrivileges(table);
-
-        for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getUserPrivileges().asMap().entrySet()) {
-            setTablePrivileges(new HivePrincipal(USER, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
-        }
-        for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getRolePrivileges().asMap().entrySet()) {
-            setTablePrivileges(new HivePrincipal(ROLE, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
-        }
-    }
-
-    @Override
-    public synchronized void renameTable(String databaseName, String tableName, String newDatabaseName, String newTableName)
-    {
-        requireNonNull(databaseName, "databaseName is null");
-        requireNonNull(tableName, "tableName is null");
-        requireNonNull(newDatabaseName, "newDatabaseName is null");
-        requireNonNull(newTableName, "newTableName is null");
-
-        Table table = getRequiredTable(databaseName, tableName);
-        getRequiredDatabase(newDatabaseName);
-
-        // verify new table does not exist
-        verifyTableNameLength(newTableName);
-        verifyTableNotExists(newDatabaseName, newTableName);
-
-        Location oldPath = getTableMetadataDirectory(databaseName, tableName);
-        Location newPath = getTableMetadataDirectory(newDatabaseName, newTableName);
-
+        writeLock.lock();
         try {
-            if (isIcebergTable(table)) {
-                fileSystem.createDirectory(newPath);
-                // Iceberg metadata references files in the old path, so these cannot be moved. Moving table description (metadata from metastore perspective) only.
-                fileSystem.renameFile(getSchemaFile(TABLE, oldPath), getSchemaFile(TABLE, newPath));
-                // TODO drop data files when table is being dropped
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(tableName, "tableName is null");
+
+            Table table = getRequiredTable(databaseName, tableName);
+
+            Location tableMetadataDirectory = getTableMetadataDirectory(databaseName, tableName);
+
+            if (deleteData) {
+                deleteDirectoryAndSchema(TABLE, tableMetadataDirectory);
             }
             else {
-                fileSystem.renameDirectory(oldPath, newPath);
+                deleteSchemaFile(TABLE, tableMetadataDirectory);
+                deleteTablePrivileges(table);
             }
         }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized void commentTable(String databaseName, String tableName, Optional<String> comment)
+    public void replaceTable(String databaseName, String tableName, Table newTable, PrincipalPrivileges principalPrivileges, Map<String, String> environmentContext)
     {
-        alterTable(databaseName, tableName, oldTable -> {
-            Map<String, String> parameters = oldTable.getParameters().entrySet().stream()
-                    .filter(entry -> !entry.getKey().equals(TABLE_COMMENT))
-                    .collect(Collectors.toMap(Entry::getKey, Entry::getValue));
-            comment.ifPresent(value -> parameters.put(TABLE_COMMENT, value));
+        writeLock.lock();
+        try {
+            Table table = getRequiredTable(databaseName, tableName);
+            if (!table.getDatabaseName().equals(databaseName) || !table.getTableName().equals(tableName)) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, "Replacement table must have same name");
+            }
 
-            return oldTable.withParameters(currentVersion, parameters);
-        });
+            if (isIcebergTable(table) && !Objects.equals(table.getParameters().get("metadata_location"), newTable.getParameters().get("previous_metadata_location"))) {
+                throw new TrinoException(HIVE_CONCURRENT_MODIFICATION_DETECTED, "Cannot update Iceberg table: supplied previous location does not match current location");
+            }
+
+            Location tableMetadataDirectory = getTableMetadataDirectory(table);
+            writeSchemaFile(TABLE, tableMetadataDirectory, tableCodec, new TableMetadata(currentVersion, newTable), true);
+
+            // replace existing permissions
+            deleteTablePrivileges(table);
+
+            for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getUserPrivileges().asMap().entrySet()) {
+                setTablePrivileges(new HivePrincipal(USER, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
+            }
+            for (Entry<String, Collection<HivePrivilegeInfo>> entry : principalPrivileges.getRolePrivileges().asMap().entrySet()) {
+                setTablePrivileges(new HivePrincipal(ROLE, entry.getKey()), table.getDatabaseName(), table.getTableName(), entry.getValue());
+            }
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
     @Override
-    public synchronized void commentColumn(String databaseName, String tableName, String columnName, Optional<String> comment)
+    public void renameTable(String databaseName, String tableName, String newDatabaseName, String newTableName)
     {
-        alterTable(databaseName, tableName, table -> table
-                .withDataColumns(currentVersion, updateColumnComment(table.getDataColumns(), columnName, comment))
-                .withPartitionColumns(currentVersion, updateColumnComment(table.getPartitionColumns(), columnName, comment)));
+        writeLock.lock();
+        try {
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(tableName, "tableName is null");
+            requireNonNull(newDatabaseName, "newDatabaseName is null");
+            requireNonNull(newTableName, "newTableName is null");
+
+            Table table = getRequiredTable(databaseName, tableName);
+            getRequiredDatabase(newDatabaseName);
+
+            // verify new table does not exist
+            verifyTableNameLength(newTableName);
+            verifyTableNotExists(newDatabaseName, newTableName);
+
+            Location oldPath = getTableMetadataDirectory(databaseName, tableName);
+            Location newPath = getTableMetadataDirectory(newDatabaseName, newTableName);
+
+            try {
+                if (isIcebergTable(table)) {
+                    fileSystem.createDirectory(newPath);
+                    // Iceberg metadata references files in the old path, so these cannot be moved. Moving table description (metadata from metastore perspective) only.
+                    fileSystem.renameFile(getSchemaFile(TABLE, oldPath), getSchemaFile(TABLE, newPath));
+                    // TODO drop data files when table is being dropped
+                }
+                else {
+                    fileSystem.renameDirectory(oldPath, newPath);
+                }
+            }
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, e);
+            }
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public void commentTable(String databaseName, String tableName, Optional<String> comment)
+    {
+        writeLock.lock();
+        try {
+            alterTable(databaseName, tableName, oldTable -> {
+                Map<String, String> parameters = oldTable.getParameters().entrySet().stream()
+                        .filter(entry -> !entry.getKey().equals(TABLE_COMMENT))
+                        .collect(Collectors.toMap(Entry::getKey, Entry::getValue));
+                comment.ifPresent(value -> parameters.put(TABLE_COMMENT, value));
+
+                return oldTable.withParameters(currentVersion, parameters);
+            });
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public void commentColumn(String databaseName, String tableName, String columnName, Optional<String> comment)
+    {
+        writeLock.lock();
+        try {
+            alterTable(databaseName, tableName, table -> table
+                    .withDataColumns(currentVersion, updateColumnComment(table.getDataColumns(), columnName, comment))
+                    .withPartitionColumns(currentVersion, updateColumnComment(table.getPartitionColumns(), columnName, comment)));
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
     private static List<Column> updateColumnComment(List<Column> originalColumns, String columnName, Optional<String> comment)
@@ -678,75 +807,93 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized void addColumn(String databaseName, String tableName, String columnName, HiveType columnType, String columnComment)
+    public void addColumn(String databaseName, String tableName, String columnName, HiveType columnType, String columnComment)
     {
-        alterTable(databaseName, tableName, oldTable -> {
-            if (oldTable.getColumn(columnName).isPresent()) {
-                throw new TrinoException(ALREADY_EXISTS, "Column already exists: " + columnName);
-            }
+        writeLock.lock();
+        try {
+            alterTable(databaseName, tableName, oldTable -> {
+                if (oldTable.getColumn(columnName).isPresent()) {
+                    throw new TrinoException(ALREADY_EXISTS, "Column already exists: " + columnName);
+                }
 
-            return oldTable.withDataColumns(
-                    currentVersion,
-                    ImmutableList.<Column>builder()
-                            .addAll(oldTable.getDataColumns())
-                            .add(new Column(columnName, columnType, Optional.ofNullable(columnComment), ImmutableMap.of()))
-                            .build());
-        });
+                return oldTable.withDataColumns(
+                        currentVersion,
+                        ImmutableList.<Column>builder()
+                                .addAll(oldTable.getDataColumns())
+                                .add(new Column(columnName, columnType, Optional.ofNullable(columnComment), ImmutableMap.of()))
+                                .build());
+            });
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
     @Override
-    public synchronized void renameColumn(String databaseName, String tableName, String oldColumnName, String newColumnName)
+    public void renameColumn(String databaseName, String tableName, String oldColumnName, String newColumnName)
     {
-        alterTable(databaseName, tableName, oldTable -> {
-            if (oldTable.getColumn(newColumnName).isPresent()) {
-                throw new TrinoException(ALREADY_EXISTS, "Column already exists: " + newColumnName);
-            }
-            if (oldTable.getColumn(oldColumnName).isEmpty()) {
-                SchemaTableName name = new SchemaTableName(databaseName, tableName);
-                throw new ColumnNotFoundException(name, oldColumnName);
-            }
-            for (Column column : oldTable.getPartitionColumns()) {
-                if (column.getName().equals(oldColumnName)) {
-                    throw new TrinoException(NOT_SUPPORTED, "Renaming partition columns is not supported");
+        writeLock.lock();
+        try {
+            alterTable(databaseName, tableName, oldTable -> {
+                if (oldTable.getColumn(newColumnName).isPresent()) {
+                    throw new TrinoException(ALREADY_EXISTS, "Column already exists: " + newColumnName);
                 }
-            }
+                if (oldTable.getColumn(oldColumnName).isEmpty()) {
+                    SchemaTableName name = new SchemaTableName(databaseName, tableName);
+                    throw new ColumnNotFoundException(name, oldColumnName);
+                }
+                for (Column column : oldTable.getPartitionColumns()) {
+                    if (column.getName().equals(oldColumnName)) {
+                        throw new TrinoException(NOT_SUPPORTED, "Renaming partition columns is not supported");
+                    }
+                }
 
-            ImmutableList.Builder<Column> newDataColumns = ImmutableList.builder();
-            for (Column fieldSchema : oldTable.getDataColumns()) {
-                if (fieldSchema.getName().equals(oldColumnName)) {
-                    newDataColumns.add(new Column(newColumnName, fieldSchema.getType(), fieldSchema.getComment(), fieldSchema.getProperties()));
+                ImmutableList.Builder<Column> newDataColumns = ImmutableList.builder();
+                for (Column fieldSchema : oldTable.getDataColumns()) {
+                    if (fieldSchema.getName().equals(oldColumnName)) {
+                        newDataColumns.add(new Column(newColumnName, fieldSchema.getType(), fieldSchema.getComment(), fieldSchema.getProperties()));
+                    }
+                    else {
+                        newDataColumns.add(fieldSchema);
+                    }
                 }
-                else {
-                    newDataColumns.add(fieldSchema);
-                }
-            }
 
-            return oldTable.withDataColumns(currentVersion, newDataColumns.build());
-        });
+                return oldTable.withDataColumns(currentVersion, newDataColumns.build());
+            });
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
     @Override
-    public synchronized void dropColumn(String databaseName, String tableName, String columnName)
+    public void dropColumn(String databaseName, String tableName, String columnName)
     {
-        alterTable(databaseName, tableName, oldTable -> {
-            verifyCanDropColumn(this, databaseName, tableName, columnName);
-            if (oldTable.getColumn(columnName).isEmpty()) {
-                SchemaTableName name = new SchemaTableName(databaseName, tableName);
-                throw new ColumnNotFoundException(name, columnName);
-            }
-
-            ImmutableList.Builder<Column> newDataColumns = ImmutableList.builder();
-            for (Column fieldSchema : oldTable.getDataColumns()) {
-                if (!fieldSchema.getName().equals(columnName)) {
-                    newDataColumns.add(fieldSchema);
+        writeLock.lock();
+        try {
+            alterTable(databaseName, tableName, oldTable -> {
+                verifyCanDropColumn(this, databaseName, tableName, columnName);
+                if (oldTable.getColumn(columnName).isEmpty()) {
+                    SchemaTableName name = new SchemaTableName(databaseName, tableName);
+                    throw new ColumnNotFoundException(name, columnName);
                 }
-            }
 
-            return oldTable.withDataColumns(currentVersion, newDataColumns.build());
-        });
+                ImmutableList.Builder<Column> newDataColumns = ImmutableList.builder();
+                for (Column fieldSchema : oldTable.getDataColumns()) {
+                    if (!fieldSchema.getName().equals(columnName)) {
+                        newDataColumns.add(fieldSchema);
+                    }
+                }
+
+                return oldTable.withDataColumns(currentVersion, newDataColumns.build());
+            });
+        }
+        finally {
+            writeLock.unlock();
+        }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("writeLock")
     private void alterTable(String databaseName, String tableName, Function<TableMetadata, TableMetadata> alterFunction)
     {
         requireNonNull(databaseName, "databaseName is null");
@@ -767,62 +914,68 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized void addPartitions(String databaseName, String tableName, List<PartitionWithStatistics> partitions)
+    public void addPartitions(String databaseName, String tableName, List<PartitionWithStatistics> partitions)
     {
-        requireNonNull(databaseName, "databaseName is null");
-        requireNonNull(tableName, "tableName is null");
-        requireNonNull(partitions, "partitions is null");
-
-        Table table = getRequiredTable(databaseName, tableName);
-
-        TableType tableType = TableType.valueOf(table.getTableType());
-        checkArgument(EnumSet.of(MANAGED_TABLE, EXTERNAL_TABLE).contains(tableType), "Invalid table type: %s", tableType);
-
+        writeLock.lock();
         try {
-            Map<Location, byte[]> schemaFiles = new LinkedHashMap<>();
-            for (PartitionWithStatistics partitionWithStatistics : partitions) {
-                Partition partition = partitionWithStatistics.getPartition();
-                verifiedPartition(table, partition);
-                Location partitionMetadataDirectory = getPartitionMetadataDirectory(table, partition.getValues());
-                Location schemaPath = getSchemaFile(PARTITION, partitionMetadataDirectory);
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(tableName, "tableName is null");
+            requireNonNull(partitions, "partitions is null");
 
-                if (fileSystem.directoryExists(schemaPath).orElse(false)) {
-                    throw new TrinoException(HIVE_METASTORE_ERROR, "Partition already exists");
-                }
-                byte[] schemaJson = partitionCodec.toJsonBytes(new PartitionMetadata(table, partitionWithStatistics));
-                schemaFiles.put(schemaPath, schemaJson);
-            }
+            Table table = getRequiredTable(databaseName, tableName);
 
-            Set<Location> createdFiles = new LinkedHashSet<>();
+            TableType tableType = TableType.valueOf(table.getTableType());
+            checkArgument(EnumSet.of(MANAGED_TABLE, EXTERNAL_TABLE).contains(tableType), "Invalid table type: %s", tableType);
+
             try {
-                for (Entry<Location, byte[]> entry : schemaFiles.entrySet()) {
-                    try (OutputStream outputStream = fileSystem.newOutputFile(entry.getKey()).create()) {
-                        createdFiles.add(entry.getKey());
-                        outputStream.write(entry.getValue());
+                Map<Location, byte[]> schemaFiles = new LinkedHashMap<>();
+                for (PartitionWithStatistics partitionWithStatistics : partitions) {
+                    Partition partition = partitionWithStatistics.getPartition();
+                    verifiedPartition(table, partition);
+                    Location partitionMetadataDirectory = getPartitionMetadataDirectory(table, partition.getValues());
+                    Location schemaPath = getSchemaFile(PARTITION, partitionMetadataDirectory);
+
+                    if (fileSystem.directoryExists(schemaPath).orElse(false)) {
+                        throw new TrinoException(HIVE_METASTORE_ERROR, "Partition already exists");
                     }
-                    catch (IOException e) {
-                        throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write partition schema", e);
+                    byte[] schemaJson = partitionCodec.toJsonBytes(new PartitionMetadata(table, partitionWithStatistics));
+                    schemaFiles.put(schemaPath, schemaJson);
+                }
+
+                Set<Location> createdFiles = new LinkedHashSet<>();
+                try {
+                    for (Entry<Location, byte[]> entry : schemaFiles.entrySet()) {
+                        try (OutputStream outputStream = fileSystem.newOutputFile(entry.getKey()).create()) {
+                            createdFiles.add(entry.getKey());
+                            outputStream.write(entry.getValue());
+                        }
+                        catch (IOException e) {
+                            throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write partition schema", e);
+                        }
                     }
+                }
+                catch (Throwable e) {
+                    try {
+                        fileSystem.deleteFiles(createdFiles);
+                    }
+                    catch (IOException ex) {
+                        if (!e.equals(ex)) {
+                            e.addSuppressed(ex);
+                        }
+                    }
+                    throw e;
                 }
             }
-            catch (Throwable e) {
-                try {
-                    fileSystem.deleteFiles(createdFiles);
-                }
-                catch (IOException ex) {
-                    if (!e.equals(ex)) {
-                        e.addSuppressed(ex);
-                    }
-                }
-                throw e;
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, e);
             }
         }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        finally {
+            writeLock.unlock();
         }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private void verifiedPartition(Table table, Partition partition)
     {
         Location partitionMetadataDirectory = getPartitionMetadataDirectory(table, partition.getValues());
@@ -852,144 +1005,193 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized void dropPartition(String databaseName, String tableName, List<String> partitionValues, boolean deleteData)
+    public void dropPartition(String databaseName, String tableName, List<String> partitionValues, boolean deleteData)
     {
-        requireNonNull(databaseName, "databaseName is null");
-        requireNonNull(tableName, "tableName is null");
-        requireNonNull(partitionValues, "partitionValues is null");
+        writeLock.lock();
+        try {
+            requireNonNull(databaseName, "databaseName is null");
+            requireNonNull(tableName, "tableName is null");
+            requireNonNull(partitionValues, "partitionValues is null");
 
-        Optional<Table> tableReference = getTable(databaseName, tableName);
-        if (tableReference.isEmpty()) {
-            return;
-        }
-        Table table = tableReference.get();
+            Optional<Table> tableReference = getTable(databaseName, tableName);
+            if (tableReference.isEmpty()) {
+                return;
+            }
+            Table table = tableReference.get();
 
-        Location partitionMetadataDirectory = getPartitionMetadataDirectory(table, partitionValues);
-        if (deleteData) {
-            deleteDirectoryAndSchema(PARTITION, partitionMetadataDirectory);
-        }
-        else {
-            deleteSchemaFile(PARTITION, partitionMetadataDirectory);
-        }
-    }
-
-    @Override
-    public synchronized void alterPartition(String databaseName, String tableName, PartitionWithStatistics partitionWithStatistics)
-    {
-        Table table = getRequiredTable(databaseName, tableName);
-
-        Partition partition = partitionWithStatistics.getPartition();
-        verifiedPartition(table, partition);
-
-        Location partitionMetadataDirectory = getPartitionMetadataDirectory(table, partition.getValues());
-        writeSchemaFile(PARTITION, partitionMetadataDirectory, partitionCodec, new PartitionMetadata(table, partitionWithStatistics), true);
-    }
-
-    @Override
-    public synchronized void createRole(String role, String grantor)
-    {
-        Set<String> roles = new HashSet<>(listRoles());
-        roles.add(role);
-        writeFile("roles", getRolesFile(), rolesCodec, ImmutableList.copyOf(roles), true);
-    }
-
-    @Override
-    public synchronized void dropRole(String role)
-    {
-        Set<String> roles = new HashSet<>(listRoles());
-        roles.remove(role);
-        writeFile("roles", getRolesFile(), rolesCodec, ImmutableList.copyOf(roles), true);
-        Set<RoleGrant> grants = listRoleGrantsSanitized();
-        writeRoleGrantsFile(grants);
-    }
-
-    @Override
-    public synchronized Set<String> listRoles()
-    {
-        Set<String> roles = new HashSet<>();
-        // Hive SQL standard assumes the admin role already exists, so until that is fixed always add it here
-        roles.add("admin");
-        readFile("roles", getRolesFile(), rolesCodec).ifPresent(roles::addAll);
-        return ImmutableSet.copyOf(roles);
-    }
-
-    @Override
-    public synchronized void grantRoles(Set<String> roles, Set<HivePrincipal> grantees, boolean adminOption, HivePrincipal grantor)
-    {
-        Set<String> existingRoles = listRoles();
-        Set<RoleGrant> existingGrants = listRoleGrantsSanitized();
-        Set<RoleGrant> modifiedGrants = new HashSet<>(existingGrants);
-        for (HivePrincipal grantee : grantees) {
-            for (String role : roles) {
-                checkArgument(existingRoles.contains(role), "Role does not exist: %s", role);
-                if (grantee.getType() == ROLE) {
-                    checkArgument(existingRoles.contains(grantee.getName()), "Role does not exist: %s", grantee.getName());
-                }
-
-                RoleGrant grantWithAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, true);
-                RoleGrant grantWithoutAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, false);
-
-                if (adminOption) {
-                    modifiedGrants.remove(grantWithoutAdminOption);
-                    modifiedGrants.add(grantWithAdminOption);
-                }
-                else {
-                    modifiedGrants.remove(grantWithAdminOption);
-                    modifiedGrants.add(grantWithoutAdminOption);
-                }
+            Location partitionMetadataDirectory = getPartitionMetadataDirectory(table, partitionValues);
+            if (deleteData) {
+                deleteDirectoryAndSchema(PARTITION, partitionMetadataDirectory);
+            }
+            else {
+                deleteSchemaFile(PARTITION, partitionMetadataDirectory);
             }
         }
-        modifiedGrants = removeDuplicatedEntries(modifiedGrants);
-        if (!existingGrants.equals(modifiedGrants)) {
-            writeRoleGrantsFile(modifiedGrants);
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized void revokeRoles(Set<String> roles, Set<HivePrincipal> grantees, boolean adminOption, HivePrincipal grantor)
+    public void alterPartition(String databaseName, String tableName, PartitionWithStatistics partitionWithStatistics)
     {
-        Set<RoleGrant> existingGrants = listRoleGrantsSanitized();
-        Set<RoleGrant> modifiedGrants = new HashSet<>(existingGrants);
-        for (HivePrincipal grantee : grantees) {
-            for (String role : roles) {
-                RoleGrant grantWithAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, true);
-                RoleGrant grantWithoutAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, false);
+        writeLock.lock();
+        try {
+            Table table = getRequiredTable(databaseName, tableName);
 
-                if (modifiedGrants.contains(grantWithAdminOption) || modifiedGrants.contains(grantWithoutAdminOption)) {
+            Partition partition = partitionWithStatistics.getPartition();
+            verifiedPartition(table, partition);
+
+            Location partitionMetadataDirectory = getPartitionMetadataDirectory(table, partition.getValues());
+            writeSchemaFile(PARTITION, partitionMetadataDirectory, partitionCodec, new PartitionMetadata(table, partitionWithStatistics), true);
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public void createRole(String role, String grantor)
+    {
+        writeLock.lock();
+        try {
+            Set<String> roles = new HashSet<>(listRoles());
+            roles.add(role);
+            writeFile("roles", getRolesFile(), rolesCodec, ImmutableList.copyOf(roles), true);
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public void dropRole(String role)
+    {
+        writeLock.lock();
+        try {
+            Set<String> roles = new HashSet<>(listRoles());
+            roles.remove(role);
+            writeFile("roles", getRolesFile(), rolesCodec, ImmutableList.copyOf(roles), true);
+            Set<RoleGrant> grants = listRoleGrantsSanitized();
+            writeRoleGrantsFile(grants);
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public Set<String> listRoles()
+    {
+        readLock.lock();
+        try {
+            Set<String> roles = new HashSet<>();
+            // Hive SQL standard assumes the admin role already exists, so until that is fixed always add it here
+            roles.add("admin");
+            readFile("roles", getRolesFile(), rolesCodec).ifPresent(roles::addAll);
+            return ImmutableSet.copyOf(roles);
+        }
+        finally {
+            readLock.unlock();
+        }
+    }
+
+    @Override
+    public void grantRoles(Set<String> roles, Set<HivePrincipal> grantees, boolean adminOption, HivePrincipal grantor)
+    {
+        writeLock.lock();
+        try {
+            Set<String> existingRoles = listRoles();
+            Set<RoleGrant> existingGrants = listRoleGrantsSanitized();
+            Set<RoleGrant> modifiedGrants = new HashSet<>(existingGrants);
+            for (HivePrincipal grantee : grantees) {
+                for (String role : roles) {
+                    checkArgument(existingRoles.contains(role), "Role does not exist: %s", role);
+                    if (grantee.getType() == ROLE) {
+                        checkArgument(existingRoles.contains(grantee.getName()), "Role does not exist: %s", grantee.getName());
+                    }
+
+                    RoleGrant grantWithAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, true);
+                    RoleGrant grantWithoutAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, false);
+
                     if (adminOption) {
-                        modifiedGrants.remove(grantWithAdminOption);
-                        modifiedGrants.add(grantWithoutAdminOption);
+                        modifiedGrants.remove(grantWithoutAdminOption);
+                        modifiedGrants.add(grantWithAdminOption);
                     }
                     else {
                         modifiedGrants.remove(grantWithAdminOption);
-                        modifiedGrants.remove(grantWithoutAdminOption);
+                        modifiedGrants.add(grantWithoutAdminOption);
                     }
                 }
             }
+            modifiedGrants = removeDuplicatedEntries(modifiedGrants);
+            if (!existingGrants.equals(modifiedGrants)) {
+                writeRoleGrantsFile(modifiedGrants);
+            }
         }
-        modifiedGrants = removeDuplicatedEntries(modifiedGrants);
-        if (!existingGrants.equals(modifiedGrants)) {
-            writeRoleGrantsFile(modifiedGrants);
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized Set<RoleGrant> listRoleGrants(HivePrincipal principal)
+    public void revokeRoles(Set<String> roles, Set<HivePrincipal> grantees, boolean adminOption, HivePrincipal grantor)
     {
-        ImmutableSet.Builder<RoleGrant> result = ImmutableSet.builder();
-        if (principal.getType() == USER) {
-            result.add(new RoleGrant(principal.toTrinoPrincipal(), PUBLIC_ROLE_NAME, false));
-            if (ADMIN_USERS.contains(principal.getName())) {
-                result.add(new RoleGrant(principal.toTrinoPrincipal(), ADMIN_ROLE_NAME, true));
+        writeLock.lock();
+        try {
+            Set<RoleGrant> existingGrants = listRoleGrantsSanitized();
+            Set<RoleGrant> modifiedGrants = new HashSet<>(existingGrants);
+            for (HivePrincipal grantee : grantees) {
+                for (String role : roles) {
+                    RoleGrant grantWithAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, true);
+                    RoleGrant grantWithoutAdminOption = new RoleGrant(grantee.toTrinoPrincipal(), role, false);
+
+                    if (modifiedGrants.contains(grantWithAdminOption) || modifiedGrants.contains(grantWithoutAdminOption)) {
+                        if (adminOption) {
+                            modifiedGrants.remove(grantWithAdminOption);
+                            modifiedGrants.add(grantWithoutAdminOption);
+                        }
+                        else {
+                            modifiedGrants.remove(grantWithAdminOption);
+                            modifiedGrants.remove(grantWithoutAdminOption);
+                        }
+                    }
+                }
+            }
+            modifiedGrants = removeDuplicatedEntries(modifiedGrants);
+            if (!existingGrants.equals(modifiedGrants)) {
+                writeRoleGrantsFile(modifiedGrants);
             }
         }
-        result.addAll(listRoleGrantsSanitized().stream()
-                .filter(grant -> HivePrincipal.from(grant.getGrantee()).equals(principal))
-                .collect(toSet()));
-        return result.build();
+        finally {
+            writeLock.unlock();
+        }
     }
 
-    private synchronized Set<RoleGrant> listRoleGrantsSanitized()
+    @Override
+    public Set<RoleGrant> listRoleGrants(HivePrincipal principal)
+    {
+        readLock.lock();
+        try {
+            ImmutableSet.Builder<RoleGrant> result = ImmutableSet.builder();
+            if (principal.getType() == USER) {
+                result.add(new RoleGrant(principal.toTrinoPrincipal(), PUBLIC_ROLE_NAME, false));
+                if (ADMIN_USERS.contains(principal.getName())) {
+                    result.add(new RoleGrant(principal.toTrinoPrincipal(), ADMIN_ROLE_NAME, true));
+                }
+            }
+            result.addAll(listRoleGrantsSanitized().stream()
+                    .filter(grant -> HivePrincipal.from(grant.getGrantee()).equals(principal))
+                    .collect(toSet()));
+            return result.build();
+        }
+        finally {
+            readLock.unlock();
+        }
+    }
+
+    @GuardedBy("lock")
+    private Set<RoleGrant> listRoleGrantsSanitized()
     {
         Set<RoleGrant> grants = readRoleGrantsFile();
         Set<String> existingRoles = listRoles();
@@ -1022,7 +1224,7 @@ public class FileHiveMetastore
         return result.build();
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private Set<RoleGrant> readRoleGrantsFile()
     {
         return readFile("roleGrants", getRoleGrantsFile(), roleGrantsCodec).orElse(ImmutableList.of()).stream()
@@ -1030,7 +1232,7 @@ public class FileHiveMetastore
                 .collect(toImmutableSet());
     }
 
-    @GuardedBy("this")
+    @GuardedBy("writeLock")
     private void writeRoleGrantsFile(Set<RoleGrant> roleGrants)
     {
         writeFile("roleGrants", getRoleGrantsFile(), roleGrantsCodec, roleGrants.stream()
@@ -1038,7 +1240,8 @@ public class FileHiveMetastore
                 .collect(toImmutableList()), true);
     }
 
-    private synchronized Optional<List<String>> getAllPartitionNames(String databaseName, String tableName)
+    @GuardedBy("lock")
+    private Optional<List<String>> getAllPartitionNames(String databaseName, String tableName)
     {
         requireNonNull(databaseName, "databaseName is null");
         requireNonNull(tableName, "tableName is null");
@@ -1064,7 +1267,7 @@ public class FileHiveMetastore
         return Optional.of(partitionNames.build());
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private boolean isValidPartition(Table table, String partitionName)
     {
         Location location = getSchemaFile(PARTITION, getPartitionMetadataDirectory(table, partitionName));
@@ -1076,7 +1279,7 @@ public class FileHiveMetastore
         }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private List<List<String>> listPartitions(Location directory, List<io.trino.metastore.Column> partitionColumns)
     {
         if (partitionColumns.isEmpty()) {
@@ -1112,14 +1315,20 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized Optional<Partition> getPartition(Table table, List<String> partitionValues)
+    public Optional<Partition> getPartition(Table table, List<String> partitionValues)
     {
-        requireNonNull(table, "table is null");
-        requireNonNull(partitionValues, "partitionValues is null");
+        readLock.lock();
+        try {
+            requireNonNull(table, "table is null");
+            requireNonNull(partitionValues, "partitionValues is null");
 
-        Location partitionDirectory = getPartitionMetadataDirectory(table, partitionValues);
-        return readSchemaFile(PARTITION, partitionDirectory, partitionCodec)
-                .map(partitionMetadata -> partitionMetadata.toPartition(table.getDatabaseName(), table.getTableName(), partitionValues, partitionDirectory.toString()));
+            Location partitionDirectory = getPartitionMetadataDirectory(table, partitionValues);
+            return readSchemaFile(PARTITION, partitionDirectory, partitionCodec)
+                    .map(partitionMetadata -> partitionMetadata.toPartition(table.getDatabaseName(), table.getTableName(), partitionValues, partitionDirectory.toString()));
+        }
+        finally {
+            readLock.unlock();
+        }
     }
 
     @Override
@@ -1129,88 +1338,137 @@ public class FileHiveMetastore
             List<String> columnNames,
             TupleDomain<String> partitionKeysFilter)
     {
-        return getAllPartitionNames(databaseName, tableName);
-    }
-
-    @Override
-    public synchronized Map<String, Optional<Partition>> getPartitionsByNames(Table table, List<String> partitionNames)
-    {
-        ImmutableMap.Builder<String, Optional<Partition>> builder = ImmutableMap.builder();
-        for (String partitionName : partitionNames) {
-            List<String> partitionValues = toPartitionValues(partitionName);
-            builder.put(partitionName, getPartition(table, partitionValues));
-        }
-        return builder.buildOrThrow();
-    }
-
-    @Override
-    public synchronized Set<HivePrivilegeInfo> listTablePrivileges(String databaseName, String tableName, Optional<String> tableOwner, Optional<HivePrincipal> principal)
-    {
-        Table table = getRequiredTable(databaseName, tableName);
-        Location permissionsDirectory = getPermissionsDirectory(table);
-        if (principal.isEmpty()) {
-            Builder<HivePrivilegeInfo> privileges = ImmutableSet.<HivePrivilegeInfo>builder()
-                    .addAll(readAllPermissions(permissionsDirectory));
-            tableOwner.ifPresent(owner -> privileges.add(new HivePrivilegeInfo(OWNERSHIP, true, new HivePrincipal(USER, owner), new HivePrincipal(USER, owner))));
-            return privileges.build();
-        }
-        ImmutableSet.Builder<HivePrivilegeInfo> result = ImmutableSet.builder();
-        if (principal.get().getType() == USER && table.getOwner().orElseThrow().equals(principal.get().getName())) {
-            result.add(new HivePrivilegeInfo(OWNERSHIP, true, principal.get(), principal.get()));
-        }
-        result.addAll(readPermissionsFile(getPermissionsPath(permissionsDirectory, principal.get())));
-        return result.build();
-    }
-
-    @Override
-    public synchronized void grantTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilege> privileges, boolean grantOption)
-    {
-        setTablePrivileges(
-                grantee,
-                databaseName,
-                tableName,
-                privileges.stream()
-                        .map(privilege -> new HivePrivilegeInfo(privilege, grantOption, grantor, grantee))
-                        .collect(toImmutableList()));
-    }
-
-    @Override
-    public synchronized void revokeTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilege> privileges, boolean grantOption)
-    {
-        Set<HivePrivilegeInfo> currentPrivileges = listTablePrivileges(databaseName, tableName, Optional.of(tableOwner), Optional.of(grantee));
-        Set<HivePrivilegeInfo> privilegesToRemove = privileges.stream()
-                .map(p -> new HivePrivilegeInfo(p, grantOption, grantor, grantee))
-                .collect(toImmutableSet());
-
-        setTablePrivileges(grantee, databaseName, tableName, Sets.difference(currentPrivileges, privilegesToRemove));
-    }
-
-    @Override
-    public synchronized boolean functionExists(String databaseName, String functionName, String signatureToken)
-    {
-        Location directory = getFunctionsDirectory(databaseName);
-        Location file = getFunctionFile(directory, functionName, signatureToken);
+        readLock.lock();
         try {
-            return fileSystem.newInputFile(file).exists();
+            return getAllPartitionNames(databaseName, tableName);
         }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        finally {
+            readLock.unlock();
         }
     }
 
     @Override
-    public synchronized Collection<LanguageFunction> getAllFunctions(String databaseName)
+    public Map<String, Optional<Partition>> getPartitionsByNames(Table table, List<String> partitionNames)
     {
-        return getFunctions(databaseName, Optional.empty());
+        readLock.lock();
+        try {
+            ImmutableMap.Builder<String, Optional<Partition>> builder = ImmutableMap.builder();
+            for (String partitionName : partitionNames) {
+                List<String> partitionValues = toPartitionValues(partitionName);
+                builder.put(partitionName, getPartition(table, partitionValues));
+            }
+            return builder.buildOrThrow();
+        }
+        finally {
+            readLock.unlock();
+        }
     }
 
     @Override
-    public synchronized Collection<LanguageFunction> getFunctions(String databaseName, String functionName)
+    public Set<HivePrivilegeInfo> listTablePrivileges(String databaseName, String tableName, Optional<String> tableOwner, Optional<HivePrincipal> principal)
     {
-        return getFunctions(databaseName, Optional.of(functionName));
+        readLock.lock();
+        try {
+            Table table = getRequiredTable(databaseName, tableName);
+            Location permissionsDirectory = getPermissionsDirectory(table);
+            if (principal.isEmpty()) {
+                Builder<HivePrivilegeInfo> privileges = ImmutableSet.<HivePrivilegeInfo>builder()
+                        .addAll(readAllPermissions(permissionsDirectory));
+                tableOwner.ifPresent(owner -> privileges.add(new HivePrivilegeInfo(OWNERSHIP, true, new HivePrincipal(USER, owner), new HivePrincipal(USER, owner))));
+                return privileges.build();
+            }
+            ImmutableSet.Builder<HivePrivilegeInfo> result = ImmutableSet.builder();
+            if (principal.get().getType() == USER && table.getOwner().orElseThrow().equals(principal.get().getName())) {
+                result.add(new HivePrivilegeInfo(OWNERSHIP, true, principal.get(), principal.get()));
+            }
+            result.addAll(readPermissionsFile(getPermissionsPath(permissionsDirectory, principal.get())));
+            return result.build();
+        }
+        finally {
+            readLock.unlock();
+        }
     }
 
-    private synchronized Collection<LanguageFunction> getFunctions(String databaseName, Optional<String> functionName)
+    @Override
+    public void grantTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilege> privileges, boolean grantOption)
+    {
+        writeLock.lock();
+        try {
+            setTablePrivileges(
+                    grantee,
+                    databaseName,
+                    tableName,
+                    privileges.stream()
+                            .map(privilege -> new HivePrivilegeInfo(privilege, grantOption, grantor, grantee))
+                            .collect(toImmutableList()));
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public void revokeTablePrivileges(String databaseName, String tableName, String tableOwner, HivePrincipal grantee, HivePrincipal grantor, Set<HivePrivilege> privileges, boolean grantOption)
+    {
+        writeLock.lock();
+        try {
+            Set<HivePrivilegeInfo> currentPrivileges = listTablePrivileges(databaseName, tableName, Optional.of(tableOwner), Optional.of(grantee));
+            Set<HivePrivilegeInfo> privilegesToRemove = privileges.stream()
+                    .map(p -> new HivePrivilegeInfo(p, grantOption, grantor, grantee))
+                    .collect(toImmutableSet());
+
+            setTablePrivileges(grantee, databaseName, tableName, Sets.difference(currentPrivileges, privilegesToRemove));
+        }
+        finally {
+            writeLock.unlock();
+        }
+    }
+
+    @Override
+    public boolean functionExists(String databaseName, String functionName, String signatureToken)
+    {
+        readLock.lock();
+        try {
+            Location directory = getFunctionsDirectory(databaseName);
+            Location file = getFunctionFile(directory, functionName, signatureToken);
+            try {
+                return fileSystem.newInputFile(file).exists();
+            }
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, e);
+            }
+        }
+        finally {
+            readLock.unlock();
+        }
+    }
+
+    @Override
+    public Collection<LanguageFunction> getAllFunctions(String databaseName)
+    {
+        readLock.lock();
+        try {
+            return getFunctions(databaseName, Optional.empty());
+        }
+        finally {
+            readLock.unlock();
+        }
+    }
+
+    @Override
+    public Collection<LanguageFunction> getFunctions(String databaseName, String functionName)
+    {
+        readLock.lock();
+        try {
+            return getFunctions(databaseName, Optional.of(functionName));
+        }
+        finally {
+            readLock.unlock();
+        }
+    }
+
+    @GuardedBy("lock")
+    private Collection<LanguageFunction> getFunctions(String databaseName, Optional<String> functionName)
     {
         ImmutableList.Builder<LanguageFunction> functions = ImmutableList.builder();
         Location directory = getFunctionsDirectory(databaseName);
@@ -1238,57 +1496,76 @@ public class FileHiveMetastore
     }
 
     @Override
-    public synchronized void createFunction(String databaseName, String functionName, LanguageFunction function)
+    public void createFunction(String databaseName, String functionName, LanguageFunction function)
     {
-        Location directory = getFunctionsDirectory(databaseName);
-        Location file = getFunctionFile(directory, functionName, function.signatureToken());
-        byte[] json = functionCodec.toJsonBytes(function);
-
+        writeLock.lock();
         try {
-            if (fileSystem.newInputFile(file).exists()) {
-                throw new TrinoException(ALREADY_EXISTS, "Function already exists");
+            Location directory = getFunctionsDirectory(databaseName);
+            Location file = getFunctionFile(directory, functionName, function.signatureToken());
+            byte[] json = functionCodec.toJsonBytes(function);
+
+            try {
+                if (fileSystem.newInputFile(file).exists()) {
+                    throw new TrinoException(ALREADY_EXISTS, "Function already exists");
+                }
+                try (OutputStream outputStream = fileSystem.newOutputFile(file).create()) {
+                    outputStream.write(json);
+                }
             }
-            try (OutputStream outputStream = fileSystem.newOutputFile(file).create()) {
-                outputStream.write(json);
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write function", e);
             }
         }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write function", e);
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized void replaceFunction(String databaseName, String functionName, LanguageFunction function)
+    public void replaceFunction(String databaseName, String functionName, LanguageFunction function)
     {
-        Location directory = getFunctionsDirectory(databaseName);
-        Location file = getFunctionFile(directory, functionName, function.signatureToken());
-        byte[] json = functionCodec.toJsonBytes(function);
-
+        writeLock.lock();
         try {
-            fileSystem.newOutputFile(file).createOrOverwrite(json);
+            Location directory = getFunctionsDirectory(databaseName);
+            Location file = getFunctionFile(directory, functionName, function.signatureToken());
+            byte[] json = functionCodec.toJsonBytes(function);
+
+            try {
+                fileSystem.newOutputFile(file).createOrOverwrite(json);
+            }
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write function", e);
+            }
         }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, "Could not write function", e);
+        finally {
+            writeLock.unlock();
         }
     }
 
     @Override
-    public synchronized void dropFunction(String databaseName, String functionName, String signatureToken)
+    public void dropFunction(String databaseName, String functionName, String signatureToken)
     {
-        Location directory = getFunctionsDirectory(databaseName);
-        Location file = getFunctionFile(directory, functionName, signatureToken);
+        writeLock.lock();
         try {
-            if (!fileSystem.newInputFile(file).exists()) {
-                throw new TrinoException(NOT_FOUND, "Function not found");
+            Location directory = getFunctionsDirectory(databaseName);
+            Location file = getFunctionFile(directory, functionName, signatureToken);
+            try {
+                if (!fileSystem.newInputFile(file).exists()) {
+                    throw new TrinoException(NOT_FOUND, "Function not found");
+                }
+                fileSystem.deleteFile(file);
             }
-            fileSystem.deleteFile(file);
+            catch (IOException e) {
+                throw new TrinoException(HIVE_METASTORE_ERROR, e);
+            }
         }
-        catch (IOException e) {
-            throw new TrinoException(HIVE_METASTORE_ERROR, e);
+        finally {
+            writeLock.unlock();
         }
     }
 
-    private synchronized void setTablePrivileges(
+    @GuardedBy("writeLock")
+    private void setTablePrivileges(
             HivePrincipal grantee,
             String databaseName,
             String tableName,
@@ -1317,7 +1594,8 @@ public class FileHiveMetastore
         }
     }
 
-    private synchronized void deleteTablePrivileges(Table table)
+    @GuardedBy("writeLock")
+    private void deleteTablePrivileges(Table table)
     {
         try {
             Location permissionsDirectory = getPermissionsDirectory(table);
@@ -1328,7 +1606,7 @@ public class FileHiveMetastore
         }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private Set<HivePrivilegeInfo> readPermissionsFile(Location permissionFilePath)
     {
         return readFile("permissions", permissionFilePath, permissionsCodec).orElse(ImmutableList.of()).stream()
@@ -1336,7 +1614,7 @@ public class FileHiveMetastore
                 .collect(toImmutableSet());
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private Set<HivePrivilegeInfo> readAllPermissions(Location permissionsDirectory)
     {
         try {
@@ -1355,7 +1633,7 @@ public class FileHiveMetastore
         }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("writeLock")
     private void deleteDirectoryAndSchema(SchemaType type, Location metadataDirectory)
     {
         try {
@@ -1396,13 +1674,13 @@ public class FileHiveMetastore
                 UNSAFE_ASSUME_COMPATIBILITY));
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private <T> Optional<T> readSchemaFile(SchemaType type, Location metadataDirectory, JsonCodec<T> codec)
     {
         return readFile(type + " schema", getSchemaFile(type, metadataDirectory), codec);
     }
 
-    @GuardedBy("this")
+    @GuardedBy("lock")
     private <T> Optional<T> readFile(String type, Location file, JsonCodec<T> codec)
     {
         try {
@@ -1418,13 +1696,13 @@ public class FileHiveMetastore
         }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("writeLock")
     private <T> void writeSchemaFile(SchemaType type, Location directory, JsonCodec<T> codec, T value, boolean overwrite)
     {
         writeFile(type + " schema", getSchemaFile(type, directory), codec, value, overwrite);
     }
 
-    @GuardedBy("this")
+    @GuardedBy("writeLock")
     private <T> void writeFile(String type, Location location, JsonCodec<T> codec, T value, boolean overwrite)
     {
         try {
@@ -1443,7 +1721,7 @@ public class FileHiveMetastore
                     output.createExclusive(json);
                 }
                 catch (UnsupportedOperationException _) {
-                    // fall back to non-exclusive creation, relying on synchronization and above exists check
+                    // fall back to non-exclusive creation, relying on the write lock and above exists check
                     try (OutputStream out = output.create()) {
                         out.write(json);
                     }
@@ -1455,7 +1733,7 @@ public class FileHiveMetastore
         }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("writeLock")
     private void renameSchemaFile(SchemaType type, Location oldMetadataDirectory, Location newMetadataDirectory)
     {
         try {
@@ -1466,7 +1744,7 @@ public class FileHiveMetastore
         }
     }
 
-    @GuardedBy("this")
+    @GuardedBy("writeLock")
     private void deleteSchemaFile(SchemaType type, Location metadataDirectory)
     {
         try {

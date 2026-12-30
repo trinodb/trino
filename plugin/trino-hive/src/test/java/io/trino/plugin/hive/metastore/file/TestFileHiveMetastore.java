@@ -15,6 +15,10 @@ package io.trino.plugin.hive.metastore.file;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Resources;
+import io.trino.filesystem.ForwardingTrinoFileSystem;
+import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystemFactory;
+import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.local.LocalFileSystemFactory;
 import io.trino.metastore.Column;
 import io.trino.metastore.Database;
@@ -33,8 +37,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
@@ -48,6 +56,8 @@ import static io.trino.plugin.hive.TableType.EXTERNAL_TABLE;
 import static io.trino.spi.security.PrincipalType.USER;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.nio.file.Files.createTempDirectory;
+import static java.util.concurrent.Executors.newFixedThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 final class TestFileHiveMetastore
@@ -65,9 +75,14 @@ final class TestFileHiveMetastore
 
     private static HiveMetastore createMetastore(Path directory)
     {
+        return createMetastore(new LocalFileSystemFactory(directory));
+    }
+
+    private static HiveMetastore createMetastore(TrinoFileSystemFactory fileSystemFactory)
+    {
         return new FileHiveMetastore(
                 new NodeVersion("testversion"),
-                new LocalFileSystemFactory(directory),
+                fileSystemFactory,
                 false,
                 new FileHiveMetastoreConfig()
                         .setCatalogDirectory("local:///")
@@ -102,6 +117,58 @@ final class TestFileHiveMetastore
                     .containsExactlyInAnyOrder(
                             new RoleGrant(new TrinoPrincipal(USER, "alice"), "public", false),
                             new RoleGrant(new TrinoPrincipal(USER, "alice"), "admin", true));
+        }
+        finally {
+            deleteRecursively(directory, ALLOW_INSECURE);
+        }
+    }
+
+    @Test
+    void testConcurrentTableLookups()
+            throws Exception
+    {
+        Path directory = createTempDirectory("test");
+        try (ExecutorService executor = newFixedThreadPool(2)) {
+            HiveMetastore setupMetastore = createMetastore(directory);
+            setupMetastore.createDatabase(Database.builder()
+                    .setDatabaseName("database")
+                    .setOwnerName(Optional.empty())
+                    .setOwnerType(Optional.empty())
+                    .build());
+            for (String tableName : List.of("first", "second")) {
+                setupMetastore.createTable(
+                        Table.builder()
+                                .setDatabaseName("database")
+                                .setTableName(tableName)
+                                .setTableType(EXTERNAL_TABLE.name())
+                                .setOwner(Optional.of("public"))
+                                .withStorage(storage -> storage
+                                        .setStorageFormat(StorageFormat.NULL_STORAGE_FORMAT)
+                                        .setLocation("file:///dev/null"))
+                                .build(),
+                        NO_PRIVILEGES);
+            }
+
+            // Each lookup opens its table file only once the other lookup is about to do the same
+            CyclicBarrier bothLookupsReading = new CyclicBarrier(2);
+            HiveMetastore metastore = createMetastore(identity -> new ForwardingTrinoFileSystem(new LocalFileSystemFactory(directory).create(identity))
+            {
+                @Override
+                public TrinoInputFile newInputFile(Location location)
+                {
+                    try {
+                        bothLookupsReading.await(10, SECONDS);
+                    }
+                    catch (Exception e) {
+                        throw new RuntimeException("Table lookups did not overlap", e);
+                    }
+                    return super.newInputFile(location);
+                }
+            });
+            Future<Optional<Table>> first = executor.submit(() -> metastore.getTable("database", "first"));
+            Future<Optional<Table>> second = executor.submit(() -> metastore.getTable("database", "second"));
+            assertThat(first.get().orElseThrow().getTableName()).isEqualTo("first");
+            assertThat(second.get().orElseThrow().getTableName()).isEqualTo("second");
         }
         finally {
             deleteRecursively(directory, ALLOW_INSECURE);
