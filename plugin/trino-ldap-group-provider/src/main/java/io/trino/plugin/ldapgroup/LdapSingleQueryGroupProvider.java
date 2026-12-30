@@ -13,10 +13,13 @@
  */
 package io.trino.plugin.ldapgroup;
 
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Streams;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.plugin.base.ldap.LdapClient;
 import io.trino.plugin.base.ldap.LdapQuery;
 import io.trino.spi.security.GroupProvider;
@@ -30,6 +33,7 @@ import javax.naming.ldap.Rdn;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.util.Objects.requireNonNull;
@@ -46,6 +50,7 @@ public class LdapSingleQueryGroupProvider
     private final String groupsNameAttribute;
     private final String userSearchFilter;
     private final String userMemberOfAttribute;
+    private final LoadingCache<String, Set<String>> groupsCache;
 
     @Inject
     public LdapSingleQueryGroupProvider(LdapClient ldapClient, LdapGroupProviderConfig config, LdapSingleQueryGroupProviderConfig singleQueryGroupProviderConfig)
@@ -57,6 +62,20 @@ public class LdapSingleQueryGroupProvider
         this.groupsNameAttribute = config.getLdapGroupsNameAttribute();
         this.userSearchFilter = config.getLdapUserSearchFilter();
         this.userMemberOfAttribute = singleQueryGroupProviderConfig.getLdapUserMemberOfAttribute();
+
+        groupsCache = EvictableCacheBuilder.newBuilder()
+                .expireAfterWrite(config.getLdapGroupCacheTtl().toJavaTime())
+                .maximumSize(config.getLdapGroupCacheSize())
+                .shareResultsAndFailuresEvenIfDisabled()
+                .build(new CacheLoader<>()
+                {
+                    @Override
+                    public Set<String> load(String user)
+                            throws NamingException
+                    {
+                        return loadGroups(user);
+                    }
+                });
     }
 
     /**
@@ -66,6 +85,7 @@ public class LdapSingleQueryGroupProvider
      * If the requested group attribute is missing from the LDAP document, it will be ignored
      * (i.e., the function will not error).
      * Swallows all LDAP exceptions.
+     * Results are cached per user based on the configured cache TTL.
      *
      * @param user Username of user, used with filter expression {@link LdapGroupProviderConfig#getLdapUserSearchFilter()}.
      * @return The relative domain name of all the values of attribute
@@ -75,37 +95,50 @@ public class LdapSingleQueryGroupProvider
     public Set<String> getGroups(String user)
     {
         try {
-            return ldapClient.executeLdapQuery(
-                    ldapAdminUser,
-                    ldapAdminPassword,
-                    new LdapQuery.LdapQueryBuilder()
-                            .withSearchBase(userBaseDN)
-                            .withAttributes(userMemberOfAttribute)
-                            .withSearchFilter(userSearchFilter)
-                            .withFilterArguments(user)
-                            .build(),
-                    search -> {
-                        if (!search.hasMore()) {
-                            log.debug("LDAP search for user [%s] using filter pattern [%s] found no matches", user, userSearchFilter);
-                            return ImmutableSet.of();
-                        }
-                        SearchResult result = search.next();
-                        Attribute attribute = result.getAttributes().get(userMemberOfAttribute);
-                        if (attribute == null) {
-                            log.warn("User [%s] does not have the memberOf attribute [%s]", user, userMemberOfAttribute);
-                            return ImmutableSet.of();
-                        }
-                        return Streams.stream(attribute.getAll().asIterator())
-                                .map(Object::toString)
-                                .map(this::getGroupRelativeDomainName)
-                                .flatMap(Optional::stream)
-                                .collect(toImmutableSet());
-                    });
+            return groupsCache.get(user);
         }
-        catch (NamingException e) {
-            log.error(e, "LDAP search for user [%s] failed", user);
+        catch (ExecutionException e) {
+            log.error(e.getCause(), "LDAP search for user [%s] failed", user);
             return ImmutableSet.of();
         }
+    }
+
+    /**
+     * Loads groups from LDAP for the specified user.
+     * Propagates LDAP exceptions so failed lookups are not cached.
+     *
+     * @return The relative domain name of all the values of attribute
+     *         {@link LdapSingleQueryGroupProviderConfig#getLdapUserMemberOfAttribute()}.
+     */
+    private Set<String> loadGroups(String user)
+            throws NamingException
+    {
+        return ldapClient.executeLdapQuery(
+                ldapAdminUser,
+                ldapAdminPassword,
+                new LdapQuery.LdapQueryBuilder()
+                        .withSearchBase(userBaseDN)
+                        .withAttributes(userMemberOfAttribute)
+                        .withSearchFilter(userSearchFilter)
+                        .withFilterArguments(user)
+                        .build(),
+                search -> {
+                    if (!search.hasMore()) {
+                        log.debug("LDAP search for user [%s] using filter pattern [%s] found no matches", user, userSearchFilter);
+                        return ImmutableSet.of();
+                    }
+                    SearchResult result = search.next();
+                    Attribute attribute = result.getAttributes().get(userMemberOfAttribute);
+                    if (attribute == null) {
+                        log.warn("User [%s] does not have the memberOf attribute [%s]", user, userMemberOfAttribute);
+                        return ImmutableSet.of();
+                    }
+                    return Streams.stream(attribute.getAll().asIterator())
+                            .map(Object::toString)
+                            .map(this::getGroupRelativeDomainName)
+                            .flatMap(Optional::stream)
+                            .collect(toImmutableSet());
+                });
     }
 
     private Optional<String> getGroupRelativeDomainName(String groupDistinguishedName)

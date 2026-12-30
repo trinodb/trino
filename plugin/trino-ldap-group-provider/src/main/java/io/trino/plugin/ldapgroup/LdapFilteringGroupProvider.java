@@ -13,9 +13,12 @@
  */
 package io.trino.plugin.ldapgroup;
 
+import com.google.common.cache.CacheLoader;
+import com.google.common.cache.LoadingCache;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
+import io.trino.cache.EvictableCacheBuilder;
 import io.trino.plugin.base.ldap.LdapClient;
 import io.trino.plugin.base.ldap.LdapQuery;
 import io.trino.spi.security.GroupProvider;
@@ -25,6 +28,7 @@ import javax.naming.directory.SearchResult;
 
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
 
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static java.util.Objects.requireNonNull;
@@ -40,6 +44,7 @@ public class LdapFilteringGroupProvider
     private final String ldapAdminPassword;
     private final String userBaseDN;
     private final String userSearchFilter;
+    private final LoadingCache<String, Set<String>> groupsCache;
 
     @Inject
     public LdapFilteringGroupProvider(
@@ -53,6 +58,20 @@ public class LdapFilteringGroupProvider
         this.ldapAdminPassword = config.getLdapAdminPassword();
         this.userBaseDN = config.getLdapUserBaseDN();
         this.userSearchFilter = config.getLdapUserSearchFilter();
+
+        groupsCache = EvictableCacheBuilder.newBuilder()
+                .expireAfterWrite(config.getLdapGroupCacheTtl().toJavaTime())
+                .maximumSize(config.getLdapGroupCacheSize())
+                .shareResultsAndFailuresEvenIfDisabled()
+                .build(new CacheLoader<>()
+                {
+                    @Override
+                    public Set<String> load(String user)
+                            throws NamingException
+                    {
+                        return loadGroups(user);
+                    }
+                });
     }
 
     /**
@@ -60,35 +79,47 @@ public class LdapFilteringGroupProvider
      * Filters groups by user membership AND filter expression {@link LdapFilteringGroupProviderConfig#getLdapGroupsSearchFilter()}.
      * If {@link LdapGroupProviderConfig#getLdapGroupsNameAttribute()} is missing from group document, fallback on full name.
      * Swallows LDAP exceptions.
+     * Results are cached per user based on the configured cache TTL.
      *
      * @return Names of groups that the user is a member of
      */
     @Override
     public Set<String> getGroups(String user)
     {
-        Optional<String> userDistinguishedName;
         try {
-            userDistinguishedName = ldapClient.executeLdapQuery(
-                    ldapAdminUser,
-                    ldapAdminPassword,
-                    new LdapQuery.LdapQueryBuilder()
-                            .withSearchBase(userBaseDN)
-                            .withSearchFilter(userSearchFilter)
-                            .withFilterArguments(user)
-                            .build(),
-                    search -> {
-                        if (!search.hasMore()) {
-                            log.warn("LDAP search for user [%s] using filter pattern [%s] found no matches", user, userSearchFilter);
-                            return Optional.empty();
-                        }
-                        SearchResult result = search.next();
-                        return Optional.of(result.getNameInNamespace());
-                    });
+            return groupsCache.get(user);
         }
-        catch (NamingException e) {
-            log.error(e, "LDAP search for user [%s] failed", user);
+        catch (ExecutionException e) {
+            log.error(e.getCause(), "LDAP search for user [%s] failed", user);
             return ImmutableSet.of();
         }
+    }
+
+    /**
+     * Loads groups from LDAP for the specified user.
+     * Propagates LDAP exceptions so failed lookups are not cached.
+     *
+     * @return Names of groups that the user is a member of
+     */
+    private Set<String> loadGroups(String user)
+            throws NamingException
+    {
+        Optional<String> userDistinguishedName = ldapClient.executeLdapQuery(
+                ldapAdminUser,
+                ldapAdminPassword,
+                new LdapQuery.LdapQueryBuilder()
+                        .withSearchBase(userBaseDN)
+                        .withSearchFilter(userSearchFilter)
+                        .withFilterArguments(user)
+                        .build(),
+                search -> {
+                    if (!search.hasMore()) {
+                        log.warn("LDAP search for user [%s] using filter pattern [%s] found no matches", user, userSearchFilter);
+                        return Optional.empty();
+                    }
+                    SearchResult result = search.next();
+                    return Optional.of(result.getNameInNamespace());
+                });
 
         return userDistinguishedName
                 .map(ldapGroupResolver::resolveGroups)
