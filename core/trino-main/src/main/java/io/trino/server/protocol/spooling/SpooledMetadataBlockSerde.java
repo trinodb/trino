@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import io.airlift.json.JsonCodec;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.RowBlockBuilder;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.type.RowType;
@@ -97,31 +98,34 @@ public class SpooledMetadataBlockSerde
         verify(page.getPositionCount() > 0, "Spooling metadata block must have at least single position");
         verify(page.getChannelCount() == 1, "Spooling metadata block must have a single channel");
 
+        Block block = page.getBlock(0);
         ImmutableList.Builder<SpooledMetadataBlock> spooledMetadataBuilder = ImmutableList.builderWithExpectedSize(page.getPositionCount());
         for (int position = 0; position < page.getPositionCount(); position++) {
-            SqlRow row = SPOOLING_METADATA_TYPE.getObject(page.getBlock(0), position);
-            DataAttributes dataAttributes = ATTRIBUTES_CODEC.fromJson(VARCHAR.getSlice(row.getRawFieldBlock(0), position).getInput());
+            SqlRow row = SPOOLING_METADATA_TYPE.getObject(block, position);
+            int rawIndex = row.getRawIndex();
+            DataAttributes dataAttributes = ATTRIBUTES_CODEC.fromJson(VARCHAR.getSlice(row.getRawFieldBlock(0), rawIndex).getInput());
 
-            if (row.getRawFieldBlock(1).isNull(position)) {
+            if (row.getRawFieldBlock(1).isNull(rawIndex)) {
                 spooledMetadataBuilder.add(new SpooledMetadataBlock.Spooled(
                         dataAttributes,
-                        VARCHAR.getSlice(row.getRawFieldBlock(2), position),
-                        extractDirectUri(row, position),
-                        HEADERS_CODEC.fromJson(VARCHAR.getSlice(row.getRawFieldBlock(4), position).getInput())));
+                        VARCHAR.getSlice(row.getRawFieldBlock(2), rawIndex),
+                        extractDirectUri(row),
+                        HEADERS_CODEC.fromJson(VARCHAR.getSlice(row.getRawFieldBlock(4), rawIndex).getInput())));
                 continue;
             }
 
-            spooledMetadataBuilder.add(new SpooledMetadataBlock.Inlined(dataAttributes, VARBINARY.getSlice(row.getRawFieldBlock(1), position)));
+            spooledMetadataBuilder.add(new SpooledMetadataBlock.Inlined(dataAttributes, VARBINARY.getSlice(row.getRawFieldBlock(1), rawIndex)));
         }
 
         return spooledMetadataBuilder.build();
     }
 
-    private static Optional<URI> extractDirectUri(SqlRow row, int position)
+    private static Optional<URI> extractDirectUri(SqlRow row)
     {
-        if (row.getRawFieldBlock(3).isNull(position)) {
+        int rawIndex = row.getRawIndex();
+        if (row.getRawFieldBlock(3).isNull(rawIndex)) {
             return Optional.empty();
         }
-        return Optional.of(URI.create(VARCHAR.getSlice(row.getRawFieldBlock(3), position).toStringUtf8()));
+        return Optional.of(URI.create(VARCHAR.getSlice(row.getRawFieldBlock(3), rawIndex).toStringUtf8()));
     }
 }
