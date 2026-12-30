@@ -62,6 +62,7 @@ import io.trino.spi.variant.VariantDecoder.ObjectHeader;
 import io.trino.type.BigintOperators;
 import io.trino.type.BooleanOperators;
 import io.trino.type.DateOperators;
+import io.trino.type.DecimalCasts;
 import io.trino.type.DoubleOperators;
 import io.trino.type.IntegerOperators;
 import io.trino.type.JsonType;
@@ -133,7 +134,6 @@ import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
 import static java.lang.String.format;
-import static java.math.RoundingMode.HALF_UP;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.ZoneOffset.UTC;
 import static tools.jackson.core.TokenStreamFactory.Feature.CANONICALIZE_PROPERTY_NAMES;
@@ -641,7 +641,12 @@ public final class VariantUtil
         if (bigDecimal == null) {
             return null;
         }
-        bigDecimal = bigDecimal.setScale(scale, HALF_UP);
+        try {
+            bigDecimal = DecimalCasts.roundToScale(bigDecimal, scale);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Cannot cast input variant to DECIMAL(" + precision + "," + scale + ")", e);
+        }
         if (bigDecimal.precision() > precision) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Cannot cast input variant to DECIMAL(" + precision + "," + scale + ")");
         }

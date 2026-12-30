@@ -392,6 +392,35 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastStringWithExtremeExponentToDecimal()
+    {
+        for (int precision : new int[] {10, 38}) {
+            String type = "DECIMAL(%s,2)".formatted(precision);
+            for (String value : new String[] {"1e-2147483647", "-1e-2000000000", "0e2147483647", "0e-2000000000", "4e-3", "12345678901234567890123456789012345678901e-2147483647"}) {
+                assertCastFromVariant(Variant.ofString(value), type, new SqlDecimal(BigInteger.ZERO, precision, 2));
+            }
+            assertCastFromVariant(Variant.ofString("5e-3"), type, new SqlDecimal(BigInteger.ONE, precision, 2));
+            assertCastFromVariant(Variant.ofString("12345e-6"), type, new SqlDecimal(BigInteger.ONE, precision, 2));
+            assertCastFromVariant(Variant.ofString("-5e-3"), type, new SqlDecimal(BigInteger.ONE.negate(), precision, 2));
+
+            for (String value : new String[] {"1e2147483647", "-1e2147483647", "1e2000000000", "1e600000000"}) {
+                assertCastFromVariantThrows(Variant.ofString(value), type)
+                        .hasErrorCode(INVALID_CAST_ARGUMENT)
+                        .hasMessage("Cannot cast input variant to " + type);
+            }
+        }
+
+        assertCastFromVariant(Variant.ofString("1e37"), "DECIMAL(38,0)", new SqlDecimal(BigInteger.TEN.pow(37), 38, 0));
+        assertCastFromVariant(Variant.ofString("0.00001e42"), "DECIMAL(38,0)", new SqlDecimal(BigInteger.TEN.pow(37), 38, 0));
+        assertCastFromVariant(Variant.ofString("1234e34"), "DECIMAL(38,0)", new SqlDecimal(new BigInteger("1234" + "0".repeat(34)), 38, 0));
+        for (String value : new String[] {"1e38", "0.0001e42", "1234e35"}) {
+            assertCastFromVariantThrows(Variant.ofString(value), "DECIMAL(38,0)")
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage("Cannot cast input variant to DECIMAL(38,0)");
+        }
+    }
+
+    @Test
     void testCastWithVarchar()
     {
         for (String value : new String[] {"", "hello", "a somewhat longer string 123", "特殊字符", "emoji 😊", "x".repeat(1000)}) {
