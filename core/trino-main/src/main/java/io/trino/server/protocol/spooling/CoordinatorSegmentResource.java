@@ -31,10 +31,12 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.Response.ResponseBuilder;
 import jakarta.ws.rs.core.UriBuilder;
 import jakarta.ws.rs.core.UriInfo;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
@@ -67,23 +69,25 @@ public class CoordinatorSegmentResource
     public Response download(@Context UriInfo uriInfo, @PathParam("identifier") String identifier, @Context HttpHeaders headers)
             throws IOException
     {
-        SpooledSegmentHandle handle = handle(identifier, headers);
-
         return switch (retrievalMode) {
             case STORAGE -> throw new ServiceUnavailableException("Retrieval mode is STORAGE but segment resource was called");
-            case COORDINATOR_PROXY -> Response.ok(spoolingManager.openInputStream(handle)).build();
+            case COORDINATOR_PROXY -> {
+                SpooledSegmentHandle handle = handle(identifier, headers);
+                ResponseBuilder response = Response.ok(spoolingManager.openInputStream(handle));
+                if (isCompressedEncoding(handle.encoding())) {
+                    response.encoding("identity");
+                }
+                yield response.build();
+            }
             case WORKER_PROXY -> {
+                handle(identifier, headers);
                 HostAddress hostAddress = randomActiveWorkerNode();
-                yield Response.seeOther(uriInfo
-                                .getRequestUriBuilder()
-                                .host(hostAddress.getHostText())
-                                .port(hostAddress.getPort())
-                                .build())
-                        .build();
+                yield Response.seeOther(workerRedirectUri(uriInfo, hostAddress)).build();
             }
             case COORDINATOR_STORAGE_REDIRECT -> Response
                     .seeOther(spoolingManager
-                            .directLocation(handle).orElseThrow(() -> new ServiceUnavailableException("Could not generate pre-signed URI"))
+                            .directLocation(handle(identifier, headers))
+                            .orElseThrow(() -> new ServiceUnavailableException("Could not generate pre-signed URI"))
                             .directUri())
                     .build();
         };
@@ -121,6 +125,30 @@ public class CoordinatorSegmentResource
         verify(!internalNodes.isEmpty(), "No active worker nodes available");
         return internalNodes.get(ThreadLocalRandom.current().nextInt(internalNodes.size()))
                 .getHostAndPort();
+    }
+
+    private static URI workerRedirectUri(UriInfo uriInfo, HostAddress hostAddress)
+    {
+        verify(hostAddress.hasPort(), "Worker host address has no port: %s", hostAddress);
+        URI requestUri = uriInfo.getRequestUri();
+        StringBuilder uri = new StringBuilder();
+        uri.append(requestUri.getScheme()).append("://");
+        if (requestUri.getRawUserInfo() != null) {
+            uri.append(requestUri.getRawUserInfo()).append('@');
+        }
+        uri.append(hostAddress).append(requestUri.getRawPath());
+        if (requestUri.getRawQuery() != null) {
+            uri.append('?').append(requestUri.getRawQuery());
+        }
+        if (requestUri.getRawFragment() != null) {
+            uri.append('#').append(requestUri.getRawFragment());
+        }
+        return URI.create(uri.toString());
+    }
+
+    static boolean isCompressedEncoding(String encoding)
+    {
+        return encoding.endsWith("+zstd") || encoding.endsWith("+lz4");
     }
 
     private SpooledSegmentHandle handle(String identifier, HttpHeaders headers)
