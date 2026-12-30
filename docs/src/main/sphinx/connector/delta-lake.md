@@ -434,14 +434,20 @@ features](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#table-featur
   - Readers only
 * - Vacuum protocol check
   - Readers and writers
+* - Variant shredding
+  - Readers and writers
 * - Variant type
   - Readers and writers
 * - V2 checkpoint
   - Readers only
 :::
 
-No other features are supported. In particular, tables that use the variant
-shredding feature cannot be read or written.
+:::{note}
+Trino reads shredded data files in tables that use the variant shredding
+feature. Data files that Trino writes to these tables are not shredded.
+:::
+
+No other features are supported.
 
 ## Security
 

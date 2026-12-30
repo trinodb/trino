@@ -120,6 +120,8 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatistic
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractPartitionColumns;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.extractSchema;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnsMetadata;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.VARIANT_SHREDDING_FEATURE_NAME;
+import static io.trino.plugin.deltalake.transactionlog.DeltaLakeTableFeatures.VARIANT_SHREDDING_PREVIEW_FEATURE_NAME;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogUtil.getTransactionLogJsonEntryPath;
 import static io.trino.plugin.deltalake.util.DeltaLakeWriteUtils.createDataFilePath;
 import static io.trino.spi.connector.SaveMode.FAIL;
@@ -179,6 +181,7 @@ public class TestDeltaLakeBasic
             new ResourceTable("unsupported_writer_version", "deltalake/unsupported_writer_version"),
             new ResourceTable("variant", "databricks153/variant"),
             new ResourceTable("variant_types", "databricks153/variant_types"),
+            new ResourceTable("variant_shredding", "deltalake/variant_shredding"),
             new ResourceTable("type_widening", "databricks153/type_widening"),
             new ResourceTable("type_widening_partition", "databricks153/type_widening_partition"),
             new ResourceTable("type_widening_nested", "databricks153/type_widening_nested"),
@@ -3932,24 +3935,125 @@ public class TestDeltaLakeBasic
     }
 
     /**
-     * @see databricks154.test_variant_null
+     * @see deltalake.variant_shredding
      */
     @Test
-    void testVariantShreddingIsUnsupported()
+    void testReadShreddedVariant()
+    {
+        assertThat(query("SELECT id, v, r FROM variant_shredding"))
+                .skippingTypesCheck()
+                .matches("SELECT id, v, ROW(id, v) FROM (VALUES " + shreddedVariantRows() + ") t(id, v)");
+        assertThat(query("SELECT id, CAST(v['a'] AS bigint), CAST(v['B'] AS varchar), CAST(r.rv['a'] AS bigint) FROM variant_shredding WHERE id <> 3"))
+                .matches(
+                        """
+                        VALUES
+                        (1, BIGINT '1', VARCHAR 'before', BIGINT '1'),
+                        (2, NULL, NULL, NULL),
+                        (10, 10, 'name10', 10),
+                        (12, 12, 'name12', 12),
+                        (20, 20, 'twenty', 20),
+                        (21, 21, 'twenty one', 21)
+                        """);
+        assertThat(query("SELECT id FROM variant_shredding WHERE v IS NULL")).matches("VALUES 2");
+        assertThat(query("SELECT id FROM variant_shredding WHERE id >= 10 AND CAST(v['a'] AS bigint) = 20")).matches("VALUES 20");
+    }
+
+    /**
+     * @see deltalake.variant_shredding
+     */
+    @Test
+    void testWriteToTableWithVariantShredding()
             throws Exception
     {
-        for (String shreddingFeature : ImmutableList.of("variantShredding", "variantShredding-preview")) {
-            String tableName = "test_variant_shredding_" + randomNameSuffix();
-            Path tableLocation = catalogDir.resolve(tableName);
-            copyDirectoryContents(new File(Resources.getResource("databricks154/test_variant_null").toURI()).toPath(), tableLocation);
-            Path transactionLog = tableLocation.resolve("_delta_log/00000000000000000000.json");
-            Files.writeString(transactionLog, Files.readString(transactionLog).replace("\"variantType-preview\"", "\"variantType\",\"" + shreddingFeature + "\""));
-            assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+        testWriteToTableWithVariantShredding(VARIANT_SHREDDING_FEATURE_NAME);
+        testWriteToTableWithVariantShredding(VARIANT_SHREDDING_PREVIEW_FEATURE_NAME);
+    }
 
-            assertQueryFails("TABLE " + tableName, "\\QTable tpch." + tableName + " requires Delta Lake reader features which are not supported: [" + shreddingFeature + "]");
-            assertQueryFails("DROP TABLE " + tableName, "\\QTable tpch." + tableName + " requires Delta Lake reader features which are not supported: [" + shreddingFeature + "]");
-            assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
+    private void testWriteToTableWithVariantShredding(String shreddingFeature)
+            throws Exception
+    {
+        String tableName = "test_write_variant_shredding_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/variant_shredding").toURI()).toPath(), tableLocation);
+        // The checkpoint interval is 4 and the table has a checkpoint at version 4, so the last write below creates the next one
+        long checkpointVersion = 8;
+        if (shreddingFeature.equals(VARIANT_SHREDDING_PREVIEW_FEATURE_NAME)) {
+            // Open source Delta Lake uses the preview name by default. The checkpoint has the final name, so read the feature from the log
+            Path transactionLog = tableLocation.resolve("_delta_log");
+            Files.delete(transactionLog.resolve("_last_checkpoint"));
+            Files.delete(transactionLog.resolve("00000000000000000004.checkpoint.parquet"));
+            Path protocolLog = transactionLog.resolve("00000000000000000002.json");
+            Files.writeString(protocolLog, Files.readString(protocolLog).replace("\"" + VARIANT_SHREDDING_FEATURE_NAME + "\"", "\"" + VARIANT_SHREDDING_PREVIEW_FEATURE_NAME + "\""));
+            // This copy has no checkpoint, so the first write below creates one
+            checkpointVersion = 6;
         }
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        // Both rows are in shredded files, and the file with id 10 already has a deletion vector. Keep id 12, which has an untyped value for a typed column
+        assertUpdate("DELETE FROM " + tableName + " WHERE id IN (10, 21)", 2);
+        assertUpdate("INSERT INTO " + tableName + " VALUES (30, CAST(JSON '{\"a\":30}' AS VARIANT), ROW(30, CAST(JSON '{\"a\":30}' AS VARIANT)))", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES (31, NULL, ROW(31, NULL))", 1);
+        assertThat(tableLocation.resolve("_delta_log/%020d.checkpoint.parquet".formatted(checkpointVersion))).exists();
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')");
+
+        @Language("SQL") String expected = "SELECT id, v, ROW(id, v) FROM (VALUES " + shreddedVariantRows() + ", (30, CAST(JSON '{\"a\":30}' AS VARIANT)), (31, NULL)) t(id, v) WHERE id NOT IN (10, 21)";
+        assertThat(query("SELECT id, v, r FROM " + tableName)).skippingTypesCheck().matches(expected);
+        assertThat(query("SELECT value FROM \"" + tableName + "$properties\" WHERE key = 'delta.feature." + shreddingFeature + "'"))
+                .matches("VALUES VARCHAR 'supported'");
+
+        assertThat(readDataFileSchema(tableName, 12).toString()).contains("typed_value");
+        assertThat(readDataFileSchema(tableName, 20).toString()).contains("typed_value");
+        assertThat(readDataFileSchema(tableName, 30).toString()).contains("VARIANT(1)").doesNotContain("typed_value");
+
+        // Rewriting the shredded files produces a file that is not shredded
+        assertUpdate("ALTER TABLE " + tableName + " EXECUTE optimize");
+        assertThat(query("SELECT id, v, r FROM " + tableName)).skippingTypesCheck().matches(expected);
+        assertThat(readDataFileSchema(tableName, 12).toString()).contains("VARIANT(1)").doesNotContain("typed_value");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    private MessageType readDataFileSchema(String tableName, int id)
+            throws IOException
+    {
+        Path dataFile = Path.of(URI.create((String) computeScalar("SELECT \"$path\" FROM " + tableName + " WHERE id = " + id)));
+        try (TrinoParquetDataSource dataSource = new TrinoParquetDataSource(new LocalInputFile(dataFile.toFile()), ParquetReaderOptions.defaultOptions(), new FileFormatDataSourceStats())) {
+            return MetadataReader.readFooter(dataSource, Optional.empty()).getFileMetaData().getSchema();
+        }
+    }
+
+    // The id and v columns of deltalake.variant_shredding
+    private static String shreddedVariantRows()
+    {
+        // The string that id 12 has in the mixed field does not match the BIGINT shredded column, so the file stores it in the untyped value column
+        return """
+               (1, CAST(JSON '{"a":1,"B":"before","n":{"x":1.5}}' AS VARIANT)),
+               (2, NULL),
+               (3, CAST(JSON 'null' AS VARIANT)),
+               (10, %s),
+               (12, %s),
+               (20, CAST(JSON '{"a":20,"B":"twenty"}' AS VARIANT)),
+               (21, CAST(JSON '{"a":21,"B":"twenty one"}' AS VARIANT))
+               """.formatted(shreddedVariantObject(10, "2026-01-11", "10"), shreddedVariantObject(12, "2026-01-13", "'text'"));
+    }
+
+    private static String shreddedVariantObject(int id, String date, String mixed)
+    {
+        return """
+               CAST(MAP(
+                   ARRAY['a', 'B', 'n', 'ts', 'd', 'tn', 'dbl', 'bool', 'bin', 'mixed'],
+                   ARRAY[
+                       CAST(%1$s AS VARIANT),
+                       CAST('name%1$s' AS VARIANT),
+                       CAST(MAP(ARRAY['x'], ARRAY[DECIMAL '%1$s.5']) AS VARIANT),
+                       CAST(TIMESTAMP '%2$s 00:00:00.000000 UTC' AS VARIANT),
+                       CAST(DATE '%2$s' AS VARIANT),
+                       CAST(TIMESTAMP '2026-01-01 00:00:00.000000' AS VARIANT),
+                       CAST(DOUBLE '%1$s' AS VARIANT),
+                       CAST(%1$s = 10 AS VARIANT),
+                       CAST(X'01' AS VARIANT),
+                       CAST(%3$s AS VARIANT)]) AS VARIANT)
+               """.formatted(id, date, mixed);
     }
 
     @Test
@@ -4955,6 +5059,25 @@ public class TestDeltaLakeBasic
         assertQueryFails(
                 "CALL delta.system.vacuum('tpch', 'allow_column_defaults', '7d')",
                 "\\QCannot execute vacuum procedure with [allowColumnDefaults] writer features");
+    }
+
+    /**
+     * @see databricks154.test_variant_null
+     */
+    @Test
+    void testUnsupportedReaderFeature()
+            throws Exception
+    {
+        String tableName = "test_unsupported_reader_feature_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("databricks154/test_variant_null").toURI()).toPath(), tableLocation);
+        Path transactionLog = tableLocation.resolve("_delta_log/00000000000000000000.json");
+        Files.writeString(transactionLog, Files.readString(transactionLog).replace("\"variantType-preview\"", "\"variantType-preview\",\"catalogManaged\""));
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertQueryFails("TABLE " + tableName, "\\QTable tpch." + tableName + " requires Delta Lake reader features which are not supported: [catalogManaged]");
+        assertQueryFails("DROP TABLE " + tableName, "\\QTable tpch." + tableName + " requires Delta Lake reader features which are not supported: [catalogManaged]");
+        assertUpdate("CALL system.unregister_table(CURRENT_SCHEMA, '" + tableName + "')");
     }
 
     /**

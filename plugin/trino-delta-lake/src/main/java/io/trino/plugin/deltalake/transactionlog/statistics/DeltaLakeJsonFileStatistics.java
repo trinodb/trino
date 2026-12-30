@@ -52,6 +52,7 @@ import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Math.floorDiv;
 import static java.math.RoundingMode.UNNECESSARY;
 import static java.time.ZoneOffset.UTC;
@@ -153,6 +154,10 @@ public class DeltaLakeJsonFileStatistics
     private Optional<Object> deserializeStatisticsValue(DeltaLakeColumnHandle columnHandle, String statValue)
     {
         if (!columnHandle.isBaseColumn()) {
+            return Optional.empty();
+        }
+        if (columnHandle.baseType().equals(VARIANT)) {
+            // The bounds of a variant describe its shredded paths, not the whole value
             return Optional.empty();
         }
 
