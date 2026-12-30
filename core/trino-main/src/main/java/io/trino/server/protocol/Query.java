@@ -13,6 +13,7 @@
  */
 package io.trino.server.protocol;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -252,8 +253,8 @@ class Query
         return result;
     }
 
-    private Query(
-            Session session,
+    @VisibleForTesting
+    Query(Session session,
             Slug slug,
             QueryManager queryManager,
             Optional<URI> queryInfoUrl,
@@ -345,6 +346,7 @@ class Query
         synchronized (this) {
             if (!resultsConsumed && exchangeDataSource.isFinished()) {
                 queryManager.resultsConsumed(queryId);
+                resultsConsumed = true;
                 queryDataProducer.close();
             }
         }
@@ -585,7 +587,7 @@ class Query
 
     private synchronized QueryResultRows removePagesFromExchange(ResultQueryInfo queryInfo)
     {
-        if (!resultsConsumed && queryInfo.stages().isEmpty()) {
+        if (queryInfo.stages().isEmpty()) {
             if (columns == null) {
                 String updateType = queryInfo.updateType();
                 if ("CALL".equals(updateType)) {
@@ -615,7 +617,7 @@ class Query
             }
             return QueryResultRows.empty();
         }
-        // Remove as many pages as possible from the exchange until just greater than DESIRED_RESULT_BYTES
+        // Remove as many pages as possible from the exchange until just greater than TARGET_RESULT_SIZE
         // NOTE: it is critical that query results are created for the pages removed from the exchange
         // client while holding the lock because the query may transition to the finished state when the
         // last page is removed.  If another thread observes this state before the response is cached
@@ -738,7 +740,8 @@ class Query
                 .anyMatch(EOFException.class::isInstance);
     }
 
-    private synchronized void setQueryOutputInfo(QueryExecution.QueryOutputInfo outputInfo)
+    @VisibleForTesting
+    synchronized void setQueryOutputInfo(QueryExecution.QueryOutputInfo outputInfo)
     {
         // if first callback, set column names
         if (columns == null) {
