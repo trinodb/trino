@@ -193,9 +193,8 @@ public class AlluxioCache
     }
 
     // A lookup needs the length even when every page is cached. Only a source that lets its
-    // length be remembered is spared the request; any other is asked on every lookup, which
-    // also fails the lookup once its file is deleted.
-    // TODO: let a source expose a length it already knows, so such lookups skip the length cache and leave its room to files that need it
+    // length be remembered can skip the call. Other sources return a declared size or ask
+    // storage on every lookup, in which case the lookup fails once the file is deleted.
     private long length(CacheKey key, BlobSource source)
             throws IOException
     {

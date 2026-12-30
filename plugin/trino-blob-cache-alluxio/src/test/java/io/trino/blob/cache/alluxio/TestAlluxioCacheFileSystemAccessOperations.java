@@ -50,6 +50,7 @@ import org.junit.jupiter.api.TestInstance.Lifecycle;
 import org.weakref.jmx.MBeanExporter;
 import org.weakref.jmx.testing.TestingMBeanServer;
 
+import java.io.EOFException;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -384,6 +385,27 @@ public class TestAlluxioCacheFileSystemAccessOperations
                         .add(new CacheOperationSpan("Alluxio.writeCache", location.toString(), 14))
                         .add(new CacheOperationSpan("AlluxioCacheManager.put", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, 14))
                         .build());
+    }
+
+    @Test
+    public void testDeclaredLengthIsNotRemembered()
+            throws IOException
+    {
+        CacheFileSystem locationKeyed = cacheFileSystem(alluxioCache, LOCATION_KEYS);
+        Location location = createFile("declared", 2 * PAGE_SIZE);
+        try (TrinoInput input = locationKeyed.newInputFile(location, PAGE_SIZE).newInput()) {
+            input.readFully(0, PAGE_SIZE);
+        }
+        try (TrinoInput input = locationKeyed.newInputFile(location, 2 * PAGE_SIZE).newInput()) {
+            input.readFully(PAGE_SIZE, PAGE_SIZE);
+        }
+        assertThat(readAndCountLengthRequests(locationKeyed, location)).isEqualTo(1);
+        assertThat(readAndCountLengthRequests(locationKeyed, location)).isEqualTo(0);
+
+        try (TrinoInput input = locationKeyed.newInputFile(location, PAGE_SIZE).newInput()) {
+            input.readFully(PAGE_SIZE - 1, 1);
+            assertThatThrownBy(() -> input.readFully(PAGE_SIZE, 1)).isInstanceOf(EOFException.class);
+        }
     }
 
     @Test

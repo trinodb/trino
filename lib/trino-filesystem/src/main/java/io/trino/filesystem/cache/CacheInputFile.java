@@ -35,6 +35,7 @@ public final class CacheInputFile
     private final TrinoInputFile delegate;
     private final BlobCache cache;
     private final CacheKeyProvider keyProvider;
+    private final boolean lengthDeclared;
     private OptionalLong length;
     private Optional<Instant> lastModified;
     private Optional<CacheKey> cacheKey;
@@ -45,6 +46,8 @@ public final class CacheInputFile
         this.cache = requireNonNull(cache, "cache is null");
         this.keyProvider = requireNonNull(keyProvider, "keyProvider is null");
         this.length = requireNonNull(length, "length is null");
+        // Capture this at open time because length() also fills in the length.
+        this.lengthDeclared = length.isPresent();
         this.lastModified = requireNonNull(lastModified, "lastModified is null");
     }
 
@@ -102,7 +105,8 @@ public final class CacheInputFile
         if (key.isEmpty()) {
             return Optional.empty();
         }
-        return cache.get(key.orElseThrow(), new TrinoInputFileBlobSource(delegate, keyProvider.canRememberLength(delegate)));
+        // A declared size costs no request and could propagate a metadata error to later opens.
+        return cache.get(key.orElseThrow(), new TrinoInputFileBlobSource(delegate, !lengthDeclared && keyProvider.canRememberLength(delegate)));
     }
 
     private Optional<CacheKey> cacheKey()
