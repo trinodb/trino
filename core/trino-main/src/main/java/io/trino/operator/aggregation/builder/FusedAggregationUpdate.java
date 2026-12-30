@@ -231,7 +231,11 @@ final class FusedAggregationUpdate
             byte[][] slabs = rows.records().slabs();
             for (BatchInput input : batchInputs) {
                 try {
-                    input.loop().invokeExact(slabs, groupIds, fromPosition, toPosition, input.arguments(), input.selection(), input.owners());
+                    // a loop can return before toPosition (see FusedAggregationCompiler)
+                    int position = fromPosition;
+                    while (position < toPosition) {
+                        position = (int) input.loop().invokeExact(slabs, groupIds, position, toPosition, input.arguments(), input.selection(), input.owners());
+                    }
                 }
                 catch (Throwable e) {
                     throwIfUnchecked(e);

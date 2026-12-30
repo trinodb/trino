@@ -51,26 +51,25 @@ public final class FlatStateFactory<T extends AccumulatorState>
     private final int narrowWidth;
     // (FlatStateRows, int, int)GroupedAccumulatorState
     private final Supplier<MethodHandle> flatStateConstructor;
-    // see generateViewConstructor
-    private final Optional<Function<StatePlacement, MethodHandle>> viewConstructor;
+    // see generateView
+    private final Optional<Function<StatePlacement, ViewClass>> viewGenerator;
 
     /**
      * @param flatStateConstructor the constructor of the flat class generated for
      *         {@code fields}, memoized so every factory of the state shares one class
-     * @param viewConstructor generates a view class for a placement of the state in a row, and
-     *         returns its constructor (see {@link #generateViewConstructor}), or empty if the
-     *         state has no views
+     * @param viewGenerator generates a view class for a placement of the state in a row (see
+     *         {@link #generateView}), or empty if the state has no views
      */
     FlatStateFactory(
             AccumulatorStateFactory<T> delegate,
             List<FlatStateField> fields,
             Supplier<MethodHandle> flatStateConstructor,
-            Optional<Function<StatePlacement, MethodHandle>> viewConstructor)
+            Optional<Function<StatePlacement, ViewClass>> viewGenerator)
     {
         this.delegate = requireNonNull(delegate, "delegate is null");
         this.fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
         this.flatStateConstructor = requireNonNull(flatStateConstructor, "flatStateConstructor is null");
-        this.viewConstructor = requireNonNull(viewConstructor, "viewConstructor is null");
+        this.viewGenerator = requireNonNull(viewGenerator, "viewGenerator is null");
 
         int wideWidth = 0;
         int narrowWidth = 0;
@@ -154,26 +153,59 @@ public final class FlatStateFactory<T extends AccumulatorState>
     }
 
     /**
-     * Returns whether {@link #generateViewConstructor} can generate views of the state. An
+     * Returns whether {@link #generateView} can generate views of the state. An
      * {@link InOut} state has none, and neither has a {@link ConditionallyUpdated} state.
      */
     public boolean hasViews()
     {
-        return viewConstructor.isPresent();
+        return viewGenerator.isPresent();
     }
 
     /**
-     * Generates a view class of the state at {@code placement}, a placement of this factory's state, and
-     * returns its constructor, typed
-     * {@code (byte[] slab, int base, int groupId, GroupedAccumulatorState owner)AccumulatorState}:
-     * a view of the row {@code base} bytes into {@code slab}, which reads and writes any field kept
-     * outside the row through {@code owner}, the flat state at the same placement, moving it to
-     * group {@code groupId}. Each call generates a new class.
+     * Generates a view class of the state at {@code placement}, a placement of this factory's state.
+     * Each call generates a new class.
      */
-    MethodHandle generateViewConstructor(StatePlacement placement)
+    ViewClass generateView(StatePlacement placement)
     {
         checkArgument(placement.factory() == this, "placement is of another state: %s", placement);
-        checkState(viewConstructor.isPresent(), "state has no views");
-        return viewConstructor.get().apply(placement);
+        checkState(viewGenerator.isPresent(), "state has no views");
+        return viewGenerator.get().apply(placement);
+    }
+
+    /**
+     * A view class of the state at a placement in a row.
+     *
+     * @param constructor typed {@code (byte[] slab, int base, int groupId, GroupedAccumulatorState owner)AccumulatorState}:
+     *         creates a view of the row {@code base} bytes into {@code slab}, which reads and writes any
+     *         field kept outside the row through {@code owner}, the flat state at the same placement,
+     *         moving it to group {@code groupId}
+     * @param pendingAdds the fields kept outside the row that the view adds to without the owner
+     */
+    public record ViewClass(MethodHandle constructor, List<PendingAdd> pendingAdds)
+    {
+        public ViewClass
+        {
+            requireNonNull(constructor, "constructor is null");
+            pendingAdds = ImmutableList.copyOf(requireNonNull(pendingAdds, "pendingAdds is null"));
+        }
+    }
+
+    /**
+     * A field kept outside the row that a view adds to through {@code void add<Field>(long)} (see
+     * {@link RarelyNonZero}). The view only sums the addends, without a branch or a call, and
+     * whoever created the view passes a sum other than zero on to the owner.
+     *
+     * @param pending typed {@code (AccumulatorState view)long}: the sum of the view's adds to the
+     *         field, which the owner does not have yet
+     * @param addToOwner typed {@code (GroupedAccumulatorState owner, int groupId, long addend)void}:
+     *         adds to the field of group {@code groupId} through {@code owner}, moving it to that group
+     */
+    public record PendingAdd(MethodHandle pending, MethodHandle addToOwner)
+    {
+        public PendingAdd
+        {
+            requireNonNull(pending, "pending is null");
+            requireNonNull(addToOwner, "addToOwner is null");
+        }
     }
 }

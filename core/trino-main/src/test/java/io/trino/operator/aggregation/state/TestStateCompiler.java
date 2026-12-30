@@ -24,7 +24,8 @@ import io.trino.array.BooleanBigArray;
 import io.trino.array.DoubleBigArray;
 import io.trino.array.LongBigArray;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
+import io.trino.operator.aggregation.state.FlatStateFactory.PendingAdd;
+import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockBuilderStatus;
@@ -986,7 +987,7 @@ public class TestStateCompiler
                 .collect(toImmutableList());
         assertThat(flatStates.get(1).getClass()).isSameAs(flatStates.get(0).getClass());
         List<MethodHandle> viewConstructors = layout.placements().stream()
-                .map(StatePlacement::generateViewConstructor)
+                .map(placement -> placement.generateView().constructor())
                 .collect(toImmutableList());
         List<TestFlatState> bigArrayStates = ImmutableList.of(factory.createGroupedState(), factory.createGroupedState());
 
@@ -1082,6 +1083,33 @@ public class TestStateCompiler
                 (FlatStateFactory<?>) StateCompiler.generateStateFactory(LongDecimalWithOverflowState.class),
                 (FlatStateFactory<?>) StateCompiler.generateStateFactory(LongDecimalWithOverflowAndLongState.class));
         assertThat(FlatAggregationStateLayout.create(decimalFactories).orElseThrow().rowSize()).isEqualTo(17 + 24);
+
+        // the view only sums its adds to the overflow, which its getter includes and its setter replaces, and the
+        // sum passed on to the flat state while it is on another group lands on the group passed with it
+        FlatAggregationStateLayout decimalLayout = FlatAggregationStateLayout.create(ImmutableList.of(decimalFactories.getFirst())).orElseThrow();
+        FlatStateRows decimalRows = decimalLayout.createRows();
+        GroupedAccumulatorState decimalGroupedState = getOnlyElement(decimalLayout.createStates(decimalRows));
+        LongDecimalWithOverflowState decimalState = (LongDecimalWithOverflowState) decimalGroupedState;
+        decimalGroupedState.ensureCapacity(10);
+        decimalGroupedState.setGroupId(2);
+        ViewClass decimalViewClass = getOnlyElement(decimalLayout.placements()).generateView();
+        PendingAdd pendingOverflow = getOnlyElement(decimalViewClass.pendingAdds());
+        LongDecimalWithOverflowState decimalView = (LongDecimalWithOverflowState) view(decimalViewClass.constructor(), decimalRows, 7, decimalGroupedState);
+        decimalView.addOverflow(3);
+        decimalView.addOverflow(4);
+        assertThat(decimalView.getOverflow()).isEqualTo(7);
+        decimalGroupedState.setGroupId(7);
+        assertThat(decimalState.getOverflow()).isZero();
+        decimalGroupedState.setGroupId(2);
+        long pending = pending(pendingOverflow, decimalView);
+        assertThat(pending).isEqualTo(7);
+        addToOwner(pendingOverflow, decimalGroupedState, 7, pending);
+        assertThat(decimalState.getOverflow()).isEqualTo(7);
+        decimalGroupedState.setGroupId(2);
+        assertThat(decimalState.getOverflow()).isZero();
+        decimalView.setOverflow(5);
+        assertThat(pending(pendingOverflow, decimalView)).isZero();
+        assertThat(decimalView.getOverflow()).isEqualTo(5);
 
         // a row larger than a slab would make every slab a humongous allocation, so the states stay per field
         int statesPastSlab = MAX_SLAB_BYTES / (flatFactory.wideWidth() + flatFactory.narrowWidth()) + 1;
@@ -1206,6 +1234,30 @@ public class TestStateCompiler
     {
         try {
             return (AccumulatorState) viewConstructor.invokeExact(rows.records().slab(groupId), rows.records().offset(groupId), groupId, state);
+        }
+        catch (Throwable e) {
+            throwIfUnchecked(e);
+            throw new RuntimeException(e);
+        }
+    }
+
+    // the sum of a view's adds to a field kept outside the row, which the view's owner does not have yet
+    private static long pending(PendingAdd pendingAdd, AccumulatorState view)
+    {
+        try {
+            return (long) pendingAdd.pending().invokeExact(view);
+        }
+        catch (Throwable e) {
+            throwIfUnchecked(e);
+            throw new RuntimeException(e);
+        }
+    }
+
+    // adds a view's pending sum to the field of the group through the owner, moving the owner to that group
+    private static void addToOwner(PendingAdd pendingAdd, GroupedAccumulatorState owner, int groupId, long addend)
+    {
+        try {
+            pendingAdd.addToOwner().invokeExact(owner, groupId, addend);
         }
         catch (Throwable e) {
             throwIfUnchecked(e);
