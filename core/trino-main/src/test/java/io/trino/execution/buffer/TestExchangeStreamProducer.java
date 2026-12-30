@@ -13,9 +13,11 @@
  */
 package io.trino.execution.buffer;
 
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
+import io.airlift.testing.TestingTicker;
 import io.airlift.units.Duration;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
@@ -98,6 +100,7 @@ public class TestExchangeStreamProducer
     private static final ResponseAborter NO_ABORT = failure -> {
         throw new AssertionError("Response aborted", failure);
     };
+    private static final Duration READER_END_TIMEOUT = new Duration(10, SECONDS);
     private static final long MAX_PAGE_BYTES = 64L * 1024 * 1024;
     private static final long READER = 0;
 
@@ -467,7 +470,8 @@ public class TestExchangeStreamProducer
                 MAX_PAGE_BYTES,
                 new ExchangeStreamStats(),
                 responseAborter,
-                new Duration(100, MILLISECONDS));
+                new Duration(100, MILLISECONDS),
+                Ticker.systemTicker());
         return streamExecutor.submit(() -> {
             producer.serve(input, new ProducerOutput());
             return null;
@@ -479,21 +483,33 @@ public class TestExchangeStreamProducer
             throws Exception
     {
         PartitionedOutputBuffer buffer = createPartitionedBuffer();
-        // the client times out after three keepalive intervals, 600 ms
+        // the client times out after three keepalive intervals, 600 ms; the test drives the producer's clock, so a JVM
+        // pause cannot end the stream
         long keepAliveIntervalMillis = 200;
-        Stream stream = openStream(buffer, 0, ResultsInterceptor.NONE, keepAliveIntervalMillis, MAX_PAGE_BYTES);
+        TestingTicker ticker = new TestingTicker();
+        Stream stream = openStream(buffer, keepAliveIntervalMillis, ticker);
         // the grant goes out with the open, so the stream does not depend on how soon the test sends its first frame
         stream.send(encodeGrant(0, CREDIT));
-
-        // with nothing to send, the producer acknowledges every keepalive interval without being asked
+        // the answer to a keepalive shows the producer started its clock, so the clock moves only after that
+        stream.send(encodeKeepAlive(0));
         assertThat(stream.nextFrame()).isEqualTo(new KeepAliveAck());
 
-        // keepalives of the client keep the stream open well past the client timeout
-        long start = System.nanoTime();
-        while (System.nanoTime() - start < MILLISECONDS.toNanos(6 * keepAliveIntervalMillis)) {
+        // with nothing to send, the producer acknowledges every keepalive interval without being asked; it reads the clock
+        // for a write only after the frame is out, so the clock moves in steps until the acknowledgement comes, staying
+        // within the client timeout
+        Frame unaskedAck = null;
+        for (long advancedMillis = 0; unaskedAck == null && advancedMillis < 2 * keepAliveIntervalMillis; advancedMillis += keepAliveIntervalMillis / 2) {
+            ticker.increment(keepAliveIntervalMillis / 2, MILLISECONDS);
+            unaskedAck = stream.output().frames.poll(1, SECONDS);
+        }
+        assertThat(unaskedAck).isEqualTo(new KeepAliveAck());
+
+        // keepalives of the client keep the stream open well past the client timeout; each answer shows the producer saw
+        // the keepalive before the clock moves on
+        for (int i = 0; i < 12; i++) {
             stream.send(encodeKeepAlive(0));
             assertThat(stream.nextFrame()).isEqualTo(new KeepAliveAck());
-            MILLISECONDS.sleep(keepAliveIntervalMillis / 4);
+            ticker.increment(keepAliveIntervalMillis / 2, MILLISECONDS);
         }
         assertThat(stream.served()).isNotDone();
 
@@ -502,6 +518,7 @@ public class TestExchangeStreamProducer
 
         // a client that sends nothing for three keepalive intervals is gone, or its frames are lost, so the stream ends
         // without waiting for the client, and the page it did not acknowledge stays for its next stream
+        ticker.increment(3 * keepAliveIntervalMillis, MILLISECONDS);
         stream.served().get(10, SECONDS);
         assertThat(stream.input().hasLiveReader()).isFalse();
         assertQueueState(buffer, FIRST, 1, 0);
@@ -510,8 +527,9 @@ public class TestExchangeStreamProducer
         // a completed stream writes nothing more, not even a keepalive, and ends the same way
         PartitionedOutputBuffer completedBuffer = createPartitionedBuffer();
         completedBuffer.setNoMorePages();
-        Stream completed = openStream(completedBuffer, 0, ResultsInterceptor.NONE, keepAliveIntervalMillis, MAX_PAGE_BYTES);
+        Stream completed = openStream(completedBuffer, keepAliveIntervalMillis, ticker);
         assertThat(completed.nextFrame()).isEqualTo(new Complete(0));
+        ticker.increment(3 * keepAliveIntervalMillis, MILLISECONDS);
         completed.served().get(10, SECONDS);
         assertThat(completed.input().hasLiveReader()).isFalse();
         assertThat(completed.output().frames).isEmpty();
@@ -779,6 +797,11 @@ public class TestExchangeStreamProducer
         return openStream(new TestingTaskOutput(buffer, FIRST), resumeSequenceId, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes);
     }
 
+    private Stream openStream(OutputBuffer buffer, long keepAliveIntervalMillis, Ticker ticker)
+    {
+        return openStream(new TestingTaskOutput(buffer, FIRST), 0, ResultsInterceptor.NONE, keepAliveIntervalMillis, MAX_PAGE_BYTES, ticker);
+    }
+
     /**
      * Opens a stream whose writer is held at its first check of the task state, once it saw the client's state.
      */
@@ -791,8 +814,13 @@ public class TestExchangeStreamProducer
 
     private Stream openStream(TestingTaskOutput taskOutput, long resumeSequenceId, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes)
     {
+        return openStream(taskOutput, resumeSequenceId, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, Ticker.systemTicker());
+    }
+
+    private Stream openStream(TestingTaskOutput taskOutput, long resumeSequenceId, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, Ticker ticker)
+    {
         ExchangeStreamStats stats = new ExchangeStreamStats();
-        ExchangeStreamProducer producer = new ExchangeStreamProducer(taskOutput, resumeSequenceId, true, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, stats, NO_ABORT);
+        ExchangeStreamProducer producer = new ExchangeStreamProducer(taskOutput, resumeSequenceId, true, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, stats, NO_ABORT, READER_END_TIMEOUT, ticker);
         TestingClientFrameInput input = new TestingClientFrameInput();
         ProducerOutput output = new ProducerOutput();
         Future<?> served = streamExecutor.submit(() -> {

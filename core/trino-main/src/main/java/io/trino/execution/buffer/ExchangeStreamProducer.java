@@ -14,6 +14,7 @@
 package io.trino.execution.buffer;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Ticker;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -212,6 +213,7 @@ public final class ExchangeStreamProducer
     private final ExchangeStreamStats stats;
     private final ResponseAborter responseAborter;
     private final Duration readerEndTimeout;
+    private final Ticker ticker;
     private final SettableFuture<Void> clientDoneFuture = SettableFuture.create();
 
     // reader thread only
@@ -279,11 +281,11 @@ public final class ExchangeStreamProducer
      */
     public ExchangeStreamProducer(TaskOutput taskOutput, long resumeSequenceId, boolean dataIntegrityVerificationEnabled, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, ExchangeStreamStats stats, ResponseAborter responseAborter)
     {
-        this(taskOutput, resumeSequenceId, dataIntegrityVerificationEnabled, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, stats, responseAborter, READER_END_TIMEOUT);
+        this(taskOutput, resumeSequenceId, dataIntegrityVerificationEnabled, resultsInterceptor, keepAliveIntervalMillis, maxPageBytes, stats, responseAborter, READER_END_TIMEOUT, Ticker.systemTicker());
     }
 
     @VisibleForTesting
-    ExchangeStreamProducer(TaskOutput taskOutput, long resumeSequenceId, boolean dataIntegrityVerificationEnabled, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, ExchangeStreamStats stats, ResponseAborter responseAborter, Duration readerEndTimeout)
+    ExchangeStreamProducer(TaskOutput taskOutput, long resumeSequenceId, boolean dataIntegrityVerificationEnabled, ResultsInterceptor resultsInterceptor, long keepAliveIntervalMillis, long maxPageBytes, ExchangeStreamStats stats, ResponseAborter responseAborter, Duration readerEndTimeout, Ticker ticker)
     {
         this.taskOutput = requireNonNull(taskOutput, "taskOutput is null");
         checkArgument(resumeSequenceId >= 0, "resumeSequenceId is negative");
@@ -301,6 +303,7 @@ public final class ExchangeStreamProducer
         this.stats = requireNonNull(stats, "stats is null");
         this.responseAborter = requireNonNull(responseAborter, "responseAborter is null");
         this.readerEndTimeout = requireNonNull(readerEndTimeout, "readerEndTimeout is null");
+        this.ticker = requireNonNull(ticker, "ticker is null");
 
         sentSequenceId = resumeSequenceId;
         read = taskOutput.readAhead(readerId, resumeSequenceId, 1);
@@ -369,7 +372,7 @@ public final class ExchangeStreamProducer
             }
         });
         read.addListener(this::wakeUp, directExecutor());
-        lastClientFrameNanos = System.nanoTime();
+        lastClientFrameNanos = ticker.read();
         Thread reader = READER_THREADS.newThread(() -> readClientFrames(input));
         reader.start();
         stats.streamStarted();
@@ -516,7 +519,7 @@ public final class ExchangeStreamProducer
                 return CLIENT_DISCONNECTED;
             }
             // the pages the client did not acknowledge stay for its next stream
-            if (System.nanoTime() - lastClientFrameNanos >= clientTimeoutNanos) {
+            if (ticker.read() - lastClientFrameNanos >= clientTimeoutNanos) {
                 log.debug("Exchange stream of %s ends at sequence id %s, since its client sent nothing for %s", taskOutput, sentSequenceId, succinctNanos(clientTimeoutNanos));
                 return CLIENT_TIMED_OUT;
             }
@@ -565,11 +568,11 @@ public final class ExchangeStreamProducer
                 continue;
             }
             // the client is gone, so the stream ends without another write
-            if (System.nanoTime() - lastClientFrameNanos >= clientTimeoutNanos) {
+            if (ticker.read() - lastClientFrameNanos >= clientTimeoutNanos) {
                 continue;
             }
             // after COMPLETE or CLOSE the stream writes nothing more, and waits for the client to end its frames
-            if (!completeSent && !isClientClosed() && System.nanoTime() - lastWriteNanos >= keepAliveIntervalNanos) {
+            if (!completeSent && !isClientClosed() && ticker.read() - lastWriteNanos >= keepAliveIntervalNanos) {
                 write(output, encodeKeepAliveAck(sentSequenceId));
             }
         }
@@ -673,7 +676,7 @@ public final class ExchangeStreamProducer
             throws IOException
     {
         output.flush();
-        lastWriteNanos = System.nanoTime();
+        lastWriteNanos = ticker.read();
     }
 
     /**
@@ -688,7 +691,7 @@ public final class ExchangeStreamProducer
         try {
             while (events == seenEvents) {
                 // compare elapsed times, which stay correct when the clock wraps, unlike instants
-                long now = System.nanoTime();
+                long now = ticker.read();
                 long remaining = clientTimeoutNanos - (now - lastClientFrameNanos);
                 if (!completeSent) {
                     remaining = min(remaining, keepAliveIntervalNanos - (now - lastWriteNanos));
@@ -717,10 +720,10 @@ public final class ExchangeStreamProducer
     private synchronized void awaitClientDone(boolean failureWritten)
             throws IOException
     {
-        long start = System.nanoTime();
+        long start = ticker.read();
         try {
             while (!clientDone) {
-                long remaining = clientTimeoutNanos - (System.nanoTime() - start);
+                long remaining = clientTimeoutNanos - (ticker.read() - start);
                 if (remaining <= 0) {
                     throw new IOException("Exchange stream client did not end its frames within " + succinctNanos(clientTimeoutNanos));
                 }
@@ -818,7 +821,7 @@ public final class ExchangeStreamProducer
                     markClientDone(null);
                     return;
                 }
-                lastClientFrameNanos = System.nanoTime();
+                lastClientFrameNanos = ticker.read();
                 decoder.decode(ByteBuffer.wrap(buffer, 0, length));
             }
             markClientDone(null);
