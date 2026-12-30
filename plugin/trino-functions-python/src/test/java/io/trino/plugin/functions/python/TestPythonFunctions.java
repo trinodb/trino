@@ -1285,6 +1285,41 @@ public class TestPythonFunctions
     }
 
     @Test
+    public void testTimeArgumentRoundingAroundMidnight()
+    {
+        assertThat(pythonIdentity("time(7)", "time(6)", "TIME '23:59:59.9999995'"))
+                .matches("VALUES TIME '00:00:00.000000'");
+        assertThat(pythonIdentity("time(12)", "time(6)", "TIME '23:59:59.999999499999'"))
+                .matches("VALUES TIME '23:59:59.999999'");
+
+        assertThat(pythonIdentity("array(time(12))", "array(time(6))", "ARRAY[TIME '23:59:59.999999500000', TIME '23:59:59.999999499999']"))
+                .matches("VALUES ARRAY[TIME '00:00:00.000000', TIME '23:59:59.999999']");
+    }
+
+    @Test
+    public void testTimeWithTimeZoneArgumentRoundingAroundMidnight()
+    {
+        assertThat(pythonIdentity("time(9) with time zone", "time(6) with time zone", "TIME '23:59:59.999999500+05:45'"))
+                .matches("VALUES TIME '00:00:00.000000+05:45'");
+        assertThat(pythonIdentity("time(9) with time zone", "time(6) with time zone", "TIME '23:59:59.999999499+05:45'"))
+                .matches("VALUES TIME '23:59:59.999999+05:45'");
+        assertThat(pythonIdentity("time(9) with time zone", "time(6) with time zone", "TIME '05:44:59.999999500+05:45'"))
+                .matches("VALUES TIME '05:45:00.000000+05:45'");
+
+        assertThat(pythonIdentity("time(12) with time zone", "time(6) with time zone", "TIME '23:59:59.999999500000-08:00'"))
+                .matches("VALUES TIME '00:00:00.000000-08:00'");
+        assertThat(pythonIdentity("time(12) with time zone", "time(6) with time zone", "TIME '23:59:59.999999499999-08:00'"))
+                .matches("VALUES TIME '23:59:59.999999-08:00'");
+        assertThat(pythonIdentity("time(12) with time zone", "time(6) with time zone", "TIME '15:59:59.999999500000-08:00'"))
+                .matches("VALUES TIME '16:00:00.000000-08:00'");
+
+        assertThat(pythonIdentity("array(time(9) with time zone)", "array(time(6) with time zone)", "ARRAY[TIME '23:59:59.999999500+05:45', TIME '23:59:59.999999499+05:45']"))
+                .matches("VALUES ARRAY[TIME '00:00:00.000000+05:45', TIME '23:59:59.999999+05:45']");
+        assertThat(pythonIdentity("array(time(12) with time zone)", "array(time(6) with time zone)", "ARRAY[TIME '23:59:59.999999500000-08:00', TIME '23:59:59.999999499999-08:00']"))
+                .matches("VALUES ARRAY[TIME '00:00:00.000000-08:00', TIME '23:59:59.999999-08:00']");
+    }
+
+    @Test
     public void testTypeTimestamp()
     {
         assertThat(assertions.query(
@@ -2154,6 +2189,22 @@ public class TestPythonFunctions
                             uuid '6b5f5b65-67e4-43b0-8ee3-586cd49f58a1',
                             ipaddress '12.34.56.78')
                         """);
+    }
+
+    private AssertProvider<QueryAssert> pythonIdentity(String argumentType, String returnType, String argument)
+    {
+        return assertions.query(
+                """
+                WITH FUNCTION python_identity(x %s)
+                RETURNS %s
+                LANGUAGE PYTHON
+                WITH (handler = 'python_identity')
+                AS $$
+                def python_identity(x):
+                    return x
+                $$
+                SELECT python_identity(%s)
+                """.formatted(argumentType, returnType, argument));
     }
 
     private AssertProvider<QueryAssert> pythonDatetimeAsTimestampWithTimeZone(int precision, String datetimeArguments)
