@@ -19,7 +19,7 @@ import io.trino.spi.variant.Metadata;
 import jakarta.annotation.Nullable;
 
 import static io.airlift.slice.SizeOf.instanceSize;
-import static io.airlift.slice.SizeOf.sizeOf;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static io.trino.spi.variant.Metadata.isEmptyMetadata;
 import static java.util.Objects.requireNonNull;
@@ -33,21 +33,21 @@ import static java.util.Objects.requireNonNull;
  * construction, so plain reads and writes of {@link #singleMetadata} and {@link #lastMetadata} are
  * safe under JLS 17.5 (a concurrent miss at worst performs a benign duplicate parse).
  * {@link #dictionaryMetadata} is published via {@code volatile} and populated under
- * {@code synchronized (this)} on misses so hits remain lock-free and retained-size accounting never
- * double-counts a raced slot.
+ * {@code synchronized (this)} on misses so hits remain lock-free and each entry is parsed at most once.
  */
 @ThreadSafe
 public final class VariantMetadataCache
 {
     private static final int INSTANCE_SIZE = instanceSize(VariantMetadataCache.class);
     static final int METADATA_ENTRY_SIZE = instanceSize(Metadata.class) + instanceSize(Slice.class);
-    private static final int CACHED_METADATA_SIZE = instanceSize(CachedMetadata.class);
+    static final int CACHED_METADATA_SIZE = instanceSize(CachedMetadata.class);
 
     // Cap the by-id Metadata[] array at 65,536 entries (~256 KiB with compressed oops) per block
     private static final int MAX_DICTIONARY_CACHE_SIZE = 65_536;
 
     private final Block metadataBlock;
     private final boolean cacheDictionaryById;
+    private final long retainedSizeInBytes;
 
     @Nullable
     private Metadata singleMetadata;
@@ -55,7 +55,6 @@ public final class VariantMetadataCache
     @SuppressWarnings("VolatileArrayField")
     @Nullable
     private volatile Metadata[] dictionaryMetadata;
-    private volatile long dictionaryEntriesRetainedSize;
 
     @Nullable
     private CachedMetadata lastMetadata;
@@ -63,31 +62,33 @@ public final class VariantMetadataCache
     VariantMetadataCache(Block metadataBlock)
     {
         this.metadataBlock = requireNonNull(metadataBlock, "metadataBlock is null");
-        if (metadataBlock instanceof DictionaryBlock dictionaryBlock) {
+        boolean cacheDictionaryById = false;
+        long entriesRetainedSize = (long) CACHED_METADATA_SIZE + METADATA_ENTRY_SIZE;
+        if (metadataBlock instanceof RunLengthEncodedBlock) {
+            entriesRetainedSize = METADATA_ENTRY_SIZE;
+        }
+        else if (metadataBlock instanceof DictionaryBlock dictionaryBlock) {
             int dictionarySize = dictionaryBlock.getDictionary().getPositionCount();
             // Skip the by-id array when entries are not reused (e.g., 1:1 dictionaries produced by toNotNullSupressedBlock)
-            this.cacheDictionaryById = dictionarySize <= MAX_DICTIONARY_CACHE_SIZE &&
+            cacheDictionaryById = dictionarySize <= MAX_DICTIONARY_CACHE_SIZE &&
                     (long) dictionarySize * 2 <= metadataBlock.getPositionCount();
-        }
-        else {
-            this.cacheDictionaryById = false;
-        }
-    }
-
-    public long getRetainedSizeInBytes()
-    {
-        long retainedSize = INSTANCE_SIZE + sizeOf(dictionaryMetadata) + dictionaryEntriesRetainedSize;
-        Metadata single = singleMetadata;
-        if (single != null && single != EMPTY_METADATA) {
-            retainedSize += METADATA_ENTRY_SIZE;
-        }
-        if (lastMetadata != null) {
-            retainedSize += CACHED_METADATA_SIZE;
-            if (!cacheDictionaryById) {
-                retainedSize += METADATA_ENTRY_SIZE;
+            if (cacheDictionaryById) {
+                entriesRetainedSize = sizeOfObjectArray(dictionarySize) + (long) dictionarySize * METADATA_ENTRY_SIZE + CACHED_METADATA_SIZE;
             }
         }
-        return retainedSize;
+        this.cacheDictionaryById = cacheDictionaryById;
+        this.retainedSizeInBytes = INSTANCE_SIZE + entriesRetainedSize;
+    }
+
+    /**
+     * Returns the size of this cache when it is full, whether or not any metadata has been read. A
+     * consumer that tracks a block adds this size once and subtracts it when it releases the block, so
+     * the size must not change in between. The parsed entries are views of the metadata block, which is
+     * counted separately, so the size does not depend on the length of the metadata.
+     */
+    public long getRetainedSizeInBytes()
+    {
+        return retainedSizeInBytes;
     }
 
     Metadata getMetadata(int rawPosition)
@@ -162,7 +163,6 @@ public final class VariantMetadataCache
         Metadata parsed = Metadata.from(rawSlice.slice(offset, length));
         cache[dictionaryId] = parsed;
         lastMetadata = new CachedMetadata(dictionaryId, parsed);
-        dictionaryEntriesRetainedSize += METADATA_ENTRY_SIZE;
         return parsed;
     }
 

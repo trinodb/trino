@@ -55,6 +55,7 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Stream;
 
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.block.ShreddedVariantTesting.FIELD_NAMES;
 import static io.trino.block.ShreddedVariantTesting.PRIMITIVE_TYPES;
@@ -250,13 +251,13 @@ final class TestVariantBlockPositionOverloads
         }).hasErrorCode(INVALID_FUNCTION_ARGUMENT)
                 .hasMessage("VARIANT value is array, not an object");
 
-        // Empty-object subscript must return null without populating the metadata cache
-        VariantBlockBuilder coldEmptyObjectBuilder = new VariantBlockBuilder(null, 1);
-        coldEmptyObjectBuilder.writeEntry(Variant.from(Metadata.of(List.of(utf8Slice("unused"))), emptyObject.data()));
-        VariantBlock coldEmptyObjectBlock = coldEmptyObjectBuilder.buildValueBlock();
-        long coldRetainedSize = coldEmptyObjectBlock.getRetainedSizeInBytes();
-        assertThat((Variant) objectSubscriptBlock.invokeExact((ValueBlock) coldEmptyObjectBlock, 0, utf8Slice("unused"))).isNull();
-        assertThat(coldEmptyObjectBlock.getRetainedSizeInBytes()).isEqualTo(coldRetainedSize);
+        // Empty-object subscript must return null without parsing the metadata, which would fail because it has no bytes
+        VariantBlock emptyObjectWithInvalidMetadata = VariantBlock.create(
+                1,
+                RunLengthEncodedBlock.create(VARBINARY, EMPTY_SLICE, 1),
+                RunLengthEncodedBlock.create(VARBINARY, emptyObject.data(), 1),
+                Optional.empty());
+        assertThat((Variant) objectSubscriptBlock.invokeExact((ValueBlock) emptyObjectWithInvalidMetadata, 0, utf8Slice("any"))).isNull();
 
         assertCastMatchesPlain(region, nullPos, BOOLEAN);
         assertCastMatchesPlain(region, booleanPos, BOOLEAN);

@@ -20,6 +20,8 @@ import org.junit.jupiter.api.Test;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -52,7 +54,15 @@ final class TestVariantMetadataCache
         // Non-container values bypass the metadata dictionary and return EMPTY_METADATA directly
         assertThat(block.getMetadata(2)).isSameAs(EMPTY_METADATA);
         assertThat(block.getVariant(2).metadata()).isSameAs(EMPTY_METADATA);
-        assertThat(block.getRetainedSizeInBytes() - initialRetainedSize).isEqualTo(VariantMetadataCache.METADATA_ENTRY_SIZE);
+        // The retained size accounts for the one parsed metadata before it is read
+        assertThat(initialRetainedSize).isEqualTo(
+                instanceSize(VariantBlock.class) +
+                        rleMetadata.getRetainedSizeInBytes() +
+                        block.getValues().getRetainedSizeInBytes() +
+                        instanceSize(VariantMetadataCache.class) +
+                        VariantMetadataCache.METADATA_ENTRY_SIZE);
+        // The block can be tracked by its retained size, so reading metadata must not change it
+        assertThat(block.getRetainedSizeInBytes()).isEqualTo(initialRetainedSize);
     }
 
     @Test
@@ -81,19 +91,24 @@ final class TestVariantMetadataCache
         Metadata first = firstRegion.getMetadata(0);
         assertThat(first.dictionarySize()).isEqualTo(1);
         assertThat(first.get(0)).isEqualTo(utf8Slice("a"));
-        long afterFirstRetainedSize = block.getRetainedSizeInBytes();
 
         Metadata second = firstRegion.getMetadata(1);
         assertThat(second.dictionarySize()).isEqualTo(1);
         assertThat(second.get(0)).isEqualTo(utf8Slice("b"));
-        long afterSecondRetainedSize = block.getRetainedSizeInBytes();
 
         assertThat(secondRegion.getMetadata(0)).isSameAs(first);
         assertThat(secondRegion.getMetadata(1)).isSameAs(second);
         assertThat(first).isNotEqualTo(second);
-        // Retained size accounts for both the cache array and each distinct parsed Metadata entry
-        assertThat(afterFirstRetainedSize).isGreaterThan(initialRetainedSize);
-        assertThat(afterSecondRetainedSize - afterFirstRetainedSize).isEqualTo(VariantMetadataCache.METADATA_ENTRY_SIZE);
+        // The retained size accounts for the parsed metadata of the whole dictionary before any of it is read
+        assertThat(initialRetainedSize).isEqualTo(
+                instanceSize(VariantBlock.class) +
+                        dictionaryMetadata.getRetainedSizeInBytes() +
+                        block.getValues().getRetainedSizeInBytes() +
+                        instanceSize(VariantMetadataCache.class) +
+                        sizeOfObjectArray(2) +
+                        2L * VariantMetadataCache.METADATA_ENTRY_SIZE +
+                        VariantMetadataCache.CACHED_METADATA_SIZE);
+        assertThat(block.getRetainedSizeInBytes()).isEqualTo(initialRetainedSize);
     }
 
     @Test

@@ -123,8 +123,8 @@ public final class ReferenceCountMap
             extraIdentity = 0;
         }
         else if (key instanceof VariantBlock variantBlock) {
-            // VariantBlock's retained size grows lazily as its VariantMetadataCache populates,
-            // so use a stable extra identity to keep increment and decrement keys consistent.
+            // The retained size of a shredded VariantBlock grows when it creates a copy of its columns or the
+            // binary form, so use a stable extra identity to keep increment and decrement keys consistent.
             extraIdentity = variantBlock.getPositionCount();
         }
         else if (key instanceof Block block) {
@@ -144,10 +144,8 @@ public final class ReferenceCountMap
         else if (key instanceof ShreddedVariantNode shreddedVariantNode) {
             extraIdentity = shreddedVariantNode.getPositionCount();
         }
-        else if (key instanceof VariantMetadataCache) {
-            // VariantMetadataCache grows lazily as metadata entries are parsed, so use a
-            // stable extra identity to keep increment and decrement keys consistent.
-            extraIdentity = 0;
+        else if (key instanceof VariantMetadataCache variantMetadataCache) {
+            extraIdentity = (int) variantMetadataCache.getRetainedSizeInBytes();
         }
         else {
             throw new IllegalArgumentException(format("Unsupported type for %s", key));

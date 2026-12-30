@@ -18,7 +18,6 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.array.BlockBigArray;
-import io.trino.array.ReferenceCountMap;
 import io.trino.operator.AppendOnlyVariableWidthData;
 import io.trino.operator.FlatHashStrategy;
 import io.trino.spi.block.ArrayBlock;
@@ -185,18 +184,12 @@ class TestVariantBlock
         bigArray.ensureCapacity(2);
         long initialSize = bigArray.sizeOf();
 
-        // Cold region tracked and cleared before cache population
+        // Filling the cache of a tracked region must not change the size that is released with it
         bigArray.set(0, firstRegion);
         assertThat(bigArray.sizeOf()).isGreaterThan(initialSize);
+        assertThat(firstRegion.getMetadata(0)).isSameAs(secondRegion.getMetadata(0));
         bigArray.set(0, null);
         assertThat(bigArray.sizeOf()).isEqualTo(initialSize);
-
-        // Cold region tracked, warmed while tracked, then cleared: ReferenceCountMap key must stay stable
-        ReferenceCountMap referenceCountMap = new ReferenceCountMap();
-        firstRegion.retainedBytesForEachPart((part, _) -> referenceCountMap.incrementAndGet(part));
-        assertThat(firstRegion.getMetadata(0)).isSameAs(secondRegion.getMetadata(0));
-        firstRegion.retainedBytesForEachPart((part, _) -> assertThat(referenceCountMap.decrementAndGet(part)).isEqualTo(0));
-        assertThat(referenceCountMap).isEmpty();
 
         // Warmed regions sharing VariantMetadataCache count the cache once and return sizeOf() to initialSize on clear
         bigArray.set(0, firstRegion);
@@ -893,8 +886,6 @@ class TestVariantBlock
         assertRetainedSizeIsSumOfParts(block.getRegion(10, 50));
         assertRetainedSizeIsSumOfParts(block.getRegion(0, 0));
 
-        // The metadata cache grows when it is first used, so fill it before the block is tracked
-        block.getVariant(0);
         long coldRetainedSize = block.getRetainedSizeInBytes();
         VariantBlock region = block.getRegion(10, 50);
         assertThat(region.getRetainedSizeInBytes()).isEqualTo(coldRetainedSize);

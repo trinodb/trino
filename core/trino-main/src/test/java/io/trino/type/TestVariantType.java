@@ -36,6 +36,7 @@ import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Optional;
 
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.operator.FlatHashStrategyCompiler.compileFlatHashStrategy;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -43,6 +44,7 @@ import static io.trino.spi.function.InvocationConvention.InvocationArgumentConve
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -247,11 +249,9 @@ class TestVariantType
         assertThat((boolean) equalStackBlock.invokeExact(secondObject, (ValueBlock) region, 0)).isTrue();
         assertThat((boolean) equalBlockStack.invokeExact((ValueBlock) rleBlock, 2, primitive)).isTrue();
         assertThat((boolean) equalBlockStack.invokeExact((ValueBlock) region, 0, firstObject)).isFalse();
-        // Comparing a container against a primitive must not populate the metadata cache
-        VariantBlock coldContainerBlock = VariantBlock.create(1, RunLengthEncodedBlock.create(singleMetadata.buildValueBlock(), 1), valuesBuilder.buildValueBlock().getRegion(0, 1), Optional.empty());
-        long coldRetainedSize = coldContainerBlock.getRetainedSizeInBytes();
-        assertThat((boolean) equalBlockStack.invokeExact((ValueBlock) coldContainerBlock, 0, primitive)).isFalse();
-        assertThat(coldContainerBlock.getRetainedSizeInBytes()).isEqualTo(coldRetainedSize);
+        // Comparing a container against a primitive must not parse the metadata, which would fail because it has no bytes
+        VariantBlock containerWithInvalidMetadata = VariantBlock.create(1, RunLengthEncodedBlock.create(VARBINARY, EMPTY_SLICE, 1), values.getRegion(0, 1), Optional.empty());
+        assertThat((boolean) equalBlockStack.invokeExact((ValueBlock) containerWithInvalidMetadata, 0, primitive)).isFalse();
 
         assertThat((long) hashBlock.invokeExact((ValueBlock) rleBlock, 0)).isEqualTo(firstObject.longHashCode());
         assertThat((long) hashBlock.invokeExact((ValueBlock) dictionaryBlock, 1)).isEqualTo(firstObject.longHashCode());
