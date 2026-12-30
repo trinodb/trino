@@ -448,9 +448,10 @@ public class PagePartitioner
     }
 
     /**
-     * Prepares this {@link PagePartitioner} for release to the pool by checking for dictionary mode appenders and either flattening
-     * them into direct appenders or forcing their current pages to flush to preserve a valuable dictionary encoded representation. This
-     * is done before release because we know that after reuse, the appenders will not observe any more inputs using the same dictionary.
+     * Prepares this {@link PagePartitioner} for release to the pool by finishing any local dictionaries and checking
+     * unsealed dictionary mode appenders, either flattening them into direct appenders or forcing their current pages
+     * to flush to preserve a valuable dictionary encoded representation. Fully sealed local dictionaries that save space
+     * hold no open input dictionary and stay buffered across releases.
      * <p>
      * When a {@link PagePartitioner} is released back to the {@link PagePartitionerPool} we don't know if it will ever be reused. If it is not
      * reused, then we have no {@link OperatorContext} we can use to report the output size of the final flushed page, so instead we report the
@@ -479,8 +480,8 @@ public class PagePartitioner
                 enqueuePage(page, partition);
             }
             else {
-                // Dictionaries have now been flattened, so the new reported size is trustworthy to report
-                // eagerly
+                // Open dictionary runs have now been sealed or flattened, so the reported size is
+                // trustworthy to report eagerly
                 bufferedSizeInBytes += positionsAppender.getSizeInBytes();
             }
         }
@@ -513,11 +514,11 @@ public class PagePartitioner
                 positionsAppenders[partition] = sourcePageBuilder;
                 source.positionsAppenders[partition] = targetPageBuilder;
                 if (targetPageBuilder != null && !targetPageBuilder.isEmpty()) {
-                    sourcePageBuilder.appendToOutputPartition(targetPageBuilder.build(sealScratch));
+                    mergePartitionPage(sourcePageBuilder, targetPageBuilder, partition);
                 }
             }
             else {
-                targetPageBuilder.appendToOutputPartition(sourcePageBuilder.build(sealScratch));
+                mergePartitionPage(targetPageBuilder, sourcePageBuilder, partition);
             }
         }
         // the source releases the moved rows before the target reserves them
@@ -526,6 +527,31 @@ public class PagePartitioner
         flushPositionsAppenders(false);
         updateMemoryUsage();
         return serializer.getAndResetMetrics();
+    }
+
+    private void mergePartitionPage(PositionsAppenderPageBuilder target, PositionsAppenderPageBuilder source, int partition)
+    {
+        long sourceSizeInBytes = source.getSizeInBytes();
+        Page page = source.build(sealScratch);
+        if (target.appendExpandsPastPageLimit(page)) {
+            enqueueMergedPage(page, partition, sourceSizeInBytes);
+            return;
+        }
+        long targetSizeInBytes = target.getSizeInBytes();
+        Optional<Page> flushedPage = target.flushOrSealStaleDictionaries(page, sealScratch);
+        if (flushedPage.isPresent()) {
+            enqueueMergedPage(flushedPage.get(), partition, targetSizeInBytes);
+            enqueueMergedPage(page, partition, sourceSizeInBytes);
+            return;
+        }
+        target.appendToOutputPartition(page);
+        target.finishLocalDictionaries(sealScratch);
+    }
+
+    private void enqueueMergedPage(Page page, int partition, long reportedSizeInBytes)
+    {
+        enqueuePage(page, partition);
+        adjustFlushedOutputSizeWithEagerlyReportedBytes(reportedSizeInBytes);
     }
 
     public void partitionPageByRow(Page page)

@@ -80,7 +80,6 @@ import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.testing.TestingConnectorContext;
-import io.trino.type.BlockTypeOperators;
 import jakarta.annotation.Nullable;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -1203,7 +1202,6 @@ public class TestTaskOutputEndpoints
     {
         return new TaskOutputEndpoints(
                 new PartitionFunctionProvider(new NullSafeHashCompiler(new TypeOperators()), partitioningProviders),
-                new BlockTypeOperators(new TypeOperators()),
                 new TaskManagerConfig().setMaxPagePartitioningBufferSize(maxPartitioningBufferSize));
     }
 

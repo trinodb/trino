@@ -257,9 +257,58 @@ public final class PositionsAppenderPageBuilder
         }
 
         for (int channel = firstStaleChannel; channel < channelAppenders.length; channel++) {
-            channelAppenders[channel].sealStaleDictionaries(page.getBlock(channel), scratch, maxPageSizeInBytes);
+            channelAppenders[channel].sealStaleDictionaries(page.getBlock(channel), scratch);
         }
         return Optional.empty();
+    }
+
+    /**
+     * True when appending {@code page} flattens an RLE, dictionary, or encoded-field row channel of {@code page} and would
+     * reach a full page.
+     */
+    boolean appendExpandsPastPageLimit(Page page)
+    {
+        boolean flattensEncoded = false;
+        long sizeInBytes = 0;
+        for (int channel = 0; channel < channelAppenders.length; channel++) {
+            Block block = page.getBlock(channel);
+            boolean channelFlattens = channelAppenders[channel].flattensEncodedInput(block);
+            flattensEncoded |= channelFlattens;
+            if (sizeInBytes < maxPageSizeInBytes) {
+                sizeInBytes += channelAppenders[channel].getSizeInBytes();
+            }
+            if (sizeInBytes < maxPageSizeInBytes) {
+                sizeInBytes += appendedBlockSizeInBytes(block, channelFlattens, maxPageSizeInBytes - sizeInBytes);
+            }
+            if (flattensEncoded && sizeInBytes >= maxPageSizeInBytes) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long appendedBlockSizeInBytes(Block block, boolean flattensEncoded, long maxSizeInBytes)
+    {
+        return switch (block) {
+            case RunLengthEncodedBlock rleBlock -> flattensEncoded ? rleBlock.getSizeInBytes() : rleBlock.getValue().getSizeInBytes() + Integer.BYTES * (long) rleBlock.getPositionCount();
+            case DictionaryBlock dictionaryBlock -> flattensEncoded ? computeFlattenedDictionarySizeInBytes(dictionaryBlock, maxSizeInBytes) : Integer.BYTES * (long) dictionaryBlock.getPositionCount();
+            case ValueBlock valueBlock -> valueBlock.getSizeInBytes();
+        };
+    }
+
+    private static long computeFlattenedDictionarySizeInBytes(DictionaryBlock dictionaryBlock, long maxSizeInBytes)
+    {
+        long averageSizeInBytes = dictionaryBlock.getSizeInBytes();
+        if (averageSizeInBytes >= maxSizeInBytes) {
+            return averageSizeInBytes;
+        }
+        ValueBlock dictionary = dictionaryBlock.getDictionary();
+        int positionCount = dictionaryBlock.getPositionCount();
+        long sizeInBytes = 0;
+        for (int i = 0; i < positionCount && sizeInBytes < maxSizeInBytes; i++) {
+            sizeInBytes += dictionary.getRegionSizeInBytes(dictionaryBlock.getId(i), 1);
+        }
+        return sizeInBytes;
     }
 
     Optional<Page> flushOrFlattenBeforeRelease(DictionarySealScratch scratch)
@@ -268,10 +317,8 @@ public final class PositionsAppenderPageBuilder
             return Optional.empty();
         }
 
-        // no later run can share the entries of a local dictionary, so finish each one before judging it
-        for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
-            positionsAppender.finishLocalDictionary(scratch, maxPageSizeInBytes);
-        }
+        // seal any open dictionary run beside sealed rows and judge each local dictionary before release
+        finishLocalDictionaries(scratch);
         for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
             if (positionsAppender.shouldForceFlushBeforeRelease()) {
                 // dictionary encoding will be preserved, so force the current page to be flushed
@@ -279,8 +326,9 @@ public final class PositionsAppenderPageBuilder
             }
         }
 
-        // transition from dictionary to direct mode if necessary, since we won't be able to reuse the
-        // same dictionary from the new operator
+        // transition unsealed dictionaries to direct mode, since we won't be able to reuse the
+        // same dictionary from the new operator; fully sealed local dictionaries hold no open
+        // input dictionary and stay buffered
         for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
             positionsAppender.flattenPendingDictionary();
         }
@@ -293,13 +341,22 @@ public final class PositionsAppenderPageBuilder
     }
 
     /**
+     * Finishes the local dictionary of each channel that has one, sealing any open dictionary run and flattening it if it
+     * saves too little over flat rows.
+     */
+    void finishLocalDictionaries(DictionarySealScratch scratch)
+    {
+        for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
+            positionsAppender.finishLocalDictionary(scratch);
+        }
+    }
+
+    /**
      * Finishes the local dictionary of each channel that has one, sealing its open dictionary run, then builds the page.
      */
     Page build(DictionarySealScratch scratch)
     {
-        for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
-            positionsAppender.finishLocalDictionary(scratch, maxPageSizeInBytes);
-        }
+        finishLocalDictionaries(scratch);
         return build();
     }
 

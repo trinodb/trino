@@ -16,6 +16,7 @@ package io.trino.operator.output;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
 import io.trino.execution.StateMachine;
 import io.trino.execution.buffer.BufferResult;
@@ -39,11 +40,13 @@ import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.TestingTaskContext;
-import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -72,12 +75,15 @@ import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterrup
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPageUncompressedSizeInBytes;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -541,6 +547,306 @@ public class TestPagePartitionerPool
         assertThat(memoryContext.getBytes()).isZero();
     }
 
+    @Test
+    public void testReleaseKeepsRleLocalDictionaryBuffered()
+    {
+        PageDeserializer deserializer = createTestingPagesSerdeFactory().createDeserializer(Optional.empty());
+        Map<Integer, List<Page>> enqueuedByPartition = new HashMap<>();
+        OutputBufferMock outputBuffer = new OutputBufferMock()
+        {
+            @Override
+            public synchronized void enqueue(int partition, List<Slice> pages)
+            {
+                super.enqueue(partition, pages);
+                List<Page> partitionPages = enqueuedByPartition.computeIfAbsent(partition, _ -> new ArrayList<>());
+                for (Slice page : pages) {
+                    partitionPages.add(deserializer.deserialize(page));
+                }
+            }
+        };
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        BucketPartitionFunction partitionFunction = new BucketPartitionFunction((page, position) -> (int) (BIGINT.getLong(page.getBlock(0), position) % 2), new int[] {0, 1});
+        PartitionedOutputOperatorFactory factory = createFactory(
+                DataSize.of(1, MEGABYTE),
+                outputBuffer,
+                memoryContext,
+                2,
+                ImmutableList.of(BIGINT, VARCHAR),
+                partitionFunction);
+
+        // two sequential splits with changing RLE values in channel 1 build a fully sealed local dictionary that stays
+        // buffered across release without flushing any partition before close
+        String firstValue = "a".repeat(200);
+        String secondValue = "b".repeat(200);
+        Operator split1 = factory.createOperator(driverContext());
+        split1.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(firstValue), 20)));
+        split1.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isZero();
+
+        Operator split2 = factory.createOperator(driverContext());
+        split2.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(secondValue), 20)));
+        split2.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isZero();
+
+        // three concurrent splits each holding a sealed local dictionary merge when released into the 2-slot pool,
+        // sealing any reopened dictionary run without flushing early
+        String thirdValue = "c".repeat(200);
+        String fourthValue = "d".repeat(200);
+        Operator split3 = factory.createOperator(driverContext());
+        Operator split4 = factory.createOperator(driverContext());
+        Operator split5 = factory.createOperator(driverContext());
+        split3.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(thirdValue), 20)));
+        split3.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(fourthValue), 20)));
+        split4.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(thirdValue), 20)));
+        split4.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(fourthValue), 20)));
+        split5.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(thirdValue), 20)));
+        split5.addInput(new Page(createLongSequenceBlock(0, 20), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(fourthValue), 20)));
+        split3.finish();
+        split4.finish();
+        split5.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isZero();
+
+        factory.noMoreOperators();
+        assertThat(memoryContext.getBytes()).isZero();
+        // 160 rows of 200-byte strings would exceed 32 kB flattened, so staying well below confirms dictionary encoding on the wire
+        assertThat(outputBuffer.totalEnqueuedUncompressedBytes()).isLessThan(12_000);
+        for (int partition = 0; partition < 2; partition++) {
+            List<Page> pages = enqueuedByPartition.get(partition);
+            assertThat(pages).isNotEmpty();
+            Map<String, Integer> valueCounts = new HashMap<>();
+            for (Page page : pages) {
+                Block block = page.getBlock(1);
+                for (int position = 0; position < block.getPositionCount(); position++) {
+                    valueCounts.merge(VARCHAR.getSlice(block, position).toStringUtf8(), 1, Integer::sum);
+                }
+            }
+            assertThat(valueCounts).containsExactlyInAnyOrderEntriesOf(Map.of(
+                    firstValue, 10,
+                    secondValue, 10,
+                    thirdValue, 30,
+                    fourthValue, 30));
+        }
+    }
+
+    @Test
+    public void testMergeStaleChannelAndReuseAccounting()
+    {
+        // pool size 1 forces the second released partitioner to merge into the first; the target holds a sealed local
+        // dictionary in channel 1 (100 rows x 100 bytes = 10 kB flattened, exceeding the 5 kB page limit) and the source
+        // holds flat rows in channel 1 plus a sealed local dictionary in channel 2, so merging must flush target and
+        // enqueue source separately without retaining an unreserved dictionary or underreporting bytes on reuse
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        BucketPartitionFunction partitionFunction = new BucketPartitionFunction((page, position) -> (int) (BIGINT.getLong(page.getBlock(0), position) % 2), new int[] {0, 1});
+        PartitionedOutputOperatorFactory factory = createFactory(
+                DataSize.ofBytes(5_000),
+                outputBuffer,
+                memoryContext,
+                1,
+                ImmutableList.of(BIGINT, VARCHAR, VARCHAR),
+                partitionFunction);
+
+        Operator targetOperator = factory.createOperator(driverContext());
+        Operator sourceOperator = factory.createOperator(driverContext());
+
+        String val1 = "a".repeat(100);
+        String val2 = "b".repeat(100);
+        // target: channel 1 & 2 are sealed local dictionaries (100 rows per partition = ~10.5 kB flattened, ~600 B encoded)
+        targetOperator.addInput(new Page(
+                createLongSequenceBlock(0, 100),
+                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(val1), 100),
+                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(val1), 100)));
+        targetOperator.addInput(new Page(
+                createLongSequenceBlock(0, 100),
+                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(val2), 100),
+                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(val2), 100)));
+
+        // source: channel 1 is flat (makes target's channel 1 stale on merge), channel 2 is a sealed local dictionary
+        sourceOperator.addInput(new Page(
+                createLongSequenceBlock(0, 20),
+                createStringsBlock(IntStream.range(0, 20).mapToObj(i -> "flat-" + i).toList()),
+                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(val1), 20)));
+        sourceOperator.addInput(new Page(
+                createLongSequenceBlock(0, 20),
+                createStringsBlock(IntStream.range(20, 40).mapToObj(i -> "flat-" + i).toList()),
+                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(val2), 20)));
+
+        targetOperator.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isZero();
+
+        // merging flushes target and enqueues source separately for each partition, leaving the pooled partitioner empty
+        sourceOperator.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(4);
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(240);
+
+        // reuse the pooled partitioner with a page that flushes immediately; output bytes must not be underreported
+        DriverContext reuseDriver = driverContext();
+        Operator reuseOperator = factory.createOperator(reuseDriver);
+        Page reusePage = new Page(
+                createLongSequenceBlock(0, 100),
+                createStringsBlock(IntStream.range(0, 100).mapToObj(i -> "%0120d".formatted(i)).toList()),
+                createStringsBlock(IntStream.range(0, 100).mapToObj(i -> "%0120d".formatted(i)).toList()));
+        reuseOperator.addInput(reusePage);
+        reuseOperator.finish();
+
+        long reuseReportedBytes = reuseDriver.getDriverStats().getOutputDataSize().toBytes();
+        assertThat(reuseReportedBytes).isGreaterThanOrEqualTo(reusePage.getSizeInBytes());
+
+        factory.noMoreOperators();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(340);
+    }
+
+    @Test
+    public void testMergeDoesNotExpandDictionaryPastPageLimit()
+    {
+        // pool size 1 forces source (small encoded dictionary, large flattened size) to merge into a larger flat target;
+        // source must be enqueued separately instead of expanding its dictionary past the page limit
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        BucketPartitionFunction partitionFunction = new BucketPartitionFunction((page, position) -> (int) (BIGINT.getLong(page.getBlock(0), position) % 2), new int[] {0, 1});
+        PartitionedOutputOperatorFactory factory = createFactory(
+                DataSize.ofBytes(5_000),
+                outputBuffer,
+                memoryContext,
+                1,
+                ImmutableList.of(BIGINT, VARCHAR),
+                partitionFunction);
+
+        Operator targetOperator = factory.createOperator(driverContext());
+        Operator sourceOperator = factory.createOperator(driverContext());
+
+        // target: flat rows (~3 kB per partition, larger encoded size than source's sealed dictionary)
+        targetOperator.addInput(new Page(
+                createLongSequenceBlock(0, 60),
+                createStringsBlock(IntStream.range(0, 60).mapToObj(i -> "%090d".formatted(i)).toList())));
+
+        // source: sealed local dictionary (~810 B encoded per partition, ~20 kB flattened — 4x the 5 kB page limit)
+        String wide1 = "x".repeat(200);
+        String wide2 = "y".repeat(200);
+        sourceOperator.addInput(new Page(createLongSequenceBlock(0, 100), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(wide1), 100)));
+        sourceOperator.addInput(new Page(createLongSequenceBlock(0, 100), RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(wide2), 100)));
+
+        targetOperator.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isZero();
+        sourceOperator.finish();
+        // source's 2 partition pages are enqueued separately while target stays buffered
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(2);
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(200);
+        assertThat(outputBuffer.totalEnqueuedUncompressedBytes()).isLessThan(10_000);
+
+        // reusing the pooled partitioner without input must not re-report target's still-buffered bytes
+        DriverContext reuseDriver = driverContext();
+        Operator reuseOperator = factory.createOperator(reuseDriver);
+        reuseOperator.finish();
+        assertThat(reuseDriver.getDriverStats().getOutputDataSize().toBytes()).isZero();
+
+        factory.noMoreOperators();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(260);
+    }
+
+    @Test
+    public void testMergeDoesNotExpandSkewedDictionaryPastPageLimit()
+    {
+        // source holds a skewed sealed local dictionary (1 wide entry repeated 30 times + 5 short entries per partition):
+        // average entry size underestimates its flattened size (~1.4 kB), so target (~2.1 kB) + average (~1.7 kB) fits in
+        // the 5 kB page limit, whereas actual flattened size exceeds 8 kB; source must be enqueued separately
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        BucketPartitionFunction partitionFunction = new BucketPartitionFunction((page, position) -> (int) (BIGINT.getLong(page.getBlock(0), position) % 2), new int[] {0, 1});
+        PartitionedOutputOperatorFactory factory = createFactory(
+                DataSize.ofBytes(5_000),
+                outputBuffer,
+                memoryContext,
+                1,
+                ImmutableList.of(BIGINT, VARCHAR),
+                partitionFunction);
+
+        Operator targetOperator = factory.createOperator(driverContext());
+        Operator sourceOperator = factory.createOperator(driverContext());
+
+        // target: 20 flat rows per partition (~2.1 kB per partition)
+        targetOperator.addInput(new Page(
+                createLongSequenceBlock(0, 40),
+                createStringsBlock(IntStream.range(0, 40).mapToObj(i -> "%090d".formatted(i)).toList())));
+
+        // source: 1 wide RLE run (30 rows per partition) + 5 distinct 1-byte RLE runs (1 row per partition each)
+        sourceOperator.addInput(new Page(
+                createLongSequenceBlock(0, 60),
+                RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("x".repeat(200)), 60)));
+        for (int i = 0; i < 5; i++) {
+            sourceOperator.addInput(new Page(
+                    createLongSequenceBlock(0, 2),
+                    RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice(String.valueOf((char) ('a' + i))), 2)));
+        }
+
+        targetOperator.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isZero();
+        sourceOperator.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(2);
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(70);
+        assertThat(outputBuffer.totalEnqueuedUncompressedBytes()).isLessThan(5_000);
+
+        DriverContext reuseDriver = driverContext();
+        Operator reuseOperator = factory.createOperator(reuseDriver);
+        reuseOperator.finish();
+        assertThat(reuseDriver.getDriverStats().getOutputDataSize().toBytes()).isZero();
+
+        factory.noMoreOperators();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(110);
+    }
+
+    @Test
+    public void testMergeDoesNotExpandRowWithRleFieldPastPageLimit()
+    {
+        // source holds a RowBlock with an RLE VARCHAR field (~1.6 kB encoded per partition, ~22 kB flattened);
+        // appending into a flat RowBlock target (~3.3 kB per partition) would flatten the RLE field past the 5 kB limit
+        RowType rowType = RowType.anonymous(ImmutableList.of(VARCHAR));
+        OutputBufferMock outputBuffer = new OutputBufferMock();
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        BucketPartitionFunction partitionFunction = new BucketPartitionFunction((page, position) -> (int) (BIGINT.getLong(page.getBlock(0), position) % 2), new int[] {0, 1});
+        PartitionedOutputOperatorFactory factory = createFactory(
+                DataSize.ofBytes(5_000),
+                outputBuffer,
+                memoryContext,
+                1,
+                ImmutableList.of(BIGINT, rowType),
+                partitionFunction);
+
+        Operator targetOperator = factory.createOperator(driverContext());
+        Operator sourceOperator = factory.createOperator(driverContext());
+
+        targetOperator.addInput(new Page(
+                createLongSequenceBlock(0, 60),
+                RowBlock.fromFieldBlocks(60, new Block[] {
+                        createStringsBlock(IntStream.range(0, 60).mapToObj(i -> "%090d".formatted(i)).toList()),
+                })));
+
+        sourceOperator.addInput(new Page(
+                createLongSequenceBlock(0, 200),
+                RowBlock.fromFieldBlocks(200, new Block[] {
+                        RunLengthEncodedBlock.create(VARCHAR, Slices.utf8Slice("x".repeat(200)), 200),
+                })));
+
+        targetOperator.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isZero();
+        sourceOperator.finish();
+        assertThat(outputBuffer.totalEnqueuedPageCount()).isEqualTo(2);
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(200);
+        assertThat(outputBuffer.totalEnqueuedUncompressedBytes()).isLessThan(10_000);
+
+        DriverContext reuseDriver = driverContext();
+        Operator reuseOperator = factory.createOperator(reuseDriver);
+        reuseOperator.finish();
+        assertThat(reuseDriver.getDriverStats().getOutputDataSize().toBytes()).isZero();
+
+        factory.noMoreOperators();
+        assertThat(memoryContext.getBytes()).isZero();
+        assertThat(outputBuffer.totalEnqueuedPositionCount()).isEqualTo(260);
+    }
+
     private static PartitionedOutputOperatorFactory createFactory(DataSize maxPageSize, OutputBufferMock outputBuffer, AggregatedMemoryContext memoryContext)
     {
         return createFactory(maxPageSize, outputBuffer, memoryContext, 2);
@@ -550,10 +856,21 @@ public class TestPagePartitionerPool
     {
         // Negative values go to partition 0, which otherwise stays unused across checkouts.
         BucketPartitionFunction partitionFunction = new BucketPartitionFunction((page, position) -> BIGINT.getLong(page.getBlock(0), position) < 0 ? 0 : 1, new int[] {0, 1});
+        return createFactory(maxPageSize, outputBuffer, memoryContext, poolSize, ImmutableList.of(BIGINT), partitionFunction);
+    }
+
+    private static PartitionedOutputOperatorFactory createFactory(
+            DataSize maxPageSize,
+            OutputBufferMock outputBuffer,
+            AggregatedMemoryContext memoryContext,
+            int poolSize,
+            List<Type> types,
+            BucketPartitionFunction partitionFunction)
+    {
         return new PartitionedOutputOperatorFactory(
                 0,
                 new PlanNodeId("0"),
-                ImmutableList.of(BIGINT),
+                types,
                 Function.identity(),
                 partitionFunction,
                 ImmutableList.of(0),
@@ -563,7 +880,7 @@ public class TestPagePartitionerPool
                 outputBuffer,
                 createTestingPagesSerdeFactory(),
                 DataSize.ofBytes(maxPageSize.toBytes() * partitionFunction.partitionCount()),
-                new PositionsAppenderFactory(new BlockTypeOperators()),
+                new PositionsAppenderFactory(),
                 Optional.empty(),
                 memoryContext,
                 poolSize,

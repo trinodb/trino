@@ -62,7 +62,6 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ValuesNode;
-import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -612,7 +611,6 @@ final class TestV2DriverSplitRunner
         var types = new TypeOperators();
         var outputs = new TaskOutputEndpoints(
                 new PartitionFunctionProvider(new NullSafeHashCompiler(types), CatalogServiceProvider.fail()),
-                new BlockTypeOperators(types),
                 new TaskManagerConfig());
         var output = outputs.sink(1, task, OUTPUT_FRAGMENT, page -> page.getColumns(1, 0, 1), ImmutableList.of(1, 0, 1), createTestingPagesSerdeFactory(), buffer);
         var sink = new EndpointFactory<Sink>(1, NODE, output.name(), context -> {

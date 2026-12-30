@@ -367,7 +367,7 @@ public final class V2LocalExecutionPlanner
         this.tableExecuteContextManager = requireNonNull(tableExecuteContextManager, "tableExecuteContextManager is null");
         this.partitionFunctionProvider = requireNonNull(partitionFunctionProvider, "partitionFunctionProvider is null");
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
-        this.outputs = new TaskOutputEndpoints(partitionFunctionProvider, blockTypeOperators, config);
+        this.outputs = new TaskOutputEndpoints(partitionFunctionProvider, config);
         this.maxLocalExchangeBufferSize = config.getMaxLocalExchangeBufferSize();
         this.maxPartialMemory = config.getMaxPartialAggregationMemoryUsage();
         this.maxSpillMergeFanIn = config.getV2SpillMaxMergeFanIn();
