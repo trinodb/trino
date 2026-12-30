@@ -21,6 +21,7 @@ import io.trino.connector.MockConnectorFactory;
 import io.trino.connector.MockConnectorInsertTableHandle;
 import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.MockConnectorTableHandle;
+import io.trino.spi.TrinoException;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.SchemaTableName;
@@ -47,6 +48,8 @@ import java.util.stream.IntStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.metadata.MetadataManager.MAX_TABLE_REDIRECTIONS;
+import static io.trino.spi.StandardErrorCode.GENERIC_EXTERNAL_ERROR;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.connector.SchemaTableName.schemaTableName;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
@@ -62,13 +65,18 @@ public class TestTableRedirection
     private static final String SCHEMA_ONE = "test_schema_1";
     private static final String SCHEMA_TWO = "test_schema_2";
     private static final String SCHEMA_THREE = "test_schema_3";
-    private static final List<String> SCHEMAS = ImmutableList.of(SCHEMA_ONE, SCHEMA_TWO, SCHEMA_THREE);
+    private static final String SCHEMA_FOUR = "test_schema_4";
+    private static final List<String> SCHEMAS = ImmutableList.of(SCHEMA_ONE, SCHEMA_TWO, SCHEMA_THREE, SCHEMA_FOUR);
     private static final String TABLE_FOO = "table_foo";
     private static final String TABLE_BAR = "table_bar";
     private static final String VALID_REDIRECTION_SRC = "valid_redirection_src";
     private static final String VALID_REDIRECTION_TARGET = "valid_redirection_target";
     private static final String BAD_REDIRECTION_SRC = "bad_redirection_src";
     private static final String NON_EXISTENT_TABLE = "non_existent_table";
+    private static final String BROKEN_REDIRECTION_SRC = "broken_redirection_src";
+    private static final String BROKEN_TABLE = "broken_table";
+    private static final String UNREACHABLE_REDIRECTION_SRC = "unreachable_redirection_src";
+    private static final String UNREACHABLE_TABLE = "unreachable_table";
     private static final String REDIRECTION_TWICE_SRC = "redirection_twice_src";
     private static final String INTERMEDIATE_TABLE = "intermediate_table";
     private static final String REDIRECTION_LOOP_PING = "redirection_loop_ping";
@@ -83,15 +91,20 @@ public class TestTableRedirection
     private static final String C4 = "c4";
 
     private static final Map<String, Set<String>> SCHEMA_TABLE_MAPPING = ImmutableMap.of(
-            SCHEMA_ONE, ImmutableSet.of(TABLE_FOO, VALID_REDIRECTION_SRC, BAD_REDIRECTION_SRC, REDIRECTION_TWICE_SRC, REDIRECTION_LOOP_PING),
+            SCHEMA_ONE, ImmutableSet.of(TABLE_FOO, VALID_REDIRECTION_SRC, BAD_REDIRECTION_SRC, BROKEN_REDIRECTION_SRC, REDIRECTION_TWICE_SRC, REDIRECTION_LOOP_PING),
             SCHEMA_TWO, ImmutableSet.of(TABLE_BAR, VALID_REDIRECTION_TARGET, INTERMEDIATE_TABLE, REDIRECTION_LOOP_PONG),
-            SCHEMA_THREE, ImmutableSet.copyOf(REDIRECTION_CHAIN));
+            SCHEMA_THREE, ImmutableSet.copyOf(REDIRECTION_CHAIN),
+            SCHEMA_FOUR, ImmutableSet.of(UNREACHABLE_REDIRECTION_SRC));
 
     private static final Map<SchemaTableName, SchemaTableName> REDIRECTIONS = ImmutableMap.<SchemaTableName, SchemaTableName>builder()
             // Redirection to a valid table
             .put(schemaTableName(SCHEMA_ONE, VALID_REDIRECTION_SRC), schemaTableName(SCHEMA_TWO, VALID_REDIRECTION_TARGET))
             // Redirection to a non existent table
             .put(schemaTableName(SCHEMA_ONE, BAD_REDIRECTION_SRC), schemaTableName(SCHEMA_TWO, NON_EXISTENT_TABLE))
+            // Redirection to a table that cannot be loaded
+            .put(schemaTableName(SCHEMA_ONE, BROKEN_REDIRECTION_SRC), schemaTableName(SCHEMA_TWO, BROKEN_TABLE))
+            // Redirection to a table whose metastore cannot be reached
+            .put(schemaTableName(SCHEMA_FOUR, UNREACHABLE_REDIRECTION_SRC), schemaTableName(SCHEMA_TWO, UNREACHABLE_TABLE))
             // Multi step redirection
             .put(schemaTableName(SCHEMA_ONE, REDIRECTION_TWICE_SRC), schemaTableName(SCHEMA_TWO, INTERMEDIATE_TABLE))
             .put(schemaTableName(SCHEMA_TWO, INTERMEDIATE_TABLE), schemaTableName(SCHEMA_ONE, TABLE_FOO))
@@ -170,6 +183,12 @@ public class TestTableRedirection
                     return emptyIterator();
                 })
                 .withGetTableHandle((_, tableName) -> {
+                    if (tableName.equals(schemaTableName(SCHEMA_TWO, BROKEN_TABLE))) {
+                        return new MockConnectorTableHandle(tableName);
+                    }
+                    if (tableName.equals(schemaTableName(SCHEMA_TWO, UNREACHABLE_TABLE))) {
+                        throw new TrinoException(GENERIC_EXTERNAL_ERROR, "Metastore cannot be reached");
+                    }
                     if (SCHEMA_TABLE_MAPPING.getOrDefault(tableName.getSchemaName(), ImmutableSet.of()).contains(tableName.getTableName())
                             && !REDIRECTIONS.containsKey(tableName)) {
                         return new MockConnectorTableHandle(tableName);
@@ -178,6 +197,9 @@ public class TestTableRedirection
                 })
                 .withGetViews((_, _) -> ImmutableMap.of())
                 .withGetColumns(schemaTableName -> {
+                    if (schemaTableName.equals(schemaTableName(SCHEMA_TWO, BROKEN_TABLE))) {
+                        throw new TrinoException(NOT_SUPPORTED, "Table cannot be loaded: " + schemaTableName);
+                    }
                     if (!REDIRECTIONS.containsKey(schemaTableName)) {
                         return columnsGetter.apply(schemaTableName);
                     }
@@ -297,6 +319,7 @@ public class TestTableRedirection
     @Test
     public void testTableColumnsListing()
     {
+        // Redirections that loop or point to tables that do not exist or cannot be loaded are left out
         String schemaOneColumns = "VALUES "
                 + row(SCHEMA_ONE, TABLE_FOO, C0) + ","
                 + row(SCHEMA_ONE, TABLE_FOO, C1) + ","
@@ -329,6 +352,9 @@ public class TestTableRedirection
 
         assertQuery(format("SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema = '%s' AND table_name = '%s'", SCHEMA_ONE, REDIRECTION_LOOP_PING), emptyResult);
         assertQuery(format("SELECT table_schem, table_name, column_name FROM system.jdbc.columns WHERE table_schem = '%s' AND table_name = '%s' AND table_cat = '%s'", SCHEMA_ONE, REDIRECTION_LOOP_PING, CATALOG_NAME), emptyResult);
+
+        // The listing fails when it is not known whether the target table exists
+        assertQueryFails(format("SELECT table_schema, table_name, column_name FROM information_schema.columns WHERE table_schema = '%s'", SCHEMA_FOUR), ".*Metastore cannot be reached");
     }
 
     @Test
