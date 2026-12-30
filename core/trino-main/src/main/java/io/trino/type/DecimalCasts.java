@@ -633,10 +633,13 @@ public final class DecimalCasts
         BigDecimal result;
         String stringValue = value.toString(UTF_8);
         try {
-            result = new BigDecimal(stringValue).setScale(intScale, HALF_UP);
+            result = roundToScale(new BigDecimal(stringValue), intScale);
         }
         catch (NumberFormatException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast VARCHAR '%s' to DECIMAL(%s, %s). Value is not a number.", stringValue, precision, scale));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast VARCHAR '%s' to DECIMAL(%s, %s). Value too large.", stringValue, precision, scale));
         }
 
         if (overflows(result, precision)) {
@@ -652,10 +655,13 @@ public final class DecimalCasts
         BigDecimal result;
         String stringValue = value.toString(UTF_8);
         try {
-            result = new BigDecimal(stringValue).setScale(DecimalConversions.intScale(scale), HALF_UP);
+            result = roundToScale(new BigDecimal(stringValue), DecimalConversions.intScale(scale));
         }
         catch (NumberFormatException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast VARCHAR '%s' to DECIMAL(%s, %s). Value is not a number.", stringValue, precision, scale));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, format("Cannot cast VARCHAR '%s' to DECIMAL(%s, %s). Value too large.", stringValue, precision, scale));
         }
 
         if (overflows(result, precision)) {
@@ -721,6 +727,24 @@ public final class DecimalCasts
     public static Long variantToShortDecimal(Variant variant, long precision, long scale, long tenToScale)
     {
         return VariantUtil.asShortDecimal(variant, intPrecision(precision), DecimalConversions.intScale(scale));
+    }
+
+    /// Rounds half-up to the given scale. Unlike [BigDecimal#setScale], decides values with an extreme
+    /// exponent by magnitude, without computing a huge power of ten: tiny ones round to zero, and ones
+    /// too large for any decimal type are rejected.
+    ///
+    /// @throws ArithmeticException if the value is too large for any decimal type
+    public static BigDecimal roundToScale(BigDecimal value, int scale)
+    {
+        // For a non-zero value, 10^(magnitude - 1) <= abs(value) < 10^magnitude
+        long magnitude = (long) value.precision() - value.scale();
+        if (magnitude < -scale) {
+            return BigDecimal.valueOf(0, scale);
+        }
+        if (value.signum() != 0 && magnitude > Decimals.MAX_PRECISION) {
+            throw new ArithmeticException("Value too large");
+        }
+        return value.setScale(scale, HALF_UP);
     }
 
     @SuppressWarnings("NumericCastThatLosesPrecision")
