@@ -18,6 +18,7 @@ import io.trino.spi.type.RowType;
 import java.util.List;
 
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.spi.block.BlockUtil.buildBlockRegion;
 import static java.lang.Math.min;
 
 public class BufferedRowValueBuilder
@@ -81,10 +82,11 @@ public class BufferedRowValueBuilder
             throw new IllegalStateException("Expected exactly one entry added to each field builder");
         }
 
-        List<Block> blocks = fieldBuilders.stream()
-                .map(field -> field.build().getRegion(startSize, 1))
-                .toList();
-        return new SqlRow(0, blocks.toArray(new Block[0]));
+        Block[] blocks = new Block[fieldBuilders.size()];
+        for (int i = 0; i < blocks.length; i++) {
+            blocks[i] = buildBlockRegion(fieldBuilders.get(i), startSize, 1);
+        }
+        return new SqlRow(0, blocks);
     }
 
     private void resetBuilders()

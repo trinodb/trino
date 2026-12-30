@@ -23,11 +23,14 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.block.Bitmap.clear;
 import static io.trino.spi.block.Bitmap.clearBits;
+import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
+import static io.trino.spi.block.BlockUtil.buildBlockRegion;
+import static io.trino.spi.block.BlockUtil.checkValidRegion;
 import static io.trino.spi.block.RowBlock.createRowBlockInternal;
 import static java.lang.Math.multiplyExact;
 import static java.lang.String.format;
@@ -444,13 +447,7 @@ public class RowBlockBuilder
     @Override
     public Block build()
     {
-        if (currentEntryOpened) {
-            throw new IllegalStateException("Current entry must be closed before the block can be built");
-        }
-        if (!hasNonNullRow) {
-            return nullRle(positionCount);
-        }
-        return buildValueBlock();
+        return buildRegion(0, positionCount);
     }
 
     @Override
@@ -465,6 +462,27 @@ public class RowBlockBuilder
             fieldBlocks[i] = fieldBlockBuilders[i].build();
         }
         return createRowBlockInternal(0, positionCount, hasNullRow ? valueIsValid : null, fieldBlocks);
+    }
+
+    Block buildRegion(int startPosition, int length)
+    {
+        if (currentEntryOpened) {
+            throw new IllegalStateException("Current entry must be closed before the block can be built");
+        }
+        checkValidRegion(positionCount, startPosition, length);
+        if (!hasNonNullRow) {
+            return nullRle(length);
+        }
+        if (startPosition == 0 && length == positionCount) {
+            return buildValueBlock();
+        }
+
+        Block[] fieldBlocks = new Block[fieldBlockBuilders.length];
+        for (int i = 0; i < fieldBlockBuilders.length; i++) {
+            fieldBlocks[i] = buildBlockRegion(fieldBlockBuilders[i], startPosition, length);
+        }
+        long[] regionValueIsValid = compactBitmap(valueIsValid, startPosition, length);
+        return createRowBlockInternal(0, length, regionValueIsValid, fieldBlocks);
     }
 
     private void ensureCapacity(int capacity)

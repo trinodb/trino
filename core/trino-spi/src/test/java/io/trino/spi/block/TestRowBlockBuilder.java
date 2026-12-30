@@ -14,7 +14,10 @@
 package io.trino.spi.block;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slices;
+import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeOperators;
 import io.trino.spi.variant.Variant;
 import org.junit.jupiter.api.Test;
 
@@ -22,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
 
+import static io.trino.spi.block.MapHashTables.HASH_MULTIPLIER;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -45,6 +49,48 @@ final class TestRowBlockBuilder
 
         // multiple nulls
         assertIsAllNulls(blockBuilder().appendNull().appendNull().build(), 2);
+    }
+
+    @Test
+    void testBuildRegionScopesNestedMap()
+    {
+        MapType mapType = new MapType(VARCHAR, INTEGER, new TypeOperators());
+        RowBlockBuilder rowBuilder = new RowBlockBuilder(List.of(BIGINT, mapType), null, 3);
+        for (int row = 0; row < 3; row++) {
+            int currentRow = row;
+            rowBuilder.buildEntry(fieldBuilders -> {
+                BIGINT.writeLong(fieldBuilders.get(0), currentRow);
+                ((MapBlockBuilder) fieldBuilders.get(1)).buildEntry((keyBuilder, valueBuilder) -> {
+                    for (int entryIndex = 0; entryIndex < 5; entryIndex++) {
+                        VARCHAR.writeString(keyBuilder, "row_" + currentRow + "_key_" + entryIndex);
+                        INTEGER.writeLong(valueBuilder, currentRow * 100 + entryIndex);
+                    }
+                });
+            });
+        }
+
+        RowBlock region = (RowBlock) rowBuilder.buildRegion(2, 1);
+        MapBlock mapField = (MapBlock) region.getRawFieldBlocks()[1];
+        assertThat(mapField.isHashTablesPresent()).isFalse();
+        long retainedBefore = mapField.getRetainedSizeInBytes();
+
+        SqlMap map = mapField.getMap(0);
+        int position = map.seekKey(Slices.utf8Slice("row_2_key_4"));
+        assertThat(position).isEqualTo(4);
+        assertThat(INTEGER.getInt(map.getRawValueBlock(), map.getRawOffset() + position)).isEqualTo(204);
+        // Hash table covers only row 2's 5 entries, not all 15 buffered entries
+        assertThat(mapField.getRetainedSizeInBytes()).isEqualTo(retainedBefore);
+        assertThat(mapField.getHashTables().get()).hasSize(5 * HASH_MULTIPLIER);
+
+        RowBlockBuilder allNullBuilder = new RowBlockBuilder(List.of(BIGINT, mapType), null, 3);
+        allNullBuilder.appendNull();
+        allNullBuilder.appendNull();
+        allNullBuilder.appendNull();
+        assertIsAllNulls(allNullBuilder.buildRegion(1, 2), 2);
+
+        assertThatThrownBy(() -> rowBuilder.buildRegion(2, 2))
+                .isInstanceOf(IndexOutOfBoundsException.class)
+                .hasMessage("Invalid position 2 and length 2 in block with 3 positions");
     }
 
     @Test
