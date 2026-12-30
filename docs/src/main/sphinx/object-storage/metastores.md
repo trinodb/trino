@@ -470,6 +470,36 @@ described with the following additional property:
   - `true`
   :::
 
+(hive-file-metastore)=
+## File metastore configuration properties
+
+The file metastore stores metadata in files on a file system, instead of using a
+metastore service. To use it, configure your catalog file with
+`hive.metastore=file` and provide further details with the following properties:
+
+:::{list-table} File metastore configuration properties
+:widths: 35, 50, 15
+:header-rows: 1
+
+* - Property name
+  - Description
+  - Default
+* - `hive.metastore.catalog.dir`
+  - Directory in which the metadata is stored. This property is required.
+  -
+* - `hive.metastore.user`
+  - Username used to access the files of the metastore.
+  - `presto`
+* - `hive.metastore.version-compatibility`
+  - Controls access to metadata written by a different Trino version. With
+    `NOT_SUPPORTED`, such access fails. `UNSAFE_ASSUME_COMPATIBILITY` skips the
+    check, although compatibility between versions is not guaranteed.
+  - `NOT_SUPPORTED`
+* - `hive.metastore.disable-location-checks`
+  - Disable validation of table locations when creating tables.
+  - `false`
+:::
+
 ## Iceberg-specific metastores
 
 The Iceberg table format manages most metadata in metadata files in the object
