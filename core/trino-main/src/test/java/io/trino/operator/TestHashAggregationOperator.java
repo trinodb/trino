@@ -1747,6 +1747,10 @@ public class TestHashAggregationOperator
                 fusedAggregationPage(cachedGroupCount, cachedGroupCount, 0, true, true),
                 fusedAggregationPage(700, cachedGroupCount, 1, false, true),
                 fusedAggregationPage(2_000, cachedGroupCount, 2, true, false),
+                // in the first batch, only the members that skip the nulls read the bigint channel, and they add their own inputs,
+                // but the loop takes every member's arguments, so the batch runs its loop for encoded pages; the loop for value
+                // blocks would fail its cast
+                withDictionaryBigints(fusedAggregationPage(cachedGroupCount, cachedGroupCount, 5, true, true)),
                 fusedAggregationPage(groupCount, groupCount, 3, true, true),
                 fusedAggregationPage(1_000, groupCount, 4, true, true));
         List<Type> outputTypes = ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BOOLEAN, BIGINT, DOUBLE, BIGINT, BIGINT, BIGINT, VARBINARY, REAL, REAL, REAL, REAL, REAL, BIGINT, DOUBLE, VARCHAR);
@@ -1765,9 +1769,10 @@ public class TestHashAggregationOperator
                     ImmutableList.of(15)));
             output.addAll(toPagesPartial(operator, input.subList(1, input.size()).iterator()));
             // only the pages added while the rows fit in cache are fused, and of those not the masked-out
-            // one, on which no member selects every position, so no batch runs a loop
+            // one, on which no member selects every position, so no batch runs a loop; the three fused
+            // pages include the dictionary-encoded one
             assertThat(aggregationBuilder.getStateRows().orElseThrow().retainedSizeInBytes()).isGreaterThan(MAX_CACHED_STATE_ROWS_BYTES);
-            assertThat(aggregationBuilder.getFusedPageCount()).isEqualTo(2);
+            assertThat(aggregationBuilder.getFusedPageCount()).isEqualTo(3);
             output.addAll(finishOperator(operator));
         }
         assertPagesEqualIgnoreOrder(driverContext, output.build(), expected);
@@ -1912,6 +1917,17 @@ public class TestHashAggregationOperator
             LONG_DECIMAL.writeObject(pageBuilder.getBlockBuilder(8), Int128.valueOf(row % 983 - 491));
         }
         return pageBuilder.build();
+    }
+
+    // a page of fusedAggregationPage with its bigint column dictionary encoded
+    private static Page withDictionaryBigints(Page page)
+    {
+        Block[] blocks = new Block[page.getChannelCount()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            blocks[channel] = page.getBlock(channel);
+        }
+        blocks[1] = DictionaryBlock.create(page.getPositionCount(), page.getBlock(1), IntStream.range(0, page.getPositionCount()).toArray());
+        return new Page(page.getPositionCount(), blocks);
     }
 
     @Test

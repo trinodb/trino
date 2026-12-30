@@ -18,9 +18,11 @@ import io.trino.operator.aggregation.GroupedAggregator.PageInput;
 import io.trino.operator.aggregation.GroupedAggregator.RawInput;
 import io.trino.operator.aggregation.builder.FusedAggregationCompiler.Batch;
 import io.trino.operator.aggregation.builder.FusedAggregationCompiler.CompiledFusedUpdate;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler.Loops;
 import io.trino.operator.aggregation.builder.FusedAggregationCompiler.Member;
 import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.GroupedAccumulatorState;
 import jakarta.annotation.Nullable;
 
@@ -40,12 +42,12 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * Adds raw input to aggregations whose flat states are updated by the generated loops of
- * a {@link CompiledFusedUpdate}, two loops per batch of aggregations. Each aggregation selects its
- * arguments and positions as it does on its own, so a fused update adds exactly the positions the
- * aggregations would. On each page, an aggregation fuses only if it selects every position, and a
- * batch runs a loop only if all of its members fuse or at least two do; the members that do not
- * fuse add their own inputs. The loops are generated on the first page that can fuse, so
- * aggregations whose pages never fuse compile nothing.
+ * a {@link CompiledFusedUpdate}. Each aggregation selects its arguments and positions as it does on
+ * its own, so a fused update adds exactly the positions the aggregations would. On each page, an
+ * aggregation fuses only if it selects every position, and a batch runs one of its loops only if
+ * all of its members fuse or at least two do; the members that do not fuse add their own inputs.
+ * The loops are generated on the first page that can fuse, so aggregations whose pages never fuse
+ * compile nothing.
  */
 final class FusedAggregationUpdate
 {
@@ -280,21 +282,27 @@ final class FusedAggregationUpdate
                 return Optional.empty();
             }
 
+            // every loop takes the arguments of every member, including those that add their own inputs, and
+            // the loops for value blocks cast each argument, so an encoded argument of any member selects the
+            // loops for encoded pages
             Block[] arguments = new Block[argumentCount];
+            boolean encoded = false;
             int argument = 0;
             for (int i = 0; i < members.size(); i++) {
                 RawInput input = memberInputs[members.get(i)];
                 // like the accumulator, the input function takes the leading argument channels
                 for (int channel = 0; channel < batch.argumentCounts().get(i); channel++) {
                     arguments[argument] = input.arguments().getBlock(channel);
+                    encoded |= !(arguments[argument] instanceof ValueBlock);
                     argument++;
                 }
             }
+            Loops loops = encoded ? batch.encodedLoops() : batch.valueLoops();
             if (fusedCount == members.size()) {
-                return Optional.of(new BatchInput(batch.allPositions(), arguments, null, owners));
+                return Optional.of(new BatchInput(loops.allPositions(), arguments, null, owners));
             }
             // the loop over every position would add the positions of the members that add their own inputs
-            return Optional.of(new BatchInput(batch.selectedPositions(), arguments, select(fused, positionCount), owners));
+            return Optional.of(new BatchInput(loops.selectedPositions(), arguments, select(fused, positionCount), owners));
         }
 
         // a fused member selects every position, so each position has the bits of the fused members,
