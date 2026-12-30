@@ -37,6 +37,8 @@ public interface SplitRunner
 
     String getInfo();
 
+    default void reinterrupt() {}
+
     // Declared in increasing precedence when several operators block at once.
     enum BlockedReason
     {

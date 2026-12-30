@@ -35,14 +35,16 @@ public class RunningSplitInfo
     private volatile boolean printed;
     private final TaskId taskId;
     private final Supplier<String> splitInfo;
+    private final Runnable reinterruptSplit;
 
-    public RunningSplitInfo(long startTime, String threadId, Thread thread, TaskId taskId, Supplier<String> splitInfo)
+    public RunningSplitInfo(long startTime, String threadId, Thread thread, TaskId taskId, Supplier<String> splitInfo, Runnable reinterruptSplit)
     {
         this.startTime = startTime;
         this.threadId = requireNonNull(threadId, "threadId is null");
         this.thread = requireNonNull(thread, "thread is null");
         this.taskId = requireNonNull(taskId, "taskId is null");
         this.splitInfo = requireNonNull(splitInfo, "split is null");
+        this.reinterruptSplit = requireNonNull(reinterruptSplit, "reinterruptSplit is null");
         this.printed = false;
     }
 
@@ -85,6 +87,11 @@ public class RunningSplitInfo
     public void setPrinted()
     {
         printed = true;
+    }
+
+    public void reinterruptSplit()
+    {
+        reinterruptSplit.run();
     }
 
     @Override

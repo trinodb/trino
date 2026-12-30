@@ -169,7 +169,7 @@ public class TaskManagerConfig
     }
 
     @Config("task.termination-timeout")
-    @ConfigDescription("Maximum duration to wait for a task to complete termination before failing the task on the coordinator")
+    @ConfigDescription("Maximum duration to wait for a task to complete termination before failing the task on the coordinator or re-interrupting its active splits on a worker")
     public TaskManagerConfig setTaskTerminationTimeout(Duration taskTerminationTimeout)
     {
         this.taskTerminationTimeout = taskTerminationTimeout;

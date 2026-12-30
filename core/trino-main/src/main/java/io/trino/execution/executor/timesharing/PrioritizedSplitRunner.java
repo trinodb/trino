@@ -143,6 +143,11 @@ public final class PrioritizedSplitRunner
         }
     }
 
+    void reinterruptSplit()
+    {
+        split.reinterrupt();
+    }
+
     public long getCreatedNanos()
     {
         return createdNanos;

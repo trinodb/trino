@@ -282,6 +282,87 @@ public class TestTaskExecutorStuckSplits
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(ExecutorType.class)
+    @Timeout(30)
+    public void testReinterruptCancelingTaskWithStuckSplit(ExecutorType executorType)
+            throws Exception
+    {
+        TestingTicker ticker = new TestingTicker();
+        TaskManagementExecutor taskManagementExecutor = new TaskManagementExecutor();
+        Duration terminationTimeout = new Duration(10, SECONDS);
+        Duration warningThreshold = new Duration(20, SECONDS);
+        Duration interruptTimeout = new Duration(30, SECONDS);
+
+        TaskExecutor taskExecutor = createTaskExecutor(executorType, ticker, warningThreshold);
+        SwallowingFirstInterruptPageSourceProvider pageSourceProvider = new SwallowingFirstInterruptPageSourceProvider();
+        LocalExecutionPlanner planner = createTestingPlanner(pageSourceProvider);
+
+        TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                .setInterruptStuckSplitTasksEnabled(true)
+                .setTaskTerminationTimeout(terminationTimeout)
+                .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, SECONDS))
+                .setInterruptStuckSplitTasksWarningThreshold(warningThreshold)
+                .setInterruptStuckSplitTasksTimeout(interruptTimeout);
+
+        taskExecutor.start();
+        try (SqlTaskManager sqlTaskManager = createSqlTaskManager(
+                taskManagerConfig,
+                new NodeMemoryConfig(),
+                taskExecutor,
+                taskManagementExecutor,
+                planner,
+                // Predicate returns false to verify terminating tasks are re-interrupted regardless of stack trace
+                _ -> false)) {
+            try {
+                TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
+                sqlTaskManager.updateTask(
+                        TEST_SESSION,
+                        taskId,
+                        Span.getInvalid(),
+                        Optional.of(PLAN_FRAGMENT),
+                        ImmutableMap.of(),
+                        ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
+                        PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                        ImmutableMap.of(),
+                        false,
+                        ImmutableList.of(),
+                        Optional.empty(),
+                        0,
+                        false);
+
+                assertThat(pageSourceProvider.started.await(10, SECONDS)).isTrue();
+
+                // Cancel the task; initial Driver.close() interrupts the split once, which the page source swallows
+                sqlTaskManager.cancelTask(taskId);
+                assertThat(pageSourceProvider.firstInterruptSwallowed.await(10, SECONDS)).isTrue();
+                assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.CANCELING);
+
+                // Before taskTerminationTimeout is exceeded, failStuckSplitTasks() does not re-interrupt yet
+                ticker.increment(5, SECONDS);
+                sqlTaskManager.failStuckSplitTasks();
+                assertThat(pageSourceProvider.secondInterruptReceived.getCount()).isEqualTo(1);
+                assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.CANCELING);
+
+                // Once taskTerminationTimeout is exceeded (15s > 10s), failStuckSplitTasks() re-interrupts the split
+                // even though stuckSplitStackTracePredicate returns false, allowing the task to finish CANCELED
+                ticker.increment(10, SECONDS);
+                sqlTaskManager.failStuckSplitTasks();
+                assertThat(pageSourceProvider.secondInterruptReceived.await(10, SECONDS)).isTrue();
+
+                TaskInfo taskInfo = pollTerminatingTaskInfoUntilDone(sqlTaskManager, sqlTaskManager.getTaskInfo(taskId));
+                assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.CANCELED);
+            }
+            finally {
+                pageSourceProvider.unblock.countDown();
+            }
+        }
+        finally {
+            taskExecutor.stop();
+            taskManagementExecutor.close();
+        }
+    }
+
     private static TaskExecutor createTaskExecutor(ExecutorType executorType, TestingTicker ticker, Duration stuckSplitsWarningThreshold)
     {
         return switch (executorType) {
@@ -423,6 +504,86 @@ public class TestTaskExecutorStuckSplits
                 public void close()
                 {
                     closed.countDown();
+                }
+            };
+        }
+    }
+
+    private static class SwallowingFirstInterruptPageSourceProvider
+            implements ConnectorPageSourceProviderFactory, ConnectorPageSourceProvider
+    {
+        private final CountDownLatch started = new CountDownLatch(1);
+        private final CountDownLatch firstInterruptSwallowed = new CountDownLatch(1);
+        private final CountDownLatch secondInterruptReceived = new CountDownLatch(1);
+        private final CountDownLatch unblock = new CountDownLatch(1);
+
+        @Override
+        public ConnectorPageSourceProvider createPageSourceProvider(MemoryContext memoryContext)
+        {
+            return this;
+        }
+
+        @Override
+        public ConnectorPageSource createPageSource(
+                ConnectorTransactionHandle transaction,
+                ConnectorSession session,
+                ConnectorSplit split,
+                ConnectorTableHandle table,
+                Optional<ConnectorTableCredentials> tableCredentials,
+                List<ColumnHandle> columns,
+                DynamicFilter dynamicFilter,
+                MemoryContext memoryContext)
+        {
+            return new ConnectorPageSource()
+            {
+                private volatile boolean closed;
+
+                @Override
+                public long getCompletedBytes()
+                {
+                    return 0;
+                }
+
+                @Override
+                public long getReadTimeNanos()
+                {
+                    return 0;
+                }
+
+                @Override
+                public boolean isFinished()
+                {
+                    return closed;
+                }
+
+                @Override
+                public SourcePage getNextSourcePage()
+                {
+                    started.countDown();
+                    try {
+                        unblock.await();
+                        return null;
+                    }
+                    catch (InterruptedException _) {
+                        // Simulate a split/connector library that swallows the initial cancellation interrupt
+                        firstInterruptSwallowed.countDown();
+                    }
+
+                    try {
+                        unblock.await();
+                    }
+                    catch (InterruptedException e) {
+                        secondInterruptReceived.countDown();
+                        Thread.currentThread().interrupt();
+                        throw new RuntimeException("Interrupted on re-interruption", e);
+                    }
+                    return null;
+                }
+
+                @Override
+                public void close()
+                {
+                    closed = true;
                 }
             };
         }
