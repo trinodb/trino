@@ -18,6 +18,7 @@ import io.airlift.units.DataSize;
 import io.trino.filesystem.DataStreamProvider;
 import io.trino.filesystem.FileMayHaveAlreadyExistedException;
 import io.trino.filesystem.LinkedBuffer;
+import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoOutputStream;
 import io.trino.filesystem.encryption.EncryptionKey;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -59,6 +60,7 @@ import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.util.concurrent.Uninterruptibles.getUninterruptibly;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.filesystem.s3.S3Exceptions.handleS3Exception;
 import static io.trino.filesystem.s3.S3FileSystemConfig.ObjectCannedAcl.getCannedAcl;
 import static io.trino.filesystem.s3.S3FileSystemConfig.S3ChecksumAlgorithm.toChecksumAlgorithm;
 import static io.trino.filesystem.s3.S3FileSystemConfig.S3SseType.NONE;
@@ -205,7 +207,7 @@ final class S3OutputStream
                 return;
             }
             catch (SdkException e) {
-                throw new IOException(e);
+                throw handleS3Exception(e, "Failed to abort multipart upload: " + location);
             }
             finally {
                 memoryContext.close();
@@ -239,7 +241,7 @@ final class S3OutputStream
             if (e instanceof S3Exception s3Exception && s3Exception.statusCode() == HTTP_PRECON_FAILED) {
                 throw new FileAlreadyExistsException(location.toString());
             }
-            throw new IOException(e);
+            throw handleS3Exception(e, "Failed to complete multipart upload: " + location);
         }
         catch (Throwable e) {
             failed = true;
@@ -271,7 +273,7 @@ final class S3OutputStream
         }
         catch (SdkException e) {
             failed = true;
-            throw new IOException(e);
+            throw handleS3Exception(e, "Failed to abort multipart upload: " + location);
         }
     }
 
@@ -417,7 +419,9 @@ final class S3OutputStream
                         }
                     }
                     else {
-                        IOException uploadFailure = new IOException("Streaming upload failed: " + location, e);
+                        IOException uploadFailure = e.getCause() instanceof SdkException sdkException
+                                ? handleS3Exception(sdkException, "Streaming upload failed: " + location)
+                                : new IOException("Streaming upload failed: " + location, e.getCause());
                         if (failureIsCancellation) {
                             failure = uploadFailure;
                             failureIsCancellation = false;
@@ -625,6 +629,10 @@ final class S3OutputStream
         if (existing == null) {
             return next;
         }
+        if (!TrinoFileSystem.isUnrecoverableException(existing) && TrinoFileSystem.isUnrecoverableException(next)) {
+            next.addSuppressed(existing);
+            return next;
+        }
         existing.addSuppressed(next);
         return existing;
     }
@@ -678,7 +686,7 @@ final class S3OutputStream
                 }
                 throw new FileAlreadyExistsException(location.toString());
             }
-            throw new IOException("Put failed for bucket [%s] key [%s]: %s".formatted(location.bucket(), location.key(), putObjectException), putObjectException);
+            throw handleS3Exception(putObjectException, "Put failed for bucket [%s] key [%s]".formatted(location.bucket(), location.key()));
         }
     }
 
