@@ -14,7 +14,7 @@
 package io.trino.spooling.filesystem;
 
 import com.google.common.base.Strings;
-import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.hash.HashCode;
 import com.google.common.hash.Hashing;
 import com.google.inject.Inject;
@@ -44,11 +44,11 @@ public class PartitionedFileSystemLayout
     @Override
     public List<Location> searchPaths(Location rootLocation)
     {
-        ImmutableList.Builder<Location> builder = ImmutableList.builderWithExpectedSize(partitions);
+        ImmutableSet.Builder<Location> builder = ImmutableSet.builderWithExpectedSize(partitions);
         for (int i = 0; i < partitions; i++) {
             builder.add(rootLocation.appendPath(partition(i)));
         }
-        return builder.build();
+        return builder.build().asList();
     }
 
     private String partition(FileSystemSpooledSegmentHandle handle)
