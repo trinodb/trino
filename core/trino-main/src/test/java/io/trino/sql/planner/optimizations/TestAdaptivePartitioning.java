@@ -43,12 +43,16 @@ import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.operator.RetryPolicy.TASK;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.adaptivePlan;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.exchange;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.remoteSource;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
+import static io.trino.sql.planner.plan.JoinNode.DistributionType.REPLICATED;
+import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 
 public class TestAdaptivePartitioning
@@ -216,6 +220,65 @@ public class TestAdaptivePartitioning
                         new PlanFragmentId("10"), createRuntimeStats(ImmutableLongArray.of(ONE_MB, ONE_MB, ONE_MB), 500),
                         new PlanFragmentId("11"), createRuntimeStats(ImmutableLongArray.of(ONE_MB, ONE_MB, ONE_MB), 500),
                         new PlanFragmentId("12"), createRuntimeStats(ImmutableLongArray.of(ONE_MB, ONE_MB, ONE_MB), 500)),
+                matcher,
+                true);
+    }
+
+    @Test
+    public void testReplanWithInitialPlanReferencingGrandchildFragment()
+    {
+        // fragment 3 is broadcast, so it is reused as it is. The initial plan kept in fragment 4
+        // still reads fragment 3, which is now a grandchild of fragment 4, so the idempotence
+        // re-plan has to resolve fragment 3 below a child fragment.
+        // The subquery groups by more than the join key, so the join stays broadcast instead of
+        // reusing the aggregation's partitioning.
+        // already started: 2
+        // added fragments: 6
+        // modified fragments: 4 (with inputPartitionCount = 10), 5 (with partitionCount = 10)
+        //    0            4
+        //    |            |
+        //    1     =>     5
+        //   / \          / \
+        //  2*  3       [6]  3
+        //               |
+        //               2*
+        SubPlanMatcher matcher = SubPlanMatcher.builder()
+                .fragmentMatcher(fm -> fm
+                        .fragmentId(4)
+                        .inputPartitionCount(10)
+                        .planPattern(
+                                output(
+                                        anyTree(
+                                                adaptivePlan(
+                                                        anyTree(
+                                                                join(INNER, builder -> builder
+                                                                        .equiCriteria(ImmutableList.of(_ ->
+                                                                                new JoinNode.EquiJoinClause(
+                                                                                        new Symbol(BIGINT, "suppkey"),
+                                                                                        new Symbol(BIGINT, "nationkey"))))
+                                                                        .distributionType(REPLICATED)
+                                                                        .left(anyTree(remoteSource(ImmutableList.of(new PlanFragmentId("2")))))
+                                                                        .right(anyTree(remoteSource(ImmutableList.of(new PlanFragmentId("3"))))))),
+                                                        remoteSource(ImmutableList.of(new PlanFragmentId("5"))))))))
+                .children(sb -> sb.fragmentMatcher(fm -> fm.fragmentId(5).inputPartitionCount(10).outputPartitionCount(10))
+                        .children(
+                                sb1 -> sb1.fragmentMatcher(fm -> fm.fragmentId(6).outputPartitionCount(10).inputPartitionCount(1))
+                                        .children(sb2 -> sb2.fragmentMatcher(fm -> fm.fragmentId(2).outputPartitionCount(1))),
+                                sb1 -> sb1.fragmentMatcher(fm -> fm.fragmentId(3))))
+                .build();
+
+        assertAdaptivePlan(
+                """
+                SELECT n.regionkey, count(*)
+                FROM (SELECT suppkey, partkey, count(*) FROM lineitem GROUP BY suppkey, partkey) t
+                JOIN nation n ON t.suppkey = n.nationkey
+                GROUP BY n.regionkey
+                """,
+                Session.builder(getSession())
+                        .setSystemProperty(JOIN_DISTRIBUTION_TYPE, OptimizerConfig.JoinDistributionType.BROADCAST.name())
+                        .build(),
+                ImmutableMap.of(
+                        new PlanFragmentId("2"), createRuntimeStats(ImmutableLongArray.of(ONE_MB, ONE_MB * 2, ONE_MB), 10000)),
                 matcher,
                 true);
     }

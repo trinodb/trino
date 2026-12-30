@@ -140,7 +140,7 @@ public class AdaptivePlanner
         // rewrite remote source nodes to exchange nodes, except for fragments which are finisher or whose stats are
         // estimated by progress.
         ReplaceRemoteSourcesWithExchanges rewriter = new ReplaceRemoteSourcesWithExchanges(runtimeInfoProvider);
-        PlanNode currentAdaptivePlan = rewriteWith(rewriter, root.getFragment().getRoot(), root.getChildren());
+        PlanNode currentAdaptivePlan = rewriteWith(rewriter, root.getFragment().getRoot());
 
         if (debugEnabled) {
             log.info("Current adaptive plan for %s: %s", session.getQueryId(), planToString(currentAdaptivePlan));
@@ -361,7 +361,7 @@ public class AdaptivePlanner
     }
 
     private static class ReplaceRemoteSourcesWithExchanges
-            extends SimplePlanRewriter<List<SubPlan>>
+            extends SimplePlanRewriter<Void>
     {
         private final RuntimeInfoProvider runtimeInfoProvider;
 
@@ -371,17 +371,17 @@ public class AdaptivePlanner
         }
 
         @Override
-        public PlanNode visitAdaptivePlanNode(AdaptivePlanNode node, RewriteContext<List<SubPlan>> context)
+        public PlanNode visitAdaptivePlanNode(AdaptivePlanNode node, RewriteContext<Void> context)
         {
             // It is possible that the initial plan also contains remote source nodes, therefore we need to
             // rewrite them as well.
-            PlanNode initialPlan = context.rewrite(node.getInitialPlan(), context.get());
-            PlanNode currentPlan = context.rewrite(node.getCurrentPlan(), context.get());
+            PlanNode initialPlan = context.rewrite(node.getInitialPlan());
+            PlanNode currentPlan = context.rewrite(node.getCurrentPlan());
             return new AdaptivePlanNode(node.getId(), initialPlan, SymbolsExtractor.extractOutputSymbols(initialPlan), currentPlan);
         }
 
         @Override
-        public PlanNode visitRemoteSource(RemoteSourceNode node, RewriteContext<List<SubPlan>> context)
+        public PlanNode visitRemoteSource(RemoteSourceNode node, RewriteContext<Void> context)
         {
             // We won't run optimizer rules on sub plans which are either finished or their stats are almost accurate
             // based are estimated by progress.
@@ -391,24 +391,20 @@ public class AdaptivePlanner
                 return node;
             }
 
-            List<SubPlan> sourceSubPlans = context.get().stream()
-                    .filter(subPlan -> node.getSourceFragmentIds().contains(subPlan.getFragment().getId()))
+            // The initial plan of an adaptive plan node can read fragments that are no longer direct children
+            // of its fragment, so source fragments are resolved from all fragments of the plan.
+            List<PlanFragment> sourceFragments = node.getSourceFragmentIds().stream()
+                    .map(runtimeInfoProvider::getPlanFragment)
                     .collect(toImmutableList());
 
-            ImmutableList.Builder<PlanNode> sourceNodesBuilder = ImmutableList.builder();
-            for (SubPlan sourceSubPlan : sourceSubPlans) {
-                PlanNode sourceNode = context.rewrite(sourceSubPlan.getFragment().getRoot(), sourceSubPlan.getChildren());
-                sourceNodesBuilder.add(sourceNode);
-            }
-
-            List<PlanNode> sourceNodes = sourceNodesBuilder.build();
+            List<PlanNode> sourceNodes = sourceFragments.stream()
+                    .map(sourceFragment -> context.rewrite(sourceFragment.getRoot()))
+                    .collect(toImmutableList());
 
             // Find the input symbols for the exchange node
-            List<PartitioningScheme> outputPartitioningSchemes = node.getSourceFragmentIds().stream()
-                    .map(runtimeInfoProvider::getPlanFragment)
+            List<PartitioningScheme> outputPartitioningSchemes = sourceFragments.stream()
                     .map(PlanFragment::getOutputPartitioningScheme)
                     .collect(toImmutableList());
-            verify(outputPartitioningSchemes.size() == sourceNodes.size(), "Output partitioning schemes size does not match source nodes size");
             List<List<Symbol>> inputs = outputPartitioningSchemes.stream()
                     .map(PartitioningScheme::getOutputLayout)
                     .collect(toImmutableList());
