@@ -1057,6 +1057,10 @@ public class TestStateCompiler
         assertThat(emptyLayout.rowSize()).isEqualTo(1);
 
         assertThat(StateCompiler.generateStateFactory(TestComplexState.class)).isNotInstanceOf(FlatStateFactory.class);
+        // a state that updates in a default method taking values stays per field, while one whose default
+        // method takes only another state, to combine, can be flat
+        assertThat(StateCompiler.generateStateFactory(VarianceState.class)).isNotInstanceOf(FlatStateFactory.class);
+        assertThat(StateCompiler.generateStateFactory(NullableLongState.class)).isInstanceOf(FlatStateFactory.class);
     }
 
     @Test

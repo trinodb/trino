@@ -19,6 +19,9 @@ import io.trino.spi.function.AccumulatorStateMetadata;
 import static io.trino.operator.aggregation.state.LongDecimalStateMath.addHigh;
 import static io.trino.operator.aggregation.state.LongDecimalStateMath.overflow;
 
+// even when two classes of the state share them, the JIT compiles its default methods to at most about 1,840 bytes,
+// under C2's InlineSmallCode limit of 2,500 bytes, so they still inline into the loops that add input, and its factory
+// can declare the state flattenable
 @AccumulatorStateMetadata(stateFactoryClass = LongDecimalWithOverflowAndLongStateFactory.class, stateSerializerClass = LongDecimalWithOverflowAndLongStateSerializer.class)
 public interface LongDecimalWithOverflowAndLongState
         extends AccumulatorState

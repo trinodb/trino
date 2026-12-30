@@ -75,6 +75,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -892,7 +893,7 @@ public final class StateCompiler
         AccumulatorStateFactory<T> factory = generateStateFactory(clazz, singleStateClass, groupedStateClass);
 
         List<StateField> fields = enumerateFields(clazz, fieldTypes);
-        if (!fields.stream().allMatch(StateCompiler::isFlatField)) {
+        if (!fields.stream().allMatch(StateCompiler::isFlatField) || updatesInDefaultMethod(clazz)) {
             return factory;
         }
         return flatStateFactories(clazz).apply(factory);
@@ -944,14 +945,31 @@ public final class StateCompiler
     }
 
     /**
+     * Returns whether a state interface has a default method that takes values, such as the update of a variance.
+     * Every class of the state shares that method, and once two classes reach it, the JIT compiles it on its own,
+     * which can leave it too big to inline into the loop that adds input. Fused, the view of the row then escapes,
+     * and every position allocates one. Flat state makes such a refusal more likely, because the flat class compiles
+     * larger and each placement in a fused loop has its own view class, so such a state is kept per field. The update
+     * can still be refused with per-field state, as it could before flat state. A default method that takes only
+     * another state, such as {@code set} or {@code merge}, serves the combine function, not the input.
+     */
+    private static boolean updatesInDefaultMethod(Class<? extends AccumulatorState> stateInterface)
+    {
+        return Arrays.stream(stateInterface.getMethods())
+                .filter(Method::isDefault)
+                .anyMatch(method -> Arrays.stream(method.getParameterTypes()).anyMatch(type -> !AccumulatorState.class.isAssignableFrom(type)));
+    }
+
+    /**
      * The flat fields of a state interface, the constructor of its flat class, and the generator of
      * its views, shared by every factory of the interface.
      */
     private record FlatStateDefinition(List<FlatStateField> fields, Supplier<MethodHandle> constructor, Function<StatePlacement, MethodHandle> viewConstructor)
     {
-        // Every aggregation over a state interface shares one flat class, so the interface's default
-        // methods see a single implementation. The flat fields depend only on the interface, and a
-        // ClassValue, unlike a static map, does not pin the class loader of a plugin's interface.
+        // Every aggregation over a state interface shares one flat class, so aggregations do not
+        // multiply the classes the interface's default methods see. The flat fields depend only on
+        // the interface, and a ClassValue, unlike a static map, does not pin the class loader of a
+        // plugin's interface.
         private static final ClassValue<FlatStateDefinition> BY_STATE_INTERFACE = new ClassValue<>()
         {
             @Override
