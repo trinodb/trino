@@ -622,9 +622,10 @@ public final class VariantBlock
             else {
                 retainedSizeInBytes += values.getRetainedSizeInBytes();
             }
+            retainedSizeInBytes += metadataCache.getRetainedSizeInBytes();
             this.retainedSizeInBytes = retainedSizeInBytes;
         }
-        return retainedSizeInBytes + metadataCache.getRetainedSizeInBytes() + withoutOffsetRetainedSizeInBytes() + unshreddedRetainedSizeInBytes();
+        return retainedSizeInBytes + withoutOffsetRetainedSizeInBytes() + unshreddedRetainedSizeInBytes();
     }
 
     /// Returns the size of the block without an offset, without the columns it shares with this block. This can be slightly too
