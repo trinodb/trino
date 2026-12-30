@@ -14,7 +14,9 @@
 package io.trino.server.protocol.spooling;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.json.JsonCodec;
+import io.airlift.slice.Slice;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -32,6 +34,7 @@ import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.airlift.json.JsonCodec.listJsonCodec;
 import static io.airlift.json.JsonCodec.mapJsonCodec;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 
@@ -47,6 +50,7 @@ public class SpooledMetadataBlockSerde
 {
     private static final JsonCodec<Map<String, List<String>>> HEADERS_CODEC = mapJsonCodec(String.class, listJsonCodec(String.class));
     private static final JsonCodec<DataAttributes> ATTRIBUTES_CODEC = jsonCodec(DataAttributes.class);
+    private static final Slice EMPTY_JSON_OBJECT = utf8Slice("{}");
 
     public static final RowType SPOOLING_METADATA_TYPE = RowType.from(List.of(
             new RowType.Field(Optional.empty(), VARCHAR),
@@ -68,7 +72,7 @@ public class SpooledMetadataBlockSerde
 
         for (SpooledMetadataBlock block : blocks) {
             rowBlockBuilder.buildEntry(rowEntryBuilder -> {
-                VARCHAR.writeSlice(rowEntryBuilder.get(0), utf8Slice(ATTRIBUTES_CODEC.toJson(block.attributes())));
+                VARCHAR.writeSlice(rowEntryBuilder.get(0), wrappedBuffer(ATTRIBUTES_CODEC.toJsonBytes(block.attributes())));
                 switch (block) {
                     case SpooledMetadataBlock.Inlined inlined -> {
                         VARBINARY.writeSlice(rowEntryBuilder.get(1), inlined.data());
@@ -78,14 +82,14 @@ public class SpooledMetadataBlockSerde
                     }
                     case SpooledMetadataBlock.Spooled spooled -> {
                         rowEntryBuilder.get(1).appendNull();
-                        VARCHAR.writeSlice(rowEntryBuilder.get(2), utf8Slice(spooled.identifier().toStringUtf8()));
+                        VARCHAR.writeSlice(rowEntryBuilder.get(2), spooled.identifier());
                         if (spooled.directUri().isPresent()) {
                             VARCHAR.writeSlice(rowEntryBuilder.get(3), utf8Slice(spooled.directUri().orElseThrow().toString()));
                         }
                         else {
                             rowEntryBuilder.get(3).appendNull();
                         }
-                        VARCHAR.writeSlice(rowEntryBuilder.get(4), utf8Slice(HEADERS_CODEC.toJson(spooled.headers())));
+                        VARCHAR.writeSlice(rowEntryBuilder.get(4), spooled.headers().isEmpty() ? EMPTY_JSON_OBJECT : wrappedBuffer(HEADERS_CODEC.toJsonBytes(spooled.headers())));
                     }
                 }
             });
@@ -103,14 +107,15 @@ public class SpooledMetadataBlockSerde
         for (int position = 0; position < page.getPositionCount(); position++) {
             SqlRow row = SPOOLING_METADATA_TYPE.getObject(block, position);
             int rawIndex = row.getRawIndex();
-            DataAttributes dataAttributes = ATTRIBUTES_CODEC.fromJson(VARCHAR.getSlice(row.getRawFieldBlock(0), rawIndex).getInput());
+            DataAttributes dataAttributes = ATTRIBUTES_CODEC.fromJson(VARCHAR.getSlice(row.getRawFieldBlock(0), rawIndex));
 
             if (row.getRawFieldBlock(1).isNull(rawIndex)) {
+                Slice headersSlice = VARCHAR.getSlice(row.getRawFieldBlock(4), rawIndex);
                 spooledMetadataBuilder.add(new SpooledMetadataBlock.Spooled(
                         dataAttributes,
                         VARCHAR.getSlice(row.getRawFieldBlock(2), rawIndex),
                         extractDirectUri(row),
-                        HEADERS_CODEC.fromJson(VARCHAR.getSlice(row.getRawFieldBlock(4), rawIndex).getInput())));
+                        headersSlice.equals(EMPTY_JSON_OBJECT) ? ImmutableMap.of() : HEADERS_CODEC.fromJson(headersSlice)));
                 continue;
             }
 
