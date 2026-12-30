@@ -60,6 +60,24 @@ class TestPartitionedFileSystemLayout
     }
 
     @Test
+    public void testSearchPathsAreDeduplicated()
+    {
+        FileSystemLayout layout = new PartitionedFileSystemLayout(new PartitionedLayoutConfig().setPartitions(11));
+        // partitions 1 and 10 both pad to 100-spooled
+        assertThat(layout.searchPaths(ROOT_LOCATION)).containsExactlyInAnyOrder(
+                ROOT_LOCATION.appendPath("000-spooled"),
+                ROOT_LOCATION.appendPath("100-spooled"),
+                ROOT_LOCATION.appendPath("200-spooled"),
+                ROOT_LOCATION.appendPath("300-spooled"),
+                ROOT_LOCATION.appendPath("400-spooled"),
+                ROOT_LOCATION.appendPath("500-spooled"),
+                ROOT_LOCATION.appendPath("600-spooled"),
+                ROOT_LOCATION.appendPath("700-spooled"),
+                ROOT_LOCATION.appendPath("800-spooled"),
+                ROOT_LOCATION.appendPath("900-spooled"));
+    }
+
+    @Test
     public void testExpirationForNonSegment()
     {
         Location fileLocation = ROOT_LOCATION.appendPath("not_a_segment.json");
