@@ -134,6 +134,24 @@ public class TestIntervalYearMonth
     }
 
     @Test
+    public void testLiteralRange()
+    {
+        assertThat(assertions.expression("INTERVAL '-178956970-8' YEAR TO MONTH"))
+                .isEqualTo(new SqlIntervalYearMonth(Integer.MIN_VALUE));
+        assertThat(assertions.expression("INTERVAL -'178956970-7' YEAR TO MONTH"))
+                .isEqualTo(new SqlIntervalYearMonth(-Integer.MAX_VALUE));
+        assertThat(assertions.expression("INTERVAL -'-178956970-7' YEAR TO MONTH"))
+                .isEqualTo(new SqlIntervalYearMonth(Integer.MAX_VALUE));
+
+        assertTrinoExceptionThrownBy(assertions.expression("INTERVAL -'-178956970-8' YEAR TO MONTH")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("line 1:12: Value out of range for an interval: 2147483648");
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(INTERVAL -'-178956970-8' YEAR TO MONTH AS varchar)")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("line 1:17: Value out of range for an interval: 2147483648");
+    }
+
+    @Test
     public void testSumRange()
     {
         assertThat(assertions.query("SELECT sum(x) FROM (VALUES INTERVAL '2147483646' MONTH, INTERVAL '1' MONTH) t(x)"))
