@@ -119,6 +119,8 @@ public class TestHashAggregationOperatorFlatState
     private static final int ORACLE_ITERATIONS = 40;
     // their states are InOut, so hash aggregation never fuses their updates
     private static final Set<String> IN_OUT_AGGREGATIONS = ImmutableSet.of("min", "max", "min_by", "max_by", "arbitrary");
+    // their input functions call a state accessor on a branch only some values take, so hash aggregation never fuses them
+    private static final Set<String> CONDITIONALLY_UPDATED_AGGREGATIONS = ImmutableSet.of("count_if", "bool_and", "bool_or");
     // the value columns of the flat state oracle, after the group keys and before the two mask columns
     private static final int ORACLE_BIGINT = 0;
     private static final int ORACLE_DOUBLE = 1;
@@ -149,9 +151,9 @@ public class TestHashAggregationOperatorFlatState
         scheduledExecutor.shutdownNow();
     }
 
-    // every flat aggregation of the oracle's pool fuses exactly when its states are not InOut, including
-    // those of two arguments (approx_distinct) and of a long decimal (avg), and their loops compile and run,
-    // so no kind silently falls back to updates of its own
+    // every flat aggregation of the oracle's pool fuses exactly when its states are neither InOut nor conditionally
+    // updated, including those of two arguments (approx_distinct) and of a long decimal (avg), and their loops
+    // compile and run, so no kind silently falls back to updates of its own
     @Test
     public void testFusedAggregationUpdateCoversOraclePool()
             throws Exception
@@ -575,10 +577,10 @@ public class TestHashAggregationOperatorFlatState
             return kind == OracleAggregationKind.PLAIN;
         }
 
-        // hash aggregation fuses the updates of flat states, unless they are InOut
+        // hash aggregation fuses the updates of flat states, unless they are InOut or conditionally updated
         boolean fuses()
         {
-            return flat && !IN_OUT_AGGREGATIONS.contains(name);
+            return flat && !IN_OUT_AGGREGATIONS.contains(name) && !CONDITIONALLY_UPDATED_AGGREGATIONS.contains(name);
         }
 
         // without a mask, an aggregation is fused even on its own if its states have several fields

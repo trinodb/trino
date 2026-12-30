@@ -1682,12 +1682,15 @@ public class TestHashAggregationOperator
                 COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.of(7)),
                 fusedAggregation("count", BIGINT, 1),
                 fusedAggregation("count", DOUBLE, 2),
+                // count_if and bool_or call a state accessor only for some values, so they are not fused
                 fusedAggregation("count_if", BOOLEAN, 3),
+                fusedAggregation("bool_or", BOOLEAN, 3),
                 // its filter skips positions, so it always adds its own input, while the members of its batch that select every position are fused
                 LONG_SUM.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.of(5)),
                 fusedAggregation("sum", DOUBLE, 2),
-                fusedAggregation("bool_or", BOOLEAN, 3),
                 fusedAggregation("bitwise_and_agg", BIGINT, 1),
+                fusedAggregation("count", BOOLEAN, 3),
+                fusedAggregation("bitwise_or_agg", BIGINT, 1),
                 // checksum takes nulls, so on the first page it is the only member of its batch that selects every position, and the whole batch adds its own inputs
                 fusedAggregation("checksum", BIGINT, 1),
                 // avg keeps a count and a sum and follows a one-state member, so its second state's owner sits past its member index
@@ -1715,7 +1718,7 @@ public class TestHashAggregationOperator
                 fusedAggregationPage(2_000, cachedGroupCount, 2, true, false),
                 fusedAggregationPage(groupCount, groupCount, 3, true, true),
                 fusedAggregationPage(1_000, groupCount, 4, true, true));
-        List<Type> outputTypes = ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, DOUBLE, BOOLEAN, BIGINT, VARBINARY, REAL, REAL, REAL, REAL, REAL, BIGINT, DOUBLE, VARCHAR);
+        List<Type> outputTypes = ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT, BIGINT, BOOLEAN, BIGINT, DOUBLE, BIGINT, BIGINT, BIGINT, VARBINARY, REAL, REAL, REAL, REAL, REAL, BIGINT, DOUBLE, VARCHAR);
         MaterializedResult expected = toMaterializedResult(outputTypes, toPages(operatorFactory, createDriverContext(Integer.MAX_VALUE, false), input, true, false));
 
         DriverContext driverContext = createDriverContext(Integer.MAX_VALUE, true, true);
@@ -1723,11 +1726,12 @@ public class TestHashAggregationOperator
         try (Operator operator = operatorFactory.createOperator(driverContext)) {
             operator.addInput(input.getFirst());
             InMemoryHashAggregationBuilder aggregationBuilder = (InMemoryHashAggregationBuilder) ((HashAggregationOperator) operator).getAggregationBuilder();
-            // eight members fill a batch, the node budget ends the next, and min and max, whose states are InOut, are not fused
+            // eight members fill a batch, the node budget ends the next, and count_if and bool_or, which are conditionally
+            // updated, and min and max, whose states are InOut, are not fused
             assertThat(aggregationBuilder.getFusedBatches()).isEqualTo(ImmutableList.of(
-                    ImmutableList.of(0, 1, 2, 3, 4, 5, 6, 7),
-                    ImmutableList.of(8, 9, 10, 11, 12),
-                    ImmutableList.of(13)));
+                    ImmutableList.of(0, 1, 2, 5, 6, 7, 8, 9),
+                    ImmutableList.of(10, 11, 12, 13, 14),
+                    ImmutableList.of(15)));
             output.addAll(toPagesPartial(operator, input.subList(1, input.size()).iterator()));
             // only the pages added while the rows fit in cache are fused, and of those not the masked-out
             // one, on which no member selects every position, so no batch runs a loop
