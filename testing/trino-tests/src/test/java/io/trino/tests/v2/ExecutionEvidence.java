@@ -15,8 +15,10 @@ package io.trino.tests.v2;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import io.trino.execution.buffer.BufferState;
 import io.trino.tests.v2.ExecutionRoute.OperatorStep;
 import io.trino.tests.v2.ExecutionRoute.PipelineRoute;
+import io.trino.tests.v2.ExecutionRoute.TaskEnd;
 import io.trino.tests.v2.ExecutionRoute.TaskRoute;
 import io.trino.tests.v2.ExecutionRouteInventory.OperatorRoute;
 import io.trino.tests.v2.ExecutionRouteInventory.V2Implementation;
@@ -42,6 +44,8 @@ import static java.util.Objects.requireNonNull;
  */
 public final class ExecutionEvidence
 {
+    // The stage whose task delivers the query output
+    static final int ROOT_STAGE = 0;
     private static final Set<V2Implementation> RUNS_ON_V2 = ImmutableSet.of(SHARED_INTERNALS, NATIVE);
     private static final Pattern ANY_REASON = Pattern.compile(".+");
     // The names V2 sources report. A V2 driver binds its source first.
@@ -289,8 +293,9 @@ public final class ExecutionEvidence
      * Violations of an exact route, checked beside an expectation: the tasks of each listed stage
      * fall back for a reason that matches the listed one, and every other task runs on V2, with every driver
      * entered and native operators published. The inventory is not consulted, so a stock
-     * task counts wherever it falls back. Every task must have been planned and finished, so this
-     * suits only a statement that completes.
+     * task counts wherever it falls back. Every task must have been planned and finished, except a task
+     * outside the root stage canceled with nothing left to run (see {@link #workDone}), so this suits
+     * only a statement that completes.
      */
     public static List<String> routeViolations(ExecutionRoute route, Map<Integer, Pattern> fallbacks)
     {
@@ -301,7 +306,7 @@ public final class ExecutionEvidence
                 violations.add("%s: never planned (%s)".formatted(where, task.state()));
                 continue;
             }
-            if (task.state() != FINISHED) {
+            if (task.state() != FINISHED && !(task.state() == CANCELED && task.stage() != ROOT_STAGE && workDone(task))) {
                 violations.add("%s: ended %s".formatted(where, task.state()));
             }
             String found = "engine %s, fallback %s".formatted(
@@ -333,6 +338,20 @@ public final class ExecutionEvidence
                 .filter(stage -> route.tasks().stream().noneMatch(task -> task.stage() == stage))
                 .forEach(stage -> violations.add("stage %s: no task to fall back".formatted(stage)));
         return ImmutableList.copyOf(violations);
+    }
+
+    /**
+     * Whether a canceled task had nothing left to run when it settled: it ran at least one pipeline,
+     * no driver was queued or running, and its output buffer reports FINISHED. Canceling a task
+     * destroys its buffer, which also finishes it, so this does not show that the task finished its
+     * work; comparing the rows with stock does. The coordinator can cancel an upstream task the query
+     * no longer needs before the task's final status arrives.
+     */
+    public static boolean workDone(TaskRoute task)
+    {
+        return !task.pipelines().isEmpty()
+                && task.pipelines().stream().allMatch(pipeline -> pipeline.queuedDrivers() == 0 && pipeline.runningDrivers() == 0)
+                && task.end().map(TaskEnd::bufferState).equals(Optional.of(BufferState.FINISHED));
     }
 
     private static void checkStock(TaskRoute task, Optional<Pattern> fallback, List<String> violations)
