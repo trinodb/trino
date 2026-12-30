@@ -54,12 +54,26 @@ public class TestRelationType
     {
         // GREEK SMALL LETTER FINAL SIGMA is a canary for the difference between
         // String.equalsIgnoreCase and String.toLowerCase based comparisons
-        Field column = qualifiedField("t", "colς");
-        RelationType relationType = new RelationType(column);
+        Field sigmaColumn = qualifiedField("t", "colς");
+        // Turkish I/i variants (dotless i and dotted I)
+        Field dotlessIColumn = qualifiedField("t", "DOTLESS_I");
+        Field dottedIColumn = qualifiedField("t", "dotted_\u0130");
+        // Supplementary (non-BMP) Deseret letter U+10400 (𐐀) / U+10428 (𐐨)
+        Field supplementaryUpper = qualifiedField("t", "\uD801\uDC00x");
+        Field supplementaryLower = qualifiedField("t", "\uD801\uDC28y");
+        RelationType relationType = new RelationType(sigmaColumn, dotlessIColumn, dottedIColumn, supplementaryUpper, supplementaryLower);
 
-        assertThat(relationType.resolveFields(QualifiedName.of("colς"))).containsExactly(column);
-        assertThat(relationType.resolveFields(QualifiedName.of("colσ"))).containsExactly(column);
-        assertThat(relationType.resolveFields(QualifiedName.of("colΣ"))).containsExactly(column);
+        assertThat(relationType.resolveFields(QualifiedName.of("colς"))).containsExactly(sigmaColumn);
+        assertThat(relationType.resolveFields(QualifiedName.of("colσ"))).containsExactly(sigmaColumn);
+        assertThat(relationType.resolveFields(QualifiedName.of("colΣ"))).containsExactly(sigmaColumn);
+
+        assertThat(relationType.resolveFields(QualifiedName.of("dotless_\u0131"))).containsExactly(dotlessIColumn);
+        assertThat(relationType.resolveFields(QualifiedName.of("DOTTED_i"))).containsExactly(dottedIColumn);
+
+        assertThat(relationType.resolveFields(QualifiedName.of("\uD801\uDC00x"))).containsExactly(supplementaryUpper);
+        assertThat(relationType.resolveFields(QualifiedName.of("\uD801\uDC28x"))).containsExactly(supplementaryUpper);
+        assertThat(relationType.resolveFields(QualifiedName.of("\uD801\uDC00y"))).containsExactly(supplementaryLower);
+        assertThat(relationType.resolveFields(QualifiedName.of("\uD801\uDC28y"))).containsExactly(supplementaryLower);
     }
 
     @Test

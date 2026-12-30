@@ -65,7 +65,7 @@ public class RelationType
 
         this.fieldsByName = allFields.stream()
                 .filter(field -> field.getName().isPresent())
-                .collect(toImmutableListMultimap(field -> canonicalize(field.getName().get()), identity()));
+                .collect(toImmutableListMultimap(field -> Field.canonicalize(field.getName().get()), identity()));
     }
 
     /**
@@ -139,24 +139,9 @@ public class RelationType
     {
         // The index lookup only narrows the candidate set; Field.canResolve remains the authority
         // on whether a field matches, so resolution semantics are unchanged.
-        return fieldsByName.get(canonicalize(name.getSuffix())).stream()
+        return fieldsByName.get(Field.canonicalize(name.getSuffix())).stream()
                 .filter(input -> input.canResolve(name))
                 .collect(toImmutableList());
-    }
-
-    /**
-     * Maps an identifier to the canonical form of its {@link String#equalsIgnoreCase} equivalence class,
-     * so that index lookups agree with the case-insensitive comparison in {@link Field#canResolve}.
-     * {@code String.toLowerCase} would be incorrect here: it uses different character mappings
-     * (e.g. GREEK SMALL LETTER FINAL SIGMA) and can change the string length.
-     */
-    private static String canonicalize(String identifier)
-    {
-        char[] chars = identifier.toCharArray();
-        for (int i = 0; i < chars.length; i++) {
-            chars[i] = Character.toLowerCase(Character.toUpperCase(chars[i]));
-        }
-        return new String(chars);
     }
 
     public boolean canResolve(QualifiedName name)
