@@ -119,6 +119,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.UnaryOperator;
+import java.util.stream.LongStream;
 
 import static com.google.common.io.MoreFiles.listFiles;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
@@ -158,6 +159,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -1530,6 +1532,74 @@ final class TestV2HashAggregationSpill
     }
 
     @Test
+    void testTableFinishesInMemoryWithoutItsSlots()
+            throws Exception
+    {
+        // The table takes 6 MiB. With room for output that is more than the share of half the budget, but 3 MiB of it are slots that
+        // the output does not need.
+        List<Long> keys = LongStream.range(0, 190_000).map(value -> value * 1_000_003).boxed().toList();
+        SpillSpaceTracker spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
+        MaintenanceHeadroom headroom = new MaintenanceHeadroom(DataSize.of(16, MEGABYTE).toBytes());
+        TaskContext task = createV2Task("finish_without_slots", DataSize.of(12, MEGABYTE), headroom, spillSpace);
+        OperatorFactory factory = HashAggregationOperator.createOperatorFactory(
+                0,
+                PLAN_NODE_ID,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableSet.of(),
+                OptionalInt.empty(),
+                SINGLE,
+                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty())),
+                100,
+                DataSize.of(16, MEGABYTE),
+                HASH_STRATEGY_COMPILER,
+                createStorage(LZ4, false),
+                Optional.empty(),
+                false);
+
+        DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
+        AtomicLong checkpointBytes = new AtomicLong();
+        DriverControl control = new DriverControl()
+        {
+            @Override
+            public void checkpoint()
+            {
+                checkpointBytes.accumulateAndGet(driver.getMemoryUsage(), Math::max);
+            }
+
+            @Override
+            public void await(ListenableFuture<?> future, BlockedReason reason)
+            {
+                syncControl().await(future, reason);
+            }
+
+            @Override
+            public void observe(ListenableFuture<?> future)
+            {
+                syncControl().observe(future);
+            }
+        };
+        ExecutionContext context = executionContext(driver, 0, PLAN_NODE_ID, HashAggregationOperator.class.getSimpleName(), control);
+        List<Page> pages = new ArrayList<>();
+        OperatorOutput output = batch -> pages.add(TestingBatches.copy(batch));
+        try (Operator operator = factory.createOperator(context)) {
+            for (Page page : bigintPages(keys)) {
+                assertThat(operator.process(fromPage(page), output)).isTrue();
+            }
+            assertThat(driver.getMemoryUsage()).isGreaterThan(DataSize.of(6, MEGABYTE).toBytes());
+            checkpointBytes.set(0);
+            operator.finish(output);
+        }
+        V2DriverHarness.closeLeaseAfterRelease(context);
+
+        assertGroupsCountedOnce(pages, keys);
+        assertThat(context.stats().toOperatorStats().getMetrics().getMetrics()).doesNotContainKey("Spill runs written");
+        // The driver can yield before it builds the first page, and the memory of the slots is free by then
+        assertThat(checkpointBytes.get()).isPositive().isLessThan(DataSize.of(6, MEGABYTE).toBytes());
+        assertNoLeaks(spillSpace, headroom, task.getQueryContext().getMemoryPool());
+    }
+
+    @Test
     void testDynamicBudgetShrinkEvacuatesAndResumesOnDriver()
             throws Exception
     {
@@ -2083,7 +2153,8 @@ final class TestV2HashAggregationSpill
                         () -> {}),
                 ImmutableList.of(BIGINT),
                 ImmutableList.of(0),
-                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty())),
+                // enough states that the output of a table does not fit in the share of its driver
+                nCopies(3, COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty())),
                 0,
                 driverInputs,
                 spillSpace -> assertThat(spillSpace.getCurrentBytes()).isZero());
@@ -2108,7 +2179,11 @@ final class TestV2HashAggregationSpill
         Map<Long, Long> counts = new HashMap<>();
         for (Page page : pages) {
             for (int position = 0; position < page.getPositionCount(); position++) {
-                counts.merge(BIGINT.getLong(page.getBlock(0), position), BIGINT.getLong(page.getBlock(1), position), Long::sum);
+                long count = BIGINT.getLong(page.getBlock(1), position);
+                for (int channel = 2; channel < page.getChannelCount(); channel++) {
+                    assertThat(BIGINT.getLong(page.getBlock(channel), position)).isEqualTo(count);
+                }
+                counts.merge(BIGINT.getLong(page.getBlock(0), position), count, Long::sum);
             }
         }
         assertThat(counts).hasSize(keys.size());

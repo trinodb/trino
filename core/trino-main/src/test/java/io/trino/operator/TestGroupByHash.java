@@ -489,8 +489,10 @@ public class TestGroupByHash
 
         long sizeBeforeOutput = groupByHash.getEstimatedSize();
         int capacityBeforeOutput = groupByHash.getCapacity();
+        long inputOnlySize = groupByHash.getInputOnlySizeInBytes();
+        assertThat(inputOnlySize).isPositive();
         groupByHash.startReleasingOutput();
-        assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeBeforeOutput);
+        assertThat(groupByHash.getEstimatedSize()).isEqualTo(sizeBeforeOutput - inputOnlySize);
         assertThat(groupByHash.getCapacity()).isEqualTo(capacityBeforeOutput);
         assertThatThrownBy(() -> groupByHash.addPage(new Page(keys)))
                 .isInstanceOf(IllegalStateException.class)
@@ -1181,11 +1183,13 @@ public class TestGroupByHash
         assertThat(groupByHash.getGroupCount()).isEqualTo(valuesBlock.getPositionCount());
 
         long memoryUsageAfterInput = groupByHash.getEstimatedSize();
+        long inputOnlySize = groupByHash.getInputOnlySizeInBytes();
         groupByHash.startReleasingOutput();
         // memory usage should have decreased from dropping the hash table
         long memoryUsageAfterReleasingOutput = groupByHash.getEstimatedSize();
         // single immediate release of memory for the directory
         assertThat(memoryUsageAfterReleasingOutput).isLessThan(memoryUsageAfterInput);
+        assertThat(memoryUsageAfterReleasingOutput).isEqualTo(memoryUsageAfterInput - inputOnlySize);
 
         // no more inputs accepted after switching to releasing output
         assertThatThrownBy(() -> groupByHash.addPage(new Page(valuesBlock)).process())

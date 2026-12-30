@@ -607,6 +607,14 @@ public class InMemoryHashAggregationBuilder
         return sizeInMemory;
     }
 
+    /**
+     * The most of {@link #getSizeInMemory()} that is still held once the output has started.
+     */
+    public long getOutputSizeInMemory()
+    {
+        return getSizeInMemory() - groupByHash.getInputOnlySizeInBytes();
+    }
+
     private void updateIsFull(long sizeInMemory)
     {
         if (!partial || maxPartialMemory.isEmpty()) {

@@ -876,13 +876,13 @@ public final class HashAggregationOperator
         if (builderSpillOutputSet || context.spillRuntime().isPaused()) {
             return true;
         }
-        long builderBytes = builder.getSizeInMemory();
+        // The slots of the table are freed before the first output page
+        long builderBytes = builder.getOutputSizeInMemory();
         // Bound output-page headroom by table size. When the table plus bounded output fits
         // within a single-run reader budget (1.5 MiB plus its page serde's buffers), drain in memory even above finalPhaseBudgetShare():
         // spilling would hold reader buffers, a decoded page, a re-agg builder and output,
         // which is no smaller than draining directly.
-        long outputReserve = Math.min(2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES, Math.max(MIN_WRITER_BUFFER_BYTES, builderBytes));
-        long required = saturatedAdd(builderBytes, outputReserve);
+        long required = saturatedAdd(builderBytes, outputReserveBytes(builderBytes));
         if (required <= SINGLE_READER_OVERHEAD_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES)) {
             return false;
         }
@@ -890,6 +890,11 @@ public final class HashAggregationOperator
             return true;
         }
         return !state.tryReserve(required);
+    }
+
+    private static long outputReserveBytes(long builderBytes)
+    {
+        return Math.min(2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES, Math.max(MIN_WRITER_BUFFER_BYTES, builderBytes));
     }
 
     private long spillCurrentBuilder(boolean reclaim)
@@ -1769,6 +1774,11 @@ public final class HashAggregationOperator
         aggregationInputRowsProcessed = 0;
         try {
             outputPages = builder.buildResultWithSizedBigintTail().iterator();
+            if (canSpill) {
+                // Other operators can have the memory of the slots before the first page is built
+                long outputBytes = builder.getSizeInMemory();
+                state.set(Math.min(state.bytes(), saturatedAdd(outputBytes, outputReserveBytes(outputBytes))));
+            }
             if (!budgetTriggered && !(partial && budgetSpillMode)) {
                 context.waitForMemory();
             }

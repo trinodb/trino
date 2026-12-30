@@ -144,6 +144,12 @@ public class LongGroupByHash
     }
 
     @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return table.getInputOnlySizeInBytes() + getDictionaryLookBackSizeInBytes() + preallocatedMemoryInBytes;
+    }
+
+    @Override
     public long getMaxGrowthSizeInBytes(int newGroups)
     {
         return switch (table) {

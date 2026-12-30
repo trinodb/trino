@@ -41,6 +41,11 @@ abstract sealed class GroupKeyTable
     public abstract long getRetainedSizeInBytes();
 
     /**
+     * The part of {@link #getRetainedSizeInBytes()} that {@link #releaseSlots()} drops.
+     */
+    public abstract long getInputOnlySizeInBytes();
+
+    /**
      * Returns the key of the group, or zero for the null group.
      */
     public abstract long getKey(int groupId);

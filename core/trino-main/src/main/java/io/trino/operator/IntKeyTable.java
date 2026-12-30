@@ -68,7 +68,13 @@ final class IntKeyTable
     @Override
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + sizeOf(slots) + sizeOf(keysByGroupId) + sizeOf(convertedValues);
+        return INSTANCE_SIZE + sizeOf(keysByGroupId) + getInputOnlySizeInBytes();
+    }
+
+    @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return sizeOf(slots) + sizeOf(convertedValues);
     }
 
     /**

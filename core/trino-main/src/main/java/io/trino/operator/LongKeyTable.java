@@ -67,7 +67,13 @@ final class LongKeyTable
     @Override
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + sizeOf(keys) + sizeOf(groupIdsPlusOne) + sizeOf(keysByGroupId);
+        return INSTANCE_SIZE + sizeOf(keysByGroupId) + getInputOnlySizeInBytes();
+    }
+
+    @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return sizeOf(keys) + sizeOf(groupIdsPlusOne);
     }
 
     /**

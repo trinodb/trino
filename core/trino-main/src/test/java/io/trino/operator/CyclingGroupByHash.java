@@ -55,6 +55,12 @@ public class CyclingGroupByHash
     }
 
     @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return 0;
+    }
+
+    @Override
     public int getGroupCount()
     {
         return maxGroupId + 1;
