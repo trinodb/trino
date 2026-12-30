@@ -13,6 +13,7 @@
  */
 package io.trino.client;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Joiner;
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
@@ -456,13 +457,15 @@ class StatementClientV1
             @Override
             public void onResponse(Call call, Response response)
             {
-                failedHeartbeats.set(0);
-                if (response.code() == HTTP_OK) {
-                    // Heartbeat acknowledged, move even further
-                    nextHeartbeat.set(System.nanoTime() + heartbeatInterval);
-                }
-                if (response.code() == HTTP_NOT_FOUND || response.code() == HTTP_BAD_METHOD) {
-                    nextHeartbeat.set(Long.MAX_VALUE); // No server-side support for heartbeats
+                try (response) {
+                    failedHeartbeats.set(0);
+                    if (response.code() == HTTP_OK) {
+                        // Heartbeat acknowledged, schedule next heartbeat
+                        nextHeartbeat.set(System.nanoTime() + heartbeatInterval);
+                    }
+                    if (response.code() == HTTP_NOT_FOUND || response.code() == HTTP_BAD_METHOD) {
+                        nextHeartbeat.set(Long.MAX_VALUE); // No server-side support for heartbeats
+                    }
                 }
             }
         });
@@ -712,7 +715,8 @@ class StatementClientV1
         FINISHED,
     }
 
-    private static class HeartbeatingResultRows
+    @VisibleForTesting
+    static class HeartbeatingResultRows
             implements ResultRows
     {
         private final ResultRows delegate;
