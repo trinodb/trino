@@ -69,8 +69,12 @@ import io.trino.spi.type.TypeOperators;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.TestingConnectorSession;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.GenericManifestFile;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
+import org.apache.iceberg.avro.AvroSchemaUtil;
+import org.apache.iceberg.types.Types.NestedField;
 import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.GroupColumnIO;
 import org.apache.parquet.io.MessageColumnIO;
@@ -127,6 +131,19 @@ public final class IcebergTestUtils
     public static final BlocksHashFactory BLOCKS_HASH_FACTORY = new FlatHashStrategyCompiler(new TypeOperators(), new NullSafeHashCompiler(new TypeOperators())).createBlocksHashFactory();
 
     private IcebergTestUtils() {}
+
+    /**
+     * Creates an entry of a manifest list with the given counts, which are fields of {@link ManifestFile}. A manifest list
+     * of format version 1 may leave out any of them.
+     */
+    public static ManifestFile manifestFile(String path, Map<NestedField, Object> counts)
+    {
+        GenericManifestFile manifest = new GenericManifestFile(AvroSchemaUtil.convert(ManifestFile.schema(), "manifest_file"));
+        List<NestedField> fields = ManifestFile.schema().columns();
+        manifest.put(fields.indexOf(ManifestFile.PATH), path);
+        counts.forEach((field, count) -> manifest.put(fields.indexOf(field), count));
+        return manifest;
+    }
 
     public static Session withSmallRowGroups(Session session)
     {

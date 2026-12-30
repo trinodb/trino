@@ -1623,6 +1623,25 @@ public final class IcebergUtil
     }
 
     /**
+     * Loads the data and delete manifests of the snapshot under its lock, as {@link #loadDataManifests} does.
+     */
+    public static SnapshotManifests loadManifests(Snapshot snapshot, FileIO fileIo)
+    {
+        synchronized (snapshot) {
+            return new SnapshotManifests(snapshot.dataManifests(fileIo), snapshot.deleteManifests(fileIo));
+        }
+    }
+
+    public record SnapshotManifests(List<ManifestFile> dataManifests, List<ManifestFile> deleteManifests)
+    {
+        public SnapshotManifests
+        {
+            dataManifests = ImmutableList.copyOf(requireNonNull(dataManifests, "dataManifests is null"));
+            deleteManifests = ImmutableList.copyOf(requireNonNull(deleteManifests, "deleteManifests is null"));
+        }
+    }
+
+    /**
      * Use instead of loadAllManifestsFromSnapshot when loading manifests from multiple distinct snapshots
      * Each BaseSnapshot object caches manifest files separately, so loading manifests from multiple distinct snapshots
      * results in O(num_snapshots^2) copies of the same manifest file metadata in memory

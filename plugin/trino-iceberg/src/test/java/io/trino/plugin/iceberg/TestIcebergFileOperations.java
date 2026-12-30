@@ -555,6 +555,16 @@ public class TestIcebergFileOperations
                         .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))
                         .build());
 
+        // The manifest list holds the row count, so no manifest is read
+        assertFileSystemAccesses(
+                "SELECT count(*) FROM test_aggregation_pushdown",
+                ALL_FILES,
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.length"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))
+                        .build());
+
         assertUpdate("DELETE FROM test_aggregation_pushdown WHERE x = 1", 1);
 
         // Declined because of the delete file. Planning reads the manifests once, however many optimizer passes try the
