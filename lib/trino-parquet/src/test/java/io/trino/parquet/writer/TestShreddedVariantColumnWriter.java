@@ -28,10 +28,14 @@ import io.trino.spi.block.VariantBlock;
 import io.trino.spi.block.VariantShreddingSchema;
 import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
+import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
 import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
+import org.apache.parquet.format.CompressionCodec;
+import org.apache.parquet.schema.MessageType;
 import org.junit.jupiter.api.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -39,14 +43,21 @@ import java.util.Optional;
 import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.block.ShreddedVariantTesting.assertNotConvertedAndConvert;
 import static io.trino.block.ShreddedVariantTesting.createVariantBlock;
 import static io.trino.block.ShreddedVariantTesting.shred;
+import static io.trino.parquet.ParquetTestUtils.createParquetWriter;
+import static io.trino.parquet.ParquetTestUtils.createVariantGroup;
+import static io.trino.parquet.writer.ShreddedVariantSchemaConverter.shredVariantType;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.util.Collections.nCopies;
 import static java.util.stream.Collectors.joining;
+import static org.apache.parquet.schema.MessageTypeParser.parseMessageType;
+import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestShreddedVariantColumnWriter
 {
@@ -122,6 +133,43 @@ class TestShreddedVariantColumnWriter
             RowBlock typedValue = (RowBlock) ((RowBlock) columns.getUnderlyingValueBlock()).getFieldBlock(2);
             assertThat(VARCHAR.getSlice(typedValue.getFieldBlock(1), 0)).isEqualTo(utf8Slice("value"));
         }
+    }
+
+    @Test
+    void testRejectsUnsupportedVariantTypes()
+    {
+        // Shredding schemas that do not have a valid Parquet type
+        assertSchemaRejected(UntypedSchema.INSTANCE, "The root of a shredded variant must have typed values");
+        assertSchemaRejected(new ObjectSchema(ImmutableList.of(), true), "The typed columns of an object must have a field");
+        assertSchemaRejected(new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(wrappedBuffer((byte) 0xFF), UntypedSchema.INSTANCE)), true), "Field name is not valid UTF-8: \uFFFD");
+
+        // A decimal stored as binary can be read, but the writer does not store decimals that way
+        assertTypeRejected("required binary metadata; optional binary value; optional binary typed_value (DECIMAL(9, 2));", "Unsupported shredded variant: ");
+        // The shredding specification does not allow INT96
+        assertTypeRejected("required binary metadata; optional binary value; optional int96 typed_value;", "Invalid shredded variant: ");
+
+        // Without typed values, the only columns are a required metadata and a required value
+        assertTypeRejected("required binary metadata; optional binary value;", "VARIANT value field must be required when the variant is not shredded: optional binary value");
+        assertTypeRejected("required binary metadata; required int32 value;", "VARIANT value field must be binary: required int32 value");
+        assertTypeRejected("optional binary metadata; required binary value;", "VARIANT metadata field must be required: optional binary metadata");
+        assertTypeRejected("required int32 metadata; required binary value;", "VARIANT metadata field must be binary: required int32 metadata");
+        assertTypeRejected("required binary metadata; required binary value; optional binary other;", "VARIANT must only have the fields metadata and value when it is not shredded: ");
+    }
+
+    private static void assertSchemaRejected(VariantShreddingSchema schema, String expectedMessage)
+    {
+        assertThatThrownBy(() -> shredVariantType(createVariantGroup("v", OPTIONAL), schema))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage(expectedMessage);
+    }
+
+    /// Asserts that a file with a variant of the given columns cannot be opened for writing.
+    private static void assertTypeRejected(String columns, String expectedMessage)
+    {
+        MessageType schema = parseMessageType("message schema { optional group v (VARIANT(1)) { %s } }".formatted(columns));
+        assertThatThrownBy(() -> createParquetWriter(new ByteArrayOutputStream(), ParquetWriterOptions.builder().build(), schema, ImmutableMap.of(), CompressionCodec.SNAPPY))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageStartingWith(expectedMessage);
     }
 
     /// Returns a shredded block that has the given metadata, where a null value is a SQL null.
