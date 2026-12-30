@@ -63,12 +63,14 @@ import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.Stat
 import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.HAS_LAST_OUTPUT;
 import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.HAS_OUTPUT;
 import static io.trino.operator.OutputSpoolingOperatorFactory.OutputSpooler.State.NEEDS_INPUT;
+import static io.trino.operator.SpoolingController.Mode.BUFFER;
 import static io.trino.operator.SpoolingController.Mode.INLINE;
 import static io.trino.operator.SpoolingController.Mode.SPOOL;
 import static io.trino.server.protocol.spooling.SpooledMetadataBlockSerde.serialize;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.getInitialSegmentSize;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.getMaxSegmentSize;
 import static io.trino.server.protocol.spooling.SpoolingSessionProperties.isInliningEnabled;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
@@ -218,6 +220,7 @@ public class OutputSpoolingOperatorFactory
         @VisibleForTesting
         static final long SPOOLING_THRESHOLD = DataSize.of(2, MEGABYTE).toBytes(); // this roughly translates to 400 KB compressed segment
 
+        private final OperatorSpoolingController operatorController;
         private final SpoolingController controller;
         private final ZoneId clientZoneId;
         private final AtomicLong spooledSegmentsCount = new AtomicLong();
@@ -257,14 +260,10 @@ public class OutputSpoolingOperatorFactory
             Session session = pipelineContext.getSession();
             this.queryId = session.getQueryId();
             this.clientZoneId = session.getTimeZoneKey().getZoneId();
-            this.controller = new PipelineSpoolingController(
-                    pipelineContext,
-                    new OperatorSpoolingController(
-                            getInitialSegmentSize(session).toBytes(),
-                            getMaxSegmentSize(session).toBytes()));
-
-            this.minSegmentSize = getInitialSegmentSize(session).toBytes();
             this.maxSegmentSize = getMaxSegmentSize(session).toBytes();
+            this.minSegmentSize = min(getInitialSegmentSize(session).toBytes(), maxSegmentSize);
+            this.operatorController = new OperatorSpoolingController(minSegmentSize, maxSegmentSize);
+            this.controller = new PipelineSpoolingController(pipelineContext, operatorController);
             this.inliningEnabled = isInliningEnabled(session);
             this.aggregatedMemoryContext = requireNonNull(aggregatedMemoryContext, "aggregatedMemoryContext is null");
             this.queryDataEncoder = requireNonNull(queryDataEncoder, "queryDataEncoder is null");
@@ -362,8 +361,10 @@ public class OutputSpoolingOperatorFactory
                 }
 
                 if (!lastPage && isLastPartition && size < minSegmentSize) {
-                    // Add remaining pages to the buffer to be spooled or inlined later
+                    // Add remaining pages to the buffer to be spooled or inlined later and resync controller state
                     buffer.addAll(partition);
+                    operatorController.subtractSpooled(rows, size);
+                    controller.execute(BUFFER, rows, size);
                     continue;
                 }
 

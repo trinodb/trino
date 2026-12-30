@@ -77,6 +77,16 @@ public interface SpoolingController
             this.size += size;
         }
 
+        public void subtract(long positions, long size)
+        {
+            verify(positions >= 0, "Expected positions to be non-negative");
+            verify(size >= 0, "Expected size to be non-negative");
+            verify(this.positions >= positions, "Expected positions to remain non-negative: %s < %s", this.positions, positions);
+            verify(this.size >= size, "Expected size to remain non-negative: %s < %s", this.size, size);
+            this.positions -= positions;
+            this.size -= size;
+        }
+
         public void reset()
         {
             this.pages = 0;

@@ -182,6 +182,40 @@ class TestSpoolingController
         assertThat(sizeLimitBytes.get()).isEqualTo(sizeLimitBytesAfterExhaustion);
     }
 
+    @Test
+    public void testRebufferResyncsBufferedAndSpooledMetrics()
+    {
+        OperatorSpoolingController operatorController = new OperatorSpoolingController(800, 1600);
+        SpoolingController controller = new PipelineSpoolingController(
+                new AtomicLong(),
+                new AtomicLong(),
+                false,
+                0,
+                0,
+                operatorController);
+        var assertion = new SpoolingControllerAssertions(controller);
+
+        assertion
+                .verifyNextMode(50, 700, BUFFER)
+                .verifyBuffered(50, 700)
+                .verifyNextMode(100, 1500, SPOOL)
+                .verifySpooled(1, 150, 2200)
+                .verifyEmptyBuffer()
+                .verifySpooledSegmentTarget(1600);
+
+        // Simulate a 600-byte trailing partition pushed back to the buffer
+        operatorController.subtractSpooled(40, 600);
+        controller.execute(BUFFER, 40, 600);
+
+        assertion
+                .verifyBuffered(40, 600)
+                .verifySpooled(1, 110, 1600)
+                // Next 1000-byte page reaches 600 + 1000 = 1600 target immediately
+                .verifyNextMode(80, 1000, SPOOL)
+                .verifyEmptyBuffer()
+                .verifySpooled(2, 230, 3200);
+    }
+
     private record SpoolingControllerAssertions(SpoolingController controller)
     {
         public SpoolingControllerAssertions verifyNextMode(int positionCount, int rawSizeInBytes, SpoolingController.Mode expected)
