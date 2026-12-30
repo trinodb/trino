@@ -38,6 +38,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Predicates.in;
 import static com.google.common.base.Predicates.not;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static io.trino.plugin.cassandra.CassandraTypeManager.isCqlLiteralSupported;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toList;
 
@@ -98,7 +99,7 @@ public class CassandraPartitionManager
             for (Entry<ColumnHandle, Domain> entry : domains.entrySet()) {
                 CassandraColumnHandle column = (CassandraColumnHandle) entry.getKey();
                 Domain domain = entry.getValue();
-                if (column.indexed() && domain.isSingleValue() &&
+                if (column.indexed() && isCqlLiteralSupported(column.cassandraType()) && domain.isSingleValue() &&
                         !(domain.getValues() instanceof FloatingPointValueSet floatingPoint && floatingPoint.isNaNAllowed())) {
                     sb.append(CassandraCqlUtils.validColumnName(column.name()))
                             .append(" = ")

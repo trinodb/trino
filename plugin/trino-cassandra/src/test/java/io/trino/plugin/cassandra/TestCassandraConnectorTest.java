@@ -16,6 +16,7 @@ package io.trino.plugin.cassandra;
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import io.airlift.units.Duration;
+import io.trino.Session;
 import io.trino.sql.planner.plan.FilterNode;
 import io.trino.testing.BaseConnectorTest;
 import io.trino.testing.Bytes;
@@ -41,6 +42,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 
 import static com.datastax.oss.driver.api.core.data.ByteUtils.toHexString;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.BaseEncoding.base16;
 import static io.trino.plugin.cassandra.TestCassandraTable.clusterColumn;
 import static io.trino.plugin.cassandra.TestCassandraTable.columnsValue;
@@ -741,6 +743,63 @@ public class TestCassandraConnectorTest
             assertThat(computeActual(sql).getRowCount()).isEqualTo(1);
             sql = "SELECT * FROM " + testCassandraTable.getTableName() + " WHERE key IN ('key_1','key_2') AND clust_one='clust_one' AND clust_two IN ('clust_two_1','clust_two_2')";
             assertThat(computeActual(sql).getRowCount()).isEqualTo(2);
+        }
+    }
+
+    @Test
+    public void testPredicateOnClusteringAndIndexedColumn()
+    {
+        testPredicateOnClusteringAndIndexedColumn("float", List.of("-2.5", "1.5", "2.5"), "REAL '1.5'");
+        testPredicateOnClusteringAndIndexedColumn("double", List.of("-2.5", "1.5", "2.5"), "DOUBLE '1.5'");
+        testPredicateOnClusteringAndIndexedColumn("varint", List.of("2", "15", "100"), "'15'");
+        testPredicateOnClusteringAndIndexedColumn("blob", List.of("0x01", "0x01ff", "0x02"), "X'01ff'");
+        testPredicateOnClusteringAndIndexedColumn("inet", List.of("'::1'", "'10.0.0.1'", "'2001:db8::1'"), "IPADDRESS '10.0.0.1'");
+        testPredicateOnClusteringAndIndexedColumn(
+                "uuid",
+                List.of("00000000-0000-4000-8000-000000000001", "20000000-0000-1000-8000-000000000001", "ffffffff-ffff-1fff-8000-000000000001"),
+                "UUID '20000000-0000-1000-8000-000000000001'");
+        testPredicateOnClusteringAndIndexedColumn(
+                "timeuuid",
+                List.of("00000000-0000-1001-8000-000000000001", "20000000-0000-1000-8000-000000000001", "ffffffff-0000-1000-8000-000000000001"),
+                "UUID '20000000-0000-1000-8000-000000000001'");
+        testPredicateOnClusteringAndIndexedColumn("frozen<set<int>>", List.of("{1}", "{2}", "{3}"), "'[2]'");
+        testPredicateOnClusteringAndIndexedColumn("frozen<tuple<int, int>>", List.of("(1, 1)", "(2, 2)", "(3, 3)"), "ROW(2, 2)");
+    }
+
+    private void testPredicateOnClusteringAndIndexedColumn(String cassandraType, List<String> cassandraValues, String trinoLiteral)
+    {
+        Session withoutPushdown = Session.builder(getSession())
+                .setSystemProperty("allow_pushdown_into_connectors", "false")
+                .build();
+        List<String> rows = cassandraValues.stream()
+                .map(value -> "1, %s, %s".formatted(value, cassandraValues.indexOf(value)))
+                .collect(toImmutableList());
+        List<String> indexedRows = cassandraValues.stream()
+                .map(value -> "%1$s, %2$s, %1$s".formatted(cassandraValues.indexOf(value), value))
+                .collect(toImmutableList());
+        try (TestCassandraTable clustering = testTable("clustering_predicate", List.of(partitionColumn("id", "int"), clusterColumn("x", cassandraType), generalColumn("n", "int")), rows);
+                TestCassandraTable indexed = testTable("indexed_predicate", List.of(partitionColumn("id", "int"), generalColumn("x", cassandraType), generalColumn("n", "int")), indexedRows)) {
+            onCassandra("CREATE INDEX ON %s (%s)".formatted(indexed.getTableName(), cassandraType.startsWith("frozen<set") ? "FULL(x)" : "x"));
+
+            assertThat(query("SELECT n FROM " + clustering.getTableName() + " WHERE id = 1 AND x = " + trinoLiteral)).matches("VALUES 1");
+            assertThat(query("SELECT n FROM " + indexed.getTableName() + " WHERE x = " + trinoLiteral)).matches("VALUES 1");
+
+            for (String operator : List.of("<", "<=", ">", ">=", "<>")) {
+                String sql = "SELECT n FROM " + clustering.getTableName() + " WHERE id = 1 AND x " + operator + " " + trinoLiteral;
+                assertThat(query(sql)).result().matches(computeActual(withoutPushdown, sql));
+            }
+        }
+    }
+
+    @Test
+    public void testDeleteWithRealClusteringPredicate()
+    {
+        try (TestCassandraTable table = testTable(
+                "delete_real_clustering",
+                List.of(partitionColumn("id", "int"), clusterColumn("x", "float")),
+                List.of("1, -2.5", "1, 1.5", "1, 2.5", "1, 3.25"))) {
+            assertUpdate("DELETE FROM " + table.getTableName() + " WHERE id = 1 AND x BETWEEN REAL '0' AND REAL '2'");
+            assertQuery("SELECT x FROM " + table.getTableName(), "VALUES -2.5, 2.5, 3.25");
         }
     }
 

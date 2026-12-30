@@ -79,9 +79,6 @@ import static com.google.common.net.InetAddresses.toAddrString;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.slice.Slices.wrappedHeapBuffer;
-import static io.trino.plugin.cassandra.CassandraType.Kind.DATE;
-import static io.trino.plugin.cassandra.CassandraType.Kind.TIME;
-import static io.trino.plugin.cassandra.CassandraType.Kind.TIMESTAMP;
 import static io.trino.plugin.cassandra.CassandraType.Kind.TUPLE;
 import static io.trino.plugin.cassandra.CassandraType.Kind.UDT;
 import static io.trino.plugin.cassandra.CassandraType.primitiveType;
@@ -100,6 +97,7 @@ import static io.trino.spi.type.UuidType.javaUuidToTrinoUuid;
 import static io.trino.spi.type.UuidType.trinoUuidToJavaUuid;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
+import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
 import static java.lang.System.arraycopy;
 import static java.util.Objects.requireNonNull;
@@ -351,34 +349,30 @@ public class CassandraTypeManager
         };
     }
 
+    public static boolean isCqlLiteralSupported(CassandraType type)
+    {
+        return switch (type.kind()) {
+            case CUSTOM, LIST, MAP, SET, TUPLE, UDT -> false;
+            default -> true;
+        };
+    }
+
     // TODO unify with getColumnValueForCql
     public String toCqlLiteral(CassandraType type, Object trinoNativeValue)
     {
         CassandraType.Kind kind = type.kind();
-        if (kind == DATE) {
-            LocalDate date = LocalDate.ofEpochDay((long) trinoNativeValue);
-            return quoteStringLiteral(date.toString());
-        }
-        if (kind == TIME) {
-            LocalTime time = LocalTime.ofNanoOfDay(roundDiv((long) trinoNativeValue, PICOSECONDS_PER_NANOSECOND));
-            return quoteStringLiteral(time.toString());
-        }
-        if (kind == TIMESTAMP) {
-            return String.valueOf(unpackMillisUtc((Long) trinoNativeValue));
-        }
-
-        String value;
-        if (trinoNativeValue instanceof Slice slice) {
-            value = slice.toStringUtf8();
-        }
-        else {
-            value = trinoNativeValue.toString();
-        }
-
         return switch (kind) {
-            case ASCII, TEXT, VARCHAR -> quoteStringLiteral(value);
-            case INET -> quoteStringLiteral(value.substring(1)); // remove '/' in the string. e.g. /127.0.0.1
-            default -> value;
+            case ASCII, TEXT, VARCHAR -> quoteStringLiteral(((Slice) trinoNativeValue).toStringUtf8());
+            case VARINT -> ((Slice) trinoNativeValue).toStringUtf8();
+            case FLOAT -> Float.toString(intBitsToFloat(toIntExact((long) trinoNativeValue)));
+            case UUID, TIMEUUID -> trinoUuidToJavaUuid((Slice) trinoNativeValue).toString();
+            case INET -> quoteStringLiteral(toAddrString((InetAddress) getJavaValue(kind, trinoNativeValue)));
+            case BLOB -> Bytes.toHexString(((Slice) trinoNativeValue).getBytes());
+            case BIGINT, BOOLEAN, COUNTER, DECIMAL, DOUBLE, INT, SMALLINT, TINYINT -> trinoNativeValue.toString();
+            case DATE -> quoteStringLiteral(LocalDate.ofEpochDay((long) trinoNativeValue).toString());
+            case TIME -> quoteStringLiteral(LocalTime.ofNanoOfDay(roundDiv((long) trinoNativeValue, PICOSECONDS_PER_NANOSECOND)).toString());
+            case TIMESTAMP -> String.valueOf(unpackMillisUtc((long) trinoNativeValue));
+            case CUSTOM, LIST, MAP, SET, TUPLE, UDT -> throw new IllegalArgumentException("Unsupported type for CQL literal: " + kind);
         };
     }
 

@@ -27,6 +27,7 @@ import java.util.List;
 import java.util.Set;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.plugin.cassandra.CassandraTypeManager.isCqlLiteralSupported;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
@@ -63,6 +64,9 @@ public class CassandraClusteringPredicatesExtractor
             if (domain == null) {
                 break;
             }
+            if (!isCqlLiteralSupported(columnHandle.cassandraType())) {
+                break;
+            }
             if (domain.isNullAllowed() || (domain.getValues() instanceof FloatingPointValueSet floatingPoint &&
                     (floatingPoint.isNaNAllowed() || floatingPoint.isAllOrderedValues()))) {
                 break;
@@ -72,10 +76,11 @@ public class CassandraClusteringPredicatesExtractor
                     ranges -> {
                         if (ranges.getRangeCount() == 1) {
                             Range range = getOnlyElement(ranges.getOrderedRanges());
-                            if (!(domain.getValues() instanceof FloatingPointValueSet) || (!range.isLowUnbounded() && !range.isHighUnbounded())) {
+                            String predicate = translateRangeIntoCql(columnHandle, range);
+                            if (predicate != null && (!(domain.getValues() instanceof FloatingPointValueSet) || (!range.isLowUnbounded() && !range.isHighUnbounded()))) {
                                 fullyPushedColumnPredicates.add(columnHandle);
                             }
-                            return translateRangeIntoCql(columnHandle, range);
+                            return predicate;
                         }
                         if (ranges.getOrderedRanges().stream().allMatch(Range::isSingleValue)) {
                             String inValues = ranges.getOrderedRanges().stream()
@@ -130,11 +135,6 @@ public class CassandraClusteringPredicatesExtractor
 
     private String translateRangeIntoCql(CassandraColumnHandle columnHandle, Range range)
     {
-        if (columnHandle.cassandraType().kind() == CassandraType.Kind.TUPLE || columnHandle.cassandraType().kind() == CassandraType.Kind.UDT) {
-            // Building CQL literals for TUPLE and UDT type is not supported
-            return null;
-        }
-
         if (range.isAll()) {
             return null;
         }
@@ -143,6 +143,10 @@ public class CassandraClusteringPredicatesExtractor
                     "%s = %s",
                     CassandraCqlUtils.validColumnName(columnHandle.name()),
                     toCqlLiteral(columnHandle, range.getSingleValue()));
+        }
+
+        if (!isOrderedLikeTrino(columnHandle.cassandraType().kind())) {
+            return null;
         }
 
         String lowerBoundPredicate = null;
@@ -170,6 +174,16 @@ public class CassandraClusteringPredicatesExtractor
             return lowerBoundPredicate;
         }
         return upperBoundPredicate;
+    }
+
+    private static boolean isOrderedLikeTrino(CassandraType.Kind kind)
+    {
+        return switch (kind) {
+            // Cassandra orders UUIDs by version and time, and IPv4 addresses among IPv6 addresses by their 4 bytes.
+            // Trino reads VARINT as VARCHAR.
+            case UUID, TIMEUUID, INET, VARINT -> false;
+            default -> true;
+        };
     }
 
     private record ClusteringPushDownResult(Set<ColumnHandle> fullyPushedColumnPredicates, String domainQuery)
