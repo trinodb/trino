@@ -14,9 +14,15 @@
 package io.trino.client;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.units.Duration;
+import io.trino.client.spooling.DataAttribute;
+import io.trino.client.spooling.DataAttributes;
+import io.trino.client.spooling.EncodedQueryData;
+import mockwebserver3.Dispatcher;
 import mockwebserver3.MockResponse;
 import mockwebserver3.MockWebServer;
+import mockwebserver3.RecordedRequest;
 import mockwebserver3.SocketEffect;
 import mockwebserver3.junit5.StartStop;
 import okhttp3.OkHttpClient;
@@ -25,21 +31,28 @@ import org.junit.jupiter.api.TestInstance;
 
 import java.net.URI;
 import java.time.ZoneId;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.OptionalLong;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static com.google.common.net.HttpHeaders.CONTENT_RANGE;
 import static com.google.common.net.HttpHeaders.CONTENT_TYPE;
+import static com.google.common.net.HttpHeaders.RANGE;
 import static com.google.common.net.MediaType.JSON_UTF_8;
 import static io.trino.client.StatementClientFactory.newStatementClient;
 import static io.trino.client.TrinoJsonCodec.jsonCodec;
+import static io.trino.client.spooling.Segment.spooled;
 import static io.trino.spi.type.StandardTypes.INTEGER;
 import static io.trino.spi.type.StandardTypes.VARCHAR;
 import static java.lang.String.format;
 import static java.net.HttpURLConnection.HTTP_BAD_GATEWAY;
 import static java.net.HttpURLConnection.HTTP_OK;
+import static java.net.HttpURLConnection.HTTP_PARTIAL;
+import static java.util.stream.Collectors.joining;
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -144,10 +157,72 @@ public class TestRetry
         assertThat(server.getRequestCount()).isEqualTo(3);
     }
 
+    @Test
+    public void testRetriesSegmentDownload()
+    {
+        String segment = IntStream.range(0, 1000)
+                .mapToObj(index -> format("[%s,\"a\"]", index))
+                .collect(joining(",", "[", "]"));
+        int half = segment.length() / 2;
+        String results = newQueryResults("FINISHED", EncodedQueryData.builder("json")
+                .withSegment(spooled(
+                        server.url("/segment").uri(),
+                        server.url("/ack").uri(),
+                        DataAttributes.builder()
+                                .set(DataAttribute.ROW_OFFSET, 0L)
+                                .set(DataAttribute.ROWS_COUNT, 1000L)
+                                .set(DataAttribute.SEGMENT_SIZE, segment.length())
+                                .build(),
+                        ImmutableMap.of()))
+                .build());
+        List<String> ranges = new CopyOnWriteArrayList<>();
+        server.setDispatcher(new Dispatcher()
+        {
+            @Override
+            public MockResponse dispatch(RecordedRequest request)
+            {
+                if (request.getTarget().equals("/ack")) {
+                    return statusAndBody(HTTP_OK, "").build();
+                }
+                if (!request.getTarget().equals("/segment")) {
+                    return statusAndBody(HTTP_OK, results).build();
+                }
+                String range = request.getHeaders().get(RANGE);
+                ranges.add(range);
+                if (range == null) {
+                    // The connection is closed halfway through the segment
+                    return new MockResponse.Builder().body(segment).onResponseBody(new SocketEffect.CloseSocket()).build();
+                }
+                return new MockResponse.Builder()
+                        .code(HTTP_PARTIAL)
+                        .setHeader(CONTENT_RANGE, format("bytes %s-%s/%s", half, segment.length() - 1, segment.length()))
+                        .body(segment.substring(half))
+                        .build();
+            }
+        });
+
+        ClientSession session = ClientSession.builder()
+                .server(URI.create("http://" + server.getHostName() + ":" + server.getPort()))
+                .timeZone(ZoneId.of("UTC"))
+                .source("test")
+                .build();
+        // The loader is the one the statement client sets up, with the time it gives it to retry
+        try (StatementClient client = newStatementClient(new OkHttpClient(), session, "SELECT 1", Optional.empty())) {
+            assertThat(ImmutableList.copyOf(client.currentRows())).hasSize(1000);
+        }
+        assertThat(ranges).containsExactly(null, "bytes=" + half + "-");
+    }
+
     private String newQueryResults(String state)
     {
+        return newQueryResults(state, TypedQueryData.of(IntStream.range(0, 10)
+                .mapToObj(index -> Stream.of((Object) index, "a").collect(toList()))
+                .collect(toList())));
+    }
+
+    private String newQueryResults(String state, QueryData data)
+    {
         String queryId = "20160128_214710_00012_rk68b";
-        int numRecords = 10;
 
         QueryResults queryResults = new QueryResults(
                 queryId,
@@ -157,9 +232,7 @@ public class TestRetry
                 Stream.of(new Column("id", INTEGER, new ClientTypeSignature("integer")),
                                 new Column("name", VARCHAR, new ClientTypeSignature("varchar")))
                         .collect(toList()),
-                TypedQueryData.of(IntStream.range(0, numRecords)
-                        .mapToObj(index -> Stream.of((Object) index, "a").collect(toList()))
-                        .collect(toList())),
+                data,
                 new StatementStats(state, state.equals("QUEUED"), true, OptionalDouble.of(0), OptionalDouble.of(0), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, null),
                 null,
                 ImmutableList.of(),

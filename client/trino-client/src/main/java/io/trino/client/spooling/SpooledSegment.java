@@ -23,6 +23,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
+import static io.trino.client.spooling.DataAttribute.ROWS_COUNT;
+import static io.trino.client.spooling.DataAttribute.ROW_OFFSET;
+import static io.trino.client.spooling.DataAttribute.SEGMENT_SIZE;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
@@ -69,7 +72,13 @@ public final class SpooledSegment
     @Override
     public String toString()
     {
-        return format("SpooledSegment{offset=%d, rows=%d, size=%d, headers=%s}", getOffset(), getRowsCount(), getSegmentSize(), headers.keySet());
+        // The server always sends these attributes, but nothing requires them here
+        return format(
+                "SpooledSegment{offset=%s, rows=%s, size=%s, headers=%s}",
+                getMetadata().getOptional(ROW_OFFSET, Long.class).orElse(null),
+                getMetadata().getOptional(ROWS_COUNT, Long.class).orElse(null),
+                getMetadata().getOptional(SEGMENT_SIZE, Integer.class).orElse(null),
+                headers.keySet());
     }
 
     @Override

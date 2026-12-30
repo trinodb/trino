@@ -15,12 +15,30 @@ package io.trino.client.spooling;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.function.Consumer;
 
 public interface SegmentLoader
         extends AutoCloseable
 {
     InputStream load(SpooledSegment segment)
             throws IOException;
+
+    /**
+     * Loads the segment, letting the caller abort the load from another thread.
+     * <p>
+     * Before blocking, the loader passes {@code cancelHandler} an action that makes
+     * this call, and later reads of the returned stream, fail promptly. The action may be
+     * run at any time and from any thread. The stream is used and closed by one thread at
+     * a time, and never closed while another thread reads it.
+     * <p>
+     * A caller that closes its result set waits for a load it cannot abort. The default
+     * implementation never calls the handler, so its loads are of that kind.
+     */
+    default InputStream load(SpooledSegment segment, Consumer<Runnable> cancelHandler)
+            throws IOException
+    {
+        return load(segment);
+    }
 
     void acknowledge(SpooledSegment segment)
             throws IOException;

@@ -144,7 +144,7 @@ class StatementClientV1
         boolean supportsVariantBinary = effectiveClientCapabilities.contains(ClientCapabilities.VARIANT_BINARY.toString());
         this.queryResultsCodec = supportsVariantBinary ? QUERY_RESULTS_VARIANT_BINARY_CODEC : QUERY_RESULTS_CODEC;
         this.resultRowsDecoder = new ResultRowsDecoder(
-                new OkHttpSegmentLoader(requireNonNull(segmentHttpCallFactory, "segmentHttpCallFactory is null")),
+                new OkHttpSegmentLoader(segmentHttpCallFactory, session.getHeartbeatInterval().toJavaTime()),
                 supportsVariantBinary);
 
         Request request = buildQueryRequest(session, query, session.getEncoding());
