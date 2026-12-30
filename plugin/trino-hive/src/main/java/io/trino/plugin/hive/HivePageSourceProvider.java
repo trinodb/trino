@@ -60,6 +60,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Maps.uniqueIndex;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.PARTITION_KEY;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
@@ -201,6 +202,7 @@ public class HivePageSourceProvider
 
         CoercionContext coercionContext = new CoercionContext(getTimestampPrecision(session), extractHiveStorageFormat(schema.serializationLibraryName()));
         List<HiveColumnHandle> desiredColumns = toColumnHandles(regularAndInterimColumnMappings, typeManager, coercionContext);
+        TupleDomain<HiveColumnHandle> filePredicate = removeNullAcceptingCoercedColumns(effectivePredicate, columnMappings);
 
         for (HivePageSourceFactory pageSourceFactory : pageSourceFactories) {
             Optional<ConnectorPageSource> pageSource = pageSourceFactory.createPageSource(
@@ -212,7 +214,7 @@ public class HivePageSourceProvider
                     fileModifiedTime,
                     schema,
                     desiredColumns,
-                    effectivePredicate,
+                    filePredicate,
                     acidInfo,
                     transaction,
                     memoryContext);
@@ -229,6 +231,16 @@ public class HivePageSourceProvider
         }
 
         return Optional.empty();
+    }
+
+    /// A coercion returns null for a value that the type of the table cannot hold, so the nulls of the table are not only the nulls of the file
+    private static TupleDomain<HiveColumnHandle> removeNullAcceptingCoercedColumns(TupleDomain<HiveColumnHandle> predicate, List<ColumnMapping> columnMappings)
+    {
+        Set<String> coercedColumns = columnMappings.stream()
+                .filter(mapping -> mapping.getBaseTypeCoercionFrom().isPresent())
+                .map(mapping -> mapping.getHiveColumnHandle().getBaseColumnName())
+                .collect(toImmutableSet());
+        return predicate.filter((column, domain) -> !domain.isNullAllowed() || !coercedColumns.contains(column.getBaseColumnName()));
     }
 
     @VisibleForTesting

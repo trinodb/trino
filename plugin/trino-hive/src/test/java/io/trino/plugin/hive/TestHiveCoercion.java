@@ -286,6 +286,7 @@ public class TestHiveCoercion
 
             // Decimal overflow to smallint coerces to NULL; timestamp_to_string preserves exact nanosecond value
             assertThat(computeScalar(nanosSession, "SELECT too_big_shortdecimal_to_smallint FROM " + tableName)).isNull();
+            assertThat(computeScalar(nanosSession, "SELECT count(*) FROM " + tableName + " WHERE too_big_shortdecimal_to_smallint IS NULL")).isEqualTo(1L);
             assertThat((String) computeScalar(nanosSession, "SELECT timestamp_to_string FROM " + tableName))
                     .isEqualTo("2023-09-27 12:13:14.123456789");
         }
