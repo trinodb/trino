@@ -25,10 +25,12 @@ import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MediaType;
 import jakarta.ws.rs.core.Response;
+import jakarta.ws.rs.core.Response.ResponseBuilder;
 
 import java.io.IOException;
 
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.server.protocol.spooling.CoordinatorSegmentResource.isCompressedEncoding;
 import static io.trino.server.security.ResourceSecurity.AccessType.PUBLIC;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
@@ -51,7 +53,11 @@ public class WorkerSegmentResource
             throws IOException
     {
         SpooledSegmentHandle handle = handle(identifier, headers);
-        return Response.ok(spoolingManager.openInputStream(handle)).build();
+        ResponseBuilder response = Response.ok(spoolingManager.openInputStream(handle));
+        if (isCompressedEncoding(handle.encoding())) {
+            response.encoding("identity");
+        }
+        return response.build();
     }
 
     private SpooledSegmentHandle handle(String identifier, HttpHeaders headers)
