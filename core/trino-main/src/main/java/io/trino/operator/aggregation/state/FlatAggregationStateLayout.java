@@ -15,9 +15,9 @@ package io.trino.operator.aggregation.state;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.function.GroupedAccumulatorState;
 
-import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Optional;
 
@@ -146,12 +146,11 @@ public final class FlatAggregationStateLayout
         }
 
         /**
-         * Generates a view class of the state at this placement, and returns its constructor (see
-         * {@link FlatStateFactory#generateViewConstructor}).
+         * Generates a view class of the state at this placement (see {@link FlatStateFactory#generateView}).
          */
-        public MethodHandle generateViewConstructor()
+        public ViewClass generateView()
         {
-            return factory.generateViewConstructor(this);
+            return factory.generateView(this);
         }
     }
 }

@@ -271,50 +271,98 @@ public class TestHashAggregationOperatorFlatState
     }
 
     // a decimal sum has flat state even on its own when it adds raw input, and the counter of its overflows of the
-    // 128-bit range, which is outside the flat rows, passes through partial output and spills
+    // 128-bit range, which is outside the flat rows, passes through partial output and spills; in a fused update, the
+    // overflows of several members in one row, and in rows some member does not select, reach their counters, from
+    // value and dictionary blocks alike
     @Test
-    public void testDecimalSumAlone()
+    public void testDecimalOverflow()
             throws Exception
     {
         int groupCount = 1_000;
         BigInteger maxDecimal = MAX_UNSCALED_DECIMAL.toBigInteger();
-        // the first page takes the sum of each group past the range, and the second takes it back to the group's number
+        // the first page takes the sum of each group past the range, and the second takes it back to the group's number:
+        // the odd positions of the first page overflow, through its last, and the even positions of the second, from its
+        // first
         Page overflowing = createHugeDecimalPage(groupCount, _ -> maxDecimal, _ -> maxDecimal);
         List<Page> input = ImmutableList.of(
                 overflowing,
                 createHugeDecimalPage(groupCount, _ -> maxDecimal.negate(), group -> BigInteger.valueOf(group).subtract(maxDecimal)));
         // three times the largest decimal wraps around to a valid decimal, so only the counter tells that the sum is too large
         List<Page> overflowingInput = ImmutableList.of(overflowing, createHugeDecimalPage(groupCount, _ -> maxDecimal, _ -> BigInteger.ZERO));
-        List<List<Object>> expected = IntStream.range(0, groupCount)
-                .mapToObj(group -> ImmutableList.<Object>of((long) group, new SqlDecimal(BigInteger.valueOf(group), 38, 2)))
+        // the same input with the decimals in dictionary blocks, which the fused update reads through its loops for encoded pages
+        List<Page> encodedOverflowingInput = overflowingInput.stream()
+                .map(TestHashAggregationOperatorFlatState::withDictionaryHugeDecimals)
                 .collect(toImmutableList());
 
-        ImmutableList.Builder<OracleCase> oracleCases = ImmutableList.builder();
-        for (OracleSpill spill : OracleSpill.SETTINGS) {
-            oracleCases.add(createDecimalSumCase(groupCount, ImmutableList.of(SINGLE), false, spill));
-        }
-        // partial aggregation does not spill, and final aggregation has no flat state for a single sum
-        OracleSpill noSpill = OracleSpill.SETTINGS.getFirst();
-        for (boolean flushPartialEveryPage : new boolean[] {false, true}) {
-            oracleCases.add(createDecimalSumCase(groupCount, ImmutableList.of(PARTIAL, FINAL), flushPartialEveryPage, noSpill));
-        }
+        OracleCase sumCase = createDecimalCase(groupCount, ImmutableList.of(oracleAggregation("sum", true, ORACLE_HUGE_DECIMAL)), ImmutableList.of(-1), ImmutableList.of(SINGLE), false, OracleSpill.SETTINGS.getFirst());
+        // the sum of each group is the group's number
+        assertThat(runOracleCase(sumCase, input, false, false, new DummySpillerFactory()).rows())
+                .allSatisfy(row -> assertThat(row.get(1)).isEqualTo(new SqlDecimal(BigInteger.valueOf((long) row.get(0)), 38, 2)));
 
-        for (OracleCase oracleCase : oracleCases.build()) {
+        List<DecimalCase> decimalCases = ImmutableList.<DecimalCase>builder()
+                .addAll(createDecimalCases(groupCount, ImmutableList.of(oracleAggregation("sum", true, ORACLE_HUGE_DECIMAL)), ImmutableList.of(-1), true))
+                // an average alone runs the loop over every position, and matches per-field state on the overflowing input
+                // only if each overflow reaches its counter exactly once
+                .addAll(createDecimalCases(groupCount, ImmutableList.of(oracleAggregation("avg", true, ORACLE_HUGE_DECIMAL)), ImmutableList.of(-1), false))
+                // the mask makes the batch run the loop over the selected positions; the sum adds only the second row of each
+                // group, which keeps it in range on the overflowing input, and the two averages overflow in the same rows in
+                // opposite directions, so each overflow must reach its own counter
+                .addAll(createDecimalCases(
+                        groupCount,
+                        ImmutableList.of(
+                                oracleAggregation("sum", true, ORACLE_HUGE_DECIMAL),
+                                oracleAggregation("avg", true, ORACLE_HUGE_DECIMAL),
+                                oracleAggregation("avg", true, ORACLE_DECIMAL)),
+                        ImmutableList.of(0, -1, -1),
+                        false))
+                .build();
+        for (DecimalCase decimalCase : decimalCases) {
+            OracleCase oracleCase = decimalCase.oracleCase();
+            List<List<Object>> perField = runOracleCase(oracleCase, input, false, false, new DummySpillerFactory()).rows();
             DummySpillerFactory spillerFactory = new DummySpillerFactory();
             OracleRun run = runOracleCase(oracleCase, input, true, true, spillerFactory);
-            assertEqualsIgnoreOrder(run.rows(), expected);
+            assertEqualsIgnoreOrder(run.rows(), perField);
             assertThat(run.requestedLoops()).isTrue();
             // a spill or flush replaces the builder that counts the pages
             if (!oracleCase.spill().enabled() && !oracleCase.flushPartialEveryPage()) {
                 assertThat(run.fusedPageCount()).isEqualTo(input.size());
             }
             assertThat(spillerFactory.getSpillsCount() > 0).isEqualTo(oracleCase.spill().enabled());
-            assertTrinoExceptionThrownBy(() -> runOracleCase(oracleCase, overflowingInput, true, true, new DummySpillerFactory()))
-                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+            for (List<Page> pages : ImmutableList.of(overflowingInput, encodedOverflowingInput)) {
+                if (decimalCase.overflowOutOfRange()) {
+                    assertTrinoExceptionThrownBy(() -> runOracleCase(oracleCase, pages, true, true, new DummySpillerFactory()))
+                            .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+                }
+                else {
+                    assertEqualsIgnoreOrder(
+                            runOracleCase(oracleCase, pages, true, true, new DummySpillerFactory()).rows(),
+                            runOracleCase(oracleCase, pages, false, false, new DummySpillerFactory()).rows());
+                }
+            }
         }
     }
 
-    private static OracleCase createDecimalSumCase(int groupCount, List<Step> steps, boolean flushPartialEveryPage, OracleSpill spill)
+    /**
+     * @param overflowOutOfRange whether the aggregations fail on the overflowing input, or match per-field state on it
+     */
+    private record DecimalCase(OracleCase oracleCase, boolean overflowOutOfRange) {}
+
+    private static List<DecimalCase> createDecimalCases(int groupCount, List<OracleAggregation> aggregations, List<Integer> masks, boolean overflowOutOfRange)
+    {
+        ImmutableList.Builder<DecimalCase> decimalCases = ImmutableList.builder();
+        for (OracleSpill spill : OracleSpill.SETTINGS) {
+            decimalCases.add(new DecimalCase(createDecimalCase(groupCount, aggregations, masks, ImmutableList.of(SINGLE), false, spill), overflowOutOfRange));
+        }
+        // the cases of partial and final steps run without spilling, which the single step covers: partial aggregation
+        // does not spill, and final aggregation adds no raw input to fuse
+        OracleSpill noSpill = OracleSpill.SETTINGS.getFirst();
+        for (boolean flushPartialEveryPage : new boolean[] {false, true}) {
+            decimalCases.add(new DecimalCase(createDecimalCase(groupCount, aggregations, masks, ImmutableList.of(PARTIAL, FINAL), flushPartialEveryPage, noSpill), overflowOutOfRange));
+        }
+        return decimalCases.build();
+    }
+
+    private static OracleCase createDecimalCase(int groupCount, List<OracleAggregation> aggregations, List<Integer> masks, List<Step> steps, boolean flushPartialEveryPage, OracleSpill spill)
     {
         return new OracleCase(
                 ImmutableList.of(BIGINT),
@@ -324,32 +372,56 @@ public class TestHashAggregationOperatorFlatState
                 2,
                 ImmutableList.of(),
                 0,
-                ImmutableList.of(oracleAggregation("sum", true, ORACLE_HUGE_DECIMAL)),
-                ImmutableList.of(-1),
+                aggregations,
+                masks,
                 steps,
                 flushPartialEveryPage,
                 spill,
                 0);
     }
 
-    // two rows for each group, with the key and value columns of the oracle, all null but the huge decimal
+    // two rows for each group, with the key, value, and mask columns of the oracle, all values null but the huge
+    // decimal and the decimal, which holds the huge decimal negated, and the first mask selecting the second row of each
+    // group
     private static Page createHugeDecimalPage(int groupCount, IntFunction<BigInteger> firstValue, IntFunction<BigInteger> secondValue)
     {
         BlockBuilder keys = BIGINT.createFixedSizeBlockBuilder(2 * groupCount);
         BlockBuilder values = ORACLE_VALUE_TYPES.get(ORACLE_HUGE_DECIMAL).createBlockBuilder(null, 2 * groupCount);
+        BlockBuilder negatedValues = ORACLE_VALUE_TYPES.get(ORACLE_DECIMAL).createBlockBuilder(null, 2 * groupCount);
+        BlockBuilder secondRows = BOOLEAN.createFixedSizeBlockBuilder(2 * groupCount);
         for (int group = 0; group < groupCount; group++) {
-            for (IntFunction<BigInteger> value : ImmutableList.of(firstValue, secondValue)) {
+            for (int row = 0; row < 2; row++) {
                 BIGINT.writeLong(keys, group);
-                writeNativeValue(ORACLE_VALUE_TYPES.get(ORACLE_HUGE_DECIMAL), values, Int128.valueOf(value.apply(group)));
+                BigInteger value = (row == 0 ? firstValue : secondValue).apply(group);
+                writeNativeValue(ORACLE_VALUE_TYPES.get(ORACLE_HUGE_DECIMAL), values, Int128.valueOf(value));
+                writeNativeValue(ORACLE_VALUE_TYPES.get(ORACLE_DECIMAL), negatedValues, Int128.valueOf(value.negate()));
+                BOOLEAN.writeBoolean(secondRows, row == 1);
             }
         }
-        Block[] blocks = new Block[1 + ORACLE_VALUE_TYPES.size()];
+        Block[] blocks = new Block[1 + ORACLE_VALUE_TYPES.size() + 2];
         blocks[0] = keys.build();
-        for (int channel = 1; channel < blocks.length; channel++) {
+        for (int channel = 1; channel <= ORACLE_VALUE_TYPES.size(); channel++) {
             blocks[channel] = RunLengthEncodedBlock.create(ORACLE_VALUE_TYPES.get(channel - 1), null, 2 * groupCount);
         }
         blocks[1 + ORACLE_HUGE_DECIMAL] = values.build();
+        blocks[1 + ORACLE_DECIMAL] = negatedValues.build();
+        blocks[1 + ORACLE_VALUE_TYPES.size()] = secondRows.build();
+        blocks[2 + ORACLE_VALUE_TYPES.size()] = RunLengthEncodedBlock.create(BOOLEAN, true, 2 * groupCount);
         return new Page(blocks);
+    }
+
+    // the page with its huge decimals and decimals in dictionary blocks
+    private static Page withDictionaryHugeDecimals(Page page)
+    {
+        int positionCount = page.getPositionCount();
+        Block[] blocks = new Block[page.getChannelCount()];
+        for (int channel = 0; channel < blocks.length; channel++) {
+            blocks[channel] = page.getBlock(channel);
+        }
+        for (int channel : new int[] {1 + ORACLE_HUGE_DECIMAL, 1 + ORACLE_DECIMAL}) {
+            blocks[channel] = DictionaryBlock.create(positionCount, blocks[channel], IntStream.range(0, positionCount).toArray());
+        }
+        return new Page(positionCount, blocks);
     }
 
     private OracleRun runOracleCase(

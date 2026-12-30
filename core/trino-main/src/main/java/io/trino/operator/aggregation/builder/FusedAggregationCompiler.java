@@ -25,12 +25,15 @@ import io.airlift.classfile.ForLoop;
 import io.airlift.classfile.IfStatement;
 import io.airlift.classfile.MethodDefinition;
 import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Statement;
 import io.airlift.classfile.Variable;
 import io.airlift.log.Logger;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableLoadingCache;
 import io.trino.operator.FixedSizeRecords;
 import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
+import io.trino.operator.aggregation.state.FlatStateFactory.PendingAdd;
+import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.AccumulatorState;
@@ -50,6 +53,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
 import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantLong;
 import static io.airlift.classfile.BytecodeExpressions.inlineIf;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
@@ -83,13 +87,25 @@ import static java.util.concurrent.TimeUnit.HOURS;
  * toPosition, arguments, selection, owners)}: the slabs of the rows, the group id of each
  * position, the range of positions, the argument blocks of the members in batch order, the
  * selection byte of each position (ignored by the loop over every position), and the flat states
- * of the members in batch order, which keep any field a view reads outside the row.
+ * of the members in batch order, which keep any field a view reads outside the row. A loop can
+ * stop before the end of the range; it returns the next position to add, which is
+ * {@code toPosition} once it has added the whole range.
  * <p>
  * Each batch has one pair for when every argument of the batch is a value block, and another for
  * when an argument of the batch is dictionary or run-length encoded. The loops for value blocks
  * require every argument to be a value block. Encoded pages can be rare, and with a single pair, a
  * few of them would make the JIT discard the loop it compiled for value blocks and compile a much
  * larger one for both kinds of block, and the loop runs slower code until then.
+ * <p>
+ * A view that adds to a field kept outside the row, such as the overflow counter of a decimal sum,
+ * only sums the addends (see {@link PendingAdd}). The loop reads each such sum after
+ * the member's input function, and a row with a sum other than zero ends the loop over positions;
+ * the method then passes the sums to their owners and returns the next position. The calls to the
+ * owners stay out of the loop over positions, where even a call that is never made would keep the
+ * JIT from strip mining the loop and eliminating its range checks. The loop over positions is also
+ * the only loop of the method: a loop around it, to continue after such a row, would keep the JIT
+ * from hoisting the checks of the loop over positions in front of it (loop predication). The loops
+ * of a batch with no such view always return {@code toPosition}.
  * <p>
  * Loops bake in the views' placements and the row size, so a compiled update serves only the
  * layout it was compiled for.
@@ -99,7 +115,7 @@ public final class FusedAggregationCompiler
     private static final Logger log = Logger.get(FusedAggregationCompiler.class);
 
     private static final MethodType LOOP_TYPE = methodType(
-            void.class,
+            int.class,
             byte[][].class,
             int[].class,
             int.class,
@@ -257,9 +273,9 @@ public final class FusedAggregationCompiler
     /**
      * The two loops of a batch for one kind of page.
      *
-     * @param allPositions a loop that adds every position in the range
-     * @param selectedPositions a loop that adds each position in the range to the members selected
-     *         by the position's selection byte
+     * @param allPositions a loop that adds the positions of the range up to the one it returns
+     * @param selectedPositions a loop that adds the positions of the range up to the one it returns
+     *         to the members selected by the position's selection byte
      */
     record Loops(MethodHandle allPositions, MethodHandle selectedPositions)
     {
@@ -313,21 +329,21 @@ public final class FusedAggregationCompiler
         {
             for (int batch = 0; batch < batches.size(); batch++) {
                 // every view of the batch is generated once, and shared by its loops
-                List<List<MethodHandle>> viewConstructors = batches.get(batch).stream()
+                List<List<ViewClass>> views = batches.get(batch).stream()
                         .map(members::get)
                         .map(member -> member.states().stream()
-                                .map(StatePlacement::generateViewConstructor)
+                                .map(StatePlacement::generateView)
                                 .collect(toImmutableList()))
                         .collect(toImmutableList());
                 for (boolean encoded : new boolean[] {false, true}) {
-                    generateLoop(allPositionsName(batch, encoded), batches.get(batch), viewConstructors, false, encoded);
-                    generateLoop(selectedPositionsName(batch, encoded), batches.get(batch), viewConstructors, true, encoded);
+                    generateLoop(allPositionsName(batch, encoded), batches.get(batch), views, false, encoded);
+                    generateLoop(selectedPositionsName(batch, encoded), batches.get(batch), views, true, encoded);
                 }
             }
             return compileHiddenClassUnit(definition.build());
         }
 
-        private void generateLoop(String name, List<Integer> batch, List<List<MethodHandle>> viewConstructors, boolean selected, boolean encoded)
+        private void generateLoop(String name, List<Integer> batch, List<List<ViewClass>> views, boolean selected, boolean encoded)
         {
             Parameter slabs = arg("slabs", byte[][].class);
             Parameter groupIds = arg("groupIds", int[].class);
@@ -336,7 +352,7 @@ public final class FusedAggregationCompiler
             Parameter arguments = arg("arguments", Block[].class);
             Parameter selection = arg("selection", byte[].class);
             Parameter owners = arg("owners", GroupedAccumulatorState[].class);
-            MethodDefinition method = definition.method(name, void.class, slabs, groupIds, fromPosition, toPosition, arguments, selection, owners).access(PUBLIC, STATIC);
+            MethodDefinition method = definition.method(name, int.class, slabs, groupIds, fromPosition, toPosition, arguments, selection, owners).access(PUBLIC, STATIC);
             CodeBlock.Builder body = method.body();
 
             // per call: each argument's value block, and in the loops for encoded pages the block and
@@ -366,6 +382,9 @@ public final class FusedAggregationCompiler
                 }
             }
 
+            // per call: the row's pending sum of each field a view adds to without its owner
+            List<PendingSum> pendingSums = new ArrayList<>();
+
             // per position: the group's row, found once for every member
             Variable position = body.declare(int.class, "position");
             CodeBlock.Builder positionBody = CodeBlock.blockBuilder();
@@ -382,9 +401,27 @@ public final class FusedAggregationCompiler
             }
             for (int batchMember = 0; batchMember < batch.size(); batchMember++) {
                 Member member = members.get(batch.get(batchMember));
+                // a view whose pending sums the loop reads stays in a local of the member's block, and the
+                // loop carries the sums, not the view: a view still live where the code of other members
+                // joins could keep the JIT from removing its allocation
+                CodeBlock.Builder memberBody = CodeBlock.blockBuilder();
                 List<BytecodeExpression> inputArguments = new ArrayList<>();
+                List<Statement> readPendingSums = new ArrayList<>();
                 for (int state = 0; state < member.states().size(); state++) {
-                    inputArguments.add(boundMethodHandle(viewConstructors.get(batchMember).get(state)).invoke(slab, base, groupId, ownerVariables.get(stateIndex)));
+                    ViewClass view = views.get(batchMember).get(state);
+                    BytecodeExpression newView = boundMethodHandle(view.constructor()).invoke(slab, base, groupId, ownerVariables.get(stateIndex));
+                    if (view.pendingAdds().isEmpty()) {
+                        inputArguments.add(newView);
+                    }
+                    else {
+                        Variable viewVariable = memberBody.declare("view" + stateIndex, newView);
+                        inputArguments.add(viewVariable);
+                        for (PendingAdd pendingAdd : view.pendingAdds()) {
+                            Variable sum = body.declare("pending" + pendingSums.size(), constantLong(0));
+                            pendingSums.add(new PendingSum(sum, pendingAdd.addToOwner(), ownerVariables.get(stateIndex)));
+                            readPendingSums.add(sum.set(boundMethodHandle(pendingAdd.pending()).invoke(viewVariable)));
+                        }
+                    }
                     stateIndex++;
                 }
                 for (int argument = 0; argument < member.argumentCount(); argument++) {
@@ -394,15 +431,44 @@ public final class FusedAggregationCompiler
                     argumentIndex++;
                 }
                 BytecodeExpression input = boundMethodHandle(member.inputFunction()).invoke(inputArguments.toArray(BytecodeExpression[]::new));
+                Statement update = input;
+                if (!readPendingSums.isEmpty()) {
+                    memberBody.append(input);
+                    for (Statement readPendingSum : readPendingSums) {
+                        memberBody.append(readPendingSum);
+                    }
+                    update = memberBody.build();
+                }
                 if (selected) {
                     positionBody.append(IfStatement.builder()
                             .condition(selectedMembers.bitwiseAnd(constantInt(1 << batchMember)).notEqual(constantInt(0)))
-                            .then(input)
+                            .then(update)
                             .build());
                 }
                 else {
-                    positionBody.append(input);
+                    positionBody.append(update);
                 }
+            }
+
+            ForLoop.Builder positions = ForLoop.builder();
+            if (!pendingSums.isEmpty()) {
+                // A row with a pending sum ends the loop over positions, so the loop holds no call to
+                // an owner: a call in the loop, even one never made, costs it strip mining and range
+                // check elimination. The sums are reset for each row and ORed into a single test, which
+                // a sum that is almost always zero keeps predictable.
+                CodeBlock.Builder resetPendingSums = CodeBlock.blockBuilder();
+                BytecodeExpression anyPendingSum = null;
+                for (PendingSum pendingSum : pendingSums) {
+                    resetPendingSums.append(pendingSum.sum().set(constantLong(0)));
+                    anyPendingSum = anyPendingSum == null ? pendingSum.sum() : anyPendingSum.bitwiseOr(pendingSum.sum());
+                }
+                positionBody = CodeBlock.blockBuilder()
+                        .append(resetPendingSums.build())
+                        .append(positionBody.build())
+                        .append(IfStatement.builder()
+                                .condition(anyPendingSum.notEqual(constantLong(0)))
+                                .then(positions.breakLoop())
+                                .build());
             }
 
             if (selected) {
@@ -415,14 +481,36 @@ public final class FusedAggregationCompiler
             else {
                 loopBody.append(positionBody.build());
             }
-            body.append(ForLoop.builder()
-                    .initialize(position.set(fromPosition))
-                    .condition(position.lessThan(toPosition))
-                    .update(position.increment())
-                    .body(loopBody.build())
-                    .build());
-            body.ret();
+
+            body.append(position.set(fromPosition))
+                    .append(positions
+                            .condition(position.lessThan(toPosition))
+                            .update(position.increment())
+                            .body(loopBody.build())
+                            .build());
+            if (!pendingSums.isEmpty()) {
+                // the loop over positions stopped at a row with a pending sum: pass each sum other than
+                // zero to its owner, and return the next position, where the caller continues
+                CodeBlock.Builder passPendingSums = CodeBlock.blockBuilder();
+                for (PendingSum pendingSum : pendingSums) {
+                    passPendingSums.append(IfStatement.builder()
+                            .condition(pendingSum.sum().notEqual(constantLong(0)))
+                            .then(boundMethodHandle(pendingSum.addToOwner()).invoke(pendingSum.owner(), groupIds.getElement(position), pendingSum.sum()))
+                            .build());
+                }
+                body.append(IfStatement.builder()
+                        .condition(position.lessThan(toPosition))
+                        .then(passPendingSums.ret(position.add(constantInt(1))).build())
+                        .build());
+            }
+            body.ret(toPosition);
         }
+
+        /**
+         * A row's pending sum of a field that a view adds to without its owner, the method that adds
+         * it to the owner ({@link PendingAdd#addToOwner}), and the owner.
+         */
+        private record PendingSum(Variable sum, MethodHandle addToOwner, Variable owner) {}
 
         /**
          * An argument's value block, and the expression for the position in that value block of a

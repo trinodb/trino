@@ -23,6 +23,14 @@ import java.lang.annotation.Target;
  * counter. A flat state keeps the field outside its row, in an array it creates when
  * the field is first set to a value other than zero. The annotation affects only flat rows,
  * not the single or per-field states, and the getter cannot also declare an initial value.
+ * <p>
+ * A state whose factory is a {@link FlattenableStateFactory} can add to the field through a
+ * default {@code void} method that takes a {@code long}, named {@code add} followed by the field's
+ * name, such as {@code addOverflow}, and leaves the field untouched for zero. The view a fused
+ * update makes of a row overrides it to only sum the addends, with no branch or call, and the fused
+ * loop passes a sum other than zero on to the flat state after the row, so the rarely taken update
+ * can neither make the view escape nor put a call in the loop. A generated state with such a
+ * default method is kept per field.
  */
 @Retention(RetentionPolicy.RUNTIME)
 @Target(ElementType.METHOD)

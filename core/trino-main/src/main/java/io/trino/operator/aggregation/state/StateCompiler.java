@@ -45,6 +45,7 @@ import io.trino.array.SqlRowBigArray;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.aggregation.state.FlatAggregationStateLayout.StatePlacement;
 import io.trino.operator.aggregation.state.FlatStateCompiler.FlatValueOperators;
+import io.trino.operator.aggregation.state.FlatStateFactory.ViewClass;
 import io.trino.operator.aggregation.state.FlatStateField.UnplacedField;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
@@ -111,6 +112,7 @@ import static io.airlift.classfile.DescriptorUtils.methodType;
 import static io.airlift.classfile.Parameter.arg;
 import static io.trino.operator.FixedSizeRecords.MAX_SLAB_BYTES;
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generateFlatStateClass;
+import static io.trino.operator.aggregation.state.FlatStateCompiler.generateFlatStateView;
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generateObjectInOutFlatStateClass;
 import static io.trino.operator.aggregation.state.FlatStateCompiler.generatePrimitiveInOutFlatStateClass;
 import static io.trino.spi.StandardErrorCode.FUNCTION_NOT_FOUND;
@@ -923,14 +925,14 @@ public final class StateCompiler
     private static <T extends AccumulatorState> Function<AccumulatorStateFactory<T>, AccumulatorStateFactory<T>> flatStateFactories(Class<T> clazz)
     {
         FlatStateDefinition definition = FlatStateDefinition.BY_STATE_INTERFACE.get(clazz);
-        Optional<Function<StatePlacement, MethodHandle>> viewConstructor;
+        Optional<Function<StatePlacement, ViewClass>> viewGenerator;
         if (clazz.isAnnotationPresent(ConditionallyUpdated.class)) {
-            viewConstructor = Optional.empty();
+            viewGenerator = Optional.empty();
         }
         else {
-            viewConstructor = Optional.of(definition.viewConstructor());
+            viewGenerator = Optional.of(definition.viewGenerator());
         }
-        return factory -> new FlatStateFactory<>(factory, definition.fields(), definition.constructor(), viewConstructor);
+        return factory -> new FlatStateFactory<>(factory, definition.fields(), definition.constructor(), viewGenerator);
     }
 
     private static FlatStateDefinition flatStateDefinition(Class<? extends AccumulatorState> clazz)
@@ -947,8 +949,8 @@ public final class StateCompiler
                 .collect(toImmutableList());
         return new FlatStateDefinition(
                 flatFields,
-                Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields, Optional.empty())),
-                placement -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields, Optional.of(placement)));
+                Suppliers.memoize(() -> generateFlatStateClass(clazz, flatFields, rarelyNonZeroFields)),
+                placement -> generateFlatStateView(clazz, flatFields, rarelyNonZeroFields, placement));
     }
 
     /**
@@ -971,7 +973,7 @@ public final class StateCompiler
      * The flat fields of a state interface, the constructor of its flat class, and the generator of
      * its views, shared by every factory of the interface.
      */
-    private record FlatStateDefinition(List<FlatStateField> fields, Supplier<MethodHandle> constructor, Function<StatePlacement, MethodHandle> viewConstructor)
+    private record FlatStateDefinition(List<FlatStateField> fields, Supplier<MethodHandle> constructor, Function<StatePlacement, ViewClass> viewGenerator)
     {
         // Every aggregation over a state interface shares one flat class, so aggregations do not
         // multiply the classes the interface's default methods see. The flat fields depend only on
@@ -990,7 +992,7 @@ public final class StateCompiler
         {
             fields = ImmutableList.copyOf(requireNonNull(fields, "fields is null"));
             requireNonNull(constructor, "constructor is null");
-            requireNonNull(viewConstructor, "viewConstructor is null");
+            requireNonNull(viewGenerator, "viewGenerator is null");
         }
     }
 
