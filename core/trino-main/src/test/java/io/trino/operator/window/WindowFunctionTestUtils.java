@@ -16,6 +16,7 @@ package io.trino.operator.window;
 import com.google.common.collect.ImmutableList;
 import io.trino.operator.PagesIndex;
 import io.trino.spi.Page;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
@@ -158,6 +159,7 @@ final class WindowFunctionTestUtils
     {
         private final int countedChannel;
         private long nullChecks;
+        private long rawBlockReads;
 
         CountingWindowIndex(PagesIndex pagesIndex, int countedChannel)
         {
@@ -170,6 +172,11 @@ final class WindowFunctionTestUtils
             return nullChecks;
         }
 
+        long rawBlockReads()
+        {
+            return rawBlockReads;
+        }
+
         @Override
         public boolean isNull(int channel, int position)
         {
@@ -177,6 +184,15 @@ final class WindowFunctionTestUtils
                 nullChecks++;
             }
             return super.isNull(channel, position);
+        }
+
+        @Override
+        public Block getRawBlock(int channel, int position)
+        {
+            if (channel == countedChannel) {
+                rawBlockReads++;
+            }
+            return super.getRawBlock(channel, position);
         }
     }
 }
