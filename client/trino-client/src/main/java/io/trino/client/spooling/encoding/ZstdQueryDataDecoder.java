@@ -15,10 +15,6 @@ package io.trino.client.spooling.encoding;
 
 import io.trino.client.QueryDataDecoder;
 
-import java.io.IOException;
-
-import static java.lang.String.format;
-
 public class ZstdQueryDataDecoder
         extends CompressedQueryDataDecoder
 {
@@ -28,13 +24,9 @@ public class ZstdQueryDataDecoder
     }
 
     @Override
-    void decompress(byte[] bytes, byte[] output)
-            throws IOException
+    int decompress(byte[] input, byte[] output)
     {
-        int decompressedSize = DecompressionUtils.decompressZstd(bytes, output);
-        if (decompressedSize != output.length) {
-            throw new IOException(format("Decompressed size does not match expected segment size, expected %d, got %d", decompressedSize, output.length));
-        }
+        return DecompressionUtils.decompressZstd(input, output);
     }
 
     @Override

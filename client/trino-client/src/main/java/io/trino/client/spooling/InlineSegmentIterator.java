@@ -17,7 +17,6 @@ import com.google.common.collect.AbstractIterator;
 import io.trino.client.CloseableIterator;
 import io.trino.client.QueryDataDecoder;
 
-import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
@@ -48,7 +47,7 @@ class InlineSegmentIterator
     {
         if (iterator == null) {
             try {
-                iterator = decoder.decode(new ByteArrayInputStream(segment.getData()), segment.getMetadata());
+                iterator = decoder.decode(segment.getData(), segment.getMetadata());
                 segment = null;
             }
             catch (IOException e) {
@@ -56,13 +55,20 @@ class InlineSegmentIterator
             }
         }
         if (currentRow == rowsCount) {
+            // A segment that declares no rows has no last row to make this check with
+            verify(!iterator.hasNext(), "Segment has more rows than the %s declared", rowsCount);
             unload();
             return endOfData();
         }
 
         currentRow++;
         verify(iterator.hasNext(), "Iterator should have more rows, current: %s, count: %s", currentRow, rowsCount);
-        return iterator.next();
+        List<Object> row = iterator.next();
+        if (currentRow == rowsCount) {
+            // Checked with the last row, as a reader that knows the row count does not ask for another
+            verify(!iterator.hasNext(), "Segment has more rows than the %s declared", rowsCount);
+        }
+        return row;
     }
 
     private void unload()

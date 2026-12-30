@@ -45,6 +45,13 @@ public class JsonQueryDataDecoder
     }
 
     @Override
+    public CloseableIterator<List<Object>> decode(byte[] input, DataAttributes queryAttributes)
+            throws IOException
+    {
+        return JsonIterators.forBytes(input, decoders);
+    }
+
+    @Override
     public String encoding()
     {
         return "json";

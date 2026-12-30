@@ -43,6 +43,7 @@ import static io.trino.client.spooling.Segment.spooled;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class TestResultRowsDecoder
 {
@@ -212,6 +213,22 @@ class TestResultRowsDecoder
             assertThat(acknowledged.get()).isEqualTo(2);
 
             assertThat(iterator.hasNext()).isFalse();
+        }
+    }
+
+    @Test
+    public void testRejectsSegmentWithMoreRowsThanDeclared()
+            throws Exception
+    {
+        try (ResultRowsDecoder decoder = new ResultRowsDecoder(new StaticLoader(new AtomicInteger(), new AtomicInteger()), false)) {
+            // A segment that declares no rows is checked as well
+            for (long declared : new long[] {0, 1}) {
+                Segment inline = inlined("[[2137], [1337]]".getBytes(UTF_8), DataAttributes.builder().set(DataAttribute.ROWS_COUNT, declared).build());
+                assertThatThrownBy(() -> eagerlyMaterialize(decoder.toRows(fromSegments(inline))))
+                        .hasMessageContaining("Segment has more rows than the " + declared + " declared");
+                assertThatThrownBy(() -> eagerlyMaterialize(decoder.toRows(fromSegments(spooledSegment(declared)))))
+                        .hasMessageContaining("Segment has more rows than the " + declared + " declared");
+            }
         }
     }
 

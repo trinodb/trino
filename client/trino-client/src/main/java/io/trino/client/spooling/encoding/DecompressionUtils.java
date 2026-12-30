@@ -13,6 +13,7 @@
  */
 package io.trino.client.spooling.encoding;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.airlift.compress.lz4.Lz4Decompressor;
 import io.airlift.compress.zstd.ZstdDecompressor;
 
@@ -20,6 +21,7 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandles;
 import java.util.Optional;
 
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static java.lang.invoke.MethodType.methodType;
 
 public class DecompressionUtils
@@ -29,27 +31,38 @@ public class DecompressionUtils
             createNativeDecompressor("io.airlift.compress.v3.lz4.Lz4NativeDecompressor");
     private static final Optional<NativeDecompressor> ZSTD_NATIVE_DECOMPRESSOR =
             createNativeDecompressor("io.airlift.compress.v3.zstd.ZstdNativeDecompressor");
+    private static final Lz4Decompressor LZ4_JAVA_DECOMPRESSOR = new Lz4Decompressor();
 
     private DecompressionUtils() {}
 
     public static int decompressLZ4(byte[] input, byte[] output)
     {
-        if (LZ4_NATIVE_DECOMPRESSOR.isEmpty()) {
-            Lz4Decompressor decompressor = new Lz4Decompressor();
-            return decompressor.decompress(input, 0, input.length, output, 0, output.length);
+        if (LZ4_NATIVE_DECOMPRESSOR.isPresent()) {
+            return LZ4_NATIVE_DECOMPRESSOR.get().decompress(input, output);
         }
-
-        return LZ4_NATIVE_DECOMPRESSOR.get().decompress(input, output);
+        return decompressLZ4Java(input, output);
     }
 
     public static int decompressZstd(byte[] input, byte[] output)
     {
-        if (ZSTD_NATIVE_DECOMPRESSOR.isEmpty()) {
-            ZstdDecompressor decompressor = new ZstdDecompressor();
-            return decompressor.decompress(input, 0, input.length, output, 0, output.length);
+        if (ZSTD_NATIVE_DECOMPRESSOR.isPresent()) {
+            return ZSTD_NATIVE_DECOMPRESSOR.get().decompress(input, output);
         }
+        return decompressZstdJava(input, output);
+    }
 
-        return ZSTD_NATIVE_DECOMPRESSOR.get().decompress(input, output);
+    // The clients ship without the native decompressors, so these are what they run
+    @VisibleForTesting
+    static int decompressLZ4Java(byte[] input, byte[] output)
+    {
+        return LZ4_JAVA_DECOMPRESSOR.decompress(input, 0, input.length, output, 0, output.length);
+    }
+
+    @VisibleForTesting
+    static int decompressZstdJava(byte[] input, byte[] output)
+    {
+        // Unlike the LZ4 one, the Zstd decompressor keeps the state of the frame it decodes, so it cannot be shared
+        return new ZstdDecompressor().decompress(input, 0, input.length, output, 0, output.length);
     }
 
     private static Optional<NativeDecompressor> createNativeDecompressor(String clazzName)
@@ -75,23 +88,31 @@ public class DecompressionUtils
     // Holds the method handles resolved once at class initialization to avoid a virtual lookup on every segment decode.
     private static final class NativeDecompressor
     {
-        private final MethodHandle constructor;
+        // Native decompressors are not thread-safe; reuse one per thread.
+        private final ThreadLocal<Object> instance;
         private final MethodHandle decompress;
 
-        private NativeDecompressor(MethodHandle constructor, MethodHandle decompress)
+        public NativeDecompressor(MethodHandle constructor, MethodHandle decompress)
         {
-            this.constructor = constructor;
+            this.instance = ThreadLocal.withInitial(() -> {
+                try {
+                    return constructor.invoke();
+                }
+                catch (Throwable e) {
+                    throwIfUnchecked(e);
+                    throw new RuntimeException(e);
+                }
+            });
             this.decompress = decompress;
         }
 
         public int decompress(byte[] input, byte[] output)
         {
             try {
-                // The native decompressors are not guaranteed to be thread-safe, so a fresh instance is created per call
-                Object decompressor = constructor.invoke();
-                return (int) decompress.invoke(decompressor, input, 0, input.length, output, 0, output.length);
+                return (int) decompress.invoke(instance.get(), input, 0, input.length, output, 0, output.length);
             }
             catch (Throwable e) {
+                throwIfUnchecked(e);
                 throw new RuntimeException(e);
             }
         }
