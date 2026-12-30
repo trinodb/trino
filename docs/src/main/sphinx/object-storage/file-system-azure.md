@@ -25,7 +25,7 @@ system support:
 * - `azure.auth-type`
   - Authentication type to use for Azure Storage access. Defaults to `DEFAULT` which
     loads from environment variables if configured or [](azure-user-assigned-managed-identity-authentication). 
-    Use `ACCESS_KEY` for [](azure-access-key-authentication) or and `OAUTH` 
+    Use `ACCESS_KEY` for [](azure-access-key-authentication) and `OAUTH` 
     for [](azure-oauth-authentication).
 * - `azure.endpoint`
   - Hostname suffix of the Azure storage endpoint.
@@ -104,7 +104,7 @@ Storage:
   - Must be set to `ACCESS_KEY`.
 * - `azure.access-key`
   - The decrypted access key for the Azure Storage account. Requires
-    authentication type `ACCESSS_KEY`.
+    authentication type `ACCESS_KEY`.
 :::
 
 (azure-oauth-authentication)=
