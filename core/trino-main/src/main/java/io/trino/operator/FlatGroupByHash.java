@@ -22,10 +22,13 @@ import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariantBlock;
 import io.trino.spi.type.Type;
 
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -34,6 +37,8 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.operator.FlatHash.sumExact;
+import static io.trino.operator.ShreddedVariantSizeLimit.isBinaryFormWithinLimit;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Math.min;
 import static java.lang.Math.multiplyExact;
 
@@ -48,6 +53,7 @@ public class FlatGroupByHash
     private final FlatHash flatHash;
     private final InterpretedHashGenerator hashGenerator;
     private final int groupByChannelCount;
+    private final int[] variantChannels;
 
     private final boolean borrowedInput;
     private final boolean processDictionary;
@@ -81,6 +87,9 @@ public class FlatGroupByHash
         this.flatHash = new FlatHash(hashStrategyCompiler.getFlatHashStrategy(hashTypes), cacheHashValue, expectedSize, checkMemoryReservation);
         this.hashGenerator = hashStrategyCompiler.getInterpretedHashGenerator(hashTypes);
         this.groupByChannelCount = hashTypes.size();
+        this.variantChannels = IntStream.range(0, hashTypes.size())
+                .filter(channel -> hashTypes.get(channel).equals(VARIANT))
+                .toArray();
 
         checkArgument(expectedSize > 0, "expectedSize must be greater than zero");
 
@@ -98,6 +107,7 @@ public class FlatGroupByHash
         this.flatHash = other.flatHash.copy();
         this.hashGenerator = other.hashGenerator;
         groupByChannelCount = other.groupByChannelCount;
+        variantChannels = other.variantChannels;
         borrowedInput = other.borrowedInput;
         processDictionary = other.processDictionary;
         denseLookup = other.denseLookup == null ? null : other.denseLookup.copy();
@@ -130,7 +140,7 @@ public class FlatGroupByHash
             return new int[0];
         }
         // Bypass the dense lookup and dictionary look-backs because they add unseen groups.
-        // Use a separate array for input blocks because getBlocksFromPage reuses currentBlocks.
+        // Use a separate array for input blocks because prepareBlocks reuses currentBlocks and charges for converted variants.
         Block[] blocks = new Block[groupByChannelCount];
         for (int i = 0; i < groupByChannelCount; i++) {
             blocks[i] = page.getBlock(i);
@@ -220,7 +230,7 @@ public class FlatGroupByHash
         }
 
         currentPageSizeInBytes = borrowedInput ? 0 : page.getRetainedSizeInBytes();
-        Block[] blocks = getBlocksFromPage(page);
+        Block[] blocks = prepareBlocks(page);
 
         if (isRunLengthEncoded(blocks)) {
             return new AddRunLengthEncodedPageWork(blocks);
@@ -245,7 +255,7 @@ public class FlatGroupByHash
         // the page and the group ids it returns are reserved until the caller takes the group ids
         // the caller reserves a borrowed page, but the work owns the group ids
         currentPageSizeInBytes = (borrowedInput ? 0 : page.getRetainedSizeInBytes()) + sizeOfIntArray(page.getPositionCount());
-        Block[] blocks = getBlocksFromPage(page);
+        Block[] blocks = prepareBlocks(page);
 
         if (isRunLengthEncoded(blocks)) {
             return new GetRunLengthEncodedGroupIdsWork(blocks);
@@ -319,14 +329,43 @@ public class FlatGroupByHash
         return false;
     }
 
-    private Block[] getBlocksFromPage(Page page)
+    private Block[] prepareBlocks(Page page)
     {
         Block[] blocks = currentBlocks;
         checkArgument(page.getChannelCount() == blocks.length);
         for (int i = 0; i < blocks.length; i++) {
             blocks[i] = page.getBlock(i);
         }
+        for (int channel : variantChannels) {
+            // a dictionary stays as it is, because the look-backs recognize it by identity
+            // a page that would grow too much stays shredded, and its variants are rebuilt one at a time
+            if (blocks[channel] instanceof VariantBlock variantBlock && variantBlock.isShredded() && isBinaryFormWithinLimit(variantBlock)) {
+                blocks[channel] = unshred(variantBlock);
+            }
+        }
         return blocks;
+    }
+
+    /**
+     * Returns the block with every variant in binary form, and charges for it until the page is done. Otherwise, each variant would be
+     * rebuilt from the shredded columns every time it is hashed, compared, or stored.
+     */
+    private VariantBlock unshred(VariantBlock block)
+    {
+        int positionCount = block.getPositionCount();
+        Block shreddedMetadata = block.getShreddedMetadata();
+        Optional<long[]> valueIsValid = Optional.ofNullable(block.getRawValueIsValid());
+        // A shredded block holds on to its binary form. Other operators can keep the input block for much longer than this page takes,
+        // so convert another block that shares its columns.
+        VariantBlock temporaryBlock = VariantBlock.createShredded(positionCount, shreddedMetadata, block.getShreddingSchema(), block.getShreddedRoot(), valueIsValid);
+        Block metadata = temporaryBlock.getMetadata();
+        Block values = temporaryBlock.getValues();
+
+        currentPageSizeInBytes += values.getRetainedSizeInBytes();
+        if (metadata != shreddedMetadata) {
+            currentPageSizeInBytes += metadata.getRetainedSizeInBytes();
+        }
+        return VariantBlock.create(positionCount, metadata, values, valueIsValid);
     }
 
     private void updateDictionaryLookBack(Block dictionary)
