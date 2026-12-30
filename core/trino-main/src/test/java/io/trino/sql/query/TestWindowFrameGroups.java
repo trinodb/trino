@@ -185,6 +185,32 @@ public class TestWindowFrameGroups
     }
 
     @Test
+    public void testWideDecimalOffset()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT array_agg(a) OVER (ORDER BY a GROUPS BETWEEN CAST(1 AS decimal(38, 0)) PRECEDING AND CAST(1 AS decimal(20, 0)) FOLLOWING)
+                FROM (VALUES 1, 2, 2, 3, 4) t(a)
+                """))
+                .matches("VALUES ARRAY[1, 2, 2], ARRAY[1, 2, 2, 3], ARRAY[1, 2, 2, 3], ARRAY[2, 2, 3, 4], ARRAY[3, 4]");
+    }
+
+    @Test
+    public void testNonConstantWideDecimalOffset()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT array_agg(a) OVER (ORDER BY a GROUPS BETWEEN x PRECEDING AND CURRENT ROW)
+                FROM (VALUES
+                    (1, DECIMAL '00000000000000000000000000000000000000'),
+                    (2, DECIMAL '99999999999999999999999999999999999999'),
+                    (3, DECIMAL '00000000000000000000000000000000000001'),
+                    (4, DECIMAL '00000000000000000000000000000000000000')) t(a, x)
+                """))
+                .matches("VALUES ARRAY[1], ARRAY[1, 2], ARRAY[2, 3], ARRAY[4]");
+    }
+
+    @Test
     public void testNoValueFrameBounds()
     {
         assertThat(assertions.query("SELECT array_agg(a) OVER(ORDER BY a ASC NULLS FIRST GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) " +
