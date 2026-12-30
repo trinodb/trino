@@ -19,7 +19,7 @@ import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.memory.ReclaimPriority;
 import io.trino.memory.QueryContext;
 import io.trino.operator.TaskContext;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.trino.execution.v2.memory.DynamicQueryBudget.BudgetMode.FAIL_AT_BUDGET;

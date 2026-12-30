@@ -14,7 +14,7 @@
 package io.trino.execution.v2;
 
 import com.google.errorprone.annotations.concurrent.GuardedBy;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;

@@ -25,8 +25,8 @@ import io.trino.execution.v2.spill.SlabRunWriter;
 import io.trino.execution.v2.spill.SpillRunHandle;
 import io.trino.execution.v2.spill.SpillRunMetrics;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;

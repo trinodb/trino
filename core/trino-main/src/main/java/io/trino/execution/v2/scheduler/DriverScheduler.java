@@ -28,7 +28,7 @@ import io.trino.execution.v2.memory.ReclaimPriority;
 import io.trino.execution.v2.memory.SpillableOwner;
 import io.trino.operator.DriverContext;
 import io.trino.operator.OperationTimer;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import java.lang.management.ManagementFactory;

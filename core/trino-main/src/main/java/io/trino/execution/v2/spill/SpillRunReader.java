@@ -13,8 +13,8 @@
  */
 package io.trino.execution.v2.spill;
 
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 /// Reads one sealed spill run on the driver thread, in write order.

@@ -15,8 +15,8 @@ package io.trino.execution.v2;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.execution.TaskPipeline;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.base.util.UncheckedCloser;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.ArrayList;

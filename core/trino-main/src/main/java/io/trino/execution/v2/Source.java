@@ -14,7 +14,7 @@
 package io.trino.execution.v2;
 
 import io.trino.metadata.Split;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 
 import java.util.Optional;
 import java.util.OptionalInt;

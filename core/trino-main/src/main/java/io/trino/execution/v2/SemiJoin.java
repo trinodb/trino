@@ -20,7 +20,7 @@ import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.ChannelSet;
 import io.trino.operator.ChannelSet.ChannelSetBuilder;
 import io.trino.operator.ReferenceCount;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.plan.PlanNodeId;

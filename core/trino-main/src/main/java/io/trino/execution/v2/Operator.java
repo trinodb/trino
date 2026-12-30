@@ -13,7 +13,7 @@
  */
 package io.trino.execution.v2;
 
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 
 /**
  * One driver owns an operator and calls it synchronously. Input batches,

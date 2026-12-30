@@ -19,7 +19,7 @@ import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.v2.memory.DriverMemoryLease;
 import io.trino.execution.v2.memory.ReclaimPriority;
 import io.trino.execution.v2.memory.SpillableOwner;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import static io.trino.execution.SplitRunner.BlockedReason.MEMORY;

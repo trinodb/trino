@@ -15,8 +15,8 @@ package io.trino.execution.v2.spill;
 
 import io.airlift.slice.Slice;
 import io.trino.execution.v2.ExecutionContext;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.block.VariableWidthBlock;
 import jakarta.annotation.Nullable;
 
