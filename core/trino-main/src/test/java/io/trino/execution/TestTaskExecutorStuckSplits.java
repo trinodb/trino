@@ -33,6 +33,7 @@ import io.trino.connector.ConnectorServicesProvider;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
@@ -72,6 +73,7 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Predicate;
 
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
@@ -159,6 +161,88 @@ public class TestTaskExecutorStuckSplits
         }
     }
 
+    @ParameterizedTest
+    @EnumSource(ExecutorType.class)
+    @Timeout(30)
+    public void testStuckSplitsWarningThresholdBeforeTimeout(ExecutorType executorType)
+            throws InterruptedException, ExecutionException, TimeoutException
+    {
+        TestingTicker ticker = new TestingTicker();
+        TaskManagementExecutor taskManagementExecutor = new TaskManagementExecutor();
+        Duration warningThreshold = new Duration(10, SECONDS);
+        Duration interruptTimeout = new Duration(30, SECONDS);
+
+        TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
+
+        TaskExecutor taskExecutor = createTaskExecutor(executorType, ticker, warningThreshold);
+        TaskHandle taskHandle = taskExecutor.addTask(
+                taskId,
+                () -> 1.0,
+                1,
+                new Duration(1, SECONDS),
+                OptionalInt.of(1),
+                NO_TASK_MEMORY);
+
+        MockSplitRunner mockSplitRunner = new MockSplitRunner();
+        taskExecutor.enqueueSplits(taskHandle, false, ImmutableList.of(mockSplitRunner));
+
+        taskExecutor.start();
+        try {
+            mockSplitRunner.waitForStart();
+
+            TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
+                    .setInterruptStuckSplitTasksEnabled(true)
+                    .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, SECONDS))
+                    .setInterruptStuckSplitTasksWarningThreshold(warningThreshold)
+                    .setInterruptStuckSplitTasksTimeout(interruptTimeout);
+
+            AtomicBoolean matchPredicate = new AtomicBoolean(false);
+            try (SqlTaskManager sqlTaskManager = createSqlTaskManager(taskManagerConfig, new NodeMemoryConfig(), taskExecutor, taskManagementExecutor, _ -> matchPredicate.get())) {
+                sqlTaskManager.addStateChangeListener(taskId, state -> {
+                    if (state.isTerminatingOrDone() && !taskHandle.isDestroyed()) {
+                        taskExecutor.removeTask(taskHandle);
+                    }
+                });
+
+                // Below warning threshold: not warned and not failed
+                ticker.increment(5, SECONDS);
+                assertThat(getRunAwaySplitCount(taskExecutor)).isEqualTo(0);
+                sqlTaskManager.failStuckSplitTasks();
+                assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.RUNNING);
+
+                // Above warning threshold (15s > 10s), below interrupt timeout (15s < 30s): marks isPrinted() without failing task
+                ticker.increment(10, SECONDS);
+                assertThat(getRunAwaySplitCount(taskExecutor)).isEqualTo(1);
+                assertThat(taskExecutor.getMaxActiveSplitsInfo()).startsWith("1 splits have been continuously active for more than 10.00s\n");
+
+                assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, RunningSplitInfo::isPrinted)).isEmpty();
+                sqlTaskManager.failStuckSplitTasks();
+                assertThat(taskExecutor.getStuckSplitTaskIds(warningThreshold, RunningSplitInfo::isPrinted)).containsExactly(taskId);
+                assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.RUNNING);
+                assertThat(mockSplitRunner.isFinished()).isFalse();
+
+                // Above interrupt timeout (35s > 30s) with non-matching stack predicate: running task stays RUNNING
+                ticker.increment(20, SECONDS);
+                sqlTaskManager.failStuckSplitTasks();
+                assertThat(sqlTaskManager.getTaskInfo(taskId).taskStatus().state()).isEqualTo(TaskState.RUNNING);
+                assertThat(mockSplitRunner.isFinished()).isFalse();
+
+                // Matching stack predicate fails the task
+                matchPredicate.set(true);
+                sqlTaskManager.failStuckSplitTasks();
+
+                mockSplitRunner.waitForFinish();
+                TaskInfo taskInfo = pollTerminatingTaskInfoUntilDone(sqlTaskManager, sqlTaskManager.getTaskInfo(taskId));
+                assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FAILED);
+            }
+        }
+        finally {
+            mockSplitRunner.close();
+            taskExecutor.stop();
+            taskManagementExecutor.close();
+        }
+    }
+
     @Test
     @Timeout(30)
     public void testInterruptedSplitExitClosesPageSource()
@@ -223,6 +307,14 @@ public class TestTaskExecutorStuckSplits
                     8,
                     true);
         };
+    }
+
+    private static long getRunAwaySplitCount(TaskExecutor taskExecutor)
+    {
+        if (taskExecutor instanceof TimeSharingTaskExecutor timeSharing) {
+            return timeSharing.getRunAwaySplitCount();
+        }
+        return ((ThreadPerDriverTaskExecutor) taskExecutor).getRunAwaySplitCount();
     }
 
     private SqlTaskManager createSqlTaskManager(

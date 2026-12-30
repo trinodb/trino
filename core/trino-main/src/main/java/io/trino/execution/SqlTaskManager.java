@@ -1144,6 +1144,7 @@ public class SqlTaskManager
      */
     private class StuckSplitTasksInterrupter
     {
+        private final Duration stuckSplitsWarningThreshold;
         private final Duration interruptStuckSplitTasksTimeout;
         private final Duration stuckSplitsDetectionInterval;
         private final Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate;
@@ -1156,10 +1157,13 @@ public class SqlTaskManager
                 Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate,
                 TaskExecutor taskExecutor)
         {
+            requireNonNull(stuckSplitsWarningThreshold, "stuckSplitsWarningThreshold is null");
+            requireNonNull(interruptStuckSplitTasksTimeout, "interruptStuckSplitTasksTimeout is null");
             checkArgument(interruptStuckSplitTasksTimeout.compareTo(SPLIT_RUN_QUANTA) >= 0, "interruptStuckSplitTasksTimeout must be at least %s", SPLIT_RUN_QUANTA);
             checkArgument(stuckSplitsWarningThreshold.compareTo(interruptStuckSplitTasksTimeout) <= 0, "interruptStuckSplitTasksTimeout cannot be less than stuckSplitsWarningThreshold");
 
-            this.interruptStuckSplitTasksTimeout = requireNonNull(interruptStuckSplitTasksTimeout, "interruptStuckSplitTasksTimeout is null");
+            this.stuckSplitsWarningThreshold = stuckSplitsWarningThreshold;
+            this.interruptStuckSplitTasksTimeout = interruptStuckSplitTasksTimeout;
             this.stuckSplitsDetectionInterval = requireNonNull(stuckSplitDetectionInterval, "stuckSplitsDetectionInterval is null");
             this.stuckSplitStackTracePredicate = requireNonNull(stuckSplitStackTracePredicate, "stuckSplitStackTracePredicate is null");
             this.taskExecutor = requireNonNull(taskExecutor, "taskExecutor is null");
@@ -1172,7 +1176,19 @@ public class SqlTaskManager
 
         private void failStuckSplitTasks()
         {
-            Set<TaskId> stuckSplitTaskIds = taskExecutor.getStuckSplitTaskIds(interruptStuckSplitTasksTimeout,
+            taskExecutor.getStuckSplitTaskIds(
+                    stuckSplitsWarningThreshold,
+                    (RunningSplitInfo splitInfo) -> {
+                        if (!splitInfo.isPrinted()) {
+                            List<StackTraceElement> stackTraceElements = asList(splitInfo.getThread().getStackTrace());
+                            splitInfo.setPrinted();
+                            log.warn("%s is long running with stackTrace:\n%s", splitInfo.getSplitInfo(), stackTraceElements.stream().map(Object::toString).collect(joining(lineSeparator())));
+                        }
+                        return false;
+                    });
+
+            Set<TaskId> stuckSplitTaskIds = taskExecutor.getStuckSplitTaskIds(
+                    interruptStuckSplitTasksTimeout,
                     (RunningSplitInfo splitInfo) -> {
                         List<StackTraceElement> stackTraceElements = asList(splitInfo.getThread().getStackTrace());
                         if (!splitInfo.isPrinted()) {

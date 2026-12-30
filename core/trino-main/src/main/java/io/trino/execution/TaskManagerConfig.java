@@ -650,7 +650,7 @@ public class TaskManagerConfig
     }
 
     @Config("task.interrupt-stuck-split-tasks-warning-threshold")
-    @ConfigDescription("Print out call stacks and generate JMX metrics for splits running longer than the threshold")
+    @ConfigDescription("Log long-running split call stacks, include them at /v1/maxActiveSplits, and generate JMX metrics after this threshold")
     public TaskManagerConfig setInterruptStuckSplitTasksWarningThreshold(Duration interruptStuckSplitTasksWarningThreshold)
     {
         this.interruptStuckSplitTasksWarningThreshold = interruptStuckSplitTasksWarningThreshold;
