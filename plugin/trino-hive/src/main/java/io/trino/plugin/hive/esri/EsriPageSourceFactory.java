@@ -35,7 +35,6 @@ import io.trino.spi.predicate.TupleDomain;
 import java.io.InputStream;
 import java.util.List;
 import java.util.Optional;
-import java.util.OptionalInt;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -71,7 +70,6 @@ public class EsriPageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
             AcidTransaction transaction)
     {
         EsriDeserializer.Format format;

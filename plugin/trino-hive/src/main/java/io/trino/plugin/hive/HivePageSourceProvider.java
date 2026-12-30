@@ -214,7 +214,6 @@ public class HivePageSourceProvider
                     desiredColumns,
                     effectivePredicate,
                     acidInfo,
-                    tableBucketNumber,
                     transaction,
                     memoryContext);
 

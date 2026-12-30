@@ -222,7 +222,6 @@ final class TestOrcBucketScanMemory
                         List.of(KEY),
                         TupleDomain.all(),
                         Optional.empty(),
-                        OptionalInt.of(0),
                         NO_ACID_TRANSACTION,
                         MemoryContext.NO_LIMIT)
                 .orElseThrow();

@@ -63,7 +63,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static io.airlift.slice.SizeOf.sizeOf;
@@ -392,7 +391,6 @@ public class TestParquetPageSourceFactory
                         columns,
                         effectivePredicate,
                         Optional.empty(),
-                        OptionalInt.empty(),
                         NO_ACID_TRANSACTION,
                         memoryContext)
                 .orElseThrow();

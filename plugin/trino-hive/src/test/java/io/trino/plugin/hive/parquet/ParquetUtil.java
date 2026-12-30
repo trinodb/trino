@@ -36,7 +36,6 @@ import java.io.OutputStream;
 import java.nio.file.Files;
 import java.util.List;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -96,7 +95,6 @@ final class ParquetUtil
                         columns,
                         domain,
                         Optional.empty(),
-                        OptionalInt.empty(),
                         NO_ACID_TRANSACTION,
                         MemoryContext.NO_LIMIT)
                 .orElseThrow();
