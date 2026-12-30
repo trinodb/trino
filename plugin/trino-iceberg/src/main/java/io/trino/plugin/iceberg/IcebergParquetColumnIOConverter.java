@@ -125,7 +125,7 @@ public final class IcebergParquetColumnIOConverter
             return Optional.of(new GroupField(type, repetitionLevel, definitionLevel, required, ImmutableList.of(field)));
         }
         if (type == VARIANT) {
-            return Optional.of(constructVariantField(dataSourceId, type, columnIO));
+            return Optional.of(constructVariantField(dataSourceId, columnIO));
         }
         PrimitiveColumnIO primitiveColumnIO = (PrimitiveColumnIO) columnIO;
         return Optional.of(new PrimitiveField(type, required, primitiveColumnIO.getColumnDescriptor(), primitiveColumnIO.getId()));
