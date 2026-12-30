@@ -44,6 +44,7 @@ import java.lang.invoke.MethodType;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -73,9 +74,9 @@ import static java.util.concurrent.TimeUnit.HOURS;
  * function inlined, the JIT removes the views, leaving loads and stores at constant offsets from
  * the row.
  * <p>
- * The members are split into batches ({@link FusedBatchPlanner}), and each batch gets two loops,
+ * The members are split into batches ({@link FusedBatchPlanner}). The loops of a batch come in pairs,
  * one over every position in a range and one over the positions any member selects, each added
- * to the members whose bit is set in the position's selection byte. They are public static
+ * to the members whose bit is set in the position's selection byte. The loops are public static
  * methods of one generated class, called through method handles rather than from one generated
  * method, so the JIT compiles each loop on its own instead of inlining all of them into one method
  * too large for it to inline the members. A loop takes {@code (slabs, groupIds, fromPosition,
@@ -83,6 +84,12 @@ import static java.util.concurrent.TimeUnit.HOURS;
  * position, the range of positions, the argument blocks of the members in batch order, the
  * selection byte of each position (ignored by the loop over every position), and the flat states
  * of the members in batch order, which keep any field a view reads outside the row.
+ * <p>
+ * Each batch has one pair for when every argument of the batch is a value block, and another for
+ * when an argument of the batch is dictionary or run-length encoded. The loops for value blocks
+ * require every argument to be a value block. Encoded pages can be rare, and with a single pair, a
+ * few of them would make the JIT discard the loop it compiled for value blocks and compile a much
+ * larger one for both kinds of block, and the loop runs slower code until then.
  * <p>
  * Loops bake in the views' placements and the row size, so a compiled update serves only the
  * layout it was compiled for.
@@ -145,8 +152,8 @@ public final class FusedAggregationCompiler
                         members.stream()
                                 .map(member -> key.members().get(member).argumentCount())
                                 .collect(toImmutableList()),
-                        lookup.findStatic(loopsClass, allPositionsName(batch), LOOP_TYPE),
-                        lookup.findStatic(loopsClass, selectedPositionsName(batch), LOOP_TYPE)));
+                        findLoops(lookup, loopsClass, batch, false),
+                        findLoops(lookup, loopsClass, batch, true)));
             }
             return Optional.of(new CompiledFusedUpdate(compiledBatches.build()));
         }
@@ -162,6 +169,14 @@ public final class FusedAggregationCompiler
                     key.members().stream().map(Member::aggregation).collect(toImmutableList()));
             return Optional.empty();
         }
+    }
+
+    private static Loops findLoops(MethodHandles.Lookup lookup, Class<?> loopsClass, int batch, boolean encoded)
+            throws ReflectiveOperationException
+    {
+        return new Loops(
+                lookup.findStatic(loopsClass, allPositionsName(batch, encoded), LOOP_TYPE),
+                lookup.findStatic(loopsClass, selectedPositionsName(batch, encoded), LOOP_TYPE));
     }
 
     /**
@@ -222,11 +237,11 @@ public final class FusedAggregationCompiler
      * selection byte.
      *
      * @param argumentCounts the number of arguments of each member's input function
-     * @param allPositions a loop that adds every position in the range
-     * @param selectedPositions a loop that adds each position in the range to the members selected
-     *         by the position's selection byte
+     * @param valueLoops the loops for when every argument of the batch is a value block
+     * @param encodedLoops the loops for when an argument of the batch is dictionary or run-length
+     *         encoded
      */
-    record Batch(List<Integer> members, List<Integer> argumentCounts, MethodHandle allPositions, MethodHandle selectedPositions)
+    record Batch(List<Integer> members, List<Integer> argumentCounts, Loops valueLoops, Loops encodedLoops)
     {
         Batch
         {
@@ -234,6 +249,22 @@ public final class FusedAggregationCompiler
             argumentCounts = ImmutableList.copyOf(requireNonNull(argumentCounts, "argumentCounts is null"));
             checkArgument(!members.isEmpty() && members.size() <= MAX_BATCH_MEMBERS, "a batch has 1 to %s members: %s", MAX_BATCH_MEMBERS, members);
             checkArgument(argumentCounts.size() == members.size(), "expected an argument count per member, got %s for %s", argumentCounts, members);
+            requireNonNull(valueLoops, "valueLoops is null");
+            requireNonNull(encodedLoops, "encodedLoops is null");
+        }
+    }
+
+    /**
+     * The two loops of a batch for one kind of page.
+     *
+     * @param allPositions a loop that adds every position in the range
+     * @param selectedPositions a loop that adds each position in the range to the members selected
+     *         by the position's selection byte
+     */
+    record Loops(MethodHandle allPositions, MethodHandle selectedPositions)
+    {
+        Loops
+        {
             requireNonNull(allPositions, "allPositions is null");
             requireNonNull(selectedPositions, "selectedPositions is null");
         }
@@ -250,14 +281,14 @@ public final class FusedAggregationCompiler
         }
     }
 
-    private static String allPositionsName(int batch)
+    private static String allPositionsName(int batch, boolean encoded)
     {
-        return "addAllPositions" + batch;
+        return (encoded ? "addAllEncodedPositions" : "addAllPositions") + batch;
     }
 
-    private static String selectedPositionsName(int batch)
+    private static String selectedPositionsName(int batch, boolean encoded)
     {
-        return "addSelectedPositions" + batch;
+        return (encoded ? "addSelectedEncodedPositions" : "addSelectedPositions") + batch;
     }
 
     private static final class LoopGenerator
@@ -281,20 +312,22 @@ public final class FusedAggregationCompiler
         CompiledUnit generate()
         {
             for (int batch = 0; batch < batches.size(); batch++) {
-                // every view of the batch is generated once, and shared by its two loops
+                // every view of the batch is generated once, and shared by its loops
                 List<List<MethodHandle>> viewConstructors = batches.get(batch).stream()
                         .map(members::get)
                         .map(member -> member.states().stream()
                                 .map(StatePlacement::generateViewConstructor)
                                 .collect(toImmutableList()))
                         .collect(toImmutableList());
-                generateLoop(allPositionsName(batch), batches.get(batch), viewConstructors, false);
-                generateLoop(selectedPositionsName(batch), batches.get(batch), viewConstructors, true);
+                for (boolean encoded : new boolean[] {false, true}) {
+                    generateLoop(allPositionsName(batch, encoded), batches.get(batch), viewConstructors, false, encoded);
+                    generateLoop(selectedPositionsName(batch, encoded), batches.get(batch), viewConstructors, true, encoded);
+                }
             }
             return compileHiddenClassUnit(definition.build());
         }
 
-        private void generateLoop(String name, List<Integer> batch, List<List<MethodHandle>> viewConstructors, boolean selected)
+        private void generateLoop(String name, List<Integer> batch, List<List<MethodHandle>> viewConstructors, boolean selected, boolean encoded)
         {
             Parameter slabs = arg("slabs", byte[][].class);
             Parameter groupIds = arg("groupIds", int[].class);
@@ -306,17 +339,26 @@ public final class FusedAggregationCompiler
             MethodDefinition method = definition.method(name, void.class, slabs, groupIds, fromPosition, toPosition, arguments, selection, owners).access(PUBLIC, STATIC);
             CodeBlock.Builder body = method.body();
 
-            // per call: each argument's block and value block, and each state's owner
+            // per call: each argument's value block, and in the loops for encoded pages the block and
+            // whether it is a value block; and each state's owner
             List<ArgumentAccess> argumentAccesses = new ArrayList<>();
             List<Variable> ownerVariables = new ArrayList<>();
             for (int memberIndex : batch) {
                 Member member = members.get(memberIndex);
                 for (int argument = 0; argument < member.argumentCount(); argument++) {
                     int index = argumentAccesses.size();
-                    Variable block = body.declare("block" + index, arguments.getElement(constantInt(index)));
-                    Variable values = body.declare("values" + index, block.invoke("getUnderlyingValueBlock", ValueBlock.class));
-                    Variable direct = body.declare("direct" + index, block.instanceOf(ValueBlock.class));
-                    argumentAccesses.add(new ArgumentAccess(block, values, direct));
+                    BytecodeExpression argumentBlock = arguments.getElement(constantInt(index));
+                    if (encoded) {
+                        // on an encoded page, some arguments can still be value blocks, which are read directly
+                        Variable block = body.declare("block" + index, argumentBlock);
+                        Variable values = body.declare("values" + index, block.invoke("getUnderlyingValueBlock", ValueBlock.class));
+                        Variable direct = body.declare("direct" + index, block.instanceOf(ValueBlock.class));
+                        argumentAccesses.add(new ArgumentAccess(values, position -> inlineIf(direct, position, block.invoke("getUnderlyingValuePosition", int.class, position))));
+                    }
+                    else {
+                        Variable values = body.declare("values" + index, argumentBlock.cast(ValueBlock.class));
+                        argumentAccesses.add(new ArgumentAccess(values, UnaryOperator.identity()));
+                    }
                 }
                 for (int state = 0; state < member.states().size(); state++) {
                     int index = ownerVariables.size();
@@ -348,7 +390,7 @@ public final class FusedAggregationCompiler
                 for (int argument = 0; argument < member.argumentCount(); argument++) {
                     ArgumentAccess access = argumentAccesses.get(argumentIndex);
                     inputArguments.add(access.values());
-                    inputArguments.add(access.valuePosition(position));
+                    inputArguments.add(access.valuePosition().apply(position));
                     argumentIndex++;
                 }
                 BytecodeExpression input = boundMethodHandle(member.inputFunction()).invoke(inputArguments.toArray(BytecodeExpression[]::new));
@@ -383,15 +425,9 @@ public final class FusedAggregationCompiler
         }
 
         /**
-         * An argument's block and its value block. A dictionary or run-length encoded block maps
-         * each position to its value block; a value block is read directly.
+         * An argument's value block, and the expression for the position in that value block of a
+         * position of the page.
          */
-        private record ArgumentAccess(Variable block, Variable values, Variable direct)
-        {
-            BytecodeExpression valuePosition(BytecodeExpression position)
-            {
-                return inlineIf(direct, position, block.invoke("getUnderlyingValuePosition", int.class, position));
-            }
-        }
+        private record ArgumentAccess(Variable values, UnaryOperator<BytecodeExpression> valuePosition) {}
     }
 }
