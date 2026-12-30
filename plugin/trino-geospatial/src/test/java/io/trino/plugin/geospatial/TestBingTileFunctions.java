@@ -36,6 +36,7 @@ import static io.trino.operator.scalar.ApplyFunction.APPLY_FUNCTION;
 import static io.trino.plugin.geospatial.BingTile.fromCoordinates;
 import static io.trino.plugin.geospatial.BingTileType.BING_TILE;
 import static io.trino.plugin.geospatial.GeoTestUtils.assertSpatialEquals;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.OperatorType.EQUAL;
 import static io.trino.spi.function.OperatorType.IDENTICAL;
 import static io.trino.spi.type.IntegerType.INTEGER;
@@ -412,6 +413,37 @@ public class TestBingTileFunctions
         // Too many tiles
         assertTrinoExceptionThrownBy(assertions.function("bing_tiles_around", "30.12", "60.0", "20", "100")::evaluate)
                 .hasMessage("The number of tiles covering input rectangle exceeds the limit of 1M. Number of tiles: 36699364. Radius: 100.0 km. Zoom level: 20.");
+    }
+
+    @Test
+    public void testBingTilesAroundWithRadiusTileCountLimit()
+    {
+        assertThat(assertions.expression("cardinality(bing_tiles_around(latitude, longitude, zoom_level, radius))")
+                .binding("latitude", "30.12")
+                .binding("longitude", "60.0")
+                .binding("zoom_level", "16")
+                .binding("radius", "263.8"))
+                .isEqualTo(785658L);
+
+        assertTrinoExceptionThrownBy(assertions.function("bing_tiles_around", "30.12", "60.0", "16", "263.9")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The number of tiles covering input rectangle exceeds the limit of 1M. Number of tiles: 1001000. Radius: 263.9 km. Zoom level: 16.");
+    }
+
+    @Test
+    public void testBingTilesAroundWithRadiusTileCountExceedsIntegerRange()
+    {
+        assertTrinoExceptionThrownBy(assertions.function("bing_tiles_around", "0.0", "0.0", "20", "1000.0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The number of tiles covering input rectangle exceeds the limit of 1M. Number of tiles: 2756028340. Radius: 1000.0 km. Zoom level: 20.");
+
+        assertTrinoExceptionThrownBy(assertions.function("bing_tiles_around", "30.12", "60.0", "21", "540.4")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The number of tiles covering input rectangle exceeds the limit of 1M. Number of tiles: 4295619977. Radius: 540.4 km. Zoom level: 21.");
+
+        assertTrinoExceptionThrownBy(assertions.function("bing_tiles_around", "30.12", "60.0", "23", "1000.0")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The number of tiles covering input rectangle exceeds the limit of 1M. Number of tiles: 236734419910. Radius: 1000.0 km. Zoom level: 23.");
     }
 
     @Test
