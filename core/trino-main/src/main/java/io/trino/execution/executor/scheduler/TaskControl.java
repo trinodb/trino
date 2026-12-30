@@ -53,6 +53,8 @@ final class TaskControl
     private State state;
 
     private volatile long periodStart;
+    // Only used by the task thread
+    private long pausedAt;
     private final LongAdder startNanos = new LongAdder();
     private final LongAdder scheduledNanos = new LongAdder();
     private final LongAdder blockedNanos = new LongAdder();
@@ -260,6 +262,20 @@ final class TaskControl
             this.state = state;
             return true;
         }
+    }
+
+    /// Stop counting the time of the running task, which waits outside of the scheduler
+    public void pauseRunning()
+    {
+        pausedAt = ticker.read();
+    }
+
+    /// Continue counting the time of the running task as if it had not waited. The wait counts as blocked.
+    public void resumeRunning()
+    {
+        long now = ticker.read();
+        blockedNanos.add(now - pausedAt);
+        periodStart = now - (pausedAt - periodStart);
     }
 
     private void recordPeriodEnd(State state)

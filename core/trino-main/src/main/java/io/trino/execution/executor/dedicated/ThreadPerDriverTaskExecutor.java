@@ -15,13 +15,16 @@ package io.trino.execution.executor.dedicated;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
+import com.google.common.collect.ConcurrentHashMultiset;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.Multiset;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
 import io.airlift.log.Logger;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Tracer;
 import io.trino.execution.SplitRunner;
@@ -35,6 +38,9 @@ import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.TaskMemory;
 import io.trino.execution.executor.dedicated.TaskEntry.QueuedSplit;
 import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.execution.executor.scheduler.SchedulerContext;
+import io.trino.spi.QueryId;
+import io.trino.spi.StorageReads;
 import io.trino.spi.VersionEmbedder;
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -84,6 +90,7 @@ public class ThreadPerDriverTaskExecutor
     private final int minDriversPerTask;
     private final int maxDriversPerTask;
     private final boolean idleLeafSplitAdmissionEnabled;
+    private final StorageReadTracker storageReads;
     private final ScheduledThreadPoolExecutor backgroundTasks = new ScheduledThreadPoolExecutor(2, daemonThreadsNamed("task-executor-scheduler-%s"));
 
     private final Map<TaskId, TaskEntry> tasks = new ConcurrentHashMap<>();
@@ -106,6 +113,9 @@ public class ThreadPerDriverTaskExecutor
     // Leaf splits blocked on their source or on memory.
     private final AtomicInteger inFlightLeafSplits = new AtomicInteger();
 
+    // The queries with leaf splits blocked on their output, once for each split.
+    private final Multiset<QueryId> outputBlockedQueries = ConcurrentHashMultiset.create();
+
     private final AtomicLong leafSplitsAdmittedAboveMinDrivers = new AtomicLong();
 
     // Do not inline this field to avoid creating lambdas that cannot be cached by JVM.
@@ -127,19 +137,20 @@ public class ThreadPerDriverTaskExecutor
                 config.getMinDriversPerTask(),
                 config.getMaxDriversPerTask(),
                 config.getMinDrivers(),
-                config.isIdleLeafSplitAdmissionEnabled());
+                config.isIdleLeafSplitAdmissionEnabled(),
+                config.getStorageReadSlotLendingMaxSize());
     }
 
     @VisibleForTesting
     public ThreadPerDriverTaskExecutor(Tracer tracer, VersionEmbedder versionEmbedder, FairScheduler scheduler, int minDriversPerTask, int maxDriversPerTask, int targetGlobalLeafDrivers)
     {
-        this(tracer, versionEmbedder, scheduler, minDriversPerTask, maxDriversPerTask, targetGlobalLeafDrivers, true);
+        this(tracer, versionEmbedder, scheduler, minDriversPerTask, maxDriversPerTask, targetGlobalLeafDrivers, true, DataSize.ofBytes(0));
     }
 
     @VisibleForTesting
-    public ThreadPerDriverTaskExecutor(Tracer tracer, VersionEmbedder versionEmbedder, FairScheduler scheduler, int minDriversPerTask, int maxDriversPerTask, int targetGlobalLeafDrivers, boolean idleLeafSplitAdmissionEnabled)
+    public ThreadPerDriverTaskExecutor(Tracer tracer, VersionEmbedder versionEmbedder, FairScheduler scheduler, int minDriversPerTask, int maxDriversPerTask, int targetGlobalLeafDrivers, boolean idleLeafSplitAdmissionEnabled, DataSize storageReadSlotLendingMaxSize)
     {
-        this(tracer, versionEmbedder, scheduler, Ticker.systemTicker(), new Duration(10, TimeUnit.MINUTES), minDriversPerTask, maxDriversPerTask, targetGlobalLeafDrivers, idleLeafSplitAdmissionEnabled);
+        this(tracer, versionEmbedder, scheduler, Ticker.systemTicker(), new Duration(10, TimeUnit.MINUTES), minDriversPerTask, maxDriversPerTask, targetGlobalLeafDrivers, idleLeafSplitAdmissionEnabled, storageReadSlotLendingMaxSize);
     }
 
     @VisibleForTesting
@@ -152,7 +163,8 @@ public class ThreadPerDriverTaskExecutor
             int minDriversPerTask,
             int maxDriversPerTask,
             int targetGlobalLeafDrivers,
-            boolean idleLeafSplitAdmissionEnabled)
+            boolean idleLeafSplitAdmissionEnabled,
+            DataSize storageReadSlotLendingMaxSize)
     {
         this.scheduler = requireNonNull(scheduler, "scheduler is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
@@ -163,6 +175,7 @@ public class ThreadPerDriverTaskExecutor
         this.maxDriversPerTask = maxDriversPerTask;
         this.targetGlobalLeafDrivers = targetGlobalLeafDrivers;
         this.idleLeafSplitAdmissionEnabled = idleLeafSplitAdmissionEnabled;
+        this.storageReads = new StorageReadTracker(Runtime.getRuntime().availableProcessors(), scheduler.getConcurrencyControlTotalSlots(), storageReadSlotLendingMaxSize.toBytes());
     }
 
     @PostConstruct
@@ -226,6 +239,7 @@ public class ThreadPerDriverTaskExecutor
                 splitConcurrencyAdjustFrequency,
                 utilizationSupplier,
                 splitBlockedListener,
+                SplitStorageReads::new,
                 scheduleMoreLeafSplitsQuietly,
                 leafSplitsQueuedCallback,
                 taskMemory);
@@ -369,6 +383,10 @@ public class ThreadPerDriverTaskExecutor
         else {
             task.leafSplitParked();
         }
+        boolean outputBlocked = reason == BlockedReason.OUTPUT;
+        if (outputBlocked) {
+            outputBlockedQueries.add(task.taskId().queryId());
+        }
         blockedSplits.incrementAndGet();
         // a leaf split waiting on its source frees its scheduler slot for another split
         if (idleLeafSplitAdmissionEnabled && reason == BlockedReason.SOURCE && !isWorkFull(runnableSplits())) {
@@ -377,6 +395,9 @@ public class ThreadPerDriverTaskExecutor
 
         return () -> {
             blockedSplits.decrementAndGet();
+            if (outputBlocked) {
+                outputBlockedQueries.remove(task.taskId().queryId());
+            }
             if (inFlight) {
                 inFlightLeafSplits.decrementAndGet();
             }
@@ -612,6 +633,88 @@ public class ThreadPerDriverTaskExecutor
         return failure;
     }
 
+    /// Lends the slot of one split during its storage reads. Only the thread of the split uses this.
+    private final class SplitStorageReads
+            implements StorageReads.Listener
+    {
+        private final TaskEntry task;
+        private final SchedulerContext context;
+        private boolean reading;
+
+        private SplitStorageReads(TaskEntry task, SchedulerContext context)
+        {
+            this.task = requireNonNull(task, "task is null");
+            this.context = requireNonNull(context, "context is null");
+        }
+
+        @Override
+        public StorageReads.Read readStarted(long bytes)
+        {
+            // A read within another one is part of it, and a cancelled split has no slot while it cleans up
+            if (!storageReads.isEnabled() || reading || !context.isRunning()) {
+                return StorageReads.UNOBSERVED;
+            }
+
+            // A query that produces output faster than its consumers take it gains nothing from reading more. The reads would only
+            // take network capacity away from the exchange.
+            boolean moreReadsHelp = !outputBlockedQueries.contains(task.taskId().queryId());
+            boolean lent = storageReads.start(bytes, moreReadsHelp, scheduler.getConcurrencyControlAvailableSlots());
+            if (lent) {
+                lendSlot(bytes);
+            }
+            reading = true;
+            return new StorageReads.Read()
+            {
+                private boolean closed;
+
+                @Override
+                public void close()
+                {
+                    if (closed) {
+                        return;
+                    }
+                    closed = true;
+                    reading = false;
+                    try {
+                        if (lent) {
+                            context.reclaimSlot();
+                        }
+                    }
+                    finally {
+                        finish(bytes, lent);
+                    }
+                }
+            };
+        }
+
+        private void lendSlot(long bytes)
+        {
+            blockedSplits.incrementAndGet();
+            boolean success = false;
+            try {
+                context.lendSlot();
+                success = true;
+            }
+            finally {
+                if (!success) {
+                    finish(bytes, true);
+                }
+            }
+            // the lent slot may have no split waiting for it
+            if (idleLeafSplitAdmissionEnabled && runnableSplits() < scheduler.getConcurrencyControlTotalSlots()) {
+                scheduleMoreLeafSplitsQuietly.run();
+            }
+        }
+
+        private void finish(long bytes, boolean lent)
+        {
+            if (lent) {
+                blockedSplits.decrementAndGet();
+            }
+            storageReads.finish(bytes, lent);
+        }
+    }
+
     private static final class FailureLogger
     {
         private final String message;
@@ -755,6 +858,24 @@ public class ThreadPerDriverTaskExecutor
     public int getInFlightLeafSplits()
     {
         return inFlightLeafSplits.get();
+    }
+
+    @Managed
+    public int getStorageReads()
+    {
+        return storageReads.reads();
+    }
+
+    @Managed
+    public int getStorageReadsHoldingSlot()
+    {
+        return storageReads.readsHoldingSlot();
+    }
+
+    @Managed
+    public long getStorageReadBytes()
+    {
+        return storageReads.readBytes();
     }
 
     @Managed

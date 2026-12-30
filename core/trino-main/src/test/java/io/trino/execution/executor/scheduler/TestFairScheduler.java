@@ -314,6 +314,27 @@ public class TestFairScheduler
     }
 
     @Test
+    @Timeout(10)
+    public void testLentSlotIsNotCharged()
+            throws ExecutionException, InterruptedException
+    {
+        TestingTicker ticker = new TestingTicker();
+        try (FairScheduler scheduler = FairScheduler.newInstance(1, ticker)) {
+            scheduler.submit(scheduler.createGroup("G"), 1, context -> {
+                ticker.increment(1, TimeUnit.NANOSECONDS);
+                context.lendSlot();
+                ticker.increment(FairScheduler.QUANTUM_NANOS, TimeUnit.NANOSECONDS);
+                context.reclaimSlot();
+                ticker.increment(FairScheduler.QUANTUM_NANOS, TimeUnit.NANOSECONDS);
+
+                assertThat(context.maybeYield()).isTrue();
+                assertThat(context.getScheduledNanos()).isEqualTo(FairScheduler.QUANTUM_NANOS + 1);
+                assertThat(context.getBlockedNanos()).isEqualTo(FairScheduler.QUANTUM_NANOS);
+            }).get();
+        }
+    }
+
+    @Test
     public void testBlocking()
             throws InterruptedException, ExecutionException
     {

@@ -59,6 +59,34 @@ public final class SchedulerContext
         return scheduler.block(handle, future);
     }
 
+    /// Whether the current task has a slot. A cancelled task has none once it was told so, while it cleans up.
+    public boolean isRunning()
+    {
+        return handle.getState() == TaskControl.State.RUNNING;
+    }
+
+    /// Whether [#maybeYield()] gives up the slot before the time of the task is up, because more tasks run than there
+    /// are slots while others wait for one.
+    public boolean isSlotOverdue()
+    {
+        return scheduler.isSlotOverdue();
+    }
+
+    /// Let another task use the slot of the current task while its thread waits outside of the scheduler.
+    /// The task has to call [#reclaimSlot()] before it uses this context again or finishes.
+    public void lendSlot()
+    {
+        checkArgument(handle.getState() == TaskControl.State.RUNNING, "Task is not running");
+
+        scheduler.lendSlot(handle);
+    }
+
+    /// Continue the current task after [#lendSlot()], without waiting for a free slot.
+    public void reclaimSlot()
+    {
+        scheduler.reclaimSlot(handle);
+    }
+
     public long getStartNanos()
     {
         return scheduler.getStartNanos(handle);

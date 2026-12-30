@@ -257,7 +257,7 @@ public final class FairScheduler
         checkState(task.getThread() == Thread.currentThread(), "yield() may only be called from the task thread");
 
         long delta = task.elapsed();
-        if (delta < QUANTUM_NANOS) {
+        if (delta < QUANTUM_NANOS && !isSlotOverdue()) {
             return true;
         }
 
@@ -288,6 +288,30 @@ public final class FairScheduler
         task.awaitUnblock();
 
         return makeRunnableAndAwait(task, 0);
+    }
+
+    /// Hand the slot of a running task to another task while the thread of this one waits outside of the
+    /// scheduler. The task stays running, and has to take a slot back before it continues.
+    void lendSlot(TaskControl task)
+    {
+        checkState(task.getThread() == Thread.currentThread(), "lendSlot() may only be called from the task thread");
+        task.pauseRunning();
+        release(task);
+    }
+
+    /// Take back a slot without waiting for a free one, as the thread may hold locks that tasks with slots wait for.
+    /// More tasks then run than there are slots, until enough of them yield, which they do early while others wait.
+    void reclaimSlot(TaskControl task)
+    {
+        checkState(task.getThread() == Thread.currentThread(), "reclaimSlot() may only be called from the task thread");
+        concurrencyControl.reserve(task);
+        task.resumeRunning();
+    }
+
+    /// Whether running tasks should give up slots to those waiting, as more tasks run than there are slots
+    boolean isSlotOverdue()
+    {
+        return concurrencyControl.availableSlots() < 0 && queue.hasRunnable();
     }
 
     private void release(TaskControl task)

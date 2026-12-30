@@ -20,6 +20,7 @@ import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.spi.StorageReads;
 import io.trino.spi.metrics.Metrics;
 
 import java.io.IOException;
@@ -47,6 +48,8 @@ public class BlockingParquetDataSource
 {
     private final Slice input;
     private final AtomicInteger prefetchCount;
+    // Whether the prefetches report that they read from storage
+    private final boolean remote;
     private final AtomicInteger runningPrefetches = new AtomicInteger();
     private final BlockingQueue<DiskRange> startedPrefetches = new LinkedBlockingQueue<>();
     private final CountDownLatch unblocked = new CountDownLatch(1);
@@ -60,10 +63,15 @@ public class BlockingParquetDataSource
 
     public BlockingParquetDataSource(Slice input, ParquetReaderOptions options, int maxRunningPrefetches)
     {
-        this(input, options, maxRunningPrefetches, new AtomicInteger());
+        this(input, options, maxRunningPrefetches, false, new AtomicInteger());
     }
 
-    private BlockingParquetDataSource(Slice input, ParquetReaderOptions options, int maxRunningPrefetches, AtomicInteger prefetchCount)
+    public BlockingParquetDataSource(Slice input, ParquetReaderOptions options, boolean remote)
+    {
+        this(input, options, Integer.MAX_VALUE, remote, new AtomicInteger());
+    }
+
+    private BlockingParquetDataSource(Slice input, ParquetReaderOptions options, int maxRunningPrefetches, boolean remote, AtomicInteger prefetchCount)
     {
         super(new ParquetDataSourceId(UUID.randomUUID().toString()),
                 input.length(),
@@ -75,6 +83,7 @@ public class BlockingParquetDataSource
                         },
                         maxRunningPrefetches)));
         this.input = requireNonNull(input, "input is null");
+        this.remote = remote;
         this.prefetchCount = requireNonNull(prefetchCount, "prefetchCount is null");
     }
 
@@ -92,7 +101,9 @@ public class BlockingParquetDataSource
         runningPrefetches.incrementAndGet();
         try {
             startedPrefetches.add(new DiskRange(position, buffer.length));
-            unblocked.await();
+            try (StorageReads.Read _ = remote ? StorageReads.start(buffer.length) : StorageReads.UNOBSERVED) {
+                unblocked.await();
+            }
             if (failure != null) {
                 throw failure;
             }

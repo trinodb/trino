@@ -24,6 +24,7 @@ import io.airlift.node.NodeInfo;
 import io.airlift.stats.TestingGcMonitor;
 import io.airlift.testing.TestingTicker;
 import io.airlift.tracing.Tracing;
+import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
@@ -386,7 +387,8 @@ public class TestTaskExecutorStuckSplits
                     3,
                     4,
                     8,
-                    true);
+                    true,
+                    DataSize.ofBytes(0));
         };
     }
 

@@ -48,6 +48,8 @@ final class BlockingSchedulingQueue<G, T>
     private final Update<G, T> dispatchRequest = new Update<>(UpdateKind.DISPATCH, null, null, 0);
     private final Dispatcher<T> dispatcher;
     private final long expectedWeight;
+    // Written under the lock
+    private volatile boolean hasRunnable;
 
     public BlockingSchedulingQueue(Dispatcher<T> dispatcher, long expectedWeight)
     {
@@ -105,6 +107,12 @@ final class BlockingSchedulingQueue<G, T>
     public void dispatch()
     {
         post(dispatchRequest);
+    }
+
+    /// Whether tasks waited for a slot when free slots were last handed out. Never waits for the lock.
+    public boolean hasRunnable()
+    {
+        return hasRunnable;
     }
 
     @Override
@@ -217,6 +225,7 @@ final class BlockingSchedulingQueue<G, T>
         while (queue.peek() != null && dispatcher.tryReserve()) {
             handoff.start(queue.dequeue(expectedWeight));
         }
+        hasRunnable = queue.peek() != null;
     }
 
     private void runHandoff(Handoff<T> handoff)

@@ -215,3 +215,19 @@ before marking it failed locally. When `task.interrupt-stuck-split-tasks-enabled
 is `true`, workers also re-interrupt active splits of already-terminating tasks
 once a single processing call exceeds the smaller of `task.termination-timeout`
 and `task.interrupt-stuck-split-tasks-timeout`.
+
+## `task.storage-read-slot-lending.max-size`
+
+- **Type:** {ref}`prop-type-data-size`
+- **Default value:** (Node CPUs * 8MB)
+
+A split that waits for a read from remote storage lends its worker thread slot to
+another split while the reads in flight on the worker are together no larger than
+this size, other splits leave processors idle, and no scan of the same query waits
+for its output to be consumed. Workers then read many small column chunks at the
+same time, and scans of large column chunks do not use more memory. At most 256
+splits, or eight for each CPU if that is fewer, run or read at the same time this
+way. Increase the value for nodes with a fast network that queries reading from
+storage do not fill. Set to `0B` to keep the slot during every read.
+
+Only applies to queries that run on the experimental V2 execution engine.

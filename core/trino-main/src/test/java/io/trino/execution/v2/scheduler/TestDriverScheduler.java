@@ -29,6 +29,7 @@ import io.trino.execution.TaskStateMachine;
 import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.execution.executor.scheduler.Group;
 import io.trino.execution.v2.Batch;
 import io.trino.execution.v2.Driver;
 import io.trino.execution.v2.DriverControl;
@@ -57,6 +58,7 @@ import io.trino.operator.TaskContext;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
+import io.trino.spi.StorageReads;
 import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.connector.ConnectorPageSink;
 import io.trino.spi.metrics.Metrics;
@@ -92,6 +94,7 @@ import java.util.function.Consumer;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.concurrent.MoreFutures.toListenableFuture;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
@@ -130,7 +133,7 @@ public class TestDriverScheduler
     private final TaskContext task = V2DriverHarness.v2TaskContext(directExecutor(), scheduledExecutor, testSessionBuilder().build(), DataSize.ofBytes(POOL_BYTES));
     private final DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
     private final FairScheduler scheduler = FairScheduler.newInstance(1);
-    private final ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), scheduler, 1, 1, 1);
+    private final ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(noopTracer(), testingVersionEmbedder(), scheduler, 1, 1, 1, true, DataSize.ofBytes(POOL_BYTES));
     private final TaskHandle handle = executor.addTask(task.getTaskId(), () -> 0, 1, new Duration(1, SECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
 
     @AfterEach
@@ -379,6 +382,77 @@ public class TestDriverScheduler
         executor.removeTask(handle);
         assertEventually(new Duration(10, SECONDS), this::assertReleased);
         assertThat(dependency.set(null)).isTrue();
+        assertReleased();
+    }
+
+    @Test
+    public void testStorageReadAfterCancelledWait()
+    {
+        SettableFuture<Void> dependency = SettableFuture.create();
+        AtomicInteger readsWhileCleaningUp = new AtomicInteger(-1);
+        submit(new TestingSplit(context -> {
+            try {
+                context.await(dependency, MEMORY);
+            }
+            finally {
+                try (StorageReads.Read _ = StorageReads.start(1)) {
+                    readsWhileCleaningUp.set(executor.getStorageReads());
+                }
+            }
+        }));
+        assertBlocked(MEMORY);
+        executor.removeTask(handle);
+        assertEventually(new Duration(10, SECONDS), this::assertReleased);
+        assertThat(readsWhileCleaningUp.get()).isZero();
+        assertThat(executor.getStorageReads()).isZero();
+    }
+
+    @Test
+    public void testCheckpointGivesUpSlotTakenBackByStorageRead()
+            throws Exception
+    {
+        CountDownLatch readFinished = new CountDownLatch(1);
+        CountDownLatch slotTakenBack = new CountDownLatch(1);
+        CountDownLatch readerReleased = new CountDownLatch(1);
+        CountDownLatch checkpointAllowed = new CountDownLatch(1);
+        ListenableFuture<Void> reader = submit(new TestingSplit(_ -> {
+            try (StorageReads.Read _ = StorageReads.start(1)) {
+                awaitUninterruptibly(readFinished);
+            }
+            slotTakenBack.countDown();
+            awaitUninterruptibly(readerReleased);
+        }));
+        try {
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getStorageReads()).isOne());
+
+            DriverContext other = task.addPipelineContext(1, false, true, false).addDriverContext();
+            ListenableFuture<Void> computing = executor.enqueueSplits(handle, true, ImmutableList.of(new TestingSplit(other, context -> {
+                readFinished.countDown();
+                awaitUninterruptibly(checkpointAllowed);
+                context.checkpoint();
+                assertThat(readerReleased.getCount())
+                        .describedAs("Kept running beside the reader while another split waited")
+                        .isZero();
+            }))).getFirst();
+            slotTakenBack.await();
+            assertThat(executor.getConcurrencyControlAvailableSlots()).isEqualTo(-1);
+
+            Group waitingGroup = scheduler.createGroup("waiting");
+            ListenableFuture<Void> waiting = scheduler.submit(waitingGroup, 0, _ -> {});
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(scheduler.getTasks(waitingGroup)).containsExactly(0));
+
+            checkpointAllowed.countDown();
+            assertEventually(new Duration(10, SECONDS), () -> assertThat(executor.getConcurrencyControlAvailableSlots()).isZero());
+            readerReleased.countDown();
+            reader.get(10, SECONDS);
+            computing.get(10, SECONDS);
+            waiting.get(10, SECONDS);
+        }
+        finally {
+            readFinished.countDown();
+            checkpointAllowed.countDown();
+            readerReleased.countDown();
+        }
         assertReleased();
     }
 
