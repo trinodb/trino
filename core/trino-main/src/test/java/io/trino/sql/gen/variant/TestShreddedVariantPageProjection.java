@@ -26,6 +26,8 @@ import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.DictionaryBlock;
+import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
 import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
 import io.trino.spi.block.VariantBlock;
@@ -34,7 +36,11 @@ import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.type.BigintType;
 import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.FixedWidthType;
+import io.trino.spi.type.IntegerType;
+import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.Type;
 import io.trino.spi.variant.Variant;
 import io.trino.sql.gen.PageFunctionCompiler;
@@ -67,6 +73,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -105,10 +112,12 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.isExactCast;
+import static io.trino.sql.gen.variant.ShreddedVariantConversions.isNarrowingIntegerCast;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.toShreddedConstant;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.CAST_TYPES;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.columnsWithOneSeven;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.copyViaExchange;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.createIntegersBlock;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.describeFailure;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.field;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.randomColumn;
@@ -179,6 +188,8 @@ final class TestShreddedVariantPageProjection
                     positionsRange(0, positionCount),
                     positionsRange(offset, random.nextInt(positionCount - offset) + 1),
                     toList(validPositions),
+                    // At most one row fails, so its error is not hidden by that of another row
+                    toList(IntStream.concat(IntStream.of(validPositions), IntStream.of(random.nextInt(positionCount))).sorted().distinct().toArray()),
                     toList(IntStream.of(validPositions).filter(_ -> random.nextDouble() < rate).toArray()),
                     toList(IntStream.of(allPositions).filter(_ -> random.nextInt(10) == 0).toArray()))) {
                 Outcome expected = project(expectedProjection, expression.type(), unshreddedPage, positions);
@@ -214,7 +225,7 @@ final class TestShreddedVariantPageProjection
     }
 
     @Test
-    void testExactCastsAndComparisons()
+    void testColumnCastsAndComparisons()
     {
         Random random = new Random(1);
         List<Variant> untypedConstants = ImmutableList.of(Variant.NULL_VALUE, Variant.EMPTY_OBJECT, Variant.EMPTY_ARRAY);
@@ -246,13 +257,25 @@ final class TestShreddedVariantPageProjection
             assertThat(positions.size()).isGreaterThan(boundaryValues(shreddedType).size());
 
             for (Type castType : CAST_TYPES) {
-                if (!isExactCast(shreddedType, castType)) {
+                boolean narrowing = isNarrowingIntegerCast(shreddedType, castType);
+                if (!isExactCast(shreddedType, castType) && !narrowing) {
                     continue;
                 }
                 Expression expression = new Cast(field(V, "a"), castType);
-                Outcome expected = project(compile(expression, false), castType, new Page(unshredded(values)), positions);
+                PageProjection original = compile(expression, false);
+                Page unshreddedPage = new Page(unshredded(values));
+                SelectedPositions castPositions = positions;
+                if (narrowing) {
+                    // The values that do not fit are evaluated as written
+                    castPositions = toList(IntStream.range(0, positions.size())
+                            .map(positions::position)
+                            .filter(position -> project(original, castType, unshreddedPage, positionsRange(position, 1)).failure().isEmpty())
+                            .toArray());
+                    assertThat(castPositions.size()).isBetween(100, positions.size() - 100);
+                }
+                Outcome expected = project(original, castType, unshreddedPage, castPositions);
                 assertThat(expected.failure()).isEmpty();
-                assertThat(project(compileShreddedOnly(expression), castType, new Page(shredded), positions))
+                assertThat(project(compileShreddedOnly(expression), castType, new Page(shredded), castPositions))
                         .describedAs("%s to %s", shreddedType, castType)
                         .isEqualTo(expected);
             }
@@ -301,13 +324,125 @@ final class TestShreddedVariantPageProjection
                 throw new AssertionError("The original expression was evaluated");
             }
         };
+        return compileShredded(expression, original, _ -> {});
+    }
+
+    /// @param columnTypes accepts the types of the columns that the paths are read from, whenever the expression is compiled for them
+    private static PageProjection compileShredded(Expression expression, PageProjection originalProjection, Consumer<List<Optional<Type>>> columnTypes)
+    {
         VariantPaths paths = extractVariantPaths(expression, LAYOUT).orElseThrow();
-        ShreddedVariantPlans<PageProjection> plans = new ShreddedVariantPlans<>(paths, types -> FUNCTIONS.getPageFunctionCompiler().compileProjection(
-                paths.rewrite(types, FUNCTIONS.getMetadata(), FUNCTIONS.getPlannerContext().getTypeManager(), SQL_STANDARD),
-                paths.rewrittenLayout(types),
-                SQL_STANDARD,
-                Optional.empty()));
-        return new ShreddedVariantPageProjection(expression, original, plans);
+        ShreddedVariantPlans<PageProjection> plans = new ShreddedVariantPlans<>(paths, types -> {
+            columnTypes.accept(types);
+            return FUNCTIONS.getPageFunctionCompiler().compileProjection(
+                    paths.rewrite(types, FUNCTIONS.getMetadata(), FUNCTIONS.getPlannerContext().getTypeManager(), SQL_STANDARD),
+                    paths.rewrittenLayout(types),
+                    SQL_STANDARD,
+                    Optional.empty());
+        });
+        return new ShreddedVariantPageProjection(expression, originalProjection, plans);
+    }
+
+    @Test
+    void testFindsValueThatDoesNotFit()
+    {
+        for (Type shreddedType : PRIMITIVE_TYPES) {
+            for (Type castType : PRIMITIVE_TYPES) {
+                if (!isNarrowingIntegerCast(shreddedType, castType)) {
+                    continue;
+                }
+                // This compares the column without the cast, so it only fails if the reader finds the value
+                Expression expression = call(FUNCTIONS.resolveOperator(EQUAL, ImmutableList.of(castType, castType)), new Cast(field(V, "a"), castType), new Constant(castType, 1L));
+                PageProjection original = compile(expression, false);
+                PageProjection projection = compile(expression, true);
+                long firstTooLarge = 1L << (((FixedWidthType) castType).getFixedSize() * Byte.SIZE - 1);
+                for (long tooWide : new long[] {firstTooLarge, -firstTooLarge - 1}) {
+                    List<Variant> values = IntStream.range(0, 300)
+                            .mapToObj(position -> Variant.ofObject(ImmutableMap.of(utf8Slice("a"), integer(shreddedType, position == 250 ? tooWide : position % 100))))
+                            .collect(toImmutableList());
+                    // Row 150 of the page has the value, and the columns of the page start at an offset
+                    Page page = new Page(shred(values, objectSchema("a", shreddedType, "b", VARCHAR), true).getRegion(100, 200));
+                    Page unshreddedPage = new Page(unshredded(values).getRegion(100, 200));
+                    for (SelectedPositions positions : ImmutableList.of(
+                            positionsRange(70, 130),
+                            toList(IntStream.range(0, 100).map(index -> index * 2).toArray()))) {
+                        Outcome expected = project(original, BOOLEAN, unshreddedPage, positions);
+                        assertThat(expected.failure()).isPresent();
+                        assertThat(project(projection, BOOLEAN, page, positions))
+                                .describedAs("%s to %s", shreddedType, castType)
+                                .isEqualTo(expected);
+                    }
+                }
+            }
+        }
+    }
+
+    private static Variant integer(Type type, long value)
+    {
+        return switch (type) {
+            case SmallintType _ -> Variant.ofShort((short) value);
+            case IntegerType _ -> Variant.ofInt((int) value);
+            case BigintType _ -> Variant.ofLong(value);
+            default -> throw new IllegalArgumentException("Unexpected type: " + type);
+        };
+    }
+
+    @Test
+    void testStopsReadingNarrowingCasts()
+    {
+        Expression expression = ifExpression(new Cast(field(V, "b"), BOOLEAN), new Cast(field(V, "a"), INTEGER));
+        List<Optional<Type>> columns = ImmutableList.of(Optional.of(BOOLEAN), Optional.of(BIGINT));
+        // Only the field of the cast is read as a variant
+        List<Optional<Type>> castAsVariant = ImmutableList.of(Optional.of(BOOLEAN), Optional.of(VARIANT));
+
+        // A value that does not fit the cast, and one that is not in the column
+        for (Variant uncovered : ImmutableList.of(Variant.ofLong(1L << 40), Variant.ofString("x"))) {
+            // The first 129 rows have the value
+            List<Variant> values = IntStream.range(0, 2049)
+                    .mapToObj(position -> Variant.ofObject(ImmutableMap.of(
+                            utf8Slice("a"), position < 129 ? uncovered : Variant.ofLong(position),
+                            utf8Slice("b"), Variant.ofBoolean(position >= 129))))
+                    .collect(toImmutableList());
+            Block shredded = shred(values, objectSchema("a", BIGINT, "b", BOOLEAN), true);
+            Block unshredded = unshredded(values);
+
+            // Rows without the value do not hide it in later rows
+            SelectedPositions covered = positionsRange(1025, 1024);
+            for (int start : new int[] {0, 1}) {
+                // The same 1024 rows at once, and in batches that start with a single row
+                List<SelectedPositions> growing = IntStream.range(0, 10)
+                        .mapToObj(exponent -> positionsRange(start + (1 << exponent), 1 << exponent))
+                        .collect(toImmutableList());
+                for (List<SelectedPositions> batches : ImmutableList.of(
+                        ImmutableList.of(covered, positionsRange(start, 1024)),
+                        ImmutableList.<SelectedPositions>builder().add(covered, positionsRange(start, 1)).addAll(growing).build())) {
+                    List<List<Optional<Type>>> expected = start == 0 ? ImmutableList.of(columns, castAsVariant) : ImmutableList.of(columns);
+                    assertThat(readColumns(expression, shredded, unshredded, batches))
+                            .describedAs("%s of 1024 rows with %s, in %s batches", 129 - start, uncovered.toObject(), batches.size())
+                            .isEqualTo(expected);
+                }
+            }
+
+            // Every row of a run counts
+            assertThat(readColumns(
+                    expression,
+                    RunLengthEncodedBlock.create(shredded.getSingleValueBlock(0), 1024),
+                    RunLengthEncodedBlock.create(unshredded.getSingleValueBlock(0), 1024),
+                    ImmutableList.of(positionsRange(0, 1024))))
+                    .containsExactly(columns, castAsVariant);
+        }
+    }
+
+    /// Evaluates the batches in order, and returns the types of the columns they were read from, each time these changed.
+    private static List<List<Optional<Type>>> readColumns(Expression expression, Block shredded, Block unshredded, List<SelectedPositions> batches)
+    {
+        List<List<Optional<Type>>> columnTypes = new ArrayList<>();
+        PageProjection original = compile(expression, false);
+        PageProjection projection = compileShredded(expression, compile(expression, false), columnTypes::add);
+        for (SelectedPositions positions : batches) {
+            assertThat(project(projection, expression.type(), new Page(shredded), positions))
+                    .isEqualTo(project(original, expression.type(), new Page(unshredded), positions));
+        }
+        return columnTypes;
     }
 
     @Test
@@ -393,6 +528,11 @@ final class TestShreddedVariantPageProjection
         Expression upper = call(FUNCTIONS.resolveFunction("upper", fromTypes(VARCHAR)), new Cast(field(V, "b"), VARCHAR));
         assertThat(((DictionaryBlock) projectAll(compile(upper, true), block)).getDictionary().getPositionCount()).isEqualTo(2);
         assertNotConvertedAndConvert(block);
+
+        // The value under a null does not have to fit the type of the cast
+        Expression narrowed = new Cast(field(V, "a"), INTEGER);
+        Block integers = new LongArrayBlock(10, Optional.of(new long[] {0b11_1111_1101}), new long[] {0, 1L << 40, 2, 3, 4, 5, 6, 7, 8, 9});
+        assertThat(toValues(INTEGER, projectAll(compileShreddedOnly(narrowed), createIntegersBlock(integers)))).containsExactly(0, null, 2, 3, 4, 5, 6, 7, 8, 9);
     }
 
     private static ObjectSchema objectSchema(String firstName, Type firstType, String secondName, Type secondType)

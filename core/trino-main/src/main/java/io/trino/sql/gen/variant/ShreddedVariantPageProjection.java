@@ -33,8 +33,8 @@ import static java.util.Objects.requireNonNull;
 
 /// Evaluates an expression on the shredded columns of its `VARIANT` inputs, where they have the fields that the expression reads.
 ///
-/// Rows with a value that is not in a shredded column are evaluated by the projection of the original expression, as is every
-/// row of a page that is not shredded.
+/// Rows with a value that is not in a shredded column, or that does not fit the integer type it is cast to, are evaluated by the
+/// projection of the original expression, as is every row of a page that is not shredded.
 @NotThreadSafe
 public final class ShreddedVariantPageProjection
         implements PageProjection

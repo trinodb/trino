@@ -26,6 +26,7 @@ import io.trino.simd.SimdSupport;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShreddedVariantNode;
 import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
@@ -70,6 +71,7 @@ import java.util.function.BiFunction;
 import java.util.function.IntFunction;
 import java.util.function.Supplier;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -92,6 +94,7 @@ import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.columnsWithOneSeven;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.createIntegersBlock;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.describeFailure;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.field;
 import static io.trino.sql.gen.variant.VariantExpressionTesting.randomColumn;
@@ -177,6 +180,8 @@ final class TestShreddedVariantFilterEvaluator
                     positionsRange(0, positionCount),
                     positionsRange(offset, random.nextInt(positionCount - offset) + 1),
                     toList(validPositions),
+                    // At most one row fails, so its error is not hidden by that of another row
+                    toList(IntStream.concat(IntStream.of(validPositions), IntStream.of(random.nextInt(positionCount))).sorted().distinct().toArray()),
                     toList(IntStream.of(validPositions).filter(_ -> random.nextDouble() < rate).toArray()),
                     toList(IntStream.of(allPositions).filter(_ -> random.nextInt(10) == 0).toArray()))) {
                 Outcome expected = evaluate(expectedEvaluator, page.unshredded(), positions);
@@ -205,7 +210,7 @@ final class TestShreddedVariantFilterEvaluator
 
         Path path = random.nextInt(4) == 0 ? randomPath(random, W, schemaW) : randomPath(random, V, schemaV);
         Cast cast = new Cast(path.expression(), path.castType());
-        Expression term = switch (random.nextInt(10)) {
+        Expression term = switch (random.nextInt(11)) {
             case 0 -> comparison(LESS_THAN, N, new Constant(BIGINT, (long) random.nextInt(-5, 5)));
             case 1 -> new IsNull(path.expression());
             case 2 -> call(FUNCTIONS.resolveFunction("variant_is_null", fromTypes(VARIANT)), path.expression());
@@ -227,6 +232,7 @@ final class TestShreddedVariantFilterEvaluator
                     default -> and(comparison(LESS_THAN, cast, high), randomFilter(compiler, random, schemaV, schemaW, page, 0), comparison(GREATER_THAN_OR_EQUAL, cast, low));
                 };
             }
+            case 8 -> cast.type().isOrderable() ? comparison(LESS_THAN, cast, new Cast(randomPath(random, V, schemaV).expression(), cast.type())) : new IsNull(cast);
             default -> comparison(EQUAL, cast, randomConstant(compiler, random, cast, page));
         };
         return random.nextInt(4) == 0 ? not(term) : term;
@@ -294,6 +300,51 @@ final class TestShreddedVariantFilterEvaluator
     }
 
     @Test
+    void testNarrowingCastOfField()
+    {
+        Expression a = new Cast(field(V, "a"), INTEGER);
+        Constant low = new Constant(INTEGER, 10L);
+        Constant high = new Constant(INTEGER, 12L);
+        long tooLarge = 1L << 40;
+
+        // No row has the last entry of the dictionary, so it does not have to fit
+        Block dictionary = createLongsBlock(LongStream.rangeClosed(0, 100).map(value -> value == 100 ? tooLarge : value).boxed().toList());
+        for (Block typedValues : ImmutableList.of(createLongSequenceBlock(0, 100), DictionaryBlock.create(100, dictionary, IntStream.range(0, 100).toArray()))) {
+            VariantBlock block = createIntegersBlock(typedValues);
+            Page page = new Page(block);
+            assertColumnar(comparison(EQUAL, a, low), page, 1, 10);
+            assertColumnar(comparison(EQUAL, low, a), page, 1, 10);
+            assertColumnar(between(a, low, high), page, 1, 10, 11, 12);
+            assertColumnar(new In(a, ImmutableList.of(low, high)), page, 1, 10, 12);
+            assertColumnar(or(comparison(EQUAL, a, low), comparison(EQUAL, a, high)), page, 2, 10, 12);
+            assertNotConvertedAndConvert(block);
+        }
+
+        // The rows with a value that does not fit fail as without shredding, unless an earlier term removes them
+        Expression isTen = comparison(EQUAL, a, low);
+        Expression isSmallAndTen = and(comparison(LESS_THAN, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 11L)), isTen);
+        Page unshredded = new Page(unshredded(ImmutableList.of(Variant.ofObject(ImmutableMap.of(utf8Slice("a"), Variant.ofLong(tooLarge))))));
+        String failure = evaluate(isTen, unshredded).failure().orElseThrow();
+        assertThat(failure).startsWith("NUMERIC_VALUE_OUT_OF_RANGE");
+        Block oneTooLarge = createLongsBlock(tooLarge, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L, 10L);
+        for (Block typedValues : ImmutableList.of(oneTooLarge, DictionaryBlock.create(10, oneTooLarge, new int[] {8, 7, 6, 5, 4, 3, 2, 1, 0, 9}))) {
+            Page page = new Page(createIntegersBlock(typedValues));
+            assertThat(evaluate(isTen, page).failure()).hasValue(failure);
+            assertThat(evaluate(isSmallAndTen, page).positions()).containsExactly(9);
+        }
+
+        // From the first large page where most values do not fit, the evaluator reads the field as a variant
+        Page mostTooLarge = new Page(createIntegersBlock(createLongsBlock(LongStream.range(0, 1024).map(position -> position == 1 ? 10 : tooLarge).boxed().toList())));
+        assertThat(evaluate(isTen, mostTooLarge).failure()).hasValue(failure);
+        FilterEvaluator evaluator = compile(isSmallAndTen, false, true);
+        assertThat(evaluate(evaluator, mostTooLarge, positionsRange(0, 1024)).positions()).containsExactly(1);
+        assertThat(evaluate(evaluator, new Page(createIntegersBlock(oneTooLarge)), positionsRange(0, 10)).positions()).containsExactly(9);
+        Page run = new Page(createIntegersBlock(RunLengthEncodedBlock.create(BIGINT, tooLarge, 1024)));
+        assertThat(evaluate(isTen, run).failure()).hasValue(failure);
+        assertThat(evaluate(isSmallAndTen, run)).isEqualTo(new Outcome(ImmutableList.of(), Optional.empty()));
+    }
+
+    @Test
     void testNarrowingCast()
     {
         // A cast of a column to a narrower type still fails
@@ -302,6 +353,16 @@ final class TestShreddedVariantFilterEvaluator
         Expression narrowed = ifExpression(isTen, comparison(EQUAL, new Cast(N, INTEGER), new Constant(INTEGER, 10L)));
         assertThat(evaluate(narrowed, new Page(block, block, createLongSequenceBlock(0, 100))).positions()).containsExactly(10);
         assertThat(evaluate(narrowed, new Page(block, block, RunLengthEncodedBlock.create(BIGINT, 1L << 40, 100))).failure().orElseThrow()).startsWith("NUMERIC_VALUE_OUT_OF_RANGE");
+
+        // So does a cast of a field that is read with its own type
+        Expression nested = new Cast(new Cast(field(V, "a"), BIGINT), INTEGER);
+        Page tooLarge = new Page(createIntegersBlock(createLongsBlock(1L, 10L, 1L << 40)));
+        for (Expression filter : ImmutableList.of(
+                comparison(EQUAL, nested, new Constant(INTEGER, 10L)),
+                new In(nested, ImmutableList.of(new Constant(INTEGER, 10L))),
+                between(nested, new Constant(INTEGER, 10L), new Constant(INTEGER, 12L)))) {
+            assertThat(evaluate(filter, tooLarge).failure().orElseThrow()).startsWith("NUMERIC_VALUE_OUT_OF_RANGE");
+        }
     }
 
     @Test

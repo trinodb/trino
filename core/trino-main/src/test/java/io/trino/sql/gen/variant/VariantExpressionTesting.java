@@ -37,6 +37,7 @@ import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
 import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
 import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
 import io.trino.spi.type.Type;
+import io.trino.spi.variant.Metadata;
 import io.trino.spi.variant.Variant;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -68,6 +69,7 @@ import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.gen.variant.ShreddedVariantConversions.isExactCast;
+import static io.trino.sql.gen.variant.ShreddedVariantConversions.isNarrowingIntegerCast;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.type.JsonType.JSON;
 
@@ -111,11 +113,11 @@ public final class VariantExpressionTesting
             }
         }
         if (schema instanceof PrimitiveSchema(Type shreddedType, _)) {
-            List<Type> exactTypes = CAST_TYPES.stream()
-                    .filter(type -> isExactCast(shreddedType, type))
+            List<Type> columnTypes = CAST_TYPES.stream()
+                    .filter(type -> isExactCast(shreddedType, type) || isNarrowingIntegerCast(shreddedType, type))
                     .collect(toImmutableList());
             if (random.nextInt(4) != 0) {
-                return new Path(expression, exactTypes.get(random.nextInt(exactTypes.size())));
+                return new Path(expression, columnTypes.get(random.nextInt(columnTypes.size())));
             }
         }
         return new Path(expression, random.nextBoolean() ? JSON : CAST_TYPES.get(random.nextInt(CAST_TYPES.size())));
@@ -163,7 +165,7 @@ public final class VariantExpressionTesting
         };
     }
 
-    /// Returns the same block with other encodings of the untyped values, and without bitmaps that are not needed.
+    /// Returns the same block with other encodings of the columns, and without bitmaps that are not needed.
     private static VariantBlock encodeColumns(Random random, VariantBlock block)
     {
         long[] valueIsValid = block.getRawValueIsValid();
@@ -171,19 +173,19 @@ public final class VariantExpressionTesting
                 block.getPositionCount(),
                 block.getShreddedMetadata(),
                 block.getShreddingSchema(),
-                encodeColumns(random, block.getShreddedRoot(), position -> valueIsValid == null || Bitmap.isSet(valueIsValid, 0, position)),
+                encodeColumns(random, block.getShreddingSchema(), block.getShreddedRoot(), position -> valueIsValid == null || Bitmap.isSet(valueIsValid, 0, position)),
                 Optional.ofNullable(valueIsValid));
     }
 
-    private static ShreddedVariantNode encodeColumns(Random random, ShreddedVariantNode node, IntPredicate parentHasValue)
+    private static ShreddedVariantNode encodeColumns(Random random, VariantShreddingSchema schema, ShreddedVariantNode node, IntPredicate parentHasValue)
     {
         int positionCount = node.getPositionCount();
         return switch (node) {
-            case UntypedNode untypedNode -> new UntypedNode(encode(random, untypedNode.getUntypedValues()));
-            case PrimitiveNode primitiveNode -> new PrimitiveNode(encodeUntypedValues(random, node), primitiveNode.getTypedValues());
+            case UntypedNode untypedNode -> new UntypedNode(encode(random, VARBINARY, untypedNode.getUntypedValues()));
+            case PrimitiveNode primitiveNode -> new PrimitiveNode(encodeUntypedValues(random, node), encode(random, ((PrimitiveSchema) schema).typedValueType(), primitiveNode.getTypedValues()));
             case ObjectNode objectNode -> {
                 ShreddedVariantNode[] fieldNodes = IntStream.range(0, objectNode.getFieldCount())
-                        .mapToObj(field -> encodeColumns(random, objectNode.getFieldNode(field), objectNode::hasTypedValue))
+                        .mapToObj(field -> encodeColumns(random, ((ObjectSchema) schema).fields().get(field).schema(), objectNode.getFieldNode(field), objectNode::hasTypedValue))
                         .toArray(ShreddedVariantNode[]::new);
                 // The bitmap is not needed if every position whose parent has a value is an object
                 boolean needsBitmap = IntStream.range(0, positionCount).filter(parentHasValue).anyMatch(position -> !objectNode.hasTypedValue(position));
@@ -199,17 +201,17 @@ public final class VariantExpressionTesting
         if (node.getUntypedValues() == null && node.getPositionCount() > 0 && random.nextBoolean()) {
             return Optional.of(RunLengthEncodedBlock.create(VARBINARY, null, node.getPositionCount()));
         }
-        return Optional.ofNullable(node.getUntypedValues()).map(untypedValues -> encode(random, untypedValues));
+        return Optional.ofNullable(node.getUntypedValues()).map(untypedValues -> encode(random, VARBINARY, untypedValues));
     }
 
-    private static Block encode(Random random, Block block)
+    private static Block encode(Random random, Type type, Block block)
     {
         int positionCount = block.getPositionCount();
         if (positionCount == 0 || random.nextBoolean()) {
             return block;
         }
-        Object firstValue = VARBINARY.getObjectValue(block, 0);
-        if (IntStream.range(1, positionCount).allMatch(position -> Objects.equals(VARBINARY.getObjectValue(block, position), firstValue))) {
+        Object firstValue = type.getObjectValue(block, 0);
+        if (IntStream.range(1, positionCount).allMatch(position -> Objects.equals(type.getObjectValue(block, position), firstValue))) {
             return RunLengthEncodedBlock.create(block.getSingleValueBlock(0), positionCount);
         }
         int[] reversed = IntStream.range(0, positionCount).map(position -> positionCount - 1 - position).toArray();
@@ -235,6 +237,18 @@ public final class VariantExpressionTesting
         DynamicSliceOutput output = new DynamicSliceOutput(1024);
         TESTING_BLOCK_ENCODING_SERDE.writeBlock(output, block);
         return TESTING_BLOCK_ENCODING_SERDE.readBlock(output.slice().getInput());
+    }
+
+    /// Returns rows where `v['a']` is a value of the BIGINT column, or missing where it is null.
+    public static VariantBlock createIntegersBlock(Block typedValues)
+    {
+        int positionCount = typedValues.getPositionCount();
+        return VariantBlock.createShredded(
+                positionCount,
+                RunLengthEncodedBlock.create(VARBINARY, Metadata.of(ImmutableList.of(utf8Slice("a"))).toSlice(), positionCount),
+                new ObjectSchema(ImmutableList.of(new ObjectSchema.Field(utf8Slice("a"), new PrimitiveSchema(BIGINT, true))), true),
+                new ObjectNode(positionCount, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {new PrimitiveNode(Optional.empty(), typedValues)}),
+                Optional.empty());
     }
 
     /// Returns columns of ten rows where `v['a']` is 1, except in one row where it is 7. That value is in the shredded column of

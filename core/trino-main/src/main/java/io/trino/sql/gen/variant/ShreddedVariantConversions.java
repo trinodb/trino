@@ -44,7 +44,8 @@ final class ShreddedVariantConversions
     /// them.
     ///
     /// This only includes conversions that preserve every value. Conversions that can round, truncate or fail, and conversions
-    /// to text, follow rules of `VARIANT` that can differ from the rules of the shredded type.
+    /// to text, follow rules of `VARIANT` that can differ from the rules of the shredded type. A cast to a narrower integer type
+    /// is exact for the values that fit, see [#isNarrowingIntegerCast].
     ///
     /// The shredded values must be valid for their type. A file can break this, for example with a decimal that has too many
     /// digits, which is not detected here just as it is not for an ordinary column.
@@ -63,6 +64,13 @@ final class ShreddedVariantConversions
                     target.getPrecision() - target.getScale() >= source.getPrecision() - source.getScale();
             default -> false;
         };
+    }
+
+    /// Returns whether this is a cast to a narrower integer type. It gives the same result as casting the variants for the values
+    /// that fit the target type, and fails for values that do not.
+    static boolean isNarrowingIntegerCast(Type shreddedType, Type targetType)
+    {
+        return isIntegerType(shreddedType) && isIntegerType(targetType) && !isExactCast(shreddedType, targetType);
     }
 
     /// Returns the constant that a shredded value is equal to exactly when the variant that holds it is equal to the given
@@ -89,11 +97,11 @@ final class ShreddedVariantConversions
         return constant.filter(typedConstant -> typedConstant.type().equals(shreddedType));
     }
 
-    /// Returns the integer constant as a constant of a narrower integer type, or empty if the narrower type can not hold it.
-    static Optional<Constant> narrowInteger(Expression expression, Type narrowType)
+    /// Returns the integer constant as a constant of another integer type, or empty if that type can not hold it.
+    static Optional<Constant> convertInteger(Expression expression, Type targetType)
     {
-        if (expression instanceof Constant(Type type, Long value) && isIntegerType(type) && isInRange(value, narrowType)) {
-            return Optional.of(new Constant(narrowType, value));
+        if (expression instanceof Constant(Type type, Long value) && isIntegerType(type) && isInRange(value, targetType)) {
+            return Optional.of(new Constant(targetType, value));
         }
         return Optional.empty();
     }

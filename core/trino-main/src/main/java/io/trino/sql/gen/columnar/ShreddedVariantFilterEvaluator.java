@@ -43,8 +43,8 @@ import static java.util.Objects.requireNonNull;
 
 /// Evaluates a filter on the shredded columns of its `VARIANT` inputs, where they have the fields that the filter reads.
 ///
-/// Rows with a value that is not in a shredded column are evaluated by the original filter, as is every row of a page that is
-/// not shredded.
+/// Rows with a value that is not in a shredded column, or that does not fit the integer type it is cast to, are evaluated by the
+/// original filter, as is every row of a page that is not shredded.
 @NotThreadSafe
 final class ShreddedVariantFilterEvaluator
         implements FilterEvaluator
