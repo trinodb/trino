@@ -184,25 +184,35 @@ public final class FairScheduler
     {
         task.setThread(Thread.currentThread());
 
-        if (!makeRunnableAndAwait(task, 0)) {
-            return;
-        }
-
-        SchedulerContext context = new SchedulerContext(this, task);
         try {
-            runner.run(context);
+            if (!makeRunnableAndAwait(task, 0)) {
+                return;
+            }
+
+            SchedulerContext context = new SchedulerContext(this, task);
+            try {
+                runner.run(context);
+            }
+            finally {
+                // If the runner exited due to an exception in user code or
+                // normally (not in response to an interruption during blocking or yield),
+                // it must have had a semaphore permit reserved, so release it.
+                long delta = 0;
+                if (task.getState() == TaskControl.State.RUNNING) {
+                    delta = task.elapsed();
+                    concurrencyControl.release(task);
+                }
+                queue.finish(task.group(), task, delta);
+                task.transitionToFinished();
+            }
         }
         finally {
-            // If the runner exited due to an exception in user code or
-            // normally (not in response to an interruption during blocking or yield),
-            // it must have had a semaphore permit reserved, so release it.
-            long delta = 0;
-            if (task.getState() == TaskControl.State.RUNNING) {
-                delta = task.elapsed();
-                concurrencyControl.release(task);
+            // An interrupt left on the worker thread makes the split completion listener's
+            // Driver.close() fail its lock attempt, leaving the driver undestroyed; restore
+            // the interrupt only when the scheduler itself is closed.
+            if (Thread.interrupted() && closed) {
+                Thread.currentThread().interrupt();
             }
-            queue.finish(task.group(), task, delta);
-            task.transitionToFinished();
         }
     }
 

@@ -15,6 +15,7 @@ package io.trino.execution;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -31,23 +32,44 @@ import io.trino.connector.ConnectorServices;
 import io.trino.connector.ConnectorServicesProvider;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
+import io.trino.execution.buffer.PipelinedOutputBuffers;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.TaskHandle;
+import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
+import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.execution.executor.timesharing.MultilevelSplitQueue;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.NodeMemoryConfig;
 import io.trino.metadata.LanguageFunctionEngineManager;
 import io.trino.metadata.WorkerLanguageFunctionProvider;
 import io.trino.spi.catalog.CatalogProperties;
+import io.trino.spi.connector.ColumnHandle;
+import io.trino.spi.connector.ConnectorPageSource;
+import io.trino.spi.connector.ConnectorPageSourceProvider;
+import io.trino.spi.connector.ConnectorPageSourceProviderFactory;
+import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.ConnectorSplit;
+import io.trino.spi.connector.ConnectorTableCredentials;
+import io.trino.spi.connector.ConnectorTableHandle;
+import io.trino.spi.connector.ConnectorTransactionHandle;
+import io.trino.spi.connector.DynamicFilter;
+import io.trino.spi.connector.MemoryContext;
+import io.trino.spi.connector.SourcePage;
 import io.trino.spiller.LocalSpillManager;
 import io.trino.spiller.NodeSpillConfig;
+import io.trino.sql.planner.LocalExecutionPlanner;
 import io.trino.util.EmbedVersion;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Predicate;
@@ -55,24 +77,40 @@ import java.util.function.Predicate;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.tracing.Tracing.noopTracer;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.execution.BaseTestSqlTaskManager.OUT;
+import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
+import static io.trino.execution.TaskTestUtils.SPLIT;
+import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
+import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.executor.TestingTaskMemory.NO_TASK_MEMORY;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.util.EmbedVersion.testingVersionEmbedder;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestTaskExecutorStuckSplits
 {
-    @Test
-    public void testFailStuckSplitTasks()
+    public enum ExecutorType
+    {
+        TIME_SHARING,
+        THREAD_PER_DRIVER,
+    }
+
+    @ParameterizedTest
+    @EnumSource(ExecutorType.class)
+    @Timeout(30)
+    public void testFailStuckSplitTasks(ExecutorType executorType)
             throws InterruptedException, ExecutionException, TimeoutException
     {
         TestingTicker ticker = new TestingTicker();
         TaskManagementExecutor taskManagementExecutor = new TaskManagementExecutor();
+        Duration warningThreshold = new Duration(10, SECONDS);
 
         TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
 
-        TaskExecutor taskExecutor = new TimeSharingTaskExecutor(4, 8, 3, 4, ticker);
+        TaskExecutor taskExecutor = createTaskExecutor(executorType, ticker, warningThreshold);
         TaskHandle taskHandle = taskExecutor.addTask(
                 taskId,
                 () -> 1.0,
@@ -93,7 +131,7 @@ public class TestTaskExecutorStuckSplits
             TaskManagerConfig taskManagerConfig = new TaskManagerConfig()
                     .setInterruptStuckSplitTasksEnabled(true)
                     .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, SECONDS))
-                    .setInterruptStuckSplitTasksWarningThreshold(new Duration(10, SECONDS))
+                    .setInterruptStuckSplitTasksWarningThreshold(warningThreshold)
                     .setInterruptStuckSplitTasksTimeout(new Duration(10, SECONDS));
 
             try (SqlTaskManager sqlTaskManager = createSqlTaskManager(taskManagerConfig, new NodeMemoryConfig(), taskExecutor, taskManagementExecutor, _ -> true)) {
@@ -115,9 +153,76 @@ public class TestTaskExecutorStuckSplits
             }
         }
         finally {
+            mockSplitRunner.close();
             taskExecutor.stop();
             taskManagementExecutor.close();
         }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testInterruptedSplitExitClosesPageSource()
+            throws Exception
+    {
+        TestingTicker ticker = new TestingTicker();
+        TaskManagementExecutor taskManagementExecutor = new TaskManagementExecutor();
+        TaskExecutor taskExecutor = createTaskExecutor(ExecutorType.THREAD_PER_DRIVER, ticker, new Duration(10, SECONDS));
+        InterruptingFailurePageSourceProvider pageSourceProvider = new InterruptingFailurePageSourceProvider();
+        LocalExecutionPlanner planner = createTestingPlanner(pageSourceProvider);
+
+        taskExecutor.start();
+        try (SqlTaskManager sqlTaskManager = createSqlTaskManager(new TaskManagerConfig(), new NodeMemoryConfig(), taskExecutor, taskManagementExecutor, planner, _ -> false)) {
+            TaskId taskId = new TaskId(new StageId("query", 0), 1, 0);
+            sqlTaskManager.updateTask(
+                    TEST_SESSION,
+                    taskId,
+                    Span.getInvalid(),
+                    Optional.of(PLAN_FRAGMENT),
+                    ImmutableMap.of(),
+                    ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
+                    PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
+                    ImmutableMap.of(),
+                    false,
+                    ImmutableList.of(),
+                    Optional.empty(),
+                    0,
+                    false);
+
+            assertThat(pageSourceProvider.closed.await(10, SECONDS)).isTrue();
+            TaskInfo taskInfo = pollTerminatingTaskInfoUntilDone(sqlTaskManager, sqlTaskManager.getTaskInfo(taskId));
+            assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.FAILED);
+        }
+        finally {
+            taskExecutor.stop();
+            taskManagementExecutor.close();
+        }
+    }
+
+    private static TaskExecutor createTaskExecutor(ExecutorType executorType, TestingTicker ticker, Duration stuckSplitsWarningThreshold)
+    {
+        return switch (executorType) {
+            case TIME_SHARING -> new TimeSharingTaskExecutor(
+                    4,
+                    8,
+                    3,
+                    4,
+                    stuckSplitsWarningThreshold,
+                    testingVersionEmbedder(),
+                    noopTracer(),
+                    new MultilevelSplitQueue(2),
+                    ticker,
+                    true);
+            case THREAD_PER_DRIVER -> new ThreadPerDriverTaskExecutor(
+                    noopTracer(),
+                    testingVersionEmbedder(),
+                    new FairScheduler(4, "SplitRunner-%d", ticker),
+                    ticker,
+                    stuckSplitsWarningThreshold,
+                    3,
+                    4,
+                    8,
+                    true);
+        };
     }
 
     private SqlTaskManager createSqlTaskManager(
@@ -127,10 +232,21 @@ public class TestTaskExecutorStuckSplits
             TaskManagementExecutor taskManagementExecutor,
             Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
     {
+        return createSqlTaskManager(taskManagerConfig, nodeMemoryConfig, taskExecutor, taskManagementExecutor, createTestingPlanner(), stuckSplitStackTracePredicate);
+    }
+
+    private SqlTaskManager createSqlTaskManager(
+            TaskManagerConfig taskManagerConfig,
+            NodeMemoryConfig nodeMemoryConfig,
+            TaskExecutor taskExecutor,
+            TaskManagementExecutor taskManagementExecutor,
+            LocalExecutionPlanner planner,
+            Predicate<List<StackTraceElement>> stuckSplitStackTracePredicate)
+    {
         return new SqlTaskManager(
                 new EmbedVersion("testversion"),
                 new NoConnectorServicesProvider(),
-                createTestingPlanner(),
+                planner,
                 Optional.empty(),
                 new WorkerLanguageFunctionProvider(new LanguageFunctionEngineManager(), PLANNER_CONTEXT.getMetadata(), PLANNER_CONTEXT.getTypeManager()),
                 new BaseTestSqlTaskManager.MockLocationFactory(),
@@ -160,6 +276,64 @@ public class TestTaskExecutorStuckSplits
             attempts--;
         }
         return taskInfo;
+    }
+
+    private static class InterruptingFailurePageSourceProvider
+            implements ConnectorPageSourceProviderFactory, ConnectorPageSourceProvider
+    {
+        private final CountDownLatch closed = new CountDownLatch(1);
+
+        @Override
+        public ConnectorPageSourceProvider createPageSourceProvider(MemoryContext memoryContext)
+        {
+            return this;
+        }
+
+        @Override
+        public ConnectorPageSource createPageSource(
+                ConnectorTransactionHandle transaction,
+                ConnectorSession session,
+                ConnectorSplit split,
+                ConnectorTableHandle table,
+                Optional<ConnectorTableCredentials> tableCredentials,
+                List<ColumnHandle> columns,
+                DynamicFilter dynamicFilter,
+                MemoryContext memoryContext)
+        {
+            return new ConnectorPageSource()
+            {
+                @Override
+                public long getCompletedBytes()
+                {
+                    return 0;
+                }
+
+                @Override
+                public long getReadTimeNanos()
+                {
+                    return 0;
+                }
+
+                @Override
+                public boolean isFinished()
+                {
+                    return false;
+                }
+
+                @Override
+                public SourcePage getNextSourcePage()
+                {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException("interrupted failure");
+                }
+
+                @Override
+                public void close()
+                {
+                    closed.countDown();
+                }
+            };
+        }
     }
 
     private static class NoConnectorServicesProvider
@@ -248,7 +422,7 @@ public class TestTaskExecutorStuckSplits
                 try {
                     Thread.sleep(100000);
                 }
-                catch (InterruptedException e) {
+                catch (InterruptedException _) {
                     break;
                 }
             }

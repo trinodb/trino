@@ -14,7 +14,7 @@
 package io.trino.server;
 
 import com.google.inject.Inject;
-import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
+import io.trino.execution.executor.TaskExecutor;
 import io.trino.server.security.ResourceSecurity;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.Path;
@@ -28,11 +28,10 @@ import static java.util.Objects.requireNonNull;
 @ResourceSecurity(MANAGEMENT_READ)
 public class TaskExecutorResource
 {
-    private final TimeSharingTaskExecutor taskExecutor;
+    private final TaskExecutor taskExecutor;
 
     @Inject
-    public TaskExecutorResource(
-            TimeSharingTaskExecutor taskExecutor)
+    public TaskExecutorResource(TaskExecutor taskExecutor)
     {
         this.taskExecutor = requireNonNull(taskExecutor, "taskExecutor is null");
     }

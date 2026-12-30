@@ -32,7 +32,7 @@ public class RunningSplitInfo
     private final long startTime;
     private final String threadId;
     private final Thread thread;
-    private boolean printed;
+    private volatile boolean printed;
     private final TaskId taskId;
     private final Supplier<String> splitInfo;
 

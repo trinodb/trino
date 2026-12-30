@@ -15,6 +15,7 @@ package io.trino.execution.executor.dedicated;
 
 import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.AbstractFuture;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -28,10 +29,12 @@ import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
+import io.trino.execution.executor.RunningSplitInfo;
 import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.TaskMemory;
 import io.trino.execution.executor.TestingTaskMemory;
 import io.trino.execution.executor.scheduler.FairScheduler;
+import io.trino.server.TaskExecutorResource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -39,6 +42,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
 import java.util.OptionalInt;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executor;
@@ -510,6 +514,8 @@ public class TestThreadPerDriverTaskExecutor
                 scheduler,
                 testingVersionEmbedder(),
                 noopTracer(),
+                Ticker.systemTicker(),
+                ConcurrentHashMap.newKeySet(),
                 1,
                 new Duration(1, MILLISECONDS),
                 () -> 0,
@@ -606,7 +612,18 @@ public class TestThreadPerDriverTaskExecutor
     public void testBlocking()
             throws ExecutionException, InterruptedException
     {
-        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(new TaskManagerConfig(), noopTracer(), testingVersionEmbedder());
+        TestingTicker ticker = new TestingTicker();
+        Duration warningThreshold = new Duration(10, SECONDS);
+        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(
+                noopTracer(),
+                testingVersionEmbedder(),
+                new FairScheduler(4, "SplitRunner-%d", ticker),
+                ticker,
+                warningThreshold,
+                3,
+                4,
+                8,
+                true);
         executor.start();
 
         try {
@@ -622,12 +639,87 @@ public class TestThreadPerDriverTaskExecutor
             ListenableFuture<Void> splitDone = executor.enqueueSplits(task, false, ImmutableList.of(split)).get(0);
 
             blocked.awaitListenerAdded();
+            // Blocked time between processing quanta must not count toward stuck-split detection
+            ticker.increment(15, SECONDS);
+            assertThat(executor.getStuckSplitTaskIds(warningThreshold, _ -> true)).isEmpty();
+            assertThat(executor.getRunAwaySplitCount()).isEqualTo(0);
+
             blocked.set(null); // unblock the split
 
             splitDone.get();
             assertThat(split.isFinished()).isTrue();
         }
         finally {
+            executor.stop();
+        }
+    }
+
+    @Test
+    @Timeout(30)
+    public void testStuckSplitTrackingWithTicker()
+            throws Exception
+    {
+        TestingTicker ticker = new TestingTicker();
+        Duration warningThreshold = new Duration(10, SECONDS);
+        ThreadPerDriverTaskExecutor executor = new ThreadPerDriverTaskExecutor(
+                noopTracer(),
+                testingVersionEmbedder(),
+                new FairScheduler(4, "SplitRunner-%d", ticker),
+                ticker,
+                warningThreshold,
+                3,
+                4,
+                8,
+                true);
+        TaskExecutorResource resource = new TaskExecutorResource(executor);
+
+        CountDownLatch started = new CountDownLatch(2);
+        SettableFuture<Void> unblock = SettableFuture.create();
+        SplitRunner leafSplit = new TestingSplitRunner(ImmutableList.of(_ -> {
+            started.countDown();
+            getFutureValue(unblock);
+            return immediateVoidFuture();
+        }));
+        SplitRunner intermediateSplit = new TestingSplitRunner(ImmutableList.of(_ -> {
+            started.countDown();
+            getFutureValue(unblock);
+            return immediateVoidFuture();
+        }));
+        executor.start();
+        try {
+            TaskId taskId1 = new TaskId(new StageId("query", 0), 1, 0);
+            TaskId taskId2 = new TaskId(new StageId("query", 0), 2, 0);
+            TaskHandle taskHandle1 = executor.addTask(taskId1, () -> 0.0, 1, new Duration(1, SECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+            TaskHandle taskHandle2 = executor.addTask(taskId2, () -> 0.0, 1, new Duration(1, SECONDS), OptionalInt.empty(), NO_TASK_MEMORY);
+
+            ListenableFuture<Void> leafFuture = executor.enqueueSplits(taskHandle1, false, ImmutableList.of(leafSplit)).getFirst();
+            ListenableFuture<Void> intermediateFuture = executor.enqueueSplits(taskHandle2, true, ImmutableList.of(intermediateSplit)).getFirst();
+
+            assertThat(started.await(10, SECONDS)).isTrue();
+
+            ticker.increment(5, SECONDS);
+            assertThat(executor.getStuckSplitTaskIds(warningThreshold, _ -> true)).isEmpty();
+            assertThat(executor.getRunAwaySplitCount()).isEqualTo(0);
+            assertThat(resource.getMaxActiveSplit()).startsWith("0 splits have been continuously active for more than 10.00s\n");
+
+            ticker.increment(6, SECONDS);
+            assertThat(executor.getRunAwaySplitCount()).isEqualTo(2);
+            assertThat(resource.getMaxActiveSplit()).startsWith("2 splits have been continuously active for more than 10.00s\n");
+            assertThat(executor.getStuckSplitTaskIds(warningThreshold, _ -> true)).isEqualTo(ImmutableSet.of(taskId1, taskId2));
+            assertThat(executor.getStuckSplitTaskIds(warningThreshold, (RunningSplitInfo info) -> {
+                assertThat(info.getSplitInfo()).contains(info.getTaskId().toString());
+                return info.getTaskId().equals(taskId1);
+            })).containsExactly(taskId1);
+
+            unblock.set(null);
+            leafFuture.get(10, SECONDS);
+            intermediateFuture.get(10, SECONDS);
+
+            assertThat(executor.getStuckSplitTaskIds(warningThreshold, _ -> true)).isEmpty();
+            assertThat(executor.getRunAwaySplitCount()).isEqualTo(0);
+        }
+        finally {
+            unblock.set(null);
             executor.stop();
         }
     }

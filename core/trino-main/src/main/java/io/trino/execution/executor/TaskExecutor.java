@@ -40,6 +40,8 @@ public interface TaskExecutor
 
     Set<TaskId> getStuckSplitTaskIds(Duration processingDurationThreshold, Predicate<RunningSplitInfo> filter);
 
+    String getMaxActiveSplitsInfo();
+
     void start();
 
     void stop();
