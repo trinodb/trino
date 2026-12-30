@@ -141,7 +141,10 @@ public final class DictionaryAwareColumnarFilter
         try {
             return selectedDictionaryMask(session, dictionary, blockPositionsCount);
         }
-        catch (Exception _) {
+        catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw e;
+            }
             // Filtering an unused dictionary entry may fail, so the block is filtered on the entries it references
             if (lastInputDictionary != dictionary) {
                 skipDictionary(dictionary, blockPositionsCount);
