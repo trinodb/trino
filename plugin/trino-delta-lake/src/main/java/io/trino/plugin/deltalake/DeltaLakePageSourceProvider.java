@@ -24,9 +24,10 @@ import io.airlift.json.JsonCodecFactory;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInputFile;
+import io.trino.memory.context.AggregatedMemoryContext;
+import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
-import io.trino.parquet.metadata.FileMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
@@ -39,7 +40,6 @@ import io.trino.plugin.hive.HiveColumnProjectionInfo;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.parquet.ParquetPageSourceFactory;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
-import io.trino.plugin.hive.parquet.TrinoParquetDataSource;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
@@ -67,7 +67,6 @@ import org.apache.parquet.schema.Type;
 import org.joda.time.DateTimeZone;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -84,6 +83,8 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.deltalake.DeltaHiveTypeTranslator.toHiveType;
 import static io.trino.plugin.deltalake.DeltaLakeColumnHandle.FILE_MODIFIED_TIME_COLUMN_NAME;
 import static io.trino.plugin.deltalake.DeltaLakeColumnHandle.FILE_MODIFIED_TIME_TYPE;
@@ -106,6 +107,8 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.ex
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.getColumnMappingMode;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.deserializePartitionValue;
 import static io.trino.plugin.deltalake.util.DeltaLakeDomains.partitionMatchesPredicate;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
+import static io.trino.plugin.hive.HiveErrorCode.HIVE_CANNOT_OPEN_SPLIT;
 import static io.trino.plugin.hive.parquet.ParquetPageSourceFactory.PARQUET_ROW_INDEX_COLUMN;
 import static io.trino.spi.type.DateTimeEncoding.packDateTimeWithZone;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
@@ -114,6 +117,7 @@ import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public class DeltaLakePageSourceProvider
@@ -229,71 +233,140 @@ public class DeltaLakePageSourceProvider
         TrinoInputFile inputFile = fileSystem.newInputFile(location, split.fileSize());
         ParquetReaderOptions options = withSessionParquetReaderOptions(parquetReaderOptions, session);
 
-        Map<Integer, String> parquetFieldIdToName = columnMappingMode == ColumnMappingMode.ID ? loadParquetIdAndNameMapping(inputFile, options) : ImmutableMap.of();
-
-        ImmutableSet.Builder<String> missingColumnNamesBuilder = ImmutableSet.builder();
-        ImmutableList.Builder<HiveColumnHandle> hiveColumnHandlesBuilder = ImmutableList.builder();
-        for (DeltaLakeColumnHandle column : regularColumns) {
-            if (column.baseColumnName().equals(ROW_ID_COLUMN_NAME)) {
-                hiveColumnHandlesBuilder.add(PARQUET_ROW_INDEX_COLUMN);
-                continue;
+        ParquetDataSource dataSource = null;
+        ParquetMetadata parquetMetadata = null;
+        AggregatedMemoryContext aggregatedMemoryContext = null;
+        if (columnMappingMode == ColumnMappingMode.ID) {
+            aggregatedMemoryContext = newAggregatedMemoryContext(memoryContext);
+            try {
+                dataSource = ParquetPageSourceFactory.createDataSource(
+                        inputFile,
+                        OptionalLong.of(split.fileSize()),
+                        options,
+                        aggregatedMemoryContext,
+                        fileFormatDataSourceStats);
+                parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
             }
-            toHiveColumnHandle(column, columnMappingMode, parquetFieldIdToName).ifPresentOrElse(
-                    hiveColumnHandlesBuilder::add,
-                    () -> missingColumnNamesBuilder.add(column.baseColumnName()));
-        }
-        if (split.deletionVector().isPresent() && !regularColumns.contains(rowPositionColumnHandle())) {
-            hiveColumnHandlesBuilder.add(PARQUET_ROW_INDEX_COLUMN);
-        }
-        List<HiveColumnHandle> hiveColumnHandles = hiveColumnHandlesBuilder.build();
-        Set<String> missingColumnNames = missingColumnNamesBuilder.build();
-
-        TupleDomain<HiveColumnHandle> parquetPredicate = getParquetTupleDomain(filteredSplitPredicate.simplify(domainCompactionThreshold), columnMappingMode, parquetFieldIdToName);
-
-        ConnectorPageSource delegate = ParquetPageSourceFactory.createPageSource(
-                inputFile,
-                split.start(),
-                split.length(),
-                hiveColumnHandles,
-                ImmutableList.of(parquetPredicate),
-                true,
-                parquetDateTimeZone,
-                fileFormatDataSourceStats,
-                options,
-                Optional.empty(),
-                Optional.empty(),
-                domainCompactionThreshold,
-                OptionalLong.of(split.fileSize()),
-                memoryContext);
-
-        if (split.deletionVector().isPresent()) {
-            // columns missing from the file are not read, so they have no channel in the delegate
-            List<DeltaLakeColumnHandle> fileColumns = regularColumns.stream()
-                    .filter(column -> !missingColumnNames.contains(column.baseColumnName()))
-                    .collect(toImmutableList());
-            var pageFilterSupplier = Suppliers.memoize(() -> {
-                List<DeltaLakeColumnHandle> requiredColumns = ImmutableList.<DeltaLakeColumnHandle>builderWithExpectedSize(fileColumns.size() + 1)
-                        .addAll(fileColumns)
-                        .add(rowPositionColumnHandle())
-                        .build();
-                PositionDeleteFilter deleteFilter = readDeletes(fileSystem, Location.of(table.location()), split.deletionVector().get());
-                return deleteFilter.createPredicate(requiredColumns);
-            });
-
-            // trim output columns list so we do not expose PARQUET_ROW_INDEX_COLUMN added for internal purposes
-            int[] retainedColumns = IntStream.range(0, fileColumns.size()).toArray();
-            delegate = TransformConnectorPageSource.create(delegate, page -> SourcePage.create(pageFilterSupplier.get().apply(page).getColumns(retainedColumns)));
+            catch (Throwable t) {
+                if (dataSource != null) {
+                    closeAllSuppress(t, dataSource);
+                }
+                if (t instanceof Error error) {
+                    throw error;
+                }
+                if (t instanceof TrinoException trinoException) {
+                    throw trinoException;
+                }
+                if (t instanceof ParquetCorruptionException) {
+                    throw new TrinoException(HIVE_BAD_DATA, t);
+                }
+                String message = format("Error opening Hive split %s (offset=%s, length=%s): %s", inputFile.location(), split.start(), split.length(), t.getMessage());
+                throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, message, t);
+            }
         }
 
-        return projectColumns(
-                deltaLakeColumns,
-                missingColumnNames,
-                partitionKeys,
-                partitionValues,
-                delegate,
-                split.path(),
-                split.fileSize(),
-                split.fileModifiedTime());
+        List<HiveColumnHandle> hiveColumnHandles;
+        Set<String> missingColumnNames;
+        TupleDomain<HiveColumnHandle> parquetPredicate;
+        try {
+            Map<Integer, String> parquetFieldIdToName = parquetMetadata != null
+                    ? extractParquetIdAndNameMapping(parquetMetadata.getFileMetaData().getSchema())
+                    : ImmutableMap.of();
+
+            ImmutableSet.Builder<String> missingColumnNamesBuilder = ImmutableSet.builder();
+            ImmutableList.Builder<HiveColumnHandle> hiveColumnHandlesBuilder = ImmutableList.builder();
+            for (DeltaLakeColumnHandle column : regularColumns) {
+                if (column.baseColumnName().equals(ROW_ID_COLUMN_NAME)) {
+                    hiveColumnHandlesBuilder.add(PARQUET_ROW_INDEX_COLUMN);
+                    continue;
+                }
+                toHiveColumnHandle(column, columnMappingMode, parquetFieldIdToName).ifPresentOrElse(
+                        hiveColumnHandlesBuilder::add,
+                        () -> missingColumnNamesBuilder.add(column.baseColumnName()));
+            }
+            if (split.deletionVector().isPresent() && !regularColumns.contains(rowPositionColumnHandle())) {
+                hiveColumnHandlesBuilder.add(PARQUET_ROW_INDEX_COLUMN);
+            }
+            hiveColumnHandles = hiveColumnHandlesBuilder.build();
+            missingColumnNames = missingColumnNamesBuilder.build();
+
+            parquetPredicate = getParquetTupleDomain(filteredSplitPredicate.simplify(domainCompactionThreshold), columnMappingMode, parquetFieldIdToName);
+        }
+        catch (Throwable t) {
+            if (dataSource != null) {
+                closeAllSuppress(t, dataSource);
+            }
+            throw t;
+        }
+
+        ConnectorPageSource delegate;
+        if (dataSource != null) {
+            delegate = ParquetPageSourceFactory.createPageSource(
+                    dataSource,
+                    parquetMetadata,
+                    split.start(),
+                    split.length(),
+                    hiveColumnHandles,
+                    ImmutableList.of(parquetPredicate),
+                    true,
+                    parquetDateTimeZone,
+                    options,
+                    Optional.empty(),
+                    domainCompactionThreshold,
+                    aggregatedMemoryContext);
+        }
+        else {
+            delegate = ParquetPageSourceFactory.createPageSource(
+                    inputFile,
+                    split.start(),
+                    split.length(),
+                    hiveColumnHandles,
+                    ImmutableList.of(parquetPredicate),
+                    true,
+                    parquetDateTimeZone,
+                    fileFormatDataSourceStats,
+                    options,
+                    Optional.empty(),
+                    Optional.empty(),
+                    domainCompactionThreshold,
+                    OptionalLong.of(split.fileSize()),
+                    memoryContext);
+        }
+
+        try {
+            if (split.deletionVector().isPresent()) {
+                // columns missing from the file are not read, so they have no channel in the delegate
+                List<DeltaLakeColumnHandle> fileColumns = regularColumns.stream()
+                        .filter(column -> !missingColumnNames.contains(column.baseColumnName()))
+                        .collect(toImmutableList());
+                var pageFilterSupplier = Suppliers.memoize(() -> {
+                    List<DeltaLakeColumnHandle> requiredColumns = ImmutableList.<DeltaLakeColumnHandle>builderWithExpectedSize(fileColumns.size() + 1)
+                            .addAll(fileColumns)
+                            .add(rowPositionColumnHandle())
+                            .build();
+                    PositionDeleteFilter deleteFilter = readDeletes(fileSystem, Location.of(table.location()), split.deletionVector().get());
+                    return deleteFilter.createPredicate(requiredColumns);
+                });
+
+                // trim output columns list so we do not expose PARQUET_ROW_INDEX_COLUMN added for internal purposes
+                int[] retainedColumns = IntStream.range(0, fileColumns.size()).toArray();
+                delegate = TransformConnectorPageSource.create(delegate, page -> SourcePage.create(pageFilterSupplier.get().apply(page).getColumns(retainedColumns)));
+            }
+
+            return projectColumns(
+                    deltaLakeColumns,
+                    missingColumnNames,
+                    partitionKeys,
+                    partitionValues,
+                    delegate,
+                    split.path(),
+                    split.fileSize(),
+                    split.fileModifiedTime());
+        }
+        catch (Throwable t) {
+            closeAllSuppress(t, delegate);
+            throw t;
+        }
     }
 
     public static ConnectorPageSource projectColumns(
@@ -363,20 +436,11 @@ public class DeltaLakePageSourceProvider
         }
     }
 
-    private Map<Integer, String> loadParquetIdAndNameMapping(TrinoInputFile inputFile, ParquetReaderOptions options)
+    private static Map<Integer, String> extractParquetIdAndNameMapping(MessageType fileSchema)
     {
-        try (ParquetDataSource dataSource = new TrinoParquetDataSource(inputFile, options, fileFormatDataSourceStats)) {
-            ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, Optional.empty(), Optional.empty());
-            FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
-            MessageType fileSchema = fileMetaData.getSchema();
-
-            return fileSchema.getFields().stream()
-                    .filter(field -> field.getId() != null) // field id returns null if undefined
-                    .collect(toImmutableMap(field -> field.getId().intValue(), Type::getName));
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        return fileSchema.getFields().stream()
+                .filter(field -> field.getId() != null) // field id returns null if undefined
+                .collect(toImmutableMap(field -> field.getId().intValue(), Type::getName));
     }
 
     public static TupleDomain<HiveColumnHandle> getParquetTupleDomain(TupleDomain<DeltaLakeColumnHandle> effectivePredicate, ColumnMappingMode columnMapping, Map<Integer, String> fieldIdToName)

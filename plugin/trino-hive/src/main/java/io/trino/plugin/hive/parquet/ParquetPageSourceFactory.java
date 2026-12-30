@@ -59,6 +59,7 @@ import io.trino.spi.connector.MemoryContext;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
+import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.io.ColumnIO;
 import org.apache.parquet.io.MessageColumnIO;
@@ -95,6 +96,7 @@ import static io.trino.parquet.ParquetTypeUtils.getParquetTypeByName;
 import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
 import static io.trino.parquet.predicate.PredicateUtils.buildPredicate;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
+import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.plugin.hive.HiveColumnHandle.ColumnType.REGULAR;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_BAD_DATA;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_CANNOT_OPEN_SPLIT;
@@ -232,22 +234,62 @@ public class ParquetPageSourceFactory
             OptionalLong estimatedFileSize,
             MemoryContext externalMemoryContext)
     {
-        MessageType fileSchema;
-        MessageType requestedSchema;
-        MessageColumnIO messageColumn;
+        AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(externalMemoryContext);
         ParquetDataSource dataSource = null;
+        ParquetMetadata parquetMetadata;
         try {
-            AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(externalMemoryContext);
             dataSource = createDataSource(inputFile, estimatedFileSize, options, memoryContext, stats);
+            parquetMetadata = MetadataReader.readFooter(dataSource, options, parquetWriteValidation, fileDecryptionProperties);
+        }
+        catch (Throwable t) {
+            throw handleCreatePageSourceException(t, dataSource, inputFile.location().toString(), start, length);
+        }
 
-            ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, parquetWriteValidation, fileDecryptionProperties);
+        return createPageSource(
+                dataSource,
+                parquetMetadata,
+                start,
+                length,
+                columns,
+                disjunctTupleDomains,
+                useColumnNames,
+                timeZone,
+                options,
+                parquetWriteValidation,
+                domainCompactionThreshold,
+                memoryContext);
+    }
+
+    /**
+     * Creates a page source from an already-opened {@link ParquetDataSource} and parsed {@link ParquetMetadata}.
+     * Takes ownership of {@code dataSource} and closes it if page source creation fails.
+     */
+    public static ConnectorPageSource createPageSource(
+            ParquetDataSource dataSource,
+            ParquetMetadata parquetMetadata,
+            long start,
+            long length,
+            List<HiveColumnHandle> columns,
+            List<TupleDomain<HiveColumnHandle>> disjunctTupleDomains,
+            boolean useColumnNames,
+            DateTimeZone timeZone,
+            ParquetReaderOptions options,
+            Optional<ParquetWriteValidation> parquetWriteValidation,
+            int domainCompactionThreshold,
+            AggregatedMemoryContext memoryContext)
+    {
+        requireNonNull(dataSource, "dataSource is null");
+        try {
+            requireNonNull(parquetMetadata, "parquetMetadata is null");
+            requireNonNull(memoryContext, "memoryContext is null");
+
             FileMetadata fileMetaData = parquetMetadata.getFileMetaData();
-            fileSchema = fileMetaData.getSchema();
+            MessageType fileSchema = fileMetaData.getSchema();
 
             Optional<MessageType> message = getParquetMessageType(columns, useColumnNames, fileSchema);
 
-            requestedSchema = message.orElse(new MessageType(fileSchema.getName(), ImmutableList.of()));
-            messageColumn = getColumnIO(fileSchema, requestedSchema);
+            MessageType requestedSchema = message.orElse(new MessageType(fileSchema.getName(), ImmutableList.of()));
+            MessageColumnIO messageColumn = getColumnIO(fileSchema, requestedSchema);
 
             Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, requestedSchema);
             List<TupleDomain<ColumnDescriptor>> parquetTupleDomains;
@@ -281,13 +323,12 @@ public class ParquetPageSourceFactory
                     options);
 
             ParquetDataSourceId dataSourceId = dataSource.getId();
-            ParquetDataSource finalDataSource = dataSource;
             ParquetReaderProvider parquetReaderProvider = (fields, appendRowNumberColumn) -> new ParquetReader(
                     Optional.ofNullable(fileMetaData.getCreatedBy()),
                     fields,
                     appendRowNumberColumn,
                     rowGroups,
-                    finalDataSource,
+                    dataSource,
                     timeZone,
                     memoryContext,
                     options,
@@ -297,23 +338,32 @@ public class ParquetPageSourceFactory
                     parquetMetadata.getDecryptionContext());
             return createParquetPageSource(dataSourceId, columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
         }
-        catch (Exception e) {
-            try {
-                if (dataSource != null) {
-                    dataSource.close();
-                }
-            }
-            catch (IOException _) {
-            }
-            if (e instanceof TrinoException trinoException) {
-                throw trinoException;
-            }
-            if (e instanceof ParquetCorruptionException) {
-                throw new TrinoException(HIVE_BAD_DATA, e);
-            }
-            String message = format("Error opening Hive split %s (offset=%s, length=%s): %s", inputFile.location(), start, length, e.getMessage());
-            throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, message, e);
+        catch (Throwable t) {
+            throw handleCreatePageSourceException(t, dataSource, dataSource.getId().toString(), start, length);
         }
+    }
+
+    private static RuntimeException handleCreatePageSourceException(
+            Throwable t,
+            @Nullable ParquetDataSource dataSource,
+            String path,
+            long start,
+            long length)
+    {
+        if (dataSource != null) {
+            closeAllSuppress(t, dataSource);
+        }
+        if (t instanceof Error error) {
+            throw error;
+        }
+        if (t instanceof TrinoException trinoException) {
+            return trinoException;
+        }
+        if (t instanceof ParquetCorruptionException) {
+            return new TrinoException(HIVE_BAD_DATA, t);
+        }
+        String message = format("Error opening Hive split %s (offset=%s, length=%s): %s", path, start, length, t.getMessage());
+        return new TrinoException(HIVE_CANNOT_OPEN_SPLIT, message, t);
     }
 
     public static ParquetDataSource createDataSource(
