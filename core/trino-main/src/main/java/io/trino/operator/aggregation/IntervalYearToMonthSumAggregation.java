@@ -14,6 +14,7 @@
 package io.trino.operator.aggregation;
 
 import io.trino.operator.aggregation.state.NullableLongState;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.CombineFunction;
@@ -23,7 +24,9 @@ import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
 import io.trino.type.BigintOperators;
 
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.type.IntervalYearMonthType.INTERVAL_YEAR_MONTH;
+import static java.lang.Math.toIntExact;
 
 @AggregationFunction("sum")
 public final class IntervalYearToMonthSumAggregation
@@ -56,6 +59,17 @@ public final class IntervalYearToMonthSumAggregation
     @OutputFunction("interval year(9) to month")
     public static void output(NullableLongState state, BlockBuilder out)
     {
-        NullableLongState.write(INTERVAL_YEAR_MONTH, state, out);
+        if (state.isNull()) {
+            out.appendNull();
+            return;
+        }
+
+        // The sum is accumulated as a long, so only the final value has to fit the type
+        try {
+            INTERVAL_YEAR_MONTH.writeLong(out, toIntExact(state.getValue()));
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "interval year to month sum overflow: " + state.getValue(), e);
+        }
     }
 }
