@@ -80,7 +80,7 @@ public class FileSystemSpoolingManager
         this.fileSystemLayout = requireNonNull(fileSystemLayout, "fileSystemLayout is null");
         this.nodeIdentifier = requireNonNull(currentNode, "currentNode is null").getNodeIdentifier();
         this.encryptionHeadersTranslator = encryptionHeadersTranslator(location);
-        this.uuidGenerator = new MonotonicULID(new TimeToLiveClock(config.getTtl()), new SecureRandom(nodeIdentifier.getBytes(UTF_8)));
+        this.uuidGenerator = new MonotonicULID(new TimeToLiveClock(config.getTtl()), new SecureRandom());
         this.directAccessTtl = config.getDirectAccessTtl();
         this.encryptionEnabled = config.isEncryptionEnabled();
         this.explicitAckEnabled = config.isExplicitAckEnabled();
