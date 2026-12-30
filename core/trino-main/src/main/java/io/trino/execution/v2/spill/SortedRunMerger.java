@@ -18,9 +18,9 @@ import io.trino.execution.v2.ExecutionContext;
 import io.trino.operator.PageWithPositionComparator;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.WorkProcessor.ProcessState;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 

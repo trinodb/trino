@@ -13,7 +13,7 @@
  */
 package io.trino.execution.v2;
 
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import org.junit.jupiter.api.Test;
 
 import java.util.concurrent.atomic.AtomicInteger;

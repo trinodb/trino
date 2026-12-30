@@ -20,7 +20,7 @@ import io.trino.execution.v2.StagingPartition.SpillCaller;
 import io.trino.execution.v2.join.UnchainedJoinTable;
 import io.trino.execution.v2.spill.SpillRunMetrics;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import java.util.OptionalInt;

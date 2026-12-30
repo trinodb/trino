@@ -18,7 +18,7 @@ import com.google.errorprone.annotations.ThreadSafe;
 import io.trino.execution.TaskId;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import java.util.List;

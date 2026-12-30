@@ -13,8 +13,8 @@
  */
 package io.trino.execution.v2.spill;
 
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 
 /// Writes one spill run on the driver thread.
 public interface SpillRunWriter

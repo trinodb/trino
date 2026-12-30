@@ -25,8 +25,8 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
 import io.trino.execution.TaskId;
 import io.trino.memory.MemoryPool;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.spi.QueryId;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandles;

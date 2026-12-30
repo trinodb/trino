@@ -19,7 +19,7 @@ import io.trino.execution.v2.memory.DynamicQueryBudget.LeaseGrant;
 import io.trino.execution.v2.memory.DynamicQueryBudget.LeaseParticipant;
 import io.trino.execution.v2.memory.DynamicQueryBudget.SharedAccountParticipant;
 import io.trino.execution.v2.memory.DynamicQueryBudget.TrimSignal;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 class ForwardingLeaseGrantor

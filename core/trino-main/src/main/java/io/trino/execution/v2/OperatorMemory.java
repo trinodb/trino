@@ -19,7 +19,7 @@ import io.trino.execution.v2.memory.MaintenanceHeadroom;
 import io.trino.execution.v2.memory.SpillableOwner;
 import io.trino.execution.v2.memory.V2OperatorMemory;
 import io.trino.execution.v2.memory.V2OperatorMemory.Slot;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import java.util.ArrayList;

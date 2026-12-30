@@ -18,8 +18,8 @@ import io.trino.execution.v2.memory.DriverMemoryLease;
 import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.metadata.Split;
 import io.trino.operator.DriverContext;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.base.util.UncheckedCloser;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.List;

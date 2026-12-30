@@ -19,7 +19,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.execution.TaskId;
 import io.trino.execution.v2.memory.DynamicQueryBudget.SharedAccountParticipant;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.plugin.base.util.UncheckedCloseable;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
 import java.lang.invoke.MethodHandles;
