@@ -495,6 +495,46 @@ public class TestDecimalOperators
     }
 
     @Test
+    public void testMultiplyNeverFailsBoundaries()
+    {
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '999999999'")
+                .binding("b", "DECIMAL '999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("999999998000000001", createDecimalType(18)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '99999999.99'")
+                .binding("b", "DECIMAL '-99999999.99'"))
+                .neverFails()
+                .isEqualTo(decimal("-9999999998000000.0001", createDecimalType(20, 4)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '9999999999999999999'")
+                .binding("b", "DECIMAL '9999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("99999999999999999980000000000000000001", createDecimalType(38)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '.999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("99999999999999999899.000000000000000001", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "CAST(1 AS decimal(20, 0))")
+                .binding("b", "CAST(0.5 AS decimal(19, 19))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000.500000000000000000", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "CAST(1 AS decimal(20, 0))")
+                .binding("b", "CAST(1 AS decimal(19, 0))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000000000000000000001", createDecimalType(38)));
+    }
+
+    @Test
     public void testDivide()
     {
         // short short -> short

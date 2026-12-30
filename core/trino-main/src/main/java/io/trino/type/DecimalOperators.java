@@ -301,6 +301,7 @@ public final class DecimalOperators
                         .returnType(decimalResultSignature)
                         .build())
                 .deterministic(true)
+                .neverFails(DecimalOperators::isInfallibleMultiply)
                 .choice(choice -> choice
                         .implementation(methodsGroup -> methodsGroup.methods("multiplyLongLongLong", "multiplyShortLongLong", "multiplyLongShortLong")
                                 .withExtraParameters(DecimalOperators::calculateMultiplicativeResultRescale))
@@ -593,6 +594,14 @@ public final class DecimalOperators
         int integralDigits = max(left.getPrecision() - left.getScale(), right.getPrecision() - right.getScale());
         int scale = max(left.getScale(), right.getScale());
         return integralDigits + scale + 1 <= MAX_PRECISION;
+    }
+
+    /// Overflow is possible only when the result precision had to be capped at [Decimals#MAX_PRECISION].
+    private static boolean isInfallibleMultiply(BoundSignature signature)
+    {
+        DecimalType left = (DecimalType) signature.getArgumentType(0);
+        DecimalType right = (DecimalType) signature.getArgumentType(1);
+        return left.getPrecision() + right.getPrecision() <= MAX_PRECISION;
     }
 
     private static List<Object> calculateShortRescaleParameters(SpecializeContext context)
