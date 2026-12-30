@@ -18,6 +18,7 @@ import io.airlift.slice.Slice;
 import io.trino.Session;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.metadata.SessionPropertyManager;
+import io.trino.operator.OutputSpoolingOperatorFactory.OutputSpoolingInfo;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
 import io.trino.server.protocol.spooling.SpooledMetadataBlock;
 import io.trino.server.protocol.spooling.SpoolingConfig;
@@ -134,6 +135,47 @@ public class TestOutputSpoolingOperator
                 .hasMessageContaining("spooling storage is unavailable");
     }
 
+    @Test
+    public void testBufferControllerResync()
+            throws Exception
+    {
+        Session session = createSession(false, "100kB", "200kB");
+        DriverContext driverContext = createDriverContext(session);
+        OutputSpoolingOperatorFactory factory = new OutputSpoolingOperatorFactory(0, new PlanNodeId("test"), TestOutputSpoolingOperator::rawSizeEncoder, new TestingSpoolingManager());
+        Operator operator = factory.createOperator(driverContext);
+
+        long totalInputRows = 0;
+        long totalInputBytes = 0;
+        ImmutableList.Builder<SpooledMetadataBlock> segments = ImmutableList.builder();
+        for (int i = 0; i < 4; i++) {
+            Page page = createSequencePage(List.of(BIGINT), 15_000, i * 15_000); // ~135 KB each
+            totalInputRows += page.getPositionCount();
+            totalInputBytes += page.getSizeInBytes();
+            assertThat(operator.needsInput()).isTrue();
+            operator.addInput(page);
+            collect(operator, segments);
+            if (i == 2) {
+                // Page 2 leaves a <100kB trailing partition rebuffered; without subtractSpooled this equals totalInputRows
+                OutputSpoolingInfo beforeFinish = (OutputSpoolingInfo) operator.getOperatorContext().getOperatorStats().getInfo();
+                assertThat(beforeFinish.spooledPositions()).isLessThan(totalInputRows);
+                assertThat(beforeFinish.spooledRawBytes()).isLessThan(totalInputBytes);
+            }
+        }
+
+        operator.finish();
+        while (!operator.isFinished()) {
+            collect(operator, segments);
+        }
+
+        OutputSpoolingInfo info = (OutputSpoolingInfo) operator.getOperatorContext().getOperatorStats().getInfo();
+        assertThat(info.spooledPositions()).isEqualTo(totalInputRows);
+        assertThat(info.spooledRawBytes()).isEqualTo(totalInputBytes);
+        assertThat(totalRows(segments.build())).isEqualTo(totalInputRows);
+
+        operator.close();
+        factory.noMoreOperators();
+    }
+
     private static List<Page> largeInput()
     {
         return List.of(createSequencePage(List.of(BIGINT), LARGE_ROW_COUNT));
@@ -141,16 +183,8 @@ public class TestOutputSpoolingOperator
 
     private List<SpooledMetadataBlock> process(SpoolingManager spoolingManager, List<Page> input, boolean inliningEnabled)
     {
-        Session session = testSessionBuilder(spoolingSessionPropertyManager())
-                .setSystemProperty(INLINING_ENABLED, Boolean.toString(inliningEnabled))
-                // Keep all input in a single segment so the fallback has to split it
-                .setSystemProperty(INITIAL_SEGMENT_SIZE, "64MB")
-                .setSystemProperty(MAX_SEGMENT_SIZE, "64MB")
-                .build();
-
-        DriverContext driverContext = createTaskContext(executor, scheduledExecutor, session)
-                .addPipelineContext(0, true, true, false)
-                .addDriverContext();
+        Session session = createSession(inliningEnabled, "64MB", "64MB");
+        DriverContext driverContext = createDriverContext(session);
 
         OutputSpoolingOperatorFactory factory = new OutputSpoolingOperatorFactory(0, new PlanNodeId("test"), TestOutputSpoolingOperator::rawSizeEncoder, spoolingManager);
         Operator operator = factory.createOperator(driverContext);
@@ -167,6 +201,22 @@ public class TestOutputSpoolingOperator
             collect(operator, segments);
         }
         return segments.build();
+    }
+
+    private Session createSession(boolean inliningEnabled, String initialSegmentSize, String maxSegmentSize)
+    {
+        return testSessionBuilder(spoolingSessionPropertyManager())
+                .setSystemProperty(INLINING_ENABLED, Boolean.toString(inliningEnabled))
+                .setSystemProperty(INITIAL_SEGMENT_SIZE, initialSegmentSize)
+                .setSystemProperty(MAX_SEGMENT_SIZE, maxSegmentSize)
+                .build();
+    }
+
+    private DriverContext createDriverContext(Session session)
+    {
+        return createTaskContext(executor, scheduledExecutor, session)
+                .addPipelineContext(0, true, true, false)
+                .addDriverContext();
     }
 
     private static void collect(Operator operator, ImmutableList.Builder<SpooledMetadataBlock> segments)

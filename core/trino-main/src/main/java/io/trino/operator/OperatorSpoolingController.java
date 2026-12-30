@@ -66,6 +66,11 @@ public class OperatorSpoolingController
         return currentMode;
     }
 
+    void subtractSpooled(long positions, long size)
+    {
+        spooled.subtract(positions, size);
+    }
+
     @Override
     public MetricSnapshot getMetrics(Mode mode)
     {
