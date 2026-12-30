@@ -290,6 +290,46 @@ public class TestMinMaxWindowFunction
         return values;
     }
 
+    @Test
+    public void testMemoryUsage()
+    {
+        int rows = 400;
+        int last = rows - 1;
+        MinMaxWindowFunction function = new MinMaxWindowFunction(comparison("min", VARCHAR), true);
+        WindowIndex ascending = createWindowIndex(VARCHAR, LongStream.range(0, rows).boxed().toList());
+        BlockBuilder output = VARCHAR.createBlockBuilder(null, 7);
+
+        function.reset(ascending);
+        for (int row = 0; row < 2; row++) {
+            processRow(function, output, row, rows, new Frame(row, last), FrameExclusion.NO_OTHERS, 1);
+        }
+        // an empty frame clears the queue but keeps its array
+        processRow(function, output, 2, rows, Frame.EMPTY, FrameExclusion.NO_OTHERS, 1);
+        assertMemoryUsageAndRelease(function, rows - 1);
+
+        // only the best row after the exclusion leaves its range
+        function.reset(ascending);
+        for (int excludedEnd = 0; excludedEnd < 2; excludedEnd++) {
+            function.processRow(output, 0, excludedEnd, 0, last, 0, excludedEnd, -1);
+        }
+        assertMemoryUsageAndRelease(function, rows - 2);
+
+        // only the best row before the exclusion leaves its range
+        function.reset(createWindowIndex(VARCHAR, LongStream.range(0, rows).map(row -> row == last ? -1 : row).boxed().toList()));
+        for (int frameStart = 0; frameStart < 2; frameStart++) {
+            function.processRow(output, last, last, frameStart, last, last, last, -1);
+        }
+        assertMemoryUsageAndRelease(function, rows - 2);
+    }
+
+    private static void assertMemoryUsageAndRelease(MinMaxWindowFunction function, int candidates)
+    {
+        assertThat(function.getEstimatedSize()).isGreaterThanOrEqualTo(candidates * (long) Integer.BYTES);
+
+        function.release();
+        assertThat(function.getEstimatedSize()).isZero();
+    }
+
     private static List<Input> inputs(Type type, int rows)
     {
         Random random = new Random(42);

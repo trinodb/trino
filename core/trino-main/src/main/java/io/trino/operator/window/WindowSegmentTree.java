@@ -16,8 +16,10 @@ package io.trino.operator.window;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
 
+import java.util.function.IntConsumer;
 import java.util.function.Supplier;
 
+import static io.airlift.slice.SizeOf.sizeOf;
 import static java.lang.Integer.numberOfLeadingZeros;
 import static java.lang.Integer.numberOfTrailingZeros;
 import static java.lang.Math.ceilDiv;
@@ -35,14 +37,17 @@ final class WindowSegmentTree
     private static final int LEAF_ROWS = 16;
 
     private final Supplier<WindowAccumulator> accumulatorFactory;
+    private final IntConsumer accumulatedPositionsListener;
 
     private WindowIndex windowIndex;
     // nodes by level and position within the level, or null when no node has been used
     private CombinableWindowAccumulator[][] nodes;
+    private long estimatedSize;
 
-    public WindowSegmentTree(Supplier<WindowAccumulator> accumulatorFactory)
+    public WindowSegmentTree(Supplier<WindowAccumulator> accumulatorFactory, IntConsumer accumulatedPositionsListener)
     {
         this.accumulatorFactory = requireNonNull(accumulatorFactory, "accumulatorFactory is null");
+        this.accumulatedPositionsListener = requireNonNull(accumulatedPositionsListener, "accumulatedPositionsListener is null");
     }
 
     public void reset(WindowIndex windowIndex)
@@ -57,6 +62,12 @@ final class WindowSegmentTree
     public void clear()
     {
         nodes = null;
+        estimatedSize = 0;
+    }
+
+    public long getEstimatedSize()
+    {
+        return estimatedSize;
     }
 
     /**
@@ -78,8 +89,10 @@ final class WindowSegmentTree
         }
 
         if (nodes == null) {
-            // TODO: account for the memory of the nodes in the memory context of WindowOperator
             nodes = createNodes(windowIndex.size() / LEAF_ROWS);
+            for (CombinableWindowAccumulator[] level : nodes) {
+                estimatedSize += sizeOf(level);
+            }
         }
         if (start < nextBlock * LEAF_ROWS) {
             accumulator.addInput(windowIndex, start, nextBlock * LEAF_ROWS - 1);
@@ -114,6 +127,11 @@ final class WindowSegmentTree
         else {
             node.combine(getOrBuildNode(level - 1, index * 2));
             node.combine(getOrBuildNode(level - 1, index * 2 + 1));
+        }
+        // count the node before the listener runs, because the listener can read the size
+        estimatedSize += node.getEstimatedSize();
+        if (level == 0) {
+            accumulatedPositionsListener.accept(LEAF_ROWS);
         }
         return node;
     }

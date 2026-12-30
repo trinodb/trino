@@ -18,6 +18,7 @@ import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
 
 import java.util.List;
+import java.util.Optional;
 
 import static java.util.Objects.requireNonNull;
 
@@ -31,6 +32,11 @@ public final class MappedWindowFunction
     {
         this.function = requireNonNull(windowFunction, "windowFunction is null");
         this.mappedWindowIndex = new MappedWindowIndex(argumentChannels);
+    }
+
+    public Optional<MemoryTrackingWindowFunction> getMemoryTrackingFunction()
+    {
+        return function instanceof MemoryTrackingWindowFunction memoryTrackingFunction ? Optional.of(memoryTrackingFunction) : Optional.empty();
     }
 
     @Override

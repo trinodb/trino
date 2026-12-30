@@ -22,6 +22,7 @@ import com.google.common.collect.PeekingIterator;
 import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.stats.TDigest;
+import io.trino.memory.context.CoarseGrainLocalMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.FlatSortCodecCompiler.CompiledSort;
 import io.trino.operator.WorkProcessor.ProcessState;
@@ -29,6 +30,7 @@ import io.trino.operator.WorkProcessor.Transformation;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.operator.window.FrameInfo;
 import io.trino.operator.window.MappedWindowFunction;
+import io.trino.operator.window.MemoryTrackingWindowFunction;
 import io.trino.operator.window.Partitioner;
 import io.trino.operator.window.PartitionerSupplier;
 import io.trino.operator.window.PatternRecognitionPartitioner;
@@ -37,6 +39,7 @@ import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.function.WindowFunction;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.FixedWidthType;
@@ -67,6 +70,7 @@ import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.concurrent.MoreFutures.asVoid;
 import static io.airlift.concurrent.MoreFutures.checkSuccess;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
 import static io.trino.operator.FlatSortRowLayout.SHORT_STRING_MAX_LENGTH;
 import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WorkProcessor.TransformationState.needsMoreData;
@@ -302,6 +306,8 @@ public class WindowOperator
     private final List<Type> outputTypes;
     private final int[] outputChannels;
     private final List<MappedWindowFunction> windowFunctions;
+    private final List<MemoryTrackingWindowFunction> memoryTrackingFunctions;
+    private final LocalMemoryContext windowFunctionsMemoryContext;
     private final List<FrameInfo> frames;
     private final TDigest indexSizes = new TDigest();
     private final TDigest indexRows = new TDigest();
@@ -363,6 +369,14 @@ public class WindowOperator
         this.windowFunctions = windowFunctionDefinitions.stream()
                 .map(WindowFunctionDefinition::createWindowFunction)
                 .collect(toImmutableList());
+        this.memoryTrackingFunctions = windowFunctions.stream()
+                .map(MappedWindowFunction::getMemoryTrackingFunction)
+                .flatMap(Optional::stream)
+                .collect(toImmutableList());
+        this.windowFunctionsMemoryContext = new CoarseGrainLocalMemoryContext(operatorContext.aggregateUserMemoryContext().newLocalMemoryContext(WindowFunction.class.getSimpleName()), DEFAULT_GRANULARITY);
+        for (MemoryTrackingWindowFunction function : memoryTrackingFunctions) {
+            function.setMemoryUpdater(this::updateWindowFunctionsMemoryUsage);
+        }
         if (windowFunctionDefinitions.stream().anyMatch(definition -> definition.getFrameInfo().isPresent())) {
             this.frames = windowFunctionDefinitions.stream()
                     .map(functionDefinition -> functionDefinition.getFrameInfo().get())
@@ -536,6 +550,18 @@ public class WindowOperator
     public void finishMemoryRevoke()
     {
         spillableTransformation.get().finishRevokeMemory();
+    }
+
+    private void updateWindowFunctionsMemoryUsage()
+    {
+        if (memoryTrackingFunctions.isEmpty()) {
+            return;
+        }
+        long bytes = 0;
+        for (MemoryTrackingWindowFunction function : memoryTrackingFunctions) {
+            bytes += function.getEstimatedSize();
+        }
+        windowFunctionsMemoryContext.setBytes(bytes);
     }
 
     private static class PagesIndexWithHashStrategies
@@ -714,6 +740,10 @@ public class WindowOperator
             public ProcessState<WindowPartition> process()
             {
                 if (partitionStart == pagesIndex.getPositionCount()) {
+                    for (MemoryTrackingWindowFunction function : memoryTrackingFunctions) {
+                        function.release();
+                    }
+                    updateWindowFunctionsMemoryUsage();
                     return ProcessState.finished();
                 }
 
@@ -771,6 +801,7 @@ public class WindowOperator
             while (!pageBuilder.isFull() && partition.hasNext()) {
                 partition.processNextRows(pageBuilder, min(maxBatchRows, Integer.MAX_VALUE - pageBuilder.getPositionCount()));
             }
+            updateWindowFunctionsMemoryUsage();
             if (!pageBuilder.isFull()) {
                 return needsMoreData();
             }
