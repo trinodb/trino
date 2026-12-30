@@ -18,10 +18,17 @@ import io.trino.server.protocol.spooling.QueryDataEncoder;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
 
 public class Lz4QueryDataEncoder
         extends CompressedQueryDataEncoder
 {
+    private static final int MAX_POOLED_COMPRESSORS = Math.max(16, Runtime.getRuntime().availableProcessors() * 2);
+    // Bounded pool of stateless-between-calls Lz4Compressor instances to avoid per-segment
+    // off-heap Arena.ofAuto() + Cleaner allocations in Lz4NativeCompressor.
+    private static final BlockingQueue<Lz4Compressor> COMPRESSOR_POOL = new ArrayBlockingQueue<>(MAX_POOLED_COMPRESSORS);
+
     public Lz4QueryDataEncoder(QueryDataEncoder delegate, int compressionThreshold)
     {
         super(delegate, compressionThreshold);
@@ -31,11 +38,32 @@ public class Lz4QueryDataEncoder
     protected int compress(byte[] buffer, int uncompressedSize, OutputStream output)
             throws IOException
     {
-        Lz4Compressor compressor = Lz4Compressor.create();
-        byte[] compressed = new byte[compressor.maxCompressedLength(uncompressedSize)];
-        int compressedSize = compressor.compress(buffer, 0, uncompressedSize, compressed, 0, compressed.length);
+        byte[] compressed;
+        int compressedSize;
+        Lz4Compressor compressor = borrowCompressor();
+        try {
+            compressed = new byte[compressor.maxCompressedLength(uncompressedSize)];
+            compressedSize = compressor.compress(buffer, 0, uncompressedSize, compressed, 0, compressed.length);
+        }
+        finally {
+            releaseCompressor(compressor);
+        }
         output.write(compressed, 0, compressedSize);
         return compressedSize;
+    }
+
+    private static Lz4Compressor borrowCompressor()
+    {
+        Lz4Compressor compressor = COMPRESSOR_POOL.poll();
+        if (compressor != null) {
+            return compressor;
+        }
+        return Lz4Compressor.create();
+    }
+
+    private static void releaseCompressor(Lz4Compressor compressor)
+    {
+        COMPRESSOR_POOL.offer(compressor);
     }
 
     @Override
