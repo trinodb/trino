@@ -125,6 +125,22 @@ public class SpooledMetadataBlockSerde
         return spooledMetadataBuilder.build();
     }
 
+    static int countSpooledSegments(Page page)
+    {
+        verify(page.getPositionCount() > 0, "Spooling metadata block must have at least single position");
+        verify(page.getChannelCount() == 1, "Spooling metadata block must have a single channel");
+
+        Block block = page.getBlock(0);
+        int spooledCount = 0;
+        for (int position = 0; position < page.getPositionCount(); position++) {
+            SqlRow row = SPOOLING_METADATA_TYPE.getObject(block, position);
+            if (row.getRawFieldBlock(1).isNull(row.getRawIndex())) {
+                spooledCount++;
+            }
+        }
+        return spooledCount;
+    }
+
     private static Optional<URI> extractDirectUri(SqlRow row)
     {
         int rawIndex = row.getRawIndex();

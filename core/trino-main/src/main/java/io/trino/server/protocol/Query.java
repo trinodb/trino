@@ -618,6 +618,7 @@ class Query
             return QueryResultRows.empty();
         }
         // Remove as many pages as possible from the exchange until just greater than TARGET_RESULT_SIZE
+        // or the producer's target segment count is reached (a single metadata page may exceed the target).
         // NOTE: it is critical that query results are created for the pages removed from the exchange
         // client while holding the lock because the query may transition to the finished state when the
         // last page is removed.  If another thread observes this state before the response is cached
@@ -625,10 +626,12 @@ class Query
         QueryResultRows.Builder resultBuilder = queryResultRowsBuilder()
                 .withTypes(types);
 
+        int targetSegments = queryDataProducer.targetSegmentsPerResponse();
         long targetResultBytes = TARGET_RESULT_SIZE.toBytes();
         try {
             long bytes = 0;
-            while (bytes < targetResultBytes) {
+            int spooledSegments = 0;
+            while (bytes < targetResultBytes && spooledSegments < targetSegments) {
                 Slice serializedPage = exchangeDataSource.pollPage();
                 if (serializedPage == null) {
                     break;
@@ -645,6 +648,7 @@ class Query
 
                 Page page = deserializer.deserialize(serializedPage);
                 bytes += estimateJsonSize(page);
+                spooledSegments += queryDataProducer.countSpooledSegments(page);
                 resultBuilder.addPage(page);
             }
             if (exchangeDataSource.isFinished()) {

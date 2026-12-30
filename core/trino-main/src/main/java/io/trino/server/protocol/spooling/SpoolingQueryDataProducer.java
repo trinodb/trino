@@ -13,6 +13,7 @@
  */
 package io.trino.server.protocol.spooling;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.airlift.slice.Slice;
 import io.trino.client.QueryData;
 import io.trino.client.spooling.DataAttributes;
@@ -37,6 +38,9 @@ import static java.util.Objects.requireNonNull;
 public class SpoolingQueryDataProducer
         implements QueryDataProducer
 {
+    @VisibleForTesting
+    public static final int TARGET_SPOOLED_SEGMENTS_PER_RESPONSE = 64;
+
     private final String encoding;
 
     private long currentOffset;
@@ -44,6 +48,18 @@ public class SpoolingQueryDataProducer
     public SpoolingQueryDataProducer(String encoding)
     {
         this.encoding = requireNonNull(encoding, "encoding is null");
+    }
+
+    @Override
+    public int targetSegmentsPerResponse()
+    {
+        return TARGET_SPOOLED_SEGMENTS_PER_RESPONSE;
+    }
+
+    @Override
+    public int countSpooledSegments(Page page)
+    {
+        return SpooledMetadataBlockSerde.countSpooledSegments(page);
     }
 
     @Override
