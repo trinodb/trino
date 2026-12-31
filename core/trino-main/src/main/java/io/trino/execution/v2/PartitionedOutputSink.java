@@ -17,8 +17,10 @@ import com.google.common.primitives.Ints;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.execution.buffer.OutputBuffer;
+import io.trino.operator.output.DriverBloomFilter;
 import io.trino.operator.output.PagePartitioner;
 import io.trino.operator.output.PagePartitionerPool;
+import io.trino.operator.output.PartitionedOutputBloomFilter;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputInfo;
 import io.trino.operator.output.SkewedPartitionFunction;
 import io.trino.operator.output.SkewedPartitionRebalancer;
@@ -28,6 +30,7 @@ import io.trino.spi.block.DictionaryBlock;
 import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
@@ -37,6 +40,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.Future;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -84,7 +88,8 @@ final class PartitionedOutputSink
             Supplier<ListenableFuture<Void>> partitionerMemory,
             DataSize maxLentDictionaries,
             Optional<SkewedPartitionRebalancer> rebalancer,
-            Supplier<PartitionedOutputInfo> infoSupplier)
+            Supplier<PartitionedOutputInfo> infoSupplier,
+            Optional<PartitionedOutputBloomFilter> bloomFilter)
     {
         requireNonNull(outputBuffer, "outputBuffer is null");
         requireNonNull(pagePreprocessor, "pagePreprocessor is null");
@@ -92,14 +97,18 @@ final class PartitionedOutputSink
         requireNonNull(partitionerMemory, "partitionerMemory is null");
         requireNonNull(rebalancer, "rebalancer is null");
         requireNonNull(infoSupplier, "infoSupplier is null");
+        requireNonNull(bloomFilter, "bloomFilter is null");
         int[] channels = Ints.toArray(outputChannels);
         long maxLentBytes = maxLentDictionaries.toBytes();
         return new EndpointFactory<>(
                 operatorId,
                 planNodeId,
                 PartitionedOutputSink.class.getSimpleName(),
-                context -> new PartitionedOutputSink(context, outputBuffer, pagePreprocessor, channels, partitioners, partitionerMemory, maxLentBytes, rebalancer.orElse(null), infoSupplier),
-                partitioners::close);
+                context -> new PartitionedOutputSink(context, outputBuffer, pagePreprocessor, channels, partitioners, partitionerMemory, maxLentBytes, rebalancer.orElse(null), infoSupplier, bloomFilter),
+                () -> {
+                    bloomFilter.ifPresent(PartitionedOutputBloomFilter::noMoreOperators);
+                    partitioners.close();
+                });
     }
 
     private final ExecutionContext context;
@@ -120,6 +129,10 @@ final class PartitionedOutputSink
     // Spreads the skewed partitions of scaled writers over more tasks
     @Nullable
     private final SkewedPartitionRebalancer rebalancer;
+    // Drops rows no build row of the join reading the output matches, when the query uses Bloom filters
+    @Nullable
+    private final DriverBloomFilter bloomFilter;
+    private final Consumer<ListenableFuture<Void>> blockOnBloomFilter;
     // Held from binding until finish or close returns it to the pool
     @Nullable
     private PagePartitioner partitioner;
@@ -133,7 +146,8 @@ final class PartitionedOutputSink
             Supplier<ListenableFuture<Void>> partitionerMemory,
             long maxLentBytes,
             @Nullable SkewedPartitionRebalancer rebalancer,
-            Supplier<PartitionedOutputInfo> infoSupplier)
+            Supplier<PartitionedOutputInfo> infoSupplier,
+            Optional<PartitionedOutputBloomFilter> bloomFilter)
     {
         this.context = requireNonNull(context, "context is null");
         this.outputRecorder = this.context::recordOutput;
@@ -152,6 +166,8 @@ final class PartitionedOutputSink
         context.setPipelineOperatorMetricsSupplier(partitioners::getCloseMetrics);
         // Take the partitioner while the factory is open, so closing the pool waits for its return
         this.partitioner = partitioners.poll();
+        this.blockOnBloomFilter = future -> context.await(future, OUTPUT);
+        this.bloomFilter = bloomFilter.map(PartitionedOutputBloomFilter::createDriverFilter).orElse(null);
     }
 
     private boolean emitStable(Page page)
@@ -163,7 +179,7 @@ final class PartitionedOutputSink
         awaitBeforePartition();
 
         Page output = pagePreprocessor.apply(page);
-        partitioner.partitionPage(output, outputRecorder);
+        partition(output);
         rebalance(output);
         context.setLatestMetrics(partitioner.getMetrics());
         return true;
@@ -186,7 +202,7 @@ final class PartitionedOutputSink
 
         try {
             Page page = own(input, TaskOutputSink.load(input, outputChannels, pagePreprocessor), sources(input));
-            partitioner.partitionPage(page, outputRecorder);
+            partition(page);
             rebalance(page);
         }
         finally {
@@ -216,11 +232,18 @@ final class PartitionedOutputSink
     public void close()
     {
         // A failed or canceled driver still returns its partitioner, so the pool can close
-        try {
+        try (DriverBloomFilter _ = bloomFilter; OperatorMemory _ = memory) {
             release();
         }
-        finally {
-            memory.close();
+    }
+
+    private void partition(Page page)
+    {
+        if (bloomFilter == null) {
+            partitioner.partitionPage(page, outputRecorder);
+        }
+        else {
+            bloomFilter.partitionPage(partitioner, page, outputRecorder);
         }
     }
 
@@ -450,7 +473,11 @@ final class PartitionedOutputSink
         }
         this.partitioner = null;
         try {
-            context.setLatestMetrics(partitioners.release(partitioner, outputRecorder));
+            if (bloomFilter != null) {
+                bloomFilter.finish(partitioner);
+            }
+            Metrics metrics = partitioners.release(partitioner, outputRecorder);
+            context.setLatestMetrics(bloomFilter == null ? metrics : bloomFilter.addMetrics(metrics));
         }
         finally {
             // Returned to the pool, or closed after a failure, the partitioner keeps no lent dictionary
@@ -461,6 +488,10 @@ final class PartitionedOutputSink
 
     private void awaitBeforePartition()
     {
+        if (bloomFilter != null) {
+            // Holds no rows back once the filter arrived or its window ended
+            bloomFilter.await(context.timeoutExecutor(), blockOnBloomFilter);
+        }
         while (true) {
             if (context.pauseIfOverBudget(() -> {})) {
                 continue;

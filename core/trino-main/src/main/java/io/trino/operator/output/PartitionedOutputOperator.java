@@ -33,7 +33,7 @@ import io.trino.operator.OutputFactory;
 import io.trino.operator.PartitionFunction;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.RuntimeConstraintWiringContext;
-import io.trino.operator.output.PartitionedOutputBloomFilter.State;
+import io.trino.operator.output.PagePartitioner.OutputRecorder;
 import io.trino.spi.Mergeable;
 import io.trino.spi.Page;
 import io.trino.spi.metrics.Metrics;
@@ -308,6 +308,7 @@ public class PartitionedOutputOperator
     }
 
     private final OperatorContext operatorContext;
+    private final OutputRecorder outputRecorder;
     private final Function<Page, Page> pagePreprocessor;
     private final PagePartitionerPool pagePartitionerPool;
     private final PagePartitioner pagePartitioner;
@@ -337,6 +338,7 @@ public class PartitionedOutputOperator
             PartitionedOutputBloomFilter bloomFilter)
     {
         this.operatorContext = requireNonNull(operatorContext, "operatorContext is null");
+        this.outputRecorder = operatorContext::recordOutput;
         this.pagePreprocessor = requireNonNull(pagePreprocessor, "pagePreprocessor is null");
         this.pagePartitionerPool = requireNonNull(pagePartitionerPool, "pagePartitionerPool is null");
         this.outputBuffer = requireNonNull(outputBuffer, "outputBuffer is null");
@@ -370,7 +372,7 @@ public class PartitionedOutputOperator
         // the pool may close the partitioner or keep it idle, so the operator adds the rows its split tested to the task's
         // counts first, and reports a partition they stop
         pagePartitioner.publishBloomCounts(bloomStats);
-        operatorContext.setLatestMetrics(withBloomFilterMetrics(pagePartitionerPool.release(pagePartitioner, operatorContext)));
+        operatorContext.setLatestMetrics(bloomFilter.addMetrics(pagePartitionerPool.release(pagePartitioner, operatorContext), bloomStats));
     }
 
     @Override
@@ -508,22 +510,12 @@ public class PartitionedOutputOperator
         // the filter is installed after the binding, so a driver that sees the filter sees the binding
         AppliedBloomFilter filter = bloomFilter.filter();
         if (filter != null) {
-            pagePartitioner.partitionPage(page, bloomFilter.binding(), filter, bloomStats, operatorContext);
+            pagePartitioner.partitionPage(page, bloomFilter.binding(), filter, bloomStats, outputRecorder);
         }
         else {
             pagePartitioner.partitionPage(page, operatorContext);
         }
         operatorContext.setLatestMetrics(pagePartitioner.getMetrics());
-    }
-
-    private Metrics withBloomFilterMetrics(Metrics metrics)
-    {
-        // read the state once: a request can reach the output while its drivers run
-        State state = bloomFilter.state();
-        if (state == null) {
-            return metrics;
-        }
-        return metrics.mergeWith(bloomStats.getMetrics(state, bloomFilter.filterBytes()));
     }
 
     /// The metrics of the Bloom filter a partitioned output applies, among the operator's metrics.

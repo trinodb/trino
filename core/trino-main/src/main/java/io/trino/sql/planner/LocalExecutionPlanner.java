@@ -667,7 +667,7 @@ public class LocalExecutionPlanner
     /// A task is wired for runtime constraints when its session enables dynamic filtering and Bloom dynamic filtering, and its
     /// query runs without retries. The check reads only session properties, so a task with no join to filter is wired with
     /// nothing to route.
-    private static boolean isRuntimeConstraintWiringEnabled(Session session)
+    public static boolean isRuntimeConstraintWiringEnabled(Session session)
     {
         return isEnableDynamicFiltering(session) && isEnableBloomDynamicFiltering(session) && getRetryPolicy(session) == NONE;
     }
@@ -2873,7 +2873,7 @@ public class LocalExecutionPlanner
                     buildKeyChannels,
                     partitionCount,
                     maxBloomFilterSize.toBytes(),
-                    buildDriverCount,
+                    OptionalInt.of(buildDriverCount),
                     hashCompiler));
         }
 

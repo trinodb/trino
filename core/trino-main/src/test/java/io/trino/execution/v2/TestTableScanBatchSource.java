@@ -1435,7 +1435,8 @@ final class TestTableScanBatchSource
                     Futures::immediateVoidFuture,
                     DataSize.of(1, MEGABYTE),
                     Optional.empty(),
-                    () -> new PartitionedOutputInfo(0, 0, 0))
+                    () -> new PartitionedOutputInfo(0, 0, 0),
+                    Optional.empty())
                     : TaskOutputSink.createFactory(2, ID, outputBuffer, identity(), Optional.of(ImmutableList.of(0, 1)), ImmutableList.of(BIGINT, BIGINT), serde, Optional.empty());
         }
 

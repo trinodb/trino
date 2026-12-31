@@ -16,6 +16,7 @@ package io.trino.operator;
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Ints;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.Page;
 import io.trino.spi.block.Block;
@@ -29,6 +30,7 @@ import jakarta.annotation.Nullable;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
@@ -58,7 +60,6 @@ public final class BloomFilterBuildSource
     private final List<Type> keyTypes;
     private final int[] keyChannels;
     private final int partitionCount;
-    private final int buildDriverCount;
     private final NullSafeHashCompiler hashCompiler;
     private final SplitBlockBloomFilterBuilder builder;
     private final long slabRetainedBytes;
@@ -68,6 +69,9 @@ public final class BloomFilterBuildSource
     private RuntimeConstraintWiringContext wiringContext;
     @GuardedBy("this")
     private LocalMemoryContext memoryContext;
+    // absent until the build creates its last driver, unless the plan fixes the number of drivers
+    @GuardedBy("this")
+    private OptionalInt buildDriverCount;
     @GuardedBy("this")
     private int finishedDrivers;
     // the filter was contributed or abandoned, and its memory released
@@ -75,17 +79,19 @@ public final class BloomFilterBuildSource
     private boolean done;
     @GuardedBy("this")
     private boolean slabReserved;
+    // the bytes charged to the task, written under the lock and read by drivers without it
+    private volatile long reservedBytes;
 
     /// @param partitionCount the partition count of the join's stage, which the probe side's partitioner shuffles into
     /// @param maxSizeInBytes the budget of the filters of all partitions
-    /// @param buildDriverCount the number of build drivers of the task
+    /// @param buildDriverCount the number of build drivers of the task, or empty when only [#noMoreCollectors] tells it
     public BloomFilterBuildSource(
             PlanNodeId planNodeId,
             List<Type> keyTypes,
             List<Integer> keyChannels,
             int partitionCount,
             long maxSizeInBytes,
-            int buildDriverCount,
+            OptionalInt buildDriverCount,
             NullSafeHashCompiler hashCompiler)
     {
         this.keyTypes = ImmutableList.copyOf(requireNonNull(keyTypes, "keyTypes is null"));
@@ -93,9 +99,9 @@ public final class BloomFilterBuildSource
         checkArgument(!this.keyTypes.isEmpty() && this.keyTypes.size() == this.keyChannels.length, "keyTypes and keyChannels must be non-empty and the same size");
         checkArgument(partitionCount > 0, "partitionCount must be positive");
         checkArgument(maxSizeInBytes >= 0, "maxSizeInBytes is negative");
-        checkArgument(buildDriverCount > 0, "buildDriverCount must be positive");
         this.partitionCount = partitionCount;
-        this.buildDriverCount = buildDriverCount;
+        this.buildDriverCount = requireNonNull(buildDriverCount, "buildDriverCount is null");
+        checkArgument(buildDriverCount.orElse(1) > 0, "buildDriverCount must be positive");
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
         int slabCapacity = SplitBlockBloomFilterBuilder.slabCapacity(maxSizeInBytes, partitionCount);
         this.builder = new SplitBlockBloomFilterBuilder(slabCapacity);
@@ -131,38 +137,78 @@ public final class BloomFilterBuildSource
     }
 
     /// The collector of one build driver, whose hashes are charged to the driver's build operator.
-    public synchronized Collector createCollector(OperatorContext operatorContext)
+    public Collector createCollector(OperatorContext operatorContext)
+    {
+        return createCollector(
+                operatorContext.getDriverContext().getPipelineContext().getTaskContext().aggregateUserMemoryContext(),
+                operatorContext.newLocalUserMemoryContext(BloomFilterBuildSource.class.getSimpleName()));
+    }
+
+    /// The collector of one build driver.
+    ///
+    /// @param taskMemory the memory of the task, as every build driver of the task inserts into the filter
+    /// @param hashesMemory the memory of the driver, which the collector closes
+    public synchronized Collector createCollector(AggregatedMemoryContext taskMemory, LocalMemoryContext hashesMemory)
     {
         // a filter abandoned before its first collector holds no memory, and nothing would close a context opened now
         if (!done && memoryContext == null) {
-            // every build driver of the task inserts into the filter, so it is charged to the task rather than to the first driver
-            memoryContext = operatorContext.getDriverContext().getPipelineContext().getTaskContext().aggregateUserMemoryContext().newLocalMemoryContext(BloomFilterBuildSource.class.getSimpleName());
+            memoryContext = taskMemory.newLocalMemoryContext(BloomFilterBuildSource.class.getSimpleName());
         }
-        return new Collector(operatorContext.newLocalUserMemoryContext(BloomFilterBuildSource.class.getSimpleName()));
+        return new Collector(hashesMemory);
     }
 
     /// The task created `collectorCount` collectors. Fewer than one per build driver means the task stopped before its
-    /// build completed.
+    /// build completed. When the number of drivers was not known, these are all of them, so the caller abandons the filter
+    /// instead when the task stopped early.
     public void noMoreCollectors(int collectorCount)
-    {
-        if (collectorCount < buildDriverCount) {
-            abandon();
-        }
-    }
-
-    /// Stops building and contributes a partition that passes every key, unless the filter was already contributed. A
-    /// build abandons its filter when it stops before all its drivers finished, such as when its probe finished first.
-    public void abandon()
     {
         PartitionedBloomPayload payload;
         synchronized (this) {
             if (done) {
                 return;
             }
-            builder.abandon();
+            if (buildDriverCount.isPresent()) {
+                if (collectorCount < buildDriverCount.orElseThrow()) {
+                    builder.abandon();
+                }
+                else {
+                    return;
+                }
+            }
+            else {
+                buildDriverCount = OptionalInt.of(collectorCount);
+                if (finishedDrivers < collectorCount) {
+                    return;
+                }
+            }
             payload = finishLocked();
         }
         contribute(payload);
+    }
+
+    /// Stops building and contributes a partition that passes every key, unless the filter was already contributed. A
+    /// build abandons its filter when it stops before all its drivers finished, such as when its probe finished first, or
+    /// when the query needs the filter's memory. Returns the bytes this releases.
+    public long abandon()
+    {
+        long releasedBytes;
+        PartitionedBloomPayload payload;
+        synchronized (this) {
+            if (done) {
+                return 0;
+            }
+            builder.abandon();
+            releasedBytes = reservedBytes;
+            payload = finishLocked();
+        }
+        contribute(payload);
+        return releasedBytes;
+    }
+
+    /// The bytes charged to the task, which abandoning the filter releases.
+    public long reservedBytes()
+    {
+        return reservedBytes;
     }
 
     @GuardedBy("this")
@@ -172,6 +218,7 @@ public final class BloomFilterBuildSource
         done = true;
         if (memoryContext != null) {
             memoryContext.close();
+            reservedBytes = 0;
         }
         if (wiringContext == null) {
             // the source was never registered, so nothing waits for its contribution
@@ -187,7 +234,7 @@ public final class BloomFilterBuildSource
         // driver: the release of the monitor by each finishing driver happens-before its acquisition by the next one.
         synchronized (this) {
             finishedDrivers++;
-            if (done || finishedDrivers < buildDriverCount) {
+            if (done || buildDriverCount.isEmpty() || finishedDrivers < buildDriverCount.orElseThrow()) {
                 return;
             }
             payload = finishLocked();
@@ -207,6 +254,8 @@ public final class BloomFilterBuildSource
             if (slabReserved) {
                 return true;
             }
+            // set before the charge, so a query that the charge fills can already reclaim it
+            reservedBytes = slabRetainedBytes;
             if (memoryContext.trySetBytes(slabRetainedBytes)) {
                 slabReserved = true;
                 return true;
@@ -262,10 +311,16 @@ public final class BloomFilterBuildSource
             this.hashesMemoryContext = requireNonNull(hashesMemoryContext, "hashesMemoryContext is null");
         }
 
+        /// Whether the filter still takes keys, so a driver need not load them otherwise.
+        public boolean isCollecting()
+        {
+            return !finished && !builder.isAbandoned();
+        }
+
         public void addInput(Page page)
         {
             // an empty page inserts no key, so it reserves no slab
-            if (finished || builder.isAbandoned() || page.getPositionCount() == 0) {
+            if (!isCollecting() || page.getPositionCount() == 0) {
                 return;
             }
             if (!slabReserved) {

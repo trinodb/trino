@@ -369,7 +369,7 @@ public class TestPagePartitioner
             stockPartitioner.close();
             TestOutputBuffer outputBuffer = new TestOutputBuffer();
             PagePartitioner precomputedPartitioner = pagePartitioner(outputBuffer, BIGINT).withPartitionFunction(partitionFunction).build();
-            precomputedPartitioner.partitionPositions(page, IntStream.range(0, positionCount).toArray(), partitions, positionCount, operatorContext());
+            precomputedPartitioner.partitionPositions(page, IntStream.range(0, positionCount).toArray(), partitions, positionCount, operatorContext()::recordOutput);
             precomputedPartitioner.close();
             for (int partition = 0; partition < partitionCount; partition++) {
                 assertThat(readLongs(outputBuffer.getEnqueuedDeserialized(partition), 0))
@@ -382,7 +382,7 @@ public class TestPagePartitioner
                 int[] keptPartitions = IntStream.of(keptPositions).map(position -> partitions[position]).toArray();
                 TestOutputBuffer keptBuffer = new TestOutputBuffer();
                 PagePartitioner keptPartitioner = pagePartitioner(keptBuffer, BIGINT).withPartitionFunction(partitionFunction).build();
-                keptPartitioner.partitionPositions(page, keptPositions, keptPartitions, keptCount, operatorContext());
+                keptPartitioner.partitionPositions(page, keptPositions, keptPartitions, keptCount, operatorContext()::recordOutput);
                 keptPartitioner.close();
                 for (int partition = 0; partition < partitionCount; partition++) {
                     int target = partition;

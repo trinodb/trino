@@ -246,6 +246,7 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.LocalExecutionPlanner.createValuesPages;
 import static io.trino.sql.planner.LocalExecutionPlanner.getWriterCount;
+import static io.trino.sql.planner.LocalExecutionPlanner.isRuntimeConstraintWiringEnabled;
 import static io.trino.sql.planner.LocalExecutionPlanner.shouldOutputRowCount;
 import static io.trino.sql.planner.SortExpressionExtractor.extractSortExpression;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
@@ -3627,6 +3628,8 @@ public final class V2LocalExecutionPlanner
         private final ListMultimap<PlanNodeId, ListenableFuture<Void>> localBuilds = ArrayListMultimap.create();
         // Shared across every AssignUniqueId operator and driver in this task so row ids stay disjoint.
         private final AtomicLong assignUniqueIdValuePool = new AtomicLong();
+        // Present when the query filters the probe side of its partitioned joins with Bloom filters
+        private Optional<BloomFilterWiring> bloomFilters = Optional.empty();
         // The pipeline ends in descriptions of spooled segments rather than the output layout
         private boolean spooledOutput;
 
@@ -3640,13 +3643,17 @@ public final class V2LocalExecutionPlanner
         {
             try {
                 PlanFragment fragment = prepared.fragment;
+                if (isRuntimeConstraintWiringEnabled(session)) {
+                    bloomFilters = Optional.of(new BloomFilterWiring(task, fragment, dynamicFilterConfig.getBloomFilterMaxSize(), hashCompiler));
+                }
                 Pipeline input = prepared.bind(this);
                 List<Symbol> output = fragment.getOutputPartitioningScheme().getOutputLayout();
                 var serdeFactory = createExchangePagesSerdeFactory(plannerContext.getBlockEncodingSerde(), session);
                 EndpointFactory<Sink> sink = spooledOutput
                         ? TaskOutputEndpoints.spooledSink(input.nextOperatorId, task, fragment, serdeFactory, buffer)
-                        : outputs.sink(input.nextOperatorId, task, fragment, input.layout.select(output), input.layout.channels(output), serdeFactory, buffer);
+                        : outputs.sink(input.nextOperatorId, task, fragment, input.layout.select(output), input.layout.channels(output), serdeFactory, buffer, bloomFilters);
                 finish(input, true, sink);
+                bloomFilters.ifPresent(BloomFilterWiring::complete);
                 return new V2LocalExecutionPlan(pipelines, fragment.getPartitionedSources());
             }
             catch (Throwable failure) {
@@ -4514,7 +4521,12 @@ public final class V2LocalExecutionPlanner
                             : OptionalInt.empty();
                     producers.add(new StagingProducer(build.nextOperatorId, build.layout.channels(inputs.get(i)), drivers));
                 }
-                List<EndpointFactory<Sink>> sinks = shared.stagingFactories(join.getId(), producers, task.aggregateUserMemoryContext());
+                List<EndpointFactory<Sink>> sinks = bloomFilterBuild(join, shared.stagingFactories(join.getId(), producers, task.aggregateUserMemoryContext()), columns -> {
+                    List<Integer> outputs = buildLayout.channels(columns);
+                    return IntStream.range(0, builds.size())
+                            .mapToObj(i -> builds.get(i).layout.channels(outputs.stream().map(inputs.get(i)::get).collect(toImmutableList())))
+                            .collect(toImmutableList());
+                });
                 for (int i = 0; i < builds.size(); i++) {
                     finish(builds.get(i), false, sinks.get(i));
                 }
@@ -4525,7 +4537,8 @@ public final class V2LocalExecutionPlanner
             else {
                 Pipeline build = getOnlyElement(builds);
                 checkState(build.branches.isEmpty(), "Build of join %s holds a branch", join.getId());
-                finish(build, false, shared.buildFactory(build.nextOperatorId, join.getId()));
+                List<EndpointFactory<Sink>> sink = ImmutableList.of(shared.buildFactory(build.nextOperatorId, join.getId()));
+                finish(build, false, getOnlyElement(bloomFilterBuild(join, sink, columns -> ImmutableList.of(buildLayout.channels(columns)))));
             }
             // A probe scan that waits for the build opens its reader once the tables are lent, as in stock.
             // Its wait asks for the tables when the build is ready, so only a join with such a scan asks.
@@ -4577,6 +4590,13 @@ public final class V2LocalExecutionPlanner
                     filters.localFilters(),
                     filters.replicatedCollector(),
                     singleDriver);
+        }
+
+        private List<EndpointFactory<Sink>> bloomFilterBuild(JoinNode join, List<EndpointFactory<Sink>> builds, Function<List<Symbol>, List<List<Integer>>> keyChannels)
+        {
+            return bloomFilters
+                    .map(wiring -> wiring.joinBuild(join, builds, keyChannels))
+                    .orElse(builds);
         }
 
         private ProbeBound compileProbeBound(ExtractedBound bound, ChannelLayout probeFilterLayout)
@@ -4720,7 +4740,8 @@ public final class V2LocalExecutionPlanner
             // Stock collects a semi join's filter with the per-driver limits, never scaled to its one build driver
             Optional<JoinDomainCollector> collector = dynamicFilters.flatMap(filters -> joinDomainCollector(filters, build.layout, false));
             var shared = new SemiJoin(join.getFilteringSourceJoinSymbol().type(), plannerContext.getTypeOperators(), collector);
-            finish(build, false, shared.buildFactory(build.nextOperatorId, join.getId(), setChannel));
+            EndpointFactory<Sink> sink = shared.buildFactory(build.nextOperatorId, join.getId(), setChannel);
+            finish(build, false, bloomFilters.map(wiring -> wiring.semiJoinBuild(join, sink, setChannel)).orElse(sink));
             return shared;
         }
 

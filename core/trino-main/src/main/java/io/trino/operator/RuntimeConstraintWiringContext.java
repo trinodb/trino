@@ -185,18 +185,30 @@ public final class RuntimeConstraintWiringContext
         return manager.waitForUpdate(constraintId, 0);
     }
 
-    /// Makes the last operators of the task's output drivers the consumers of the requests the coordinator sends the task.
-    /// The output applies a request once one of them subscribes to the request's constraint, and rejects it otherwise; a
-    /// request goes no further than the output. The task registers its output once every pipeline is wired, before it
-    /// receives any request, so no later request reaches a local exchange, and the routes through the task's local
-    /// exchanges are dropped. This completes the task's wiring. The coordinator may send a request again, so routing a
-    /// request twice must leave the output as routing it once does.
+    /// Makes the last operators of the task's output drivers the consumers of the requests the coordinator sends the task,
+    /// as [#registerOutput(Consumer)] does for `output`.
     public void registerOutput(List<DriverFactory> outputDrivers)
     {
         // the output drivers release their other operator factories once they create no more drivers
         List<OperatorFactory> outputs = requireNonNull(outputDrivers, "outputDrivers is null").stream()
                 .map(driver -> requireNonNull(driver.getOperatorFactories(), "output is not planned").getLast())
                 .collect(toImmutableList());
+        registerOutput(request -> {
+            for (OperatorFactory output : outputs) {
+                output.propagateRuntimeConstraint(request, inputRequest -> stop(output, inputRequest), this);
+            }
+        });
+    }
+
+    /// Makes `output` the consumer of the requests the coordinator sends the task.
+    /// The output applies a request once it subscribes to the request's constraint, and rejects it otherwise; a
+    /// request goes no further than the output. The task registers its output once every pipeline is wired, before it
+    /// receives any request, so no later request reaches a local exchange, and the routes through the task's local
+    /// exchanges are dropped. This completes the task's wiring. The coordinator may send a request again, so routing a
+    /// request twice must leave the output as routing it once does.
+    public void registerOutput(Consumer<RuntimeConstraintRequest> output)
+    {
+        requireNonNull(output, "output is null");
         List<Runnable> listeners;
         synchronized (this) {
             localRequests.clear();
@@ -210,9 +222,7 @@ public final class RuntimeConstraintWiringContext
         }
         manager.registerOutputWiring(request -> {
             synchronized (outputLock) {
-                for (OperatorFactory output : outputs) {
-                    output.propagateRuntimeConstraint(request, inputRequest -> stop(output, inputRequest), this);
-                }
+                output.accept(request);
                 synchronized (this) {
                     return subscribedConstraints.contains(request.constraintId());
                 }

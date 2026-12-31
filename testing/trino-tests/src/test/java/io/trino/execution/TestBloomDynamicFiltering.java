@@ -23,17 +23,22 @@ import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.memory.MemoryQueryRunner;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.RemoteRequest;
 import io.trino.testing.AbstractTestQueryFramework;
-import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
 import java.util.Map;
 import java.util.regex.Pattern;
 
+import static com.google.common.io.MoreFiles.deleteRecursively;
+import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
 import static io.airlift.testing.Closeables.closeAllSuppress;
 import static io.trino.SystemSessionProperties.BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT;
 import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
@@ -43,7 +48,10 @@ import static io.trino.SystemSessionProperties.JOIN_DISTRIBUTION_TYPE;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
 import static io.trino.SystemSessionProperties.MAX_HASH_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.MIN_HASH_PARTITION_COUNT;
+import static io.trino.SystemSessionProperties.SPILL_ENABLED;
 import static io.trino.execution.StagesInfo.getAllStages;
+import static io.trino.execution.v2.V2SessionProperties.V2_EXECUTION_ENABLED;
+import static io.trino.execution.v2.V2SessionProperties.isV2ExecutionEnabled;
 import static io.trino.tpch.TpchTable.CUSTOMER;
 import static io.trino.tpch.TpchTable.LINE_ITEM;
 import static io.trino.tpch.TpchTable.ORDERS;
@@ -52,13 +60,17 @@ import static io.trino.tpch.TpchTable.PART_SUPPLIER;
 import static org.assertj.core.api.Assertions.assertThat;
 
 /// Partitioned joins filter their probe side with per-partition Bloom filters before the shuffle. The filter returns the
-/// same rows, and drops probe rows only for joins that drop unmatched probe rows.
+/// same rows, and drops probe rows only for joins that ignore unmatched probe rows. Every query runs on the stock engine
+/// and on V2.
 final class TestBloomDynamicFiltering
         extends AbstractTestQueryFramework
 {
     // builds that keep few keys, so the filters drop most probe rows
     private static final String SELECTIVE_PART = "SELECT partkey FROM part WHERE size < 3 AND type LIKE '%BRASS'";
     private static final String SELECTIVE_PARTSUPP = "SELECT partkey, suppkey FROM partsupp WHERE availqty < 500";
+
+    private static final String STOCK_OUTPUT = PartitionedOutputOperator.class.getSimpleName();
+    private static final String V2_OUTPUT = "PartitionedOutputSink";
 
     private long nonNullProbeRows;
 
@@ -72,22 +84,12 @@ final class TestBloomDynamicFiltering
         // report the request when they start, so in practice it is on its way with the probe scan's first splits: only a
         // coordinator slower to read a join task's first response than that task is to build its side starts the probe
         // side first.
-        QueryRunner queryRunner = queryRunnerBuilder().build();
-        try {
-            // a probe side with null keys, which always pass the filter
-            queryRunner.execute("CREATE TABLE lineitem_with_null_keys AS SELECT orderkey, linenumber, if(linenumber = 1, NULL, partkey) AS partkey FROM lineitem");
-            nonNullProbeRows = (long) queryRunner.execute("SELECT count(partkey) FROM lineitem_with_null_keys").getOnlyValue();
-        }
-        catch (Throwable e) {
-            closeAllSuppress(e, queryRunner);
-            throw e;
-        }
-        return queryRunner;
-    }
-
-    private static MemoryQueryRunner.Builder queryRunnerBuilder()
-    {
-        return MemoryQueryRunner.builder()
+        Path spillPath = Files.createTempDirectory("bloom-dynamic-filtering");
+        closeAfterClass(() -> deleteRecursively(spillPath, ALLOW_INSECURE));
+        QueryRunner queryRunner = MemoryQueryRunner.builder()
+                .addExtraProperty("experimental.v2-execution-enabled", "true")
+                .addExtraProperty("spiller-spill-path", spillPath.toString())
+                .addExtraProperty("spiller-max-used-space-threshold", "1.0")
                 .amendSession(session -> session
                         // Bloom filters are a kind of dynamic filter
                         .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "true")
@@ -102,7 +104,19 @@ final class TestBloomDynamicFiltering
                         .setSystemProperty(BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT, "1m"))
                 // the coordinator and two workers run the three partitions
                 .setWorkerCount(2)
-                .setInitialTables(ImmutableList.of(CUSTOMER, LINE_ITEM, ORDERS, PART, PART_SUPPLIER));
+                .setInitialTables(ImmutableList.of(CUSTOMER, LINE_ITEM, ORDERS, PART, PART_SUPPLIER))
+                .build();
+        try {
+            // a probe side with null keys, which always pass the filter
+            queryRunner.execute("CREATE TABLE lineitem_with_null_keys AS SELECT orderkey, linenumber, if(linenumber = 1, NULL, partkey) AS partkey FROM lineitem");
+            queryRunner.execute("CREATE TABLE lineitem_with_signed_zeros AS SELECT orderkey, linenumber, if(partkey < 100, if(mod(partkey, 2) = 0, 0e0, -0e0), CAST(partkey AS double)) AS key FROM lineitem");
+            nonNullProbeRows = (long) queryRunner.execute("SELECT count(partkey) FROM lineitem_with_null_keys").getOnlyValue();
+        }
+        catch (Throwable e) {
+            closeAllSuppress(e, queryRunner);
+            throw e;
+        }
+        return queryRunner;
     }
 
     @Test
@@ -110,7 +124,9 @@ final class TestBloomDynamicFiltering
     {
         assertDropsRows("SELECT l.orderkey, l.linenumber FROM lineitem l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey");
 
-        assertThat((String) computeScalar(bloomEnabled(), "EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM lineitem l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey"))
+        assertThat((String) computeScalar(bloomEnabled(false), "EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM lineitem l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey"))
+                .contains("Bloom rows dropped");
+        assertThat((String) computeScalar(bloomEnabled(true), "EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM lineitem l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey"))
                 .contains("Bloom rows dropped");
         assertDropsRowsPassingNullKeys("SELECT l.orderkey, l.linenumber FROM lineitem_with_null_keys l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey");
     }
@@ -146,22 +162,43 @@ final class TestBloomDynamicFiltering
     }
 
     @Test
+    void testJoinThatCanSpill()
+    {
+        String sql = "SELECT l.orderkey, l.linenumber FROM lineitem l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey";
+        // the build of a join that can spill holds its table until the first probe row arrives, which waits for the filter
+        MaterializedResultWithPlan result = assertDropsRows(spillEnabled(true), sql, Long.MAX_VALUE);
+        assertThat(longMetric(bloomMetrics(queryInfo(result)), "Bloom wait timeouts")).isZero();
+        // the stock engine's spilling join builds no filter
+        assertBindsNoFilter(spillEnabled(false), sql);
+    }
+
+    @Test
+    void testSignedZero()
+    {
+        // a negative zero equals a positive zero, so it must reach the same partition and pass its filter
+        assertDropsRows("SELECT l.orderkey, l.linenumber FROM lineitem_with_signed_zeros l JOIN (SELECT DISTINCT if(size = 1, 0e0, -1e0) AS key FROM part) p ON l.key = p.key");
+        assertDropsRows("SELECT l.orderkey, l.linenumber FROM lineitem_with_signed_zeros l JOIN (SELECT DISTINCT if(size = 1, -0e0, -1e0) AS key FROM part) p ON l.key = p.key");
+    }
+
+    @Test
     void testExplainAnalyzeCountsEveryOutputPipeline()
     {
         // The orders no lineitem matches leave the right join through a pipeline of their own, whose first operator has the
         // plan node id of the join at the root of the fragment, as its partitioned output does.
-        MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(
-                bloomEnabled(),
-                "EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM (SELECT o.custkey FROM (SELECT orderkey FROM lineitem WHERE linenumber = 7) l RIGHT JOIN orders o ON l.orderkey = o.orderkey) x " +
-                        "JOIN (SELECT custkey FROM customer WHERE nationkey = 1) c ON x.custkey = c.custkey");
-        long rowsTestedInPlan = Pattern.compile("'Bloom rows tested' = LongCount\\{total=(\\d+)}")
-                .matcher((String) result.result().getOnlyValue())
-                .results()
-                .mapToLong(match -> Long.parseLong(match.group(1)))
-                .sum();
-        long rowsTested = longMetric(bloomMetrics(getDistributedQueryRunner().getCoordinator().getFullQueryInfo(result.queryId())), "Bloom rows tested");
-        assertThat(rowsTested).isPositive();
-        assertThat(rowsTestedInPlan).isEqualTo(rowsTested);
+        for (boolean v2 : new boolean[] {false, true}) {
+            MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(
+                    bloomEnabled(v2),
+                    "EXPLAIN ANALYZE VERBOSE SELECT count(*) FROM (SELECT o.custkey FROM (SELECT orderkey FROM lineitem WHERE linenumber = 7) l RIGHT JOIN orders o ON l.orderkey = o.orderkey) x " +
+                            "JOIN (SELECT custkey FROM customer WHERE nationkey = 1) c ON x.custkey = c.custkey");
+            long rowsTestedInPlan = Pattern.compile("'Bloom rows tested' = LongCount\\{total=(\\d+)}")
+                    .matcher((String) result.result().getOnlyValue())
+                    .results()
+                    .mapToLong(match -> Long.parseLong(match.group(1)))
+                    .sum();
+            long rowsTested = longMetric(bloomMetrics(queryInfo(result)), "Bloom rows tested");
+            assertThat(rowsTested).isPositive();
+            assertThat(rowsTestedInPlan).isEqualTo(rowsTested);
+        }
     }
 
     @Test
@@ -172,91 +209,93 @@ final class TestBloomDynamicFiltering
         assertBindsNoFilter("SELECT orderkey, linenumber FROM lineitem WHERE partkey NOT IN (" + SELECTIVE_PART + ")");
     }
 
-    @Test
-    void testTasksOnV2GetNoFilters()
-            throws Exception
+    /// Asserts the join requests a filter, which drops probe rows on each engine.
+    private void assertDropsRows(@Language("SQL") String sql)
     {
-        // V2 tasks wire no runtime constraints, so their joins request no filters
-        try (DistributedQueryRunner queryRunner = queryRunnerBuilder()
-                .addExtraProperty("experimental.v2-execution-enabled", "true")
-                .build()) {
-            QueryInfo queryInfo = assertSameResults(queryRunner, "SELECT l.orderkey, l.linenumber FROM lineitem l JOIN (" + SELECTIVE_PART + ") p ON l.partkey = p.partkey");
-            assertThat(queryInfo.getQueryStats().getOperatorSummaries())
-                    .extracting(OperatorStats::getOperatorType)
-                    // the partitioned output of a V2 task
-                    .contains("PartitionedOutputSink");
-            assertThat(remoteRequestCount(queryInfo)).isZero();
-            assertThat(bloomMetrics(queryInfo)).isEmpty();
-            assertThat(getAllStages(queryInfo.getStages()).stream().flatMap(stage -> stage.tasks().stream()))
-                    .allSatisfy(task -> assertThat(task.runtimeConstraintWiringReport().appliedOutputRequests()).isEmpty());
-        }
-    }
-
-    /// Asserts the join requests a filter, which drops probe rows, and returns the metrics of the filters.
-    private Map<String, Metric<?>> assertDropsRows(@Language("SQL") String sql)
-    {
-        QueryInfo queryInfo = assertSameResults(sql);
-        assertThat(remoteRequestCount(queryInfo)).isPositive();
-        Map<String, Metric<?>> metrics = bloomMetrics(queryInfo);
-        assertThat(longMetric(metrics, "Bloom rows dropped"))
-                .describedAs("Bloom rows dropped, with Bloom metrics %s", metrics)
-                .isPositive();
-        return metrics;
+        assertDropsRows(sql, Long.MAX_VALUE);
     }
 
     /// Asserts the filter drops rows of a probe side over `lineitem_with_null_keys`, and passes its null keys untested.
     private void assertDropsRowsPassingNullKeys(@Language("SQL") String sql)
     {
-        Map<String, Metric<?>> metrics = assertDropsRows(sql);
+        assertDropsRows(sql, nonNullProbeRows);
+    }
+
+    private void assertDropsRows(@Language("SQL") String sql, long maxTestedRows)
+    {
+        assertDropsRows(bloomEnabled(false), sql, maxTestedRows);
+        assertDropsRows(bloomEnabled(true), sql, maxTestedRows);
+    }
+
+    private MaterializedResultWithPlan assertDropsRows(Session session, @Language("SQL") String sql, long maxTestedRows)
+    {
+        MaterializedResultWithPlan result = assertSameResults(session, sql);
+        QueryInfo queryInfo = queryInfo(result);
+        Map<String, Metric<?>> metrics = bloomMetrics(queryInfo);
+        assertThat(remoteRequests(queryInfo)).isNotEmpty();
+        assertThat(longMetric(metrics, "Bloom rows dropped"))
+                .describedAs("Bloom rows dropped, with Bloom metrics %s", metrics)
+                .isPositive();
         assertThat(longMetric(metrics, "Bloom rows tested"))
                 .describedAs("Bloom rows tested, with Bloom metrics %s", metrics)
                 .isPositive()
-                .isLessThanOrEqualTo(nonNullProbeRows);
+                .isLessThanOrEqualTo(maxTestedRows);
+        return result;
     }
 
-    /// Asserts the join requests no filter, so no output binds one.
+    /// Asserts the join requests no filter on either engine, so no output binds one.
     private void assertBindsNoFilter(@Language("SQL") String sql)
     {
-        QueryInfo queryInfo = assertSameResults(sql);
-        assertThat(remoteRequestCount(queryInfo)).isZero();
+        assertBindsNoFilter(bloomEnabled(false), sql);
+        assertBindsNoFilter(bloomEnabled(true), sql);
+    }
+
+    private MaterializedResultWithPlan assertBindsNoFilter(Session session, @Language("SQL") String sql)
+    {
+        MaterializedResultWithPlan result = assertSameResults(session, sql);
+        QueryInfo queryInfo = queryInfo(result);
+        assertThat(remoteRequests(queryInfo)).isEmpty();
         assertThat(bloomMetrics(queryInfo)).isEmpty();
+        return result;
     }
 
-    /// Asserts the query returns the same rows with and without Bloom filters, and returns the query with them.
-    private QueryInfo assertSameResults(@Language("SQL") String sql)
+    /// Asserts the query returns the same rows with and without Bloom filters, and returns the result with them.
+    private MaterializedResultWithPlan assertSameResults(Session session, @Language("SQL") String sql)
     {
-        return assertSameResults(getDistributedQueryRunner(), sql);
-    }
-
-    private static QueryInfo assertSameResults(DistributedQueryRunner queryRunner, @Language("SQL") String sql)
-    {
-        Session disabled = Session.builder(queryRunner.getDefaultSession())
+        Session disabled = Session.builder(session)
                 .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "false")
                 .build();
-        Session enabled = Session.builder(queryRunner.getDefaultSession())
-                .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
-                .build();
-        Multiset<MaterializedRow> expected = ImmutableMultiset.copyOf(queryRunner.execute(disabled, sql).getMaterializedRows());
-        MaterializedResultWithPlan result = queryRunner.executeWithPlan(enabled, sql);
+        Multiset<MaterializedRow> expected = ImmutableMultiset.copyOf(computeActual(disabled, sql).getMaterializedRows());
+        MaterializedResultWithPlan result = getDistributedQueryRunner().executeWithPlan(session, sql);
         assertThat(ImmutableMultiset.copyOf(result.result().getMaterializedRows())).isEqualTo(expected);
-        return queryRunner.getCoordinator().getFullQueryInfo(result.queryId());
+        boolean v2 = isV2ExecutionEnabled(session);
+        assertThat(queryInfo(result).getQueryStats().getOperatorSummaries())
+                .extracting(OperatorStats::getOperatorType)
+                .contains(v2 ? V2_OUTPUT : STOCK_OUTPUT)
+                .doesNotContain(v2 ? STOCK_OUTPUT : V2_OUTPUT);
+        return result;
     }
 
-    /// The requests for filters the query's tasks reported. A join's tasks report its request when they start, so the count
-    /// does not depend on when the probe side ran.
-    private static long remoteRequestCount(QueryInfo queryInfo)
+    private QueryInfo queryInfo(MaterializedResultWithPlan result)
+    {
+        return getDistributedQueryRunner().getCoordinator().getFullQueryInfo(result.queryId());
+    }
+
+    /// The requests for filters the query's tasks reported. A join's tasks report its request when they start, so the
+    /// requests do not depend on when the probe side ran.
+    private static List<RemoteRequest> remoteRequests(QueryInfo queryInfo)
     {
         return getAllStages(queryInfo.getStages()).stream()
                 .flatMap(stage -> stage.tasks().stream())
-                .mapToLong(task -> task.runtimeConstraintWiringReport().remoteRequests().size())
-                .sum();
+                .flatMap(task -> task.runtimeConstraintWiringReport().remoteRequests().stream())
+                .toList();
     }
 
     /// The metrics of the Bloom filters of the query's partitioned outputs.
     private static Map<String, Metric<?>> bloomMetrics(QueryInfo queryInfo)
     {
         return queryInfo.getQueryStats().getOperatorSummaries().stream()
-                .filter(operator -> operator.getOperatorType().equals(PartitionedOutputOperator.class.getSimpleName()))
+                .filter(operator -> operator.getOperatorType().equals(STOCK_OUTPUT) || operator.getOperatorType().equals(V2_OUTPUT))
                 .map(operator -> PartitionedOutputOperator.bloomFilterMetrics(operator.getMetrics()))
                 .reduce(Metrics.EMPTY, Metrics::mergeWith)
                 .getMetrics();
@@ -268,10 +307,18 @@ final class TestBloomDynamicFiltering
         return metric == null ? 0 : ((LongCount) metric).getTotal();
     }
 
-    private Session bloomEnabled()
+    private Session bloomEnabled(boolean v2)
     {
         return Session.builder(getSession())
+                .setSystemProperty(V2_EXECUTION_ENABLED, String.valueOf(v2))
                 .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
+                .build();
+    }
+
+    private Session spillEnabled(boolean v2)
+    {
+        return Session.builder(bloomEnabled(v2))
+                .setSystemProperty(SPILL_ENABLED, "true")
                 .build();
     }
 }

@@ -24,6 +24,7 @@ import io.trino.operator.PartitionFunction;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.RuntimeConstraintWiringContext;
 import io.trino.spi.Page;
+import io.trino.spi.metrics.Metrics;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
@@ -64,7 +65,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 /// tests a partition. It is not active before a request reaches the output, when the output could not bind it, when the
 /// constraint resolved to something that passes every row, while the filter is late after the window ended, or once
 /// every partition stopped testing.
-final class PartitionedOutputBloomFilter
+public final class PartitionedOutputBloomFilter
 {
     enum State
     {
@@ -107,7 +108,7 @@ final class PartitionedOutputBloomFilter
     // which every change to them updates under the lock
     private volatile boolean active;
 
-    PartitionedOutputBloomFilter(
+    public PartitionedOutputBloomFilter(
             List<Type> sourceTypes,
             PartitionFunction partitionFunction,
             List<Integer> partitionChannels,
@@ -130,7 +131,7 @@ final class PartitionedOutputBloomFilter
     }
 
     /// Binds a producer output request, and subscribes to its filter. Returns whether the output consumes the request.
-    boolean bind(RuntimeConstraintRequest request, RuntimeConstraintWiringContext context)
+    public boolean bind(RuntimeConstraintRequest request, RuntimeConstraintWiringContext context)
     {
         requireNonNull(request, "request is null");
         requireNonNull(context, "context is null");
@@ -234,13 +235,6 @@ final class PartitionedOutputBloomFilter
         return binding;
     }
 
-    /// The filter's state, or null when no request reached the output, so its operators report nothing.
-    @Nullable
-    State state()
-    {
-        return state;
-    }
-
     /// The task's window for the filter while it is open, or null when the output did not bind a filter, the filter
     /// arrived, or the window ended. The first input page after binding starts the window, and every operator of the task
     /// shares it, so the task waits for the filter at most once however many operators, such as one per split, it runs.
@@ -265,6 +259,23 @@ final class PartitionedOutputBloomFilter
         return wait.future().isDone() ? null : wait;
     }
 
+    /// The part of a new driver that blocks while it waits for the filter.
+    public DriverBloomFilter createDriverFilter()
+    {
+        return new DriverBloomFilter(this);
+    }
+
+    /// Adds what the filter did for one driver to the metrics of the output's operator, unless no request reached the output.
+    Metrics addMetrics(Metrics metrics, BloomFilterStats stats)
+    {
+        // read the state once: a request can reach the output while its drivers run
+        State state = this.state;
+        if (state == null) {
+            return metrics;
+        }
+        return metrics.mergeWith(stats.getMetrics(state, filterBytes));
+    }
+
     synchronized void operatorCreated()
     {
         openOperators++;
@@ -279,7 +290,7 @@ final class PartitionedOutputBloomFilter
         cancelUnusedWait();
     }
 
-    void noMoreOperators()
+    public void noMoreOperators()
     {
         synchronized (this) {
             noMoreOperators = true;
@@ -303,12 +314,6 @@ final class PartitionedOutputBloomFilter
     AppliedBloomFilter filter()
     {
         return filter;
-    }
-
-    /// The size of the installed filter's slabs.
-    long filterBytes()
-    {
-        return filterBytes;
     }
 
     /// The bound filter's key columns, and the hashing of the columns when the partitioning's hash is not the filter's.

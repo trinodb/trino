@@ -30,6 +30,7 @@ import io.trino.operator.output.OutputPartitionFunction;
 import io.trino.operator.output.PagePartitioner;
 import io.trino.operator.output.PagePartitionerPool;
 import io.trino.operator.output.PartitionArguments;
+import io.trino.operator.output.PartitionedOutputBloomFilter;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputInfo;
 import io.trino.operator.output.PartitionedOutputOperator.PeakTrackingMemoryContext;
 import io.trino.operator.output.PositionsAppenderFactory;
@@ -158,6 +159,20 @@ public final class TaskOutputEndpoints
             PagesSerdeFactory serdeFactory,
             OutputBuffer outputBuffer)
     {
+        return sink(operatorId, taskContext, fragment, pagePreprocessor, outputChannels, serdeFactory, outputBuffer, Optional.empty());
+    }
+
+    /// The Bloom filter wiring gives a partitioned output the filters of the joins that read it.
+    EndpointFactory<Sink> sink(
+            int operatorId,
+            TaskContext taskContext,
+            PlanFragment fragment,
+            Function<Page, Page> pagePreprocessor,
+            List<Integer> outputChannels,
+            PagesSerdeFactory serdeFactory,
+            OutputBuffer outputBuffer,
+            Optional<BloomFilterWiring> bloomFilters)
+    {
         unsupportedReason(fragment).ifPresent(reason -> {
             throw new IllegalArgumentException(reason);
         });
@@ -220,8 +235,9 @@ public final class TaskOutputEndpoints
             long partitionerBytes = trackedMemory.getBytes();
             return new PartitionedOutputInfo(outputBuffer.getPeakMemoryUsage(), partitionerBytes, max(partitionerBytes, trackedMemory.getPeakBytes()));
         };
+        Optional<PartitionedOutputBloomFilter> bloomFilter = bloomFilters.map(wiring -> wiring.partitionedOutput(outputTypes, partitionFunction, arguments, scheme.isReplicateNullsAndAny(), rebalancer.isPresent()));
         // Lent dictionaries stay in the partitions like their buffered rows, so the same size bounds them
-        return PartitionedOutputSink.createFactory(operatorId, planNodeId, outputBuffer, pagePreprocessor, outputChannels, partitioners, memoryContext::getMemoryFuture, maxPartitioningBufferSize, rebalancer, infoSupplier);
+        return PartitionedOutputSink.createFactory(operatorId, planNodeId, outputBuffer, pagePreprocessor, outputChannels, partitioners, memoryContext::getMemoryFuture, maxPartitioningBufferSize, rebalancer, infoSupplier, bloomFilter);
     }
 
     private static final class PartitionerMemory
