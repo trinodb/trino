@@ -513,6 +513,10 @@ final class TestFakerQueries
                 .add(new TestDataType("rnd_timetz6", "time(6) with time zone", Map.of("min", "01:02:03.000456 +01:00", "max", "01:02:03.000457 +01:00"), "count(distinct rnd_timetz6)", "2"))
                 .add(new TestDataType("rnd_timetz9", "time(9) with time zone", Map.of("min", "01:02:03.000000456 +01:00", "max", "01:02:03.000000457 +01:00"), "count(distinct rnd_timetz9)", "2"))
                 .add(new TestDataType("rnd_timetz12", "time(12) with time zone", Map.of("min", "01:02:03.000000000456 +01:00", "max", "01:02:03.000000000457 +01:00"), "count(distinct rnd_timetz12)", "2"))
+                // a long timestamp or a time with time zone accepts trailing zeros past its precision, while the fraction fits in a long
+                .add(new TestDataType("rnd_timestamp12_zeros", "timestamp(12)", Map.of("min", "2022-03-21 00:00:00.000000000001000000000000000000", "max", "2022-03-21 00:00:00.000000000002"), "count(distinct rnd_timestamp12_zeros)", "2"))
+                .add(new TestDataType("rnd_timetz9_zeros", "time(9) with time zone", Map.of("min", "01:02:03.000000001000000000000000000 +01:00", "max", "01:02:03.000000002 +01:00"), "count(distinct rnd_timetz9_zeros)", "2"))
+                .add(new TestDataType("rnd_timestamp12_all_zeros", "timestamp(12)", Map.of("min", "2022-03-21 00:00:00.%s".formatted("0".repeat(31)), "max", "2022-03-21 00:00:00.000000000001"), "count(distinct rnd_timestamp12_all_zeros)", "2"))
                 .build();
 
         for (TestDataType testCase : testCases) {

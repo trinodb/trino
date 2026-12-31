@@ -35,6 +35,7 @@ import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static io.trino.plugin.faker.FakerPageSource.POWERS_OF_TEN;
 import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
@@ -54,22 +55,6 @@ final class DateTimeParsing
     static final Pattern TIME_PATTERN = Pattern.compile(
             "(?<hour>\\d{1,2}):(?<minute>\\d{1,2})(?::(?<second>\\d{1,2})(?:\\.(?<fraction>\\d+))?)?" +
                     "\\s*((?<sign>[+-])(?<offsetHour>\\d\\d):(?<offsetMinute>\\d\\d))?");
-
-    private static final long[] POWERS_OF_TEN = {
-            1L,
-            10L,
-            100L,
-            1000L,
-            10_000L,
-            100_000L,
-            1_000_000L,
-            10_000_000L,
-            100_000_000L,
-            1_000_000_000L,
-            10_000_000_000L,
-            100_000_000_000L,
-            1000_000_000_000L,
-    };
 
     private static final int MICROSECONDS_PER_SECOND = 1_000_000;
     private static final long NANOSECONDS_PER_SECOND = 1_000_000_000;
@@ -361,6 +346,10 @@ final class DateTimeParsing
 
     private static long rescale(long value, int fromPrecision, int toPrecision)
     {
+        // a fraction of only zeros parses at any length, longer than the powers of ten reach
+        if (value == 0) {
+            return 0;
+        }
         if (fromPrecision <= toPrecision) {
             value *= scaleFactor(fromPrecision, toPrecision);
         }
