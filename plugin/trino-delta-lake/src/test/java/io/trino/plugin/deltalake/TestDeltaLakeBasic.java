@@ -1167,7 +1167,14 @@ public class TestDeltaLakeBasic
     void testCheckpointAfterNestedFieldChanges()
             throws Exception
     {
-        try (TestTable table = newTrinoTable("test_checkpoint_nested_field_changes", "(x int, r row(a int, b int)) WITH (column_mapping_mode = 'name', checkpoint_interval = 3)")) {
+        testCheckpointAfterNestedFieldChanges(false);
+        testCheckpointAfterNestedFieldChanges(true);
+    }
+
+    private void testCheckpointAfterNestedFieldChanges(boolean v2Checkpoint)
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable("test_checkpoint_nested_field_changes", "(x int, r row(a int, b int)) WITH (column_mapping_mode = 'name', checkpoint_interval = 3, checkpoint_policy = '%s')".formatted(v2Checkpoint ? "v2" : "classic"))) {
             Path tableLocation = Path.of(URI.create(getTableLocation(table.getName())));
             MetadataEntry metadataEntry = loadMetadataEntry(0, tableLocation);
             DeltaLakeColumnMetadata rowColumn = extractSchema(metadataEntry, loadProtocolEntry(0, tableLocation), TESTING_TYPE_MANAGER).getLast();
@@ -1180,7 +1187,7 @@ public class TestDeltaLakeBasic
             assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, row(2, 2))", 1);
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, row(3, 3))", 1);
-            assertThat(tableLocation.resolve("_delta_log/00000000000000000003.checkpoint.parquet")).exists();
+            assertCheckpointExists(tableLocation, 3, v2Checkpoint);
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (4, row(4, 4))", 1);
             addNestedStatistics(4, tableLocation, rowColumn.physicalName(), fieldNames);
             List<String> filesWithNestedStatistics = ImmutableList.of(getAddedFiles(1, tableLocation).getFirst().getPath(), getAddedFiles(4, tableLocation).getFirst().getPath());
@@ -1190,7 +1197,7 @@ public class TestDeltaLakeBasic
             assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
             // The checkpoint at version 6 carries over the file of version 1 from the checkpoint at version 3 and the file of version 4 from the log, each with statistics for a
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (5, row(5))", 1);
-            assertThat(tableLocation.resolve("_delta_log/00000000000000000006.checkpoint.parquet")).exists();
+            assertCheckpointExists(tableLocation, 6, v2Checkpoint);
 
             // Another engine adds the field c
             int columnId = Integer.parseInt(metadataEntry.getConfiguration().get("delta.columnMapping.maxColumnId")) + 1;
@@ -1209,7 +1216,7 @@ public class TestDeltaLakeBasic
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (6, row(6, 6))", 1);
             // The checkpoint at version 9 carries over the files of versions 1 and 4 from the checkpoint at version 6, whose statistics have no c
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (7, row(7, 7))", 1);
-            assertThat(tableLocation.resolve("_delta_log/00000000000000000009.checkpoint.parquet")).exists();
+            assertCheckpointExists(tableLocation, 9, v2Checkpoint);
 
             assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '%s')".formatted(table.getName()));
             assertThat(query("SELECT x, r.b, r.c FROM " + table.getName()))
@@ -1226,7 +1233,7 @@ public class TestDeltaLakeBasic
             // Both checkpoints keep the statistics of b, which moved to the first field, and have none for the added c
             String fieldB = fieldNames.get(1);
             for (long checkpointVersion : ImmutableList.of(6L, 9L)) {
-                Map<String, DeltaLakeJsonFileStatistics> checkpointStatistics = readCheckpointStatistics(checkpointVersion, tableLocation);
+                Map<String, DeltaLakeJsonFileStatistics> checkpointStatistics = readCheckpointStatistics(checkpointVersion, tableLocation, v2Checkpoint);
                 for (String file : filesWithNestedStatistics) {
                     DeltaLakeJsonFileStatistics statistics = checkpointStatistics.get(file);
                     assertThat(statistics.getMinValues().orElseThrow()).containsEntry(rowColumn.physicalName(), ImmutableMap.of(fieldB, 11L));
@@ -3865,7 +3872,7 @@ public class TestDeltaLakeBasic
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, NULL, ROW(2))", 1);
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (3, NULL, ROW(3))", 1);
             String file = getAddedFiles(1, tableLocation).getFirst().getPath();
-            assertThat(readCheckpointStatistics(3, tableLocation).get(file).getMinValues()).contains(ImmutableMap.of("x", 1L, "r", ImmutableMap.of("a", 10L)));
+            assertThat(readCheckpointStatistics(3, tableLocation, false).get(file).getMinValues()).contains(ImmutableMap.of("x", 1L, "r", ImmutableMap.of("a", 10L)));
 
             // Another engine adds a variant as the first field of the row
             appendRowFieldsChange(
@@ -3882,7 +3889,7 @@ public class TestDeltaLakeBasic
             assertUpdate("INSERT INTO " + table.getName() + " VALUES (6, NULL, ROW(NULL, 6))", 1);
 
             // Rows with a variant have no min and max
-            DeltaLakeJsonFileStatistics statistics = readCheckpointStatistics(6, tableLocation).get(file);
+            DeltaLakeJsonFileStatistics statistics = readCheckpointStatistics(6, tableLocation, false).get(file);
             assertThat(statistics.getMinValues()).contains(ImmutableMap.of("x", 1L));
             assertThat(statistics.getMaxValues()).contains(ImmutableMap.of("x", 1L));
             assertThat(statistics.getNullCount()).contains(ImmutableMap.of("x", 0L, "v", 1L, "r", ImmutableMap.of("a", 0L)));
@@ -4624,23 +4631,265 @@ public class TestDeltaLakeBasic
                 .matches("VALUES ('a', 'integer'), ('b', 'integer')");
         assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2)");
 
-        // Write-operations should fail
+        // Every commit writes a checkpoint as the tables have delta.checkpointInterval = 1
+        assertUpdate("INSERT INTO " + tableName + " VALUES (3, 4)", 1);
+        assertV2CheckpointWritten(tableLocation, 2);
+        assertUpdate("UPDATE " + tableName + " SET b = b * 10 WHERE a = 3", 1);
+        assertV2CheckpointWritten(tableLocation, 3);
+        assertUpdate("MERGE INTO " + tableName + " t USING (VALUES (5, 6)) s(a, b) ON t.a = s.a WHEN NOT MATCHED THEN INSERT VALUES (s.a, s.b)", 1);
+        assertV2CheckpointWritten(tableLocation, 4);
+        assertUpdate("DELETE FROM " + tableName + " WHERE a = 5", 1);
+        assertV2CheckpointWritten(tableLocation, 5);
+        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2), (3, 40)");
+
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')");
+        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2), (3, 40)");
+        assertQuery("SELECT * FROM " + tableName + " FOR VERSION AS OF 1", "VALUES (1, 2)");
+        assertQuery("SELECT * FROM " + tableName + " FOR VERSION AS OF 3", "VALUES (1, 2), (3, 40)");
+
+        assertUpdate("TRUNCATE TABLE " + tableName);
+        assertV2CheckpointWritten(tableLocation, 6);
+        assertQueryReturnsEmptyResult("SELECT * FROM " + tableName);
+    }
+
+    /**
+     * Check that the V2 checkpoint Trino writes follows the layout Delta Lake writes for {@code delta.checkpointPolicy = 'v2'}
+     * and holds the whole table state, by reading the table after the commit files it replaces are gone.
+     */
+    @Test
+    public void testWriteV2Checkpoint()
+            throws Exception
+    {
+        String tableName = "test_write_v2_checkpoint_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource("deltalake/v2_checkpoint_json").toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertUpdate("INSERT INTO " + tableName + " VALUES (3, 4), (5, 6)", 2);
+        // The removal leaves a remove file action in the checkpoint
+        assertUpdate("DELETE FROM " + tableName + " WHERE a = 5", 1);
+
+        Path transactionLogDir = tableLocation.resolve("_delta_log");
+        Path checkpoint = assertV2CheckpointWritten(tableLocation, 3);
+        List<JsonNode> actions = Files.readAllLines(checkpoint).stream()
+                .map(JSON_MAPPER::readTree)
+                .collect(toImmutableList());
+        assertThat(actions)
+                .extracting(action -> getOnlyElement(action.propertyNames().iterator()))
+                .containsExactlyInAnyOrder("checkpointMetadata", "metaData", "protocol", "sidecar");
+        JsonNode checkpointMetadata = actions.stream().filter(action -> action.has("checkpointMetadata")).collect(onlyElement()).get("checkpointMetadata");
+        assertThat(checkpointMetadata.get("version").asLong()).isEqualTo(3);
+        JsonNode protocol = actions.stream().filter(action -> action.has("protocol")).collect(onlyElement()).get("protocol");
+        assertThat(protocol.get("writerFeatures")).extracting(JsonNode::asString).contains("v2Checkpoint");
+        JsonNode sidecar = actions.stream().filter(action -> action.has("sidecar")).collect(onlyElement()).get("sidecar");
+        assertThat(sidecar.get("path").asString()).matches("00000000000000000003\\.checkpoint\\.0000000001\\.[0-9a-f-]{36}\\.parquet");
+        Path sidecarFile = transactionLogDir.resolve("_sidecars").resolve(sidecar.get("path").asString());
+        assertThat(sidecar.get("sizeInBytes").asLong()).isEqualTo(Files.size(sidecarFile));
+        assertThat(sidecar.get("modificationTime").asLong()).isPositive();
+
+        // Leave the checkpoint as the only way to rebuild versions up to 3
+        for (int version = 0; version <= 3; version++) {
+            Files.delete(transactionLogDir.resolve("%020d.json".formatted(version)));
+        }
+        try (Stream<Path> files = Files.list(transactionLogDir)) {
+            for (Path file : files.filter(file -> file.getFileName().toString().startsWith("00000000000000000001.checkpoint.")).toList()) {
+                Files.delete(file);
+            }
+        }
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')");
+        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2), (3, 4)");
+        assertThat(query("DESCRIBE " + tableName))
+                .result()
+                .projected("Column", "Type")
+                .skippingTypesCheck()
+                .matches("VALUES ('a', 'integer'), ('b', 'integer')");
+
+        // The next checkpoint is built from the V2 checkpoint written by Trino
+        assertUpdate("INSERT INTO " + tableName + " VALUES (7, 8)", 1);
+        assertV2CheckpointWritten(tableLocation, 4);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')");
+        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2), (3, 4), (7, 8)");
+    }
+
+    @Test
+    public void testOptimizeV2CheckpointTable()
+            throws Exception
+    {
+        testOptimizeV2CheckpointTable("deltalake/v2_checkpoint_json");
+        testOptimizeV2CheckpointTable("deltalake/v2_checkpoint_parquet");
+        testOptimizeV2CheckpointTable("databricks133/v2_checkpoint_json");
+        testOptimizeV2CheckpointTable("databricks133/v2_checkpoint_parquet");
+    }
+
+    private void testOptimizeV2CheckpointTable(String resourceName)
+            throws Exception
+    {
+        String tableName = "test_optimize_v2_checkpoint_" + randomNameSuffix();
+        Path tableLocation = catalogDir.resolve(tableName);
+        copyDirectoryContents(new File(Resources.getResource(resourceName).toURI()).toPath(), tableLocation);
+        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()));
+
+        assertUpdate("INSERT INTO " + tableName + " VALUES (3, 4)", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES (5, 6)", 1);
+        assertUpdate("INSERT INTO " + tableName + " VALUES (7, 8)", 1);
+        Set<String> filesBeforeOptimize = getActiveFiles(tableName);
+        assertThat(filesBeforeOptimize).hasSize(4);
+
+        assertUpdate("ALTER TABLE " + tableName + " EXECUTE optimize");
+        assertV2CheckpointWritten(tableLocation, 5);
+        Set<String> filesAfterOptimize = getActiveFiles(tableName);
+        assertThat(filesAfterOptimize)
+                .hasSizeLessThan(filesBeforeOptimize.size())
+                .doesNotContainAnyElementsOf(filesBeforeOptimize);
+        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2), (3, 4), (5, 6), (7, 8)");
+
+        // Read the table state back from the V2 checkpoint written by OPTIMIZE
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + tableName + "')");
+        assertThat(getActiveFiles(tableName)).isEqualTo(filesAfterOptimize);
+        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2), (3, 4), (5, 6), (7, 8)");
+        assertQuery("SELECT * FROM " + tableName + " FOR VERSION AS OF 4", "VALUES (1, 2), (3, 4), (5, 6), (7, 8)");
+    }
+
+    @Test
+    public void testCreateTableWithV2CheckpointPolicy()
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_create_v2_checkpoint",
+                "(id integer, part varchar) WITH (checkpoint_policy = 'v2', checkpoint_interval = 1, partitioned_by = ARRAY['part'])")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            assertV2CheckpointTableCreated(tableLocation);
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).contains("checkpoint_policy = 'V2'");
+
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (1, 'a'), (2, 'b')", 2);
+            assertV2CheckpointWritten(tableLocation, 1);
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "')");
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 'a'), (2, 'b')");
+
+            assertQueryFails(
+                    "ALTER TABLE " + table.getName() + " SET PROPERTIES checkpoint_policy = 'classic'",
+                    "The following properties cannot be updated: checkpoint_policy");
+        }
+
+        try (TestTable table = newTrinoTable(
+                "test_create_v2_checkpoint_as_select",
+                "WITH (checkpoint_policy = 'V2', checkpoint_interval = 1) AS SELECT 1 id, VARCHAR 'a' part")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            assertV2CheckpointTableCreated(tableLocation);
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).contains("checkpoint_policy = 'V2'");
+
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (2, 'b')", 1);
+            assertV2CheckpointWritten(tableLocation, 1);
+            assertQuery("SELECT * FROM " + table.getName(), "VALUES (1, 'a'), (2, 'b')");
+        }
+
+        try (TestTable table = newTrinoTable("test_create_classic_checkpoint", "(id integer) WITH (checkpoint_policy = 'classic', checkpoint_interval = 1)")) {
+            Path transactionLog = Path.of(getTableLocation(table.getName()).replace("file://", "")).resolve("_delta_log");
+            JsonNode protocol = readTransactionLogAction(transactionLog.resolve("00000000000000000000.json"), "protocol");
+            assertThat(protocol.has("writerFeatures") && protocol.get("writerFeatures").toString().contains("v2Checkpoint")).isFalse();
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).doesNotContain("checkpoint_policy");
+
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 1", 1);
+            assertThat(transactionLog.resolve("00000000000000000001.checkpoint.parquet")).exists();
+        }
+
         assertQueryFails(
-                "INSERT INTO " + tableName + " VALUES (3, 4)",
-                "\\QUnsupported writer features: [v2Checkpoint]");
-        assertQueryFails(
-                "UPDATE " + tableName + " SET a = 10",
-                "\\QUnsupported writer features: [v2Checkpoint]");
-        assertQueryFails(
-                "DELETE FROM " + tableName,
-                "\\QUnsupported writer features: [v2Checkpoint]");
-        assertQueryFails(
-                "TRUNCATE TABLE " + tableName,
-                "\\QUnsupported writer features: [v2Checkpoint]");
-        assertQueryFails(
-                "MERGE INTO " + tableName + " USING (VALUES 42) t(dummy) ON false WHEN NOT MATCHED THEN INSERT VALUES (3, 4)",
-                "\\QUnsupported writer features: [v2Checkpoint]");
-        assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2)");
+                "CREATE TABLE test_invalid_checkpoint_policy (id integer) WITH (checkpoint_policy = 'v3')",
+                ".*Invalid value \\[v3]. Valid values: \\[CLASSIC, V2].*");
+    }
+
+    private static void assertV2CheckpointTableCreated(Path tableLocation)
+            throws IOException
+    {
+        Path firstCommit = tableLocation.resolve("_delta_log/00000000000000000000.json");
+        JsonNode protocol = readTransactionLogAction(firstCommit, "protocol");
+        assertThat(protocol.get("minReaderVersion").asInt()).isEqualTo(3);
+        assertThat(protocol.get("minWriterVersion").asInt()).isEqualTo(7);
+        assertThat(protocol.get("readerFeatures")).extracting(JsonNode::asString).contains("v2Checkpoint");
+        assertThat(protocol.get("writerFeatures")).extracting(JsonNode::asString).contains("v2Checkpoint");
+        JsonNode metadata = readTransactionLogAction(firstCommit, "metaData");
+        assertThat(metadata.get("configuration").get("delta.checkpointPolicy").asString()).isEqualTo("v2");
+    }
+
+    private static JsonNode readTransactionLogAction(Path transactionLogFile, String action)
+            throws IOException
+    {
+        for (String line : Files.readAllLines(transactionLogFile)) {
+            JsonNode entry = JSON_MAPPER.readTree(line);
+            if (entry.has(action)) {
+                return entry.get(action);
+            }
+        }
+        throw new AssertionError("No %s action in %s".formatted(action, transactionLogFile));
+    }
+
+    @Test
+    public void testCreateOrReplaceV2CheckpointTable()
+            throws Exception
+    {
+        testCreateOrReplaceV2CheckpointTable("(id integer) WITH (checkpoint_interval = 1)", false);
+        testCreateOrReplaceV2CheckpointTable("WITH (checkpoint_interval = 1) AS SELECT 2 id", true);
+    }
+
+    private void testCreateOrReplaceV2CheckpointTable(String replacement, boolean asSelect)
+            throws Exception
+    {
+        try (TestTable table = newTrinoTable(
+                "test_create_or_replace_v2_checkpoint",
+                "(id integer) WITH (checkpoint_policy = 'v2', checkpoint_interval = 1)")) {
+            Path tableLocation = Path.of(getTableLocation(table.getName()).replace("file://", ""));
+            Path transactionLog = tableLocation.resolve("_delta_log");
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 1", 1);
+            assertV2CheckpointWritten(tableLocation, 1);
+
+            // Without checkpoint_policy, the replaced table gets classic checkpoints, like a new table. The protocol keeps the table feature.
+            if (asSelect) {
+                assertUpdate("CREATE OR REPLACE TABLE " + table.getName() + " " + replacement, 1);
+            }
+            else {
+                assertUpdate("CREATE OR REPLACE TABLE " + table.getName() + " " + replacement);
+            }
+            JsonNode metadata = readTransactionLogAction(transactionLog.resolve("00000000000000000002.json"), "metaData");
+            assertThat(metadata.get("configuration").has("delta.checkpointPolicy")).isFalse();
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).doesNotContain("checkpoint_policy");
+            assertThat(transactionLog.resolve("00000000000000000002.checkpoint.parquet")).exists();
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 3", 1);
+            assertThat(transactionLog.resolve("00000000000000000003.checkpoint.parquet")).exists();
+
+            assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => '" + table.getName() + "')");
+            assertQuery("TABLE " + table.getName(), asSelect ? "VALUES 2, 3" : "VALUES 3");
+            assertQuery("SELECT * FROM " + table.getName() + " FOR VERSION AS OF 1", "VALUES 1");
+        }
+    }
+
+    private Set<String> getActiveFiles(String tableName)
+    {
+        return computeActual("SELECT DISTINCT \"$path\" FROM " + tableName).getOnlyColumnAsSet().stream()
+                .map(String.class::cast)
+                .collect(toImmutableSet());
+    }
+
+    /**
+     * Assert {@code _last_checkpoint} points at a UUID-named V2 checkpoint for the version, and no classic checkpoint got written instead.
+     *
+     * @return the top-level checkpoint file
+     */
+    private static Path assertV2CheckpointWritten(Path tableLocation, long version)
+            throws IOException
+    {
+        Path transactionLogDir = tableLocation.resolve("_delta_log");
+        JsonNode lastCheckpoint = JSON_MAPPER.readTree(transactionLogDir.resolve("_last_checkpoint").toFile());
+        assertThat(lastCheckpoint.get("version").asLong()).isEqualTo(version);
+        assertThat(lastCheckpoint.has("parts")).isFalse();
+        JsonNode v2Checkpoint = lastCheckpoint.get("v2Checkpoint");
+        assertThat(v2Checkpoint).isNotNull();
+        String checkpointName = v2Checkpoint.get("path").asString();
+        assertThat(checkpointName).matches("%020d\\.checkpoint\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.json".formatted(version));
+        Path checkpoint = transactionLogDir.resolve(checkpointName);
+        assertThat(v2Checkpoint.get("sizeInBytes").asLong()).isEqualTo(Files.size(checkpoint));
+        assertThat(v2Checkpoint.get("modificationTime").asLong()).isPositive();
+        assertThat(transactionLogDir.resolve("%020d.checkpoint.parquet".formatted(version))).doesNotExist();
+        return checkpoint;
     }
 
     @Test
@@ -5164,14 +5413,16 @@ public class TestDeltaLakeBasic
     /**
      * Reads the statistics of each file in a checkpoint, with nested statistics keyed by field name.
      */
-    private static Map<String, DeltaLakeJsonFileStatistics> readCheckpointStatistics(long version, Path tableLocation)
+    private static Map<String, DeltaLakeJsonFileStatistics> readCheckpointStatistics(long version, Path tableLocation, boolean v2Checkpoint)
             throws IOException
     {
         MetadataEntry metadataEntry = loadLatestMetadataEntry(version, tableLocation);
         ProtocolEntry protocolEntry = loadProtocolEntry(0, tableLocation);
         Map<String, Type> columnTypes = extractSchema(metadataEntry, protocolEntry, TESTING_TYPE_MANAGER).stream()
                 .collect(toImmutableMap(DeltaLakeColumnMetadata::physicalName, DeltaLakeColumnMetadata::physicalColumnType));
-        TrinoInputFile checkpoint = FILE_SYSTEM.newInputFile(Location.of(tableLocation.resolve("_delta_log/%020d.checkpoint.parquet".formatted(version)).toString()));
+        // The add entries of a V2 checkpoint are in its sidecar, which is small enough here to be the only one
+        Path checkpointFile = v2Checkpoint ? getSidecar(version, tableLocation) : tableLocation.resolve("_delta_log/%020d.checkpoint.parquet".formatted(version));
+        TrinoInputFile checkpoint = FILE_SYSTEM.newInputFile(Location.of(checkpointFile.toString()));
         CheckpointEntryIterator iterator = new CheckpointEntryIterator(
                 checkpoint,
                 SESSION,
@@ -5194,6 +5445,26 @@ public class TestDeltaLakeBasic
             }
         });
         return statistics.buildOrThrow();
+    }
+
+    private static void assertCheckpointExists(Path tableLocation, long version, boolean v2Checkpoint)
+            throws IOException
+    {
+        if (v2Checkpoint) {
+            assertV2CheckpointWritten(tableLocation, version);
+            return;
+        }
+        assertThat(tableLocation.resolve("_delta_log/%020d.checkpoint.parquet".formatted(version))).exists();
+    }
+
+    private static Path getSidecar(long version, Path tableLocation)
+            throws IOException
+    {
+        try (Stream<Path> sidecars = Files.list(tableLocation.resolve("_delta_log/_sidecars"))) {
+            return sidecars
+                    .filter(path -> path.getFileName().toString().startsWith("%020d.checkpoint.".formatted(version)) && path.toString().endsWith(".parquet"))
+                    .collect(onlyElement());
+        }
     }
 
     /**

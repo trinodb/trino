@@ -13,11 +13,14 @@
  */
 package io.trino.plugin.deltalake.transactionlog;
 
+import static io.airlift.slice.SizeOf.SIZE_OF_LONG;
 import static io.airlift.slice.SizeOf.estimatedSizeOf;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static java.util.Objects.requireNonNull;
 
-public record V2Checkpoint(String path)
+// https://github.com/delta-io/delta/blob/master/PROTOCOL.md#last-checkpoint-file-schema
+// The v2Checkpoint field of _last_checkpoint. Delta Lake also stores nonFileActions and sidecarFiles here, which are optional and not used by Trino.
+public record V2Checkpoint(String path, long sizeInBytes, long modificationTime)
 {
     private static final int INSTANCE_SIZE = instanceSize(V2Checkpoint.class);
 
@@ -28,6 +31,6 @@ public record V2Checkpoint(String path)
 
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + estimatedSizeOf(path);
+        return INSTANCE_SIZE + estimatedSizeOf(path) + SIZE_OF_LONG + SIZE_OF_LONG;
     }
 }
