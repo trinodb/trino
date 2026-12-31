@@ -153,8 +153,8 @@ public final class EngineParity
         assertTerminalStates(testCase, stock);
         assertSentRows(testCase, stock);
         assertThat(stock.operatorTypes())
-                .describedAs("%s: stock operators", testCase)
-                .containsAll(testCase.operators());
+                .describedAs("%s: stock operators\n%s", testCase, describe(stock.route()))
+                .containsAll(requiredOnStock(testCase, stock));
         assertEvidence(testCase, stock, disabled());
 
         Outcome v2 = run(testCase, Engine.V2);
@@ -183,6 +183,35 @@ public final class EngineParity
                 .flatMap(pipeline -> pipeline.nativeOperators().orElse(ImmutableList.of()).stream())
                 .map(label -> label.substring(label.indexOf(':') + 1))
                 .collect(toImmutableSet());
+    }
+
+    /**
+     * The operators of {@link QualificationCase#operators()} the stock run must report. A stock task
+     * counts the drivers of a pipeline from its start, but creates their operators only when they first
+     * run, so a failed query can stop before any driver of a pipeline, such as the writers of a failed
+     * write, creates its operators. There the operators are required only when each pipeline of every
+     * stage with a task created operators in some task of the stage.
+     */
+    private static Set<String> requiredOnStock(QualificationCase testCase, Outcome stock)
+    {
+        if (stock.errorCode().isEmpty() || !hasUnstartedPipeline(stock.route())) {
+            return testCase.operators();
+        }
+        return ImmutableSet.of();
+    }
+
+    // Whether no task of a stage received its plan, or none created the operators of one of its pipelines
+    private static boolean hasUnstartedPipeline(ExecutionRoute route)
+    {
+        return route.tasks().stream()
+                .collect(groupingBy(TaskRoute::stage))
+                .values().stream()
+                .anyMatch(tasks -> {
+                    Map<Integer, Boolean> started = tasks.stream()
+                            .flatMap(task -> task.pipelines().stream())
+                            .collect(toImmutableMap(PipelineRoute::pipelineId, pipeline -> !pipeline.operators().isEmpty(), Boolean::logicalOr));
+                    return started.isEmpty() || started.containsValue(false);
+                });
     }
 
     /**
