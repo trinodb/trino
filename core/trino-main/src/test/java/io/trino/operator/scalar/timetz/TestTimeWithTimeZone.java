@@ -2239,6 +2239,46 @@ public class TestTimeWithTimeZone
     }
 
     @Test
+    public void testTimePlusMinusIntervalDayToSecondNeverFails()
+    {
+        assertThat(assertions.expression("time + delta")
+                .binding("time", "TIME '00:00:00+00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '19:59:05.224192+00:00'");
+
+        assertThat(assertions.expression("delta + time")
+                .binding("time", "TIME '00:00:00+00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '19:59:05.224192+00:00'");
+
+        assertThat(assertions.expression("time - delta")
+                .binding("time", "TIME '00:00:00+00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '04:00:54.775808+00:00'");
+
+        assertThat(assertions.expression("time + delta")
+                .binding("time", "TIME '00:00:00.0000000000+00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '19:59:05.2241920000+00:00'");
+
+        assertThat(assertions.expression("delta + time")
+                .binding("time", "TIME '00:00:00.0000000000+00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '19:59:05.2241920000+00:00'");
+
+        assertThat(assertions.expression("time - delta")
+                .binding("time", "TIME '00:00:00.0000000000+00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '04:00:54.7758080000+00:00'");
+    }
+
+    @Test
     public void testDateTrunc()
     {
         assertThat(assertions.expression("date_trunc('millisecond', TIME '12:34:56+08:35')")).matches("TIME '12:34:56+08:35'");
