@@ -329,10 +329,10 @@ public final class LocalSpillStorage
         }
 
         @Override
-        public SpillRunHandle seal(long rowCount, long uncompressedBytes, long diskBytes)
+        public SpillRunHandle seal(long rowCount, long uncompressedBytes, long diskBytes, int maxFrameBytes)
         {
             file.close(channel);
-            SpillRunHandle handle = new SpillRunHandle(file.path().toString(), rowCount, uncompressedBytes, diskBytes);
+            SpillRunHandle handle = new SpillRunHandle(file.path().toString(), rowCount, uncompressedBytes, diskBytes, maxFrameBytes);
             runs.put(handle.id(), new SealedRun(taskId, file, types, encryptionKey, diskBytes));
             writers.remove(this);
             return handle;

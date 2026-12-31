@@ -144,9 +144,9 @@ public final class PagesSerdeUtil
     /**
      * Creates the AES-GCM cipher for pages. On Linux ARM it is, where available, the cipher of the Amazon Corretto Crypto Provider,
      * because the cipher of the JDK decrypts slowly there. The provider is not registered with the JDK, so only
-     * page encryption uses it, and its native library loads only when the first encrypted page serde is created.
+     * page encryption uses it, and its native library loads only when the first page cipher is created.
      */
-    static Cipher createPageCipher()
+    public static Cipher createPageCipher()
             throws GeneralSecurityException
     {
         Optional<Provider> provider = PageCipherProviderHolder.PROVIDER;

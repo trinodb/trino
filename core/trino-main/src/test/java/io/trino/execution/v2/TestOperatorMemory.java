@@ -113,6 +113,7 @@ import static io.trino.spi.connector.SortOrder.ASC_NULLS_FIRST;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.lang.Math.toIntExact;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -1594,7 +1595,7 @@ final class TestOperatorMemory
                         {
                             String id = "run-" + nextRunId.incrementAndGet();
                             storedRuns.put(id, List.copyOf(pages));
-                            return new SpillRunHandle(id, rows, bytes, bytes);
+                            return new SpillRunHandle(id, rows, bytes, bytes, toIntExact(bytes));
                         }
 
                         @Override
