@@ -117,6 +117,33 @@ class TestJsonStringArrayExtractScalar
                 .isEqualTo(asList(null, null));
     }
 
+    @Test
+    void testExtractFromVarcharElement()
+    {
+        assertThat(assertions.expression("transform(cast(json_parse(json) as array(varchar)), e -> json_extract_scalar(e, '$'))")
+                .binding("json", "'[\"a\", \"1\"]'"))
+                .isEqualTo(asList(null, "1"));
+    }
+
+    @Test
+    void testExtractFromDerivedValue()
+    {
+        assertThat(assertions.expression("transform(cast(json_parse(json) as array(varchar)), e -> json_extract_scalar(concat(e, '5'), '$'))")
+                .binding("json", "'[1]'"))
+                .isEqualTo(ImmutableList.of("15"));
+        assertThat(assertions.expression("transform(cast(json_parse(json) as array(json)), e -> json_extract_scalar(json_array_get(e, 0), '$'))")
+                .binding("json", "'[[1]]'"))
+                .isEqualTo(ImmutableList.of("1"));
+    }
+
+    @Test
+    void testPathDerivedFromElement()
+    {
+        assertThat(assertions.expression("transform(cast(json_parse(json) as array(json)), e -> json_extract_scalar(e, cast(e as varchar)))")
+                .binding("json", "'[\"$\"]'"))
+                .isEqualTo(ImmutableList.of("$"));
+    }
+
     private QueryAssertions.ExpressionAssertProvider extract(String json, String jsonPath)
     {
         return assertions.expression("transform(cast(json_parse(json) as array(json)), e -> json_extract_scalar(e, '" + jsonPath + "'))")
