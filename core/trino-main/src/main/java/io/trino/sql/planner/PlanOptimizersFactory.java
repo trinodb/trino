@@ -14,6 +14,7 @@
 package io.trino.sql.planner;
 
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
 import io.trino.sql.planner.iterative.RuleStats;
 import io.trino.sql.planner.optimizations.AdaptivePlanOptimizer;
 import io.trino.sql.planner.optimizations.OptimizerStats;
@@ -25,6 +26,14 @@ import java.util.Map;
 public interface PlanOptimizersFactory
 {
     List<PlanOptimizer> getPlanOptimizers();
+
+    /**
+     * Returns the optimizers for the query of a session, which can choose between different ones.
+     */
+    default List<PlanOptimizer> getPlanOptimizers(Session session)
+    {
+        return getPlanOptimizers();
+    }
 
     List<AdaptivePlanOptimizer> getAdaptivePlanOptimizers();
 
