@@ -696,6 +696,22 @@ final class TestShreddedVariantFilterEvaluator
         }
     }
 
+    @Test
+    void testInterruptionSkipsFallback()
+    {
+        // The columnar filter does not check for the interruption, but the original filter does, and would replace the error
+        FilterEvaluator evaluator = compile(call(FUNCTIONS.resolveFunction("luhn_check", fromTypes(VARCHAR)), new Cast(field(V, "a"), VARCHAR)), false, true);
+        Page page = shreddedPage(objectSchema(new PrimitiveSchema(VARCHAR, true)), _ -> Variant.ofString("x"));
+        try {
+            Thread.currentThread().interrupt();
+            assertThat(evaluate(evaluator, page, positionsRange(0, 10)).failure().orElseThrow()).startsWith("INVALID_FUNCTION_ARGUMENT");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+    }
+
     /// @param columnarFilterCount the number of filters that are created for the shredded columns of the page
     private static void assertColumnar(Expression filter, Page page, int columnarFilterCount, Integer... selectedPositions)
     {

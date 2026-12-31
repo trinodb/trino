@@ -669,6 +669,22 @@ final class TestShreddedVariantPageProjection
         }
     }
 
+    @Test
+    void testInterruptionSkipsFallback()
+    {
+        PageProjection projection = compileShreddedOnly(call(FUNCTIONS.resolveOperator(DIVIDE, ImmutableList.of(BIGINT, BIGINT)), new Constant(BIGINT, 10L), new Cast(field(V, "a"), BIGINT)));
+        VariantBlock block = createIntegersBlock(createLongsBlock(1L, 2L));
+        try {
+            Thread.currentThread().interrupt();
+            assertThatThrownBy(() -> projectAll(projection, block))
+                    .hasMessage("Page processing was interrupted");
+            assertThat(Thread.currentThread().isInterrupted()).isTrue();
+        }
+        finally {
+            Thread.interrupted();
+        }
+    }
+
     private static PageProjection compile(Expression expression, boolean columnarProjectionEnabled)
     {
         return FUNCTIONS.getPageFunctionCompiler().compileProjection(expression, LAYOUT, SQL_STANDARD, Optional.empty(), columnarProjectionEnabled).get();

@@ -98,7 +98,10 @@ public final class ShreddedVariantPageProjection
             }
             return projectMixed(session, input);
         }
-        catch (RuntimeException _) {
+        catch (RuntimeException e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw e;
+            }
             input.throwIfLoadFailed();
             // The rows were not evaluated in order, so another row may have to fail first. The original projection reports the
             // error of the first row that fails.
