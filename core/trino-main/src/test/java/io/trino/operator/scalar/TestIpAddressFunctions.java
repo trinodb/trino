@@ -547,4 +547,25 @@ public class TestIpAddressFunctions
         assertThat(assertions.function("contains", "'127.0.0.1/32'", "IPADDRESS '::ffff:7f00:0002'"))
                 .isEqualTo(false);
     }
+
+    @Test
+    public void testContainsNonStandardIpv4Network()
+    {
+        for (String network : ImmutableList.of("10.0.0/8", "10.1/16", "10/8", "167772160/8", "0010.0.0.0/8", "10.0.0/0", "10.0.0/120")) {
+            assertTrinoExceptionThrownBy(assertions.function("contains", "'" + network + "'", "IPADDRESS '11.0.0.1'")::evaluate)
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage("Invalid network IP address");
+        }
+    }
+
+    @Test
+    public void testContainsIpv4MappedNetwork()
+    {
+        for (String network : ImmutableList.of("::ffff:1.2.3.4/120", "::ffff:0102:0304/120", "0:0:0:0:0:ffff:1.2.3.4/120")) {
+            assertThat(assertions.function("contains", "'" + network + "'", "IPADDRESS '1.2.3.255'"))
+                    .isEqualTo(true);
+            assertThat(assertions.function("contains", "'" + network + "'", "IPADDRESS '1.2.4.4'"))
+                    .isEqualTo(false);
+        }
+    }
 }
