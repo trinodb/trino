@@ -98,15 +98,39 @@ public class FilterStatsCalculator
             Expression predicate,
             Session session)
     {
-        Expression simplifiedExpression = simplifyExpression(session, predicate);
-        return new FilterExpressionStatsCalculatingVisitor(statsEstimate, session)
+        if (statsEstimate.getOutputRowCount() == 0 || statsEstimate.isOutputRowCountUnknown()) {
+            return normalizer.normalize(statsEstimate);
+        }
+
+        Set<Symbol> predicateSymbols = extractUnique(predicate);
+        Expression simplifiedExpression = simplifyExpression(session, predicate, predicateSymbols);
+        Set<Symbol> referencedSymbols = simplifiedExpression == predicate ? predicateSymbols : extractUnique(simplifiedExpression);
+
+        Set<Symbol> knownSymbols = statsEstimate.getSymbolsWithKnownStatistics();
+        if (referencedSymbols.size() >= knownSymbols.size() && referencedSymbols.containsAll(knownSymbols)) {
+            return new FilterExpressionStatsCalculatingVisitor(statsEstimate, session)
+                    .process(simplifiedExpression);
+        }
+
+        PlanNodeStatsEstimate narrowedInput = narrowInput(statsEstimate, referencedSymbols);
+        PlanNodeStatsEstimate narrowedResult = new FilterExpressionStatsCalculatingVisitor(narrowedInput, session)
                 .process(simplifiedExpression);
+        // Only the PlanNodeStatsEstimate.unknown() singleton discards all symbol statistics.
+        // An estimate with NaN row count and an empty symbol map can still come from preserving
+        // an empty narrowed input (for example random() < 0.5 or a comparison on a symbol without
+        // stats), in which case unreferenced symbol statistics must be retained.
+        // StatsNormalizer.normalize returns empty-map inputs unchanged, preserving singleton identity.
+        if (narrowedResult == PlanNodeStatsEstimate.unknown()) {
+            return PlanNodeStatsEstimate.unknown();
+        }
+
+        return mergeAndNormalizeNarrowedResult(statsEstimate, narrowedResult, referencedSymbols);
     }
 
-    private Expression simplifyExpression(Session session, Expression predicate)
+    private Expression simplifyExpression(Session session, Expression predicate, Set<Symbol> predicateSymbols)
     {
         // TODO reuse io.trino.sql.planner.iterative.rule.SimplifyExpressions.rewrite
-        Expression value = plannerContext.getExpressionOptimizer().process(predicate, session, new SymbolAllocator(extractUnique(predicate)), ImmutableMap.of()).orElse(predicate);
+        Expression value = plannerContext.getExpressionOptimizer().process(predicate, session, new SymbolAllocator(predicateSymbols), ImmutableMap.of()).orElse(predicate);
 
         if (value instanceof Constant constant && constant.value() == null) {
             // Expression evaluates to SQL null, which in Filter is equivalent to false. This assumes the expression is a top-level expression (eg. not in NOT).
@@ -114,6 +138,70 @@ public class FilterStatsCalculator
         }
 
         return value;
+    }
+
+    private static PlanNodeStatsEstimate narrowInput(PlanNodeStatsEstimate input, Set<Symbol> symbols)
+    {
+        if (symbols.isEmpty()) {
+            return new PlanNodeStatsEstimate(input.getOutputRowCount(), ImmutableMap.of());
+        }
+        Map<Symbol, SymbolStatsEstimate> inputSymbolStats = input.getSymbolStatistics();
+        if (inputSymbolStats.isEmpty()) {
+            return input;
+        }
+        if (symbols.size() == 1) {
+            Symbol symbol = symbols.iterator().next();
+            SymbolStatsEstimate symbolStats = inputSymbolStats.get(symbol);
+            return new PlanNodeStatsEstimate(
+                    input.getOutputRowCount(),
+                    symbolStats != null ? ImmutableMap.of(symbol, symbolStats) : ImmutableMap.of());
+        }
+        ImmutableMap.Builder<Symbol, SymbolStatsEstimate> narrowed = ImmutableMap.builderWithExpectedSize(symbols.size());
+        for (Symbol symbol : symbols) {
+            SymbolStatsEstimate symbolStats = inputSymbolStats.get(symbol);
+            if (symbolStats != null) {
+                narrowed.put(symbol, symbolStats);
+            }
+        }
+        return new PlanNodeStatsEstimate(input.getOutputRowCount(), narrowed.buildOrThrow());
+    }
+
+    private PlanNodeStatsEstimate mergeAndNormalizeNarrowedResult(
+            PlanNodeStatsEstimate statsEstimate,
+            PlanNodeStatsEstimate narrowedResult,
+            Set<Symbol> referencedSymbols)
+    {
+        double outputRowCount = narrowedResult.getOutputRowCount();
+        ImmutableMap<Symbol, SymbolStatsEstimate> originalStats = ImmutableMap.copyOf(statsEstimate.getSymbolStatistics());
+        Map<Symbol, SymbolStatsEstimate> updatedStats = narrowedResult.getSymbolStatistics();
+        ImmutableMap.Builder<Symbol, SymbolStatsEstimate> result = null;
+        int index = 0;
+        for (Map.Entry<Symbol, SymbolStatsEstimate> entry : originalStats.entrySet()) {
+            Symbol symbol = entry.getKey();
+            SymbolStatsEstimate original = entry.getValue();
+            SymbolStatsEstimate updated = referencedSymbols.contains(symbol)
+                    ? updatedStats.get(symbol)
+                    : normalizer.normalizeSymbolStats(symbol, original, outputRowCount);
+            if (result == null && (original.isUnknown() || !original.equals(updated))) {
+                // Copy the unchanged prefix only when the first change requires a new map.
+                result = ImmutableMap.builderWithExpectedSize(originalStats.size());
+                result.putAll(originalStats.entrySet().asList().subList(0, index));
+            }
+            if (result != null && updated != null && !updated.isUnknown()) {
+                result.put(symbol, updated);
+            }
+            index++;
+        }
+        for (Map.Entry<Symbol, SymbolStatsEstimate> entry : updatedStats.entrySet()) {
+            if (!originalStats.containsKey(entry.getKey())) {
+                if (result == null) {
+                    result = ImmutableMap.builderWithExpectedSize(originalStats.size() + 1);
+                    result.putAll(originalStats);
+                }
+                result.put(entry);
+            }
+        }
+        return new PlanNodeStatsEstimate(outputRowCount, result == null ? originalStats : result.buildOrThrow());
     }
 
     private class FilterExpressionStatsCalculatingVisitor
@@ -316,7 +404,7 @@ public class FilterStatsCalculator
                     : Optional.empty();
             Set<Symbol> valueSymbols = extractUnique(node.value());
             FilterExpressionStatsCalculatingVisitor narrowedValueVisitor =
-                    new FilterExpressionStatsCalculatingVisitor(narrowInput(valueSymbols), session);
+                    new FilterExpressionStatsCalculatingVisitor(narrowInput(input, valueSymbols), session);
 
             PlanNodeStatsEstimate inEstimate = null;
             for (Expression inValue : node.valueList()) {
@@ -339,7 +427,7 @@ public class FilterStatsCalculator
                                 .addAll(valueSymbols)
                                 .addAll(inValueSymbols)
                                 .build();
-                        equalityVisitor = new FilterExpressionStatsCalculatingVisitor(narrowInput(equalitySymbols), session);
+                        equalityVisitor = new FilterExpressionStatsCalculatingVisitor(narrowInput(input, equalitySymbols), session);
                     }
                 }
 
@@ -385,25 +473,6 @@ public class FilterStatsCalculator
                 result.addSymbolStatistics(symbol, newSymbolStats);
             }
             return result.build();
-        }
-
-        private PlanNodeStatsEstimate narrowInput(Set<Symbol> symbols)
-        {
-            if (symbols.isEmpty()) {
-                return new PlanNodeStatsEstimate(input.getOutputRowCount(), ImmutableMap.of());
-            }
-            Map<Symbol, SymbolStatsEstimate> inputSymbolStats = input.getSymbolStatistics();
-            if (inputSymbolStats.isEmpty()) {
-                return input;
-            }
-            ImmutableMap.Builder<Symbol, SymbolStatsEstimate> narrowed = ImmutableMap.builderWithExpectedSize(symbols.size());
-            for (Symbol symbol : symbols) {
-                SymbolStatsEstimate symbolStats = inputSymbolStats.get(symbol);
-                if (symbolStats != null) {
-                    narrowed.put(symbol, symbolStats);
-                }
-            }
-            return new PlanNodeStatsEstimate(input.getOutputRowCount(), narrowed.buildOrThrow());
         }
 
         @SuppressWarnings("ArgumentSelectionDefectChecker")

@@ -14,6 +14,7 @@
 package io.trino.cost;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slices;
 import io.trino.Session;
 import io.trino.json.JsonItems;
@@ -36,11 +37,13 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.transaction.TestingTransactionManager;
 import io.trino.transaction.TransactionManager;
+import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -64,6 +67,7 @@ import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.sql.ir.TestingIr.between;
@@ -168,6 +172,8 @@ public class TestFilterStatsCalculator
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction JSON_ARRAY_CONTAINS = FUNCTIONS.resolveFunction("json_array_contains", fromTypes(JSON, DOUBLE));
     private static final ResolvedFunction SIN = FUNCTIONS.resolveFunction("sin", fromTypes(DOUBLE));
+    private static final ResolvedFunction RANDOM = FUNCTIONS.resolveFunction("random", ImmutableList.of());
+    private static final ResolvedFunction IS_NAN = FUNCTIONS.resolveFunction("is_nan", fromTypes(DOUBLE));
     private static final ResolvedFunction ADD_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.ADD, ImmutableList.of(DOUBLE, DOUBLE));
     private static final ResolvedFunction SUBTRACT_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.SUBTRACT, ImmutableList.of(DOUBLE, DOUBLE));
     private static final ResolvedFunction MULTIPLY_DOUBLE = FUNCTIONS.resolveOperator(OperatorType.MULTIPLY, ImmutableList.of(DOUBLE, DOUBLE));
@@ -998,19 +1004,279 @@ public class TestFilterStatsCalculator
 
         Expression xFilter = comparison(GREATER_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, 10.0));
         Expression yFilter = comparison(LESS_THAN, new Reference(DOUBLE, "y"), new Constant(DOUBLE, 40.0));
+        // Reference id so its statistics reflect the order of correlated intersections.
+        Expression idFilter = not(new IsNull(new Reference(DOUBLE, "id")));
         Expression symbolless = new Constant(BOOLEAN, null);
 
         PlanNodeStatsEstimate trailingSymbolless = filterStats(
-                new Logical(AND, ImmutableList.of(xFilter, yFilter, symbolless)),
+                new Logical(AND, ImmutableList.of(xFilter, yFilter, idFilter, symbolless)),
                 factorSession,
                 input);
 
+        double expectedOutputRowCount = 10_000.0 * 0.36 * StrictMath.pow(0.9, 0.75) * 0.9;
         assertExpression(
-                new Logical(AND, ImmutableList.of(symbolless, xFilter, yFilter)),
+                new Logical(AND, ImmutableList.of(symbolless, xFilter, yFilter, idFilter)),
                 factorSession,
                 input)
                 .equalTo(trailingSymbolless)
+                .outputRowsCount(expectedOutputRowCount)
                 .symbolStats("id", symbolStats -> symbolStats.distinctValuesCount(900.0));
+    }
+
+    @Test
+    public void testUnestimatedConjunctDoesNotHalveUnreferencedDistinctValues()
+    {
+        Symbol id = new Symbol(DOUBLE, "id");
+        PlanNodeStatsEstimate input = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(1000)
+                .addSymbolStatistics(new Symbol(DOUBLE, "x"), xStats)
+                .addSymbolStatistics(id, new SymbolStatsEstimate(NEGATIVE_INFINITY, POSITIVE_INFINITY, 0, 8, 1000))
+                .build();
+        Expression predicate = new Logical(AND, ImmutableList.of(
+                comparison(GREATER_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, 0.0)),
+                new Constant(BOOLEAN, null)));
+        assertExpression(predicate, input)
+                .outputRowsCount(337.5)
+                .symbolStats(id, stats -> stats.distinctValuesCount(337.5));
+    }
+
+    @Test
+    public void testBetweenNormalizesUnreferencedSymbolsOnceInInputOrder()
+    {
+        Symbol x = new Symbol(DOUBLE, "x");
+        Symbol y = new Symbol(DOUBLE, "y");
+        Symbol z = new Symbol(DOUBLE, "z");
+        PlanNodeStatsEstimate input = new PlanNodeStatsEstimate(1000, ImmutableMap.of(
+                y, yStats,
+                x, new SymbolStatsEstimate(0, 100, 0, 8, 100),
+                z, new SymbolStatsEstimate(0, 1000, 0.5, 8, 500)));
+        Expression predicate = between(x.toSymbolReference(), new Constant(DOUBLE, 50.0), new Constant(DOUBLE, 75.0));
+        PlanNodeStatsEstimate result = filterStats(predicate, session, input);
+
+        PlanNodeStatsAssertion.assertThat(result)
+                .outputRowsCount(250)
+                .symbolStats(y, stats -> stats.isEqualTo(yStats))
+                .symbolStats(z, stats -> stats.distinctValuesCount(187.5).nullsFraction(0.25));
+        Assertions.assertThat(result.getSymbolStatistics().keySet()).containsExactly(y, x, z);
+    }
+
+    @Test
+    public void testWideTableOrAndNotFilters()
+    {
+        int columns = 4;
+        PlanNodeStatsEstimate.Builder inputBuilder = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(100_000.0);
+        for (int i = 0; i < columns; i++) {
+            inputBuilder.addSymbolStatistics(
+                    new Symbol(DOUBLE, "c" + i),
+                    SymbolStatsEstimate.builder()
+                            .setLowValue(0.0)
+                            .setHighValue(10_000.0)
+                            .setDistinctValuesCount(i == 2 ? 89_000.0 : 1_000.0)
+                            .setNullsFraction(i == 3 ? 0.4 : 0.1)
+                            .setAverageRowSize(8.0)
+                            .build());
+        }
+        PlanNodeStatsEstimate wideInput = inputBuilder.build();
+        Symbol c0Symbol = new Symbol(DOUBLE, "c0");
+        Symbol c1Symbol = new Symbol(DOUBLE, "c1");
+        Symbol c2Symbol = new Symbol(DOUBLE, "c2");
+        Symbol c3Symbol = new Symbol(DOUBLE, "c3");
+        PlanNodeStatsEstimate narrowTwoColInput = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(100_000.0)
+                .addSymbolStatistics(c0Symbol, wideInput.getSymbolStatistics(c0Symbol))
+                .addSymbolStatistics(c1Symbol, wideInput.getSymbolStatistics(c1Symbol))
+                .build();
+        PlanNodeStatsEstimate narrowOneColInput = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(100_000.0)
+                .addSymbolStatistics(c0Symbol, wideInput.getSymbolStatistics(c0Symbol))
+                .build();
+
+        Reference c0 = new Reference(DOUBLE, "c0");
+        Reference c1 = new Reference(DOUBLE, "c1");
+
+        // Multi-term OR touching only 2 of 4 columns: narrowTwoColInput takes the un-narrowed path
+        ImmutableList.Builder<Expression> orTerms = ImmutableList.builder();
+        for (int i = 0; i < 100; i++) {
+            orTerms.add(new Logical(AND, ImmutableList.of(
+                    comparison(EQUAL, c0, new Constant(DOUBLE, (double) i)),
+                    comparison(EQUAL, c1, new Constant(DOUBLE, (double) (i % 10))))));
+        }
+        Expression orPredicate = new Logical(OR, orTerms.build());
+
+        PlanNodeStatsEstimate narrowOr = filterStats(orPredicate, session, narrowTwoColInput);
+        PlanNodeStatsEstimate wideOr = filterStats(orPredicate, session, wideInput);
+        PlanNodeStatsAssertion.assertThat(wideOr)
+                .outputRowsCount(narrowOr.getOutputRowCount())
+                .symbolStats(c0Symbol, s -> s.isEqualTo(narrowOr.getSymbolStatistics(c0Symbol)))
+                .symbolStats(c1Symbol, s -> s.isEqualTo(narrowOr.getSymbolStatistics(c1Symbol)))
+                // c2 has NDV 89,000 > outputRowCount, so normalization clamps NDV and halves nullsFraction (0.1 -> 0.05)
+                .symbolStats(c2Symbol, s -> s.distinctValuesCount(narrowOr.getOutputRowCount() * 0.95).nullsFraction(0.05))
+                // c3 has NDV 1,000 > outputRowCount, so normalization clamps NDV and halves nullsFraction (0.4 -> 0.2)
+                .symbolStats(c3Symbol, s -> s.distinctValuesCount(narrowOr.getOutputRowCount() * 0.8).nullsFraction(0.2));
+
+        // Multi-term correlated AND touching only 1 of 4 columns: narrowOneColInput takes the un-narrowed path
+        ImmutableList.Builder<Expression> andTerms = ImmutableList.builder();
+        for (int i = 0; i < 100; i++) {
+            andTerms.add(comparison(NOT_EQUAL, c0, new Constant(DOUBLE, (double) i)));
+        }
+        Expression andPredicate = new Logical(AND, andTerms.build());
+        PlanNodeStatsEstimate narrowAnd = filterStats(andPredicate, session, narrowOneColInput);
+        PlanNodeStatsEstimate wideAnd = filterStats(andPredicate, session, wideInput);
+        PlanNodeStatsAssertion.assertThat(wideAnd)
+                .outputRowsCount(81_000)
+                .symbolStats(c0Symbol, s -> s.isEqualTo(narrowAnd.getSymbolStatistics(c0Symbol)))
+                // Of 81,000 rows, 72,900 are non-null. Split the difference with the capped NDV of 81,000.
+                .symbolStats(c2Symbol, s -> s.distinctValuesCount(76_950.0).nullsFraction(0.05))
+                .symbolStats(c3Symbol, s -> s.distinctValuesCount(1_000.0).nullsFraction(0.4));
+
+        // NOT over multi-term OR on wide table: narrowTwoColInput takes the un-narrowed path
+        Expression notOrPredicate = not(orPredicate);
+        PlanNodeStatsEstimate narrowNotOr = filterStats(notOrPredicate, session, narrowTwoColInput);
+        PlanNodeStatsEstimate wideNotOr = filterStats(notOrPredicate, session, wideInput);
+        PlanNodeStatsAssertion.assertThat(wideNotOr)
+                .outputRowsCount(narrowNotOr.getOutputRowCount())
+                .symbolStats(c0Symbol, s -> s.isEqualTo(narrowNotOr.getSymbolStatistics(c0Symbol)))
+                .symbolStats(c1Symbol, s -> s.isEqualTo(narrowNotOr.getSymbolStatistics(c1Symbol)))
+                .symbolStats(c2Symbol, s -> s.distinctValuesCount(89_000.0).nullsFraction(0.1))
+                .symbolStats(c3Symbol, s -> s.distinctValuesCount(1_000.0).nullsFraction(0.4));
+    }
+
+    @Test
+    public void testUnsupportedPredicateDiscardsUnreferencedStatistics()
+    {
+        for (String name : ImmutableList.of("x", "noStats")) {
+            Expression predicate = new Call(SIN, ImmutableList.of(new Reference(DOUBLE, name)));
+            Assertions.assertThat(filterStats(predicate, session, standardInputStatistics)).isSameAs(PlanNodeStatsEstimate.unknown());
+        }
+    }
+
+    @Test
+    public void testUnknownRowCountPreservesUnreferencedStatistics()
+    {
+        assertExpression(comparison(LESS_THAN, new Call(RANDOM, ImmutableList.of()), new Constant(DOUBLE, 0.5)))
+                .outputRowsCountUnknown()
+                .symbolStats("x", stats -> stats.isEqualTo(xStats))
+                .symbolStats("y", stats -> stats.isEqualTo(yStats));
+        Expression sum = new Call(ADD_DOUBLE, ImmutableList.of(new Reference(DOUBLE, "noStats"), new Constant(DOUBLE, 1.0)));
+        assertExpression(comparison(GREATER_THAN, sum, new Constant(DOUBLE, 5.0)))
+                .outputRowsCountUnknown()
+                .symbolStats("x", stats -> stats.isEqualTo(xStats));
+    }
+
+    @Test
+    public void testIsNullAddsMissingStatistics()
+    {
+        Symbol missing = new Symbol(DOUBLE, "missing");
+        assertExpression(new IsNull(missing.toSymbolReference()))
+                .outputRowsCountUnknown()
+                .symbolStats(missing, stats -> stats.distinctValuesCount(0).nullsFraction(1))
+                .symbolStats("x", stats -> stats.isEqualTo(xStats));
+    }
+
+    @Test
+    public void testIsNullWithUnknownNullFraction()
+    {
+        Symbol unknownNulls = new Symbol(DOUBLE, "unknownNulls");
+        PlanNodeStatsEstimate input = PlanNodeStatsEstimate.buildFrom(standardInputStatistics)
+                .addSymbolStatistics(unknownNulls, xStats.mapNullsFraction(_ -> NaN))
+                .build();
+        assertExpression(new IsNull(unknownNulls.toSymbolReference()), input)
+                .outputRowsCountUnknown()
+                .symbolStats(unknownNulls, SymbolStatsAssertion::empty)
+                .symbolStats("x", stats -> stats.isEqualTo(xStats));
+    }
+
+    @Test
+    public void testUnreferencedStatisticsWithMissingPredicateSymbol()
+    {
+        Symbol a = new Symbol(DOUBLE, "a");
+        Symbol b = new Symbol(DOUBLE, "b");
+        Symbol noStats = new Symbol(DOUBLE, "noStats");
+        // Unreferenced column estimate does not depend on whether unrelated columns also have stats
+        Session factorSession = Session.builder(session)
+                .setSystemProperty(FILTER_CONJUNCTION_INDEPENDENCE_FACTOR, "0.75")
+                .build();
+        Symbol k = new Symbol(DOUBLE, "k");
+        SymbolStatsEstimate kStats = SymbolStatsEstimate.builder()
+                .setLowValue(NEGATIVE_INFINITY)
+                .setHighValue(POSITIVE_INFINITY)
+                .setDistinctValuesCount(1000.0)
+                .setNullsFraction(0.0)
+                .build();
+        Expression predicateWithNoStatsSymbol = new Logical(AND, ImmutableList.of(
+                comparison(GREATER_THAN, a.toSymbolReference(), new Constant(DOUBLE, 0.0)),
+                new Call(IS_NAN, ImmutableList.of(noStats.toSymbolReference()))));
+        PlanNodeStatsEstimate twoKnownCols = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(1000.0)
+                .addSymbolStatistics(a, xStats)
+                .addSymbolStatistics(k, kStats)
+                .build();
+        PlanNodeStatsEstimate threeKnownCols = PlanNodeStatsEstimate.buildFrom(twoKnownCols)
+                .addSymbolStatistics(b, yStats)
+                .build();
+        PlanNodeStatsEstimate twoKnownResult = filterStats(predicateWithNoStatsSymbol, factorSession, twoKnownCols);
+        PlanNodeStatsEstimate threeKnownResult = filterStats(predicateWithNoStatsSymbol, factorSession, threeKnownCols);
+        Assertions.assertThat(twoKnownResult.getSymbolStatistics(k))
+                .isEqualTo(threeKnownResult.getSymbolStatistics(k));
+    }
+
+    @Test
+    public void testReferencedSymbolsNormalizedOnce()
+    {
+        // Referenced empty-range symbol with non-zero NDV is not normalized twice when narrowing:
+        // equality between disjoint ranges produces empty range (nullsFraction = 1.0) with retained NDV = 2,
+        // which normalizes once to NDV = 1.0 (a second normalization pass would halve it again to 0.5).
+        Symbol leftDisjoint = new Symbol(DOUBLE, "leftDisjoint");
+        Symbol rightDisjoint = new Symbol(DOUBLE, "rightDisjoint");
+        SymbolStatsEstimate leftDisjointStats = new SymbolStatsEstimate(0.0, 10.0, 0.0, 8.0, 2.0);
+        SymbolStatsEstimate rightDisjointStats = new SymbolStatsEstimate(20.0, 30.0, 0.0, 8.0, 2.0);
+        Expression disjointEquality = comparison(EQUAL, leftDisjoint.toSymbolReference(), rightDisjoint.toSymbolReference());
+        PlanNodeStatsEstimate narrowDisjointInput = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(1000.0)
+                .addSymbolStatistics(leftDisjoint, leftDisjointStats)
+                .addSymbolStatistics(rightDisjoint, rightDisjointStats)
+                .build();
+        PlanNodeStatsEstimate wideDisjointInput = PlanNodeStatsEstimate.buildFrom(narrowDisjointInput)
+                .addSymbolStatistics(new Symbol(DOUBLE, "x"), xStats)
+                .build();
+        PlanNodeStatsEstimate narrowDisjointResult = filterStats(disjointEquality, session, narrowDisjointInput);
+        PlanNodeStatsEstimate wideDisjointResult = filterStats(disjointEquality, session, wideDisjointInput);
+        PlanNodeStatsAssertion.assertThat(wideDisjointResult)
+                .outputRowsCount(500.0)
+                .symbolStats(leftDisjoint, s -> s.distinctValuesCount(1.0).isEqualTo(narrowDisjointResult.getSymbolStatistics(leftDisjoint)))
+                .symbolStats(rightDisjoint, s -> s.distinctValuesCount(1.0).isEqualTo(narrowDisjointResult.getSymbolStatistics(rightDisjoint)));
+    }
+
+    @Test
+    public void testLetWithUnreferencedSymbols()
+    {
+        Symbol bound = new Symbol(DOUBLE, "bound");
+        Expression sum = new Call(ADD_DOUBLE, ImmutableList.of(new Reference(DOUBLE, "x"), new Constant(DOUBLE, 1.0)));
+        Expression predicate = new Let(
+                bound,
+                sum,
+                new Logical(AND, ImmutableList.of(
+                        comparison(GREATER_THAN_OR_EQUAL, bound.toSymbolReference(), new Constant(DOUBLE, -5.0)),
+                        comparison(LESS_THAN_OR_EQUAL, bound.toSymbolReference(), new Constant(DOUBLE, 5.0)))));
+        assertExpression(predicate)
+                .outputRowsCount(1000 * 0.75 * 0.7 * 0.6)
+                .symbolStats("y", stats -> stats.isEqualTo(yStats));
+    }
+
+    @Test
+    public void testNormalizeBeforeFilteringZeroOrUnknownRows()
+    {
+        Expression predicate = comparison(EQUAL, new Reference(DOUBLE, "x"), new Constant(DOUBLE, 1.0));
+        assertExpression(predicate, standardInputStatistics.mapOutputRowCount(_ -> 0.0)).equalTo(zeroStatistics);
+        PlanNodeStatsEstimate unknownRows = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(INTEGER, "i"), new SymbolStatsEstimate(1, 3, 0, 4, 10))
+                .addSymbolStatistics(new Symbol(DOUBLE, "x"), xStats)
+                .build();
+        assertExpression(predicate, unknownRows)
+                .outputRowsCountUnknown()
+                .symbolStats("i", INTEGER, stats -> stats.distinctValuesCount(3))
+                .symbolStats("x", stats -> stats.isEqualTo(xStats));
     }
 
     private PlanNodeStatsAssertion assertExpression(Expression expression)
