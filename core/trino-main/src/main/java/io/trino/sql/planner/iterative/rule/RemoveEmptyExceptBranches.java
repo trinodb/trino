@@ -13,25 +13,11 @@
  */
 package io.trino.sql.planner.iterative.rule;
 
-import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableListMultimap;
-import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ListMultimap;
 import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
-import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
-import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.ExceptNode;
-import io.trino.sql.planner.plan.PlanNode;
-import io.trino.sql.planner.plan.ProjectNode;
-import io.trino.sql.planner.plan.ValuesNode;
 
-import java.util.List;
-
-import static io.trino.sql.planner.optimizations.QueryCardinalityUtil.isEmpty;
-import static io.trino.sql.planner.plan.AggregationNode.singleAggregation;
-import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.Patterns.except;
 
 /**
@@ -59,60 +45,6 @@ public class RemoveEmptyExceptBranches
     @Override
     public Result apply(ExceptNode node, Captures captures, Context context)
     {
-        if (isEmpty(node.getSources().get(0), context.getLookup())) {
-            return Result.ofPlanNode(new ValuesNode(node.getId(), node.getOutputSymbols()));
-        }
-
-        boolean hasEmptyBranches = false;
-        ImmutableList.Builder<PlanNode> newSourcesBuilder = ImmutableList.builder();
-        ImmutableListMultimap.Builder<Symbol, Symbol> outputsToInputsBuilder = ImmutableListMultimap.builder();
-        for (int i = 0; i < node.getSources().size(); i++) {
-            PlanNode source = node.getSources().get(i);
-            // first source is the set we're excluding rows from, so treat it separately
-            if (i == 0 || !isEmpty(source, context.getLookup())) {
-                newSourcesBuilder.add(source);
-
-                for (Symbol column : node.getOutputSymbols()) {
-                    outputsToInputsBuilder.put(column, node.getSymbolMapping().get(column).get(i));
-                }
-            }
-            else {
-                hasEmptyBranches = true;
-            }
-        }
-
-        if (!hasEmptyBranches) {
-            return Result.empty();
-        }
-
-        List<PlanNode> newSources = newSourcesBuilder.build();
-        ListMultimap<Symbol, Symbol> outputsToInputs = outputsToInputsBuilder.build();
-
-        if (newSources.size() == 1) {
-            Assignments.Builder assignments = Assignments.builder();
-
-            outputsToInputs.entries()
-                    .forEach(entry -> assignments.put(entry.getKey(), entry.getValue().toSymbolReference()));
-
-            if (node.isDistinct()) {
-                return Result.ofPlanNode(
-                        singleAggregation(
-                                node.getId(),
-                                new ProjectNode(
-                                        context.getIdAllocator().getNextId(),
-                                        newSources.get(0),
-                                        assignments.build()),
-                                ImmutableMap.of(),
-                                singleGroupingSet(node.getOutputSymbols())));
-            }
-
-            return Result.ofPlanNode(
-                    new ProjectNode(
-                            node.getId(),
-                            newSources.get(0),
-                            assignments.build()));
-        }
-
-        return Result.ofPlanNode(new ExceptNode(node.getId(), newSources, outputsToInputs, node.getOutputSymbols(), node.isDistinct()));
+        return RemoveEmptyBranches.apply(node, context);
     }
 }
