@@ -43,6 +43,9 @@ import static java.util.Objects.requireNonNull;
 /**
  * Splits a predicate over the output of a plan node into the predicates that the sources of the node can apply, and the
  * rest, which has to stay above it. This only decides where a predicate can go. Moving it is up to the caller.
+ * <p>
+ * These splits also move conjuncts that can fail, while {@link JoinPredicateSplitter#splitInnerJoin} holds them back if the
+ * join can drop rows.
  */
 public final class PredicateSplitter
 {

@@ -18,10 +18,8 @@ import com.google.common.collect.HashBiMap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Sets;
 import com.google.common.collect.Streams;
 import io.trino.Session;
-import io.trino.SystemSessionProperties;
 import io.trino.metadata.FunctionPreimages;
 import io.trino.metadata.Metadata;
 import io.trino.spi.type.Type;
@@ -35,7 +33,6 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.ComparisonPreimages;
 import io.trino.sql.planner.EffectivePredicateExtractor;
-import io.trino.sql.planner.EqualityInference;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
@@ -62,6 +59,8 @@ import io.trino.sql.planner.plan.TopNRankingNode;
 import io.trino.sql.planner.plan.UnionNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.WindowNode;
+import io.trino.sql.planner.rewrite.JoinPredicateSplitter;
+import io.trino.sql.planner.rewrite.JoinPredicateSplitter.JoinPredicates;
 import io.trino.sql.planner.rewrite.PredicateSplitter;
 import io.trino.sql.planner.rewrite.PredicateSplitter.SplitPredicate;
 
@@ -71,7 +70,6 @@ import java.util.EnumSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
@@ -98,14 +96,10 @@ import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
-import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
-import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
-import static io.trino.sql.ir.IrUtils.filterDeterministicConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
-import static io.trino.sql.planner.EqualityInference.isInferenceCandidate;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.sql.planner.iterative.rule.CanonicalizeExpressionRewriter.canonicalizeExpression;
@@ -115,6 +109,7 @@ import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
 import static io.trino.sql.planner.plan.JoinType.RIGHT;
+import static io.trino.sql.planner.rewrite.JoinPredicateSplitter.comparesJoinSides;
 import static java.util.Objects.requireNonNull;
 
 public class PredicatePushDown
@@ -184,8 +179,8 @@ public class PredicatePushDown
         private final Session session;
         private final boolean dynamicFiltering;
         private final Function<PlanNode, Expression> effectivePredicate;
-        private final boolean allowUnsafePushdown;
         private final PredicateSplitter splitter;
+        private final JoinPredicateSplitter joinSplitter;
 
         private Rewriter(
                 SymbolAllocator symbolAllocator,
@@ -211,8 +206,8 @@ public class PredicatePushDown
                     useTableProperties && isPredicatePushdownUseTableProperties(session))
                     .memoizing(session, symbolAllocator);
             optimizer = plannerContext.getExpressionOptimizer();
-            this.allowUnsafePushdown = SystemSessionProperties.isUnsafePushdownAllowed(session);
             this.splitter = new PredicateSplitter(plannerContext, session);
+            this.joinSplitter = new JoinPredicateSplitter(plannerContext, session);
         }
 
         @Override
@@ -443,63 +438,17 @@ public class PredicatePushDown
 
             Expression leftEffectivePredicate = effectivePredicate.apply(node.getLeft());
             Expression rightEffectivePredicate = effectivePredicate.apply(node.getRight());
-            Expression joinPredicate = extractJoinPredicate(node);
+            Expression joinPredicate = joinSplitter.extractJoinPredicate(node);
+            List<Symbol> leftSymbols = node.getLeft().getOutputSymbols();
+            List<Symbol> rightSymbols = node.getRight().getOutputSymbols();
 
-            Expression leftPredicate;
-            Expression rightPredicate;
-            Expression postJoinPredicate;
-            Expression newJoinPredicate;
-
-            switch (node.getType()) {
-                case INNER -> {
-                    InnerJoinPushDownResult innerJoinPushDownResult = processInnerJoin(
-                            inheritedPredicate,
-                            leftEffectivePredicate,
-                            rightEffectivePredicate,
-                            joinPredicate,
-                            node.getLeft().getOutputSymbols(),
-                            node.getRight().getOutputSymbols());
-                    leftPredicate = innerJoinPushDownResult.leftPredicate();
-                    rightPredicate = innerJoinPushDownResult.rightPredicate();
-                    postJoinPredicate = innerJoinPushDownResult.postJoinPredicate();
-                    newJoinPredicate = innerJoinPushDownResult.joinPredicate();
-                }
-                case LEFT -> {
-                    OuterJoinPushDownResult leftOuterJoinPushDownResult = processLimitedOuterJoin(
-                            inheritedPredicate,
-                            leftEffectivePredicate,
-                            rightEffectivePredicate,
-                            joinPredicate,
-                            node.getLeft().getOutputSymbols(),
-                            node.getRight().getOutputSymbols());
-                    leftPredicate = leftOuterJoinPushDownResult.outerJoinPredicate();
-                    rightPredicate = leftOuterJoinPushDownResult.innerJoinPredicate();
-                    postJoinPredicate = leftOuterJoinPushDownResult.postJoinPredicate();
-                    newJoinPredicate = leftOuterJoinPushDownResult.joinPredicate();
-                }
-                case RIGHT -> {
-                    OuterJoinPushDownResult rightOuterJoinPushDownResult = processLimitedOuterJoin(
-                            inheritedPredicate,
-                            rightEffectivePredicate,
-                            leftEffectivePredicate,
-                            joinPredicate,
-                            node.getRight().getOutputSymbols(),
-                            node.getLeft().getOutputSymbols());
-                    leftPredicate = rightOuterJoinPushDownResult.innerJoinPredicate();
-                    rightPredicate = rightOuterJoinPushDownResult.outerJoinPredicate();
-                    postJoinPredicate = rightOuterJoinPushDownResult.postJoinPredicate();
-                    newJoinPredicate = rightOuterJoinPushDownResult.joinPredicate();
-                }
-                case FULL -> {
-                    leftPredicate = TRUE;
-                    rightPredicate = TRUE;
-                    postJoinPredicate = inheritedPredicate;
-                    newJoinPredicate = joinPredicate;
-                }
-                default -> throw new UnsupportedOperationException("Unsupported join type: " + node.getType());
-            }
-
-            newJoinPredicate = simplifyExpression(newJoinPredicate);
+            JoinPredicates predicates = switch (node.getType()) {
+                case INNER -> joinSplitter.splitInnerJoin(inheritedPredicate, leftEffectivePredicate, rightEffectivePredicate, joinPredicate, leftSymbols, rightSymbols);
+                case LEFT -> joinSplitter.splitOuterJoin(inheritedPredicate, leftEffectivePredicate, rightEffectivePredicate, joinPredicate, leftSymbols, rightSymbols);
+                case RIGHT -> joinSplitter.splitOuterJoin(inheritedPredicate, rightEffectivePredicate, leftEffectivePredicate, joinPredicate, rightSymbols, leftSymbols).swapSides();
+                case FULL -> new JoinPredicates(TRUE, TRUE, joinPredicate, inheritedPredicate);
+            };
+            Expression postJoinPredicate = predicates.postJoin();
 
             // Create identity projections for all existing symbols
             Assignments.Builder leftProjections = Assignments.builder();
@@ -515,7 +464,7 @@ public class PredicatePushDown
             // Create new projections for the new join clauses
             List<JoinNode.EquiJoinClause> equiJoinClauses = new ArrayList<>();
             ImmutableList.Builder<Expression> joinFilterBuilder = ImmutableList.builder();
-            for (Expression conjunct : extractConjuncts(newJoinPredicate)) {
+            for (Expression conjunct : extractConjuncts(simplifyExpression(predicates.join()))) {
                 if (joinEqualityExpression(conjunct, node.getLeft().getOutputSymbols(), node.getRight().getOutputSymbols())) {
                     Comparison equality = matchComparison(conjunct);
 
@@ -543,18 +492,18 @@ public class PredicatePushDown
             List<Expression> joinFilter = joinFilterBuilder.build();
             DynamicFiltersResult dynamicFiltersResult = createDynamicFilters(node, equiJoinClauses, joinFilter, session, idAllocator);
             Map<DynamicFilterId, Symbol> dynamicFilters = dynamicFiltersResult.dynamicFilters();
-            leftPredicate = combineConjuncts(leftPredicate, combineConjuncts(dynamicFiltersResult.predicates()));
+            Expression leftPredicate = combineConjuncts(predicates.left(), combineConjuncts(dynamicFiltersResult.predicates()));
 
             PlanNode leftSource;
             PlanNode rightSource;
             boolean equiJoinClausesUnmodified = ImmutableSet.copyOf(equiJoinClauses).equals(ImmutableSet.copyOf(node.getCriteria()));
             if (!equiJoinClausesUnmodified) {
                 leftSource = context.rewrite(new ProjectNode(idAllocator.getNextId(), node.getLeft(), leftProjections.build()), leftPredicate);
-                rightSource = context.rewrite(new ProjectNode(idAllocator.getNextId(), node.getRight(), rightProjections.build()), rightPredicate);
+                rightSource = context.rewrite(new ProjectNode(idAllocator.getNextId(), node.getRight(), rightProjections.build()), predicates.right());
             }
             else {
                 leftSource = context.rewrite(node.getLeft(), leftPredicate);
-                rightSource = context.rewrite(node.getRight(), rightPredicate);
+                rightSource = context.rewrite(node.getRight(), predicates.right());
             }
 
             Optional<Expression> newJoinFilter = Optional.of(combineConjuncts(joinFilter));
@@ -713,47 +662,19 @@ public class PredicatePushDown
             Expression leftEffectivePredicate = effectivePredicate.apply(node.getLeft());
             Expression rightEffectivePredicate = effectivePredicate.apply(node.getRight());
             Expression joinPredicate = node.getFilter();
+            List<Symbol> leftSymbols = node.getLeft().getOutputSymbols();
+            List<Symbol> rightSymbols = node.getRight().getOutputSymbols();
 
-            Expression leftPredicate;
-            Expression rightPredicate;
-            Expression postJoinPredicate;
-            Expression newJoinPredicate;
+            JoinPredicates predicates = switch (node.getType()) {
+                case INNER -> joinSplitter.splitInnerJoin(inheritedPredicate, leftEffectivePredicate, rightEffectivePredicate, joinPredicate, leftSymbols, rightSymbols);
+                case LEFT -> joinSplitter.splitOuterJoin(inheritedPredicate, leftEffectivePredicate, rightEffectivePredicate, joinPredicate, leftSymbols, rightSymbols);
+            };
 
-            switch (node.getType()) {
-                case INNER -> {
-                    InnerJoinPushDownResult innerJoinPushDownResult = processInnerJoin(
-                            inheritedPredicate,
-                            leftEffectivePredicate,
-                            rightEffectivePredicate,
-                            joinPredicate,
-                            node.getLeft().getOutputSymbols(),
-                            node.getRight().getOutputSymbols());
-                    leftPredicate = innerJoinPushDownResult.leftPredicate();
-                    rightPredicate = innerJoinPushDownResult.rightPredicate();
-                    postJoinPredicate = innerJoinPushDownResult.postJoinPredicate();
-                    newJoinPredicate = innerJoinPushDownResult.joinPredicate();
-                }
-                case LEFT -> {
-                    OuterJoinPushDownResult leftOuterJoinPushDownResult = processLimitedOuterJoin(
-                            inheritedPredicate,
-                            leftEffectivePredicate,
-                            rightEffectivePredicate,
-                            joinPredicate,
-                            node.getLeft().getOutputSymbols(),
-                            node.getRight().getOutputSymbols());
-                    leftPredicate = leftOuterJoinPushDownResult.outerJoinPredicate();
-                    rightPredicate = leftOuterJoinPushDownResult.innerJoinPredicate();
-                    postJoinPredicate = leftOuterJoinPushDownResult.postJoinPredicate();
-                    newJoinPredicate = leftOuterJoinPushDownResult.joinPredicate();
-                }
-                default -> throw new IllegalArgumentException("Unsupported spatial join type: " + node.getType());
-            }
-
-            newJoinPredicate = simplifyExpression(newJoinPredicate);
+            Expression newJoinPredicate = simplifyExpression(predicates.join());
             verify(!newJoinPredicate.equals(Booleans.FALSE), "Spatial join predicate is missing");
 
-            PlanNode leftSource = context.rewrite(node.getLeft(), leftPredicate);
-            PlanNode rightSource = context.rewrite(node.getRight(), rightPredicate);
+            PlanNode leftSource = context.rewrite(node.getLeft(), predicates.left());
+            PlanNode rightSource = context.rewrite(node.getRight(), predicates.right());
 
             PlanNode output = node;
             if (leftSource != node.getLeft() ||
@@ -785,8 +706,8 @@ public class PredicatePushDown
                         node.getKdbTree());
             }
 
-            if (!postJoinPredicate.equals(TRUE)) {
-                output = new FilterNode(idAllocator.getNextId(), output, postJoinPredicate);
+            if (!predicates.postJoin().equals(TRUE)) {
+                output = new FilterNode(idAllocator.getNextId(), output, predicates.postJoin());
             }
 
             return output;
@@ -799,281 +720,6 @@ public class PredicatePushDown
             }
 
             return symbolAllocator.newSymbol(expression);
-        }
-
-        private OuterJoinPushDownResult processLimitedOuterJoin(
-                Expression inheritedPredicate,
-                Expression outerEffectivePredicate,
-                Expression innerEffectivePredicate,
-                Expression joinPredicate,
-                Collection<Symbol> outerSymbols,
-                Collection<Symbol> innerSymbols)
-        {
-            checkArgument(outerSymbols.containsAll(extractUnique(outerEffectivePredicate)), "outerEffectivePredicate must only contain symbols from outerSymbols");
-            checkArgument(innerSymbols.containsAll(extractUnique(innerEffectivePredicate)), "innerEffectivePredicate must only contain symbols from innerSymbols");
-
-            ImmutableList.Builder<Expression> outerPushdownConjuncts = ImmutableList.builder();
-            ImmutableList.Builder<Expression> innerPushdownConjuncts = ImmutableList.builder();
-            ImmutableList.Builder<Expression> postJoinConjuncts = ImmutableList.builder();
-            ImmutableList.Builder<Expression> joinConjuncts = ImmutableList.builder();
-
-            // Strip out non-deterministic conjuncts
-            extractConjuncts(inheritedPredicate).stream()
-                    .filter(expression -> !isDeterministic(expression))
-                    .forEach(postJoinConjuncts::add);
-            inheritedPredicate = filterDeterministicConjuncts(inheritedPredicate);
-
-            outerEffectivePredicate = filterDeterministicConjuncts(outerEffectivePredicate);
-            innerEffectivePredicate = filterDeterministicConjuncts(innerEffectivePredicate);
-            extractConjuncts(joinPredicate).stream()
-                    .filter(expression -> !isDeterministic(expression))
-                    .forEach(joinConjuncts::add);
-            joinPredicate = filterDeterministicConjuncts(joinPredicate);
-
-            // Generate equality inferences
-            EqualityInference inheritedInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), inheritedPredicate);
-            EqualityInference outerInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), inheritedPredicate, outerEffectivePredicate);
-
-            Set<Symbol> innerScope = ImmutableSet.copyOf(innerSymbols);
-            Set<Symbol> outerScope = ImmutableSet.copyOf(outerSymbols);
-
-            EqualityInference.EqualityPartition equalityPartition = inheritedInference.generateEqualitiesPartitionedBy(outerScope);
-            Expression outerOnlyInheritedEqualities = combineConjuncts(equalityPartition.scopeEqualities());
-            EqualityInference potentialNullSymbolInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), outerOnlyInheritedEqualities, outerEffectivePredicate, innerEffectivePredicate, joinPredicate);
-
-            // Push outer and join equalities into the inner side. For example:
-            // SELECT * FROM nation LEFT OUTER JOIN region ON nation.regionkey = region.regionkey and nation.name = region.name WHERE nation.name = 'blah'
-
-            EqualityInference potentialNullSymbolInferenceWithoutInnerInferred = new EqualityInference(plannerContext, getCharVarcharCoercion(session), outerOnlyInheritedEqualities, outerEffectivePredicate, joinPredicate);
-            innerPushdownConjuncts.addAll(potentialNullSymbolInferenceWithoutInnerInferred.generateScopeEqualities(innerScope));
-
-            // TODO: we can further improve simplifying the equalities by considering other relationships from the outer side
-            EqualityInference.EqualityPartition joinEqualityPartition = new EqualityInference(plannerContext, getCharVarcharCoercion(session), joinPredicate).generateEqualitiesPartitionedBy(innerScope);
-            innerPushdownConjuncts.addAll(joinEqualityPartition.scopeEqualities());
-            joinConjuncts.addAll(joinEqualityPartition.scopeComplementEqualities())
-                    .addAll(joinEqualityPartition.scopeStraddlingEqualities());
-
-            // Add the equalities from the inferences back in
-            outerPushdownConjuncts.addAll(equalityPartition.scopeEqualities());
-            postJoinConjuncts.addAll(equalityPartition.scopeComplementEqualities());
-            postJoinConjuncts.addAll(equalityPartition.scopeStraddlingEqualities());
-
-            // See if we can push inherited predicates down
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), inheritedPredicate).forEach(conjunct -> {
-                Expression outerRewritten = outerInference.rewrite(conjunct, outerScope);
-                if (outerRewritten != null) {
-                    outerPushdownConjuncts.add(outerRewritten);
-
-                    // A conjunct can only be pushed down into an inner side if it can be rewritten in terms of the outer side
-                    Expression innerRewritten = potentialNullSymbolInference.rewrite(outerRewritten, innerScope);
-                    if (innerRewritten != null) {
-                        innerPushdownConjuncts.add(innerRewritten);
-                    }
-                }
-                else {
-                    postJoinConjuncts.add(conjunct);
-                }
-            });
-
-            // See if we can push down any outer effective predicates to the inner side
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), outerEffectivePredicate)
-                    .map(conjunct -> potentialNullSymbolInference.rewrite(conjunct, innerScope))
-                    .filter(Objects::nonNull)
-                    .forEach(innerPushdownConjuncts::add);
-
-            // See if we can push down join predicates to the inner side
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), joinPredicate).forEach(conjunct -> {
-                Expression innerRewritten = potentialNullSymbolInference.rewrite(conjunct, innerScope);
-                if (innerRewritten != null) {
-                    innerPushdownConjuncts.add(innerRewritten);
-                }
-                else {
-                    joinConjuncts.add(conjunct);
-                }
-            });
-
-            return new OuterJoinPushDownResult(
-                    combineConjuncts(outerPushdownConjuncts.build()),
-                    combineConjuncts(innerPushdownConjuncts.build()),
-                    combineConjuncts(joinConjuncts.build()),
-                    combineConjuncts(postJoinConjuncts.build()));
-        }
-
-        private record OuterJoinPushDownResult(Expression outerJoinPredicate, Expression innerJoinPredicate, Expression joinPredicate, Expression postJoinPredicate)
-        {
-            private OuterJoinPushDownResult
-            {
-                requireNonNull(outerJoinPredicate, "outerJoinPredicate is null");
-                requireNonNull(innerJoinPredicate, "innerJoinPredicate is null");
-                requireNonNull(joinPredicate, "joinPredicate is null");
-                requireNonNull(postJoinPredicate, "postJoinPredicate is null");
-            }
-        }
-
-        private InnerJoinPushDownResult processInnerJoin(
-                Expression inheritedPredicate,
-                Expression leftEffectivePredicate,
-                Expression rightEffectivePredicate,
-                Expression joinPredicate,
-                Collection<Symbol> leftSymbols,
-                Collection<Symbol> rightSymbols)
-        {
-            checkArgument(leftSymbols.containsAll(extractUnique(leftEffectivePredicate)), "leftEffectivePredicate must only contain symbols from leftSymbols");
-            checkArgument(rightSymbols.containsAll(extractUnique(rightEffectivePredicate)), "rightEffectivePredicate must only contain symbols from rightSymbols");
-
-            List<Expression> nonDeterministic = new ArrayList<>();
-            List<Expression> candidates = new ArrayList<>();
-            List<Expression> residuals = new ArrayList<>();
-            List<Expression> mayFail = new ArrayList<>();
-            for (Expression predicate : List.of(joinPredicate, inheritedPredicate)) {
-                List<Expression> conjuncts = extractConjuncts(predicate);
-
-                for (Expression conjunct : conjuncts) {
-                    if (!isDeterministic(conjunct)) {
-                        nonDeterministic.add(conjunct);
-                    }
-                    // Unsafe pushdown keeps may-fail conjuncts in their original position
-                    else if (!allowUnsafePushdown && mayFail(plannerContext, getCharVarcharCoercion(session), conjunct)) {
-                        mayFail.add(conjunct);
-                    }
-                    else if (isInferenceCandidate(plannerContext, getCharVarcharCoercion(session), conjunct)) {
-                        candidates.add(conjunct);
-                    }
-                    else {
-                        residuals.add(conjunct);
-                    }
-                }
-            }
-
-            List<Expression> leftConjuncts = extractConjuncts(leftEffectivePredicate).stream()
-                    .filter(expression -> !mayFail(plannerContext, getCharVarcharCoercion(session), expression) && isDeterministic(expression))
-                    .toList();
-
-            List<Expression> leftCandidates = leftConjuncts.stream()
-                    .filter(conjunct -> isInferenceCandidate(plannerContext, getCharVarcharCoercion(session), conjunct))
-                    .toList();
-
-            List<Expression> leftResiduals = leftConjuncts.stream()
-                    .filter(conjunct -> !isInferenceCandidate(plannerContext, getCharVarcharCoercion(session), conjunct))
-                    .toList();
-
-            List<Expression> rightConjuncts = extractConjuncts(rightEffectivePredicate).stream()
-                    .filter(expression -> !mayFail(plannerContext, getCharVarcharCoercion(session), expression) && isDeterministic(expression))
-                    .toList();
-
-            List<Expression> rightCandidates = rightConjuncts.stream()
-                    .filter(conjunct -> isInferenceCandidate(plannerContext, getCharVarcharCoercion(session), conjunct))
-                    .toList();
-
-            List<Expression> rightResiduals = rightConjuncts.stream()
-                    .filter(conjunct -> !isInferenceCandidate(plannerContext, getCharVarcharCoercion(session), conjunct))
-                    .toList();
-
-            Set<Symbol> leftScope = ImmutableSet.copyOf(leftSymbols);
-            Set<Symbol> rightScope = ImmutableSet.copyOf(rightSymbols);
-
-            EqualityInference allInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session),
-                    ImmutableList.<Expression>builder()
-                            .addAll(candidates)
-                            .addAll(leftCandidates)
-                            .addAll(rightCandidates)
-                            .build());
-            EqualityInference inferenceWithoutLeft = new EqualityInference(plannerContext, getCharVarcharCoercion(session),
-                    ImmutableList.<Expression>builder()
-                            .addAll(candidates)
-                            .addAll(rightCandidates)
-                            .build());
-            EqualityInference inferenceWithoutRight = new EqualityInference(plannerContext, getCharVarcharCoercion(session),
-                    ImmutableList.<Expression>builder()
-                            .addAll(candidates)
-                            .addAll(leftCandidates)
-                            .build());
-
-            ImmutableList.Builder<Expression> leftPushDownConjuncts = ImmutableList.<Expression>builder()
-                    .addAll(inferenceWithoutLeft.generateScopeEqualities(leftScope))
-                    .addAll(rightResiduals.stream()
-                            .map(conjunct -> allInference.rewrite(conjunct, leftScope))
-                            .filter(Objects::nonNull)
-                            .toList());
-
-            ImmutableList.Builder<Expression> rightPushDownConjuncts = ImmutableList.<Expression>builder()
-                    .addAll(inferenceWithoutRight.generateScopeEqualities(rightScope))
-                    .addAll(leftResiduals.stream()
-                            .map(conjunct -> allInference.rewrite(conjunct, rightScope))
-                            .filter(Objects::nonNull)
-                            .toList());
-
-            ImmutableList.Builder<Expression> joinConjuncts = ImmutableList.<Expression>builder()
-                    .addAll(allInference.generateEqualitiesPartitionedBy(leftScope).scopeStraddlingEqualities())
-                    .addAll(nonDeterministic);
-
-            residuals.forEach(conjunct -> {
-                Expression leftRewrittenConjunct = allInference.rewrite(conjunct, leftScope);
-                if (leftRewrittenConjunct != null) {
-                    leftPushDownConjuncts.add(leftRewrittenConjunct);
-                }
-
-                Expression rightRewrittenConjunct = allInference.rewrite(conjunct, rightScope);
-                if (rightRewrittenConjunct != null) {
-                    rightPushDownConjuncts.add(rightRewrittenConjunct);
-                }
-
-                // Drop predicate after join only if unable to push down to either side
-                if (leftRewrittenConjunct == null && rightRewrittenConjunct == null) {
-                    joinConjuncts.add(allInference.rewrite(conjunct, Sets.union(leftScope, rightScope)));
-                }
-            });
-
-            boolean doNotPush = !combineConjuncts(joinConjuncts.build()).equals(TRUE);
-            // attempt to push down the predicates that may fail
-            for (Expression conjunct : mayFail) {
-                if (doNotPush) {
-                    joinConjuncts.add(allInference.rewrite(conjunct, Sets.union(leftScope, rightScope)));
-                }
-                else {
-                    Expression leftRewrittenConjunct = allInference.rewrite(conjunct, leftScope);
-                    if (leftRewrittenConjunct != null) {
-                        leftPushDownConjuncts.add(leftRewrittenConjunct);
-                    }
-
-                    Expression rightRewrittenConjunct = allInference.rewrite(conjunct, rightScope);
-                    if (rightRewrittenConjunct != null) {
-                        rightPushDownConjuncts.add(rightRewrittenConjunct);
-                    }
-
-                    if (leftRewrittenConjunct == null && rightRewrittenConjunct == null) {
-                        joinConjuncts.add(allInference.rewrite(conjunct, Sets.union(leftScope, rightScope)));
-                        doNotPush = true; // we can't push any of the remaining conjuncts
-                    }
-                }
-            }
-
-            return new InnerJoinPushDownResult(
-                    combineConjuncts(leftPushDownConjuncts.build()),
-                    combineConjuncts(rightPushDownConjuncts.build()),
-                    combineConjuncts(joinConjuncts.build()),
-                    TRUE);
-        }
-
-        private record InnerJoinPushDownResult(Expression leftPredicate, Expression rightPredicate, Expression joinPredicate, Expression postJoinPredicate)
-        {
-            private InnerJoinPushDownResult
-            {
-                requireNonNull(leftPredicate, "leftPredicate is null");
-                requireNonNull(rightPredicate, "rightPredicate is null");
-                requireNonNull(joinPredicate, "joinPredicate is null");
-                requireNonNull(postJoinPredicate, "postJoinPredicate is null");
-            }
-        }
-
-        private Expression extractJoinPredicate(JoinNode joinNode)
-        {
-            ImmutableList.Builder<Expression> builder = ImmutableList.builder();
-            for (JoinNode.EquiJoinClause equiJoinClause : joinNode.getCriteria()) {
-                builder.add(equiJoinClause.toExpression(plannerContext.getMetadata(), getCharVarcharCoercion(session)));
-            }
-            joinNode.getFilter().ifPresent(builder::add);
-            return combineConjuncts(builder.build());
         }
 
         private JoinNode tryNormalizeToOuterToInnerJoin(JoinNode node, Expression inheritedPredicate)
@@ -1182,16 +828,10 @@ public class PredicatePushDown
         private boolean joinEqualityExpression(Expression expression, Collection<Symbol> leftSymbols, Collection<Symbol> rightSymbols)
         {
             // At this point in time, our join predicates need to be deterministic
-            if (matchComparison(expression) instanceof Comparison comparison && comparison.operator() == EQUAL && isDeterministic(expression)) {
-                Set<Symbol> symbols1 = extractUnique(comparison.left());
-                Set<Symbol> symbols2 = extractUnique(comparison.right());
-                if (symbols1.isEmpty() || symbols2.isEmpty()) {
-                    return false;
-                }
-                return (leftSymbols.containsAll(symbols1) && rightSymbols.containsAll(symbols2)) ||
-                        (rightSymbols.containsAll(symbols1) && leftSymbols.containsAll(symbols2));
-            }
-            return false;
+            return matchComparison(expression) instanceof Comparison comparison
+                    && comparison.operator() == EQUAL
+                    && isDeterministic(expression)
+                    && comparesJoinSides(comparison, leftSymbols, rightSymbols);
         }
 
         private boolean joinDynamicFilteringExpression(Expression expression, Collection<Symbol> leftSymbols, Collection<Symbol> rightSymbols)
@@ -1204,15 +844,7 @@ public class PredicatePushDown
             Expression left = decoded.left();
             Expression right = decoded.right();
 
-            Set<Symbol> symbols1 = extractUnique(left);
-            Set<Symbol> symbols2 = extractUnique(right);
-
-            if (symbols1.isEmpty() || symbols2.isEmpty()) {
-                return false;
-            }
-
-            if (!(leftSymbols.containsAll(symbols1) && rightSymbols.containsAll(symbols2)) &&
-                    !(rightSymbols.containsAll(symbols1) && leftSymbols.containsAll(symbols2))) {
+            if (!comparesJoinSides(decoded, leftSymbols, rightSymbols)) {
                 return false;
             }
 
@@ -1274,76 +906,19 @@ public class PredicatePushDown
 
         private PlanNode visitFilteringSemiJoin(SemiJoinNode node, RewriteContext<Expression> context)
         {
-            Expression inheritedPredicate = context.get();
-            Expression deterministicInheritedPredicate = filterDeterministicConjuncts(inheritedPredicate);
-            Expression sourceEffectivePredicate = filterDeterministicConjuncts(effectivePredicate.apply(node.getSource()));
-            Expression filteringSourceEffectivePredicate = filterDeterministicConjuncts(effectivePredicate.apply(node.getFilteringSource()));
-            Expression joinExpression = comparison(
-                    metadata,
-                    getCharVarcharCoercion(session),
-                    EQUAL,
-                    node.getSourceJoinSymbol().toSymbolReference(),
-                    node.getFilteringSourceJoinSymbol().toSymbolReference());
-
-            List<Symbol> sourceSymbols = node.getSource().getOutputSymbols();
-            List<Symbol> filteringSourceSymbols = node.getFilteringSource().getOutputSymbols();
-
-            List<Expression> sourceConjuncts = new ArrayList<>();
-            List<Expression> filteringSourceConjuncts = new ArrayList<>();
-            List<Expression> postJoinConjuncts = new ArrayList<>();
-
-            // Generate equality inferences
-            EqualityInference allInference = new EqualityInference(plannerContext, getCharVarcharCoercion(session), deterministicInheritedPredicate, sourceEffectivePredicate, filteringSourceEffectivePredicate, joinExpression);
-            EqualityInference allInferenceWithoutSourceInferred = new EqualityInference(plannerContext, getCharVarcharCoercion(session), deterministicInheritedPredicate, filteringSourceEffectivePredicate, joinExpression);
-            EqualityInference allInferenceWithoutFilteringSourceInferred = new EqualityInference(plannerContext, getCharVarcharCoercion(session), deterministicInheritedPredicate, sourceEffectivePredicate, joinExpression);
-
-            // Push inheritedPredicates down to the source if they don't involve the semi join output
-            Set<Symbol> sourceScope = ImmutableSet.copyOf(sourceSymbols);
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), inheritedPredicate).forEach(conjunct -> {
-                Expression rewrittenConjunct = allInference.rewrite(conjunct, sourceScope);
-                // Since each source row is reflected exactly once in the output, ok to push non-deterministic predicates down
-                if (rewrittenConjunct != null) {
-                    sourceConjuncts.add(rewrittenConjunct);
-                }
-                else {
-                    postJoinConjuncts.add(conjunct);
-                }
-            });
-
-            // Push inheritedPredicates down to the filtering source if possible
-            Set<Symbol> filterScope = ImmutableSet.copyOf(filteringSourceSymbols);
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), deterministicInheritedPredicate).forEach(conjunct -> {
-                Expression rewrittenConjunct = allInference.rewrite(conjunct, filterScope);
-                // We cannot push non-deterministic predicates to filtering side. Each filtering side row have to be
-                // logically reevaluated for each source row.
-                if (rewrittenConjunct != null) {
-                    filteringSourceConjuncts.add(rewrittenConjunct);
-                }
-            });
-
-            // move effective predicate conjuncts source <-> filter
-            // See if we can push the filtering source effective predicate to the source side
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), filteringSourceEffectivePredicate)
-                    .map(conjunct -> allInference.rewrite(conjunct, sourceScope))
-                    .filter(Objects::nonNull)
-                    .forEach(sourceConjuncts::add);
-
-            // See if we can push the source effective predicate to the filtering source side
-            EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), sourceEffectivePredicate)
-                    .map(conjunct -> allInference.rewrite(conjunct, filterScope))
-                    .filter(Objects::nonNull)
-                    .forEach(filteringSourceConjuncts::add);
-
-            // Add equalities from the inference back in
-            sourceConjuncts.addAll(allInferenceWithoutSourceInferred.generateScopeEqualities(sourceScope));
-            filteringSourceConjuncts.addAll(allInferenceWithoutFilteringSourceInferred.generateScopeEqualities(filterScope));
+            JoinPredicates predicates = joinSplitter.splitFilteringSemiJoin(
+                    node,
+                    context.get(),
+                    effectivePredicate.apply(node.getSource()),
+                    effectivePredicate.apply(node.getFilteringSource()));
+            Expression sourcePredicate = predicates.left();
 
             // Add dynamic filtering predicate
             Optional<DynamicFilterId> dynamicFilterId = node.getDynamicFilterId();
             if (dynamicFilterId.isEmpty() && isEnableDynamicFiltering(session) && dynamicFiltering) {
                 dynamicFilterId = Optional.of(new DynamicFilterId("df_" + idAllocator.getNextId().toString()));
                 Symbol sourceSymbol = node.getSourceJoinSymbol();
-                sourceConjuncts.add(createDynamicFilterExpression(
+                sourcePredicate = combineConjuncts(sourcePredicate, createDynamicFilterExpression(
                         metadata,
                         getCharVarcharCoercion(session),
                         dynamicFilterId.get(),
@@ -1352,8 +927,8 @@ public class PredicatePushDown
                         EQUAL));
             }
 
-            PlanNode rewrittenSource = context.rewrite(node.getSource(), combineConjuncts(sourceConjuncts));
-            PlanNode rewrittenFilteringSource = context.rewrite(node.getFilteringSource(), combineConjuncts(filteringSourceConjuncts));
+            PlanNode rewrittenSource = context.rewrite(node.getSource(), sourcePredicate);
+            PlanNode rewrittenFilteringSource = context.rewrite(node.getFilteringSource(), predicates.right());
 
             PlanNode output = node;
             if (rewrittenSource != node.getSource() || rewrittenFilteringSource != node.getFilteringSource() || !dynamicFilterId.equals(node.getDynamicFilterId())) {
@@ -1367,8 +942,8 @@ public class PredicatePushDown
                         node.getDistributionType(),
                         dynamicFilterId);
             }
-            if (!postJoinConjuncts.isEmpty()) {
-                output = new FilterNode(idAllocator.getNextId(), output, combineConjuncts(postJoinConjuncts));
+            if (!predicates.postJoin().equals(TRUE)) {
+                output = new FilterNode(idAllocator.getNextId(), output, predicates.postJoin());
             }
             return output;
         }
