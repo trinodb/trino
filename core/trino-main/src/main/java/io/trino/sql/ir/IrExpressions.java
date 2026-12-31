@@ -14,6 +14,7 @@
 package io.trino.sql.ir;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slice;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.function.CatalogSchemaFunctionName;
@@ -30,6 +31,7 @@ import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
+import io.trino.spi.type.VarcharType;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
@@ -568,6 +570,9 @@ public final class IrExpressions
         if (isRoundNumberToNonNegativeScale(function, arguments)) {
             return false;
         }
+        if (isReplace(function) && !canReplaceGrowValue(arguments.get(1), arguments.get(2))) {
+            return false;
+        }
         return true;
     }
 
@@ -578,6 +583,37 @@ public final class IrExpressions
                 function.signature().getArgumentTypes().equals(ImmutableList.of(NUMBER, INTEGER)) &&
                 arguments.get(1) instanceof Constant decimals &&
                 (decimals.value() == null || (long) decimals.value() >= 0);
+    }
+
+    private static boolean isReplace(ResolvedFunction function)
+    {
+        // Plugins can add overloads for other argument types
+        return function.name().equals(builtinFunctionName("replace")) &&
+                function.signature().getArity() == 3 &&
+                function.signature().getArgumentTypes().stream().allMatch(VarcharType.class::isInstance);
+    }
+
+    /// `replace` fails only when its result is too large, so it cannot fail when the result is never larger than the value.
+    private static boolean canReplaceGrowValue(Expression search, Expression replacement)
+    {
+        if (!(replacement instanceof Constant replacementConstant)) {
+            return true;
+        }
+        if (replacementConstant.value() == null) {
+            return false; // the result is null
+        }
+        int replacementLength = ((Slice) replacementConstant.value()).length();
+        if (replacementLength == 0) {
+            return false;
+        }
+        if (!(search instanceof Constant searchConstant)) {
+            return true;
+        }
+        if (searchConstant.value() == null) {
+            return false; // the result is null
+        }
+        // An empty search string matches around every character, so any non-empty replacement grows the value
+        return replacementLength > ((Slice) searchConstant.value()).length();
     }
 
     private static boolean isModuloOrDivide(ResolvedFunction function)

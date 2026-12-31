@@ -552,6 +552,63 @@ public class TestStringFunctions
     }
 
     @Test
+    public void testReplaceWithEmptySearchWhenResultSizeOverflowsToNegative()
+    {
+        assertReplaceResultTooLarge("rpad('', 50000, 'x')", "''", "rpad('', 50000, 'y')");
+    }
+
+    @Test
+    public void testReplaceWithEmptySearchWhenResultSizeWrapsToSmallPositive()
+    {
+        assertReplaceResultTooLarge("rpad('', 65536, 'x')", "''", "rpad('', 65536, 'y')");
+    }
+
+    @Test
+    public void testReplaceWhenEveryCharacterMatchesAndResultTooLarge()
+    {
+        assertReplaceResultTooLarge("rpad('', 50000, 'x')", "'x'", "rpad('', 50000, 'y')");
+    }
+
+    @Test
+    public void testReplaceWhenResultTooLargeInBytesButNotInCodePoints()
+    {
+        assertReplaceResultTooLarge("rpad('', 100000, 'xyz')", "'xy'", "rpad('', 20000, U&'\\+01F600')");
+    }
+
+    private void assertReplaceResultTooLarge(String value, String search, String replacement)
+    {
+        assertTrinoExceptionThrownBy(assertions.function("replace", value, search, replacement)::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Replaced value is too large");
+
+        assertTrinoExceptionThrownBy(assertions.expression("replace(value, %s, %s)".formatted(search, replacement))
+                .binding("value", value)::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("Replaced value is too large");
+    }
+
+    @Test
+    public void testTryReplaceReturnsNullWhenResultTooLarge()
+    {
+        for (String search : ImmutableList.of("''", "'x'")) {
+            for (String call : ImmutableList.of("replace(value, search, replacement)", "value.replace(search, replacement)")) {
+                assertThat(assertions.expression("TRY(" + call + ")")
+                        .binding("value", "rpad('', 50000, 'x')")
+                        .binding("search", search)
+                        .binding("replacement", "rpad('', 50000, 'y')"))
+                        .isNull(VARCHAR);
+            }
+        }
+    }
+
+    @Test
+    public void testReplaceOneMatchWithLongReplacementWhenResultFits()
+    {
+        assertThat(assertions.function("replace", "rpad('x', 50000, 'z')", "'x'", "rpad('', 50000, 'y')"))
+                .isEqualTo("y".repeat(50000) + "z".repeat(49999));
+    }
+
+    @Test
     public void testOverlay()
     {
         // canonical SQL example
@@ -3155,6 +3212,10 @@ public class TestStringFunctions
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("")), new Constant(VARCHAR, utf8Slice("."))),
                 new Input("input", VARCHAR, input));
+        Slice invalidUtf8 = Slices.wrappedBuffer((byte) 0x61, (byte) 0x80, (byte) 0x62);
+        COLUMNAR.assertEquivalent(
+                COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Constant(VARCHAR, utf8Slice("")), new Constant(VARCHAR, utf8Slice("."))),
+                new Input("input", VARCHAR, RunLengthEncodedBlock.create(VARCHAR, invalidUtf8, POSITION_COUNT)));
         COLUMNAR.assertEquivalent(
                 COLUMNAR.function("replace", new Reference(VARCHAR, "input"), new Reference(VARCHAR, "search"), new Reference(VARCHAR, "replacement")),
                 new Input("input", VARCHAR, input),

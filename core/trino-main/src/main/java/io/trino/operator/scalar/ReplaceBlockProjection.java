@@ -25,6 +25,7 @@ import static io.trino.operator.scalar.BlockProjectionUtil.buildVariableWidthBlo
 import static io.trino.operator.scalar.BlockProjectionUtil.constantSlice;
 import static io.trino.operator.scalar.BlockProjectionUtil.ensureCapacity;
 import static io.trino.operator.scalar.BlockProjectionUtil.isNullRun;
+import static io.trino.operator.scalar.StringFunctions.checkReplaceResultFits;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.clear;
 import static io.trino.spi.block.Bitmap.isSet;
@@ -130,6 +131,8 @@ final class ReplaceBlockProjection
                 resultOffsets[index + 1] = size;
                 continue;
             }
+
+            checkReplaceResultFits(value, search, replacement);
 
             int start = 0;
             while (match >= 0) {
