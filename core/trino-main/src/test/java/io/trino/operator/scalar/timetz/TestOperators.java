@@ -495,4 +495,50 @@ public class TestOperators
         assertThat(assertions.expression("TIME '19:00:00.00000000000+03:00' - TIME '09:00:00.00000000000-14:00'")).matches("INTERVAL -'0 07:00:00' DAY(9) TO SECOND(11)");
         assertThat(assertions.expression("TIME '19:00:00.000000000000+03:00' - TIME '09:00:00.000000000000-14:00'")).matches("INTERVAL -'0 07:00:00' DAY(9) TO SECOND(12)");
     }
+
+    @Test
+    public void testSubtractNeverFails()
+    {
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '00:00:00+00:00'")
+                .binding("b", "TIME '23:59:59+00:00'"))
+                .neverFails()
+                .matches("CAST(INTERVAL '-0 23:59:59' DAY TO SECOND AS INTERVAL DAY(9) TO SECOND)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '23:59:59+00:00'")
+                .binding("b", "TIME '00:00:00+00:00'"))
+                .neverFails()
+                .matches("CAST(INTERVAL '0 23:59:59' DAY TO SECOND AS INTERVAL DAY(9) TO SECOND)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '00:00:00.000000000+00:00'")
+                .binding("b", "TIME '23:59:59.999999999+00:00'"))
+                .neverFails()
+                .matches("INTERVAL '-0 23:59:59.999999999' DAY(9) TO SECOND(9)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '23:59:59.999999999+00:00'")
+                .binding("b", "TIME '00:00:00.000000000+00:00'"))
+                .neverFails()
+                .matches("INTERVAL '0 23:59:59.999999999' DAY(9) TO SECOND(9)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '00:00:00.000000000000+00:00'")
+                .binding("b", "TIME '23:59:59.999999999999+00:00'"))
+                .neverFails()
+                .matches("INTERVAL '-0 23:59:59.999999999999' DAY(9) TO SECOND(12)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '23:59:59.999999999999+00:00'")
+                .binding("b", "TIME '00:00:00.000000000000+00:00'"))
+                .neverFails()
+                .matches("INTERVAL '0 23:59:59.999999999999' DAY(9) TO SECOND(12)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '23:59:59-14:00'")
+                .binding("b", "TIME '00:00:00+14:00'"))
+                .neverFails()
+                .matches("CAST(INTERVAL '0 03:59:59' DAY TO SECOND AS INTERVAL DAY(9) TO SECOND)");
+    }
 }

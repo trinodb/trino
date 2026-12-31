@@ -464,6 +464,34 @@ public class TestOperators
     }
 
     @Test
+    public void testSubtractNeverFails()
+    {
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '00:00:00'")
+                .binding("b", "TIME '23:59:59'"))
+                .neverFails()
+                .matches("CAST(INTERVAL '-0 23:59:59' DAY TO SECOND AS INTERVAL DAY(9) TO SECOND)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '23:59:59'")
+                .binding("b", "TIME '00:00:00'"))
+                .neverFails()
+                .matches("CAST(INTERVAL '0 23:59:59' DAY TO SECOND AS INTERVAL DAY(9) TO SECOND)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '00:00:00.000000000000'")
+                .binding("b", "TIME '23:59:59.999999999999'"))
+                .neverFails()
+                .matches("INTERVAL '-0 23:59:59.999999999999' DAY(9) TO SECOND(12)");
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "TIME '23:59:59.999999999999'")
+                .binding("b", "TIME '00:00:00.000000000000'"))
+                .neverFails()
+                .matches("INTERVAL '0 23:59:59.999999999999' DAY(9) TO SECOND(12)");
+    }
+
+    @Test
     public void testIndeterminate()
     {
         assertThat(assertions.operator(INDETERMINATE, "cast(null as TIME)"))

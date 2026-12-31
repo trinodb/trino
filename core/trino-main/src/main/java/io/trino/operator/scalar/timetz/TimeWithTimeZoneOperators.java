@@ -240,6 +240,7 @@ public final class TimeWithTimeZoneOperators
         return dateTimeDifference(
                 TimeWithTimeZoneOperators.class,
                 TIME_WITH_TIME_ZONE,
+                true,
                 "subtractShort",
                 "subtractShortToLong",
                 "subtractLong");

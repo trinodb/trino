@@ -57,7 +57,7 @@ public final class TimeOperators
 
     public static SqlScalarFunction timeMinusTime()
     {
-        return dateTimeDifference(TimeOperators.class, TIME, "subtractShort", "subtractLong");
+        return dateTimeDifference(TimeOperators.class, TIME, true, "subtractShort", "subtractLong");
     }
 
     @UsedByGeneratedCode

@@ -165,7 +165,7 @@ public final class IntervalDayTimeOperators
     /// is the datetime's (at least 6, so a microsecond-or-coarser datetime keeps the historical
     /// `second(6)` result). The implementation methods live in `clazz` and dispatch on whether the
     /// datetime and the resulting interval are short or long.
-    public static SqlScalarFunction dateTimeDifference(Class<?> clazz, String dateTimeBaseName, String... methods)
+    public static SqlScalarFunction dateTimeDifference(Class<?> clazz, String dateTimeBaseName, boolean neverFails, String... methods)
     {
         return new PolymorphicScalarFunctionBuilder(SUBTRACT, clazz)
                 .signature(Signature.builder()
@@ -180,6 +180,7 @@ public final class IntervalDayTimeOperators
                                 numericVariable("r_fractional")))
                         .build())
                 .deterministic(true)
+                .neverFails(neverFails)
                 .choice(choice -> choice.implementation(methodsGroup -> methodsGroup.methods(methods)))
                 .build();
     }
