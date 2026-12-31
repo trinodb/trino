@@ -49,6 +49,9 @@ Determines how the client retrieves the segment. Following are possible values:
   to the client. Uses two client HTTP requests, and requires a worker request to
   the storage.
 
+The JDBC driver and the CLI make further requests for a segment when they retry
+a failed download or resume an interrupted one.
+
 The JDBC driver and the CLI verify the TLS certificate of every host other than
 the host in the connection URL that they download segments from, also when the
 connection URL uses `http`. `SSLVerification=NONE` turns this off, but it

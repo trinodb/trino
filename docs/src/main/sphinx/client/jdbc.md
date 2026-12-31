@@ -366,3 +366,6 @@ encoding, compared to the default on the cluster.
 
 The JVM process using the JDBC driver must have network access to the spooling
 object storage.
+
+The driver retries a segment download that fails with a transient HTTP error or
+a dropped connection, and resumes it where it stopped.
