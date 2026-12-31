@@ -815,6 +815,9 @@ for JSON with LZ4 compression, and `json` for uncompressed JSON.
 
 The CLI process must have network access to the spooling object storage.
 
+The CLI retries a segment download that fails with a transient HTTP error or a
+dropped connection, and resumes it where it stopped.
+
 (cli-output-format)=
 ## Output formats
 
