@@ -57,6 +57,7 @@ import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.sql.DynamicFilters.isDynamicFilterFunction;
 import static io.trino.sql.ir.Cast.Kind.CONVERT;
 import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
@@ -66,6 +67,7 @@ import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
+import static io.trino.type.JsonType.JSON;
 import static java.math.RoundingMode.HALF_UP;
 
 public final class IrExpressions
@@ -540,6 +542,11 @@ public final class IrExpressions
         TypeCoercion coercions = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
         if (coercions.canCoerce(cast.expression().type(), cast.type())) {
             return false;
+        }
+
+        if (cast.expression().type().equals(JSON) || cast.expression().type().equals(VARIANT)) {
+            // Only scalar values can be cast to varchar, not arrays or objects
+            return true;
         }
 
         return !cast.type().equals(VARCHAR);

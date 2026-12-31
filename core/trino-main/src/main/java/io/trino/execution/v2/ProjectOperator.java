@@ -267,8 +267,8 @@ public final class ProjectOperator
     private static boolean canDefer(PlannerContext plannerContext, CharVarcharCoercion coercion, Expression expression)
     {
         // mayFail assumes casts to VARCHAR and division by nonzero constants
-        // are safe, and skips lambda bodies. Keep those eager: e.g. JSON arrays
-        // cannot be cast to VARCHAR and BIGINT minimum divided by -1 overflows.
+        // are safe, and skips lambda bodies. Keep those eager: e.g. BIGINT
+        // minimum divided by -1 overflows.
         return isDeterministic(expression) &&
                 preOrder(expression).noneMatch(node -> node instanceof Cast ||
                         node instanceof Lambda ||
