@@ -21,6 +21,7 @@ import io.trino.execution.TaskId;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.server.remotetask.RuntimeConstraintPayloadStore;
 import io.trino.spi.QueryId;
+import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.CollectedConstraint;
@@ -39,6 +40,7 @@ import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicatio
 import static io.trino.sql.planner.runtimeconstraint.RuntimeConstraintPublicationState.FINAL;
 import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder.MAX_SLAB_BYTES;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -90,6 +92,46 @@ final class TestRuntimeConstraintHub
             assertThat(snapshot.state()).isEqualTo(FINAL);
             assertThat(snapshot.payload()).contains(RuntimeConstraintPayloadStore.publishedForm(first.union(second)));
         });
+
+        // every partition drained before any task reported the source, which then publishes the contributions held for it,
+        // and the coordinator holds only the served copy
+        RuntimeConstraintMemoryLimit coordinatorLimit = new RuntimeConstraintMemoryLimit(Long.MAX_VALUE);
+        hub = hub(Long.MAX_VALUE, Long.MAX_VALUE, coordinatorLimit);
+        update = hub.waitForUpdate(constraint(JOIN), 0);
+        hub.sealProducerStage(FRAGMENT_ID, ImmutableSet.of(0, 1));
+        hub.acceptContributions(task(0), batch(JOIN, 0, first, OptionalLong.empty()));
+        hub.acceptContributions(task(1), batch(JOIN, 1, second, OptionalLong.empty()));
+        hub.taskContributionsFinished(task(0), 1);
+        hub.taskContributionsFinished(task(1), 1);
+        assertThat(update).isNotDone();
+        assertThat(coordinatorLimit.getReservedBytes()).isEqualTo(first.getRetainedSizeInBytes() + second.getRetainedSizeInBytes());
+
+        hub.registerSource(task(0), source(JOIN, OptionalLong.empty()));
+        assertThat(update).isDone();
+        assertThat(update.join()).satisfies(snapshot -> {
+            assertThat(snapshot.state()).isEqualTo(FINAL);
+            assertThat(snapshot.payload()).contains(RuntimeConstraintPayloadStore.publishedForm(first.union(second)));
+        });
+        assertThat(coordinatorLimit.getReservedBytes()).isEqualTo(servedBytes(first.union(second)));
+
+        // the group holds the reservation of the contributions held for it until it publishes, so another query that takes
+        // every byte the coordinator has free in between cannot take the bytes its served form needs
+        PartitionedBloomPayload wideFirst = filter(2, 0, nCopies(8, BIGINT));
+        PartitionedBloomPayload wideSecond = filter(2, 1, nCopies(8, BIGINT));
+        long heldBytes = wideFirst.getRetainedSizeInBytes() + wideSecond.getRetainedSizeInBytes();
+        RuntimeConstraintMemoryLimit fullLimit = new RuntimeConstraintMemoryLimit(heldBytes);
+        hub = new RuntimeConstraintHub(Long.MAX_VALUE, Long.MAX_VALUE, fullLimit, union -> {
+            assertThat(fullLimit.getReservedBytes()).isEqualTo(heldBytes);
+            assertThat(fullLimit.tryReserve(heldBytes - fullLimit.getReservedBytes())).isTrue();
+            return RuntimeConstraintPayloadStore.publishedForm(union);
+        });
+        update = hub.waitForUpdate(constraint(JOIN), 0);
+        hub.sealProducerStage(FRAGMENT_ID, ImmutableSet.of(0, 1));
+        hub.acceptContributions(task(0), batch(JOIN, 0, wideFirst, OptionalLong.empty()));
+        hub.acceptContributions(task(1), batch(JOIN, 1, wideSecond, OptionalLong.empty()));
+        hub.registerSource(task(0), source(JOIN, OptionalLong.empty()));
+        assertThat(update.join().state()).isEqualTo(FINAL);
+        assertThat(hub.getRetainedBytes()).isEqualTo(servedBytes(wideFirst.union(wideSecond)));
     }
 
     @Test
@@ -245,12 +287,14 @@ final class TestRuntimeConstraintHub
         hub.registerSource(task(0), source(JOIN, OptionalLong.empty()));
         CompletableFuture<RuntimeConstraintSnapshot> join = hub.waitForUpdate(constraint(JOIN), 0);
         CompletableFuture<RuntimeConstraintSnapshot> otherJoin = hub.waitForUpdate(constraint(OTHER_JOIN), 0);
+        hub.acceptContributions(task(0), batch(OTHER_JOIN, 0, filter(1, 0), OptionalLong.empty()));
 
         hub.contributionsUndeliverable(task(0));
-        // including a group whose source the task registers later
+        // including a group whose source the task registers later, which releases the contribution held for it
         hub.registerSource(task(0), source(OTHER_JOIN, OptionalLong.empty()));
         assertThat(join.join().state()).isEqualTo(DISABLED);
         assertThat(otherJoin.join().state()).isEqualTo(DISABLED);
+        assertThat(hub.getRetainedBytes()).isZero();
     }
 
     @Test
@@ -305,7 +349,7 @@ final class TestRuntimeConstraintHub
     }
 
     /// The bytes of the copy the coordinator serves the filter from once it publishes it.
-    private static long servedBytes(PartitionedBloomPayload filter)
+    private static long servedBytes(RuntimeConstraintPayload filter)
     {
         return RuntimeConstraintPayloadStore.publishedForm(filter).getRetainedSizeInBytes();
     }
@@ -337,9 +381,14 @@ final class TestRuntimeConstraintHub
 
     private static PartitionedBloomPayload filter(int partitionCount, int partition)
     {
+        return filter(partitionCount, partition, ImmutableList.of(BIGINT));
+    }
+
+    private static PartitionedBloomPayload filter(int partitionCount, int partition, List<Type> keyTypes)
+    {
         SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
         builder.insert(new long[] {partition * 31L + 7}, 1);
-        return PartitionedBloomPayload.ofPartition(partitionCount, ImmutableList.of(BIGINT), partition, builder.build());
+        return PartitionedBloomPayload.ofPartition(partitionCount, keyTypes, partition, builder.build());
     }
 
     private static TaskId task(int partition)

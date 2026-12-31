@@ -47,10 +47,12 @@ import static java.util.Objects.requireNonNull;
 /// among all its queries.
 ///
 /// Both limits count every byte the coordinator holds for the query's constraints: the contributions of sources not yet
-/// registered, and each group's union. Once published, a group holds its union only in the form in which the coordinator
-/// serves it to the tasks, as `publishedForm` produces it, one copy that every constraint of the group shares. While it
-/// produces that form, the coordinator briefly holds both, so for that moment it can pass its limits by one union. A query
-/// runs without retries, so each task contributes once and its contribution is committed as it arrives.
+/// registered, and each group's union. A group takes over what is held for its source's contributions when the source
+/// registers, and keeps it until it has merged them all into its union. Once published, a group holds its union only in the
+/// form in which the coordinator serves it to the tasks, as `publishedForm` produces it, one copy that every constraint of
+/// the group shares. While it produces that form, the coordinator briefly holds both, so for that moment it can pass its
+/// limits by one union. A query runs without retries, so each task contributes once and its contribution is committed as it
+/// arrives, or once its source registers.
 @ThreadSafe
 public final class RuntimeConstraintHub
         implements AutoCloseable
@@ -172,16 +174,34 @@ public final class RuntimeConstraintHub
             }
             group.sourceTasks.add(taskId);
 
-            List<PendingContribution> pending = removePendingLocked(bindingId);
+            List<PendingContribution> pending = pendingContributions.remove(bindingId);
+            Long pendingBytes = pendingContributionBytes.remove(bindingId);
+            if (pendingBytes != null) {
+                if (group.state == GroupState.COLLECTING) {
+                    // the group takes over the reservation of the contributions held for it, so the memory is never free
+                    // for another query to take before the union reserves it again
+                    group.retainedBytes += pendingBytes;
+                }
+                else {
+                    releaseLocked(pendingBytes);
+                }
+            }
             if (overLimitBindings.remove(bindingId) || undeliverableTasks.contains(taskId)) {
                 disableLocked(group, completions);
             }
             else if (pending != null) {
+                // the group keeps what it holds until every held contribution is merged, and judges the union only then,
+                // so a stage whose partitions all drained before the source registered is not found short partway through
                 for (PendingContribution contribution : pending) {
-                    commitLocked(group, contribution.partitionId(), contribution.payload(), completions);
+                    mergeLocked(group, contribution.partitionId(), contribution.payload(), group.retainedBytes, completions);
                 }
             }
             evaluateLocked(group, completions);
+            if (pending != null && group.state == GroupState.COLLECTING) {
+                // a group still collecting settles to its union, which only releases; a published group already settled to
+                // its served form, which can be larger than the union, so the held reservation covers it until then
+                reserveLocked(group, group.aggregate == null ? 0 : group.aggregate.getRetainedSizeInBytes());
+            }
         }
         complete(completions);
     }
@@ -342,21 +362,30 @@ public final class RuntimeConstraintHub
         pendingContributionBytes.put(bindingId, bindingBytes + bytes);
     }
 
-    private List<PendingContribution> removePendingLocked(ProducerBindingId bindingId)
+    private void removePendingLocked(ProducerBindingId bindingId)
     {
         Long bytes = pendingContributionBytes.remove(bindingId);
         if (bytes != null) {
             releaseLocked(bytes);
         }
-        return pendingContributions.remove(bindingId);
+        pendingContributions.remove(bindingId);
     }
 
     private void commitLocked(Group group, int partitionId, RuntimeConstraintPayload payload, List<Completion> completions)
     {
+        if (mergeLocked(group, partitionId, payload, 0, completions)) {
+            evaluateLocked(group, completions);
+        }
+    }
+
+    /// Merges the partition's contribution into the group's union, holding at least `heldBytes` for the group, and returns
+    /// whether it did. A contribution the group does not expect, or already has, is ignored.
+    private boolean mergeLocked(Group group, int partitionId, RuntimeConstraintPayload payload, long heldBytes, List<Completion> completions)
+    {
         if (group.state != GroupState.COLLECTING ||
                 (group.expectedPartitions != null && !group.expectedPartitions.contains(partitionId)) ||
                 !group.committedPartitions.add(partitionId)) {
-            return;
+            return false;
         }
         RuntimeConstraintPayload aggregate;
         try {
@@ -365,14 +394,14 @@ public final class RuntimeConstraintHub
         catch (IllegalArgumentException e) {
             // partitions that do not combine are a contract violation, which fails open rather than failing the query
             disableLocked(group, completions);
-            return;
+            return false;
         }
-        if (!reserveLocked(group, aggregate.getRetainedSizeInBytes())) {
+        if (!reserveLocked(group, Math.max(heldBytes, aggregate.getRetainedSizeInBytes()))) {
             disableLocked(group, completions);
-            return;
+            return false;
         }
         group.aggregate = aggregate;
-        evaluateLocked(group, completions);
+        return true;
     }
 
     private void drainFinishedTaskLocked(TaskId taskId, List<Completion> completions)
