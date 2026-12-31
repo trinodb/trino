@@ -120,7 +120,7 @@ final class TestRuntimeConstraintHub
         PartitionedBloomPayload wideSecond = filter(2, 1, nCopies(8, BIGINT));
         long heldBytes = wideFirst.getRetainedSizeInBytes() + wideSecond.getRetainedSizeInBytes();
         RuntimeConstraintMemoryLimit fullLimit = new RuntimeConstraintMemoryLimit(heldBytes);
-        hub = new RuntimeConstraintHub(Long.MAX_VALUE, Long.MAX_VALUE, fullLimit, union -> {
+        hub = new RuntimeConstraintHub(Long.MAX_VALUE, Long.MAX_VALUE, fullLimit, new RuntimeConstraintStats(), union -> {
             assertThat(fullLimit.getReservedBytes()).isEqualTo(heldBytes);
             assertThat(fullLimit.tryReserve(heldBytes - fullLimit.getReservedBytes())).isTrue();
             return RuntimeConstraintPayloadStore.publishedForm(union);
@@ -137,7 +137,8 @@ final class TestRuntimeConstraintHub
     @Test
     void testStageFinishedShortDisablesGroup()
     {
-        RuntimeConstraintHub hub = hub(Long.MAX_VALUE, Long.MAX_VALUE);
+        RuntimeConstraintStats stats = new RuntimeConstraintStats();
+        RuntimeConstraintHub hub = hub(Long.MAX_VALUE, Long.MAX_VALUE, stats);
         hub.registerSource(task(0), source(JOIN, OptionalLong.empty()));
         CompletableFuture<RuntimeConstraintSnapshot> update = hub.waitForUpdate(constraint(JOIN), 0);
         hub.sealProducerStage(FRAGMENT_ID, ImmutableSet.of(0, 1));
@@ -150,6 +151,7 @@ final class TestRuntimeConstraintHub
         hub.acceptContributions(task(0), batch(JOIN, 0, filter(2, 0), OptionalLong.empty()));
         assertThat(update.join().state()).isEqualTo(DISABLED);
         assertThat(hub.getRetainedBytes()).isZero();
+        assertThat(stats.getGroupsDisabledByShortStage().getTotalCount()).isEqualTo(1);
     }
 
     @Test
@@ -233,9 +235,10 @@ final class TestRuntimeConstraintHub
         PartitionedBloomPayload filter = filter(1, 0);
         long servedBytes = servedBytes(filter);
         RuntimeConstraintMemoryLimit coordinatorLimit = new RuntimeConstraintMemoryLimit(Math.max(filter.getRetainedSizeInBytes(), servedBytes));
+        RuntimeConstraintStats stats = new RuntimeConstraintStats();
 
         // one query's group fits the coordinator's limit and publishes
-        RuntimeConstraintHub hub = hub(Long.MAX_VALUE, Long.MAX_VALUE, coordinatorLimit);
+        RuntimeConstraintHub hub = hub(Long.MAX_VALUE, Long.MAX_VALUE, coordinatorLimit, stats);
         CompletableFuture<RuntimeConstraintSnapshot> join = hub.waitForUpdate(constraint(JOIN), 0);
         hub.registerSource(task(0), source(JOIN, OptionalLong.empty()));
         hub.sealProducerStage(FRAGMENT_ID, ImmutableSet.of(0));
@@ -244,7 +247,7 @@ final class TestRuntimeConstraintHub
         assertThat(coordinatorLimit.getReservedBytes()).isEqualTo(servedBytes);
 
         // another query's group, within its own limit, finds the coordinator's full and resolves disabled rather than failing
-        RuntimeConstraintHub otherHub = hub(Long.MAX_VALUE, Long.MAX_VALUE, coordinatorLimit);
+        RuntimeConstraintHub otherHub = hub(Long.MAX_VALUE, Long.MAX_VALUE, coordinatorLimit, stats);
         CompletableFuture<RuntimeConstraintSnapshot> otherJoin = otherHub.waitForUpdate(constraint(JOIN), 0);
         otherHub.registerSource(task(0), source(JOIN, OptionalLong.empty()));
         otherHub.sealProducerStage(FRAGMENT_ID, ImmutableSet.of(0));
@@ -252,6 +255,7 @@ final class TestRuntimeConstraintHub
         assertThat(otherJoin.join().state()).isEqualTo(DISABLED);
         assertThat(otherHub.getRetainedBytes()).isZero();
         assertThat(coordinatorLimit.getReservedBytes()).isEqualTo(servedBytes);
+        assertThat(stats.getGroupsDisabledByMemoryLimit().getTotalCount()).isEqualTo(1);
 
         // a finished query returns its share
         hub.close();
@@ -283,7 +287,8 @@ final class TestRuntimeConstraintHub
     @Test
     void testUndeliverableContributionsDisableTheTasksGroups()
     {
-        RuntimeConstraintHub hub = hub(Long.MAX_VALUE, Long.MAX_VALUE);
+        RuntimeConstraintStats stats = new RuntimeConstraintStats();
+        RuntimeConstraintHub hub = hub(Long.MAX_VALUE, Long.MAX_VALUE, stats);
         hub.registerSource(task(0), source(JOIN, OptionalLong.empty()));
         CompletableFuture<RuntimeConstraintSnapshot> join = hub.waitForUpdate(constraint(JOIN), 0);
         CompletableFuture<RuntimeConstraintSnapshot> otherJoin = hub.waitForUpdate(constraint(OTHER_JOIN), 0);
@@ -295,6 +300,7 @@ final class TestRuntimeConstraintHub
         assertThat(join.join().state()).isEqualTo(DISABLED);
         assertThat(otherJoin.join().state()).isEqualTo(DISABLED);
         assertThat(hub.getRetainedBytes()).isZero();
+        assertThat(stats.getGroupsDisabledByUndeliverableContributions().getTotalCount()).isEqualTo(2);
     }
 
     @Test
@@ -340,12 +346,22 @@ final class TestRuntimeConstraintHub
 
     private static RuntimeConstraintHub hub(long maxRetainedBytes, long maxTotalRetainedBytes)
     {
-        return hub(maxRetainedBytes, maxTotalRetainedBytes, new RuntimeConstraintMemoryLimit(Long.MAX_VALUE));
+        return hub(maxRetainedBytes, maxTotalRetainedBytes, new RuntimeConstraintStats());
+    }
+
+    private static RuntimeConstraintHub hub(long maxRetainedBytes, long maxTotalRetainedBytes, RuntimeConstraintStats stats)
+    {
+        return hub(maxRetainedBytes, maxTotalRetainedBytes, new RuntimeConstraintMemoryLimit(Long.MAX_VALUE), stats);
     }
 
     private static RuntimeConstraintHub hub(long maxRetainedBytes, long maxTotalRetainedBytes, RuntimeConstraintMemoryLimit coordinatorLimit)
     {
-        return new RuntimeConstraintHub(maxRetainedBytes, maxTotalRetainedBytes, coordinatorLimit, RuntimeConstraintPayloadStore::publishedForm);
+        return hub(maxRetainedBytes, maxTotalRetainedBytes, coordinatorLimit, new RuntimeConstraintStats());
+    }
+
+    private static RuntimeConstraintHub hub(long maxRetainedBytes, long maxTotalRetainedBytes, RuntimeConstraintMemoryLimit coordinatorLimit, RuntimeConstraintStats stats)
+    {
+        return new RuntimeConstraintHub(maxRetainedBytes, maxTotalRetainedBytes, coordinatorLimit, stats, RuntimeConstraintPayloadStore::publishedForm);
     }
 
     /// The bytes of the copy the coordinator serves the filter from once it publishes it.

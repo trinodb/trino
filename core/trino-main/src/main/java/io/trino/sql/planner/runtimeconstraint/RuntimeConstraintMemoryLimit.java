@@ -13,7 +13,6 @@
  */
 package io.trino.sql.planner.runtimeconstraint;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.errorprone.annotations.ThreadSafe;
 
 import java.util.concurrent.atomic.AtomicLong;
@@ -62,8 +61,7 @@ public final class RuntimeConstraintMemoryLimit
         checkState(reservedBytes.addAndGet(-bytes) >= 0, "freed more bytes than were reserved");
     }
 
-    @VisibleForTesting
-    long getReservedBytes()
+    public long getReservedBytes()
     {
         return reservedBytes.get();
     }

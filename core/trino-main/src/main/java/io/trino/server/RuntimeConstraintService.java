@@ -32,7 +32,10 @@ import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintHub;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintMemoryLimit;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintSnapshot;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintStats;
 import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
+import org.weakref.jmx.Flatten;
+import org.weakref.jmx.Managed;
 
 import java.util.HashMap;
 import java.util.HashSet;
@@ -65,6 +68,7 @@ public class RuntimeConstraintService
     private final long maxSizePerFilter;
     private final long maxTotalSizePerQuery;
     private final RuntimeConstraintMemoryLimit coordinatorLimit;
+    private final RuntimeConstraintStats stats = new RuntimeConstraintStats();
     private final Map<QueryId, QueryRuntimeConstraints> queries = new ConcurrentHashMap<>();
 
     @Inject
@@ -87,7 +91,12 @@ public class RuntimeConstraintService
         QueryId queryId = session.getQueryId();
         queries.computeIfAbsent(queryId, _ -> {
             payloadStore.registerQuery(queryId);
-            return new QueryRuntimeConstraints(new RuntimeConstraintHub(maxSizePerFilter, maxTotalSizePerQuery, coordinatorLimit, RuntimeConstraintPayloadStore::publishedForm));
+            return new QueryRuntimeConstraints(new RuntimeConstraintHub(
+                    maxSizePerFilter,
+                    maxTotalSizePerQuery,
+                    coordinatorLimit,
+                    stats,
+                    RuntimeConstraintPayloadStore::publishedForm));
         });
     }
 
@@ -190,6 +199,21 @@ public class RuntimeConstraintService
                     RuntimeConstraintHub.fragmentId(stageId),
                     IntStream.range(0, numberOfTasks).boxed().collect(toImmutableSet()));
         }
+    }
+
+    /// The bytes the coordinator holds for the runtime constraints of all its queries, which count toward the limit they
+    /// share.
+    @Managed
+    public long getReservedBytes()
+    {
+        return coordinatorLimit.getReservedBytes();
+    }
+
+    @Managed
+    @Flatten
+    public RuntimeConstraintStats getStats()
+    {
+        return stats;
     }
 
     private Optional<QueryRuntimeConstraints> query(TaskId taskId)

@@ -353,6 +353,7 @@ public class CoordinatorModule
 
         // runtime constraint service
         binder.bind(RuntimeConstraintService.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(RuntimeConstraintService.class).withGeneratedName();
 
         // language functions
         binder.bind(LanguageFunctionManager.class).in(Scopes.SINGLETON);
