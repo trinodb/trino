@@ -5,287 +5,290 @@ local exchange (GATHER, SINGLE, [])
                 final aggregation over (channel_gid, i_brand_id_gid, i_class_id_gid, i_category_id_gid, groupid)
                     local exchange (REPARTITION, HASH, [channel_gid, i_brand_id_gid, i_class_id_gid, i_category_id_gid, groupid])
                         remote exchange (REPARTITION, HASH, [channel_gid, i_brand_id_gid, i_class_id_gid, i_category_id_gid, groupid])
-                            partial aggregation over (channel_gid, i_brand_id_gid, i_class_id_gid, i_category_id_gid, groupid)
+                            intermediate aggregation over (channel_gid, i_brand_id_gid, i_class_id_gid, i_category_id_gid, groupid)
                                 local exchange (REPARTITION, ROUND_ROBIN, [])
-                                    cross join:
-                                        final aggregation over (i_brand_id_6, i_class_id_7, i_category_id_8)
+                                    partial aggregation over (expr_431, i_brand_id_6, i_class_id_7, i_category_id_8)
+                                        cross join:
+                                            final aggregation over (i_brand_id_6, i_class_id_7, i_category_id_8)
+                                                local exchange (GATHER, SINGLE, [])
+                                                    remote exchange (REPARTITION, HASH, [i_brand_id_6, i_class_id_7, i_category_id_8])
+                                                        intermediate aggregation over (i_brand_id_6, i_class_id_7, i_category_id_8)
+                                                            join (INNER, REPLICATED):
+                                                                partial aggregation over (ss_item_sk)
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ss_item_sk::EQUAL, ss_sold_date_sk::EQUAL)
+                                                                            scan store_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                local exchange (GATHER, SINGLE, [])
+                                                                    remote exchange (REPLICATE, BROADCAST, [])
+                                                                        join (INNER, PARTITIONED):
+                                                                            remote exchange (REPARTITION, HASH, [i_item_sk])
+                                                                                dynamic filter (i_item_sk::EQUAL)
+                                                                                    scan item
+                                                                            final aggregation over (i_item_sk_13)
+                                                                                local exchange (GATHER, SINGLE, [])
+                                                                                    remote exchange (REPARTITION, HASH, [i_item_sk_13])
+                                                                                        partial aggregation over (i_item_sk_13)
+                                                                                            join (INNER, PARTITIONED, can skip output duplicates):
+                                                                                                remote exchange (REPARTITION, HASH, [i_brand_id_20, i_class_id_22, i_category_id_24])
+                                                                                                    dynamic filter (i_brand_id_20::EQUAL, i_class_id_22::EQUAL, i_category_id_24::EQUAL)
+                                                                                                        scan item
+                                                                                                final aggregation over (brand_id, class_id, category_id)
+                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_73, i_class_id_75, i_category_id_77])
+                                                                                                            intermediate aggregation over (i_brand_id_73, i_class_id_75, i_category_id_77)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (ss_item_sk_41)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (ss_item_sk_41::EQUAL, ss_sold_date_sk_62::EQUAL)
+                                                                                                                                scan store_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_130, i_class_id_132, i_category_id_134])
+                                                                                                            intermediate aggregation over (i_brand_id_130, i_class_id_132, i_category_id_134)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (cs_item_sk)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (cs_item_sk::EQUAL, cs_sold_date_sk::EQUAL)
+                                                                                                                                scan catalog_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_187, i_class_id_189, i_category_id_191])
+                                                                                                            intermediate aggregation over (i_brand_id_187, i_class_id_189, i_category_id_191)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (ws_item_sk)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (ws_item_sk::EQUAL, ws_sold_date_sk::EQUAL)
+                                                                                                                                scan web_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
                                             local exchange (GATHER, SINGLE, [])
-                                                remote exchange (REPARTITION, HASH, [i_brand_id_6, i_class_id_7, i_category_id_8])
-                                                    intermediate aggregation over (i_brand_id_6, i_class_id_7, i_category_id_8)
-                                                        join (INNER, REPLICATED):
-                                                            partial aggregation over (ss_item_sk)
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ss_item_sk::EQUAL, ss_sold_date_sk::EQUAL)
-                                                                        scan store_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            local exchange (GATHER, SINGLE, [])
-                                                                remote exchange (REPLICATE, BROADCAST, [])
-                                                                    join (INNER, PARTITIONED):
-                                                                        remote exchange (REPARTITION, HASH, [i_item_sk])
-                                                                            dynamic filter (i_item_sk::EQUAL)
-                                                                                scan item
-                                                                        final aggregation over (i_item_sk_13)
-                                                                            local exchange (GATHER, SINGLE, [])
-                                                                                remote exchange (REPARTITION, HASH, [i_item_sk_13])
-                                                                                    partial aggregation over (i_item_sk_13)
-                                                                                        join (INNER, PARTITIONED, can skip output duplicates):
-                                                                                            remote exchange (REPARTITION, HASH, [i_brand_id_20, i_class_id_22, i_category_id_24])
-                                                                                                dynamic filter (i_brand_id_20::EQUAL, i_class_id_22::EQUAL, i_category_id_24::EQUAL)
-                                                                                                    scan item
-                                                                                            final aggregation over (brand_id, class_id, category_id)
-                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_73, i_class_id_75, i_category_id_77])
-                                                                                                        intermediate aggregation over (i_brand_id_73, i_class_id_75, i_category_id_77)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (ss_item_sk_41)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (ss_item_sk_41::EQUAL, ss_sold_date_sk_62::EQUAL)
-                                                                                                                            scan store_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_130, i_class_id_132, i_category_id_134])
-                                                                                                        intermediate aggregation over (i_brand_id_130, i_class_id_132, i_category_id_134)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (cs_item_sk)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (cs_item_sk::EQUAL, cs_sold_date_sk::EQUAL)
-                                                                                                                            scan catalog_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_187, i_class_id_189, i_category_id_191])
-                                                                                                        intermediate aggregation over (i_brand_id_187, i_class_id_189, i_category_id_191)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (ws_item_sk)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (ws_item_sk::EQUAL, ws_sold_date_sk::EQUAL)
-                                                                                                                            scan web_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                        local exchange (GATHER, SINGLE, [])
-                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                final aggregation over ()
-                                                    local exchange (GATHER, SINGLE, [])
-                                                        remote exchange (GATHER, SINGLE, [])
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ss_sold_date_sk_261::EQUAL)
-                                                                        scan store_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (cs_sold_date_sk_328::EQUAL)
-                                                                        scan catalog_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ws_sold_date_sk_395::EQUAL)
-                                                                        scan web_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                    cross join:
-                                        final aggregation over (i_brand_id_476, i_class_id_478, i_category_id_480)
+                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                    final aggregation over ()
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            remote exchange (GATHER, SINGLE, [])
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ss_sold_date_sk_261::EQUAL)
+                                                                            scan store_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (cs_sold_date_sk_328::EQUAL)
+                                                                            scan catalog_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ws_sold_date_sk_395::EQUAL)
+                                                                            scan web_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                    partial aggregation over (expr_1018, i_brand_id_476, i_class_id_478, i_category_id_480)
+                                        cross join:
+                                            final aggregation over (i_brand_id_476, i_class_id_478, i_category_id_480)
+                                                local exchange (GATHER, SINGLE, [])
+                                                    remote exchange (REPARTITION, HASH, [i_brand_id_476, i_class_id_478, i_category_id_480])
+                                                        intermediate aggregation over (i_brand_id_476, i_class_id_478, i_category_id_480)
+                                                            join (INNER, REPLICATED):
+                                                                partial aggregation over (cs_item_sk_446)
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (cs_item_sk_446::EQUAL, cs_sold_date_sk_465::EQUAL)
+                                                                            scan catalog_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                local exchange (GATHER, SINGLE, [])
+                                                                    remote exchange (REPLICATE, BROADCAST, [])
+                                                                        join (INNER, PARTITIONED):
+                                                                            remote exchange (REPARTITION, HASH, [i_item_sk_469])
+                                                                                dynamic filter (i_item_sk_469::EQUAL)
+                                                                                    scan item
+                                                                            final aggregation over (i_item_sk_525)
+                                                                                local exchange (GATHER, SINGLE, [])
+                                                                                    remote exchange (REPARTITION, HASH, [i_item_sk_525])
+                                                                                        partial aggregation over (i_item_sk_525)
+                                                                                            join (INNER, PARTITIONED, can skip output duplicates):
+                                                                                                remote exchange (REPARTITION, HASH, [i_brand_id_532, i_class_id_534, i_category_id_536])
+                                                                                                    dynamic filter (i_brand_id_532::EQUAL, i_class_id_534::EQUAL, i_category_id_536::EQUAL)
+                                                                                                        scan item
+                                                                                                final aggregation over (brand_id_549, class_id_550, category_id_551)
+                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_588, i_class_id_590, i_category_id_592])
+                                                                                                            intermediate aggregation over (i_brand_id_588, i_class_id_590, i_category_id_592)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (ss_item_sk_556)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (ss_item_sk_556::EQUAL, ss_sold_date_sk_577::EQUAL)
+                                                                                                                                scan store_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_679, i_class_id_681, i_category_id_683])
+                                                                                                            intermediate aggregation over (i_brand_id_679, i_class_id_681, i_category_id_683)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (cs_item_sk_649)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (cs_item_sk_649::EQUAL, cs_sold_date_sk_668::EQUAL)
+                                                                                                                                scan catalog_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_770, i_class_id_772, i_category_id_774])
+                                                                                                            intermediate aggregation over (i_brand_id_770, i_class_id_772, i_category_id_774)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (ws_item_sk_728)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (ws_item_sk_728::EQUAL, ws_sold_date_sk_759::EQUAL)
+                                                                                                                                scan web_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
                                             local exchange (GATHER, SINGLE, [])
-                                                remote exchange (REPARTITION, HASH, [i_brand_id_476, i_class_id_478, i_category_id_480])
-                                                    intermediate aggregation over (i_brand_id_476, i_class_id_478, i_category_id_480)
-                                                        join (INNER, REPLICATED):
-                                                            partial aggregation over (cs_item_sk_446)
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (cs_item_sk_446::EQUAL, cs_sold_date_sk_465::EQUAL)
-                                                                        scan catalog_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            local exchange (GATHER, SINGLE, [])
-                                                                remote exchange (REPLICATE, BROADCAST, [])
-                                                                    join (INNER, PARTITIONED):
-                                                                        remote exchange (REPARTITION, HASH, [i_item_sk_469])
-                                                                            dynamic filter (i_item_sk_469::EQUAL)
-                                                                                scan item
-                                                                        final aggregation over (i_item_sk_525)
-                                                                            local exchange (GATHER, SINGLE, [])
-                                                                                remote exchange (REPARTITION, HASH, [i_item_sk_525])
-                                                                                    partial aggregation over (i_item_sk_525)
-                                                                                        join (INNER, PARTITIONED, can skip output duplicates):
-                                                                                            remote exchange (REPARTITION, HASH, [i_brand_id_532, i_class_id_534, i_category_id_536])
-                                                                                                dynamic filter (i_brand_id_532::EQUAL, i_class_id_534::EQUAL, i_category_id_536::EQUAL)
-                                                                                                    scan item
-                                                                                            final aggregation over (brand_id_549, class_id_550, category_id_551)
-                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_588, i_class_id_590, i_category_id_592])
-                                                                                                        intermediate aggregation over (i_brand_id_588, i_class_id_590, i_category_id_592)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (ss_item_sk_556)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (ss_item_sk_556::EQUAL, ss_sold_date_sk_577::EQUAL)
-                                                                                                                            scan store_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_679, i_class_id_681, i_category_id_683])
-                                                                                                        intermediate aggregation over (i_brand_id_679, i_class_id_681, i_category_id_683)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (cs_item_sk_649)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (cs_item_sk_649::EQUAL, cs_sold_date_sk_668::EQUAL)
-                                                                                                                            scan catalog_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_770, i_class_id_772, i_category_id_774])
-                                                                                                        intermediate aggregation over (i_brand_id_770, i_class_id_772, i_category_id_774)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (ws_item_sk_728)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (ws_item_sk_728::EQUAL, ws_sold_date_sk_759::EQUAL)
-                                                                                                                            scan web_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                        local exchange (GATHER, SINGLE, [])
-                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                final aggregation over ()
-                                                    local exchange (GATHER, SINGLE, [])
-                                                        remote exchange (GATHER, SINGLE, [])
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ss_sold_date_sk_848::EQUAL)
-                                                                        scan store_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (cs_sold_date_sk_915::EQUAL)
-                                                                        scan catalog_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ws_sold_date_sk_982::EQUAL)
-                                                                        scan web_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                    cross join:
-                                        final aggregation over (i_brand_id_1063, i_class_id_1065, i_category_id_1067)
+                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                    final aggregation over ()
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            remote exchange (GATHER, SINGLE, [])
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ss_sold_date_sk_848::EQUAL)
+                                                                            scan store_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (cs_sold_date_sk_915::EQUAL)
+                                                                            scan catalog_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ws_sold_date_sk_982::EQUAL)
+                                                                            scan web_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                    partial aggregation over (expr_1606, i_brand_id_1063, i_class_id_1065, i_category_id_1067)
+                                        cross join:
+                                            final aggregation over (i_brand_id_1063, i_class_id_1065, i_category_id_1067)
+                                                local exchange (GATHER, SINGLE, [])
+                                                    remote exchange (REPARTITION, HASH, [i_brand_id_1063, i_class_id_1065, i_category_id_1067])
+                                                        intermediate aggregation over (i_brand_id_1063, i_class_id_1065, i_category_id_1067)
+                                                            join (INNER, REPLICATED):
+                                                                partial aggregation over (ws_item_sk_1021)
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ws_item_sk_1021::EQUAL, ws_sold_date_sk_1052::EQUAL)
+                                                                            scan web_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                local exchange (GATHER, SINGLE, [])
+                                                                    remote exchange (REPLICATE, BROADCAST, [])
+                                                                        join (INNER, PARTITIONED):
+                                                                            remote exchange (REPARTITION, HASH, [i_item_sk_1056])
+                                                                                dynamic filter (i_item_sk_1056::EQUAL)
+                                                                                    scan item
+                                                                            final aggregation over (i_item_sk_1112)
+                                                                                local exchange (GATHER, SINGLE, [])
+                                                                                    remote exchange (REPARTITION, HASH, [i_item_sk_1112])
+                                                                                        partial aggregation over (i_item_sk_1112)
+                                                                                            join (INNER, PARTITIONED, can skip output duplicates):
+                                                                                                remote exchange (REPARTITION, HASH, [i_brand_id_1119, i_class_id_1121, i_category_id_1123])
+                                                                                                    dynamic filter (i_brand_id_1119::EQUAL, i_class_id_1121::EQUAL, i_category_id_1123::EQUAL)
+                                                                                                        scan item
+                                                                                                final aggregation over (brand_id_1136, class_id_1137, category_id_1138)
+                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_1175, i_class_id_1177, i_category_id_1179])
+                                                                                                            intermediate aggregation over (i_brand_id_1175, i_class_id_1177, i_category_id_1179)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (ss_item_sk_1143)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (ss_item_sk_1143::EQUAL, ss_sold_date_sk_1164::EQUAL)
+                                                                                                                                scan store_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_1266, i_class_id_1268, i_category_id_1270])
+                                                                                                            intermediate aggregation over (i_brand_id_1266, i_class_id_1268, i_category_id_1270)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (cs_item_sk_1236)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (cs_item_sk_1236::EQUAL, cs_sold_date_sk_1255::EQUAL)
+                                                                                                                                scan catalog_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
+                                                                                                        remote exchange (REPARTITION, HASH, [i_brand_id_1357, i_class_id_1359, i_category_id_1361])
+                                                                                                            intermediate aggregation over (i_brand_id_1357, i_class_id_1359, i_category_id_1361)
+                                                                                                                join (INNER, REPLICATED):
+                                                                                                                    partial aggregation over (ws_item_sk_1315)
+                                                                                                                        join (INNER, REPLICATED):
+                                                                                                                            dynamic filter (ws_item_sk_1315::EQUAL, ws_sold_date_sk_1346::EQUAL)
+                                                                                                                                scan web_sales
+                                                                                                                            local exchange (GATHER, SINGLE, [])
+                                                                                                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                                    scan date_dim
+                                                                                                                    local exchange (GATHER, SINGLE, [])
+                                                                                                                        remote exchange (REPLICATE, BROADCAST, [])
+                                                                                                                            scan item
                                             local exchange (GATHER, SINGLE, [])
-                                                remote exchange (REPARTITION, HASH, [i_brand_id_1063, i_class_id_1065, i_category_id_1067])
-                                                    intermediate aggregation over (i_brand_id_1063, i_class_id_1065, i_category_id_1067)
-                                                        join (INNER, REPLICATED):
-                                                            partial aggregation over (ws_item_sk_1021)
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ws_item_sk_1021::EQUAL, ws_sold_date_sk_1052::EQUAL)
-                                                                        scan web_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            local exchange (GATHER, SINGLE, [])
-                                                                remote exchange (REPLICATE, BROADCAST, [])
-                                                                    join (INNER, PARTITIONED):
-                                                                        remote exchange (REPARTITION, HASH, [i_item_sk_1056])
-                                                                            dynamic filter (i_item_sk_1056::EQUAL)
-                                                                                scan item
-                                                                        final aggregation over (i_item_sk_1112)
-                                                                            local exchange (GATHER, SINGLE, [])
-                                                                                remote exchange (REPARTITION, HASH, [i_item_sk_1112])
-                                                                                    partial aggregation over (i_item_sk_1112)
-                                                                                        join (INNER, PARTITIONED, can skip output duplicates):
-                                                                                            remote exchange (REPARTITION, HASH, [i_brand_id_1119, i_class_id_1121, i_category_id_1123])
-                                                                                                dynamic filter (i_brand_id_1119::EQUAL, i_class_id_1121::EQUAL, i_category_id_1123::EQUAL)
-                                                                                                    scan item
-                                                                                            final aggregation over (brand_id_1136, class_id_1137, category_id_1138)
-                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_1175, i_class_id_1177, i_category_id_1179])
-                                                                                                        intermediate aggregation over (i_brand_id_1175, i_class_id_1177, i_category_id_1179)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (ss_item_sk_1143)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (ss_item_sk_1143::EQUAL, ss_sold_date_sk_1164::EQUAL)
-                                                                                                                            scan store_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_1266, i_class_id_1268, i_category_id_1270])
-                                                                                                        intermediate aggregation over (i_brand_id_1266, i_class_id_1268, i_category_id_1270)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (cs_item_sk_1236)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (cs_item_sk_1236::EQUAL, cs_sold_date_sk_1255::EQUAL)
-                                                                                                                            scan catalog_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                                                                                    remote exchange (REPARTITION, HASH, [i_brand_id_1357, i_class_id_1359, i_category_id_1361])
-                                                                                                        intermediate aggregation over (i_brand_id_1357, i_class_id_1359, i_category_id_1361)
-                                                                                                            join (INNER, REPLICATED):
-                                                                                                                partial aggregation over (ws_item_sk_1315)
-                                                                                                                    join (INNER, REPLICATED):
-                                                                                                                        dynamic filter (ws_item_sk_1315::EQUAL, ws_sold_date_sk_1346::EQUAL)
-                                                                                                                            scan web_sales
-                                                                                                                        local exchange (GATHER, SINGLE, [])
-                                                                                                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                                scan date_dim
-                                                                                                                local exchange (GATHER, SINGLE, [])
-                                                                                                                    remote exchange (REPLICATE, BROADCAST, [])
-                                                                                                                        scan item
-                                        local exchange (GATHER, SINGLE, [])
-                                            remote exchange (REPLICATE, BROADCAST, [])
-                                                final aggregation over ()
-                                                    local exchange (GATHER, SINGLE, [])
-                                                        remote exchange (GATHER, SINGLE, [])
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ss_sold_date_sk_1435::EQUAL)
-                                                                        scan store_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (cs_sold_date_sk_1502::EQUAL)
-                                                                        scan catalog_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
-                                                            partial aggregation over ()
-                                                                join (INNER, REPLICATED):
-                                                                    dynamic filter (ws_sold_date_sk_1569::EQUAL)
-                                                                        scan web_sales
-                                                                    local exchange (GATHER, SINGLE, [])
-                                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                                            scan date_dim
+                                                remote exchange (REPLICATE, BROADCAST, [])
+                                                    final aggregation over ()
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            remote exchange (GATHER, SINGLE, [])
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ss_sold_date_sk_1435::EQUAL)
+                                                                            scan store_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (cs_sold_date_sk_1502::EQUAL)
+                                                                            scan catalog_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim
+                                                                partial aggregation over ()
+                                                                    join (INNER, REPLICATED):
+                                                                        dynamic filter (ws_sold_date_sk_1569::EQUAL)
+                                                                            scan web_sales
+                                                                        local exchange (GATHER, SINGLE, [])
+                                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                                scan date_dim

@@ -7,15 +7,16 @@ local exchange (GATHER, SINGLE, [])
                         final aggregation over (s_state_gid, s_county_gid, groupid)
                             local exchange (REPARTITION, HASH, [s_state_gid, s_county_gid, groupid])
                                 remote exchange (REPARTITION, HASH, [s_state_gid, s_county_gid, groupid])
-                                    partial aggregation over (s_state_gid, s_county_gid, groupid)
+                                    intermediate aggregation over (s_state_gid, s_county_gid, groupid)
                                         join (INNER, REPLICATED):
                                             join (INNER, REPLICATED):
-                                                join (INNER, REPLICATED):
-                                                    dynamic filter (ss_store_sk::EQUAL, ss_sold_date_sk::EQUAL)
-                                                        scan store_sales
-                                                    local exchange (GATHER, SINGLE, [])
-                                                        remote exchange (REPLICATE, BROADCAST, [])
-                                                            scan date_dim
+                                                partial aggregation over (ss_store_sk)
+                                                    join (INNER, REPLICATED):
+                                                        dynamic filter (ss_store_sk::EQUAL, ss_sold_date_sk::EQUAL)
+                                                            scan store_sales
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                scan date_dim
                                                 local exchange (GATHER, SINGLE, [])
                                                     remote exchange (REPLICATE, BROADCAST, [])
                                                         dynamic filter (s_state::EQUAL)

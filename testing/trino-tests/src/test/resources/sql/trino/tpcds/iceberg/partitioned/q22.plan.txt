@@ -5,16 +5,18 @@ local exchange (GATHER, SINGLE, [])
                 final aggregation over (i_product_name_gid, i_brand_gid, i_class_gid, i_category_gid, groupid)
                     local exchange (REPARTITION, HASH, [i_product_name_gid, i_brand_gid, i_class_gid, i_category_gid, groupid])
                         remote exchange (REPARTITION, HASH, [i_product_name_gid, i_brand_gid, i_class_gid, i_category_gid, groupid])
-                            partial aggregation over (i_product_name_gid, i_brand_gid, i_class_gid, i_category_gid, groupid)
+                            intermediate aggregation over (i_product_name_gid, i_brand_gid, i_class_gid, i_category_gid, groupid)
                                 local exchange (REPARTITION, HASH, [i_product_name])
                                     remote exchange (REPARTITION, HASH, [i_product_name])
-                                        join (INNER, REPLICATED):
+                                        intermediate aggregation over (i_product_name, i_brand, i_class, i_category)
                                             join (INNER, REPLICATED):
-                                                dynamic filter (inv_item_sk::EQUAL, inv_date_sk::EQUAL)
-                                                    scan inventory
+                                                partial aggregation over (inv_item_sk)
+                                                    join (INNER, REPLICATED):
+                                                        dynamic filter (inv_item_sk::EQUAL, inv_date_sk::EQUAL)
+                                                            scan inventory
+                                                        local exchange (GATHER, SINGLE, [])
+                                                            remote exchange (REPLICATE, BROADCAST, [])
+                                                                scan date_dim
                                                 local exchange (GATHER, SINGLE, [])
                                                     remote exchange (REPLICATE, BROADCAST, [])
-                                                        scan date_dim
-                                            local exchange (GATHER, SINGLE, [])
-                                                remote exchange (REPLICATE, BROADCAST, [])
-                                                    scan item
+                                                        scan item
