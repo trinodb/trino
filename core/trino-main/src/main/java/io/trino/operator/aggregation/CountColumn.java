@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.LongState;
+import io.trino.operator.window.CombinableWindowAccumulator;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.AggregationFunction;
@@ -30,6 +31,7 @@ import io.trino.spi.function.TypeParameter;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
 
+import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
 import static io.trino.spi.type.BigintType.BIGINT;
 
 @AggregationFunction(value = "count", windowAccumulator = CountColumn.CountColumnWindowAccumulator.class)
@@ -61,7 +63,7 @@ public final class CountColumn
     }
 
     public static class CountColumnWindowAccumulator
-            implements WindowAccumulator
+            implements CombinableWindowAccumulator
     {
         private long count;
 
@@ -88,6 +90,10 @@ public final class CountColumn
         @Override
         public void addInput(WindowIndex index, int startPosition, int endPosition)
         {
+            if (!mayHaveNull(index, 0)) {
+                count += endPosition - startPosition + 1;
+                return;
+            }
             for (int i = startPosition; i <= endPosition; i++) {
                 if (!index.isNull(0, i)) {
                     count++;
@@ -98,12 +104,28 @@ public final class CountColumn
         @Override
         public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
         {
+            if (!mayHaveNull(index, 0)) {
+                count -= endPosition - startPosition + 1;
+                return true;
+            }
             for (int i = startPosition; i <= endPosition; i++) {
                 if (!index.isNull(0, i)) {
                     count--;
                 }
             }
             return true;
+        }
+
+        @Override
+        public void combine(CombinableWindowAccumulator other)
+        {
+            count += ((CountColumnWindowAccumulator) other).count;
+        }
+
+        @Override
+        public boolean shouldCombine(WindowIndex index)
+        {
+            return mayHaveNull(index, 0);
         }
 
         @Override

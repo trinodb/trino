@@ -28,6 +28,7 @@ import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.StandardTypes;
 import io.trino.type.BigintOperators;
 
+import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
 import static io.trino.spi.type.BigintType.BIGINT;
 
 @AggregationFunction(value = "sum", windowAccumulator = BigintSumAggregation.LongSumWindowAccumulator.class)
@@ -89,8 +90,9 @@ public final class BigintSumAggregation
         @Override
         public void addInput(WindowIndex index, int startPosition, int endPosition)
         {
+            boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!index.isNull(0, i)) {
+                if (!checkNulls || !index.isNull(0, i)) {
                     sum = BigintOperators.add(sum, index.getLong(0, i));
                     count++;
                 }
@@ -100,8 +102,9 @@ public final class BigintSumAggregation
         @Override
         public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
         {
+            boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!index.isNull(0, i)) {
+                if (!checkNulls || !index.isNull(0, i)) {
                     long value = index.getLong(0, i);
                     long newSum = sum - value;
                     if (((sum ^ value) & (sum ^ newSum)) < 0) {

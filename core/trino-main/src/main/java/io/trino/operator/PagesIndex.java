@@ -50,6 +50,7 @@ import it.unimi.dsi.fastutil.ints.IntArrayList;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
+import java.util.Arrays;
 import java.util.ConcurrentModificationException;
 import java.util.Iterator;
 import java.util.List;
@@ -103,6 +104,8 @@ public class PagesIndex
     private final LongArrayList valueAddresses;
     private final ObjectArrayList<Block>[] channels;
     private final boolean[] variableWidthChannels;
+    private final boolean[] channelsMayHaveNull;
+    private final boolean[] compactedChannelsMayHaveNull;
     private final IntArrayList positionCounts;
     private final boolean eagerCompact;
 
@@ -140,6 +143,8 @@ public class PagesIndex
         for (int i = 0; i < variableWidthChannels.length; i++) {
             variableWidthChannels[i] = !(types.get(i) instanceof FixedWidthType);
         }
+        channelsMayHaveNull = new boolean[types.size()];
+        compactedChannelsMayHaveNull = new boolean[types.size()];
 
         positionCounts = new IntArrayList(1024);
 
@@ -232,6 +237,8 @@ public class PagesIndex
             channel.clear();
             channel.trim();
         }
+        Arrays.fill(channelsMayHaveNull, false);
+        Arrays.fill(compactedChannelsMayHaveNull, false);
         valueAddresses.clear();
         valueAddresses.trim();
         positionCount = 0;
@@ -263,6 +270,9 @@ public class PagesIndex
                 block = block.copyRegion(0, block.getPositionCount());
             }
             channels[i].add(block);
+            if (block.mayHaveNull()) {
+                channelsMayHaveNull[i] = true;
+            }
             pagesMemorySize += block.getRetainedSizeInBytes();
         }
 
@@ -291,14 +301,22 @@ public class PagesIndex
         }
         for (int channel = 0; channel < types.size(); channel++) {
             ObjectArrayList<Block> blocks = channels[channel];
+            boolean trackCompactedNulls = channelsMayHaveNull[channel] && !compactedChannelsMayHaveNull[channel];
             for (int i = nextBlockToCompact; i < blocks.size(); i++) {
                 Block block = blocks.get(i);
 
                 // Copy the block to compact its size
                 Block compactedBlock = block.copyRegion(0, block.getPositionCount());
                 blocks.set(i, compactedBlock);
+                if (trackCompactedNulls && compactedBlock.mayHaveNull()) {
+                    compactedChannelsMayHaveNull[channel] = true;
+                    trackCompactedNulls = false;
+                }
                 pagesMemorySize -= block.getRetainedSizeInBytes();
                 pagesMemorySize += compactedBlock.getRetainedSizeInBytes();
+            }
+            if (channelsMayHaveNull[channel]) {
+                channelsMayHaveNull[channel] = compactedChannelsMayHaveNull[channel];
             }
         }
         nextBlockToCompact = channels[0].size();
@@ -311,7 +329,7 @@ public class PagesIndex
         long channelsArraySize = elementsSize * channels.length;
         long addressesArraySize = sizeOf(valueAddresses.elements());
         long positionCountsSize = sizeOf(positionCounts.elements());
-        return INSTANCE_SIZE + pagesMemorySize + channelsArraySize + addressesArraySize + positionCountsSize;
+        return INSTANCE_SIZE + pagesMemorySize + channelsArraySize + addressesArraySize + positionCountsSize + sizeOf(channelsMayHaveNull) + sizeOf(compactedChannelsMayHaveNull);
     }
 
     public Type getType(int channel)
@@ -538,6 +556,11 @@ public class PagesIndex
             runLength++;
         }
         return runLength;
+    }
+
+    public boolean mayHaveNull(int channel)
+    {
+        return channelsMayHaveNull[channel];
     }
 
     public boolean isNull(int channel, int position)

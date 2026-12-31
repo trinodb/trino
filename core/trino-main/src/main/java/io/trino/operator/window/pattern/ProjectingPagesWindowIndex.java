@@ -149,6 +149,15 @@ public class ProjectingPagesWindowIndex
     }
 
     @Override
+    public boolean mayHaveNull(int channel)
+    {
+        if (channel < firstProjectedChannel) {
+            return pagesIndex.mayHaveNull(channel);
+        }
+        return true;
+    }
+
+    @Override
     public boolean isNull(int channel, int position)
     {
         if (channel < firstProjectedChannel) {

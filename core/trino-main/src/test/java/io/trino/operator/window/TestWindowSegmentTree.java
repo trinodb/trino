@@ -118,6 +118,12 @@ public class TestWindowSegmentTree
         assertMatchesFreshAggregation("checksum", new Column(VARCHAR, withNulls(row -> utf8Slice("value %03d".formatted(random(row, 1000))))));
         // the sum of a few values overflows 128 bits
         assertMatchesFreshAggregation("avg", new Column(createDecimalType(38), withNulls(row -> Int128.valueOf(LARGE_DECIMAL.add(BigInteger.valueOf(random(row, 1000)))))));
+        assertIsCloseToFreshAggregation(
+                "count",
+                0,
+                FRAME_SEQUENCES,
+                ImmutableList.copyOf(FrameExclusion.values()),
+                new Column(BIGINT, withNulls(row -> random(row, 1000))));
     }
 
     @Test

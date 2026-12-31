@@ -35,6 +35,7 @@ import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
 
+import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.Int128Math.addWithOverflow;
 
@@ -156,8 +157,9 @@ public final class DecimalSumAggregation
 
         private void accumulate(WindowIndex index, int startPosition, int endPosition, boolean subtract)
         {
+            boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (index.isNull(0, i)) {
+                if (checkNulls && index.isNull(0, i)) {
                     continue;
                 }
 

@@ -14,6 +14,7 @@
 package io.trino.operator.window;
 
 import io.trino.spi.function.WindowAccumulator;
+import io.trino.spi.function.WindowIndex;
 
 /**
  * A window accumulator that can add the rows of another accumulator without reading them again.
@@ -28,4 +29,13 @@ public interface CombinableWindowAccumulator
      * @param other an accumulator created by the same factory as this accumulator
      */
     void combine(CombinableWindowAccumulator other);
+
+    /**
+     * Returns false when {@link #addInput} already runs in constant time for {@code index}, so building a
+     * {@link WindowSegmentTree} would do extra work and allocate unneeded nodes.
+     */
+    default boolean shouldCombine(WindowIndex index)
+    {
+        return true;
+    }
 }

@@ -20,6 +20,20 @@ import io.trino.spi.function.WindowIndex;
 public interface InternalWindowIndex
         extends WindowIndex
 {
+    /**
+     * Returns {@code false} only when {@code channel} contains no nulls anywhere in the underlying index
+     * (not just the current partition). Returning {@code true} is always safe.
+     */
+    default boolean mayHaveNull(int channel)
+    {
+        return true;
+    }
+
+    static boolean mayHaveNull(WindowIndex index, int channel)
+    {
+        return !(index instanceof InternalWindowIndex internalIndex) || internalIndex.mayHaveNull(channel);
+    }
+
     @UsedByGeneratedCode
     Block getRawBlock(int channel, int position);
 

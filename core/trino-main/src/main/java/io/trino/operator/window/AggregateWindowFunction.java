@@ -307,7 +307,8 @@ public class AggregateWindowFunction
     // Add a range of a frame that is built from scratch, reusing the work done for earlier frames when possible.
     private void accumulateWithSegmentTree(int start, int end)
     {
-        if (accumulator instanceof CombinableWindowAccumulator combinableAccumulator) {
+        if (accumulator instanceof CombinableWindowAccumulator combinableAccumulator
+                && combinableAccumulator.shouldCombine(windowIndex)) {
             segmentTree.addInput(combinableAccumulator, start, end);
         }
         else {
