@@ -36,7 +36,9 @@ import java.util.Set;
 import static io.trino.geospatial.GeometryType.LINE_STRING;
 import static io.trino.geospatial.GeometryType.MULTI_POINT;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static java.lang.Math.addExact;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNull;
 
 /**
  * A set of functions to convert between geometries and encoded polylines.
@@ -62,32 +64,13 @@ public final class EncodedPolylineFunctions
     {
         List<Coordinate> coordinates = new ArrayList<>();
 
-        int index = 0;
-        int latitude = 0;
-        int longitude = 0;
+        PolylineReader reader = new PolylineReader(polyline);
+        long latitude = 0;
+        long longitude = 0;
 
-        while (index < polyline.length()) {
-            int result = 1;
-            int shift = 0;
-            int bytes;
-            do {
-                bytes = polyline.charAt(index++) - 63 - 1;
-                result += bytes << shift;
-                shift += 5;
-            }
-            while (bytes >= 0x1F);
-            latitude += (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
-
-            result = 1;
-            shift = 0;
-            do {
-                bytes = polyline.charAt(index++) - 63 - 1;
-                result += bytes << shift;
-                shift += 5;
-            }
-            while (bytes >= 0x1F);
-            longitude += (result & 1) != 0 ? ~(result >> 1) : (result >> 1);
-
+        while (reader.hasNext()) {
+            latitude = addDelta(latitude, reader.nextDelta());
+            longitude = addDelta(longitude, reader.nextDelta());
             coordinates.add(new Coordinate(longitude * 1e-5, latitude * 1e-5));
         }
 
@@ -98,6 +81,16 @@ public final class EncodedPolylineFunctions
 
         CoordinateSequence sequence = new CoordinateArraySequence(coordinates.toArray(new Coordinate[0]));
         return new LineString(sequence, GEOMETRY_FACTORY);
+    }
+
+    private static long addDelta(long value, long delta)
+    {
+        try {
+            return addExact(value, delta);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid encoded polyline: value out of range", e);
+        }
     }
 
     @Description("Encodes a linestring or multipoint geometry to a polyline")
@@ -152,6 +145,47 @@ public final class EncodedPolylineFunctions
         GeometryType type = GeometryType.getForJtsGeometryType(geometry.getGeometryType());
         if (!validTypes.contains(type)) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("%s only applies to %s. Input type is: %s", function, Joiner.on(" or ").join(validTypes), type));
+        }
+    }
+
+    private static final class PolylineReader
+    {
+        private final String polyline;
+        private int index;
+
+        public PolylineReader(String polyline)
+        {
+            this.polyline = requireNonNull(polyline, "polyline is null");
+        }
+
+        public boolean hasNext()
+        {
+            return index < polyline.length();
+        }
+
+        public long nextDelta()
+        {
+            long value = 0;
+            int shift = 0;
+            int chunk;
+            do {
+                if (index >= polyline.length()) {
+                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid encoded polyline: unexpected end of input");
+                }
+                chunk = polyline.charAt(index) - 63;
+                index++;
+                if (chunk < 0 || chunk > 0x3F) {
+                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid encoded polyline: invalid character at position " + index);
+                }
+                // The encoder writes a non-negative long, so the 13th chunk holds only its 3 highest bits
+                if (shift == 60 && chunk > 0x7) {
+                    throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid encoded polyline: value out of range");
+                }
+                value |= (long) (chunk & 0x1F) << shift;
+                shift += 5;
+            }
+            while (chunk >= 0x20);
+            return (value & 1) != 0 ? ~(value >> 1) : (value >> 1);
         }
     }
 }
