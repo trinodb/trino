@@ -14,6 +14,7 @@
 package io.trino.metadata;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
@@ -24,6 +25,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.trino.Session;
+import io.trino.cache.NonEvictableCache;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.execution.TaskId;
@@ -93,6 +95,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.metadata.PropertyUtil.evaluateProperties;
 import static io.trino.metadata.PropertyUtil.toSqlProperties;
 import static io.trino.spi.ErrorType.USER_ERROR;
@@ -110,6 +113,7 @@ import static io.trino.sql.routine.SqlRoutineAnalyzer.getLanguage;
 import static io.trino.sql.routine.SqlRoutineAnalyzer.getLanguageName;
 import static io.trino.sql.routine.SqlRoutineAnalyzer.getProperties;
 import static io.trino.sql.routine.SqlRoutineAnalyzer.isRunAsInvoker;
+import static java.time.Duration.ofHours;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
@@ -120,11 +124,13 @@ public class LanguageFunctionManager
     private static final Logger log = Logger.get(LanguageFunctionManager.class);
     public static final String QUERY_LOCAL_SCHEMA = "$query";
     private static final String SQL_FUNCTION_PREFIX = "$trino_sql_";
+    private static final int VALIDATED_ENGINE_FUNCTIONS_CACHE_SIZE = 10_000;
     private final SqlParser parser;
     private final TypeManager typeManager;
     private final GroupProvider groupProvider;
     private final BlockEncodingSerde blockEncodingSerde;
     private final LanguageFunctionEngineManager engineManager;
+    private final NonEvictableCache<FunctionId, Boolean> validatedEngineFunctionsCache;
     private PlannerContext plannerContext;
     private SqlRoutineAnalyzer analyzer;
     private SqlRoutinePlanner planner;
@@ -143,6 +149,12 @@ public class LanguageFunctionManager
         this.groupProvider = requireNonNull(groupProvider, "groupProvider is null");
         this.blockEncodingSerde = requireNonNull(blockEncodingSerde, "blockEncodingSerde is null");
         this.engineManager = requireNonNull(engineManager, "engineManager is null");
+        // Keys are fixed-size content-hashed FunctionIds rather than function source, so 10,000 entries
+        // matches the default expression cache capacity with small memory overhead; expire entries after
+        // an hour so unused entries are not retained indefinitely.
+        this.validatedEngineFunctionsCache = buildNonEvictableCache(CacheBuilder.newBuilder()
+                .maximumSize(VALIDATED_ENGINE_FUNCTIONS_CACHE_SIZE)
+                .expireAfterWrite(ofHours(1)));
     }
 
     // There is a circular dependency between LanguageFunctionManager and MetadataManager.
@@ -774,7 +786,12 @@ public class LanguageFunctionManager
                 if (engineFunction) {
                     LanguageFunctionDefinition definition = engineFunctionDefinition(functionContext(accessControl));
                     Optional<FunctionId> contentHashId = createEngineFunctionId(definition);
-                    validateEngineFunction(definition);
+                    // Validate independently on concurrent misses rather than using a loading cache so a failure
+                    // or cancellation in one query cannot block or fail other queries validating the same function.
+                    if (contentHashId.isEmpty() || validatedEngineFunctionsCache.getIfPresent(contentHashId.get()) == null) {
+                        validateEngineFunction(definition);
+                        contentHashId.ifPresent(functionId -> validatedEngineFunctionsCache.put(functionId, true));
+                    }
                     resolvedFunctionId = contentHashId.orElseGet(functionMetadata::getFunctionId);
                     data = LanguageFunctionData.ofDefinition(definition, getCharVarcharCoercion(session));
                     return;

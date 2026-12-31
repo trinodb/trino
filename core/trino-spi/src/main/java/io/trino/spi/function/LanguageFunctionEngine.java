@@ -25,6 +25,13 @@ public interface LanguageFunctionEngine
 
     List<PropertyMetadata<?>> getFunctionProperties();
 
+    /**
+     * Validates the scalar function definition and properties.
+     * <p>
+     * Successful validations may be cached across queries, and concurrent queries may invoke this
+     * method concurrently for the same definition. Validation must therefore be thread-safe and
+     * depend only on its arguments.
+     */
     void validateScalarFunction(
             Type returnType,
             List<Type> argumentTypes,
