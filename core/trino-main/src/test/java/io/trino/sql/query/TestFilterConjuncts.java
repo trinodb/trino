@@ -139,6 +139,23 @@ public class TestFilterConjuncts
     }
 
     @Test
+    public void testRanking()
+    {
+        String timestamps = IntStream.range(0, 400)
+                .mapToObj(index -> "TIMESTAMP '" + START.plusDays(2L * index) + " 00:00:00.000'")
+                .collect(joining(", "));
+        for (String window : List.of("()", "(ORDER BY ts)")) {
+            for (String predicate : List.of(EXCLUDED, "date_trunc('day', ts) NOT IN (" + timestamps + ")")) {
+                MaterializedResultWithPlan result = runner.executeWithPlan(
+                        SESSION,
+                        "SELECT count(*) FROM (SELECT *, row_number() OVER " + window + " AS rn FROM dates) WHERE rn <= 100 AND " + predicate);
+                assertThat(result.result().getOnlyValue()).isEqualTo(2L);
+                assertSingleNotIn(result);
+            }
+        }
+    }
+
+    @Test
     public void testJoin()
     {
         MaterializedResultWithPlan result = runner.executeWithPlan(

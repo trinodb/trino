@@ -20,6 +20,7 @@ import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.DomainTranslator.ExtractionResult;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -30,6 +31,7 @@ import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrExpressions.mayFail;
+import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 
@@ -92,6 +94,28 @@ public final class FilterConjuncts
     public TupleDomain<Symbol> tupleDomain()
     {
         return tupleDomain;
+    }
+
+    /// The caller has established that the source enforces this symbol's entire domain.
+    public Expression remainingPredicate(Symbol enforcedSymbol)
+    {
+        TupleDomain<Symbol> enforced = tupleDomain.filter((symbol, _) -> symbol.equals(enforcedSymbol));
+        // The extracted domains used to precede the remainder. Keep safe
+        // predicates ahead of expressions they can protect from failure.
+        List<Expression> guards = new ArrayList<>();
+        List<Expression> remaining = new ArrayList<>();
+        for (Conjunct conjunct : conjuncts) {
+            if (conjunct.isEnforcedBy(enforced)) {
+                continue;
+            }
+            if (conjunct.exact() && !mayFail(plannerContext, getCharVarcharCoercion(session), conjunct.expression())) {
+                guards.add(conjunct.expression());
+            }
+            else {
+                remaining.add(conjunct.expression());
+            }
+        }
+        return combineConjuncts(combineConjuncts(guards), combineConjuncts(remaining));
     }
 
     record Conjunct(Expression expression, TupleDomain<Symbol> domain, boolean exact)
