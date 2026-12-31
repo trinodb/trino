@@ -20,6 +20,7 @@ import io.airlift.log.Logger;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.trace.Tracer;
+import io.trino.blob.cache.local.PageFile.BlobMetadata;
 import io.trino.spi.cache.Blob;
 import io.trino.spi.cache.BlobSource;
 import io.trino.spi.cache.CacheKey;
@@ -45,6 +46,7 @@ import static java.lang.Math.ceilDiv;
 import static java.lang.Math.toIntExact;
 import static java.lang.Math.unsignedMultiplyHigh;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.MILLISECONDS;
 
 /**
  * Caches pages of blobs in files on local disks. All catalogs of the node share one instance.
@@ -126,10 +128,9 @@ public final class LocalBlobCache
             return Optional.empty();
         }
         try {
-            // Always ask the source, even when all pages are cached. Callers use the length to find out
-            // whether a file still exists, for example Delta Lake to find the end of its transaction log.
-            long length = source.length();
-            return Optional.of(new LocalBlob(tracer, this, key, PageId.firstPage(key, catalogSalt.value(), pageSize), source, length, statistics));
+            PageId firstPage = PageId.firstPage(key, catalogSalt.value(), pageSize);
+            BlobMetadata metadata = blobMetadata(firstPage, source);
+            return Optional.of(new LocalBlob(tracer, this, key, firstPage, source, metadata, statistics));
         }
         catch (Throwable e) {
             // The cache owns the source until a blob is returned, so it must not stay open
@@ -139,6 +140,21 @@ public final class LocalBlobCache
             throwIfUnchecked(e);
             throw new RuntimeException(e);
         }
+    }
+
+    private BlobMetadata blobMetadata(PageId firstPage, BlobSource source)
+            throws IOException
+    {
+        boolean canRememberLength = source.canRememberLength();
+        if (canRememberLength) {
+            Optional<BlobMetadata> remembered = directory(firstPage).rememberedLength(firstPage);
+            if (remembered.isPresent()) {
+                return remembered.orElseThrow();
+            }
+        }
+        // Some readers rely on asking storage on every open to detect deletion, even on a cache hit.
+        // Delta Lake uses this to find the end of its transaction log.
+        return new BlobMetadata(source.length(), MILLISECONDS.toSeconds(System.currentTimeMillis()), canRememberLength);
     }
 
     /**

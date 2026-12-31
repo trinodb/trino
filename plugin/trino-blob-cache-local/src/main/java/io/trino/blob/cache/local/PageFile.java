@@ -41,18 +41,19 @@ import static java.util.Objects.requireNonNull;
  * a small read is a single request for only the blocks it needs. Every block can be checked by itself:
  * <pre>
  * byte[] payload, which fills all but the last block
- * long   length of the blob
- * int    write time in seconds since the epoch
+ * long   length of the blob, with the sign bit set on page zero for a remembered length
+ * int    write time, or length lookup time on page zero for a remembered length, in seconds since the epoch
  * byte[] seal of the above, see {@link PageProtection}
  * </pre>
  */
 final class PageFile
         implements Closeable
 {
-    static final int FORMAT_VERSION = 1;
+    static final int FORMAT_VERSION = 2;
     static final int BLOCK_SIZE = 4096;
 
     static final int METADATA_SIZE = Long.BYTES + Integer.BYTES;
+    private static final long REMEMBERED_LENGTH = Long.MIN_VALUE;
     private static final BufferPool BUFFERS = new BufferPool(64 * BLOCK_SIZE);
 
     private final PageId page;
@@ -84,29 +85,35 @@ final class PageFile
     }
 
     /**
-     * Returns the length of the blob according to the file of one of its pages.
+     * Reads the blob length and timestamp from the first block after checking its seal.
      */
-    static long readBlobLength(PageProtection protection, Path path, PageId page)
+    static BlobMetadata readBlobMetadata(PageProtection protection, Path path, PageId page)
             throws IOException
     {
+        ByteBuffer block = BUFFERS.take();
         try (FileChannel channel = FileChannel.open(path, READ, NOFOLLOW_LINKS)) {
             int size = (int) min(channel.size(), BLOCK_SIZE);
             int trailerSize = trailerSize(protection);
             if (size <= trailerSize) {
                 throw new CorruptPageException("Page file is truncated");
             }
-            ByteBuffer block = ByteBuffer.allocate(size);
-            readFully(channel, block, 0);
+            readFully(channel, block.clear().limit(size), 0);
             protection.opener(page).open(block, 0, size, 0);
-            return block.getLong(size - trailerSize);
+            long encodedLength = block.getLong(size - trailerSize);
+            long timestampSeconds = Integer.toUnsignedLong(block.getInt(size - trailerSize + Long.BYTES));
+            return new BlobMetadata(encodedLength & ~REMEMBERED_LENGTH, timestampSeconds, (encodedLength & REMEMBERED_LENGTH) != 0);
+        }
+        finally {
+            BUFFERS.release(block);
         }
     }
 
-    static void write(PageProtection protection, Path path, PageId page, int pageSize, long blobLength, long writeTimeSeconds, byte[] data, int offset, int length)
+    static void write(PageProtection protection, Path path, PageId page, int pageSize, long blobLength, boolean rememberLength, long timestampSeconds, byte[] data, int offset, int length)
             throws IOException
     {
         verify(length > 0 && length == payloadLength(page, pageSize, blobLength), "Unexpected length of page %s: %s", page, length);
 
+        long encodedLength = rememberLength ? blobLength | REMEMBERED_LENGTH : blobLength;
         BlockSealer sealer = protection.sealer(page);
         int fullBlockPayload = BLOCK_SIZE - trailerSize(protection);
         ByteBuffer file = BUFFERS.take();
@@ -115,8 +122,8 @@ final class PageFile
             for (int position = 0; position < length; position += fullBlockPayload) {
                 int blockStart = file.position();
                 file.put(data, offset + position, min(fullBlockPayload, length - position))
-                        .putLong(blobLength)
-                        .putInt((int) writeTimeSeconds);
+                        .putLong(encodedLength)
+                        .putInt((int) timestampSeconds);
                 sealer.seal(file, blockStart, position / fullBlockPayload);
                 if (!file.hasRemaining()) {
                     writeFully(channel, file.flip());
@@ -155,8 +162,9 @@ final class PageFile
     }
 
     /**
-     * Reads a range of the page, and returns the time the page was written, in seconds since the
-     * epoch. The buffer may be partially overwritten when this method fails.
+     * Reads a range of the page and returns the timestamp used for expiry, in seconds since the epoch.
+     * This is the write time or, for a remembered length on page zero, the length lookup time.
+     * The buffer may be partially overwritten when this method fails.
      *
      * @throws CorruptPageException when the file does not hold the page of a blob of the expected length
      */
@@ -166,7 +174,7 @@ final class PageFile
         verify(position >= 0 && length > 0 && length <= payloadLength - position, "Read outside of page %s", page);
         int end = position + length;
         int endBlock = ceilDiv(end, fullBlockPayload);
-        long writeTimeSeconds = 0;
+        long timestampSeconds = 0;
         ByteBuffer blocks = BUFFERS.take();
         try {
             int block = position / fullBlockPayload;
@@ -179,10 +187,10 @@ final class PageFile
                     int blockStart = (block - firstBlock) * BLOCK_SIZE;
                     int payload = blockPayload(block);
                     opener.open(blocks, blockStart, payload + trailerSize, block);
-                    if (blocks.getLong(blockStart + payload) != blobLength) {
+                    if ((blocks.getLong(blockStart + payload) & ~REMEMBERED_LENGTH) != blobLength) {
                         throw new CorruptPageException("Page is of a blob of another length");
                     }
-                    writeTimeSeconds = Integer.toUnsignedLong(blocks.getInt(blockStart + payload + Long.BYTES));
+                    timestampSeconds = Integer.toUnsignedLong(blocks.getInt(blockStart + payload + Long.BYTES));
 
                     int skipped = position - block * fullBlockPayload;
                     int copied = min(payload - skipped, end - position);
@@ -195,7 +203,7 @@ final class PageFile
         finally {
             BUFFERS.release(blocks);
         }
-        return writeTimeSeconds;
+        return timestampSeconds;
     }
 
     private int blockPayload(int block)
@@ -241,4 +249,6 @@ final class PageFile
     {
         channel.close();
     }
+
+    record BlobMetadata(long length, long timestampSeconds, boolean canRememberLength) {}
 }

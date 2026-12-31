@@ -102,7 +102,6 @@ public class TestIcebergLocalCacheFileOperations
                         .add(new CacheOperation("LocalCache.readCached", METADATA_JSON))
                         .add(new CacheOperation("LocalCache.writeCache", METADATA_JSON))
                         .add(new CacheOperation("LocalCache.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Input.readFully", MANIFEST), 2)
                         .addCopies(new CacheOperation("LocalCache.readCached", MANIFEST), 2)
                         .addCopies(new CacheOperation("LocalCache.writeCache", MANIFEST), 2)
@@ -113,9 +112,7 @@ public class TestIcebergLocalCacheFileOperations
                 ImmutableMultiset.<CacheOperation>builder()
                         .addCopies(new CacheOperation("LocalCache.readCached", DATA), 2)
                         .add(new CacheOperation("LocalCache.readCached", METADATA_JSON))
-                        .add(new CacheOperation("InputFile.length", METADATA_JSON))
                         .add(new CacheOperation("LocalCache.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("LocalCache.readCached", MANIFEST), 2)
                         .build());
 
@@ -134,7 +131,6 @@ public class TestIcebergLocalCacheFileOperations
                         .addCopies(new CacheOperation("LocalCache.readCached", METADATA_JSON), 2)
                         .add(new CacheOperation("LocalCache.writeCache", METADATA_JSON))
                         .add(new CacheOperation("LocalCache.readCached", SNAPSHOT))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .addCopies(new CacheOperation("Input.readFully", MANIFEST), 3)
                         .addCopies(new CacheOperation("LocalCache.readCached", MANIFEST), 5)
                         .addCopies(new CacheOperation("LocalCache.writeCache", MANIFEST), 3)
@@ -146,8 +142,6 @@ public class TestIcebergLocalCacheFileOperations
                         .addCopies(new CacheOperation("LocalCache.readCached", METADATA_JSON), 2)
                         .add(new CacheOperation("LocalCache.readCached", SNAPSHOT))
                         .addCopies(new CacheOperation("LocalCache.readCached", MANIFEST), 5)
-                        .add(new CacheOperation("InputFile.length", METADATA_JSON))
-                        .add(new CacheOperation("InputFile.length", SNAPSHOT))
                         .build());
     }
 
