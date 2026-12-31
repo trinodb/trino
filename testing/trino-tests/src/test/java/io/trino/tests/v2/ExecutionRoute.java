@@ -19,6 +19,7 @@ import io.opentelemetry.api.common.AttributeKey;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.sdk.trace.data.EventData;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.trino.execution.ExecutionFailureInfo;
 import io.trino.execution.QueryInfo;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
@@ -27,6 +28,7 @@ import io.trino.execution.buffer.BufferState;
 import io.trino.execution.buffer.OutputBufferInfo;
 import io.trino.operator.OperatorStats;
 import io.trino.operator.PipelineStats;
+import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
@@ -128,13 +130,15 @@ public record ExecutionRoute(QueryId queryId, List<TaskRoute> tasks, List<String
      * them. They are final only once the task state is done.
      *
      * @param noMoreSplits the sources whose last split the task received
+     * @param failures the error code and first message line of each failure the task reported
      */
-    public record TaskEnd(long userMemoryBytes, long revocableMemoryBytes, long peakUserMemoryBytes, BufferState bufferState, long rowsSent, long pagesSent, long bufferedBytes, Set<PlanNodeId> noMoreSplits)
+    public record TaskEnd(long userMemoryBytes, long revocableMemoryBytes, long peakUserMemoryBytes, BufferState bufferState, long rowsSent, long pagesSent, long bufferedBytes, Set<PlanNodeId> noMoreSplits, List<String> failures)
     {
         public TaskEnd
         {
             requireNonNull(bufferState, "bufferState is null");
             noMoreSplits = ImmutableSet.copyOf(noMoreSplits);
+            failures = ImmutableList.copyOf(failures);
         }
     }
 
@@ -381,7 +385,18 @@ public record ExecutionRoute(QueryId queryId, List<TaskRoute> tasks, List<String
                 buffer.totalRowsSent(),
                 buffer.totalPagesSent(),
                 buffer.totalBufferedBytes(),
-                taskInfo.noMoreSplits());
+                taskInfo.noMoreSplits(),
+                taskInfo.taskStatus().failures().stream()
+                        .map(ExecutionRoute::failureSummary)
+                        .collect(toImmutableList()));
         return new TaskRoute(taskInfo.taskStatus().taskId(), taskInfo.taskStatus().state(), output, pipelines, Optional.of(end), Optional.empty());
+    }
+
+    // The error code, or the exception type when there is none, and the first line of the message
+    private static String failureSummary(ExecutionFailureInfo failure)
+    {
+        String code = Optional.ofNullable(failure.errorCode()).map(ErrorCode::getName).orElse(failure.type());
+        String message = Optional.ofNullable(failure.message()).flatMap(text -> text.lines().findFirst()).orElse("");
+        return code + ": " + message;
     }
 }
