@@ -390,6 +390,7 @@ public class OrcRecordReader
             throws IOException
     {
         try (Closer closer = Closer.create()) {
+            closer.register(currentStripeMemoryContext::close);
             closer.register(orcDataSource);
             for (ColumnReader column : columnReaders) {
                 if (column != null) {
