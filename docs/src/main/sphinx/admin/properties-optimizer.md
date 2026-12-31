@@ -263,6 +263,8 @@ A value of `0` disables this optimization.
 The minimum input size required per task. This will help optimizer to determine hash
 partition count for joins and aggregations. Limiting hash partition count for small queries
 increases concurrency on large clusters where multiple small queries are running concurrently.
+When protocol spooling is enabled on a distributed root stage, estimated spooled output size
+and row count can raise the partition count above the input-based estimate.
 The estimated value will always be between `min_hash_partition_count` and
 `max_hash_partition_count` session property.
 A value of `0MB` disables this optimization.
@@ -277,6 +279,8 @@ A value of `0MB` disables this optimization.
 The minimum number of input rows required per task. This will help optimizer to determine hash
 partition count for joins and aggregations. Limiting hash partition count for small queries
 increases concurrency on large clusters where multiple small queries are running concurrently.
+When protocol spooling is enabled on a distributed root stage, estimated spooled output size
+and row count can raise the partition count above the input-based estimate.
 The estimated value will always be between `min_hash_partition_count` and
 `max_hash_partition_count` session property.
 A value of `0` disables this optimization.

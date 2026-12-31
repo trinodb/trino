@@ -15,8 +15,10 @@ package io.trino.sql.planner.optimizations;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.log.Logger;
+import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.cost.CachingStatsProvider;
+import io.trino.cost.PlanNodeStatsEstimate;
 import io.trino.cost.StatsCalculator;
 import io.trino.cost.StatsProvider;
 import io.trino.cost.TableStatsProvider;
@@ -28,6 +30,7 @@ import io.trino.sql.planner.SystemPartitioningHandle;
 import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.MergeWriterNode;
+import io.trino.sql.planner.plan.OutputNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
 import io.trino.sql.planner.plan.TableExecuteNode;
@@ -44,6 +47,7 @@ import java.util.function.ToDoubleFunction;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SystemSessionProperties.getFaultTolerantExecutionMaxPartitionCount;
 import static io.trino.SystemSessionProperties.getFaultTolerantExecutionMinPartitionCount;
 import static io.trino.SystemSessionProperties.getFaultTolerantExecutionMinPartitionCountForWrite;
@@ -67,9 +71,10 @@ import static java.util.Objects.requireNonNull;
 
 /**
  * This rule looks at the amount of data read and processed by the query to determine the value of partition count
- * used for remote partitioned exchanges. It helps to increase the concurrency of the engine in the case of large cluster.
- * This rule is also cautious about lack of or incorrect statistics therefore it skips for input multiplying nodes like
- * CROSS JOIN or UNNEST.
+ * used for remote partitioned exchanges. When protocol spooling is enabled on a distributed root stage, estimated
+ * spooled output size and row count can also raise the query's partition count. It helps to increase the concurrency
+ * of the engine in the case of large cluster. This rule is also cautious about lack of or incorrect statistics
+ * therefore it skips for input multiplying nodes like CROSS JOIN or UNNEST.
  * <p>
  * E.g. 1:
  * Given query: SELECT count(column_a) FROM table_with_stats_a group by column_b
@@ -91,6 +96,8 @@ public class DeterminePartitionCount
 {
     private static final Logger log = Logger.get(DeterminePartitionCount.class);
     private static final List<Class<? extends PlanNode>> INSERT_NODES = ImmutableList.of(TableExecuteNode.class, TableWriterNode.class, MergeWriterNode.class);
+    private static final long MIN_SPOOLED_OUTPUT_SIZE_PER_TASK = DataSize.of(128, MEGABYTE).toBytes();
+    private static final long MIN_SPOOLED_OUTPUT_ROWS_PER_TASK = 500_000L;
 
     private final StatsCalculator statsCalculator;
     private final TaskCountEstimator taskCountEstimator;
@@ -119,7 +126,7 @@ public class DeterminePartitionCount
             return plan;
         }
 
-        return determinePartitionCount(plan, context.session(), context.tableStatsProvider(), isWriteQuery)
+        return determinePartitionCount(plan, context.session(), context.tableStatsProvider(), isWriteQuery, taskRetries)
                 .map(partitionCount -> rewriteWith(new Rewriter(partitionCount, taskRetries), plan))
                 .orElse(plan);
     }
@@ -128,7 +135,8 @@ public class DeterminePartitionCount
             PlanNode plan,
             Session session,
             TableStatsProvider tableStatsProvider,
-            boolean isWriteQuery)
+            boolean isWriteQuery,
+            boolean taskRetries)
     {
         long minInputSizePerTask = getMinInputSizePerTask(session).toBytes();
         long minInputRowsPerTask = getMinInputRowsPerTask(session);
@@ -143,7 +151,7 @@ public class DeterminePartitionCount
 
         int minPartitionCount;
         int maxPartitionCount;
-        if (getRetryPolicy(session).equals(RetryPolicy.TASK)) {
+        if (taskRetries) {
             if (isWriteQuery) {
                 minPartitionCount = getFaultTolerantExecutionMinPartitionCountForWrite(session);
             }
@@ -166,8 +174,7 @@ public class DeterminePartitionCount
                 minPartitionCount,
                 maxPartitionCount);
         int maxPossiblePartitionCount = taskCountEstimator.estimateHashedTaskCount(session);
-        RetryPolicy retryPolicy = getRetryPolicy(session);
-        if (maxPossiblePartitionCount <= 2 * minPartitionCount && !retryPolicy.equals(RetryPolicy.TASK)) {
+        if (!taskRetries && maxPossiblePartitionCount <= 2 * minPartitionCount) {
             // Do not set partition count if the possible partition count is already close to the minimum partition count.
             // This avoids incurring cost of fetching table statistics for simple queries when the cluster is small.
             return Optional.empty();
@@ -195,11 +202,21 @@ public class DeterminePartitionCount
                 max(partitionCountBasedOnOutputSize.get(), partitionCountBasedOnRows.get()),
                 minPartitionCount);
 
+        if (partitionCount < maxPartitionCount
+                && (taskRetries || partitionCount * 2 < maxPossiblePartitionCount)
+                && isOutputSpooledOnEligibleRemoteExchange(plan, session, taskRetries)) {
+            // When the root stage encodes and uploads spooled output, its output size and row count can raise the query's partition count.
+            Optional<Integer> partitionCountBasedOnSpooledOutput = getPartitionCountBasedOnSpooledOutput(plan, statsProvider);
+            if (partitionCountBasedOnSpooledOutput.isPresent()) {
+                partitionCount = max(partitionCount, partitionCountBasedOnSpooledOutput.get());
+            }
+        }
+
         if (partitionCount >= maxPartitionCount) {
             return Optional.empty();
         }
 
-        if (partitionCount * 2 >= maxPossiblePartitionCount && !retryPolicy.equals(RetryPolicy.TASK)) {
+        if (!taskRetries && partitionCount * 2 >= maxPossiblePartitionCount) {
             // Do not cap partition count if it's already close to the possible number of tasks.
             return Optional.empty();
         }
@@ -243,6 +260,31 @@ public class DeterminePartitionCount
 
         return Optional.of(getPartitionCount(
                 max(sourceTablesRowCount, expandingNodesMaxRowCount), minInputRowsPerTask));
+    }
+
+    private static Optional<Integer> getPartitionCountBasedOnSpooledOutput(PlanNode plan, StatsProvider statsProvider)
+    {
+        PlanNodeStatsEstimate outputStats = statsProvider.getStats(plan);
+        double outputSize = outputStats.getOutputSizeInBytes(plan.getOutputSymbols());
+        double outputRows = outputStats.getOutputRowCount();
+        if (isNaN(outputSize) || isNaN(outputRows)) {
+            return Optional.empty();
+        }
+
+        return Optional.of(max(
+                getPartitionCount(outputSize, MIN_SPOOLED_OUTPUT_SIZE_PER_TASK),
+                getPartitionCount(outputRows, MIN_SPOOLED_OUTPUT_ROWS_PER_TASK)));
+    }
+
+    private static boolean isOutputSpooledOnEligibleRemoteExchange(PlanNode root, Session session, boolean taskRetries)
+    {
+        if (session.getQueryDataEncoding().isEmpty() || !(root instanceof OutputNode)) {
+            return false;
+        }
+        return PlanNodeSearcher.searchFrom(root)
+                .where(node -> node instanceof ExchangeNode exchangeNode && isEligibleRemoteExchange(exchangeNode, taskRetries))
+                .recurseOnlyWhen(node -> !(node instanceof ExchangeNode exchangeNode && exchangeNode.getScope() == REMOTE))
+                .matches();
     }
 
     private static int getPartitionCount(double outputStats, long minInputStatsPerTask)
