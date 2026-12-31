@@ -16,16 +16,93 @@ with ORC files performed by supported object storage connectors:
 * - Property Name
   - Description
   - Default
-* - `orc.time-zone`
+* - `hive.orc.time-zone`
   - Sets the default time zone for legacy ORC files that did not declare a time
     zone.
   - JVM default
-* - `orc.bloom-filters.enabled`
+* - `hive.orc.bloom-filters.enabled`
   - Enable bloom filters for predicate pushdown.
   - `false`
-* - `orc.read-legacy-short-zone-id`
+* - `hive.orc.read-legacy-short-zone-id`
   - Allow reads on ORC files with short zone ID in the stripe footer.
   - `false`
+* - `hive.orc.max-merge-distance`
+  - Maximum [data size](prop-type-data-size) of the gap between two ranges of a
+    file for them to be merged into a single read request. The equivalent
+    catalog session property is `orc_max_merge_distance`.
+  - `1MB`
+* - `hive.orc.max-buffer-size`
+  - [Data size](prop-type-data-size) limit of a merged read request. The
+    equivalent catalog session property is `orc_max_buffer_size`.
+  - `8MB`
+* - `hive.orc.tiny-stripe-threshold`
+  - Files and stripes smaller than this [data size](prop-type-data-size) are
+    read in a single request. The equivalent catalog session property is
+    `orc_tiny_stripe_threshold`.
+  - `8MB`
+* - `hive.orc.stream-buffer-size`
+  - [Data size](prop-type-data-size) of the buffer used to read a stream of a
+    column. The equivalent catalog session property is `orc_stream_buffer_size`.
+  - `8MB`
+* - `hive.orc.max-read-block-size`
+  - Soft maximum [data size](prop-type-data-size) of the blocks of data produced
+    by the reader. The equivalent catalog session property is
+    `orc_max_read_block_size`.
+  - `16MB`
+* - `hive.orc.default-bloom-filter-fpp`
+  - False positive probability of the bloom filters written to ORC files. Must be
+    between `0` and `1`, exclusive.
+  - `0.05`
+* - `hive.orc.writer.stripe-min-size`
+  - Minimum [data size](prop-type-data-size) of a stripe. The equivalent catalog
+    session property is `orc_optimized_writer_min_stripe_size` in the Hive
+    connector, and `orc_writer_min_stripe_size` in the Iceberg connector.
+  - `32MB`
+* - `hive.orc.writer.stripe-max-size`
+  - Maximum [data size](prop-type-data-size) of a stripe. The equivalent catalog
+    session property is `orc_optimized_writer_max_stripe_size` in the Hive
+    connector, and `orc_writer_max_stripe_size` in the Iceberg connector.
+  - `64MB`
+* - `hive.orc.writer.stripe-max-rows`
+  - Maximum number of rows in a stripe. The equivalent catalog session property
+    is `orc_optimized_writer_max_stripe_rows` in the Hive connector, and
+    `orc_writer_max_stripe_rows` in the Iceberg connector.
+  - `10000000`
+* - `hive.orc.writer.row-group-max-rows`
+  - Maximum number of rows in a row group. The equivalent catalog session
+    property is `orc_writer_max_row_group_rows` in the Iceberg connector.
+  - `10000`
+* - `hive.orc.writer.dictionary-max-memory`
+  - Maximum [data size](prop-type-data-size) of the dictionaries of a stripe.
+    The equivalent catalog session property is
+    `orc_optimized_writer_max_dictionary_memory` in the Hive connector, and
+    `orc_writer_max_dictionary_memory` in the Iceberg connector.
+  - `16MB`
+* - `hive.orc.writer.string-statistics-limit`
+  - Maximum [data size](prop-type-data-size) of string values stored in column
+    statistics. The equivalent catalog session property is
+    `orc_string_statistics_limit`.
+  - `64B`
+* - `hive.orc.writer.max-compression-buffer-size`
+  - Maximum [data size](prop-type-data-size) of a compression buffer.
+  - `256kB`
+* - `hive.orc.writer.writer-identification`
+  - Writer identification stored in ORC files. Possible values are `TRINO` and
+    `LEGACY_HIVE_COMPATIBLE`. Use `LEGACY_HIVE_COMPATIBLE` to write files
+    readable by Hive 2.0.0 to 2.2.0.
+  - `TRINO`
+* - `hive.orc.writer.validation-percentage`
+  - Percentage of ORC files to validate after writing them by re-reading the
+    whole file. The equivalent catalog session property is
+    `orc_optimized_writer_validate_percentage` in the Hive connector, and
+    `orc_writer_validate_percentage` in the Iceberg connector.
+  - `0`
+* - `hive.orc.writer.validation-mode`
+  - Level of detail of the validation of written files. Possible values are
+    `HASHED`, `DETAILED` and `BOTH`. The equivalent catalog session property is
+    `orc_optimized_writer_validate_mode` in the Hive connector, and
+    `orc_writer_validate_mode` in the Iceberg connector.
+  - `BOTH`
 :::
 
 [](file-compression) is automatically performed and some details can be
@@ -146,6 +223,15 @@ with Parquet files performed by supported object storage connectors:
   - Maximum allowed size of a parquet page during reads. Files with parquet pages
     larger than this will generate an exception on read.
   - `500MB`
+* - `parquet.max-read-block-size`
+  - Soft maximum [data size](prop-type-data-size) of the blocks of data produced by
+    the reader. The equivalent catalog session property is
+    `parquet_max_read_block_size`.
+  - `16MB`
+* - `parquet.max-merge-distance`
+  - Maximum [data size](prop-type-data-size) of the gap between two ranges of a file
+    for them to be merged into a single read request.
+  - `1MB`
 :::
 
 [](file-compression) is automatically performed and some details can be

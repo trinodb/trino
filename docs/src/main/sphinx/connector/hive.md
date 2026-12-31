@@ -231,6 +231,13 @@ Hive connector documentation.
   - Maximum retained size of all entries in per transaction file status cache.
     Retained size limit is shared across all running queries.
   - `100MB`
+* - `hive.per-transaction-metastore-cache-maximum-size`
+  - Maximum number of metastore data objects cached per transaction.
+  - `1000`
+* - `hive.rcfile.writer.validate`
+  - Validate RCFile files after writing them by re-reading the whole file. The
+    equivalent catalog session property is `rcfile_optimized_writer_validate`.
+  - `false`
 * - `hive.rcfile.time-zone`
   - Adjusts binary encoded timestamp values to a specific time zone. For Hive
     3.1+, this must be set to UTC.
@@ -308,6 +315,10 @@ Hive connector documentation.
 * - `hive.max-partition-drops-per-query`
   - Maximum number of partitions to drop in a single query.
   - 100,000
+* - `hive.metastore.partition-batch-size.min`
+  - Minimum number of partitions processed in a single batch. The batch size grows
+    from this value up to `hive.metastore.partition-batch-size.max`.
+  - `10`
 * - `hive.metastore.partition-batch-size.max`
   - Maximum number of partitions processed in a single batch.
   - 100
@@ -331,6 +342,114 @@ Hive connector documentation.
   - [Duration](prop-type-duration) after which loaded Protocol Buffer descriptors
     should be reloaded from disk.
   - `1d`
+* - `hive.metadata.virtual-threads-enabled`
+  - Run the blocking I/O for retrieving metadata on virtual threads. The number of
+    concurrent operations is still limited by `hive.metadata.parallelism`.
+  - `true`
+* - `hive.max-concurrent-file-system-operations`
+  - Maximum number of concurrent file system operations, such as renaming files,
+    when committing a write.
+  - `20`
+* - `hive.max-concurrent-metastore-drops`
+  - Maximum number of concurrent metastore drop operations when committing a write.
+  - `20`
+* - `hive.max-concurrent-metastore-updates`
+  - Maximum number of concurrent metastore update operations when committing a
+    write.
+  - `20`
+* - `hive.split-loader-concurrency`
+  - Number of concurrent tasks that load splits for each table scan.
+  - `64`
+* - `hive.max-split-iterator-threads`
+  - Maximum number of threads used to generate splits.
+  - `1000`
+* - `hive.size-based-split-weights-enabled`
+  - Weight splits by their size when scheduling, so that workers can be assigned
+    more small splits than large ones. The equivalent catalog session property
+    is `size_based_split_weights_enabled`.
+  - `true`
+* - `hive.minimum-assigned-split-weight`
+  - Minimum weight of a split, relative to a split of the maximum size, when
+    size based split weighting is enabled. Must be greater than `0` and at most
+    `1`. The equivalent catalog session property is
+    `minimum_assigned_split_weight`.
+  - `0.05`
+* - `hive.domain-compaction-threshold`
+  - Maximum number of ranges in a predicate before it is compacted into a simpler,
+    less selective, predicate.
+  - `1000`
+* - `hive.projection-pushdown-enabled`
+  - Read only the required fields of columns of type `ROW`. The equivalent
+    catalog session property is `projection_pushdown_enabled`.
+  - `true`
+* - `hive.bucket-execution`
+  - Use the bucketing of tables to avoid redistributing data during query
+    execution. The equivalent catalog session property is
+    `bucket_execution_enabled`.
+  - `true`
+* - `hive.optimize-mismatched-bucket-count`
+  - Allow bucketed execution of joins between tables with different bucket counts,
+    if one count is a power of two multiple of the other. The equivalent catalog
+    session property is `optimize_mismatched_bucket_count`.
+  - `true`
+* - `hive.propagate-table-scan-sorting-properties`
+  - Use the sort order of bucketed sorted tables to generate more efficient
+    query plans. Queries may return incorrect results if files are not sorted as
+    declared in the table definition. The equivalent catalog session property is
+    `propagate_table_scan_sorting_properties`.
+  - `false`
+* - `hive.ignore-corrupted-statistics`
+  - Ignore corrupted table and partition statistics instead of failing the
+    query. The equivalent catalog session property is
+    `ignore_corrupted_statistics`.
+  - `false`
+* - `hive.sorted-writing`
+  - Enable writing to bucketed sorted tables. Writing to such tables fails if
+    disabled. The equivalent catalog session property is
+    `sorted_writing_enabled`.
+  - `true`
+* - `hive.writer-sort-buffer-size`
+  - [Data size](prop-type-data-size) of the buffer used by each writer to sort data
+    when writing to sorted tables. Must be between `1MB` and `1GB`.
+  - `64MB`
+* - `hive.max-open-sort-files`
+  - Maximum number of temporary files to read in one pass when writing to sorted
+    tables. Must be between `2` and `1000`.
+  - `50`
+* - `hive.idle-writer-min-file-size`
+  - Minimum [data size](prop-type-data-size) written by a partition writer
+    before it can be considered idle and closed. The equivalent catalog session
+    property is `idle_writer_min_file_size`.
+  - `16MB`
+* - `hive.skip-deletion-for-alter`
+  - Keep the previous data files of a table or partition when its data is replaced,
+    instead of deleting them.
+  - `false`
+* - `hive.skip-target-cleanup-on-rollback`
+  - Do not delete files written directly to a new target directory when a write is
+    rolled back.
+  - `false`
+* - `hive.delete-schema-locations-fallback`
+  - Whether to delete the location of a dropped schema when Trino cannot determine
+    if it contains external files.
+  - `false`
+* - `hive.delegate-transactional-managed-table-location-to-metastore`
+  - Let the metastore determine the location of new transactional managed
+    tables. `CREATE TABLE AS` is not supported for such tables if enabled. The
+    equivalent catalog session property is
+    `delegate_transactional_managed_table_location_to_metastore`.
+  - `false`
+* - `hive.transaction-heartbeat-interval`
+  - [Duration](prop-type-duration) between heartbeats sent to the metastore for
+    Hive transactions.
+  - Half of the metastore transaction timeout
+* - `hive.transaction-heartbeat-threads`
+  - Number of threads used to send Hive transaction heartbeats.
+  - `5`
+* - `hive.text.max-line-length`
+  - Maximum [data size](prop-type-data-size) of a line in text based file formats.
+    Must be at most `1GB`.
+  - `100MB`
 :::
 
 (hive-file-system-configuration)=

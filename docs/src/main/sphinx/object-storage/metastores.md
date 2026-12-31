@@ -207,6 +207,9 @@ properties:
     metastore is set to "hive". When this configuration property is left empty,
     the default catalog of the Hive metastore will be accessed.
   -
+* - `hive.metastore.thrift.write-statistics-threads`
+  - Number of threads used to write statistics to the metastore in parallel.
+  - `20`
 :::
 
 (iceberg-hive-catalog)=
@@ -308,6 +311,11 @@ properties:
   - The path to the keytab file that contains a key for the principal
       specified by `hive.metastore.client.principal`. This file must be
       readable by the operating system user running Trino.
+  -
+* - `hive.metastore.client.credential-cache.location`
+  - The path to the Kerberos credential cache used to authenticate to the Hive
+    metastore. Exactly one of this property and `hive.metastore.client.keytab` must
+    be set when using `KERBEROS` authentication.
   -
 :::
 
@@ -431,6 +439,14 @@ properties:
     Hive Connector backed by Glue will not skip the archival of older table
     versions.
   - `false`
+* - `hive.metastore.glue.threads`
+  - Number of threads used to run Glue operations in parallel.
+  - `40`
+* - `hive.metastore.glue.assume-canonical-partition-keys`
+  - Push predicates on partition columns of non-character types, such as `BIGINT`
+    or `DATE`, to Glue. Only enable this if the partition values are stored in
+    their canonical string format.
+  - `false`
 :::
 
 (iceberg-glue-catalog)=
@@ -453,6 +469,36 @@ described with the following additional property:
     `system.metadata.table_comments` queries.
   - `true`
   :::
+
+(hive-file-metastore)=
+## File metastore configuration properties
+
+The file metastore stores metadata in files on a file system, instead of using a
+metastore service. To use it, configure your catalog file with
+`hive.metastore=file` and provide further details with the following properties:
+
+:::{list-table} File metastore configuration properties
+:widths: 35, 50, 15
+:header-rows: 1
+
+* - Property name
+  - Description
+  - Default
+* - `hive.metastore.catalog.dir`
+  - Directory in which the metadata is stored. This property is required.
+  -
+* - `hive.metastore.user`
+  - Username used to access the files of the metastore.
+  - `presto`
+* - `hive.metastore.version-compatibility`
+  - Controls access to metadata written by a different Trino version. With
+    `NOT_SUPPORTED`, such access fails. `UNSAFE_ASSUME_COMPATIBILITY` skips the
+    check, although compatibility between versions is not guaranteed.
+  - `NOT_SUPPORTED`
+* - `hive.metastore.disable-location-checks`
+  - Disable validation of table locations when creating tables.
+  - `false`
+:::
 
 ## Iceberg-specific metastores
 
