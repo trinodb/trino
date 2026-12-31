@@ -26,7 +26,7 @@ public record MapVariantWriter(MapType type, VariantWriter valueWriter)
         implements VariantWriter
 {
     @Override
-    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value)
+    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth)
     {
         if (value == null) {
             return NullPlannedValue.NULL_PLANNED_VALUE;
@@ -41,7 +41,7 @@ public record MapVariantWriter(MapType type, VariantWriter valueWriter)
         Block valueBlock = sqlMap.getRawValueBlock();
         int valueBlockOffset = sqlMap.getRawOffset();
         for (int entry = 0; entry < sqlMap.getSize(); entry++) {
-            plannedValues[entry] = valueWriter.plan(metadataBuilder, readNativeValue(valueType, valueBlock, valueBlockOffset + entry));
+            plannedValues[entry] = valueWriter.plan(metadataBuilder, readNativeValue(valueType, valueBlock, valueBlockOffset + entry), depth + 1);
         }
 
         return new PlannedObjectValue(fieldIds, plannedValues);

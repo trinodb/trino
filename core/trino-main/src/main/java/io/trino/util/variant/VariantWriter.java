@@ -66,7 +66,7 @@ public interface VariantWriter
     default Variant write(Object value)
     {
         Metadata.Builder metadataBuilder = Metadata.builder();
-        PlannedValue plannedValue = plan(metadataBuilder, value);
+        PlannedValue plannedValue = plan(metadataBuilder, value, 0);
         Metadata.Builder.SortedMetadata build = metadataBuilder.buildSorted();
         IntUnaryOperator sortedFieldIdMapping = build.sortedFieldIdMapping();
         plannedValue.finalize(sortedFieldIdMapping);
@@ -82,7 +82,8 @@ public interface VariantWriter
     ///
     /// @param metadataBuilder the metadata builder to register required fields
     /// @param value the stack value to plan writing for
-    PlannedValue plan(Metadata.Builder metadataBuilder, Object value);
+    /// @param depth the number of arrays and objects enclosing the value
+    PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth);
 
     /// A planned value that can be finalized and written.
     interface PlannedValue

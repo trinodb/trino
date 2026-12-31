@@ -33,7 +33,7 @@ record PrimitiveVariantWriter(Type type, PrimitiveVariantEncoder encoder)
     }
 
     @Override
-    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value)
+    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth)
     {
         Block block = writeNativeValue(type, value);
         return new PrimitivePlannedValue(block, encoder.size(block, 0), encoder);

@@ -28,7 +28,7 @@ record PrimitiveArrayVariantWriter(ArrayType type, PrimitiveVariantEncoder eleme
         implements VariantWriter
 {
     @Override
-    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value)
+    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth)
     {
         if (value == null) {
             return NullPlannedValue.NULL_PLANNED_VALUE;

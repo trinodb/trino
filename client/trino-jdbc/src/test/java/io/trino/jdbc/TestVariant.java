@@ -18,6 +18,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Method;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
@@ -32,6 +33,7 @@ import java.util.stream.Collectors;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -40,6 +42,10 @@ public class TestVariant
     private static final Class<?> SPI_VARIANT_CLASS = loadClass("io.trino.spi.variant.Variant");
     private static final Class<?> SPI_METADATA_CLASS = loadClass("io.trino.spi.variant.Metadata");
     private static final Class<?> SPI_VARIANT_UTIL_CLASS = loadClass("io.trino.util.variant.VariantUtil");
+
+    // Container headers with 4-byte offsets: an array of one element, and an object of one field with field id 0
+    private static final byte[] ARRAY_HEADER = {0x0F, 0x01};
+    private static final byte[] OBJECT_HEADER = {0x0E, 0x01, 0x00};
 
     @Test
     public void testPrimitiveCompatibilityWithSpiVariant()
@@ -402,6 +408,49 @@ public class TestVariant
         assertThatThrownBy(() -> Variant.fromBytes(new byte[] {0x01, 0x01, 0x00, 0x03, 'a'}, new byte[] {0x02, 0x01, 0x00, 0x00, 0x01, 0x00}))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Invalid metadata dictionary length 3: exceeds metadata length 5");
+    }
+
+    @Test
+    public void testNestingDepthLimit()
+    {
+        // the innermost empty array is the deepest value
+        Variant deepestArray = Variant.fromBytes(new byte[0], nestedContainers(1000, ARRAY_HEADER));
+        assertThat(deepestArray.toObject()).hasToString("[".repeat(1001) + "]".repeat(1001));
+        assertThat(deepestArray.toJson()).isEqualTo("[".repeat(1001) + "]".repeat(1001));
+        assertNestingDepthExceeded(Variant.fromBytes(new byte[0], nestedContainers(1001, ARRAY_HEADER)));
+
+        // dictionary ["a"]
+        byte[] metadata = {0x01, 0x01, 0x00, 0x01, 'a'};
+        Variant deepestObject = Variant.fromBytes(metadata, nestedContainers(1000, OBJECT_HEADER));
+        assertThat(deepestObject.toObject()).isInstanceOf(Map.class);
+        assertThat(deepestObject.toJson()).isEqualTo("{\"a\":".repeat(1000) + "[]" + "}".repeat(1000));
+        assertNestingDepthExceeded(Variant.fromBytes(metadata, nestedContainers(1001, OBJECT_HEADER)));
+    }
+
+    private static void assertNestingDepthExceeded(Variant variant)
+    {
+        assertThatThrownBy(variant::toObject)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+        assertThatThrownBy(variant::toJson)
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+    }
+
+    // An empty array nested in single-element containers
+    private static byte[] nestedContainers(int depth, byte[] header)
+    {
+        byte[] value = {0x03, 0x00, 0x00};
+        for (int i = 0; i < depth; i++) {
+            value = ByteBuffer.allocate(header.length + 8 + value.length)
+                    .order(LITTLE_ENDIAN)
+                    .put(header)
+                    .putInt(0)
+                    .putInt(value.length)
+                    .put(value)
+                    .array();
+        }
+        return value;
     }
 
     /**

@@ -88,6 +88,7 @@ import static io.trino.spi.variant.VariantEncoder.encodedDecimalSize;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.spi.variant.VariantEncoder.encodedStringSize;
 import static io.trino.spi.variant.VariantUtils.checkArgument;
+import static io.trino.spi.variant.VariantUtils.checkNestingDepth;
 import static io.trino.spi.variant.VariantUtils.checkState;
 import static io.trino.spi.variant.VariantUtils.verify;
 import static java.util.Collections.unmodifiableList;
@@ -96,6 +97,9 @@ import static java.util.Objects.requireNonNull;
 
 public record Variant(Slice data, Metadata metadata, BasicType basicType, PrimitiveType primitiveType)
 {
+    /// The maximum number of arrays and objects a value within a VARIANT may be nested in.
+    public static final int MAX_NESTING_DEPTH = 1000;
+
     public static final Variant NULL_VALUE = from(EMPTY_METADATA, wrappedBuffer(primitiveHeader(PrimitiveType.NULL)));
     public static final Variant EMPTY_ARRAY;
     public static final Variant EMPTY_OBJECT;
@@ -317,7 +321,7 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
         }
         Metadata.Builder metadataBuilder = Metadata.builder();
         List<VariantFieldRemapper> remappers = elements.stream()
-                .map(variant -> VariantFieldRemapper.create(variant, metadataBuilder))
+                .map(variant -> VariantFieldRemapper.create(variant, metadataBuilder, 1))
                 .toList();
 
         // finalize the metadata and remappers
@@ -351,7 +355,7 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
 
         Metadata.Builder metadataBuilder = Metadata.builder();
         int[] fieldIds = fields.keySet().stream().mapToInt(metadataBuilder::addFieldName).toArray();
-        List<VariantFieldRemapper> remappers = fields.values().stream().map(variant -> VariantFieldRemapper.create(variant, metadataBuilder)).toList();
+        List<VariantFieldRemapper> remappers = fields.values().stream().map(variant -> VariantFieldRemapper.create(variant, metadataBuilder, 1)).toList();
 
         // finalize the metadata and remappers
         SortedMetadata sortedMetadata = metadataBuilder.buildSorted();
@@ -651,6 +655,12 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
     ///
     public Object toObject()
     {
+        return toObject(0);
+    }
+
+    private Object toObject(int depth)
+    {
+        checkNestingDepth(depth);
         return switch (basicType()) {
             case PRIMITIVE -> switch (primitiveType()) {
                 case NULL -> null;
@@ -673,15 +683,25 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
             };
             case SHORT_STRING -> getStringUtf8();
             case OBJECT -> {
-                // values can be null, so we can't use the simple toMap collectors
-                Map<String, Object> map = new HashMap<>(getObjectFieldCount());
-                objectFields().forEach(field -> map.put(metadata().encodedFieldName(field.fieldId()).toStringUtf8(), field.value().toObject()));
+                ObjectLayout layout = (ObjectLayout) VariantDecoder.decode(data, 0);
+                Map<String, Object> map = new HashMap<>(layout.count());
+                for (int index = 0; index < layout.count(); index++) {
+                    int start = layout.valueStart(index);
+                    int end = layout.valueEnd(index);
+                    Variant value = from(metadata, data.slice(start, end - start));
+                    map.put(metadata.encodedFieldName(layout.fieldId(index)).toStringUtf8(), value.toObject(depth + 1));
+                }
                 yield unmodifiableMap(map);
             }
             case ARRAY -> {
-                // values can be null, so we can't use the simple toList collectors
-                List<Object> array = new ArrayList<>(getArrayLength());
-                arrayElements().map(Variant::toObject).forEach(array::add);
+                ArrayLayout layout = VariantDecoder.decodeArray(data, 0);
+                List<Object> array = new ArrayList<>(layout.count());
+                for (int index = 0; index < layout.count(); index++) {
+                    int start = layout.elementStart(index);
+                    int end = layout.elementEnd(index);
+                    Variant element = from(metadata, data.slice(start, end - start));
+                    array.add(element.toObject(depth + 1));
+                }
                 yield unmodifiableList(array);
             }
         };
@@ -737,7 +757,7 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
         // Pass 1: collect all field names across the tree
         Metadata.Builder metadataBuilder = Metadata.builder();
         IdentityHashMap<Variant, VariantFieldRemapper> fieldRemappers = new IdentityHashMap<>();
-        collectFieldNames(value, metadataBuilder, fieldRemappers);
+        collectFieldNames(value, metadataBuilder, fieldRemappers, 0);
         SortedMetadata sortedMetadata = metadataBuilder.buildSorted();
 
         fieldRemappers.values().forEach(remapper -> remapper.finalize(sortedMetadata.sortedFieldIdMapping()));
@@ -757,22 +777,31 @@ public record Variant(Slice data, Metadata metadata, BasicType basicType, Primit
         return from(sortedMetadata.metadata(), data);
     }
 
-    private static void collectFieldNames(Object value, Metadata.Builder metadataBuilder, IdentityHashMap<Variant, VariantFieldRemapper> fieldRemappers)
+    private static void collectFieldNames(Object value, Metadata.Builder metadataBuilder, IdentityHashMap<Variant, VariantFieldRemapper> fieldRemappers, int depth)
     {
+        checkNestingDepth(depth);
         switch (value) {
             case null -> {}
-            case Variant v -> fieldRemappers.computeIfAbsent(v, _ -> VariantFieldRemapper.create(v, metadataBuilder));
+            case Variant v -> {
+                if (fieldRemappers.containsKey(v)) {
+                    // The same value can appear at more than one depth
+                    VariantFieldRemapper.checkNestingDepth(v.data(), 0, depth);
+                }
+                else {
+                    fieldRemappers.put(v, VariantFieldRemapper.create(v, metadataBuilder, depth));
+                }
+            }
             case Map<?, ?> map -> {
                 for (Object key : map.keySet()) {
                     metadataBuilder.addFieldName(utf8Slice(castMapKey(key)));
                 }
                 for (Object child : map.values()) {
-                    collectFieldNames(child, metadataBuilder, fieldRemappers);
+                    collectFieldNames(child, metadataBuilder, fieldRemappers, depth + 1);
                 }
             }
             case List<?> list -> {
                 for (Object child : list) {
-                    collectFieldNames(child, metadataBuilder, fieldRemappers);
+                    collectFieldNames(child, metadataBuilder, fieldRemappers, depth + 1);
                 }
             }
             default -> {

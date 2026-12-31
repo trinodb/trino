@@ -16,6 +16,7 @@ package io.trino.spi.variant;
 import com.google.common.collect.ImmutableList;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.spi.TrinoException;
 import io.trino.spi.variant.Header.PrimitiveType;
 import org.apache.iceberg.variants.PhysicalType;
 import org.apache.iceberg.variants.ValueArray;
@@ -24,6 +25,7 @@ import org.apache.iceberg.variants.VariantMetadata;
 import org.apache.iceberg.variants.VariantObject;
 import org.apache.iceberg.variants.VariantValue;
 import org.apache.iceberg.variants.Variants;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -48,6 +50,7 @@ import java.util.stream.IntStream;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.variant.Header.arrayFieldOffsetSize;
 import static io.trino.spi.variant.Header.arrayHeader;
 import static io.trino.spi.variant.Header.arrayIsLarge;
@@ -59,6 +62,7 @@ import static io.trino.spi.variant.Header.objectIsLarge;
 import static io.trino.spi.variant.Header.primitiveHeader;
 import static io.trino.spi.variant.Header.shortStringHeader;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
+import static io.trino.spi.variant.Variant.MAX_NESTING_DEPTH;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL16_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL4_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL8_SIZE;
@@ -296,6 +300,135 @@ class TestVariant
         Variant specialObject = remapped.getArrayElement(arrayElements.size() - 1);
         assertThat(specialObject.getObjectField(utf8Slice("a0"))).hasValueSatisfying(value -> assertThat(value.getInt()).isEqualTo(10_000));
         assertThat(specialObject.getObjectField(utf8Slice("a1"))).hasValueSatisfying(value -> assertThat(value.getInt()).isEqualTo(20_000));
+    }
+
+    @Test
+    void testToObjectNestingDepthLimit()
+    {
+        Slice nullValue = Variant.NULL_VALUE.data();
+        assertThat(Variant.from(EMPTY_METADATA, nestedArrays(nullValue, MAX_NESTING_DEPTH)).toObject()).isInstanceOf(List.class);
+        assertNestingDepthExceeded(() -> Variant.from(EMPTY_METADATA, nestedArrays(nullValue, MAX_NESTING_DEPTH + 1)).toObject());
+
+        Metadata metadata = Metadata.of(List.of(utf8Slice("a")));
+        assertThat(Variant.from(metadata, nestedObjects(nullValue, MAX_NESTING_DEPTH)).toObject()).isInstanceOf(Map.class);
+        assertNestingDepthExceeded(() -> Variant.from(metadata, nestedObjects(nullValue, MAX_NESTING_DEPTH + 1)).toObject());
+    }
+
+    @Test
+    void testFieldRemapperNestingDepthLimit()
+    {
+        Slice nullValue = Variant.NULL_VALUE.data();
+
+        // The limit applies whether the dictionary is empty, holds a name the value does not use,
+        // or holds only names found before the deepest value
+        Metadata metadata = Metadata.of(List.of(utf8Slice("a")));
+        Slice object = encodeObjectWithSortedFields(List.of(new ObjectField(0, Variant.ofInt(1))));
+        List<Variant> deepest = List.of(
+                Variant.from(EMPTY_METADATA, nestedArrays(nullValue, MAX_NESTING_DEPTH)),
+                Variant.from(metadata, nestedArrays(nullValue, MAX_NESTING_DEPTH)),
+                Variant.from(metadata, arrayOf(object, nestedArrays(nullValue, MAX_NESTING_DEPTH - 1))));
+        for (Variant variant : deepest) {
+            assertThat(remapFields(variant).toObject()).isEqualTo(variant.toObject());
+        }
+        List<Variant> tooDeep = List.of(
+                Variant.from(EMPTY_METADATA, nestedArrays(nullValue, MAX_NESTING_DEPTH + 1)),
+                Variant.from(metadata, nestedArrays(nullValue, MAX_NESTING_DEPTH + 1)),
+                Variant.from(metadata, arrayOf(object, nestedArrays(nullValue, MAX_NESTING_DEPTH))));
+        for (Variant variant : tooDeep) {
+            assertNestingDepthExceeded(() -> VariantFieldRemapper.create(variant, Metadata.builder()));
+        }
+
+        // Composing a value counts the containers it is placed in, including for a value that appears again deeper
+        Variant deepestElement = Variant.from(EMPTY_METADATA, nestedArrays(nullValue, MAX_NESTING_DEPTH - 1));
+        assertThat(Variant.ofArray(List.of(deepestElement)).toObject()).isEqualTo(List.of(deepestElement.toObject()));
+        Variant tooDeepElement = Variant.from(EMPTY_METADATA, nestedArrays(nullValue, MAX_NESTING_DEPTH));
+        assertNestingDepthExceeded(() -> Variant.ofArray(List.of(tooDeepElement)));
+        assertNestingDepthExceeded(() -> Variant.ofObject(Map.of(utf8Slice("a"), tooDeepElement)));
+        assertNestingDepthExceeded(() -> Variant.fromObject(List.of(deepestElement, List.of(deepestElement))));
+
+        // Array elements can share one encoded value
+        Variant sharedElements = Variant.from(EMPTY_METADATA, sharedElementArrays(Variant.ofString("a".repeat(5000)).data(), 64));
+        assertThat(VariantFieldRemapper.create(sharedElements, Metadata.builder()).size()).isEqualTo(sharedElements.data().length());
+
+        // Arrays whose headers overlap: each starts inside the offset list of the one before, and every offset list ends at the same byte
+        int arrays = 1000;
+        int arraysStart = 5 + (arrays + 1) * 4;
+        int offsetsEnd = arraysStart + arrays * 6 + 1;
+        ByteBuffer overlapping = ByteBuffer.allocate(offsetsEnd + 256).order(ByteOrder.LITTLE_ENDIAN);
+        overlapping.put(arrayHeader(4, true)).putInt(arrays);
+        for (int i = 0; i < arrays; i++) {
+            overlapping.putInt(i * 6);
+        }
+        overlapping.putInt(overlapping.capacity() - arraysStart);
+        for (int i = 0; i < arrays; i++) {
+            overlapping.put(arrayHeader(1, true)).putInt(offsetsEnd - arraysStart - i * 6 - 5).put((byte) 0);
+        }
+        overlapping.put(offsetsEnd, (byte) 0xFF);
+        assertThatThrownBy(() -> VariantFieldRemapper.create(Variant.from(EMPTY_METADATA, wrappedBuffer(overlapping.array())), Metadata.builder()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Corrupt variant: containers overlap");
+    }
+
+    private static void assertNestingDepthExceeded(ThrowingCallable callable)
+    {
+        assertThatThrownBy(callable)
+                .isInstanceOfSatisfying(TrinoException.class, e -> assertThat(e.getErrorCode()).isEqualTo(INVALID_FUNCTION_ARGUMENT.toErrorCode()))
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+    }
+
+    private static Slice nestedArrays(Slice element, int depth)
+    {
+        Slice value = element;
+        for (int i = 0; i < depth; i++) {
+            value = arrayOf(value);
+        }
+        return value;
+    }
+
+    // Two-element arrays whose elements both start at the same value
+    private static Slice sharedElementArrays(Slice element, int depth)
+    {
+        Slice value = element;
+        for (int i = 0; i < depth; i++) {
+            Slice array = Slices.allocate(14 + value.length());
+            array.setByte(0, arrayHeader(4, false));
+            array.setByte(1, 2);
+            array.setInt(2, 0);
+            array.setInt(6, 0);
+            array.setInt(10, value.length());
+            array.setBytes(14, value);
+            value = array;
+        }
+        return value;
+    }
+
+    // Single-field objects whose field id is 0
+    private static Slice nestedObjects(Slice element, int depth)
+    {
+        Slice value = element;
+        for (int i = 0; i < depth; i++) {
+            value = encodeObjectWithSortedFields(List.of(new ObjectField(0, value)));
+        }
+        return value;
+    }
+
+    private static Slice arrayOf(Slice... elements)
+    {
+        List<Slice> elementList = List.of(elements);
+        Slice array = Slices.allocate(encodedArraySize(elementList.size(), elementList.stream().mapToInt(Slice::length).sum()));
+        VariantEncoder.encodeArray(elementList, array, 0);
+        return array;
+    }
+
+    private static Variant remapFields(Variant variant)
+    {
+        Metadata.Builder metadataBuilder = Metadata.builder();
+        VariantFieldRemapper remapper = VariantFieldRemapper.create(variant, metadataBuilder);
+        Metadata.Builder.SortedMetadata sortedMetadata = metadataBuilder.buildSorted();
+        remapper.finalize(sortedMetadata.sortedFieldIdMapping());
+        Slice data = Slices.allocate(remapper.size());
+        remapper.write(data, 0);
+        return Variant.from(sortedMetadata.metadata(), data);
     }
 
     @Test
