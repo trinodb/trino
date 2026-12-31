@@ -22,6 +22,7 @@ import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.function.BoundSignature;
+import io.trino.spi.function.FunctionNullability;
 import io.trino.spi.type.Type;
 import io.trino.sql.ir.Array;
 import io.trino.sql.ir.Bind;
@@ -54,6 +55,8 @@ import io.trino.sql.routine.ir.IrSet;
 import io.trino.sql.routine.ir.IrStatement;
 import io.trino.sql.routine.ir.IrVariable;
 import io.trino.sql.routine.ir.IrWhile;
+
+import java.util.List;
 
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static java.lang.Math.toIntExact;
@@ -298,6 +301,10 @@ public final class SqlRoutineHash
 
             hashString(function.catalogHandle().getId());
             hashString(function.functionId().toString());
+            hashString(function.functionKind().name());
+            hasher.putBoolean(function.deterministic());
+            hasher.putBoolean(function.neverFails());
+            hashNullability(function.functionNullability());
 
             hasher.putInt(function.typeDependencies().size());
             function.typeDependencies().forEach((typeDescriptor, type) -> {
@@ -307,6 +314,16 @@ public final class SqlRoutineHash
 
             hasher.putInt(function.functionDependencies().size());
             function.functionDependencies().forEach(this::hashResolvedFunction);
+        }
+
+        private void hashNullability(FunctionNullability nullability)
+        {
+            hasher.putBoolean(nullability.isReturnNullable());
+            List<Boolean> argumentNullable = nullability.getArgumentNullable();
+            hasher.putInt(argumentNullable.size());
+            for (boolean nullable : argumentNullable) {
+                hasher.putBoolean(nullable);
+            }
         }
 
         private void hashString(String string)
