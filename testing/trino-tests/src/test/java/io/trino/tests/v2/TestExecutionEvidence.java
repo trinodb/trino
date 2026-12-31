@@ -174,7 +174,7 @@ public class TestExecutionEvidence
     }
 
     @Test
-    public void testCanceledStartupPublishesNoBindings()
+    public void testStoppedStartupPublishesNoBindings()
     {
         // As in TPC-DS q32 and q95, canceling the task stopped its one entered driver after it bound
         // the scan and the filter and before it bound the output, so the pipeline published no bindings
@@ -184,7 +184,9 @@ public class TestExecutionEvidence
         SpanView entered = span(PIPELINE_SPAN, pipelineAttributes(TASK).build(), 1);
         assertThat(violations(scanRoute(CANCELED, filtering, entered), fromInventory())).isEmpty();
         assertThat(describe(scanRoute(CANCELED, filtering, entered)))
-                .contains("entries=1 native=- incomplete startup: canceled before any driver bound its sink");
+                .contains("entries=1 native=- incomplete startup: stopped before any driver bound its sink");
+        // A failed task stops its driver at the same checkpoints as a canceled one
+        assertThat(violations(scanRoute(FAILED, filtering, entered), fromInventory())).isEmpty();
         // The cancel can stop two entered drivers right after they bound the scan
         OperatorStep idleScan = new OperatorStep(0, "TableScanBatchSource", 2, 0, 0, 0);
         PipelineRoute startup = new PipelineRoute(0, 32, 30, 2, 0, ImmutableList.of(idleScan), Optional.empty());

@@ -6475,14 +6475,16 @@ public class TestEngineParity
     }
 
     @Test
-    public void testJoinBuildFailureCause()
+    public void testJoinBuildInputFailure()
     {
         // Both hash join (colocated aggregated build with local dynamic filter) and broadcast
-        // cross join (EnforceSingleRowOperator feeding NestedLoopBuildSink) fail inside the join
-        // build pipeline while probes or waiting scans are parked in the same task. The query must
-        // report the build's error, matching stock.
+        // cross join (on the scalar subquery checked by EnforceSingleRowOperator) fail in the
+        // pipeline that feeds the join build, while probes or waiting scans are parked in the same
+        // task. The query must report the same error as stock. Which join operators ran before the
+        // failure stopped the query is timing, on either engine, so the cases name no join operator.
+        // The single row check always runs first, since the failing division reads its row.
         QualificationCase.Builder hashBuildFailure = statement(
-                "hash_join_build_failure_cause",
+                "hash_join_build_input_failure",
                 JOIN,
                 """
                 SELECT o.orderkey
@@ -6494,11 +6496,9 @@ public class TestEngineParity
                     HAVING 1 / (count(*) - count(linenumber)) > 0
                 ) b ON o.orderkey = b.orderkey
                 """)
-                .fails(DIVISION_BY_ZERO)
-                .operators("HashBuilderOperator")
-                .runsOnV2("HashBuilderSink");
+                .fails(DIVISION_BY_ZERO);
         QualificationCase.Builder crossBuildFailure = statement(
-                "cross_join_build_failure_cause",
+                "cross_join_build_input_failure",
                 JOIN,
                 """
                 SELECT custkey, avg(CAST(totalprice AS DECIMAL(12, 2))) avg_price
@@ -6511,30 +6511,35 @@ public class TestEngineParity
                     GROUP BY orderstatus) % 1))
                 """)
                 .fails(DIVISION_BY_ZERO)
-                .operators("NestedLoopBuildOperator", "EnforceSingleRowOperator")
-                .runsOnV2("NestedLoopBuildSink", "EnforceSingleRowOperator");
+                .operators("EnforceSingleRowOperator")
+                .runsOnV2("EnforceSingleRowOperator");
         Comparison hash = parity.assertParity(hashBuildFailure.build());
-        // Not the exact route, since the failure ends other tasks early
+        String hashPlan = distributedPlan(hashBuildFailure.build());
+        assertThat(stages(hash.v2()).stream()
+                .anyMatch(stage -> searchFrom(stage.plan().getRoot()).where(node -> node instanceof JoinNode join && !join.getCriteria().isEmpty()).matches()))
+                .describedAs(hashPlan)
+                .isTrue();
+        // Not the exact route, since the failure ends other tasks early, some before they are planned
         assertThat(hash.v2().route().tasks()).allSatisfy(task -> {
-            assertThat(task.engine()).contains("v2");
-            assertThat(task.fallback()).isEmpty();
+            if (!task.neverPlanned()) {
+                assertThat(task.engine()).contains("v2");
+                assertThat(task.fallback()).isEmpty();
+            }
         });
-        assertThat(hash.v2().route().tasks().stream()
-                .filter(task -> task.state() == FAILED)
-                .flatMap(task -> task.pipelines().stream())
-                .flatMap(pipeline -> pipeline.nativeOperators().orElse(ImmutableList.of()).stream()))
-                .anyMatch(label -> label.endsWith(":HashBuilderSink"));
         Comparison cross = parity.assertParity(crossBuildFailure.build());
+        String crossPlan = distributedPlan(crossBuildFailure.build());
+        // The predicate reads both sides and may become a join filter, so look for a join without criteria, not a cross join
+        assertThat(stages(cross.v2()).stream()
+                .anyMatch(stage -> searchFrom(stage.plan().getRoot()).where(node -> node instanceof JoinNode join && join.getCriteria().isEmpty()).matches()))
+                .describedAs(crossPlan)
+                .isTrue();
         // As above, not the exact route
         assertThat(cross.v2().route().tasks()).allSatisfy(task -> {
-            assertThat(task.engine()).contains("v2");
-            assertThat(task.fallback()).isEmpty();
+            if (!task.neverPlanned()) {
+                assertThat(task.engine()).contains("v2");
+                assertThat(task.fallback()).isEmpty();
+            }
         });
-        assertThat(cross.v2().route().tasks().stream()
-                .filter(task -> task.state() == FAILED)
-                .flatMap(task -> task.pipelines().stream())
-                .flatMap(pipeline -> pipeline.nativeOperators().orElse(ImmutableList.of()).stream()))
-                .anyMatch(label -> label.endsWith(":NestedLoopBuildSink"));
     }
 
     @Test

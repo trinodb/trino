@@ -180,18 +180,23 @@ public final class ExecutionEvidence
     }
 
     /**
-     * Whether canceling a V2 task stopped this pipeline during startup, before any driver bound its
-     * sink. A driver enters, binds its source, each operator in order and then its sink, and can stop
-     * at a checkpoint between any two, while the pipeline publishes its bindings only once a driver
-     * has bound all of it. The number of completed drivers shows nothing either way, because a canceled
-     * driver counts as completed once it closes, even if it never entered. A driver that completed
-     * normally bound its sink, so the statistics show that sink. Missing bindings alone never show a
-     * canceled startup: the statistics must also show operators that run in order from a recognized
-     * source and stop short of a sink, bound by drivers that entered, that processed nothing.
+     * Whether canceling, aborting or failing a V2 task stopped this pipeline during startup, before
+     * any driver bound its sink. A driver enters, binds its source, each operator in order and then
+     * its sink, and can stop at a checkpoint between any two, while the pipeline publishes its
+     * bindings only once a driver has bound all of it. Failing or aborting a task terminates it,
+     * which stops its drivers at the same checkpoints as a cancel. The number of completed drivers
+     * shows nothing either way, because a stopped driver counts as completed once it closes, even
+     * if it never entered. A driver that completed normally bound its sink, so the statistics show
+     * that sink. Missing bindings alone never show a stopped startup: the statistics must also show
+     * operators that run in order from a recognized source and stop short of a sink, bound by
+     * drivers that entered, that processed nothing. A V2 operator that fails while it binds leaves
+     * the same shape in its failed task, so only the comparison of the error with stock catches
+     * that.
      */
     public static boolean incompleteStartup(TaskRoute task, PipelineRoute pipeline)
     {
-        if (task.state() != CANCELED
+        if (!task.state().isDone()
+                || task.state() == FINISHED
                 || !task.engine().equals(Optional.of("v2"))
                 || task.fallback().isPresent()
                 || pipeline.span().isEmpty()
