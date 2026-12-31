@@ -36,13 +36,18 @@ import java.lang.invoke.MethodHandle;
 import java.util.Optional;
 
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
+import static io.trino.util.Failures.checkCondition;
 
 public final class ArrayJoin
 {
     private static final String NAME = "array_join";
     private static final String DESCRIPTION = "Concatenates the elements of the given array using a delimiter and an optional string to replace nulls";
+
+    // See jdk.internal.util.ArraysSupport#SOFT_MAX_ARRAY_LENGTH for an explanation
+    static final int MAX_RESULT_SIZE = Integer.MAX_VALUE - 8;
 
     private ArrayJoin() {}
 
@@ -116,7 +121,7 @@ public final class ArrayJoin
             slices[sliceIndex++] = value;
         }
 
-        int totalSize = 0;
+        long totalSize = 0;
         for (Slice slice : slices) {
             if (slice == null) {
                 break;
@@ -124,7 +129,9 @@ public final class ArrayJoin
             totalSize += slice.length();
         }
 
-        Slice result = Slices.allocate(totalSize);
+        checkCondition(totalSize <= MAX_RESULT_SIZE, INVALID_FUNCTION_ARGUMENT, "Concatenated string is too large");
+
+        Slice result = Slices.allocate((int) totalSize);
         int offset = 0;
         for (Slice slice : slices) {
             if (slice == null) {
