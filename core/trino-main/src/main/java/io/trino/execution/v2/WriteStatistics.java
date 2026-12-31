@@ -63,7 +63,8 @@ final class WriteStatistics
         }
         // Without a memory bound, a partial step never flushes early. The builder may
         // report its memory before it is assigned, while nothing is charged yet.
-        hashAggregation = new InMemoryHashAggregationBuilder(factories, step, EXPECTED_GROUPS, groupingTypes, groupingChannels, false, context.session(), Optional.empty(), Optional.empty(), hashStrategyCompiler, this::updateMemory, new AggregationMetrics());
+        // Per-field state: write statistics keep few groups and are not a hot path.
+        hashAggregation = new InMemoryHashAggregationBuilder(factories, step, EXPECTED_GROUPS, groupingTypes, groupingChannels, false, context.session(), Optional.empty(), Optional.empty(), hashStrategyCompiler, null, this::updateMemory, new AggregationMetrics());
         allocation.set(estimatedBytes());
     }
 

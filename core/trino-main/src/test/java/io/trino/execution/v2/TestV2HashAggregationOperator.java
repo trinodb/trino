@@ -18,17 +18,23 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.ExceededMemoryLimitException;
+import io.trino.Session;
 import io.trino.execution.SplitRunner.BlockedReason;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.AggregationMetrics;
 import io.trino.operator.DriverContext;
 import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.HashAggregationOperator.HashAggregationOperatorFactory;
 import io.trino.operator.NullSafeHashCompiler;
+import io.trino.operator.UpdateMemory;
+import io.trino.operator.Work;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
 import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
+import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
+import io.trino.operator.aggregation.state.FlatStateRows;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.spi.Page;
 import io.trino.spi.block.BitArrayBlock;
@@ -64,10 +70,15 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.getDone;
+import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
+import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
+import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.FLAT_AGGREGATION_STATE_ENABLED;
+import static io.trino.SystemSessionProperties.FUSED_AGGREGATION_UPDATE_ENABLED;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
@@ -97,6 +108,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.INTERMEDIATE;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
+import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.lang.Math.toIntExact;
 import static java.util.Collections.nCopies;
@@ -110,6 +122,7 @@ final class TestV2HashAggregationOperator
     private static final TypeOperators TYPE_OPERATORS = new TypeOperators();
     private static final NullSafeHashCompiler HASH_COMPILER = new NullSafeHashCompiler(TYPE_OPERATORS);
     private static final FlatHashStrategyCompiler HASH_STRATEGY_COMPILER = new FlatHashStrategyCompiler(TYPE_OPERATORS, HASH_COMPILER);
+    private static final FusedAggregationCompiler FUSED_AGGREGATION_COMPILER = new FusedAggregationCompiler();
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final TestingAggregationFunction COUNT = FUNCTIONS.getAggregateFunction("count", ImmutableList.of());
     private static final TestingAggregationFunction AVERAGE = FUNCTIONS.getAggregateFunction("avg", fromTypes(DOUBLE));
@@ -118,6 +131,16 @@ final class TestV2HashAggregationOperator
     private static final int SUM_COLUMNS = 65;
     private static final int MASK_POSITIONS = 16_384;
     private static final DataSize LIMIT = DataSize.of(16, MEGABYTE);
+    private static final long DISTANT_KEY_STEP = 40_000;
+    // the flat row of count and sum over bigint: the count's long, then the sum's long and its null flag
+    private static final int COUNT_AND_SUM_ROW_BYTES = 17;
+    // a fused update allocates buffers of its own on the first page it fuses, which the reports of the rows do not include
+    private static final Session UNFUSED_SESSION = testSessionBuilder()
+            .setSystemProperty(FUSED_AGGREGATION_UPDATE_ENABLED, "false")
+            .build();
+    private static final Session FLAT_STATE_OFF_SESSION = testSessionBuilder()
+            .setSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, "false")
+            .build();
     private static final Predicate<Page> NO_OUTPUT = _ -> {
         throw new AssertionError("Unexpected output");
     };
@@ -577,7 +600,7 @@ final class TestV2HashAggregationOperator
     // Too far apart for a dense table
     private static Block createDistantLongs(int start, int end)
     {
-        return new LongArrayBlock(end - start, Optional.empty(), range(start, end).mapToLong(i -> i * 40_000L).toArray());
+        return new LongArrayBlock(end - start, Optional.empty(), range(start, end).mapToLong(i -> i * DISTANT_KEY_STEP).toArray());
     }
 
     private record RehashMemory(long waiting, long afterPage) {}
@@ -637,6 +660,159 @@ final class TestV2HashAggregationOperator
                 }
             }
             return memory;
+        }
+    }
+
+    @Test
+    void testStateRowsGrowthIsReportedBeforeAllocation()
+    {
+        RecordingMemory memory = new RecordingMemory();
+        try (InMemoryHashAggregationBuilder builder = countAndSum(UNFUSED_SESSION, 64, memory)) {
+            FlatStateRows rows = builder.getStateRows().orElseThrow();
+            assertThat(rows.rowSize()).isEqualTo(COUNT_AND_SUM_ROW_BYTES);
+
+            // The keys do not fit in a dense table, so the hash replaces its empty one with a table sized for the page:
+            // 1,024 groups over a fill ratio of 3/4, rounded up to a power of two.
+            assertThat(builder.processPage(countAndSumPage(0, 1_024)).process()).isTrue();
+            assertThat(builder.getCapacity()).isEqualTo(2_048);
+            List<Long> sizes = memory.takeSizes();
+            // The hash reserves its table and replaces the dense table. Then the rows report a slab array for one slab and
+            // slab 0 with room for exactly the 1,024 rows before they allocate them, with the group ids of the page alive.
+            assertThat(sizes).hasSize(3);
+            assertThat(sizes.get(2)).isEqualTo(sizes.get(1) + sizeOfObjectArray(1) + sizeOfByteArray(1_024 * COUNT_AND_SUM_ROW_BYTES));
+            assertThat(builder.getSizeInMemory()).isEqualTo(sizes.get(2) - sizeOfIntArray(1_024));
+
+            // 1,024 new groups do not fit in the 1,536 groups the table holds, and need slab 0 to grow from 1,024 rows to 2,048.
+            assertThat(builder.processPage(countAndSumPage(1_024, 2_048)).process()).isTrue();
+            assertThat(builder.getCapacity()).isEqualTo(4_096);
+            sizes = memory.takeSizes();
+            // The hash reserves the larger table and releases the smaller one once it rehashed. Then the rows report the
+            // larger slab 0 before they allocate it, while the smaller one is still alive.
+            assertThat(sizes).hasSize(3);
+            assertThat(sizes.get(2)).isEqualTo(sizes.get(1) + sizeOfByteArray(2_048 * COUNT_AND_SUM_ROW_BYTES));
+            long afterSecond = builder.getSizeInMemory();
+            assertThat(afterSecond).isEqualTo(sizes.get(2) - sizeOfIntArray(1_024) - sizeOfByteArray(1_024 * COUNT_AND_SUM_ROW_BYTES));
+
+            // a page of existing groups reports nothing
+            assertThat(builder.processPage(countAndSumPage(0, 2_048)).process()).isTrue();
+            assertThat(memory.takeSizes()).isEmpty();
+            assertThat(builder.getSizeInMemory()).isEqualTo(afterSecond);
+            assertThat(rows.rowCount()).isEqualTo(2_048);
+        }
+    }
+
+    @Test
+    void testRefusedStateRowsGrowth()
+    {
+        RecordingMemory memory = new RecordingMemory();
+        try (InMemoryHashAggregationBuilder builder = countAndSum(TEST_SESSION, 20_000, memory)) {
+            FlatStateRows rows = builder.getStateRows().orElseThrow();
+            assertThat(builder.processPage(countAndSumPage(0, 1_000)).process()).isTrue();
+            memory.takeSizes();
+            long before = builder.getSizeInMemory();
+            long rowsBefore = rows.retainedSizeInBytes();
+
+            // Half of the keys are new. The hash adds their groups, and the rows wait for slab 0 to grow by half, to 1,500 rows.
+            memory.refuseNext();
+            Work<?> work = builder.processPage(countAndSumPage(500, 1_500));
+            assertThat(work.process()).isFalse();
+            // the whole larger slab 0 of 1,500 rows, and the group ids of the page, which are alive until it is added
+            long pending = before + sizeOfByteArray(1_500 * COUNT_AND_SUM_ROW_BYTES) + sizeOfIntArray(1_000);
+            assertThat(memory.takeSizes()).containsExactly(pending);
+            assertThat(builder.getGroupCount()).isEqualTo(1_500);
+            assertThat(rows.rowCount()).isEqualTo(1_000);
+            assertThat(rows.retainedSizeInBytes()).isEqualTo(rowsBefore);
+            assertThat(builder.getSizeInMemory()).isEqualTo(pending);
+
+            assertThat(work.process()).isTrue();
+            assertThat(memory.takeSizes()).containsExactly(pending);
+            assertThat(builder.getGroupCount()).isEqualTo(1_500);
+            assertThat(rows.rowCount()).isEqualTo(1_500);
+
+            // every row is counted and summed once
+            int group = 0;
+            for (Page output : ImmutableList.copyOf(builder.buildResult().iterator())) {
+                for (int position = 0; position < output.getPositionCount(); position++, group++) {
+                    long count = group >= 500 && group < 1_000 ? 2 : 1;
+                    assertThat(BIGINT.getLong(output.getBlock(0), position)).isEqualTo(group * DISTANT_KEY_STEP);
+                    assertThat(BIGINT.getLong(output.getBlock(1), position)).isEqualTo(count);
+                    assertThat(BIGINT.getLong(output.getBlock(2), position)).isEqualTo(count * group);
+                }
+            }
+            assertThat(group).isEqualTo(1_500);
+        }
+    }
+
+    @Test
+    void testFlatStateOffKeepsPerFieldState()
+    {
+        try (InMemoryHashAggregationBuilder builder = countAndSum(FLAT_STATE_OFF_SESSION, 64, new RecordingMemory())) {
+            assertThat(builder.getStateRows()).isEmpty();
+        }
+    }
+
+    private static InMemoryHashAggregationBuilder countAndSum(Session session, int expectedGroups, RecordingMemory memory)
+    {
+        InMemoryHashAggregationBuilder builder = new InMemoryHashAggregationBuilder(
+                ImmutableList.of(
+                        COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty()),
+                        SUM.createAggregatorFactory(SINGLE, ImmutableList.of(1), OptionalInt.empty())),
+                SINGLE,
+                expectedGroups,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                false,
+                session,
+                Optional.empty(),
+                Optional.empty(),
+                HASH_STRATEGY_COMPILER,
+                FUSED_AGGREGATION_COMPILER,
+                memory,
+                new AggregationMetrics());
+        memory.builder = builder;
+        return builder;
+    }
+
+    // the groups from start to end: distant keys, and the group's number as the value
+    private static Page countAndSumPage(int start, int end)
+    {
+        return new Page(createDistantLongs(start, end), createLongSequenceBlock(start, end));
+    }
+
+    // records the size of the builder at each report, and grants it unless told to refuse the next one
+    private static final class RecordingMemory
+            implements UpdateMemory
+    {
+        private final List<Long> sizes = new ArrayList<>();
+        private InMemoryHashAggregationBuilder builder;
+        private boolean refuseNext;
+
+        // as the V2 operator does, so the hash charges the group ids but not the page
+        @Override
+        public boolean isInputBorrowed()
+        {
+            return true;
+        }
+
+        @Override
+        public boolean update()
+        {
+            sizes.add(builder.getSizeInMemory());
+            boolean granted = !refuseNext;
+            refuseNext = false;
+            return granted;
+        }
+
+        void refuseNext()
+        {
+            refuseNext = true;
+        }
+
+        List<Long> takeSizes()
+        {
+            List<Long> taken = ImmutableList.copyOf(sizes);
+            sizes.clear();
+            return taken;
         }
     }
 

@@ -64,8 +64,10 @@ import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkElementIndex;
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterators.limit;
+import static io.airlift.slice.SizeOf.sizeOf;
 import static io.airlift.slice.SizeOf.sizeOfByteArray;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.SystemSessionProperties.isFlatAggregationStateEnabled;
@@ -112,9 +114,14 @@ public class InMemoryHashAggregationBuilder
     @Nullable
     private final LocalMemoryContext compactionMemory;
     private final AggregationMetrics aggregationMetrics;
+    // whether the flat state rows report their growth before it happens, as the hash reports its growth
+    private final boolean reserveStateRowsGrowth;
 
     private boolean full;
     private long fusedPageCount;
+    // the bytes the flat state rows allocate for the groups of the page being added, and its group ids, while the page
+    // waits for that memory
+    private long pendingStateRowsBytes;
 
     public InMemoryHashAggregationBuilder(
             List<AggregatorFactory> aggregatorFactories,
@@ -177,12 +184,17 @@ public class InMemoryHashAggregationBuilder
                 fusedAggregationCompiler,
                 updateMemory,
                 aggregationMetrics,
-                isFlatAggregationStateEnabled(operatorContext.getSession()),
-                operatorContext.newLocalUserMemoryContext(InMemoryHashAggregationBuilder.class.getSimpleName()));
+                operatorContext.newLocalUserMemoryContext(InMemoryHashAggregationBuilder.class.getSimpleName()),
+                false);
     }
 
     /**
-     * A builder without an operator context does not compact its aggregation states between pages.
+     * A builder without an operator context does not compact its aggregation states between pages. With a
+     * {@code fusedAggregationCompiler}, it keeps the states of the aggregations with flat state factories in flat rows if
+     * the session enables flat aggregation state, and adds their input in generated loops if the session enables fused
+     * updates. It reports the memory of the rows for the new groups of a page to {@code updateMemory} before it allocates
+     * them, and grows the rows only once {@code updateMemory} lets the page go on. Without a compiler, every aggregation
+     * keeps its own state.
      * TODO Let the caller supply the memory for compaction, so a state that keeps a view of one value does not hold its whole page
      */
     public InMemoryHashAggregationBuilder(
@@ -196,6 +208,7 @@ public class InMemoryHashAggregationBuilder
             Optional<DataSize> maxPartialMemory,
             Optional<Integer> unspillIntermediateChannelOffset,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            @Nullable FusedAggregationCompiler fusedAggregationCompiler,
             UpdateMemory updateMemory,
             AggregationMetrics aggregationMetrics)
     {
@@ -210,12 +223,11 @@ public class InMemoryHashAggregationBuilder
                 OptionalInt.empty(),
                 unspillIntermediateChannelOffset,
                 hashStrategyCompiler,
-                null,
+                fusedAggregationCompiler,
                 updateMemory,
                 aggregationMetrics,
-                // TODO(#33039): V2 does not use flat aggregation state yet; its memory accounting tests assume per-aggregation state
-                false,
-                null);
+                null,
+                true);
     }
 
     private InMemoryHashAggregationBuilder(
@@ -233,8 +245,8 @@ public class InMemoryHashAggregationBuilder
             @Nullable FusedAggregationCompiler fusedAggregationCompiler,
             UpdateMemory updateMemory,
             AggregationMetrics aggregationMetrics,
-            boolean flatAggregationStateEnabled,
-            @Nullable LocalMemoryContext compactionMemory)
+            @Nullable LocalMemoryContext compactionMemory,
+            boolean reserveStateRowsGrowth)
     {
         this.groupByOutputTypes = ImmutableList.copyOf(groupByTypes);
         this.groupByChannels = Ints.toArray(groupByChannels);
@@ -254,6 +266,7 @@ public class InMemoryHashAggregationBuilder
 
         // wrapper each function with an aggregator
         requireNonNull(aggregatorFactories, "aggregatorFactories is null");
+        boolean flatAggregationStateEnabled = fusedAggregationCompiler != null && isFlatAggregationStateEnabled(session);
         // raw input only: unspilled and intermediate input is combined, which the update does not fuse
         boolean fuseUpdates = flatAggregationStateEnabled && step.isInputRaw() && unspillIntermediateChannelOffset.isEmpty() && isFusedAggregationUpdateEnabled(session);
         FlatStates flatStates = createFlatStates(aggregatorFactories, flatAggregationStateEnabled, fuseUpdates);
@@ -294,6 +307,7 @@ public class InMemoryHashAggregationBuilder
         }
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
         this.compactionMemory = compactionMemory;
+        this.reserveStateRowsGrowth = reserveStateRowsGrowth && stateRows.isPresent();
     }
 
     /**
@@ -456,13 +470,40 @@ public class InMemoryHashAggregationBuilder
             return new MeasuredGroupByHashWork<>(groupByHash.addPage(page.getColumns(groupByChannels)), aggregationMetrics);
         }
 
+        Work<int[]> groupIdsWork = new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByChannels)), aggregationMetrics);
+        if (reserveStateRowsGrowth) {
+            return new ReservingStateRowsWork(groupIdsWork, page);
+        }
+
         return new TransformWork<>(
-                new MeasuredGroupByHashWork<>(groupByHash.getGroupIds(page.getColumns(groupByChannels)), aggregationMetrics),
+                groupIdsWork,
                 groupIds -> {
                     updateAggregators(groupIds, page);
                     // we do not need any output from TransformWork for this case
                     return null;
                 });
+    }
+
+    /**
+     * Reports the memory of the flat state rows for the groups the hash has added, and grows the rows once it is granted.
+     * Returns false, leaving the rows as they are and the memory reported, if the caller must wait for it.
+     */
+    private boolean tryGrowStateRows(int[] groupIds)
+    {
+        FlatStateRows rows = stateRows.orElseThrow();
+        int groupCount = groupByHash.getGroupCount();
+        long growth = rows.bytesRequiredToEnsureCapacity(groupCount);
+        if (growth == 0) {
+            return true;
+        }
+        // the hash stopped counting the group ids when it handed them over, but they are alive until the page is added
+        pendingStateRowsBytes = growth + sizeOf(groupIds);
+        if (!updateMemory.update()) {
+            return false;
+        }
+        rows.ensureCapacity(groupCount);
+        pendingStateRowsBytes = 0;
+        return true;
     }
 
     private void updateAggregators(int[] groupIds, Page page)
@@ -496,7 +537,8 @@ public class InMemoryHashAggregationBuilder
         }
         int positionCount = page.getPositionCount();
         // For several aggregations, strips pay off only once the rows no longer fit in cache, and fused updates only
-        // while they do. The rows already include this page's new groups, since preparing the inputs grew them.
+        // while they do. The rows already include this page's new groups, since reserving them or preparing the inputs
+        // grew them.
         int stripPositions = positionCount;
         if (inputs.length > 1 && stateRows.orElseThrow().retainedSizeInBytes() > MAX_CACHED_STATE_ROWS_BYTES) {
             stripPositions = STATE_ROWS_STRIP_POSITIONS;
@@ -597,6 +639,7 @@ public class InMemoryHashAggregationBuilder
         if (fusedUpdate.isPresent()) {
             sizeInMemory += fusedUpdate.get().getRetainedSizeInBytes();
         }
+        sizeInMemory += pendingStateRowsBytes;
 
         // a flush would free the dictionary look-back only until later pages with that dictionary rebuild it
         updateIsFull(sizeInMemory - groupByHash.getDictionaryLookBackSizeInBytes());
@@ -856,6 +899,58 @@ public class InMemoryHashAggregationBuilder
     public long getMaxHashGrowthSizeInBytes(int newGroups)
     {
         return groupByHash.getMaxGrowthSizeInBytes(newGroups);
+    }
+
+    /**
+     * Adds a page as {@link TransformWork} does, and reserves the growth of the flat state rows between finding the group
+     * ids and updating the aggregations. Either step can yield, and the work resumes at the step that yielded, so the hash
+     * never runs again and no position is added twice. The page and its group ids are dropped once the work finishes,
+     * since a borrowed page may be reused then.
+     */
+    private final class ReservingStateRowsWork
+            implements Work<Void>
+    {
+        @Nullable
+        private Work<int[]> groupIdsWork;
+        @Nullable
+        private Page page;
+        @Nullable
+        private int[] groupIds;
+        private boolean finished;
+
+        private ReservingStateRowsWork(Work<int[]> groupIdsWork, Page page)
+        {
+            this.groupIdsWork = requireNonNull(groupIdsWork, "groupIdsWork is null");
+            this.page = requireNonNull(page, "page is null");
+        }
+
+        @Override
+        public boolean process()
+        {
+            checkState(!finished);
+            if (groupIds == null) {
+                if (!groupIdsWork.process()) {
+                    return false;
+                }
+                groupIds = groupIdsWork.getResult();
+                groupIdsWork = null;
+            }
+            if (!tryGrowStateRows(groupIds)) {
+                return false;
+            }
+            updateAggregators(groupIds, page);
+            groupIds = null;
+            page = null;
+            finished = true;
+            return true;
+        }
+
+        @Override
+        public Void getResult()
+        {
+            checkState(finished, "process has not finished");
+            return null;
+        }
     }
 
     /**
