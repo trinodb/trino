@@ -21,15 +21,18 @@ import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Iterables;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Sets;
+import io.trino.metadata.Metadata;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IrExpressions;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.OrderingScheme;
+import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.SymbolsExtractor;
@@ -60,6 +63,8 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
@@ -74,12 +79,18 @@ import static java.util.Objects.requireNonNull;
 
 public class PlanNodeDecorrelator
 {
+    private final Metadata metadata;
+    private final CharVarcharCoercion charVarcharCoercion;
+    private final PlanNodeIdAllocator idAllocator;
     private final SymbolAllocator symbolAllocator;
     private final Lookup lookup;
     private final TypeCoercion typeCoercion;
 
-    public PlanNodeDecorrelator(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, SymbolAllocator symbolAllocator, Lookup lookup)
+    public PlanNodeDecorrelator(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, PlanNodeIdAllocator idAllocator, SymbolAllocator symbolAllocator, Lookup lookup)
     {
+        this.metadata = plannerContext.getMetadata();
+        this.charVarcharCoercion = requireNonNull(charVarcharCoercion, "charVarcharCoercion is null");
+        this.idAllocator = requireNonNull(idAllocator, "idAllocator is null");
         this.symbolAllocator = requireNonNull(symbolAllocator, "symbolAllocator is null");
         this.lookup = requireNonNull(lookup, "lookup is null");
         this.typeCoercion = new TypeCoercion(plannerContext.getTypeManager()::getType, charVarcharCoercion);
@@ -263,16 +274,24 @@ public class PlanNodeDecorrelator
             }
 
             // rewrite Limit to RowNumberNode partitioned by constant symbols
-            RowNumberNode rowNumberNode = new RowNumberNode(
+            Symbol rowNumberSymbol = symbolAllocator.newSymbol("row_number", BIGINT);
+            boolean limitFitsInRowNumberNode = node.getCount() <= Integer.MAX_VALUE;
+            PlanNode limitedNode = new RowNumberNode(
                     node.getId(),
                     decorrelatedChildNode,
                     ImmutableList.copyOf(childDecorrelationResult.symbolsToPropagate),
                     false,
-                    symbolAllocator.newSymbol("row_number", BIGINT),
-                    Optional.of(toIntExact(node.getCount())));
+                    rowNumberSymbol,
+                    limitFitsInRowNumberNode ? Optional.of(toIntExact(node.getCount())) : Optional.empty());
+            if (!limitFitsInRowNumberNode) {
+                limitedNode = new FilterNode(
+                        idAllocator.getNextId(),
+                        limitedNode,
+                        comparison(metadata, charVarcharCoercion, LESS_THAN_OR_EQUAL, rowNumberSymbol.toSymbolReference(), new Constant(BIGINT, node.getCount())));
+            }
 
             return Optional.of(new DecorrelationResult(
-                    rowNumberNode,
+                    limitedNode,
                     childDecorrelationResult.symbolsToPropagate,
                     childDecorrelationResult.correlatedPredicates,
                     childDecorrelationResult.correlatedSymbolsMapping,
