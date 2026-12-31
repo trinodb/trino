@@ -13,8 +13,12 @@
  */
 package io.trino.sql.planner.optimizations;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Constant;
@@ -22,7 +26,9 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
+import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
+import io.trino.sql.planner.OrderingScheme;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
@@ -33,6 +39,7 @@ import io.trino.sql.planner.plan.PatternRecognitionNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.TableFinishNode;
 import io.trino.sql.planner.plan.ValuesNode;
+import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.planner.rowpattern.AggregatedSetDescriptor;
 import io.trino.sql.planner.rowpattern.AggregationValuePointer;
 import io.trino.sql.planner.rowpattern.ExpressionAndValuePointers;
@@ -56,6 +63,7 @@ import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
 import static io.trino.sql.planner.plan.SkipToPosition.PAST_LAST;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestSymbolMapper
 {
@@ -227,5 +235,113 @@ public class TestSymbolMapper
         TableFinishNode mapped = symbolMapper(Map.of(rows, mappedRows)).map(node, node.getSource());
 
         assertThat(mapped.getOutputSymbols()).containsExactly(mappedRows);
+    }
+
+    @Test
+    public void testResolveImmutableMapping()
+    {
+        Symbol a = new Symbol(BIGINT, "a");
+        Symbol b = new Symbol(BIGINT, "b");
+        Symbol c = new Symbol(BIGINT, "c");
+        Symbol root = new Symbol(BIGINT, "root");
+        Symbol unmapped = new Symbol(BIGINT, "unmapped");
+
+        SymbolMapper mapper = symbolMapper(ImmutableMap.of(a, b, b, c, c, root, root, root));
+        assertThat(mapper.map(ImmutableList.of(a, b, c, root, unmapped))).containsExactly(root, root, root, root, unmapped);
+        assertThat(mapper.mapAndDistinct(ImmutableList.of(a, b, unmapped, c))).containsExactly(root, unmapped);
+    }
+
+    @Test
+    public void testIntermediateAliasCanBeRemapped()
+    {
+        Symbol alias = new Symbol(BIGINT, "alias");
+        Symbol input = new Symbol(BIGINT, "input");
+        Symbol left = new Symbol(BIGINT, "left");
+        Symbol right = new Symbol(BIGINT, "right");
+        Map<Symbol, Symbol> mapping = new HashMap<>(ImmutableMap.of(alias, input, input, left));
+        SymbolMapper mapper = symbolMapper(mapping);
+        SymbolMapper reallocator = symbolReallocator(mapping, new SymbolAllocator(ImmutableList.of(alias, input, left, right)));
+
+        assertThat(mapper.map(alias)).isEqualTo(left);
+        assertThat(reallocator.map(alias)).isEqualTo(left);
+        assertThat(reallocator.map(left)).isEqualTo(left);
+
+        mapping.put(input, right);
+        assertThat(mapper.map(alias)).isEqualTo(right);
+        assertThat(reallocator.map(alias)).isEqualTo(right);
+        assertThat(reallocator.map(right)).isEqualTo(right);
+    }
+
+    @Test
+    public void testCycleDetectionInSymbolMappings()
+    {
+        Symbol a = new Symbol(BIGINT, "a");
+        Symbol b = new Symbol(BIGINT, "b");
+        Symbol c = new Symbol(BIGINT, "c");
+
+        assertThatThrownBy(() -> symbolMapper(ImmutableMap.of(a, b, b, a)).map(a))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("Cycle detected");
+
+        // The starting symbol need not be part of the cycle.
+        Map<Symbol, Symbol> mapping = new HashMap<>(ImmutableMap.of(a, b, b, c, c, b));
+        SymbolMapper reallocator = symbolReallocator(mapping, new SymbolAllocator(ImmutableList.of(a, b, c)));
+        assertThatThrownBy(() -> reallocator.map(a))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Cycle detected while resolving symbol %s", a);
+    }
+
+    @Test
+    public void testInitiallyEmptyMappingObservesUpdates()
+    {
+        Symbol a = new Symbol(BIGINT, "a");
+        Symbol b = new Symbol(BIGINT, "b");
+        Expression expression = new IsNull(a.toSymbolReference());
+        Map<Symbol, Symbol> mapping = new HashMap<>();
+        SymbolMapper mapper = symbolMapper(mapping);
+
+        assertThat(mapper.map(expression)).isSameAs(expression);
+        assertThat(mapper.mapAndDistinct(ImmutableList.of(a, a, b, a))).containsExactly(a, b);
+        mapping.put(a, b);
+        assertThat(mapper.map(expression)).isEqualTo(new IsNull(b.toSymbolReference()));
+        assertThat(mapper.map(a.toSymbolReference())).isEqualTo(b.toSymbolReference());
+        assertThat(mapper.map(ImmutableList.of(b, a))).containsExactly(b, b);
+    }
+
+    @Test
+    public void testUnchangedExpressions()
+    {
+        Symbol a = new Symbol(BIGINT, "a");
+        Symbol b = new Symbol(BIGINT, "b");
+        SymbolMapper mapper = symbolMapper(ImmutableMap.of(a, b));
+
+        Constant constant = new Constant(BIGINT, 7L);
+        Reference reference = b.toSymbolReference();
+        Expression compound = new IsNull(reference);
+        assertThat(mapper.map(constant)).isSameAs(constant);
+        assertThat(mapper.map(reference)).isSameAs(reference);
+        assertThat(mapper.map(compound)).isSameAs(compound);
+    }
+
+    @Test
+    public void testWindowOrderingAliases()
+    {
+        Symbol a = new Symbol(BIGINT, "a");
+        Symbol b = new Symbol(BIGINT, "b");
+        OrderingScheme ordering = new OrderingScheme(
+                ImmutableList.of(a, b),
+                ImmutableMap.of(a, SortOrder.ASC_NULLS_FIRST, b, SortOrder.DESC_NULLS_LAST));
+        ValuesNode source = new ValuesNode(new PlanNodeId("source"), ImmutableList.of(a, b));
+        WindowNode window = new WindowNode(
+                new PlanNodeId("window"),
+                source,
+                new DataOrganizationSpecification(ImmutableList.of(), Optional.of(ordering)),
+                ImmutableMap.of(),
+                ImmutableSet.of(),
+                2);
+
+        WindowNode mapped = symbolMapper(ImmutableMap.of(b, a)).map(window, new ValuesNode(source.getId(), ImmutableList.of(a)));
+        assertThat(mapped.getSpecification().orderingScheme()).contains(new OrderingScheme(ImmutableList.of(a), ImmutableMap.of(a, SortOrder.ASC_NULLS_FIRST)));
+        assertThat(mapped.getPreSortedOrderPrefix()).isEqualTo(1);
     }
 }

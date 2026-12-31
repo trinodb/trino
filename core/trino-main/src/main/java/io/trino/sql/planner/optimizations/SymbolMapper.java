@@ -15,7 +15,9 @@ package io.trino.sql.planner.optimizations;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.spi.connector.SortOrder;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.ExpressionRewriter;
 import io.trino.sql.ir.ExpressionTreeRewriter;
@@ -58,6 +60,7 @@ import io.trino.sql.planner.rowpattern.MatchNumberValuePointer;
 import io.trino.sql.planner.rowpattern.ScalarValuePointer;
 import io.trino.sql.planner.rowpattern.ValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
+import jakarta.annotation.Nullable;
 
 import java.util.Collection;
 import java.util.HashSet;
@@ -74,46 +77,75 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.sql.planner.plan.AggregationNode.groupingSets;
 import static java.util.Objects.requireNonNull;
 
 public class SymbolMapper
 {
     private final Function<Symbol, Symbol> mappingFunction;
+    @Nullable
+    private final Map<Symbol, Symbol> identityCheckMap;
+    @Nullable
+    private ExpressionTreeRewriter<Void> expressionTreeRewriter;
 
     public SymbolMapper(Function<Symbol, Symbol> mappingFunction)
     {
+        this(mappingFunction, null);
+    }
+
+    private SymbolMapper(Function<Symbol, Symbol> mappingFunction, @Nullable Map<Symbol, Symbol> identityCheckMap)
+    {
         this.mappingFunction = requireNonNull(mappingFunction, "mappingFunction is null");
+        this.identityCheckMap = identityCheckMap;
     }
 
     public static SymbolMapper symbolMapper(Map<Symbol, Symbol> mapping)
     {
-        return new SymbolMapper(symbol -> {
-            while (mapping.containsKey(symbol) && !mapping.get(symbol).equals(symbol)) {
-                symbol = mapping.get(symbol);
-            }
-            return symbol;
-        });
+        requireNonNull(mapping, "mapping is null");
+        return new SymbolMapper(symbol -> resolve(mapping, symbol, mapping.get(symbol)), mapping);
     }
 
     public static SymbolMapper symbolReallocator(Map<Symbol, Symbol> mapping, SymbolAllocator symbolAllocator)
     {
+        requireNonNull(mapping, "mapping is null");
+        requireNonNull(symbolAllocator, "symbolAllocator is null");
         return new SymbolMapper(symbol -> {
-            if (mapping.containsKey(symbol)) {
-                while (mapping.containsKey(symbol) && !mapping.get(symbol).equals(symbol)) {
-                    symbol = mapping.get(symbol);
-                }
+            Symbol firstHop = mapping.get(symbol);
+            if (firstHop == null) {
+                Symbol newSymbol = symbolAllocator.newSymbol(symbol);
+                mapping.put(symbol, newSymbol);
                 // do not remap the symbol further
-                mapping.put(symbol, symbol);
-                return symbol;
+                mapping.put(newSymbol, newSymbol);
+                return newSymbol;
             }
-            Symbol newSymbol = symbolAllocator.newSymbol(symbol);
-            mapping.put(symbol, newSymbol);
-            // do not remap the symbol further
-            mapping.put(newSymbol, newSymbol);
-            return newSymbol;
-        });
+            Symbol target = resolve(mapping, symbol, firstHop);
+            // Do not reallocate the terminal symbol on a subsequent lookup.
+            if (!target.equals(symbol)) {
+                mapping.putIfAbsent(target, target);
+            }
+            return target;
+        }, null);
+    }
+
+    private static Symbol resolve(Map<Symbol, Symbol> mapping, Symbol start, @Nullable Symbol next)
+    {
+        // A later join can remap an intermediate symbol, so keep every link intact.
+        Symbol current = start;
+        int remaining = mapping.size();
+        while (next != null && !next.equals(current)) {
+            if (remaining-- == 0) {
+                throw new IllegalStateException("Cycle detected while resolving symbol " + start);
+            }
+            current = next;
+            next = mapping.get(current);
+        }
+        return current;
+    }
+
+    // Only an empty backing map guarantees identity, and only until the next write.
+    boolean isKnownIdentity()
+    {
+        return identityCheckMap != null && identityCheckMap.isEmpty();
     }
 
     // Return the canonical mapping for the symbol.
@@ -137,36 +169,106 @@ public class SymbolMapper
 
     public List<Symbol> map(List<Symbol> symbols)
     {
-        return symbols.stream()
-                .map(this::map)
-                .collect(toImmutableList());
+        if (symbols.isEmpty()) {
+            return ImmutableList.of();
+        }
+        if (isKnownIdentity()) {
+            return ImmutableList.copyOf(symbols);
+        }
+        ImmutableList.Builder<Symbol> result = ImmutableList.builderWithExpectedSize(symbols.size());
+        for (Symbol symbol : symbols) {
+            result.add(map(symbol));
+        }
+        return result.build();
     }
 
     public List<Symbol> mapAndDistinct(Collection<Symbol> symbols)
     {
-        return symbols.stream()
-                .map(this::map)
-                .distinct()
-                .collect(toImmutableList());
+        int size = symbols.size();
+        if (size == 0) {
+            return ImmutableList.of();
+        }
+        ImmutableList.Builder<Symbol> result = ImmutableList.builderWithExpectedSize(size);
+        Set<Symbol> seen = HashSet.newHashSet(size);
+        for (Symbol symbol : symbols) {
+            Symbol mapped = map(symbol);
+            if (seen.add(mapped)) {
+                result.add(mapped);
+            }
+        }
+        return result.build();
+    }
+
+    private Set<Symbol> mapSet(Set<Symbol> symbols)
+    {
+        if (symbols.isEmpty()) {
+            return ImmutableSet.of();
+        }
+        if (isKnownIdentity()) {
+            return ImmutableSet.copyOf(symbols);
+        }
+        ImmutableSet.Builder<Symbol> result = ImmutableSet.builderWithExpectedSize(symbols.size());
+        for (Symbol symbol : symbols) {
+            result.add(map(symbol));
+        }
+        return result.build();
+    }
+
+    private List<Expression> mapExpressions(List<Expression> expressions)
+    {
+        if (expressions.isEmpty()) {
+            return ImmutableList.of();
+        }
+        if (isKnownIdentity()) {
+            return ImmutableList.copyOf(expressions);
+        }
+        ImmutableList.Builder<Expression> result = ImmutableList.builderWithExpectedSize(expressions.size());
+        for (Expression expression : expressions) {
+            result.add(map(expression));
+        }
+        return result.build();
     }
 
     public Expression map(Expression expression)
     {
-        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
+        if (isKnownIdentity() || expression instanceof Constant) {
+            return expression;
+        }
+        if (expression instanceof Reference reference) {
+            return mapReference(reference);
+        }
+        ExpressionTreeRewriter<Void> rewriter = this.expressionTreeRewriter;
+        if (rewriter == null) {
+            rewriter = createExpressionTreeRewriter();
+            this.expressionTreeRewriter = rewriter;
+        }
+        return rewriter.rewrite(expression, null);
+    }
+
+    private Reference mapReference(Reference reference)
+    {
+        Symbol original = Symbol.from(reference);
+        Symbol canonical = map(original);
+        if (canonical.equals(original)) {
+            return reference;
+        }
+        return canonical.toSymbolReference();
+    }
+
+    private ExpressionTreeRewriter<Void> createExpressionTreeRewriter()
+    {
+        return new ExpressionTreeRewriter<>(new ExpressionRewriter<>()
         {
             @Override
             public Expression rewriteReference(Reference node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
             {
-                Symbol canonical = map(Symbol.from(node));
-                return canonical.toSymbolReference();
+                return mapReference(node);
             }
 
             @Override
             public Expression rewriteLambda(Lambda node, Void context, ExpressionTreeRewriter<Void> treeRewriter)
             {
-                List<Symbol> arguments = node.arguments().stream()
-                        .map(symbol -> map(new Symbol(symbol.type(), symbol.name())))
-                        .collect(toImmutableList());
+                List<Symbol> arguments = map(node.arguments());
 
                 Expression body = treeRewriter.rewrite(node.body(), context);
                 if (!arguments.equals(node.arguments()) || body != node.body()) {
@@ -189,7 +291,7 @@ public class SymbolMapper
 
                 return node;
             }
-        }, expression);
+        });
     }
 
     public AggregationNode map(AggregationNode node, PlanNode source)
@@ -221,9 +323,7 @@ public class SymbolMapper
     {
         return new Aggregation(
                 aggregation.getResolvedFunction(),
-                aggregation.getArguments().stream()
-                        .map(this::map)
-                        .collect(toImmutableList()),
+                mapExpressions(aggregation.getArguments()),
                 aggregation.isDistinct(),
                 aggregation.getFilter().map(this::map),
                 aggregation.getOrderingScheme().map(this::map),
@@ -258,11 +358,9 @@ public class SymbolMapper
 
     public WindowNode map(WindowNode node, PlanNode source)
     {
-        ImmutableMap.Builder<Symbol, WindowNode.Function> newFunctions = ImmutableMap.builder();
+        ImmutableMap.Builder<Symbol, WindowNode.Function> newFunctions = ImmutableMap.builderWithExpectedSize(node.getWindowFunctions().size());
         node.getWindowFunctions().forEach((symbol, function) -> {
-            List<Expression> newArguments = function.getArguments().stream()
-                    .map(this::map)
-                    .collect(toImmutableList());
+            List<Expression> newArguments = mapExpressions(function.getArguments());
             WindowNode.Frame newFrame = map(function.getFrame());
             Optional<OrderingScheme> newOrderingScheme = function.getOrderingScheme().map(this::map);
 
@@ -276,9 +374,7 @@ public class SymbolMapper
                 source,
                 newSpecification.specification(),
                 newFunctions.buildOrThrow(),
-                node.getPrePartitionedInputs().stream()
-                        .map(this::map)
-                        .collect(toImmutableSet()),
+                mapSet(node.getPrePartitionedInputs()),
                 newSpecification.preSorted());
     }
 
@@ -318,33 +414,29 @@ public class SymbolMapper
     {
         SpecificationWithPreSortedPrefix newSpecification = mapAndDistinct(node.getSpecification(), node.getPreSortedOrderPrefix());
 
-        ImmutableMap.Builder<Symbol, WindowNode.Function> newFunctions = ImmutableMap.builder();
+        ImmutableMap.Builder<Symbol, WindowNode.Function> newFunctions = ImmutableMap.builderWithExpectedSize(node.getWindowFunctions().size());
         node.getWindowFunctions().forEach((symbol, function) -> {
-            List<Expression> newArguments = function.getArguments().stream()
-                    .map(this::map)
-                    .collect(toImmutableList());
+            List<Expression> newArguments = mapExpressions(function.getArguments());
             WindowNode.Frame newFrame = map(function.getFrame());
             verify(function.getOrderingScheme().isEmpty());
 
             newFunctions.put(map(symbol), new WindowNode.Function(function.getResolvedFunction(), newArguments, Optional.empty(), newFrame, function.isIgnoreNulls(), function.isDistinct()));
         });
 
-        ImmutableMap.Builder<Symbol, Measure> newMeasures = ImmutableMap.builder();
+        ImmutableMap.Builder<Symbol, Measure> newMeasures = ImmutableMap.builderWithExpectedSize(node.getMeasures().size());
         node.getMeasures().forEach((symbol, measure) -> {
             ExpressionAndValuePointers newExpression = map(measure.getExpressionAndValuePointers());
             newMeasures.put(map(symbol), new Measure(newExpression, measure.getType()));
         });
 
-        ImmutableMap.Builder<IrLabel, ExpressionAndValuePointers> newVariableDefinitions = ImmutableMap.builder();
+        ImmutableMap.Builder<IrLabel, ExpressionAndValuePointers> newVariableDefinitions = ImmutableMap.builderWithExpectedSize(node.getVariableDefinitions().size());
         node.getVariableDefinitions().forEach((label, expression) -> newVariableDefinitions.put(label, map(expression)));
 
         return new PatternRecognitionNode(
                 node.getId(),
                 source,
                 newSpecification.specification(),
-                node.getPrePartitionedInputs().stream()
-                        .map(this::map)
-                        .collect(toImmutableSet()),
+                mapSet(node.getPrePartitionedInputs()),
                 newSpecification.preSorted(),
                 newFunctions.buildOrThrow(),
                 newMeasures.buildOrThrow(),
@@ -373,9 +465,7 @@ public class SymbolMapper
                 case AggregationValuePointer pointer -> new AggregationValuePointer(
                         pointer.getFunction(),
                         pointer.getSetDescriptor(),
-                        pointer.getArguments().stream()
-                                .map(this::map)
-                                .collect(toImmutableList()),
+                        mapExpressions(pointer.getArguments()),
                         pointer.getClassifierSymbol().map(this::map),
                         pointer.getMatchNumberSymbol().map(this::map));
             };
@@ -436,9 +526,7 @@ public class SymbolMapper
                 newRequiredSymbols,
                 newMarkerSymbols,
                 newSpecification.map(SpecificationWithPreSortedPrefix::specification),
-                node.getPrePartitioned().stream()
-                        .map(this::map)
-                        .collect(toImmutableSet()),
+                mapSet(node.getPrePartitioned()),
                 newSpecification.map(SpecificationWithPreSortedPrefix::preSorted).orElse(node.getPreSorted()),
                 node.getHandle());
     }
@@ -451,18 +539,16 @@ public class SymbolMapper
                 node.getCount(),
                 node.getTiesResolvingScheme().map(this::map),
                 node.isPartial(),
-                node.getPreSortedInputs().stream()
-                        .map(this::map)
-                        .collect(toImmutableList()));
+                map(node.getPreSortedInputs()));
     }
 
     public OrderingSchemeWithPreSortedPrefix map(OrderingScheme orderingScheme, int preSorted)
     {
-        ImmutableList.Builder<Symbol> newSymbols = ImmutableList.builder();
-        ImmutableMap.Builder<Symbol, SortOrder> newOrderings = ImmutableMap.builder();
+        ImmutableList.Builder<Symbol> newSymbols = ImmutableList.builderWithExpectedSize(orderingScheme.orderBy().size());
+        ImmutableMap.Builder<Symbol, SortOrder> newOrderings = ImmutableMap.builderWithExpectedSize(orderingScheme.orderBy().size());
         int newPreSorted = preSorted;
 
-        Set<Symbol> added = new HashSet<>(orderingScheme.orderBy().size());
+        Set<Symbol> added = HashSet.newHashSet(orderingScheme.orderBy().size());
 
         for (int i = 0; i < orderingScheme.orderBy().size(); i++) {
             Symbol symbol = orderingScheme.orderBy().get(i);
