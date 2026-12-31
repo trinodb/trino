@@ -90,6 +90,7 @@ import io.trino.plugin.deltalake.transactionlog.reader.TransactionLogReader;
 import io.trino.plugin.deltalake.transactionlog.reader.TransactionLogReaderFactory;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeJsonFileStatistics;
+import io.trino.plugin.deltalake.transactionlog.writer.TransactionCommitStateUnknownException;
 import io.trino.plugin.deltalake.transactionlog.writer.TransactionConflictException;
 import io.trino.plugin.deltalake.transactionlog.writer.TransactionFailedException;
 import io.trino.plugin.deltalake.transactionlog.writer.TransactionLogWriter;
@@ -2018,6 +2019,10 @@ public class DeltaLakeMetadata
                 metastore.createTable(table, principalPrivileges);
             }
         }
+        catch (TransactionCommitStateUnknownException e) {
+            // Keep the new files, since the table may already use them
+            throw e;
+        }
         catch (Exception e) {
             // Remove the transaction log entry if the table creation fails
             if (!writeCommitted) {
@@ -2566,6 +2571,10 @@ public class DeltaLakeMetadata
                         true);
             }
         }
+        catch (TransactionCommitStateUnknownException e) {
+            // Keep the new files, since the table may already use them
+            throw e;
+        }
         catch (Exception e) {
             if (!writeCommitted) {
                 // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
@@ -2989,6 +2998,10 @@ public class DeltaLakeMetadata
 
             writeCheckpointIfNeeded(session, handle.getSchemaTableName(), handle.getLocation(), tableCredentials, handle.getReadVersion(), checkpointInterval, commitVersion, Optional.empty(), Optional.empty());
         }
+        catch (TransactionCommitStateUnknownException e) {
+            // Keep the new files, since the table may already use them
+            throw e;
+        }
         catch (RuntimeException e) {
             if (!writeCommitted) {
                 // TODO perhaps it should happen in a background thread (https://github.com/trinodb/trino/issues/12011)
@@ -3260,6 +3273,10 @@ public class DeltaLakeMetadata
                     commitVersion,
                     Optional.empty(),
                     Optional.empty());
+        }
+        catch (TransactionCommitStateUnknownException e) {
+            // Keep the new files, since the table may already use them
+            throw e;
         }
         catch (Exception e) {
             if (!writeCommitted) {
@@ -4638,6 +4655,9 @@ public class DeltaLakeMetadata
                     tableHandle.getMetadataEntry().getSchemaString(),
                     Optional.ofNullable(tableHandle.getMetadataEntry().getDescription()));
             return commitDeleteOperationResult.deletedRecords();
+        }
+        catch (TransactionCommitStateUnknownException e) {
+            throw e;
         }
         catch (Exception e) {
             throw new TrinoException(DELTA_LAKE_BAD_WRITE, "Failed to write Delta Lake transaction log entry", e);

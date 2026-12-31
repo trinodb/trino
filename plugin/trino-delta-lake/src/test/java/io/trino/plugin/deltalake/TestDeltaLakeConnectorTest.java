@@ -202,7 +202,7 @@ public class TestDeltaLakeConnectorTest
                 "|Conflicting concurrent writes found\\..*" +
                 "|Multiple live locks found for:.*" +
                 "|Target file was created during locking: .*" +
-                "|Conflict detected while writing Transaction Log .* to S3";
+                "|Conflict detected while writing Transaction Log .*";
     }
 
     @Override

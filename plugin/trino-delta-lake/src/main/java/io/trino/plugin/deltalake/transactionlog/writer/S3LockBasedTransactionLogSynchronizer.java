@@ -40,6 +40,7 @@ import java.util.Optional;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
+import static io.trino.plugin.deltalake.transactionlog.writer.TransactionLogEntryVerifier.isEntryStored;
 import static java.lang.String.format;
 import static java.time.temporal.ChronoUnit.MINUTES;
 import static java.util.Objects.requireNonNull;
@@ -138,7 +139,14 @@ public class S3LockBasedTransactionLogSynchronizer
             }
 
             // write transaction log entry atomically by keeping in mind that S3 does not support creating files exclusively
-            fileSystem.newOutputFile(newLogEntryPath).createOrOverwrite(entryContents);
+            try {
+                fileSystem.newOutputFile(newLogEntryPath).createOrOverwrite(entryContents);
+            }
+            catch (IOException e) {
+                if (!isEntryStored(fileSystem, newLogEntryPath, entryContents, e)) {
+                    throw new TransactionCommitStateUnknownException(newLogEntryPath, e);
+                }
+            }
         }
         catch (IOException e) {
             throw new UncheckedIOException("Internal error while writing " + newLogEntryPath, e);
