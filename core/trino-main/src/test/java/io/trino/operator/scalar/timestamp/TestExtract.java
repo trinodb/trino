@@ -13,6 +13,7 @@
  */
 package io.trino.operator.scalar.timestamp;
 
+import io.trino.Session;
 import io.trino.spi.StandardErrorCode;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
@@ -21,8 +22,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
+import java.util.stream.Stream;
+
+import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.spi.StandardErrorCode.SYNTAX_ERROR;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
+import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
@@ -76,6 +82,65 @@ public class TestExtract
         assertThat(assertions.expression("year(TIMESTAMP '2020-05-10 12:34:56.1234567890')")).matches("BIGINT '2020'");
         assertThat(assertions.expression("year(TIMESTAMP '2020-05-10 12:34:56.12345678901')")).matches("BIGINT '2020'");
         assertThat(assertions.expression("year(TIMESTAMP '2020-05-10 12:34:56.123456789012')")).matches("BIGINT '2020'");
+    }
+
+    @Test
+    public void testYearComparisonNearTimestampRangeLimitsWithoutPreimages()
+    {
+        for (String fraction : List.of("", ".000000", ".000000000")) {
+            assertYearComparisonsWithoutPreimages(
+                    List.of(-3_000_000_000L, -2_000_000_000L, -300_000L, -290_308L, -290_307L, 294_246L, 294_247L, 300_000L, 2_000_000_000L, 3_000_000_000L),
+                    """
+                    (TIMESTAMP '-290308-12-21 19:59:06%1$s', BIGINT '-290308'),
+                    (TIMESTAMP '-290307-01-01 00:00:00%1$s', BIGINT '-290307'),
+                    (TIMESTAMP '2020-05-10 12:34:56%1$s', BIGINT '2020'),
+                    (TIMESTAMP '294246-12-31 23:59:59%1$s', BIGINT '294246'),
+                    (TIMESTAMP '294247-01-10 04:00:54%1$s', BIGINT '294247'),
+                    (NULL, NULL)
+                    """.formatted(fraction));
+        }
+    }
+
+    @Test
+    public void testYearComparisonNearDateRangeLimitsWithoutPreimages()
+    {
+        assertYearComparisonsWithoutPreimages(
+                List.of(-3_000_000_000L, -2_000_000_000L, -6_000_000L, -5_877_641L, -5_877_640L, 5_881_579L, 5_881_580L, 6_000_000L, 2_000_000_000L, 3_000_000_000L),
+                """
+                (DATE '-5877641-06-23', BIGINT '-5877641'),
+                (DATE '-5877640-01-01', BIGINT '-5877640'),
+                (DATE '2020-05-10', BIGINT '2020'),
+                (DATE '5881579-12-31', BIGINT '5881579'),
+                (DATE '5881580-07-11', BIGINT '5881580'),
+                (NULL, NULL)
+                """);
+    }
+
+    private void assertYearComparisonsWithoutPreimages(List<Long> years, String values)
+    {
+        Session session = Session.builder(assertions.getDefaultSession())
+                .setSystemProperty(FUNCTION_PREIMAGES_ENABLED, "false")
+                .build();
+        for (long year : years) {
+            String comparisons = Stream.of(
+                            "= %s",
+                            "<> %s",
+                            "< %s",
+                            "<= %s",
+                            "> %s",
+                            ">= %s",
+                            "IS DISTINCT FROM %s",
+                            "IS NOT DISTINCT FROM %s",
+                            "IN (2020, %s)",
+                            "NOT IN (2020, %s)",
+                            "IN (2020, %s, NULL)",
+                            "BETWEEN 2020 AND %s",
+                            "BETWEEN %s AND 2020")
+                    .map(comparison -> "%s " + comparison.formatted("BIGINT '%s'".formatted(year)))
+                    .collect(joining(", "));
+            assertThat(assertions.query(session, "SELECT y, %s FROM (VALUES %s) t(a, y)".formatted(comparisons.replace("%s", "year(a)"), values)))
+                    .matches("SELECT y, %s FROM (VALUES %s) t(a, y)".formatted(comparisons.replace("%s", "y"), values));
+        }
     }
 
     @Test
