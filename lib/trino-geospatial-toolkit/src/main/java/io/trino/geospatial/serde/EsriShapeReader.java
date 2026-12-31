@@ -54,7 +54,10 @@ public final class EsriShapeReader
     private static final int MULTIPOINT = 8;
 
     // Bounding box size: 4 doubles (Xmin, Ymin, Xmax, Ymax)
-    private static final int BOUNDING_BOX_SIZE = 32;
+    private static final int BOUNDING_BOX_SIZE = 4 * Double.BYTES;
+    private static final int PART_INDEX_SIZE = Integer.BYTES;
+    // Point size: 2 doubles (X, Y)
+    private static final int POINT_SIZE = 2 * Double.BYTES;
 
     private static final GeometryFactory GEOMETRY_FACTORY = new GeometryFactory();
 
@@ -113,6 +116,7 @@ public final class EsriShapeReader
             return GEOMETRY_FACTORY.createMultiPoint();
         }
 
+        validateCount(input, "point", numPoints, POINT_SIZE);
         Coordinate[] coords = new Coordinate[numPoints];
         for (int i = 0; i < numPoints; i++) {
             double x = input.readDouble();
@@ -154,6 +158,7 @@ public final class EsriShapeReader
         }
 
         // Read part indices
+        validateCount(input, "part", numParts, PART_INDEX_SIZE);
         int[] partIndices = new int[numParts];
         for (int i = 0; i < numParts; i++) {
             partIndices[i] = input.readInt();
@@ -161,6 +166,7 @@ public final class EsriShapeReader
         validatePartIndices(partIndices, numPoints);
 
         // Read all points
+        validateCount(input, "point", numPoints, POINT_SIZE);
         Coordinate[] allCoords = new Coordinate[numPoints];
         for (int i = 0; i < numPoints; i++) {
             double x = input.readDouble();
@@ -205,6 +211,7 @@ public final class EsriShapeReader
         }
 
         // Read part indices
+        validateCount(input, "part", numParts, PART_INDEX_SIZE);
         int[] partIndices = new int[numParts];
         for (int i = 0; i < numParts; i++) {
             partIndices[i] = input.readInt();
@@ -212,6 +219,7 @@ public final class EsriShapeReader
         validatePartIndices(partIndices, numPoints);
 
         // Read all points
+        validateCount(input, "point", numPoints, POINT_SIZE);
         Coordinate[] allCoords = new Coordinate[numPoints];
         for (int i = 0; i < numPoints; i++) {
             double x = input.readDouble();
@@ -236,6 +244,13 @@ public final class EsriShapeReader
         // JTS format: exterior rings are counter-clockwise, interior rings are clockwise
         // We need to identify which rings are exterior (shells) and which are interior (holes)
         return createPolygonsFromRings(rings);
+    }
+
+    private static void validateCount(BasicSliceInput input, String name, int count, int elementSize)
+    {
+        if (count < 0 || count > input.available() / elementSize) {
+            throw new IllegalArgumentException("Invalid ESRI shape %s count: %s".formatted(name, count));
+        }
     }
 
     private static void validatePartIndices(int[] partIndices, int numPoints)
