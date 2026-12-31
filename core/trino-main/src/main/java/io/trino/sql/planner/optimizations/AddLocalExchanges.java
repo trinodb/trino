@@ -89,6 +89,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_HASH_DISTRIBUT
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_HASH_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
+import static io.trino.sql.planner.optimizations.QueryCardinalityUtil.extractCardinality;
 import static io.trino.sql.planner.optimizations.StreamPreferredProperties.any;
 import static io.trino.sql.planner.optimizations.StreamPreferredProperties.defaultParallelism;
 import static io.trino.sql.planner.optimizations.StreamPreferredProperties.exactlyPartitionedOn;
@@ -112,6 +113,8 @@ import static java.util.stream.Collectors.toList;
 public class AddLocalExchanges
         implements PlanOptimizer
 {
+    private static final long MAX_ROWS_FOR_SINGLE_STREAM_SPOOLING = 1_000;
+
     private final PlannerContext plannerContext;
 
     public AddLocalExchanges(PlannerContext plannerContext)
@@ -164,10 +167,17 @@ public class AddLocalExchanges
         @Override
         public PlanWithProperties visitOutput(OutputNode node, StreamPreferredProperties parentPreferences)
         {
-            return planAndEnforceChildren(
-                    node,
-                    any().withOrderSensitivity(),
-                    any().withOrderSensitivity());
+            // Parallelize unordered spooled output across task_concurrency drivers so encoding and segment uploads run concurrently
+            // and small splits coalesce across split boundaries. Skip queries with an outermost ORDER BY because the plan may no
+            // longer carry an order-producing node (such as TopNRanking or pushed-down connector TopN).
+            boolean parallelizeSpooledOutput = session.getQueryDataEncoding().isPresent()
+                    && getTaskConcurrency(session) > 1
+                    && !node.isOrderSensitive()
+                    && !extractCardinality(node.getSource()).isAtMost(MAX_ROWS_FOR_SINGLE_STREAM_SPOOLING);
+            StreamPreferredProperties requiredProperties = parallelizeSpooledOutput
+                    ? fixedParallelism().withOrderSensitivity()
+                    : any().withOrderSensitivity();
+            return planAndEnforceChildren(node, requiredProperties, any().withOrderSensitivity());
         }
 
         @Override

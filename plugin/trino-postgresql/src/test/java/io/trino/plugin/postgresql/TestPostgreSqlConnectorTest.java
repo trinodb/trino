@@ -1091,6 +1091,19 @@ public class TestPostgreSqlConnectorTest
         }
     }
 
+    @Test
+    public void testSpooledMultiPagePushedDownTopNPreservesOrder()
+    {
+        // All 15,000 orders rows (~2.25 MB) span multiple JdbcPageSource pages while TopN is fully pushed into PostgreSQL,
+        // verifying spooled output preserves pushed-down ORDER BY order across pages for both plain and parenthesized queries.
+        assertThat(query("SELECT * FROM orders ORDER BY orderkey LIMIT 15000"))
+                .ordered()
+                .isFullyPushedDown();
+        assertThat(query("(SELECT * FROM orders ORDER BY orderkey LIMIT 15000)"))
+                .ordered()
+                .isFullyPushedDown();
+    }
+
     /**
      * This test helps to tune TupleDomain simplification threshold.
      */

@@ -32,13 +32,25 @@ public class OutputNode
     private final PlanNode source;
     private final List<String> columnNames;
     private final List<Symbol> outputs; // column name = symbol
+    // Indicates whether the outermost query specifies an ORDER BY whose result order must be preserved for the client.
+    private final boolean orderSensitive;
+
+    public OutputNode(
+            PlanNodeId id,
+            PlanNode source,
+            List<String> columnNames,
+            List<Symbol> outputs)
+    {
+        this(id, source, columnNames, outputs, false);
+    }
 
     @JsonCreator
     public OutputNode(
             @JsonProperty("id") PlanNodeId id,
             @JsonProperty("source") PlanNode source,
             @JsonProperty("columns") List<String> columnNames,
-            @JsonProperty("outputs") List<Symbol> outputs)
+            @JsonProperty("outputs") List<Symbol> outputs,
+            @JsonProperty("orderSensitive") boolean orderSensitive)
     {
         super(id);
 
@@ -50,6 +62,7 @@ public class OutputNode
         this.source = source;
         this.columnNames = ImmutableList.copyOf(columnNames);
         this.outputs = ImmutableList.copyOf(outputs);
+        this.orderSensitive = orderSensitive;
     }
 
     @Override
@@ -77,6 +90,12 @@ public class OutputNode
         return source;
     }
 
+    @JsonProperty
+    public boolean isOrderSensitive()
+    {
+        return orderSensitive;
+    }
+
     @Override
     public <R, C> R accept(PlanVisitor<R, C> visitor, C context)
     {
@@ -86,6 +105,6 @@ public class OutputNode
     @Override
     public PlanNode replaceChildren(List<PlanNode> newChildren)
     {
-        return new OutputNode(getId(), Iterables.getOnlyElement(newChildren), columnNames, outputs);
+        return new OutputNode(getId(), Iterables.getOnlyElement(newChildren), columnNames, outputs, orderSensitive);
     }
 }
