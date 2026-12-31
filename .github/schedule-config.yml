@@ -55,7 +55,8 @@
 - { modules: plugin/trino-exasol }
 - { modules: plugin/trino-google-sheets, profile: cloud-tests }
 - { modules: plugin/trino-hive, profile: test-core }
-- { modules: plugin/trino-hive, profile: test-metastore-and-datalake }
+- { modules: plugin/trino-hive, profile: test-connector }
+- { modules: plugin/trino-hive, profile: test-datalake }
 - { modules: plugin/trino-hive, profile: fte-tests }
 - { modules: plugin/trino-hive, profile: test-parquet }
 - { modules: plugin/trino-hudi }
