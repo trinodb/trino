@@ -117,6 +117,18 @@ public class StripeReader
     public Stripe readStripe(StripeInformation stripe, AggregatedMemoryContext memoryUsage)
             throws IOException
     {
+        try {
+            return readStripeInternal(stripe, memoryUsage);
+        }
+        catch (Throwable t) {
+            memoryUsage.close();
+            throw t;
+        }
+    }
+
+    private Stripe readStripeInternal(StripeInformation stripe, AggregatedMemoryContext memoryUsage)
+            throws IOException
+    {
         // read the stripe footer
         StripeFooter stripeFooter = readStripeFooter(stripe, memoryUsage);
         ColumnMetadata<ColumnEncoding> columnEncodings = stripeFooter.getColumnEncodings();
