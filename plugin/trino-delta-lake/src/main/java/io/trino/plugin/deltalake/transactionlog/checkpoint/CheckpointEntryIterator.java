@@ -354,7 +354,12 @@ public class CheckpointEntryIterator
         ImmutableMap.Builder<HiveColumnHandle, Domain> domains = ImmutableMap.<HiveColumnHandle, Domain>builder()
                 .put(handle, Domain.notNull(handle.getType()));
         if (entryType == ADD) {
-            partitionConstraint.getDomains().orElseThrow().forEach((key, value) -> domains.put(toPartitionValuesParsedField(column, key), value));
+            partitionConstraint.getDomains().orElseThrow().forEach((key, value) -> {
+                // Checkpoints written by Trino 481 hold zone packed values in the partition values of timestamp with time zone columns, so their statistics cannot be used
+                if (!(key.type() instanceof TimestampWithTimeZoneType)) {
+                    domains.put(toPartitionValuesParsedField(column, key), value);
+                }
+            });
         }
 
         return TupleDomain.withColumnDomains(domains.buildOrThrow());

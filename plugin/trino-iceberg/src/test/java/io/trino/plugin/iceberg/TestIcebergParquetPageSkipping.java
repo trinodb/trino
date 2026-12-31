@@ -14,6 +14,7 @@
 package io.trino.plugin.iceberg;
 
 import com.google.common.io.Resources;
+import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.metastore.HiveMetastore;
@@ -96,6 +97,34 @@ public class TestIcebergParquetPageSkipping
     protected String timestampMillisType()
     {
         return "timestamp(6)";
+    }
+
+    @Test
+    public void testTimestampWithTimeZoneRowGroupPruning()
+    {
+        String tableName = "test_timestamp_tz_row_group_pruning_" + randomNameSuffix();
+        Session smallRowGroups = Session.builder(getSession())
+                .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_writer_row_group_max_row_count", "1000")
+                .build();
+        assertUpdate("CREATE TABLE " + tableName + " (n bigint, ts timestamp(6) with time zone, ts_millis timestamp(3) with time zone) WITH (format = 'PARQUET', sorted_by = ARRAY['n'])");
+        assertUpdate(
+                smallRowGroups,
+                "INSERT INTO " + tableName + " SELECT n, " +
+                        "date_add('second', n, TIMESTAMP '2024-01-01 00:00:00.000000 UTC'), " +
+                        "date_add('second', n, TIMESTAMP '2024-01-01 00:00:00.000 UTC') " +
+                        "FROM (SELECT x * 10000 + y AS n FROM UNNEST(sequence(0, 9)) AS a(x) CROSS JOIN UNNEST(sequence(0, 9999)) AS b(y))",
+                100_000);
+
+        // the 10 values are inside one of the 100 row groups of a file, the predicate value is in a time zone other than the one of the data
+        for (String column : new String[] {"ts", "ts_millis"}) {
+            String query = "SELECT count(*) FROM " + tableName + " WHERE " + column + " >= TIMESTAMP '2024-01-01 05:40:00 +05:30' AND " + column + " < TIMESTAMP '2024-01-01 05:40:10 +05:30'";
+            assertQueryStats(
+                    noParquetColumnIndexFiltering(getSession()),
+                    query,
+                    queryStats -> assertThat(queryStats.getPhysicalInputPositions()).isLessThanOrEqualTo(5_000),
+                    results -> assertThat(results.getOnlyValue()).isEqualTo(10L));
+        }
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     @Test

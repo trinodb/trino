@@ -60,9 +60,7 @@ public abstract class BaseIcebergParquetConnectorTest
     {
         return !(typeName.equalsIgnoreCase("varbinary") ||
                 typeName.equalsIgnoreCase("time") ||
-                typeName.equalsIgnoreCase("time(6)") ||
-                typeName.equalsIgnoreCase("timestamp(3) with time zone") ||
-                typeName.equalsIgnoreCase("timestamp(6) with time zone"));
+                typeName.equalsIgnoreCase("time(6)"));
     }
 
     @Test
