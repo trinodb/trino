@@ -99,8 +99,10 @@ public final class HashAggregationOperator
      * With no aggregators, the builder emits just the distinct keys.
      * Supply global grouping set IDs only for steps requiring default output.
      * The group ID channel is its index among the output grouping keys.
+     * {@code singleRowStates} has an entry for each aggregator, or none at all. A
+     * bypassed batch runs the aggregators that have no single row state.
      */
-    public static OperatorFactory createOperatorFactory(
+    static OperatorFactory createOperatorFactory(
             int operatorId,
             PlanNodeId planNodeId,
             List<Type> groupByTypes,
@@ -114,7 +116,8 @@ public final class HashAggregationOperator
             FlatHashStrategyCompiler hashStrategyCompiler,
             @Nullable SpillStorage spillStorage,
             Optional<PartialAggregationController> partialAggregationController,
-            boolean detachBorrowedInput)
+            boolean detachBorrowedInput,
+            List<Optional<SingleRowState>> singleRowStates)
     {
         requireNonNull(step, "step is null");
         checkArgument(!groupByTypes.isEmpty(), "No grouping keys");
@@ -122,6 +125,7 @@ public final class HashAggregationOperator
         checkArgument(expectedGroups > 0, "expectedGroups must be positive");
         requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
         requireNonNull(partialAggregationController, "partialAggregationController is null");
+        checkArgument(singleRowStates.isEmpty() || singleRowStates.size() == aggregatorFactories.size(), "Single row states and aggregators do not match");
 
         List<Type> keyTypes = ImmutableList.copyOf(groupByTypes);
         int[] groupByInputChannels = Ints.toArray(groupByChannels);
@@ -129,6 +133,10 @@ public final class HashAggregationOperator
         List<Integer> keyChannels = denseInputs.keyChannels();
         List<AggregatorFactory> factories = denseInputs.aggregatorFactories();
         int[] inputs = denseInputs.channels();
+        SingleRowState[] singleRows = new SingleRowState[factories.size()];
+        for (int i = 0; i < singleRowStates.size(); i++) {
+            singleRows[i] = singleRowStates.get(i).map(singleRow -> singleRow.mapInputChannel(channel -> Ints.indexOf(inputs, channel))).orElse(null);
+        }
         int[] keyDenseChannels = Ints.toArray(keyChannels);
         boolean detach = detachBorrowedInput && !factories.isEmpty();
         boolean partial = step.isOutputPartial();
@@ -165,6 +173,7 @@ public final class HashAggregationOperator
                         keyTypes,
                         mergeKeyChannels,
                         factories,
+                        singleRows,
                         expectedGroups,
                         hashStrategyCompiler,
                         allSpillable,
@@ -237,6 +246,8 @@ public final class HashAggregationOperator
     private final List<Type> keyTypes;
     private final List<Integer> mergeKeyChannels;
     private final List<AggregatorFactory> aggregatorFactories;
+    // By aggregator, null when a bypassed batch must run the aggregator
+    private final SingleRowState[] singleRowStates;
     private final int expectedGroups;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
     @Nullable
@@ -286,6 +297,9 @@ public final class HashAggregationOperator
     private long trackedPartialBytes;
     private long aggregationInputBytesProcessed;
     private long aggregationInputRowsProcessed;
+    // Whether this operator has the controller's turn to sample, from before it creates
+    // the table until the table is flushed, the controller decides, or the operator closes
+    private boolean sampling;
     // Read by the query budget on any thread; maintained on the driver thread.
     private volatile long reclaimableBytes;
     // A reclaim frees nothing while accumulating a batch, spilling, or draining finish.
@@ -316,6 +330,7 @@ public final class HashAggregationOperator
             List<Type> keyTypes,
             List<Integer> mergeKeyChannels,
             List<AggregatorFactory> aggregatorFactories,
+            SingleRowState[] singleRowStates,
             int expectedGroups,
             FlatHashStrategyCompiler hashStrategyCompiler,
             boolean allSpillable,
@@ -338,6 +353,7 @@ public final class HashAggregationOperator
         this.keyTypes = keyTypes;
         this.mergeKeyChannels = mergeKeyChannels;
         this.aggregatorFactories = aggregatorFactories;
+        this.singleRowStates = singleRowStates;
         this.expectedGroups = expectedGroups;
         this.hashStrategyCompiler = hashStrategyCompiler;
         this.spillStorage = spillStorage;
@@ -392,7 +408,10 @@ public final class HashAggregationOperator
         if (input.positionCount() == 0) {
             return true;
         }
-        if (builder == null && isPartialAggregationDisabled()) {
+        if (joinsBypass() && !flush(output, false)) {
+            return false;
+        }
+        if (builder == null && bypassOrStartSample()) {
             return bypassBatch(input, output);
         }
         if (canSpill || (partial && budgetSpillMode)) {
@@ -412,7 +431,7 @@ public final class HashAggregationOperator
         // flush, spill, or finish releases it so per-batch reserve/set pairs do not bounce.
         state.set(saturatedAdd(builder.getSizeInMemory(), groupIdsScratchBytes));
         context.waitForMemory();
-        return !builder.isFull() || flush(output, false);
+        return flushOrEnableFromSample(output);
     }
 
     private boolean processSpillable(Batch input, OperatorOutput output)
@@ -448,7 +467,7 @@ public final class HashAggregationOperator
             }
         }
 
-        if (builder == null && isPartialAggregationDisabled()) {
+        if (builder == null && bypassOrStartSample()) {
             return bypassBatch(input, output);
         }
 
@@ -513,7 +532,7 @@ public final class HashAggregationOperator
             if (budgetHit || exceedsPartialBudgetShare(liveBytes)) {
                 return flush(output, true);
             }
-            return !builder.isFull() || flush(output, false);
+            return flushOrEnableFromSample(output);
         }
         if (budgetHit) {
             spillCurrentBuilder(false);
@@ -692,9 +711,37 @@ public final class HashAggregationOperator
         return work;
     }
 
-    private boolean isPartialAggregationDisabled()
+    // Whether the bypass started while this operator was filling a table, which it
+    // then flushes at once. By default an operator fills its table first.
+    private boolean joinsBypass()
     {
-        return partialAggregationController != null && partialAggregationController.isPartialAggregationDisabled();
+        return builder != null &&
+                !sampling &&
+                partialAggregationController != null &&
+                partialAggregationController.isSingleSampler() &&
+                partialAggregationController.isPartialAggregationDisabled();
+    }
+
+    // Decided when there is no table. Taking the turn to sample starts one despite the bypass.
+    private boolean bypassOrStartSample()
+    {
+        if (sampling || partialAggregationController == null || !partialAggregationController.isPartialAggregationDisabled()) {
+            return false;
+        }
+        sampling = partialAggregationController.tryStartSample();
+        return !sampling;
+    }
+
+    private boolean flushOrEnableFromSample(OperatorOutput output)
+    {
+        if (builder.isFull()) {
+            return flush(output, false);
+        }
+        if (sampling && requireNonNull(partialAggregationController, "partialAggregationController is null")
+                .tryEnableFromSample(aggregationInputBytesProcessed, aggregationInputRowsProcessed, builder.getGroupCount())) {
+            sampling = false;
+        }
+        return true;
     }
 
     private boolean bypassBatch(Batch input, OperatorOutput output)
@@ -725,22 +772,32 @@ public final class HashAggregationOperator
                 densePage = new Page(positions, input.blocks(inputs));
             }
             inputBytes = densePage.getSizeInBytes();
-            if (aggCount > 0) {
-                int[] groupIds = new int[positions];
-                for (int position = 0; position < positions; position++) {
-                    groupIds[position] = position;
+            int[] groupIds = null;
+            for (int i = 0; i < aggCount; i++) {
+                if (forwardsArgument(i)) {
+                    continue;
                 }
-                for (int i = 0; i < aggCount; i++) {
+                SingleRowState singleRowState = singleRowStates[i];
+                if (singleRowState != null) {
+                    Block argument = singleRowState.argumentChannel().isPresent() ? densePage.getBlock(singleRowState.argumentChannel().orElseThrow()) : null;
+                    aggBlocks[i] = singleRowState.conversion().orElseThrow().convert(argument, positions);
+                }
+                else {
+                    if (groupIds == null) {
+                        groupIds = new int[positions];
+                        for (int position = 0; position < positions; position++) {
+                            groupIds[position] = position;
+                        }
+                    }
                     GroupedAggregator aggregator = aggregatorFactories.get(i).createGroupedAggregator(metrics);
                     aggregator.processPage(positions, groupIds, densePage);
                     BlockBuilder outputBuilder = aggregator.getType().createBlockBuilder(null, positions);
                     for (int position = 0; position < positions; position++) {
                         aggregator.evaluate(position, outputBuilder);
                     }
-                    Block block = outputBuilder.build();
-                    aggBlocks[i] = block;
-                    generatedBytes += block.getRetainedSizeInBytes();
+                    aggBlocks[i] = outputBuilder.build();
                 }
+                generatedBytes += aggBlocks[i].getRetainedSizeInBytes();
             }
         }
         finally {
@@ -753,16 +810,30 @@ public final class HashAggregationOperator
         boolean more;
         if (stable != null || detachedBypassCopy) {
             Block[] outputBlocks = new Block[keyCount + aggCount];
-            long keyBytes = 0;
+            boolean[] forwarded = new boolean[densePage.getChannelCount()];
             for (int i = 0; i < keyCount; i++) {
-                Block block = stable != null ? stable.getBlock(groupByInputChannels[i]) : densePage.getBlock(keyDenseChannels[i]);
-                outputBlocks[i] = block;
-                if (detachedBypassCopy) {
-                    keyBytes = saturatedAdd(keyBytes, block.getRetainedSizeInBytes());
+                outputBlocks[i] = densePage.getBlock(keyDenseChannels[i]);
+                forwarded[keyDenseChannels[i]] = true;
+            }
+            for (int i = 0; i < aggCount; i++) {
+                Block block = aggBlocks[i];
+                if (forwardsArgument(i)) {
+                    int channel = singleRowStates[i].argumentChannel().orElseThrow();
+                    block = densePage.getBlock(channel);
+                    forwarded[channel] = true;
+                }
+                outputBlocks[keyCount + i] = block;
+            }
+            long forwardedBytes = 0;
+            if (detachedBypassCopy) {
+                // A column can be both a key and an argument, or feed several aggregations. Its copy is charged once.
+                for (int channel = 0; channel < forwarded.length; channel++) {
+                    if (forwarded[channel]) {
+                        forwardedBytes = saturatedAdd(forwardedBytes, densePage.getBlock(channel).getRetainedSizeInBytes());
+                    }
                 }
             }
-            System.arraycopy(aggBlocks, 0, outputBlocks, keyCount, aggCount);
-            long ownedBytes = saturatedAdd(Page.getInstanceSizeInBytes(outputBlocks.length), saturatedAdd(keyBytes, generatedBytes));
+            long ownedBytes = saturatedAdd(Page.getInstanceSizeInBytes(outputBlocks.length), saturatedAdd(forwardedBytes, generatedBytes));
             more = context.emitOwned(output, new Page(positions, outputBlocks), ownedBytes);
         }
         else {
@@ -771,6 +842,10 @@ public final class HashAggregationOperator
             int appended = input.channelCount();
             Batch result = input;
             for (int i = 0; i < aggCount; i++) {
+                if (forwardsArgument(i)) {
+                    layout[keyCount + i] = inputs[singleRowStates[i].argumentChannel().orElseThrow()];
+                    continue;
+                }
                 result = result.append(Batch.Column.fixed(aggBlocks[i]));
                 layout[keyCount + i] = appended++;
             }
@@ -790,6 +865,12 @@ public final class HashAggregationOperator
         requireNonNull(partialAggregationController, "partialAggregationController is null")
                 .onFlush(inputBytes, positions, OptionalLong.empty());
         return more;
+    }
+
+    // Whether a bypassed batch sends the argument column on as the state column, as it does the keys
+    private boolean forwardsArgument(int aggregation)
+    {
+        return singleRowStates[aggregation] != null && singleRowStates[aggregation].conversion().isEmpty();
     }
 
     @Override
@@ -1791,9 +1872,16 @@ public final class HashAggregationOperator
             // Feed budget-triggered flushes to the controller once the table reached at least
             // half an output page (or maxPartialMemory if smaller), so tight-cap non-reducing
             // aggregations still bypass while tiny emergency cap-wall flushes stay isolated.
-            if (partialAggregationController != null
-                    && inputRows > 0
-                    && (!budgetTriggered || builderBytes >= Math.min(DEFAULT_MAX_PAGE_SIZE_IN_BYTES / 2, maxPartialMemoryBytes))) {
+            boolean report = inputRows > 0 && (!budgetTriggered || builderBytes >= Math.min(DEFAULT_MAX_PAGE_SIZE_IN_BYTES / 2, maxPartialMemoryBytes));
+            if (!report) {
+                releaseSample();
+            }
+            else if (sampling) {
+                sampling = false;
+                requireNonNull(partialAggregationController, "partialAggregationController is null")
+                        .onSampleFlush(inputBytes, inputRows, groupCount);
+            }
+            else if (partialAggregationController != null) {
                 partialAggregationController.onFlush(
                         inputBytes,
                         inputRows,
@@ -1802,6 +1890,14 @@ public final class HashAggregationOperator
             closeBuilder();
             state.release();
             updatePartialFactoryBytes(0);
+        }
+    }
+
+    private void releaseSample()
+    {
+        if (sampling) {
+            sampling = false;
+            requireNonNull(partialAggregationController, "partialAggregationController is null").releaseSample();
         }
     }
 
@@ -1855,6 +1951,7 @@ public final class HashAggregationOperator
             closed = true;
             activeOperators.decrementAndGet();
         }
+        releaseSample();
         updatePartialFactoryBytes(0);
         reclaimableBytes = 0;
         try (UncheckedCloser closer = UncheckedCloser.create()) {

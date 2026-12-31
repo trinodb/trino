@@ -42,6 +42,8 @@ import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.AggregationNode.Step;
 import io.trino.sql.planner.plan.PlanNodeId;
 import org.junit.jupiter.api.AfterEach;
@@ -55,6 +57,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -71,6 +74,7 @@ import static io.trino.RowPagesBuilder.rowPagesBuilder;
 import static io.trino.block.BlockAssertions.createBooleansBlock;
 import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
 import static io.trino.block.BlockAssertions.createStringSequenceBlock;
 import static io.trino.block.BlockAssertions.createStringsBlock;
@@ -99,6 +103,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.lang.Math.toIntExact;
+import static java.util.Arrays.fill;
 import static java.util.Collections.nCopies;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.IntStream.range;
@@ -1264,33 +1269,46 @@ final class TestV2HashAggregationOperator
 
     @ParameterizedTest
     @CsvSource({
-            "true,  false, false",
-            "false, false, false",
-            "true,  true,  false",
-            "true,  true,  true",
+            "PARTIAL,      true,  false, false",
+            "PARTIAL,      false, false, false",
+            "PARTIAL,      true,  true,  false",
+            "PARTIAL,      true,  true,  true",
+            "INTERMEDIATE, true,  false, false",
+            "INTERMEDIATE, true,  true,  false",
+            "INTERMEDIATE, true,  true,  true",
     })
-    void testAdaptivePartialAggregation(boolean highCardinality, boolean borrowedInput, boolean detachBorrowedInput)
+    void testAdaptivePartialAggregation(Step step, boolean highCardinality, boolean borrowedInput, boolean detachBorrowedInput)
     {
+        // Channels as in factory(). A bypass makes the count column or passes the count states
+        // through, passes the first sum through, and runs an accumulator for the last sum.
+        boolean raw = step.isInputRaw();
+        int keyChannel = raw ? 1 : 0;
+        List<Symbol> symbols = range(0, raw ? 3 : 4)
+                .mapToObj(channel -> new Symbol(channel == keyChannel ? VARCHAR : BIGINT, "channel" + channel))
+                .collect(toImmutableList());
+        ChannelLayout layout = new ChannelLayout(symbols);
+        List<Optional<SingleRowState>> singleRowStates = ImmutableList.of(
+                SingleRowState.forAggregation(aggregation("count", ImmutableList.of(), raw ? ImmutableList.of() : ImmutableList.of(symbols.get(1))), step, BIGINT, layout),
+                SingleRowState.forAggregation(aggregation("sum", ImmutableList.of(BIGINT), ImmutableList.of(symbols.get(2))), step, BIGINT, layout),
+                Optional.empty());
         DataSize partialLimit = DataSize.of(128, KILOBYTE);
         PartialAggregationController controller = new PartialAggregationController(partialLimit, 0.8);
         OperatorFactory partialFactory = HashAggregationOperator.createOperatorFactory(
                 0,
                 new PlanNodeId("adaptive_partial"),
                 ImmutableList.of(VARCHAR),
-                ImmutableList.of(1),
+                ImmutableList.of(keyChannel),
                 ImmutableSet.of(),
                 OptionalInt.empty(),
-                PARTIAL,
-                ImmutableList.of(
-                        COUNT.createAggregatorFactory(PARTIAL, ImmutableList.of(), OptionalInt.empty()),
-                        SUM.createAggregatorFactory(PARTIAL, ImmutableList.of(2), OptionalInt.empty()),
-                        SUM.createAggregatorFactory(PARTIAL, ImmutableList.of(0), OptionalInt.empty())),
+                step,
+                aggregators(step),
                 1,
                 partialLimit,
                 HASH_STRATEGY_COMPILER,
                 null,
                 Optional.of(controller),
-                detachBorrowedInput);
+                detachBorrowedInput,
+                singleRowStates);
 
         int batchCount = 16;
         int rowsPerBatch = 1_000;
@@ -1299,10 +1317,9 @@ final class TestV2HashAggregationOperator
             Block keys = highCardinality
                     ? createStringSequenceBlock(b * rowsPerBatch, (b + 1) * rowsPerBatch)
                     : DictionaryBlock.create(rowsPerBatch, createStringSequenceBlock(0, 20), range(0, rowsPerBatch).map(i -> i % 20).toArray());
-            inputs.add(new Page(
-                    createRepeatedValuesBlock(3L, rowsPerBatch),
-                    keys,
-                    createLongSequenceBlock(b, b + rowsPerBatch)));
+            Block repeated = createRepeatedValuesBlock(3L, rowsPerBatch);
+            Block sequence = createLongSequenceBlock(b, b + rowsPerBatch);
+            inputs.add(raw ? new Page(repeated, keys, sequence) : new Page(keys, createRepeatedValuesBlock(1L, rowsPerBatch), sequence, repeated));
         }
 
         List<Page> partialPages = new ArrayList<>();
@@ -1315,16 +1332,27 @@ final class TestV2HashAggregationOperator
                     Batch borrowed = Batch.source(mutable.getPositionCount(), mutable.getChannelCount(), _ -> false, mutable::getBlock);
                     if (detachBorrowedInput) {
                         // The operator owns its output, so keep it without a copy
-                        assertThat(operator.process(borrowed, batch -> partialPages.add(requireNonNull(batch.stablePage())))).isTrue();
+                        assertThat(operator.process(borrowed, batch -> {
+                            if (controller.isPartialAggregationDisabled()) {
+                                // The operator owns the copies of the keys and of the arguments it passes through.
+                                assertThat(driver.getMemoryUsage()).isGreaterThanOrEqualTo(requireNonNull(batch.stablePage()).getRetainedSizeInBytes());
+                            }
+                            return partialPages.add(requireNonNull(batch.stablePage()));
+                        })).isTrue();
                     }
                     else {
                         assertThat(operator.process(borrowed, batch -> TestingBatches.withAcquired(batch, acquired -> partialPages.add(TestingBatches.copy(acquired))))).isTrue();
                     }
-                    // Overwrite borrowed VARCHAR backing immediately to prove bypass does not alias borrowed blocks.
-                    ((VariableWidthBlock) mutable.getBlock(1)).getRawSlice().fill((byte) 'X');
+                    // Overwrite borrowed backing immediately to prove bypass does not alias borrowed blocks.
+                    ((VariableWidthBlock) mutable.getBlock(keyChannel)).getRawSlice().fill((byte) 'X');
+                    fill(((LongArrayBlock) mutable.getBlock(2)).getRawValues(), -1);
                 }
                 else {
+                    boolean bypassed = controller.isPartialAggregationDisabled();
                     assertThat(operator.process(Batch.stable(page), batch -> partialPages.add(requireNonNull(batch.stablePage())))).isTrue();
+                    if (bypassed) {
+                        assertThat(partialPages.getLast().getBlock(2)).isSameAs(page.getBlock(2));
+                    }
                 }
                 if (controller.isPartialAggregationDisabled()) {
                     assertThat(driver.getMemoryUsage()).isZero();
@@ -1355,13 +1383,67 @@ final class TestV2HashAggregationOperator
             finalOp.finish(finalized::add);
         }
         List<Page> expected = new ArrayList<>();
-        try (PageOperator single = bind(factory(SINGLE, LIMIT))) {
+        try (PageOperator single = bind(factory(raw ? SINGLE : FINAL, LIMIT))) {
             inputs.forEach(page -> assertThat(single.process(page, NO_OUTPUT)).isTrue());
             single.finish(expected::add);
         }
         assertEqualsIgnoreOrder(
                 toMaterializedResult(OUTPUT_TYPES, finalized).getMaterializedRows(),
                 toMaterializedResult(OUTPUT_TYPES, expected).getMaterializedRows());
+    }
+
+    @Test
+    void testSingleOperatorSamplesDuringBypass()
+    {
+        DataSize partialLimit = DataSize.of(128, KILOBYTE);
+        PartialAggregationController controller = new PartialAggregationController(partialLimit, 0.8, true);
+        OperatorFactory factory = HashAggregationOperator.createOperatorFactory(
+                0,
+                new PlanNodeId("sampling_partial"),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableSet.of(),
+                OptionalInt.empty(),
+                PARTIAL,
+                ImmutableList.of(COUNT.createAggregatorFactory(PARTIAL, ImmutableList.of(), OptionalInt.empty())),
+                1,
+                partialLimit,
+                HASH_STRATEGY_COMPILER,
+                null,
+                Optional.of(controller),
+                true,
+                ImmutableList.of());
+        Page twoGroups = new Page(createLongsBlock(1, 1, 2, 2));
+        Page fewGroups = new Page(DictionaryBlock.create(10_000, createLongSequenceBlock(0, 20), range(0, 10_000).map(i -> i % 20).toArray()));
+        long limit = partialLimit.toBytes();
+
+        List<Page> output = new ArrayList<>();
+        PageOperator first = bind(factory);
+        try (first; PageOperator second = bind(factory)) {
+            assertThat(first.process(twoGroups, NO_OUTPUT)).isTrue();
+
+            // Other drivers find that nothing is reduced. An open table is flushed before the bypass.
+            controller.onFlush(2 * limit, 100, OptionalLong.of(100));
+            assertThat(first.process(twoGroups, output::add)).isTrue();
+            assertThat(output).extracting(Page::getPositionCount).containsExactly(2, 4);
+            assertThat(first.builderBytes()).isZero();
+
+            // One operator takes the turn to sample while the other bypasses
+            controller.onFlush(300 * limit, 100, OptionalLong.empty());
+            assertThat(first.process(twoGroups, NO_OUTPUT)).isTrue();
+            assertThat(second.process(twoGroups, output::add)).isTrue();
+            assertThat(output).extracting(Page::getPositionCount).containsExactly(2, 4, 4);
+
+            // An operator that closes gives back the turn. The table of the next sample never
+            // fills up, but its input shows that partial aggregation is useful again.
+            first.close();
+            for (int batch = 0; batch < 10; batch++) {
+                assertThat(second.process(fewGroups, NO_OUTPUT)).isTrue();
+            }
+            assertThat(controller.isPartialAggregationDisabled()).isFalse();
+            second.finish(output::add);
+            assertThat(output).extracting(Page::getPositionCount).containsExactly(2, 4, 4, 20);
+        }
     }
 
     @Test
@@ -1388,13 +1470,29 @@ final class TestV2HashAggregationOperator
                 ImmutableList.of(keyType),
                 ImmutableList.of(step.isInputRaw() ? 1 : 0),
                 step,
-                ImmutableList.of(
-                        COUNT.createAggregatorFactory(step, step.isInputRaw() ? ImmutableList.of() : ImmutableList.of(1), OptionalInt.empty()),
-                        SUM.createAggregatorFactory(step, ImmutableList.of(2), OptionalInt.empty()),
-                        SUM.createAggregatorFactory(step, ImmutableList.of(step.isInputRaw() ? 0 : 3), OptionalInt.empty())),
+                aggregators(step),
                 1,
                 maxPartialMemory,
                 HASH_STRATEGY_COMPILER);
+    }
+
+    private static List<AggregatorFactory> aggregators(Step step)
+    {
+        return ImmutableList.of(
+                COUNT.createAggregatorFactory(step, step.isInputRaw() ? ImmutableList.of() : ImmutableList.of(1), OptionalInt.empty()),
+                SUM.createAggregatorFactory(step, ImmutableList.of(2), OptionalInt.empty()),
+                SUM.createAggregatorFactory(step, ImmutableList.of(step.isInputRaw() ? 0 : 3), OptionalInt.empty()));
+    }
+
+    private static Aggregation aggregation(String name, List<Type> argumentTypes, List<Symbol> arguments)
+    {
+        return new Aggregation(
+                FUNCTIONS.resolveFunction(name, fromTypes(argumentTypes)),
+                arguments.stream().map(Symbol::toSymbolReference).collect(toImmutableList()),
+                false,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
     }
 
     @Test

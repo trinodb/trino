@@ -675,7 +675,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 createStorage(LZ4, false),
                 Optional.of(controller),
-                false);
+                false,
+                ImmutableList.of());
 
         RunResult result = runOperator(task, factory, input);
         assertThat(controller.isPartialAggregationDisabled()).isTrue();
@@ -729,7 +730,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 createStorage(LZ4, false),
                 Optional.of(controller),
-                false);
+                false,
+                ImmutableList.of());
 
         var pipeline = task.addPipelineContext(0, true, true, false);
         List<ExecutionContext> peerContexts = new ArrayList<>();
@@ -807,7 +809,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 createStorage(LZ4, false),
                 Optional.of(controller),
-                false);
+                false,
+                ImmutableList.of());
 
         var pipeline = task.addPipelineContext(0, true, true, false);
         // Four leased peers hold 24 MiB of live data plus idle lease cushions past half the 32 MiB cap.
@@ -871,7 +874,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 createStorage(LZ4, false),
                 Optional.empty(),
-                false);
+                false,
+                ImmutableList.of());
 
         var pipeline = task.addPipelineContext(0, true, true, false);
         DriverMemoryLease peerLease = task.getV2TaskMemory().newDriverLease(() -> false);
@@ -3109,7 +3113,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 storage,
                 Optional.empty(),
-                true);
+                true,
+                ImmutableList.of());
 
         List<Page> actual = new ArrayList<>();
         Map<String, Metric<?>> metrics;
@@ -3198,7 +3203,8 @@ final class TestV2HashAggregationSpill
                 HASH_STRATEGY_COMPILER,
                 storage,
                 Optional.empty(),
-                true);
+                true,
+                ImmutableList.of());
 
         DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
         ExecutionContext context = executionContext(driver, 0, PLAN_NODE_ID, HashAggregationOperator.class.getSimpleName(), syncControl());

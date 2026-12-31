@@ -257,7 +257,7 @@ final class TestV2GroupingSets
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Default groups require partial or single output");
         assertThatThrownBy(() -> HashAggregationOperator.createOperatorFactory(
-                2, ID, KEYS, keys(PARTIAL), GLOBAL_IDS, OptionalInt.of(4), PARTIAL, calls(PARTIAL), 1, LIMIT, FLAT, null, Optional.empty(), false))
+                2, ID, KEYS, keys(PARTIAL), GLOBAL_IDS, OptionalInt.of(4), PARTIAL, calls(PARTIAL), 1, LIMIT, FLAT, null, Optional.empty(), false, ImmutableList.of()))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("Group ID must be a BIGINT grouping key");
     }
@@ -315,7 +315,7 @@ final class TestV2GroupingSets
 
     private static OperatorFactory withDefaults(Step step, DataSize limit)
     {
-        return HashAggregationOperator.createOperatorFactory(2, ID, KEYS, keys(step), GLOBAL_IDS, OptionalInt.of(2), step, calls(step), 1, limit, FLAT, null, Optional.empty(), false);
+        return HashAggregationOperator.createOperatorFactory(2, ID, KEYS, keys(step), GLOBAL_IDS, OptionalInt.of(2), step, calls(step), 1, limit, FLAT, null, Optional.empty(), false, ImmutableList.of());
     }
 
     private static List<Integer> keys(Step step)

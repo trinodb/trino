@@ -185,10 +185,12 @@ import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BiFunction;
 import java.util.function.Function;
+import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -198,7 +200,6 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.RowPagesBuilder.rowPagesBuilder;
-import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_ENABLED;
 import static io.trino.SystemSessionProperties.ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD;
 import static io.trino.SystemSessionProperties.COLUMNAR_FILTER_EVALUATION_ENABLED;
@@ -231,6 +232,7 @@ import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
 import static io.trino.execution.TaskTestUtils.SPLIT;
 import static io.trino.execution.TaskTestUtils.SYMBOL;
 import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
+import static io.trino.execution.TestingV2Tasks.TEST_SESSION;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.execution.v2.TestingMergeTargets.mergeTarget;
@@ -242,6 +244,7 @@ import static io.trino.execution.v2.V2LocalExecutionPlanner.StreamRequirement.SI
 import static io.trino.execution.v2.V2LocalExecutionPlanner.joinBindings;
 import static io.trino.execution.v2.V2LocalExecutionPlanner.joinSpills;
 import static io.trino.execution.v2.V2LocalExecutionPlanner.prepare;
+import static io.trino.execution.v2.V2SessionProperties.V2_FAST_PARTIAL_AGGREGATION_BYPASS;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.OperatorAssertion.toMaterializedResult;
 import static io.trino.operator.project.PageProcessorMetrics.DYNAMIC_FILTER_OUTPUT_POSITIONS;
@@ -2821,18 +2824,24 @@ final class TestV2LocalExecutionPlanner
 
     @ParameterizedTest
     @CsvSource({
-            "true,  0.8, true",
-            "false, 0.8, false",
-            "true,  1.0, false",
+            "true,  0.8, true,  true",
+            "true,  0.8, false, true",
+            "false, 0.8, true,  false",
+            "true,  1.0, true,  false",
     })
-    void testAdaptivePartialAggregationSessionProperty(boolean enabled, double threshold, boolean expectBypass)
+    void testAdaptivePartialAggregationSessionProperty(boolean enabled, double threshold, boolean fastBypass, boolean expectBypass)
     {
         var metadata = PLANNER_CONTEXT.getMetadata();
         var count = metadata.resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "count", ImmutableList.of(BIGINT));
+        var sum = metadata.resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "sum", ImmutableList.of(BIGINT));
+        var max = metadata.resolveBuiltinFunction(getCharVarcharCoercion(TEST_SESSION), "max", ImmutableList.of(BIGINT));
         var partial = new AggregationNode(
                 new PlanNodeId("adaptive"),
                 new ValuesNode(new PlanNodeId("values"), ImmutableList.of(SYMBOL, FIRST)),
-                ImmutableMap.of(new Symbol(BIGINT, "c"), aggregate(count, FIRST)),
+                ImmutableMap.of(
+                        new Symbol(BIGINT, "c"), aggregate(count, FIRST),
+                        new Symbol(BIGINT, "s"), aggregate(sum, FIRST),
+                        new Symbol(BIGINT, "m"), aggregate(max, SYMBOL)),
                 singleGroupingSet(ImmutableList.of(SYMBOL)),
                 ImmutableList.of(),
                 Step.PARTIAL,
@@ -2840,6 +2849,7 @@ final class TestV2LocalExecutionPlanner
         Session session = Session.builder(TEST_SESSION)
                 .setSystemProperty(ADAPTIVE_PARTIAL_AGGREGATION_ENABLED, Boolean.toString(enabled))
                 .setSystemProperty(ADAPTIVE_PARTIAL_AGGREGATION_UNIQUE_ROWS_RATIO_THRESHOLD, Double.toString(threshold))
+                .setSystemProperty(V2_FAST_PARTIAL_AGGREGATION_BYPASS, Boolean.toString(fastBypass))
                 .build();
         var planner = createTestingV2Planner(new TaskManagerConfig().setMaxPartialAggregationMemoryUsage(DataSize.of(16, KILOBYTE)));
         try (var executor = newSingleThreadScheduledExecutor()) {
@@ -2851,14 +2861,20 @@ final class TestV2LocalExecutionPlanner
                     .toList());
             var driverContext = task.addPipelineContext(0, true, true, false).addDriverContext();
             ExecutionContext context = V2DriverHarness.executionContext(driverContext, 1, partial.getId(), factory.name(), new TestingControl());
+            List<Page> output = new ArrayList<>();
+            AtomicBoolean forwarded = new AtomicBoolean();
             try (var operator = (HashAggregationOperator) factory.createOperator(context)) {
                 for (int b = 0; b < 8; b++) {
                     Page page = new Page(
                             createLongSequenceBlock(b * 1_000, (b + 1) * 1_000),
                             createLongSequenceBlock(0, 1_000));
-                    assertThat(operator.process(TestingBatches.fromPage(page), _ -> true)).isTrue();
+                    assertThat(operator.process(TestingBatches.fromPage(page), batch -> TestingBatches.withAcquired(batch, acquired -> {
+                        // The fast bypass sends the argument of the sum on as its state
+                        forwarded.compareAndSet(false, acquired.block(2) == page.getBlock(1));
+                        return output.add(TestingBatches.copy(acquired));
+                    }))).isTrue();
                 }
-                operator.finish(_ -> true);
+                operator.finish(batch -> output.add(TestingBatches.copy(batch)));
                 operator.verifyReleased();
             }
             finally {
@@ -2873,6 +2889,13 @@ final class TestV2LocalExecutionPlanner
             else {
                 assertThat(bypassed).isZero();
             }
+            assertThat(forwarded.get()).isEqualTo(expectBypass && fastBypass);
+            // Every key is unique, so each row is a group with or without the bypass
+            assertEqualsIgnoreOrder(
+                    toMaterializedResult(ImmutableList.of(BIGINT, BIGINT, BIGINT, BIGINT), output).getMaterializedRows().stream().map(MaterializedRow::getFields).toList(),
+                    LongStream.range(0, 8_000)
+                            .mapToObj(key -> ImmutableList.of(key, 1L, key % 1_000, key))
+                            .toList());
         }
     }
 
