@@ -106,11 +106,11 @@ public class TestTypedKeyValueHeap
     {
         test(BIGINT,
                 BIGINT,
-                LongStream.range(0, 10).boxed()
+                LongStream.range(0, 25).boxed()
                         .map(value -> new Entry<>(value, value == 5 ? null : value))
                         .toList(),
                 Comparator.naturalOrder(),
-                OUTPUT_SIZE);
+                10_000);
     }
 
     @Test
@@ -192,6 +192,12 @@ public class TestTypedKeyValueHeap
         TypedKeyValueHeap part1 = new TypedKeyValueHeap(min, keyReadFlat, keyWriteFlat, valueReadFlat, valueWriteFlat, comparisonFlatFlat, comparisonFlatBlock, keyType, valueType, capacity);
         int splitPoint = inputKeys.getPositionCount() / 2;
         getAddAll(part1, inputKeys.getRegion(0, splitPoint), inputValues.getRegion(0, splitPoint));
+        ValueBlock remainingKeys = inputKeys.getRegion(splitPoint, inputKeys.getPositionCount() - splitPoint);
+        ValueBlock remainingValues = inputValues.getRegion(splitPoint, inputValues.getPositionCount() - splitPoint);
+        TypedKeyValueHeap copy = new TypedKeyValueHeap(part1);
+        getAddAll(copy, remainingKeys, remainingValues);
+        assertEqual(copy, valueType, expected);
+
         BlockBuilder part1KeyBlockBuilder = keyType.createBlockBuilder(null, part1.getCapacity());
         BlockBuilder part1ValueBlockBuilder = valueType.createBlockBuilder(null, part1.getCapacity());
         part1.writeAllUnsorted(part1KeyBlockBuilder, part1ValueBlockBuilder);
@@ -199,7 +205,7 @@ public class TestTypedKeyValueHeap
         ValueBlock part1ValueBlock = part1ValueBlockBuilder.buildValueBlock();
 
         TypedKeyValueHeap part2 = new TypedKeyValueHeap(min, keyReadFlat, keyWriteFlat, valueReadFlat, valueWriteFlat, comparisonFlatFlat, comparisonFlatBlock, keyType, valueType, capacity);
-        getAddAll(part2, inputKeys.getRegion(splitPoint, inputKeys.getPositionCount() - splitPoint), inputValues.getRegion(splitPoint, inputValues.getPositionCount() - splitPoint));
+        getAddAll(part2, remainingKeys, remainingValues);
         BlockBuilder part2KeyBlockBuilder = keyType.createBlockBuilder(null, part2.getCapacity());
         BlockBuilder part2ValueBlockBuilder = valueType.createBlockBuilder(null, part2.getCapacity());
         part2.writeAllUnsorted(part2KeyBlockBuilder, part2ValueBlockBuilder);
