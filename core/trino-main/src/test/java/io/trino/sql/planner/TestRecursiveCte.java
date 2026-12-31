@@ -83,17 +83,17 @@ public class TestRecursiveCte
                 anyTree(
                         union(
                                 // base term
-                                project(project(project(
+                                project(project(
                                         ImmutableMap.of("expr", expression(new Constant(INTEGER, 1L))),
-                                        values()))),
+                                        values())),
                                 // first recursion step
                                 project(project(project(
                                         ImmutableMap.of("expr_0", expression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "expr"), new Constant(INTEGER, 2L))))),
                                         filter(
                                                 comparison(LESS_THAN, new Reference(INTEGER, "expr"), new Constant(INTEGER, 6L)),
-                                                project(project(project(
+                                                project(project(
                                                         ImmutableMap.of("expr", expression(new Constant(INTEGER, 1L))),
-                                                        values()))))))),
+                                                        values())))))),
                                 // "post-recursion" step with convergence assertion
                                 filter(
                                         ifExpression(
@@ -114,9 +114,9 @@ public class TestRecursiveCte
                                                                                 ImmutableMap.of("expr_0", expression(new Call(ADD_INTEGER, ImmutableList.of(new Reference(INTEGER, "expr"), new Constant(INTEGER, 2L))))),
                                                                                 filter(
                                                                                         comparison(LESS_THAN, new Reference(INTEGER, "expr"), new Constant(INTEGER, 6L)),
-                                                                                        project(project(project(
+                                                                                        project(project(
                                                                                                 ImmutableMap.of("expr", expression(new Constant(INTEGER, 1L))),
-                                                                                                values()))))))))))))))));
+                                                                                                values())))))))))))))));
 
         assertPlan(sql, CREATED, pattern);
     }

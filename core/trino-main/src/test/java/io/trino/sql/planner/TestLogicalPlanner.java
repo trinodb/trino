@@ -175,6 +175,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.symbol;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.topN;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.topNRanking;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.union;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.unnest;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.valuesOf;
@@ -2849,6 +2850,15 @@ public class TestLogicalPlanner
                                                         join(INNER, builder -> builder
                                                                 .left(tableScan("nation", ImmutableMap.of("regionkey_2", "regionkey")))
                                                                 .right(anyTree(tableScan("region", ImmutableMap.of("regionkey_3", "regionkey")))))))))));
+    }
+
+    @Test
+    public void testNestedUnionWithoutIdentityProjections()
+    {
+        assertPlan(
+                "VALUES 1 UNION ALL VALUES 2 UNION ALL VALUES 3",
+                CREATED,
+                anyTree(union(union(values("a"), values("b")), values("c"))));
     }
 
     @Test

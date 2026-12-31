@@ -2391,6 +2391,9 @@ class QueryPlanner
     public static NodeAndMappings pruneInvisibleFields(RelationPlan plan, PlanNodeIdAllocator idAllocator)
     {
         List<Symbol> visibleFields = visibleFields(plan);
+        if (visibleFields.equals(plan.getRoot().getOutputSymbols())) {
+            return new NodeAndMappings(plan.getRoot(), visibleFields);
+        }
         ProjectNode pruned = new ProjectNode(idAllocator.getNextId(), plan.getRoot(), Assignments.identity(visibleFields));
         return new NodeAndMappings(pruned, visibleFields);
     }
