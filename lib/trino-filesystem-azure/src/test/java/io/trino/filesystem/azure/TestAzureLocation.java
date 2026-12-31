@@ -93,6 +93,7 @@ class TestAzureLocation
         assertThat(azureLocation.container()).isEqualTo(Optional.ofNullable(expectedContainer));
         assertThat(azureLocation.path()).contains(expectedPath);
         assertThat(azureLocation.baseLocation().scheme()).isEqualTo(Optional.of(expectedScheme));
+        assertThat(azureLocation.blobLocation(expectedPath)).isEqualTo(location);
     }
 
     private static void assertInvalid(String uri)
