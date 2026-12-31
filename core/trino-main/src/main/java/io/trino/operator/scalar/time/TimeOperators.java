@@ -108,7 +108,7 @@ public final class TimeOperators
 
     // The result keeps at least millisecond precision and the greater of the time's and the interval's
     // fractional-seconds precisions, so a picosecond interval is preserved.
-    @ScalarOperator(ADD)
+    @ScalarOperator(value = ADD, neverFails = true)
     public static final class TimePlusIntervalDayToSecond
     {
         private TimePlusIntervalDayToSecond() {}
@@ -130,7 +130,7 @@ public final class TimeOperators
         }
     }
 
-    @ScalarOperator(ADD)
+    @ScalarOperator(value = ADD, neverFails = true)
     public static final class IntervalDayToSecondPlusTime
     {
         private IntervalDayToSecondPlusTime() {}
@@ -152,7 +152,7 @@ public final class TimeOperators
         }
     }
 
-    @ScalarOperator(SUBTRACT)
+    @ScalarOperator(value = SUBTRACT, neverFails = true)
     public static final class TimeMinusIntervalDayToSecond
     {
         private TimeMinusIntervalDayToSecond() {}
