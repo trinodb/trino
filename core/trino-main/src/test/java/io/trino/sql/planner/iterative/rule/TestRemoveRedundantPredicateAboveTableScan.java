@@ -30,9 +30,14 @@ import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.test.BaseRuleTest;
+import io.trino.sql.planner.plan.FilterNode;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
@@ -50,6 +55,7 @@ import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.IrExpressions.ifExpression;
+import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.sql.ir.TestingIr.between;
@@ -57,6 +63,8 @@ import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.planner.BuiltinFunctionCallBuilder.resolve;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.constrainedTableScanWithTableLayout;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
+import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestRemoveRedundantPredicateAboveTableScan
         extends BaseRuleTest
@@ -297,5 +305,63 @@ public class TestRemoveRedundantPredicateAboveTableScan
                                         ImmutableMap.of(
                                                 "nationkey", "nationkey",
                                                 "name", "name"))));
+    }
+
+    @Test
+    public void retainsPartiallyExtractedConjunct()
+    {
+        TableHandle lineitemTableHandle = new TableHandle(tester().getCurrentCatalogHandle(), new TpchTableHandle("sf1", "lineitem", 1.0), new TpchTransactionHandle());
+        ColumnHandle partKeyColumnHandle = new TpchColumnHandle("partkey", BIGINT);
+        Reference orderKeyReference = new Reference(BIGINT, "orderkey");
+        Reference supplierKeyReference = new Reference(BIGINT, "suppkey");
+        Expression mixedNotIn = not(
+                tester().getMetadata(),
+                getCharVarcharCoercion(tester().getSession()),
+                new In(orderKeyReference, ImmutableList.of(new Constant(BIGINT, 1L), supplierKeyReference)));
+        Expression common = comparison(LESS_THAN, orderKeyReference, supplierKeyReference);
+        Expression disjunction = Logical.or(
+                Logical.and(comparison(EQUAL, orderKeyReference, new Constant(BIGINT, 2L)), common),
+                Logical.and(comparison(EQUAL, orderKeyReference, new Constant(BIGINT, 4L)), common));
+
+        IrExpressionEvaluator evaluator = new IrExpressionEvaluator(tester().getPlannerContext());
+        for (Expression conjunct : ImmutableList.of(mixedNotIn, disjunction)) {
+            tester().assertThat(removeRedundantPredicateAboveTableScan)
+                    .on(p -> {
+                        Symbol partKey = p.symbol("partkey", BIGINT);
+                        Symbol orderKey = p.symbol("orderkey", BIGINT);
+                        Symbol supplierKey = p.symbol("suppkey", BIGINT);
+                        return p.filter(
+                                Logical.and(comparison(EQUAL, partKey.toSymbolReference(), new Constant(BIGINT, 42L)), conjunct),
+                                p.tableScan(
+                                        lineitemTableHandle,
+                                        ImmutableList.of(partKey, orderKey, supplierKey),
+                                        ImmutableMap.of(
+                                                partKey, partKeyColumnHandle,
+                                                orderKey, new TpchColumnHandle("orderkey", BIGINT),
+                                                supplierKey, new TpchColumnHandle("suppkey", BIGINT)),
+                                        TupleDomain.withColumnDomains(ImmutableMap.of(partKeyColumnHandle, singleValue(BIGINT, 42L)))));
+                    })
+                    .matches(node(FilterNode.class, constrainedTableScanWithTableLayout(
+                            "lineitem",
+                            ImmutableMap.of("partkey", singleValue(BIGINT, 42L)),
+                            ImmutableMap.of("partkey", "partkey", "orderkey", "orderkey", "suppkey", "suppkey")))
+                            .with(FilterNode.class, filter -> {
+                                // The remainder alone accepts orderkey = 1 in both cases.
+                                assertThat(evaluator.evaluate(filter.getPredicate(), tester().getSession(), ImmutableMap.of("orderkey", 1L, "suppkey", 3L)))
+                                        .as("conjunct %s", conjunct)
+                                        .isEqualTo(false);
+                                // The domain alone accepts orderkey = suppkey = 2.
+                                assertThat(evaluator.evaluate(filter.getPredicate(), tester().getSession(), ImmutableMap.of("orderkey", 2L, "suppkey", 2L)))
+                                        .as("conjunct %s", conjunct)
+                                        .isEqualTo(false);
+                                assertThat(evaluator.evaluate(filter.getPredicate(), tester().getSession(), ImmutableMap.of("orderkey", 2L, "suppkey", 3L)))
+                                        .as("conjunct %s", conjunct)
+                                        .isEqualTo(true);
+                                assertThat(evaluator.evaluate(filter.getPredicate(), tester().getSession(), ImmutableMap.of("orderkey", 4L, "suppkey", 5L)))
+                                        .as("conjunct %s", conjunct)
+                                        .isEqualTo(true);
+                                return true;
+                            }));
+        }
     }
 }
