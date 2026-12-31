@@ -15,25 +15,37 @@ package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
+import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.DateType;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.TimestampType;
+import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.optimizer.IrOptimizerRule;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.type.CharVarcharCoercion;
 
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.stream.IntStream;
 
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.scalar.TryFunction.TRY_FUNCTION_NAME;
 import static io.trino.sql.ir.IrExpressions.mayFail;
+import static io.trino.sql.ir.IrUtils.preOrder;
 
 /// Remove a `$try` wrapper when its body can never fail. E.g,
 ///
@@ -65,10 +77,10 @@ public class RemoveRedundantTry
         }
 
         return switch (call.arguments().getFirst()) {
-            case Lambda lambda -> mayFail(context, getCharVarcharCoercion(session), lambda.body()) ? Optional.empty() : Optional.of(lambda.body());
+            case Lambda lambda -> canFail(getCharVarcharCoercion(session), lambda.body()) ? Optional.empty() : Optional.of(lambda.body());
             case Bind bind -> {
                 Expression body = bind.function().body();
-                if (mayFail(context, getCharVarcharCoercion(session), body)) {
+                if (canFail(getCharVarcharCoercion(session), body)) {
                     yield Optional.empty();
                 }
                 List<Symbol> parameters = bind.function().arguments();
@@ -80,6 +92,34 @@ public class RemoveRedundantTry
                 yield Optional.of(result);
             }
             default -> Optional.empty();
+        };
+    }
+
+    private boolean canFail(CharVarcharCoercion charVarcharCoercion, Expression expression)
+    {
+        // mayFail considers all coercions safe
+        return mayFail(context, charVarcharCoercion, expression) ||
+                preOrder(expression).anyMatch(node -> node instanceof Cast cast && canCoercionFail(charVarcharCoercion, cast.expression().type(), cast.type()));
+    }
+
+    private boolean canCoercionFail(CharVarcharCoercion charVarcharCoercion, Type source, Type target)
+    {
+        if (source.equals(target)) {
+            return false;
+        }
+        return switch (target) {
+            // The value may be out of range of the target type
+            case TimestampType _ -> source instanceof DateType;
+            case TimestampWithTimeZoneType _ -> source instanceof DateType || source instanceof TimestampType;
+            // The target precision is capped, so there may be too few integer digits
+            case DecimalType _ -> !context.getMetadata().getCoercion(charVarcharCoercion, source, target).neverFails();
+            case ArrayType targetArray when source instanceof ArrayType sourceArray -> canCoercionFail(charVarcharCoercion, sourceArray.getElementType(), targetArray.getElementType());
+            // Distinct keys may become equal, for example when integers are converted to real
+            case MapType targetMap when source instanceof MapType sourceMap -> !sourceMap.getKeyType().equals(targetMap.getKeyType()) ||
+                    canCoercionFail(charVarcharCoercion, sourceMap.getValueType(), targetMap.getValueType());
+            case RowType targetRow when source instanceof RowType sourceRow -> IntStream.range(0, targetRow.getFields().size())
+                    .anyMatch(field -> canCoercionFail(charVarcharCoercion, sourceRow.getFields().get(field).getType(), targetRow.getFields().get(field).getType()));
+            default -> false;
         };
     }
 }

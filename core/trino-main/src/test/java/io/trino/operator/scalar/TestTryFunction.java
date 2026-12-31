@@ -32,6 +32,9 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.IntervalField.DAY;
+import static io.trino.spi.type.RealType.REAL;
+import static io.trino.spi.type.RowType.field;
+import static io.trino.spi.type.RowType.rowType;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -40,6 +43,7 @@ import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExcept
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.util.StructuralTestUtil.mapType;
 import static java.util.Arrays.asList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -136,6 +140,35 @@ public class TestTryFunction
         assertThat(assertions.expression("try(CAST(a AS VARCHAR))")
                 .binding("a", "CAST(JSON '{\"x\": 1}' AS VARIANT)"))
                 .isNull(VARCHAR);
+
+        // Implicit coercions that can fail
+        assertThat(assertions.expression("try(CAST(a AS TIMESTAMP(3)))")
+                .binding("a", "DATE '5881580-07-11'"))
+                .isNull(TIMESTAMP_MILLIS);
+        assertThat(assertions.expression("try(CAST(a AS TIMESTAMP(3) WITH TIME ZONE))")
+                .binding("a", "DATE '5881580-07-11'"))
+                .isNull(TIMESTAMP_TZ_MILLIS);
+        assertThat(assertions.expression("try(CAST(a AS TIMESTAMP(3) WITH TIME ZONE))")
+                .binding("a", "TIMESTAMP '100000-01-01 00:00:00.000'"))
+                .isNull(TIMESTAMP_TZ_MILLIS);
+        assertThat(assertions.expression("try(CAST(a AS ARRAY(TIMESTAMP(3))))")
+                .binding("a", "ARRAY[DATE '5881580-07-11']"))
+                .isNull(new ArrayType(TIMESTAMP_MILLIS));
+        assertThat(assertions.expression("try(CAST(a AS ROW(x TIMESTAMP(3))))")
+                .binding("a", "CAST(ROW(DATE '5881580-07-11') AS ROW(x DATE))"))
+                .isNull(rowType(field("x", TIMESTAMP_MILLIS)));
+        assertThat(assertions.expression("try(CAST(a AS MAP(INTEGER, TIMESTAMP(3))))")
+                .binding("a", "MAP(ARRAY[1], ARRAY[DATE '5881580-07-11'])"))
+                .isNull(mapType(INTEGER, TIMESTAMP_MILLIS));
+        assertThat(assertions.expression("try(CAST(a AS MAP(REAL, INTEGER)))")
+                .binding("a", "MAP(ARRAY[16777216, 16777217], ARRAY[1, 2])"))
+                .isNull(mapType(REAL, INTEGER));
+        assertThat(assertions.expression("try(CAST(a AS DECIMAL(38, 37)))")
+                .binding("a", "INTEGER '10'"))
+                .isNull(createDecimalType(38, 37));
+        assertThat(assertions.expression("try(CAST(a AS ARRAY(DECIMAL(38, 37))))")
+                .binding("a", "ARRAY[INTEGER '10']"))
+                .isNull(new ArrayType(createDecimalType(38, 37)));
 
         // Division by a non-zero constant that overflows
         assertThat(assertions.expression("try(a / -1)")
