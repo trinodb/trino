@@ -20,6 +20,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.spi.StandardErrorCode.GENERIC_INSUFFICIENT_RESOURCES;
 import static it.unimi.dsi.fastutil.HashCommon.arraySize;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
+import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 
 /**
@@ -62,12 +63,19 @@ abstract sealed class HashKeyTable
      */
     public abstract void putIfAbsent(ValueBlock block, int offset, int length);
 
-    protected abstract long getSizeInBytes(int capacity, int maxFill);
+    protected abstract long getSlotsSizeInBytes(int capacity);
+
+    protected abstract long getKeysSizeInBytes(int maxFill);
 
     /**
-     * Moves the keys to larger arrays.
+     * Moves the entries to more slots.
      */
-    protected abstract void rehash(int newCapacity, int newMaxFill);
+    protected abstract void rehash(int newCapacity);
+
+    /**
+     * Moves the keys in the order of their group ids to a longer array.
+     */
+    protected abstract void growKeysByGroupId(int newMaxFill);
 
     @Override
     public final int getCapacity()
@@ -87,18 +95,28 @@ abstract sealed class HashKeyTable
         while (newCapacity < MAX_CAPACITY && calculateMaxFill(newCapacity) - getGroupCount() < newGroups) {
             newCapacity *= 2;
         }
-        // the last growth may read arrays that are larger than the current ones, those of half the new capacity
+        // the table doubles until it is large enough, and takes the most memory the last time
         int lastCapacity = newCapacity / 2;
-        return getSizeInBytes(newCapacity, calculateMaxFill(newCapacity)) +
-                getSizeInBytes(lastCapacity, calculateMaxFill(lastCapacity)) -
-                getSizeInBytes(capacity, calculateMaxFill(capacity));
+        return getSizeInBytes(lastCapacity) + getGrowthInBytes(lastCapacity, newCapacity) - getSizeInBytes(capacity);
     }
 
     @Override
-    public final long getGrownSizeInBytes()
+    public final long getGrowthInBytes()
     {
-        int newCapacity = calculateGrownCapacity();
-        return getSizeInBytes(newCapacity, calculateMaxFill(newCapacity));
+        return getGrowthInBytes(capacity, calculateGrownCapacity());
+    }
+
+    // The slots are replaced first, so the old ones are free by the time the keys are copied
+    private long getGrowthInBytes(int oldCapacity, int newCapacity)
+    {
+        long newSlotsSize = getSlotsSizeInBytes(newCapacity);
+        long newKeysSize = getKeysSizeInBytes(calculateMaxFill(newCapacity));
+        return newSlotsSize + max(0, newKeysSize - getSlotsSizeInBytes(oldCapacity));
+    }
+
+    private long getSizeInBytes(int capacity)
+    {
+        return getSlotsSizeInBytes(capacity) + getKeysSizeInBytes(calculateMaxFill(capacity));
     }
 
     @Override
@@ -106,8 +124,10 @@ abstract sealed class HashKeyTable
     {
         int newCapacity = calculateGrownCapacity();
         int newMaxFill = calculateMaxFill(newCapacity);
-        rehash(newCapacity, newMaxFill);
+        // Two methods, so that no local variable keeps the old slots while the keys are copied
+        rehash(newCapacity);
         capacity = newCapacity;
+        growKeysByGroupId(newMaxFill);
         setMaxGroupCount(newMaxFill);
     }
 

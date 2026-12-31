@@ -148,11 +148,17 @@ public final class FlatHash
         return sumExact(
                 INSTANCE_SIZE,
                 records.retainedSizeInBytes(),
-                temporaryRehashRetainedSize,
-                sizeOf(directory),
                 sizeOf(slabFirstChunks),
-                sizeOf(batchGroupIds),
-                variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes());
+                variableWidthData == null ? 0 : variableWidthData.getRetainedSizeBytes(),
+                getInputOnlySizeInBytes());
+    }
+
+    /**
+     * The part of {@link #getEstimatedSize()} that {@link #startReleasingOutput()} frees.
+     */
+    public long getInputOnlySizeInBytes()
+    {
+        return sizeOf(directory) + sizeOf(batchGroupIds) + temporaryRehashRetainedSize;
     }
 
     /**

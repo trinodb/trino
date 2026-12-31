@@ -489,8 +489,10 @@ public class TestGroupByHash
 
         long sizeBeforeOutput = groupByHash.getEstimatedSize();
         int capacityBeforeOutput = groupByHash.getCapacity();
+        long inputOnlySize = groupByHash.getInputOnlySizeInBytes();
+        assertThat(inputOnlySize).isPositive();
         groupByHash.startReleasingOutput();
-        assertThat(groupByHash.getEstimatedSize()).isLessThan(sizeBeforeOutput);
+        assertThat(groupByHash.getEstimatedSize()).isEqualTo(sizeBeforeOutput - inputOnlySize);
         assertThat(groupByHash.getCapacity()).isEqualTo(capacityBeforeOutput);
         assertThatThrownBy(() -> groupByHash.addPage(new Page(keys)))
                 .isInstanceOf(IllegalStateException.class)
@@ -1124,15 +1126,11 @@ public class TestGroupByHash
     @Test
     public void testUpdateMemoryBigint()
     {
-        testUpdateMemoryBigint(1_000_000, LONG_EXPECTED_REHASH, 0);
-        // the dense table keeps its 65,534 slots
-        testUpdateMemoryBigint(60_000, DENSE_LONG_EXPECTED_REHASH, sizeOfCharArray(65_534));
+        testUpdateMemoryBigint(1_000_000, LONG_EXPECTED_REHASH);
+        testUpdateMemoryBigint(60_000, DENSE_LONG_EXPECTED_REHASH);
     }
 
-    /**
-     * @param keptArraysSize the size of the arrays that a rehash does not replace
-     */
-    private static void testUpdateMemoryBigint(int keyCount, int expectedRehash, long keptArraysSize)
+    private static void testUpdateMemoryBigint(int keyCount, int expectedRehash)
     {
         // Create a page with positionCount >> expected size of groupByHash
         Page page = new Page(createLongSequenceBlock(0, keyCount));
@@ -1141,20 +1139,36 @@ public class TestGroupByHash
         AtomicReference<GroupByHash> groupByHash = new AtomicReference<>();
         List<Long> sizes = new ArrayList<>();
         groupByHash.set(new LongGroupByHash(BIGINT, 1, false, () -> sizes.add(groupByHash.get().getEstimatedSize())));
-        long emptySize = groupByHash.get().getEstimatedSize();
         assertThat(groupByHash.get().addPage(page).process()).isTrue();
 
         // assert we call update memory twice every time we rehash
         assertThat(sizes).hasSize(2 * expectedRehash);
-        long previousSize = emptySize;
         for (int rehash = 0; rehash < expectedRehash; rehash++) {
-            // the first call reserves the page and the larger arrays, and at the second call these have replaced the old ones
-            long reservedArraysSize = sizes.get(2 * rehash) - previousSize - page.getRetainedSizeInBytes();
-            long size = sizes.get(2 * rehash + 1);
-            assertThat(reservedArraysSize).isGreaterThanOrEqualTo(size - emptySize - keptArraysSize);
-            previousSize = size;
+            // the first call reserves the page and the most that the growth takes, and at the second call the larger arrays have replaced the old ones
+            assertThat(sizes.get(2 * rehash) - page.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(sizes.get(2 * rehash + 1));
         }
         assertThat(groupByHash.get().getEstimatedSize()).isGreaterThan(sizeOfIntArray(keyCount));
+    }
+
+    @Test
+    public void testHashTableGrowthReusesOldSlots()
+    {
+        // the tables for 64-bit and for 32-bit keys, with keys too far apart for the dense table
+        for (Type type : ImmutableList.of(BIGINT, INTEGER)) {
+            Page page = new Page(createTypedLongsBlock(type, LongStream.range(0, 10_000).map(key -> key * 100_003).boxed().toList()));
+            AtomicReference<GroupByHash> groupByHash = new AtomicReference<>();
+            List<Long> sizes = new ArrayList<>();
+            groupByHash.set(new LongGroupByHash(type, 1, false, () -> sizes.add(groupByHash.get().getEstimatedSize())));
+            assertThat(groupByHash.get().addPage(page).process()).isTrue();
+
+            // the last growth, whose first call comes before it and whose second call comes after it
+            long oldSize = sizes.get(sizes.size() - 3);
+            long reservedSize = sizes.get(sizes.size() - 2) - page.getRetainedSizeInBytes();
+            long newSize = sizes.getLast();
+            assertThat(reservedSize).isGreaterThanOrEqualTo(newSize);
+            // the old slots are gone before the longer array of keys is allocated, so the growth takes less than a whole new table
+            assertThat(reservedSize - oldSize).isLessThan(newSize * 3 / 4);
+        }
     }
 
     @Test
@@ -1169,11 +1183,13 @@ public class TestGroupByHash
         assertThat(groupByHash.getGroupCount()).isEqualTo(valuesBlock.getPositionCount());
 
         long memoryUsageAfterInput = groupByHash.getEstimatedSize();
+        long inputOnlySize = groupByHash.getInputOnlySizeInBytes();
         groupByHash.startReleasingOutput();
         // memory usage should have decreased from dropping the hash table
         long memoryUsageAfterReleasingOutput = groupByHash.getEstimatedSize();
         // single immediate release of memory for the directory
         assertThat(memoryUsageAfterReleasingOutput).isLessThan(memoryUsageAfterInput);
+        assertThat(memoryUsageAfterReleasingOutput).isEqualTo(memoryUsageAfterInput - inputOnlySize);
 
         // no more inputs accepted after switching to releasing output
         assertThatThrownBy(() -> groupByHash.addPage(new Page(valuesBlock)).process())

@@ -47,6 +47,12 @@ public class NoChannelGroupByHash
     }
 
     @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return 0;
+    }
+
+    @Override
     public int getGroupCount()
     {
         return groupCount;

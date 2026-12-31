@@ -86,7 +86,13 @@ final class DenseKeyTable
     @Override
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + sizeOf(groupIdsPlusOne) + sizeOf(keyOffsetsByGroupId);
+        return INSTANCE_SIZE + sizeOf(keyOffsetsByGroupId) + getInputOnlySizeInBytes();
+    }
+
+    @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return sizeOf(groupIdsPlusOne);
     }
 
     @Override
@@ -145,7 +151,7 @@ final class DenseKeyTable
     }
 
     @Override
-    public long getGrownSizeInBytes()
+    public long getGrowthInBytes()
     {
         return sizeOfIntArray(calculateGrownKeysLength());
     }

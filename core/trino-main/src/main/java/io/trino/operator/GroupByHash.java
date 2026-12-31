@@ -107,6 +107,11 @@ public interface GroupByHash
      */
     long getDictionaryLookBackSizeInBytes();
 
+    /**
+     * Returns the part of {@link #getEstimatedSize()} that {@link #startReleasingOutput()} frees.
+     */
+    long getInputOnlySizeInBytes();
+
     int getGroupCount();
 
     default void appendValuesTo(int groupId, PageBuilder pageBuilder)

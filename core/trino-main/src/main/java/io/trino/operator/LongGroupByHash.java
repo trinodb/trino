@@ -144,6 +144,12 @@ public class LongGroupByHash
     }
 
     @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return table.getInputOnlySizeInBytes() + getDictionaryLookBackSizeInBytes() + preallocatedMemoryInBytes;
+    }
+
+    @Override
     public long getMaxGrowthSizeInBytes(int newGroups)
     {
         return switch (table) {
@@ -432,8 +438,8 @@ public class LongGroupByHash
     private boolean tryGrow()
     {
         // An estimate of how much extra memory is needed before we can go ahead and expand the table.
-        // This includes the arrays of the larger table as well as the page in progress plus the group ids it returns
-        preallocatedMemoryInBytes = table.getGrownSizeInBytes() + currentPageSizeInBytes;
+        // This includes the most that the table takes while it grows, and the page in progress plus the group ids it returns
+        preallocatedMemoryInBytes = table.getGrowthInBytes() + currentPageSizeInBytes;
         if (!updateMemory.update()) {
             // reserved memory but has exceeded the limit
             return false;

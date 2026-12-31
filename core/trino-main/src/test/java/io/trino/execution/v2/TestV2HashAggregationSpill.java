@@ -16,6 +16,7 @@ package io.trino.execution.v2;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ForwardingListeningExecutorService;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.ListeningExecutorService;
@@ -104,16 +105,21 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
+import java.util.stream.LongStream;
 
 import static com.google.common.io.MoreFiles.listFiles;
 import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
@@ -153,6 +159,7 @@ import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newSingleThreadExecutor;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -1525,6 +1532,74 @@ final class TestV2HashAggregationSpill
     }
 
     @Test
+    void testTableFinishesInMemoryWithoutItsSlots()
+            throws Exception
+    {
+        // The table takes 6 MiB. With room for output that is more than the share of half the budget, but 3 MiB of it are slots that
+        // the output does not need.
+        List<Long> keys = LongStream.range(0, 190_000).map(value -> value * 1_000_003).boxed().toList();
+        SpillSpaceTracker spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
+        MaintenanceHeadroom headroom = new MaintenanceHeadroom(DataSize.of(16, MEGABYTE).toBytes());
+        TaskContext task = createV2Task("finish_without_slots", DataSize.of(12, MEGABYTE), headroom, spillSpace);
+        OperatorFactory factory = HashAggregationOperator.createOperatorFactory(
+                0,
+                PLAN_NODE_ID,
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                ImmutableSet.of(),
+                OptionalInt.empty(),
+                SINGLE,
+                ImmutableList.of(COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty())),
+                100,
+                DataSize.of(16, MEGABYTE),
+                HASH_STRATEGY_COMPILER,
+                createStorage(LZ4, false),
+                Optional.empty(),
+                false);
+
+        DriverContext driver = task.addPipelineContext(0, true, true, false).addDriverContext();
+        AtomicLong checkpointBytes = new AtomicLong();
+        DriverControl control = new DriverControl()
+        {
+            @Override
+            public void checkpoint()
+            {
+                checkpointBytes.accumulateAndGet(driver.getMemoryUsage(), Math::max);
+            }
+
+            @Override
+            public void await(ListenableFuture<?> future, BlockedReason reason)
+            {
+                syncControl().await(future, reason);
+            }
+
+            @Override
+            public void observe(ListenableFuture<?> future)
+            {
+                syncControl().observe(future);
+            }
+        };
+        ExecutionContext context = executionContext(driver, 0, PLAN_NODE_ID, HashAggregationOperator.class.getSimpleName(), control);
+        List<Page> pages = new ArrayList<>();
+        OperatorOutput output = batch -> pages.add(TestingBatches.copy(batch));
+        try (Operator operator = factory.createOperator(context)) {
+            for (Page page : bigintPages(keys)) {
+                assertThat(operator.process(fromPage(page), output)).isTrue();
+            }
+            assertThat(driver.getMemoryUsage()).isGreaterThan(DataSize.of(6, MEGABYTE).toBytes());
+            checkpointBytes.set(0);
+            operator.finish(output);
+        }
+        V2DriverHarness.closeLeaseAfterRelease(context);
+
+        assertGroupsCountedOnce(pages, keys);
+        assertThat(context.stats().toOperatorStats().getMetrics().getMetrics()).doesNotContainKey("Spill runs written");
+        // The driver can yield before it builds the first page, and the memory of the slots is free by then
+        assertThat(checkpointBytes.get()).isPositive().isLessThan(DataSize.of(6, MEGABYTE).toBytes());
+        assertNoLeaks(spillSpace, headroom, task.getQueryContext().getMemoryPool());
+    }
+
+    @Test
     void testDynamicBudgetShrinkEvacuatesAndResumesOnDriver()
             throws Exception
     {
@@ -2048,6 +2123,73 @@ final class TestV2HashAggregationSpill
         }
     }
 
+    @Test
+    void testDriversSpillLargeTablesAtTheSameTime()
+            throws Exception
+    {
+        // Each table takes two runs. Its groups are all in one bucket, which has to be split again.
+        int groups = 1_300_000;
+        List<Long> keys = findBigintKeysMatchingTopBuckets(2 * groups, 0, -1);
+        List<List<Page>> driverInputs = ImmutableList.of(bigintPages(keys.subList(0, groups)), bigintPages(keys.subList(groups, 2 * groups)));
+        // No driver goes on from its first run until the other one has a run too
+        CyclicBarrier firstRuns = new CyclicBarrier(2);
+        Set<Thread> spilled = ConcurrentHashMap.newKeySet();
+        ConcurrentRunResult result = runConcurrentFinalDrivers(
+                "multi_driver_large_tables",
+                DataSize.of(160, MEGABYTE),
+                DataSize.of(10, MEGABYTE),
+                storage -> wrapSpillStorage(
+                        storage,
+                        _ -> {
+                            if (spilled.add(Thread.currentThread())) {
+                                try {
+                                    firstRuns.await(10, SECONDS);
+                                }
+                                catch (Exception e) {
+                                    throw new AssertionError("The other driver cannot spill", e);
+                                }
+                            }
+                        },
+                        () -> {}),
+                ImmutableList.of(BIGINT),
+                ImmutableList.of(0),
+                // enough states that the output of a table does not fit in the share of its driver
+                nCopies(3, COUNT.createAggregatorFactory(SINGLE, ImmutableList.of(), OptionalInt.empty())),
+                0,
+                driverInputs,
+                spillSpace -> assertThat(spillSpace.getCurrentBytes()).isZero());
+
+        assertGroupsCountedOnce(result.pages(), keys);
+        for (DriverContext driver : result.drivers()) {
+            Map<String, Metric<?>> metrics = driver.getOperatorStats().get(1).getMetrics().getMetrics();
+            assertThat(Math.round(((TDigestHistogram) metrics.get("Spill count")).getMax())).isEqualTo(2);
+            assertThat(metrics).containsKey("Spill max recursion depth");
+        }
+    }
+
+    private static List<Page> bigintPages(List<Long> keys)
+    {
+        return Lists.partition(keys, 8192).stream()
+                .map(page -> new Page(createLongsBlock(page)))
+                .toList();
+    }
+
+    private static void assertGroupsCountedOnce(List<Page> pages, List<Long> keys)
+    {
+        Map<Long, Long> counts = new HashMap<>();
+        for (Page page : pages) {
+            for (int position = 0; position < page.getPositionCount(); position++) {
+                long count = BIGINT.getLong(page.getBlock(1), position);
+                for (int channel = 2; channel < page.getChannelCount(); channel++) {
+                    assertThat(BIGINT.getLong(page.getBlock(channel), position)).isEqualTo(count);
+                }
+                counts.merge(BIGINT.getLong(page.getBlock(0), position), count, Long::sum);
+            }
+        }
+        assertThat(counts).hasSize(keys.size());
+        assertThat(keys.stream().filter(key -> !Long.valueOf(1).equals(counts.get(key)))).isEmpty();
+    }
+
     private ConcurrentRunResult runConcurrentFinalDrivers(
             String queryIdName,
             DataSize budgetSize,
@@ -2059,10 +2201,36 @@ final class TestV2HashAggregationSpill
             Consumer<SpillSpaceTracker> beforeFinishCheck)
             throws Exception
     {
+        return runConcurrentFinalDrivers(
+                queryIdName,
+                budgetSize,
+                DataSize.of(16, MEGABYTE),
+                storage -> storage,
+                keyTypes,
+                keyChannels,
+                aggregators,
+                sinkChargePerDriverBytes,
+                driverInputs,
+                beforeFinishCheck);
+    }
+
+    private ConcurrentRunResult runConcurrentFinalDrivers(
+            String queryIdName,
+            DataSize budgetSize,
+            DataSize headroomSize,
+            UnaryOperator<SpillStorage> storageWrapper,
+            List<Type> keyTypes,
+            List<Integer> keyChannels,
+            List<AggregatorFactory> aggregators,
+            long sinkChargePerDriverBytes,
+            List<List<Page>> driverInputs,
+            Consumer<SpillSpaceTracker> beforeFinishCheck)
+            throws Exception
+    {
         int driverCount = driverInputs.size();
         SpillSpaceTracker spillSpace = new SpillSpaceTracker(DataSize.of(1, GIGABYTE));
-        LocalSpillStorage storage = createStorage(LZ4, false);
-        MaintenanceHeadroom headroom = new MaintenanceHeadroom(DataSize.of(16, MEGABYTE).toBytes());
+        SpillStorage storage = storageWrapper.apply(createStorage(LZ4, false));
+        MaintenanceHeadroom headroom = new MaintenanceHeadroom(headroomSize.toBytes());
         MemoryPool pool = new MemoryPool(DataSize.of(256, MEGABYTE));
         QueryId queryId = new QueryId(queryIdName);
         QueryContext queryContext = new QueryContext(

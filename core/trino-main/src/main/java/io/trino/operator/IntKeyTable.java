@@ -68,7 +68,13 @@ final class IntKeyTable
     @Override
     public long getRetainedSizeInBytes()
     {
-        return INSTANCE_SIZE + sizeOf(slots) + sizeOf(keysByGroupId) + sizeOf(convertedValues);
+        return INSTANCE_SIZE + sizeOf(keysByGroupId) + getInputOnlySizeInBytes();
+    }
+
+    @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return sizeOf(slots) + sizeOf(convertedValues);
     }
 
     /**
@@ -77,18 +83,19 @@ final class IntKeyTable
     public static long getInitialSizeInBytes(int expectedSize)
     {
         int capacity = calculateCapacity(expectedSize);
-        return getArraysSizeInBytes(capacity, calculateMaxFill(capacity));
+        return sizeOfLongArray(capacity) + sizeOfIntArray(calculateMaxFill(capacity));
     }
 
     @Override
-    protected long getSizeInBytes(int capacity, int maxFill)
+    protected long getSlotsSizeInBytes(int capacity)
     {
-        return getArraysSizeInBytes(capacity, maxFill);
+        return sizeOfLongArray(capacity);
     }
 
-    private static long getArraysSizeInBytes(int capacity, int maxFill)
+    @Override
+    protected long getKeysSizeInBytes(int maxFill)
     {
-        return sizeOfLongArray(capacity) + sizeOfIntArray(maxFill);
+        return sizeOfIntArray(maxFill);
     }
 
     @Override
@@ -267,7 +274,7 @@ final class IntKeyTable
     }
 
     @Override
-    protected void rehash(int newCapacity, int newMaxFill)
+    protected void rehash(int newCapacity)
     {
         int newMask = newCapacity - 1;
         long[] newSlots = new long[newCapacity];
@@ -282,6 +289,11 @@ final class IntKeyTable
             }
         }
         slots = newSlots;
+    }
+
+    @Override
+    protected void growKeysByGroupId(int newMaxFill)
+    {
         keysByGroupId = Arrays.copyOf(keysByGroupId, newMaxFill);
     }
 

@@ -41,6 +41,11 @@ abstract sealed class GroupKeyTable
     public abstract long getRetainedSizeInBytes();
 
     /**
+     * The part of {@link #getRetainedSizeInBytes()} that {@link #releaseSlots()} drops.
+     */
+    public abstract long getInputOnlySizeInBytes();
+
+    /**
      * Returns the key of the group, or zero for the null group.
      */
     public abstract long getKey(int groupId);
@@ -100,9 +105,9 @@ abstract sealed class GroupKeyTable
     }
 
     /**
-     * The size of the arrays that {@link #grow} allocates.
+     * The most memory that {@link #grow} takes next to the present arrays.
      */
-    public abstract long getGrownSizeInBytes();
+    public abstract long getGrowthInBytes();
 
     public abstract void grow();
 

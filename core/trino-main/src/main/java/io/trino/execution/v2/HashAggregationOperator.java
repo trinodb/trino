@@ -67,6 +67,7 @@ import static com.google.common.math.LongMath.saturatedAdd;
 import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.trino.spi.block.PageBuilderStatus.DEFAULT_MAX_PAGE_SIZE_IN_BYTES;
 import static it.unimi.dsi.fastutil.HashCommon.murmurHash3;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public final class HashAggregationOperator
@@ -80,6 +81,11 @@ public final class HashAggregationOperator
     private static final long MAX_HELD_GROUP_IDS_BYTES = MEMORY_GRANULARITY;
     private static final long MIN_WRITER_BUFFER_BYTES = 64 * 1024;
     private static final long PREFERRED_WRITER_BUFFER_BYTES = 1024 * 1024;
+    // A large table is spilled as several runs, and another driver can get the headroom between two of them
+    private static final int MAX_RUN_GROUPS = 16 * 1024 * 1024;
+    private static final long MAX_RUN_TABLE_BYTES = 512 * 1024 * 1024;
+    // Divides a small reserve, so that the runs get smaller and more than one still fits
+    private static final int RUNS_PER_HEADROOM_TICKET = 4;
     private static final long MIN_READER_BUFFER_BYTES = 8 * 1024;
     private static final long MAX_READER_BUFFER_BYTES = 512 * 1024;
     private static final long MIN_DECODED_PAGE_BYTES = 64 * 1024;
@@ -870,13 +876,13 @@ public final class HashAggregationOperator
         if (builderSpillOutputSet || context.spillRuntime().isPaused()) {
             return true;
         }
-        long builderBytes = builder.getSizeInMemory();
+        // The slots of the table are freed before the first output page
+        long builderBytes = builder.getOutputSizeInMemory();
         // Bound output-page headroom by table size. When the table plus bounded output fits
         // within a single-run reader budget (1.5 MiB plus its page serde's buffers), drain in memory even above finalPhaseBudgetShare():
         // spilling would hold reader buffers, a decoded page, a re-agg builder and output,
         // which is no smaller than draining directly.
-        long outputReserve = Math.min(2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES, Math.max(MIN_WRITER_BUFFER_BYTES, builderBytes));
-        long required = saturatedAdd(builderBytes, outputReserve);
+        long required = saturatedAdd(builderBytes, outputReserveBytes(builderBytes));
         if (required <= SINGLE_READER_OVERHEAD_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES)) {
             return false;
         }
@@ -884,6 +890,11 @@ public final class HashAggregationOperator
             return true;
         }
         return !state.tryReserve(required);
+    }
+
+    private static long outputReserveBytes(long builderBytes)
+    {
+        return Math.min(2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES, Math.max(MIN_WRITER_BUFFER_BYTES, builderBytes));
     }
 
     private long spillCurrentBuilder(boolean reclaim)
@@ -900,8 +911,22 @@ public final class HashAggregationOperator
             return memory.spill(() -> {
                 reclaimableBytes = 0;
                 long freed = state.bytes();
-                BucketedRun run = spillBuilderToRun(requireNonNull(builder, "builder is null"), 0, true, reclaim, 0L);
-                spilledRuns.add(run);
+                InMemoryHashAggregationBuilder source = requireNonNull(builder, "builder is null");
+                builderSpillOutputSet = true;
+                int groupCount = toIntExact(source.getGroupCount());
+                int maxRunGroups = maxRunGroups(source);
+                for (int firstGroup = 0; firstGroup < groupCount; firstGroup += maxRunGroups) {
+                    long startNanos = System.nanoTime();
+                    BucketedRun run = writeRun(source, 0, firstGroup, Math.min(maxRunGroups, groupCount - firstGroup));
+                    spilledRuns.add(run);
+                    spillMetrics.recordSpillSince(startNanos, run.handle());
+                }
+                if (reclaim) {
+                    spillMetrics.recordReclaim(context.control().reclaimPriority());
+                }
+                closeBuilder();
+                state.release();
+                context.setLatestMetrics(metrics.getMetrics().mergeWith(spillMetrics.getMetrics()));
                 return freed;
             });
         }
@@ -911,105 +936,103 @@ public final class HashAggregationOperator
         }
     }
 
-    private BucketedRun spillReAggBuilderToRun(int bucketLevel, long postSpillStateBytes)
+    // Each run is in childRuns once it is sealed, so that a restart or a failure deletes it
+    private void spillReAggBuilder(int bucketLevel, List<BucketedRun> childRuns, long postSpillStateBytes)
     {
         InMemoryHashAggregationBuilder source = requireNonNull(activeReAggBuilder, "activeReAggBuilder is null");
-        BucketedRun[] created = new BucketedRun[1];
         memory.spill(() -> {
-            created[0] = spillBuilderToRun(source, bucketLevel, false, false, postSpillStateBytes);
+            int groupCount = toIntExact(source.getGroupCount());
+            int maxRunGroups = maxRunGroups(source);
+            for (int firstGroup = 0; firstGroup < groupCount; firstGroup += maxRunGroups) {
+                BucketedRun run = writeRun(source, bucketLevel, firstGroup, Math.min(maxRunGroups, groupCount - firstGroup));
+                childRuns.add(run);
+                spillMetrics.recordRunWritten(run.handle());
+            }
+            closeReAggBuilder();
+            state.set(Math.min(state.bytes(), postSpillStateBytes));
+            context.setLatestMetrics(metrics.getMetrics().mergeWith(spillMetrics.getMetrics()));
         });
-        return requireNonNull(created[0], "spilled run is null");
     }
 
-    private BucketedRun spillBuilderToRun(
-            InMemoryHashAggregationBuilder sourceBuilder,
-            int bucketLevel,
-            boolean inputSpill,
-            boolean reclaim,
-            long postSpillStateBytes)
+    private int maxRunGroups(InMemoryHashAggregationBuilder source)
+    {
+        long scratchBytes = memory.maxHeadroomTicketBytes() / RUNS_PER_HEADROOM_TICKET - MIN_WRITER_BUFFER_BYTES - spillPageBytes();
+        // An operator spills only when it can get tickets of SortedRunMerger.minPassBytes
+        verify(scratchBytes > 0, "Maintenance headroom is too small for a run");
+        // The scratch is a byte for each group
+        long groups = Math.min(scratchBytes, MAX_RUN_TABLE_BYTES * source.getGroupCount() / Math.max(1, source.getSizeInMemory()));
+        return toIntExact(Math.clamp(groups, 1, MAX_RUN_GROUPS));
+    }
+
+    // Write some groups as a run of their own, on a ticket that is given back once the run is sealed
+    private BucketedRun writeRun(InMemoryHashAggregationBuilder source, int bucketLevel, int firstGroup, int groupCount)
     {
         requireNonNull(spillStorage, "spillStorage is null");
-        // 5 B/group bucketing scratch is funded by the headroom ticket up to maxHeadroomTicketBytes;
-        // any excess above maxHeadroomTicketBytes is an uncharged transient (matching the prior 4 B/group sort scratch).
-        long bucketingBytes = sourceBuilder.getGroupIdsBucketingSize();
-        long overheadBytes = saturatedAdd(bucketingBytes, DEFAULT_MAX_PAGE_SIZE_IN_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES));
-        long maxTicket = memory.maxHeadroomTicketBytes();
-        long minBytes = Math.min(saturatedAdd(MIN_WRITER_BUFFER_BYTES, overheadBytes), maxTicket);
-        long preferredBytes = Math.min(Math.max(minBytes, saturatedAdd(PREFERRED_WRITER_BUFFER_BYTES, overheadBytes)), maxTicket);
-
-        long startNanos = System.nanoTime();
-        BucketedRun run;
-        try (MaintenanceHeadroom.Ticket ticket = memory.acquireHeadroom(minBytes, preferredBytes)) {
-            long writerBufferBytes = Math.max(MIN_WRITER_BUFFER_BYTES, Math.min(PREFERRED_WRITER_BUFFER_BYTES, ticket.bytes() - overheadBytes));
-            long[] bucketOffsets = new long[SPILL_BUCKET_COUNT + 1];
-            long[] bucketUncompressedBytes = new long[SPILL_BUCKET_COUNT];
-            long[] bucketRowCounts = new long[SPILL_BUCKET_COUNT];
-            boolean[] bucketAllSameHash = new boolean[SPILL_BUCKET_COUNT];
-            long[] bucketSingleHash = new long[SPILL_BUCKET_COUNT];
-            SpillRunHandle handle;
-            if (inputSpill) {
-                builderSpillOutputSet = true;
-            }
-            sourceBuilder.setSpillOutput();
-            BucketedSpillResult bucketed = sourceBuilder.buildBucketedSpillResult(
+        long overheadBytes = InMemoryHashAggregationBuilder.getBucketingSize(groupCount) + spillPageBytes();
+        try (MaintenanceHeadroom.Ticket ticket = memory.acquireHeadroom(MIN_WRITER_BUFFER_BYTES + overheadBytes, PREFERRED_WRITER_BUFFER_BYTES + overheadBytes)) {
+            source.setSpillOutput();
+            BucketedSpillResult bucketed = source.buildBucketedSpillResult(
+                    firstGroup,
+                    groupCount,
                     SPILL_BUCKET_COUNT,
                     rawHash -> bucketForHash(rawHash, bucketLevel));
             if (spillTypes == null) {
                 spillTypes = bucketed.spillTypes();
             }
-            try (SpillRunWriter writer = spillStorage.createRun(spillTypes, writerBufferBytes, context)) {
-                for (int bucket = 0; bucket < SPILL_BUCKET_COUNT; bucket++) {
-                    bucketOffsets[bucket] = writer.writtenDiskBytes();
-                    bucketRowCounts[bucket] = bucketed.bucketRowCount(bucket);
-                    bucketAllSameHash[bucket] = bucketed.isBucketAllSameHash(bucket);
-                    bucketSingleHash[bucket] = bucketed.bucketSingleHash(bucket);
-                    if (bucketRowCounts[bucket] == 0) {
-                        continue;
-                    }
-                    long uncompressed = 0;
-                    WorkProcessor<Page> pages = bucketed.bucketPages(bucket);
-                    while (true) {
-                        if (!pages.process()) {
-                            verify(!pages.isBlocked(), "Spill result processor blocked unexpectedly");
-                            context.checkpoint();
-                            continue;
-                        }
-                        if (pages.isFinished()) {
-                            break;
-                        }
-                        Page page = pages.getResult();
-                        uncompressed += page.getSizeInBytes();
-                        writer.append(page);
-                        context.checkpoint();
-                    }
-                    bucketUncompressedBytes[bucket] = uncompressed;
-                }
-                bucketOffsets[SPILL_BUCKET_COUNT] = writer.writtenDiskBytes();
-                handle = writer.seal();
+            try (SpillRunWriter writer = spillStorage.createRun(spillTypes, ticket.bytes() - overheadBytes, context)) {
+                BucketedRun run = writeBuckets(bucketed, writer);
+                liveRuns.add(run.handle());
+                return run;
             }
-            verify(bucketOffsets[SPILL_BUCKET_COUNT] == handle.diskBytes(),
-                    "Bucket end offset %s does not match run disk bytes %s",
-                    bucketOffsets[SPILL_BUCKET_COUNT],
-                    handle.diskBytes());
-            liveRuns.add(handle);
-            run = new BucketedRun(handle, bucketOffsets, bucketUncompressedBytes, bucketRowCounts, bucketAllSameHash, bucketSingleHash);
-            if (inputSpill) {
-                spillMetrics.recordSpillSince(startNanos, handle);
-                if (reclaim) {
-                    spillMetrics.recordReclaim(context.control().reclaimPriority());
-                }
-                closeBuilder();
-                state.release();
-            }
-            else {
-                spillMetrics.recordRunWritten(handle);
-                closeReAggBuilder();
-                // Only shrink state (never grow query memory while holding headroom).
-                state.set(Math.min(state.bytes(), postSpillStateBytes));
-            }
-            context.setLatestMetrics(metrics.getMetrics().mergeWith(spillMetrics.getMetrics()));
         }
-        return run;
+    }
+
+    // The page being built, and the buffers that compress and encrypt it
+    private long spillPageBytes()
+    {
+        return DEFAULT_MAX_PAGE_SIZE_IN_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+    }
+
+    private BucketedRun writeBuckets(BucketedSpillResult bucketed, SpillRunWriter writer)
+    {
+        long[] bucketOffsets = new long[SPILL_BUCKET_COUNT + 1];
+        long[] bucketUncompressedBytes = new long[SPILL_BUCKET_COUNT];
+        long[] bucketRowCounts = new long[SPILL_BUCKET_COUNT];
+        boolean[] bucketAllSameHash = new boolean[SPILL_BUCKET_COUNT];
+        long[] bucketSingleHash = new long[SPILL_BUCKET_COUNT];
+        for (int bucket = 0; bucket < SPILL_BUCKET_COUNT; bucket++) {
+            bucketOffsets[bucket] = writer.writtenDiskBytes();
+            bucketRowCounts[bucket] = bucketed.bucketRowCount(bucket);
+            bucketAllSameHash[bucket] = bucketed.isBucketAllSameHash(bucket);
+            bucketSingleHash[bucket] = bucketed.bucketSingleHash(bucket);
+            if (bucketRowCounts[bucket] == 0) {
+                continue;
+            }
+            long uncompressed = 0;
+            WorkProcessor<Page> pages = bucketed.bucketPages(bucket);
+            while (true) {
+                if (!pages.process()) {
+                    verify(!pages.isBlocked(), "Spill result processor blocked unexpectedly");
+                    context.checkpoint();
+                    continue;
+                }
+                if (pages.isFinished()) {
+                    break;
+                }
+                Page page = pages.getResult();
+                uncompressed += page.getSizeInBytes();
+                writer.append(page);
+                context.checkpoint();
+            }
+            bucketUncompressedBytes[bucket] = uncompressed;
+        }
+        bucketOffsets[SPILL_BUCKET_COUNT] = writer.writtenDiskBytes();
+        SpillRunHandle handle = writer.seal();
+        verify(bucketOffsets[SPILL_BUCKET_COUNT] == handle.diskBytes(),
+                "Bucket end offset %s does not match run disk bytes %s",
+                bucketOffsets[SPILL_BUCKET_COUNT],
+                handle.diskBytes());
+        return new BucketedRun(handle, bucketOffsets, bucketUncompressedBytes, bucketRowCounts, bucketAllSameHash, bucketSingleHash);
     }
 
     private void finishSpilled(OperatorOutput output)
@@ -1337,7 +1360,7 @@ public final class HashAggregationOperator
 
                     long neededForReader = saturatedAdd(readerOverhead, activeReAggBuilder != null ? activeReAggBuilder.getSizeInMemory() : 0L);
                     if (activeReAggBuilder != null && activeReAggBuilder.getGroupCount() >= 1 && canRecurse && neededForReader > shareLimit) {
-                        childRuns.add(spillReAggBuilderToRun(level + 1, readerOverhead));
+                        spillReAggBuilder(level + 1, childRuns, readerOverhead);
                         if (context.spillRuntime().isPaused()) {
                             paused = true;
                             break;
@@ -1388,7 +1411,7 @@ public final class HashAggregationOperator
                                         && activeReAggBuilder.getGroupCount() >= 1
                                         && canRecurse
                                         && projectedReAggSliceBytes(activeReAggBuilder, slice, readerOverhead) > shareLimit) {
-                                    childRuns.add(spillReAggBuilderToRun(level + 1, readerOverhead));
+                                    spillReAggBuilder(level + 1, childRuns, readerOverhead);
                                     if (context.spillRuntime().isPaused()) {
                                         paused = true;
                                         break;
@@ -1436,7 +1459,7 @@ public final class HashAggregationOperator
                                     else if (actual > state.bytes()) {
                                         state.tryReserve(actual);
                                     }
-                                    childRuns.add(spillReAggBuilderToRun(level + 1, readerOverhead));
+                                    spillReAggBuilder(level + 1, childRuns, readerOverhead);
                                     if (context.spillRuntime().isPaused()) {
                                         paused = true;
                                         break;
@@ -1484,7 +1507,7 @@ public final class HashAggregationOperator
 
                 if (!childRuns.isEmpty()) {
                     if (activeReAggBuilder != null && activeReAggBuilder.getGroupCount() > 0) {
-                        childRuns.add(spillReAggBuilderToRun(level + 1, 0L));
+                        spillReAggBuilder(level + 1, childRuns, 0L);
                     }
                     else {
                         closeReAggBuilder();
@@ -1751,6 +1774,11 @@ public final class HashAggregationOperator
         aggregationInputRowsProcessed = 0;
         try {
             outputPages = builder.buildResultWithSizedBigintTail().iterator();
+            if (canSpill) {
+                // Other operators can have the memory of the slots before the first page is built
+                long outputBytes = builder.getSizeInMemory();
+                state.set(Math.min(state.bytes(), saturatedAdd(outputBytes, outputReserveBytes(outputBytes))));
+            }
             if (!budgetTriggered && !(partial && budgetSpillMode)) {
                 context.waitForMemory();
             }

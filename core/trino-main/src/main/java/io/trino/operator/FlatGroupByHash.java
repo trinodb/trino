@@ -159,6 +159,19 @@ public class FlatGroupByHash
         return sumExact(
                 INSTANCE_SIZE,
                 flatHash.getEstimatedSize(),
+                getInputSizeInBytes());
+    }
+
+    @Override
+    public long getInputOnlySizeInBytes()
+    {
+        return flatHash.getInputOnlySizeInBytes() + getInputSizeInBytes();
+    }
+
+    // What is held for the input next to the table
+    private long getInputSizeInBytes()
+    {
+        return sumExact(
                 currentPageSizeInBytes,
                 denseLookup == null ? 0 : denseLookup.getRetainedSizeInBytes(),
                 sizeOf(currentHashes),
