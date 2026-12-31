@@ -487,9 +487,10 @@ between zero and one, and the array must be constant for all input rows.
 
 Returns the approximate weighed percentile for all input values of `x`
 using the per-item weight `w` at the percentage `percentage`. Weights must be
-greater or equal to 1. Integer-value weights can be thought of as a replication
-count for the value `x` in the percentile set. The value of `percentage` must be
-between zero and one and must be constant for all input rows.
+greater or equal to 1. The total weight must not exceed 1e200. Integer-value
+weights can be thought of as a replication count for the value `x` in the
+percentile set. The value of `percentage` must be between zero and one and must
+be constant for all input rows.
 :::
 
 :::{function} approx_percentile(x, w, percentages) -> array<[same as x]>
@@ -497,10 +498,10 @@ between zero and one and must be constant for all input rows.
 
 Returns the approximate weighed percentile for all input values of `x`
 using the per-item weight `w` at each of the given percentages specified
-in the array. Weights must be greater or equal to 1. Integer-value weights can
-be thought of as a replication count for the value `x` in the percentile
-set. Each element of the `percentages` array must be between zero and one, and the array
-must be constant for all input rows.
+in the array. Weights must be greater or equal to 1. The total weight must not
+exceed 1e200. Integer-value weights can be thought of as a replication count for
+the value `x` in the percentile set. Each element of the `percentages` array
+must be between zero and one, and the array must be constant for all input rows.
 :::
 
 :::{function} approx_set(x) -> HyperLogLog

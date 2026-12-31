@@ -26,6 +26,7 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.type.StandardTypes;
 
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.operator.scalar.TDigestFunctions.verifyTotalWeight;
 import static io.trino.operator.scalar.TDigestFunctions.verifyValue;
 import static io.trino.operator.scalar.TDigestFunctions.verifyWeight;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
@@ -73,6 +74,7 @@ public final class ApproximateDoublePercentileAggregations
 
         state.addMemoryUsage(-digest.estimatedInMemorySizeInBytes());
         digest.add(value, weight);
+        verifyTotalWeight(digest);
         state.addMemoryUsage(digest.estimatedInMemorySizeInBytes());
 
         // use last percentile
@@ -92,6 +94,7 @@ public final class ApproximateDoublePercentileAggregations
         else {
             state.addMemoryUsage(-previous.estimatedInMemorySizeInBytes());
             previous.mergeWith(input);
+            verifyTotalWeight(previous);
             state.addMemoryUsage(previous.estimatedInMemorySizeInBytes());
         }
         state.setPercentile(otherState.getPercentile());

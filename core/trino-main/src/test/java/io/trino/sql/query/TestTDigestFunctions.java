@@ -14,6 +14,7 @@
 package io.trino.sql.query;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.stats.TDigest;
 import io.trino.testing.MaterializedResult;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
@@ -24,7 +25,9 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
 
+import static com.google.common.io.BaseEncoding.base16;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static java.lang.Math.round;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -172,6 +175,50 @@ public class TestTDigestFunctions
             assertThat(qDigestValuesAtPercentiles.get(i).equals(round(tDigestValuesAtPercentiles.get(i))))
                     .isTrue();
         }
+    }
+
+    @Test
+    public void testTotalWeightOutOfRange()
+    {
+        assertTotalWeightOutOfRange("SELECT values_at_quantiles(tdigest_agg(d, 1e308), ARRAY[0e0, 0.5e0]) FROM (VALUES 1e0, 2e0, 3e0) T(d)");
+        assertTotalWeightOutOfRange("SELECT value_at_quantile(tdigest_agg(d, 6e199), 0.5e0) FROM (VALUES 1e0, 2e0) T(d)");
+        assertTotalWeightOutOfRange("SELECT value_at_quantile(tdigest_agg(d, 6e199), 0.5e0) FROM (SELECT 1e0 UNION ALL SELECT 2e0) T(d)");
+        assertTotalWeightOutOfRange("SELECT value_at_quantile(merge(t), 0.5e0) FROM (SELECT tdigest_agg(d, 6e199) FROM (VALUES 1e0, 2e0) T(d) GROUP BY d) T(t)");
+    }
+
+    @Test
+    public void testMergeSingleDigestWithTotalWeightOutOfRange()
+    {
+        TDigest digest = new TDigest();
+        digest.add(1, 1e201);
+        assertTotalWeightOutOfRange("SELECT merge(CAST(%s AS tdigest))".formatted(toLiteral(digest)));
+
+        digest.add(2, Double.MAX_VALUE);
+        digest.add(3, Double.MAX_VALUE);
+        assertThat(digest.getCount()).isInfinite();
+        assertTotalWeightOutOfRange("SELECT merge(CAST(%s AS tdigest))".formatted(toLiteral(digest)));
+    }
+
+    private static String toLiteral(TDigest digest)
+    {
+        return "X'%s'".formatted(base16().encode(digest.serialize().getBytes()));
+    }
+
+    private void assertTotalWeightOutOfRange(String query)
+    {
+        assertThat(assertions.query(query))
+                .failure()
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Total weight of values must not exceed 1e200");
+    }
+
+    @Test
+    public void testLargeTotalWeight()
+    {
+        assertThat(assertions.query("SELECT value_at_quantile(tdigest_agg(d * 1e12, 1e196), 0.5e0) BETWEEN 2490e12 AND 2510e12 FROM UNNEST(sequence(1, 5000)) T(d)"))
+                .matches("VALUES true");
+        assertThat(assertions.query("SELECT value_at_quantile(merge(t), 0.5e0) BETWEEN 2490e12 AND 2510e12 FROM (SELECT tdigest_agg(d * 1e12, 1e196) FROM UNNEST(sequence(1, 5000)) T(d) GROUP BY d <= 2500) T(t)"))
+                .matches("VALUES true");
     }
 
     @Test
