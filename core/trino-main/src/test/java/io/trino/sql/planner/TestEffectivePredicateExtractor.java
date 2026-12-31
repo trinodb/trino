@@ -285,6 +285,27 @@ public class TestEffectivePredicateExtractor
     }
 
     @Test
+    public void testTablePropertiesSubsumeFilterBounds()
+    {
+        Symbol key = new Symbol(BIGINT, "a");
+        ColumnHandle column = scanAssignments.get(key);
+        TableScanNode scan = new TableScanNode(
+                newId(),
+                makeTableHandle(TupleDomain.withColumnDomains(ImmutableMap.of(column, Domain.multipleValues(BIGINT, ImmutableList.of(2L, 4L))))),
+                ImmutableList.of(key),
+                ImmutableMap.of(key, column),
+                TupleDomain.all(),
+                Optional.empty(),
+                false,
+                Optional.empty());
+
+        Expression bounds = between(key.toSymbolReference(), bigintLiteral(2), bigintLiteral(4));
+        Expression values = new In(key.toSymbolReference(), ImmutableList.of(bigintLiteral(2), bigintLiteral(4)));
+        assertThat(effectivePredicateExtractor.extract(SESSION, emptySymbolAllocator(), filter(scan, bounds))).isEqualTo(values);
+        assertThat(effectivePredicateExtractor.extract(SESSION, emptySymbolAllocator(), filter(baseTableScan, and(bounds, values)))).isEqualTo(values);
+    }
+
+    @Test
     public void testProject()
     {
         PlanNode node = new ProjectNode(

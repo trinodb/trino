@@ -32,6 +32,7 @@ import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.Row;
+import io.trino.sql.planner.FilterConjuncts.Conjunct;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.DistinctLimitNode;
@@ -75,6 +76,7 @@ import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.ir.IrExpressions.mayFail;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.expressionOrNullSymbols;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
@@ -187,23 +189,29 @@ public class EffectivePredicateExtractor
         @Override
         public Expression visitFilter(FilterNode node, Void context)
         {
-            Expression underlyingPredicate = extract(node.getSource());
-
-            DomainTranslator.ExtractionResult underlying = DomainTranslator.getExtractionResult(plannerContext, session, filterDeterministicConjuncts(underlyingPredicate));
-
-            if (underlying.tupleDomain().isNone()) {
-                // Effective predicate extraction is incorrect in the presence of nulls, which manifests as a NONE domain
-                // In that case, ignore it and combine it into the filter directly
-                // See EffectivePredicateExtractor.Visitor#entryToEquality
-                // TODO: this should be removed once EffectivePredicate extraction is fixed for null handling
-                return combineConjuncts(underlyingPredicate, node.getPredicate());
+            Expression predicate = combineConjuncts(
+                    filterDeterministicConjuncts(extract(node.getSource())),
+                    filterDeterministicConjuncts(node.getPredicate()));
+            FilterConjuncts predicates = new FilterConjuncts(plannerContext, session, predicate);
+            if (predicates.tupleDomain().isNone()) {
+                // Inferred equalities may be incorrect in the presence of nulls (see entryToEquality).
+                return predicate;
             }
 
-            DomainTranslator.ExtractionResult current = DomainTranslator.getExtractionResult(plannerContext, session, filterDeterministicConjuncts(node.getPredicate()));
-            return combineConjuncts(
-                    domainTranslator.toPredicate(getCharVarcharCoercion(session), underlying.tupleDomain().intersect(current.tupleDomain())),
-                    underlying.remainingExpression(),
-                    current.remainingExpression());
+            // Join pushdown ignores expressions that can fail. Expose safe bounds
+            // for those expressions without propagating a disjunction for every range.
+            List<Expression> effective = new ArrayList<>();
+            for (Conjunct conjunct : predicates.nonRedundantConjuncts()) {
+                if (!conjunct.domain().isAll() && mayFail(plannerContext, getCharVarcharCoercion(session), conjunct.expression())) {
+                    TupleDomain<Symbol> bounds = conjunct.domain().simplify(1);
+                    effective.add(domainTranslator.toPredicate(getCharVarcharCoercion(session), bounds));
+                    if (conjunct.exact()) {
+                        continue;
+                    }
+                }
+                effective.add(conjunct.expression());
+            }
+            return combineConjuncts(effective);
         }
 
         @Override

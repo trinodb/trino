@@ -139,6 +139,21 @@ public class TestFilterConjuncts
     }
 
     @Test
+    public void testJoin()
+    {
+        MaterializedResultWithPlan result = runner.executeWithPlan(
+                SESSION,
+                "SELECT count(*) FROM (SELECT ds FROM dates WHERE " + EXCLUDED + ") a JOIN dates b ON a.ds = b.ds");
+        assertThat(result.result().getOnlyValue()).isEqualTo(2L);
+        List<FilterNode> filters = searchFrom(result.queryPlan().orElseThrow().getRoot()).where(FilterNode.class::isInstance).findAll().stream().map(FilterNode.class::cast).toList();
+        assertThat(filters).hasSize(2);
+        List<Expression> expressions = filters.stream().flatMap(filter -> preOrder(filter.getPredicate())).toList();
+        assertThat(expressions).filteredOn(In.class::isInstance).hasSize(1);
+        assertThat(expressions).filteredOn(Cast.class::isInstance).hasSize(1);
+        assertThat(expressions).noneMatch(expression -> expression instanceof Logical logical && logical.operator() == Logical.Operator.OR);
+    }
+
+    @Test
     public void testSingleComparison()
     {
         MaterializedResultWithPlan result = runner.executeWithPlan(SESSION, "SELECT count(*) FROM dates WHERE CAST(ds AS date) <> DATE '2025-01-01'");
