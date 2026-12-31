@@ -107,6 +107,17 @@ public class TestTDigestFunctions
     }
 
     @Test
+    public void testNullQuantileInArray()
+    {
+        for (String quantiles : ImmutableList.of("ARRAY[CAST(NULL AS double)]", "ARRAY[NULL, 0.5e0]", "ARRAY[0.5e0, NULL]")) {
+            assertThat(assertions.query("SELECT values_at_quantiles(tdigest_agg(d), %s) FROM (VALUES 0.1e0, 0.2e0, 0.3e0) T(d)".formatted(quantiles)))
+                    .failure()
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage("Quantile cannot be null");
+        }
+    }
+
+    @Test
     public void testEmptyArrayOfQuantiles()
     {
         assertThat(assertions.query(

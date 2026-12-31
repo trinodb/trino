@@ -163,6 +163,23 @@ public class TestQuantileDigestFunctions
         }
     }
 
+    @Test
+    public void testNullQuantileInArray()
+    {
+        QuantileDigest qdigest = new QuantileDigest(1);
+        addAll(qdigest, 0, 1, 2);
+
+        for (String type : ImmutableList.of("bigint", "double", "real")) {
+            for (String quantiles : ImmutableList.of("ARRAY[CAST(NULL AS double)]", "ARRAY[NULL, 0.5e0]", "ARRAY[0.5e0, NULL]")) {
+                assertTrinoExceptionThrownBy(assertions.expression("values_at_quantiles(CAST(a AS qdigest(%s)), b)".formatted(type))
+                        .binding("a", "X'%s'".formatted(toHexString(qdigest)))
+                        .binding("b", quantiles)::evaluate)
+                        .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                        .hasMessage("Quantile cannot be null");
+            }
+        }
+    }
+
     private static void addAll(QuantileDigest digest, long... values)
     {
         for (long value : values) {
