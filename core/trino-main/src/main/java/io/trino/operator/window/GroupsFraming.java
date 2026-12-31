@@ -21,8 +21,9 @@ import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.math.LongMath.saturatedAdd;
+import static com.google.common.primitives.Ints.saturatedCast;
 import static io.trino.sql.planner.plan.WindowFrameType.GROUPS;
-import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public class GroupsFraming
@@ -286,11 +287,12 @@ public class GroupsFraming
             Function<Integer, Integer> seekPositionWithinGroup,
             EdgeResultProvider edgeResult)
     {
-        long searchedIndex = currentGroupIndex + offset;
-        if (searchedIndex < 0 || searchedIndex > lastPeerGroup) {
+        // Until the last peer group is found, lastPeerGroup is Integer.MAX_VALUE. An index saturated to Integer.MAX_VALUE
+        // does not exceed it, so the search below finds the actual last peer group instead of recording Integer.MAX_VALUE as one.
+        int groupIndex = saturatedCast(saturatedAdd(currentGroupIndex, offset));
+        if (groupIndex < 0 || groupIndex > lastPeerGroup) {
             return edgeResult.get(lastPeerGroup);
         }
-        int groupIndex = toIntExact(searchedIndex);
         while (recentGroupIndex > groupIndex) {
             recentPosition = seekGroupStart.apply(recentPosition);
             recentPosition--;
