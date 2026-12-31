@@ -136,13 +136,14 @@ public class TestExecutionEvidence
     @Test
     public void testDescriptionNamesWhatTasksLeftUnreported()
     {
-        TaskRoute reported = new TaskRoute(TASK, CANCELED, Optional.of(SINGLE_DISTRIBUTION), valuesTask(1).pipelines(), Optional.of(new TaskEnd(0, 0, 0, ABORTED, 3, 1, 0, ImmutableSet.of(new PlanNodeId("0")))), Optional.empty());
+        TaskRoute reported = new TaskRoute(TASK, CANCELED, Optional.of(SINGLE_DISTRIBUTION), valuesTask(1).pipelines(), Optional.of(new TaskEnd(0, 0, 0, ABORTED, 3, 1, 0, ImmutableSet.of(new PlanNodeId("0")), ImmutableList.of())), Optional.empty());
         TaskRoute unreported = new TaskRoute(RETRY, RUNNING, Optional.of(SINGLE_DISTRIBUTION), ImmutableList.of(), Optional.empty(), Optional.empty());
         assertThat(describe(new ExecutionRoute(QUERY, ImmutableList.of(reported, unreported), ImmutableList.of())))
                 .contains(
                         "final memory user=0B revocable=0B peak=0B buffer ABORTED sent 3 rows in 1 pages, 0B buffered, no more splits for [0]",
                         "pipeline 0 drivers=1 queued=0 running=0 completed=1 entries=0",
                         "0:ValuesSource drivers=1 input=0 output=3 rows",
+                        "failures none reported",
                         "unresolved memory, buffer and splits unreported",
                         "no pipeline statistics");
     }
@@ -265,7 +266,7 @@ public class TestExecutionEvidence
                 .containsExactly(JOIN_TASK + ": never planned (CANCELED)");
 
         // An upstream task canceled once every driver completed and its buffer finished passes, but not one canceled with a driver still running
-        TaskEnd finished = new TaskEnd(0, 0, 0, BufferState.FINISHED, 3, 1, 0, ImmutableSet.of(new PlanNodeId("0")));
+        TaskEnd finished = new TaskEnd(0, 0, 0, BufferState.FINISHED, 3, 1, 0, ImmutableSet.of(new PlanNodeId("0")), ImmutableList.of());
         TaskRoute workDone = new TaskRoute(TASK, CANCELED, Optional.of(SINGLE_DISTRIBUTION), valuesTask(1).pipelines(), Optional.of(finished), Optional.empty());
         assertThat(routeViolations(ExecutionRoute.join(QUERY, ImmutableList.of(workDone), spans.subList(0, 2)), ImmutableMap.of())).isEmpty();
         PipelineRoute running = new PipelineRoute(0, 1, 0, 1, 0, valuesTask(1).pipelines().getFirst().operators(), Optional.empty());

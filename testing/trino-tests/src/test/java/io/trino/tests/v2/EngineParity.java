@@ -652,6 +652,9 @@ public final class EngineParity
                                     succinctBytes(end.bufferedBytes()),
                                     end.noMoreSplits().stream().map(PlanNodeId::toString).sorted().toList()))
                             .orElse("memory, buffer and splits unreported")));
+            if (task.state() != FINISHED) {
+                task.end().ifPresent(end -> description.append("    failures %s%n".formatted(end.failures().isEmpty() ? "none reported" : end.failures())));
+            }
             if (task.pipelines().isEmpty()) {
                 description.append("    no pipeline statistics\n");
             }
