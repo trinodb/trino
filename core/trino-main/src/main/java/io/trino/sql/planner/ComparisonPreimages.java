@@ -113,6 +113,13 @@ public final class ComparisonPreimages
         return new Request(session, functionPreimages).hasProjection(expression);
     }
 
+    /// Returns whether the operand reaches a column through at least one projection.
+    /// Individual values may still fail to project.
+    boolean hasProjectionToReference(Session session, FunctionPreimages functionPreimages, Expression operand)
+    {
+        return new Request(session, functionPreimages).hasProjectionToReference(operand);
+    }
+
     private static int occurrences(Expression expression, Expression input)
     {
         if (expression.equals(input)) {
@@ -422,6 +429,22 @@ public final class ComparisonPreimages
         public boolean hasProjection(Expression expression)
         {
             return bind(expression, CONSERVATIVE).isPresent();
+        }
+
+        public boolean hasProjectionToReference(Expression operand)
+        {
+            Expression current = operand;
+            for (int depth = 0; depth < MAX_RANGES; depth++) {
+                Optional<BoundProjection> bound = bind(current, CONSERVATIVE);
+                if (bound.isEmpty()) {
+                    return false;
+                }
+                current = bound.get().input();
+                if (current instanceof Reference) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private Optional<BoundProjection> bind(Expression expression, Exactness exactness)

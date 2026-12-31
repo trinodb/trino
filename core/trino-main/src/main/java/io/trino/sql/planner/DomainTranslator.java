@@ -27,6 +27,7 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.TrinoException;
 import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.function.OperatorType;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.Range;
@@ -335,6 +336,7 @@ public final class DomainTranslator
             return visitExpression(node, complement);
         }
 
+        // If a new equality can yield a domain here, canExtractInPredicate must allow it too.
         private ExtractionResult processComparison(Comparison node, Expression originalExpression, Boolean complement)
         {
             Optional<ExtractionResult> preimage = extractPreimage(originalExpression, complement);
@@ -429,13 +431,8 @@ public final class DomainTranslator
 
                 return visitExpression(originalExpression, complement);
             }
-            if (expression instanceof Call call && isAtTimeZone(call)) {
-                Optional<ExtractionResult> result = createAtTimeZoneComparisonExtractionResult(normalized, complement, originalExpression);
-                if (result.isPresent()) {
-                    return result.get();
-                }
-            }
-            return visitExpression(originalExpression, complement);
+            return createAtTimeZoneComparisonExtractionResult(normalized, complement, originalExpression)
+                    .orElseGet(() -> visitExpression(originalExpression, complement));
         }
 
         /**
@@ -501,19 +498,27 @@ public final class DomainTranslator
                 return Optional.empty();
             }
 
-            Expression base = comparison.expression();
-            while (base instanceof Call call && isAtTimeZone(call)) {
-                base = call.arguments().getFirst();
-            }
-            if (!(base instanceof Reference reference)) {
+            Optional<Reference> reference = atTimeZoneReference(comparison.expression());
+            if (reference.isEmpty()) {
                 return Optional.empty();
             }
-            Symbol symbol = Symbol.from(reference);
+            Symbol symbol = Symbol.from(reference.get());
             // value type is the common comparison type, which at_timezone preserves from its first argument
             return extractOrderableDomain(comparison.comparisonOperator(), value.getType(), value.getValue(), false)
                     .map(domain -> new ExtractionResult(
                             TupleDomain.withColumnDomains(ImmutableMap.of(symbol, domain)),
                             originalExpression));
+        }
+
+        private static Optional<Reference> atTimeZoneReference(Expression expression)
+        {
+            while (expression instanceof Call call && isAtTimeZone(call)) {
+                expression = call.arguments().getFirst();
+                if (expression instanceof Reference reference) {
+                    return Optional.of(reference);
+                }
+            }
+            return Optional.empty();
         }
 
         /**
@@ -1002,37 +1007,66 @@ public final class DomainTranslator
             }
             checkState(!node.valueList().isEmpty(), "InListExpression should never be empty");
 
-            Optional<ExtractionResult> directExtractionResult = processSimpleInPredicate(node, complement);
-            if (directExtractionResult.isPresent()) {
-                return directExtractionResult.get();
+            if (node.value() instanceof Reference reference) {
+                return processSimpleInPredicate(node, reference, complement);
             }
 
-            ImmutableList.Builder<Expression> disjuncts = ImmutableList.builder();
+            if (!canExtractInPredicate(node, complement)) {
+                return visitExpression(node, complement);
+            }
+
+            Type type = node.value().type();
+            ResolvedFunction equal = plannerContext.getMetadata().resolveOperator(getCharVarcharCoercion(session), OperatorType.EQUAL, ImmutableList.of(type, type));
+            ImmutableList.Builder<Expression> disjuncts = ImmutableList.builderWithExpectedSize(node.valueList().size());
             for (Expression expression : node.valueList()) {
-                disjuncts.add(comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), EQUAL, node.value(), expression));
+                disjuncts.add(new Call(equal, ImmutableList.of(node.value(), expression)));
             }
-            ExtractionResult extractionResult = process(or(disjuncts.build()), complement);
-
-            // preserve original IN predicate as remaining predicate
-            if (extractionResult.tupleDomain().isAll()) {
-                Expression originalPredicate = node;
-                if (complement) {
-                    originalPredicate = not(plannerContext.getMetadata(), getCharVarcharCoercion(session), originalPredicate);
-                }
-                return new ExtractionResult(extractionResult.tupleDomain(), originalPredicate);
+            ExtractionResult result = process(or(disjuncts.build()), complement);
+            // Keep the original IN predicate when expansion yields no constraint.
+            if (result.tupleDomain().isAll()) {
+                return visitExpression(node, complement);
             }
-            return extractionResult;
+            return result;
         }
 
-        private Optional<ExtractionResult> processSimpleInPredicate(In node, Boolean complement)
+        private boolean canExtractInPredicate(In node, boolean complement)
         {
-            if (!(node.value() instanceof Reference reference)) {
-                return Optional.empty();
+            Expression value = node.value();
+            if (value instanceof Constant) {
+                // A list item may be the column.
+                return true;
             }
-            Symbol symbol = Symbol.from(reference);
+
+            // With preimages disabled, processComparison handles casts of columns directly.
+            boolean canProject = functionPreimagesEnabled
+                    ? preimages.hasProjectionToReference(session, functionPreimages, value)
+                    : isOptionallyCastReference(value);
+            // A positive comparison can constrain the instant even with a non-constant zone argument.
+            boolean atTimeZoneInstant = !complement && atTimeZoneReference(value).isPresent();
+            if (!canProject && !atTimeZoneInstant) {
+                return false;
+            }
+
+            // An unextractable equality makes the whole union unconstrained.
+            // For NOT IN, the constant items can still constrain the column.
+            if (complement) {
+                return node.valueList().stream().anyMatch(Constant.class::isInstance);
+            }
+            return node.valueList().stream().allMatch(Constant.class::isInstance);
+        }
+
+        private ExtractionResult processSimpleInPredicate(In node, Reference reference, boolean complement)
+        {
             Type type = reference.type();
             if (isStructural(type) && complement) {
-                return Optional.empty();
+                // Structural inequalities cannot be represented by a domain. A null
+                // list item still prevents the predicate from ever being true.
+                for (Expression item : node.valueList()) {
+                    if (item instanceof Constant constant && constant.value() == null) {
+                        return new ExtractionResult(TupleDomain.none(), TRUE);
+                    }
+                }
+                return visitExpression(node, complement);
             }
             Predicate<Object> isEqualToItself = isStructural(type) ? equalToItself(plannerContext.getTypeOperators(), type) : _ -> true;
             List<Object> inValues = new ArrayList<>(node.valueList().size());
@@ -1044,7 +1078,7 @@ public final class DomainTranslator
                         if (complement) {
                             // NOT IN is equivalent to NOT(s eq v1) AND NOT(s eq v2). When any right value is NULL, the comparison result is NULL, so AND's result can be at most
                             // NULL (effectively false in predicate context)
-                            return Optional.of(new ExtractionResult(TupleDomain.none(), TRUE));
+                            return new ExtractionResult(TupleDomain.none(), TRUE);
                         }
                         // in case of IN, NULL on the right results with NULL comparison result (effectively false in predicate context), so can be ignored, as the
                         // comparison results are OR-ed
@@ -1070,7 +1104,7 @@ public final class DomainTranslator
                 else {
                     if (!complement) {
                         // in case of IN, expression on the right side prevents determining the domain: any lhs value can be eligible
-                        return Optional.of(new ExtractionResult(TupleDomain.all(), node));
+                        return new ExtractionResult(TupleDomain.all(), node);
                     }
                     // in case of NOT IN, expression on the right side still allows determining values that are *not* part of the final domain
                     excludedExpressions.add(expression);
@@ -1081,7 +1115,7 @@ public final class DomainTranslator
             if (complement) {
                 valueSet = valueSet.complement();
             }
-            TupleDomain<Symbol> tupleDomain = TupleDomain.withColumnDomains(ImmutableMap.of(symbol, Domain.create(valueSet, false)));
+            TupleDomain<Symbol> tupleDomain = TupleDomain.withColumnDomains(ImmutableMap.of(Symbol.from(reference), Domain.create(valueSet, false)));
 
             Expression remainingExpression;
             if (excludedExpressions.isEmpty()) {
@@ -1094,7 +1128,7 @@ public final class DomainTranslator
                 remainingExpression = not(plannerContext.getMetadata(), getCharVarcharCoercion(session), new In(node.value(), excludedExpressions));
             }
 
-            return Optional.of(new ExtractionResult(tupleDomain, remainingExpression));
+            return new ExtractionResult(tupleDomain, remainingExpression);
         }
 
         private Optional<ExtractionResult> tryVisitLikeFunction(Call node, Boolean complement)

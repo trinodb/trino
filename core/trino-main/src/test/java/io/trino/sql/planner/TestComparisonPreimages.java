@@ -148,6 +148,18 @@ public class TestComparisonPreimages
     }
 
     @Test
+    void testProjectionToReference()
+    {
+        Reference value = new Reference(VarcharType.VARCHAR, "value");
+        assertThat(preimages.hasProjectionToReference(SESSION, functionPreimages, value)).isFalse();
+        assertThat(preimages.hasProjectionToReference(SESSION, functionPreimages, year(new Cast(value, DATE)))).isTrue();
+
+        Cast cast = new Cast(call("lower", value), VarcharType.createVarcharType(10));
+        assertThat(preimages.hasProjection(SESSION, functionPreimages, cast)).isTrue();
+        assertThat(preimages.hasProjectionToReference(SESSION, functionPreimages, cast)).isFalse();
+    }
+
+    @Test
     void testYearComparisons()
     {
         for (ComparisonOperator operator : ComparisonOperator.values()) {
