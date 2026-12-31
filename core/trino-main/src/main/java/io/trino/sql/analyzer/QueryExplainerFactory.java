@@ -16,6 +16,8 @@ package io.trino.sql.analyzer;
 import com.google.inject.Inject;
 import io.trino.cost.CostCalculator;
 import io.trino.cost.StatsCalculator;
+import io.trino.execution.EnforcedFilterColumnsChecker;
+import io.trino.execution.EnforcedFilterColumnsConfig;
 import io.trino.spi.NodeVersion;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.PlanFragmenter;
@@ -31,6 +33,7 @@ public class QueryExplainerFactory
     private final StatsCalculator statsCalculator;
     private final CostCalculator costCalculator;
     private final NodeVersion version;
+    private final EnforcedFilterColumnsChecker enforcedFilterColumnsChecker;
 
     @Inject
     public QueryExplainerFactory(
@@ -39,7 +42,8 @@ public class QueryExplainerFactory
             PlannerContext plannerContext,
             StatsCalculator statsCalculator,
             CostCalculator costCalculator,
-            NodeVersion version)
+            NodeVersion version,
+            EnforcedFilterColumnsConfig enforcedFilterColumnsConfig)
     {
         this.planOptimizersFactory = requireNonNull(planOptimizersFactory, "planOptimizersFactory is null");
         this.planFragmenter = requireNonNull(planFragmenter, "planFragmenter is null");
@@ -47,6 +51,7 @@ public class QueryExplainerFactory
         this.statsCalculator = requireNonNull(statsCalculator, "statsCalculator is null");
         this.costCalculator = requireNonNull(costCalculator, "costCalculator is null");
         this.version = requireNonNull(version, "version is null");
+        this.enforcedFilterColumnsChecker = new EnforcedFilterColumnsChecker(requireNonNull(enforcedFilterColumnsConfig, "enforcedFilterColumnsConfig is null"));
     }
 
     public QueryExplainer createQueryExplainer(AnalyzerFactory analyzerFactory)
@@ -58,6 +63,7 @@ public class QueryExplainerFactory
                 analyzerFactory,
                 statsCalculator,
                 costCalculator,
-                version);
+                version,
+                enforcedFilterColumnsChecker);
     }
 }
