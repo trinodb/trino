@@ -1510,6 +1510,9 @@ public class WindowOperator
             }
             operatorContext.setLatestMetrics(new Metrics(metrics.buildOrThrow()));
         }
+        for (MappedWindowFunction windowFunction : windowFunctions) {
+            windowFunction.releaseMemory();
+        }
         spillableTransformation.ifPresent(SpillableTransformation::close);
     }
 

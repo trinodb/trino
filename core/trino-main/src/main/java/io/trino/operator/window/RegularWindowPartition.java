@@ -22,7 +22,6 @@ import io.trino.operator.PositionSearcher.PositionComparator;
 import io.trino.operator.WindowOperator.FrameBoundKey;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.BlockBuilder;
-import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowIndex;
 import io.trino.sql.planner.plan.FrameExclusion;
 import jakarta.annotation.Nullable;
@@ -89,8 +88,8 @@ public final class RegularWindowPartition
 
         // reset functions for new partition
         WindowIndex windowIndex = new PagesWindowIndex(pagesIndex, partitionStart, partitionEnd);
-        for (WindowFunction windowFunction : windowFunctions) {
-            windowFunction.reset(windowIndex);
+        for (MappedWindowFunction windowFunction : windowFunctions) {
+            windowFunction.reset(windowIndex, memoryContext);
         }
 
         currentPosition = partitionStart;
@@ -165,8 +164,13 @@ public final class RegularWindowPartition
             }
             currentPosition = endPosition;
         }
-        if (currentPosition == partitionEnd && peerGroupIndex != null) {
-            peerGroupIndex.close();
+        if (currentPosition == partitionEnd) {
+            if (peerGroupIndex != null) {
+                peerGroupIndex.close();
+            }
+            for (MappedWindowFunction windowFunction : windowFunctions) {
+                windowFunction.releaseMemory();
+            }
         }
     }
 

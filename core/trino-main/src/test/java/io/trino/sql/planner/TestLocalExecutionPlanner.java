@@ -26,17 +26,23 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.Driver;
 import io.trino.operator.DriverFactory;
+import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.HashAggregationOperator;
+import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OperatorStats;
+import io.trino.operator.PagesIndex;
 import io.trino.operator.RetryPolicy;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskContext;
+import io.trino.operator.WindowFunctionDefinition;
 import io.trino.operator.output.TestPagePartitioner.TestOutputBuffer;
+import io.trino.operator.window.FrameInfo;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.Signature;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.type.TypeOperators;
 import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
@@ -58,6 +64,7 @@ import io.trino.testing.NullOutputOperator.NullOutputFactory;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
+import io.trino.type.BlockTypeOperators;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -72,6 +79,7 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Predicate;
 
 import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.trino.SessionTestUtils.TEST_SESSION;
@@ -88,6 +96,8 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.planner.LocalExecutionPlanner.createWindowFunctionDefinition;
+import static io.trino.sql.planner.LocalExecutionPlanner.shouldUseAnyValueWindowFunction;
 import static io.trino.sql.planner.LocalExecutionPlanner.shouldUseMinMaxWindowFunction;
 import static io.trino.sql.planner.SchedulingOrderVisitor.scheduleOrder;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
@@ -163,18 +173,80 @@ public class TestLocalExecutionPlanner
         assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, frameToPartitionEnd(UNBOUNDED_PRECEDING, NO_OTHERS)))).isFalse();
         assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, frameToPartitionEnd(UNBOUNDED_PRECEDING, FrameExclusion.CURRENT_ROW)))).isTrue();
 
+        assertPlainBuiltinWindowGuards(LocalExecutionPlanner::shouldUseMinMaxWindowFunction, min, "min", sliding);
+    }
+
+    @Test
+    public void testShouldUseAnyValueWindowFunction()
+    {
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution();
+        ResolvedFunction anyValue = functionResolution.resolveFunction("any_value", fromTypes(BIGINT));
+        ResolvedFunction arbitrary = functionResolution.resolveFunction("arbitrary", fromTypes(BIGINT));
+        Frame sliding = frameToPartitionEnd(CURRENT_ROW, NO_OTHERS);
+
+        assertThat(shouldUseAnyValueWindowFunction(windowFunction(anyValue, sliding))).isTrue();
+        assertThat(shouldUseAnyValueWindowFunction(windowFunction(arbitrary, sliding))).isTrue();
+        // when the frame start does not move and no rows are excluded, AggregateWindowFunction repeats shared-frame results faster
+        assertThat(shouldUseAnyValueWindowFunction(windowFunction(anyValue, frameToPartitionEnd(UNBOUNDED_PRECEDING, NO_OTHERS)))).isFalse();
+        assertThat(shouldUseAnyValueWindowFunction(windowFunction(anyValue, frameToPartitionEnd(UNBOUNDED_PRECEDING, FrameExclusion.CURRENT_ROW)))).isTrue();
+
+        assertPlainBuiltinWindowGuards(LocalExecutionPlanner::shouldUseAnyValueWindowFunction, anyValue, "any_value", sliding);
+
+        // Verify createWindowFunctionDefinition actually binds eligible any_value calls to FirstValueFunction
+        Symbol valueSymbol = new Symbol(BIGINT, "value");
+        WindowNode.Function plannedCall = new WindowNode.Function(
+                anyValue,
+                ImmutableList.of(valueSymbol.toSymbolReference()),
+                Optional.empty(),
+                sliding,
+                false,
+                false);
+        FrameInfo slidingFrameInfo = new FrameInfo(
+                ROWS,
+                CURRENT_ROW,
+                Optional.empty(),
+                Optional.empty(),
+                UNBOUNDED_FOLLOWING,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                NO_OTHERS);
+        TypeOperators typeOperators = new TypeOperators();
+        WindowFunctionDefinition definition = createWindowFunctionDefinition(
+                plannedCall,
+                Optional.of(slidingFrameInfo),
+                ImmutableMap.of(valueSymbol, 0),
+                ImmutableList.of(BIGINT),
+                functionResolution.getPlannerContext(),
+                TEST_SESSION,
+                new BlockTypeOperators(typeOperators),
+                new FlatHashStrategyCompiler(typeOperators, new NullSafeHashCompiler(typeOperators)),
+                new PagesIndex.TestingFactory(false),
+                _ -> {
+                    throw new AssertionError("Expected FirstValueFunction instead of AggregationWindowFunctionSupplier");
+                });
+        assertThat(definition.createWindowFunction()).isNotNull();
+    }
+
+    private static void assertPlainBuiltinWindowGuards(
+            Predicate<WindowNode.Function> predicate,
+            ResolvedFunction function,
+            String functionName,
+            Frame frame)
+    {
         Symbol symbol = new Symbol(BIGINT, "symbol");
         OrderingScheme orderingScheme = new OrderingScheme(ImmutableList.of(symbol), ImmutableMap.of(symbol, ASC_NULLS_LAST));
-        assertThat(shouldUseMinMaxWindowFunction(new WindowNode.Function(min, ImmutableList.of(), Optional.empty(), sliding, false, true))).isFalse();
-        assertThat(shouldUseMinMaxWindowFunction(new WindowNode.Function(min, ImmutableList.of(), Optional.of(orderingScheme), sliding, false, false))).isFalse();
+        assertThat(predicate.test(new WindowNode.Function(function, ImmutableList.of(), Optional.empty(), frame, false, true))).isFalse();
+        assertThat(predicate.test(new WindowNode.Function(function, ImmutableList.of(), Optional.of(orderingScheme), frame, false, false))).isFalse();
 
         // plugins can add overloads to the system catalog, and a function in another catalog can have the same id
-        FunctionId overloadId = FunctionId.toFunctionId("min", Signature.builder()
+        FunctionId overloadId = FunctionId.toFunctionId(functionName, Signature.builder()
                 .returnType(BIGINT)
                 .argumentType(BIGINT)
                 .build());
-        assertThat(shouldUseMinMaxWindowFunction(windowFunction(withIdentity(min, min.catalogHandle(), overloadId), sliding))).isFalse();
-        assertThat(shouldUseMinMaxWindowFunction(windowFunction(withIdentity(min, TEST_CATALOG_HANDLE, min.functionId()), sliding))).isFalse();
+        assertThat(predicate.test(windowFunction(withIdentity(function, function.catalogHandle(), overloadId), frame))).isFalse();
+        assertThat(predicate.test(windowFunction(withIdentity(function, TEST_CATALOG_HANDLE, function.functionId()), frame))).isFalse();
     }
 
     private static Frame frameToPartitionEnd(FrameBoundType startType, FrameExclusion exclusion)

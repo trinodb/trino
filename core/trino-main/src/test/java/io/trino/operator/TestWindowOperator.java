@@ -76,6 +76,7 @@ import java.util.stream.IntStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.airlift.units.DataSize.succinctBytes;
@@ -101,10 +102,13 @@ import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.PRECEDING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.WindowFrameType.RANGE;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
 import static io.trino.type.IpAddressType.IPADDRESS;
@@ -1377,6 +1381,101 @@ public class TestWindowOperator
         MaterializedResult expected = expectedBuilder.build();
         assertThat(toMaterializedResult(expected.getTypes(), output).getMaterializedRows()).isEqualTo(expected.getMaterializedRows());
         assertNoMemoryReserved(operator);
+    }
+
+    @Test
+    public void testFirstValueJumpTableMemoryAccountingAndEarlyClose()
+            throws Exception
+    {
+        int rows = 8_192;
+        long expectedJumpTableBytes = sizeOfIntArray(rows);
+        List<String> values = new ArrayList<>(nCopies(rows, null));
+        values.set(0, "x".repeat(512));
+        int[] monotonicOffsets = new int[rows];
+        int[] backwardOffsets = new int[rows];
+        monotonicOffsets[1] = 1;
+        for (int row = 2; row < rows; row++) {
+            monotonicOffsets[row] = row;
+            backwardOffsets[row] = row;
+        }
+        // Columns: [sortKey, nullableValue, dynamicOffset]
+        // monotonicInput keeps frameStart=0 on every row, whereas backwardInput jumps frameStart 0 -> 1 -> 0.
+        List<Page> backwardInput = ImmutableList.of(new Page(
+                createLongSequenceBlock(0, rows),
+                createStringsBlock(values),
+                createLongsBlock(backwardOffsets)));
+        List<Page> monotonicInput = ImmutableList.of(new Page(
+                createLongSequenceBlock(0, rows),
+                createStringsBlock(values),
+                createLongsBlock(monotonicOffsets)));
+
+        FrameInfo dynamicPrecedingFrame = new FrameInfo(
+                ROWS,
+                PRECEDING,
+                Optional.of(2),
+                Optional.empty(),
+                CURRENT_ROW,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(0),
+                Optional.of(SortOrder.ASC_NULLS_LAST),
+                NO_OTHERS);
+        List<WindowFunctionDefinition> firstValueIgnoreNulls = ImmutableList.of(
+                window(new ReflectionWindowFunctionSupplier(1, FirstValueFunction.class), VARCHAR, dynamicPrecedingFrame, true, ImmutableList.of(), 1));
+
+        WindowOperatorFactory factory = createFactoryUnbounded(
+                ImmutableList.of(BIGINT, VARCHAR, BIGINT),
+                ImmutableList.of(0),
+                firstValueIgnoreNulls,
+                ImmutableList.of(),
+                ImmutableList.of(),
+                ImmutableList.of(0),
+                ImmutableList.of(SortOrder.ASC_NULLS_LAST),
+                0,
+                new DummySpillerFactory(),
+                false,
+                false);
+
+        long monotonicMidPartitionBytes;
+        DriverContext monotonicDriver = createDriverContext();
+        try (Operator monotonicOperator = factory.createOperator(monotonicDriver)) {
+            monotonicOperator.addInput(monotonicInput.getFirst());
+            monotonicOperator.finish();
+            Page firstPage = monotonicOperator.getOutput();
+            assertThat(firstPage).isNotNull();
+            assertThat(firstPage.getPositionCount()).isLessThan(rows);
+            monotonicMidPartitionBytes = monotonicOperator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes();
+        }
+        monotonicDriver.finished();
+
+        // Mid-partition user memory includes sizeOfIntArray(rows), and early close() releases the jump table reservation
+        DriverContext earlyCloseDriver = createDriverContext();
+        Operator earlyCloseOperator = factory.createOperator(earlyCloseDriver);
+        earlyCloseOperator.addInput(backwardInput.getFirst());
+        earlyCloseOperator.finish();
+        Page firstBackwardPage = earlyCloseOperator.getOutput();
+        assertThat(firstBackwardPage).isNotNull();
+        assertThat(firstBackwardPage.getPositionCount()).isLessThan(rows);
+        assertThat(VARCHAR.getSlice(firstBackwardPage.getBlock(1), 0).toStringUtf8()).isEqualTo("x".repeat(512));
+        assertThat(firstBackwardPage.getBlock(1).isNull(1)).isTrue();
+        assertThat(VARCHAR.getSlice(firstBackwardPage.getBlock(1), 2).toStringUtf8()).isEqualTo("x".repeat(512));
+
+        long backwardMidPartitionBytes = earlyCloseOperator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes();
+        assertThat(backwardMidPartitionBytes - monotonicMidPartitionBytes).isEqualTo(expectedJumpTableBytes);
+        earlyCloseOperator.close();
+        long afterEarlyCloseBytes = earlyCloseOperator.getOperatorContext().getOperatorStats().getUserMemoryReservation().toBytes();
+        assertThat(afterEarlyCloseBytes).isEqualTo(monotonicMidPartitionBytes);
+        earlyCloseOperator.getOperatorContext().destroy();
+        earlyCloseDriver.finished();
+
+        // Only the backward jump needs enough query memory for the jump table
+        DriverContext tightMonotonicDriver = createDriverContextWithQueryMaxMemory(DataSize.ofBytes(monotonicMidPartitionBytes + expectedJumpTableBytes - 1));
+        List<Page> monotonicPages = toPages(factory.duplicate(), tightMonotonicDriver, monotonicInput);
+        assertThat(monotonicPages.stream().mapToInt(Page::getPositionCount).sum()).isEqualTo(rows);
+
+        DriverContext tightBackwardDriver = createDriverContextWithQueryMaxMemory(DataSize.ofBytes(monotonicMidPartitionBytes + expectedJumpTableBytes - 1));
+        assertThatThrownBy(() -> toPages(factory.duplicate(), tightBackwardDriver, backwardInput))
+                .isInstanceOf(ExceededMemoryLimitException.class);
     }
 
     /**

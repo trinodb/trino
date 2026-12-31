@@ -32,8 +32,10 @@ import io.trino.operator.TaskContext;
 import io.trino.operator.WindowFunctionDefinition;
 import io.trino.operator.exchange.LocalExchange;
 import io.trino.operator.window.AggregationWindowFunctionSupplier;
+import io.trino.operator.window.FirstValueFunction;
 import io.trino.operator.window.FrameInfo;
 import io.trino.operator.window.PartitionerSupplier;
+import io.trino.operator.window.ReflectionWindowFunctionSupplier;
 import io.trino.operator.window.WindowPartition;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.Page;
@@ -65,6 +67,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -80,6 +83,7 @@ import java.util.stream.IntStream;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.MoreFiles.listFiles;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
+import static io.airlift.slice.SizeOf.sizeOfIntArray;
 import static io.airlift.slice.Slices.allocate;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
@@ -672,6 +676,169 @@ final class TestV2WindowOperator
                     harness.assertReservation(resultBytes);
                 }))
                 .run(scenarioOutcome);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Outcome.class, names = {"CANCEL_RESULT", "RESUME"})
+    void testFirstValueJumpTableMemoryPressure(Outcome outcome)
+            throws Exception
+    {
+        int pageRows = 512;
+        int pageCount = 16;
+        int positions = pageRows * pageCount;
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT, BIGINT);
+        ImmutableList.Builder<Page> inputPages = ImmutableList.builder();
+        PagesIndex reference = INDEX_FACTORY.newPagesIndex(types, 10_000);
+        for (int pageIndex = 0; pageIndex < pageCount; pageIndex++) {
+            int baseRow = pageIndex * pageRows;
+            Long[] nullableValues = new Long[pageRows];
+            if (pageIndex == 0) {
+                nullableValues[0] = 77L;
+            }
+            int[] backwardOffsets = new int[pageRows];
+            for (int i = 0; i < pageRows; i++) {
+                int row = baseRow + i;
+                backwardOffsets[i] = row >= 2 ? row : 0;
+            }
+            Page page = new Page(
+                    createLongSequenceBlock(baseRow, baseRow + pageRows).copyRegion(0, pageRows),
+                    createLongsBlock(Arrays.asList(nullableValues)).copyRegion(0, pageRows),
+                    createLongsBlock(backwardOffsets).copyRegion(0, pageRows));
+            inputPages.add(page);
+            reference.addPage(page);
+        }
+        List<Page> input = inputPages.build();
+        long indexBytes = reference.getEstimatedSize().toBytes();
+        reference.clear();
+        long jumpTableBytes = sizeOfIntArray(positions);
+        // Ensure indexing completes without blocking so pressure triggers specifically on jump table allocation.
+        assertThat(jumpTableBytes).isGreaterThan(input.getLast().getRetainedSizeInBytes());
+
+        FrameInfo dynamicPrecedingFrame = new FrameInfo(
+                ROWS,
+                PRECEDING,
+                Optional.of(2),
+                Optional.empty(),
+                CURRENT_ROW,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(0),
+                Optional.of(ASC_NULLS_LAST),
+                NO_OTHERS);
+        WindowFunctionDefinition firstValue = window(
+                new ReflectionWindowFunctionSupplier(1, FirstValueFunction.class),
+                BIGINT,
+                dynamicPrecedingFrame,
+                true,
+                ImmutableList.of(),
+                1);
+        OperatorFactory window = WindowOperator.createOperatorFactory(
+                1,
+                ID,
+                types,
+                ImmutableList.of(),
+                ImmutableList.of(),
+                ImmutableList.of(0),
+                ImmutableList.of(ASC_NULLS_LAST),
+                1,
+                ImmutableList.of(firstValue),
+                INDEX_FACTORY,
+                Optional.empty());
+
+        long blockedBytes = indexBytes + jumpTableBytes;
+        LifetimeScenario.Outcome scenarioOutcome = outcome == Outcome.CANCEL_RESULT
+                ? LifetimeScenario.Outcome.CANCEL_MEMORY
+                : LifetimeScenario.Outcome.FINISH;
+        LifetimeScenario.of(harness, window)
+                .input(input)
+                .pressure(blockedBytes)
+                .at(MEMORY, blocked -> {
+                    assertThat(blocked.sink().pending()).isNull();
+                    assertThat(blocked.driver().operatorBytes(0)).isZero();
+                    assertThat(blocked.driver().operatorBytes(1)).isEqualTo(blockedBytes);
+                    assertThat(blocked.driver().driver().getV2Accounting().memoryLease().peakSlotBytes("FirstValueFunction")).isEqualTo(jumpTableBytes);
+                    assertThat(harness.memoryPool().getFreeBytes()).isZero();
+                })
+                .at(OUTPUT, blocked -> harness.runPeer(() -> {
+                    Page page = blocked.sink().pending();
+                    assertThat(page.getPositionCount()).isEqualTo(positions);
+                    assertThat(BIGINT.getLong(page.getBlock(3), 0)).isEqualTo(77L);
+                    assertThat(page.getBlock(3).isNull(1)).isTrue();
+                    assertThat(BIGINT.getLong(page.getBlock(3), 2)).isEqualTo(77L);
+                    assertThat(BIGINT.getLong(page.getBlock(3), positions - 1)).isEqualTo(77L);
+                }))
+                .run(scenarioOutcome);
+    }
+
+    @Test
+    void testFirstValueJumpTableEarlyStopReleasesMemory()
+            throws Exception
+    {
+        int positions = 8_192;
+        List<Type> types = ImmutableList.of(BIGINT, VARCHAR, BIGINT, BIGINT);
+        List<String> nullableStrings = new ArrayList<>(Collections.nCopies(positions, null));
+        nullableStrings.set(0, "x".repeat(512));
+        int[] backwardOffsets = new int[positions];
+        for (int row = 2; row < positions; row++) {
+            backwardOffsets[row] = row;
+        }
+        // A second group flushes the first during emit, before the driver closes the operator.
+        int[] groups = new int[positions];
+        groups[positions - 1] = 1;
+        Page input = new Page(
+                createLongSequenceBlock(0, positions),
+                createStringsBlock(nullableStrings),
+                createLongsBlock(backwardOffsets),
+                createLongsBlock(groups));
+
+        FrameInfo dynamicPrecedingFrame = new FrameInfo(
+                ROWS,
+                PRECEDING,
+                Optional.of(2),
+                Optional.empty(),
+                CURRENT_ROW,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.of(0),
+                Optional.of(ASC_NULLS_LAST),
+                NO_OTHERS);
+        WindowFunctionDefinition firstValue = window(
+                new ReflectionWindowFunctionSupplier(1, FirstValueFunction.class),
+                VARCHAR,
+                dynamicPrecedingFrame,
+                true,
+                ImmutableList.of(),
+                1);
+        OperatorFactory window = WindowOperator.createOperatorFactory(
+                1,
+                ID,
+                types,
+                ImmutableList.of(3),
+                ImmutableList.of(3),
+                ImmutableList.of(0),
+                ImmutableList.of(ASC_NULLS_LAST),
+                1,
+                ImmutableList.of(firstValue),
+                INDEX_FACTORY,
+                Optional.empty());
+
+        List<Page> emitted = new ArrayList<>();
+        harness.submit(
+                source(context -> output -> {
+                    assertThat(output.emitFinal(fromPage(input))).isFalse();
+                    var accounting = context.driverContext().getV2Accounting();
+                    assertThat(accounting.operators().get(1).operatorMemory().usedBytesOpaque()).isZero();
+                }),
+                ImmutableList.of(window),
+                sink(2, context -> batch -> {
+                    assertThat(context.driverContext().getV2Accounting().memoryLease().peakSlotBytes("FirstValueFunction")).isEqualTo(sizeOfIntArray(positions - 1));
+                    emitted.add(requireNonNull(batch.stablePage()));
+                    return false;
+                })).awaitSuccess();
+        assertThat(emitted).hasSize(1);
+        assertThat(emitted.getFirst().getPositionCount()).isLessThan(positions);
+        assertThat(harness.task().getMemoryReservation().toBytes()).isZero();
+        assertThat(harness.memoryPool().getReservedBytes()).isZero();
     }
 
     @Test

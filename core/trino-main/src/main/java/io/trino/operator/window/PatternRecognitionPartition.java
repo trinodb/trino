@@ -145,8 +145,8 @@ public final class PatternRecognitionPartition
         // View of the underlying PagesIndex used by window functions. It does not contain feedable channels.
         WindowIndex sourceWindowIndex = new PagesWindowIndex(pagesIndex, partitionStart, partitionEnd);
         // reset functions for new partition
-        for (WindowFunction windowFunction : windowFunctions) {
-            windowFunction.reset(sourceWindowIndex);
+        for (MappedWindowFunction windowFunction : windowFunctions) {
+            windowFunction.reset(sourceWindowIndex, memoryContext);
         }
 
         currentPosition = partitionStart;
@@ -232,6 +232,11 @@ public final class PatternRecognitionPartition
         }
 
         currentPosition++;
+        if (!hasNext()) {
+            for (MappedWindowFunction windowFunction : windowFunctions) {
+                windowFunction.releaseMemory();
+            }
+        }
     }
 
     private boolean isSkipped(int position)

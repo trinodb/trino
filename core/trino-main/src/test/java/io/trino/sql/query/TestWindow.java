@@ -951,4 +951,92 @@ public class TestWindow
                             (3, BIGINT '9223372036854775806')
                         """);
     }
+
+    @Test
+    public void testAnyValueInSlidingAndExcludedFrames()
+    {
+        // Keep at most one non-null value in each frame so the assertion does not depend on tie-breaking order
+        assertThat(assertions.query(
+                """
+                SELECT
+                    k,
+                    any_value(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+                    arbitrary(v) OVER (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+                FROM (VALUES
+                    (1, CAST(NULL AS VARCHAR)),
+                    (2, 'b'),
+                    (3, NULL),
+                    (4, NULL),
+                    (5, 'c')) t(k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, CAST('b' AS VARCHAR), CAST('b' AS VARCHAR)),
+                            (2, 'b', NULL),
+                            (3, 'b', 'b'),
+                            (4, 'c', 'c'),
+                            (5, 'c', NULL)
+                        """);
+
+        // Shared partition frame and dynamic backward-expanding frame offset
+        assertThat(assertions.query(
+                """
+                SELECT
+                    k,
+                    any_value(v) OVER (PARTITION BY p),
+                    any_value(v) OVER (PARTITION BY p ORDER BY k ROWS BETWEEN d PRECEDING AND CURRENT ROW)
+                FROM (VALUES
+                    (1, 1, CAST(NULL AS VARCHAR), 0),
+                    (1, 2, 'x', 0),
+                    (1, 3, NULL, 0),
+                    (1, 4, NULL, 2)) t(p, k, v, d)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, CAST('x' AS VARCHAR), CAST(NULL AS VARCHAR)),
+                            (2, 'x', 'x'),
+                            (3, 'x', NULL),
+                            (4, 'x', 'x')
+                        """);
+
+        // Backward-moving frame start over NULLs exercises the FirstValueFunction jump table;
+        // for k = 7 both 'c' and 'g' are valid any_value results, so check nullness and membership rather than tie-breaking.
+        assertThat(assertions.query(
+                """
+                SELECT
+                    k,
+                    first_value(v) IGNORE NULLS OVER w,
+                    count(v) OVER w,
+                    any_value(v) OVER w IS NULL,
+                    CASE
+                        WHEN count(v) OVER w = 0 THEN any_value(v) OVER w IS NULL
+                        WHEN count(v) OVER w = 1 THEN any_value(v) OVER w = first_value(v) IGNORE NULLS OVER w
+                        ELSE any_value(v) OVER w IN ('c', 'g')
+                    END
+                FROM (VALUES
+                    (1, CAST(NULL AS varchar), 0, 1),
+                    (2, NULL, 1, 0),
+                    (3, 'c', 0, 0),
+                    (4, NULL, 3, 0),
+                    (5, NULL, 0, 0),
+                    (6, NULL, 1, 0),
+                    (7, 'g', 6, 0),
+                    (8, NULL, 2, 0)) t(k, v, d, f)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN d PRECEDING AND f FOLLOWING)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, CAST(NULL AS varchar), BIGINT '0', true, true),
+                            (2, NULL, BIGINT '0', true, true),
+                            (3, 'c', BIGINT '1', false, true),
+                            (4, 'c', BIGINT '1', false, true),
+                            (5, NULL, BIGINT '0', true, true),
+                            (6, NULL, BIGINT '0', true, true),
+                            (7, 'c', BIGINT '2', false, true),
+                            (8, 'g', BIGINT '1', false, true)
+                        """);
+    }
 }
