@@ -37,6 +37,7 @@ import java.util.Arrays;
 import java.util.Optional;
 
 import static com.google.common.io.BaseEncoding.base16;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.SqlPath.buildPath;
@@ -228,6 +229,92 @@ public class TestDataSketches
                 """.formatted(unionNominalEntries, DEFAULT_UPDATE_SEED, sketchA, sketchB));
 
         assertThat(estimate).isEqualTo(unionNominalEntries);
+    }
+
+    @Test
+    public void testUnionWithNominalEntriesOutOfRange()
+    {
+        for (int nominalEntries : new int[] {Integer.MIN_VALUE, -1, 0, 1, 8, (1 << 26) + 1, Integer.MAX_VALUE}) {
+            assertUnionArgumentsRejected(nominalEntries, DEFAULT_UPDATE_SEED, "Nominal Entries must be >= 16 and <= 67108864: " + nominalEntries);
+        }
+    }
+
+    @Test
+    public void testUnionWithNominalEntriesAtLimits()
+    {
+        String sketch = toHexSketch(new int[] {1, 2, 3});
+
+        for (int nominalEntries : new int[] {9, 16, 1 << 26}) {
+            assertThat(computeScalar("SELECT theta_sketch_cardinality(theta_sketch_union(X'%s', %s, BIGINT '%s'))".formatted(sketch, nominalEntries, DEFAULT_UPDATE_SEED)))
+                    .isEqualTo(3d);
+        }
+    }
+
+    @Test
+    public void testUnionWithInvalidSeed()
+    {
+        assertUnionArgumentsRejected(DEFAULT_ENTRIES, -54949, "The given seed: -54949 produced a seedHash of zero. You must choose a different seed.");
+    }
+
+    @Test
+    public void testUnionWithZeroSeed()
+    {
+        String first = base16().encode(toSketchSlice(new int[] {1, 2, 3}, 0, DEFAULT_ENTRIES).getBytes());
+        String second = base16().encode(toSketchSlice(new int[] {3, 4}, 0, DEFAULT_ENTRIES).getBytes());
+
+        assertThat(computeScalar("SELECT theta_sketch_cardinality(theta_sketch_union(sketch, %s, BIGINT '0'), 0) FROM (VALUES X'%s', X'%s') t(sketch)".formatted(DEFAULT_ENTRIES, first, second)))
+                .isEqualTo(4d);
+        assertThat(query(
+                """
+                SELECT category, theta_sketch_cardinality(theta_sketch_union(sketch, %1$s, BIGINT '0'), 0)
+                FROM (VALUES ('a', X'%2$s'), ('a', X'%3$s'), ('b', X'%3$s')) t(category, sketch)
+                GROUP BY category
+                """.formatted(DEFAULT_ENTRIES, first, second)))
+                .matches("VALUES ('a', 4e0), ('b', 2e0)");
+    }
+
+    @Test
+    public void testUnionWithInvalidArgumentsInOneOfRows()
+    {
+        String sketch = toHexSketch(new int[] {1, 2, 3});
+        String validRow = "(X'%s', %s, BIGINT '%s')".formatted(sketch, DEFAULT_ENTRIES, DEFAULT_UPDATE_SEED);
+        String invalidEntriesRow = "(X'%s', 1, BIGINT '%s')".formatted(sketch, DEFAULT_UPDATE_SEED);
+        String invalidSeedRow = "(X'%s', %s, BIGINT '-54949')".formatted(sketch, DEFAULT_ENTRIES);
+
+        assertUnionOfRowsRejected(validRow, invalidEntriesRow, "Nominal Entries must be >= 16 and <= 67108864: 1");
+        assertUnionOfRowsRejected(invalidEntriesRow, validRow, "Nominal Entries must be >= 16 and <= 67108864: 1");
+        assertUnionOfRowsRejected(validRow, invalidSeedRow, "The given seed: -54949 produced a seedHash of zero. You must choose a different seed.");
+        assertUnionOfRowsRejected(invalidSeedRow, validRow, "The given seed: -54949 produced a seedHash of zero. You must choose a different seed.");
+    }
+
+    private void assertUnionOfRowsRejected(String firstRow, String secondRow, String expectedMessage)
+    {
+        assertThat(query("SELECT theta_sketch_union(sketch, nominal_entries, seed) FROM (VALUES %s, %s) t(sketch, nominal_entries, seed)".formatted(firstRow, secondRow)))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(expectedMessage);
+    }
+
+    private void assertUnionArgumentsRejected(int nominalEntries, long seed, String expectedMessage)
+    {
+        String sketch = toHexSketch(new int[] {1, 2, 3});
+
+        assertThat(query("SELECT theta_sketch_union(X'%s', %s, BIGINT '%s')".formatted(sketch, nominalEntries, seed)))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(expectedMessage);
+
+        assertThat(query(
+                """
+                SELECT category, theta_sketch_union(sketch, nominal_entries, seed)
+                FROM (VALUES
+                        ('a', X'%1$s', %2$s, BIGINT '%3$s'),
+                        ('b', X'%1$s', %2$s, BIGINT '%3$s')) t(category, sketch, nominal_entries, seed)
+                GROUP BY category
+                """.formatted(sketch, nominalEntries, seed)))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(expectedMessage);
     }
 
     private String toHexSketch(int[] data)

@@ -117,7 +117,6 @@ public class SketchStateFactory
             }
 
             checkState(nominalEntries > 0, "nominalEntries is not set");
-            checkState(seed != 0, "seed is not set");
             addSketchToUnion(value, nominalEntries);
         }
 
@@ -196,7 +195,6 @@ public class SketchStateFactory
             }
 
             checkState(nominalEntries > 0, "nominalEntries is not set");
-            checkState(seed != 0, "seed is not set");
             addSketchToUnion(value, nominalEntries);
         }
 
