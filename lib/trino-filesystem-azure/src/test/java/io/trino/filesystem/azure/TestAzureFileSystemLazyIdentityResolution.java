@@ -163,7 +163,8 @@ final class TestAzureFileSystemLazyIdentityResolution
                 1,
                 WRITE_BLOCK_SIZE,
                 false,
-                new AzureUserDelegationKeys());
+                new AzureUserDelegationKeys(),
+                new AzureHierarchicalNamespaceCache());
     }
 
     private static byte[] randomData()

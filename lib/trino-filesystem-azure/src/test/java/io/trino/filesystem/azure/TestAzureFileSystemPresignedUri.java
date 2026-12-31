@@ -216,7 +216,8 @@ final class TestAzureFileSystemPresignedUri
                 8,
                 DataSize.of(4, MEGABYTE),
                 false,
-                new AzureUserDelegationKeys(clock));
+                new AzureUserDelegationKeys(clock),
+                new AzureHierarchicalNamespaceCache());
     }
 
     private static AzureAuthOauth createOauthAuth()
