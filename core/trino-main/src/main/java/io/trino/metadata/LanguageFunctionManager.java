@@ -110,6 +110,7 @@ import static io.trino.sql.routine.SqlRoutineAnalyzer.getLanguage;
 import static io.trino.sql.routine.SqlRoutineAnalyzer.getLanguageName;
 import static io.trino.sql.routine.SqlRoutineAnalyzer.getProperties;
 import static io.trino.sql.routine.SqlRoutineAnalyzer.isRunAsInvoker;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
 
@@ -318,9 +319,98 @@ public class LanguageFunctionManager
     private static FunctionId createSqlLanguageFunctionId(QueryId queryId, String sql)
     {
         // QueryId is added to the FunctionID to ensure it is unique across queries.
-        // After the function is analyzed and planned, the FunctionId is replaced with a hash of the IrRoutine.
+        // After the function is analyzed and planned, the FunctionId is replaced with a content hash
+        // when the definition can be hashed.
         String hash = Hashing.sha256().hashUnencodedChars(sql).toString();
         return new FunctionId(SQL_FUNCTION_PREFIX + queryId + "_" + hash);
+    }
+
+    @VisibleForTesting
+    static Optional<FunctionId> createEngineFunctionId(LanguageFunctionDefinition definition)
+    {
+        Hasher hasher = Hashing.sha256().newHasher();
+        hashString(hasher, LanguageFunctionDefinition.class.getName());
+        hashString(hasher, definition.language().toUpperCase(ENGLISH));
+        hashString(hasher, definition.returnType().getTypeId().getId());
+
+        List<Type> argumentTypes = definition.argumentTypes();
+        hasher.putInt(argumentTypes.size());
+        for (Type argumentType : argumentTypes) {
+            hashString(hasher, argumentType.getTypeId().getId());
+        }
+
+        hashString(hasher, definition.definition());
+
+        Map<String, Object> properties = definition.properties();
+        hasher.putInt(properties.size());
+        List<Map.Entry<String, Object>> sortedProperties = new ArrayList<>(properties.entrySet());
+        sortedProperties.sort(Map.Entry.comparingByKey());
+        for (Map.Entry<String, Object> entry : sortedProperties) {
+            hashString(hasher, entry.getKey());
+            if (!hashPropertyValue(hasher, entry.getValue())) {
+                return Optional.empty();
+            }
+        }
+
+        return Optional.of(new FunctionId(SQL_FUNCTION_PREFIX + hasher.hash()));
+    }
+
+    private static void hashString(Hasher hasher, String value)
+    {
+        hasher.putInt(value.length());
+        hasher.putUnencodedChars(value);
+    }
+
+    private static boolean hashPropertyValue(Hasher hasher, Object value)
+    {
+        return switch (value) {
+            case null -> {
+                hasher.putByte((byte) 0);
+                yield true;
+            }
+            case Boolean booleanValue -> {
+                hasher.putByte((byte) 1);
+                hasher.putBoolean(booleanValue);
+                yield true;
+            }
+            case Integer intValue -> {
+                hasher.putByte((byte) 2);
+                hasher.putInt(intValue);
+                yield true;
+            }
+            case Long longValue -> {
+                hasher.putByte((byte) 3);
+                hasher.putLong(longValue);
+                yield true;
+            }
+            case Double doubleValue -> {
+                hasher.putByte((byte) 4);
+                hasher.putLong(Double.doubleToLongBits(doubleValue));
+                yield true;
+            }
+            case String stringValue -> {
+                hasher.putByte((byte) 5);
+                hashString(hasher, stringValue);
+                yield true;
+            }
+            case Enum<?> enumValue -> {
+                hasher.putByte((byte) 6);
+                hashString(hasher, enumValue.getDeclaringClass().getName());
+                hashString(hasher, enumValue.name());
+                yield true;
+            }
+            case List<?> listValue -> {
+                hasher.putByte((byte) 7);
+                hasher.putInt(listValue.size());
+                for (Object element : listValue) {
+                    if (!hashPropertyValue(hasher, element)) {
+                        yield false;
+                    }
+                }
+                yield true;
+            }
+            default -> false;
+        };
     }
 
     public static FunctionSpecification canonicalizeFunctionTypes(FunctionSpecification function)
@@ -682,8 +772,11 @@ public class LanguageFunctionManager
                 }
 
                 if (engineFunction) {
-                    data = LanguageFunctionData.ofDefinition(analyzeEngineFunction(functionContext(accessControl)), getCharVarcharCoercion(session));
-                    resolvedFunctionId = functionMetadata.getFunctionId();
+                    LanguageFunctionDefinition definition = engineFunctionDefinition(functionContext(accessControl));
+                    Optional<FunctionId> contentHashId = createEngineFunctionId(definition);
+                    validateEngineFunction(definition);
+                    resolvedFunctionId = contentHashId.orElseGet(functionMetadata::getFunctionId);
+                    data = LanguageFunctionData.ofDefinition(definition, getCharVarcharCoercion(session));
                     return;
                 }
 
@@ -722,13 +815,6 @@ public class LanguageFunctionManager
                     }
                     throw new TrinoException(FUNCTION_IMPLEMENTATION_ERROR, "Error analyzing stored function: " + nameSignature(), e);
                 }
-            }
-
-            private LanguageFunctionDefinition analyzeEngineFunction(FunctionContext context)
-            {
-                LanguageFunctionDefinition definition = engineFunctionDefinition(context);
-                validateEngineFunction(definition);
-                return definition;
             }
 
             private LanguageFunctionDefinition engineFunctionDefinition(FunctionContext context)

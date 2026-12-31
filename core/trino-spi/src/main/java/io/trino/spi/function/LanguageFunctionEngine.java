@@ -31,6 +31,13 @@ public interface LanguageFunctionEngine
             String definition,
             Map<String, Object> properties);
 
+    /**
+     * Returns a scalar function implementation for the given function definition and calling convention.
+     * <p>
+     * The returned implementation may be cached and shared concurrently across queries. Any per-query
+     * or per-operator mutable state must be kept in instances created by its
+     * {@link ScalarFunctionImplementation#getInstanceFactory() instance factory}.
+     */
     ScalarFunctionImplementation getScalarFunctionImplementation(
             Type returnType,
             List<Type> argumentTypes,

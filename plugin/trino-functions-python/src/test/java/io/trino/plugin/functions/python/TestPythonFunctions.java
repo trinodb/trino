@@ -25,7 +25,14 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.StandardErrorCode.DIVISION_BY_ZERO;
@@ -36,6 +43,7 @@ import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.testing.TestingHandles.TEST_CATALOG_NAME;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static java.util.concurrent.TimeUnit.MINUTES;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -2189,6 +2197,50 @@ public class TestPythonFunctions
                             uuid '6b5f5b65-67e4-43b0-8ee3-586cd49f58a1',
                             ipaddress '12.34.56.78')
                         """);
+    }
+
+    @Test
+    @Timeout(value = 2, unit = MINUTES)
+    public void testCrossQueryStateIsolation()
+            throws Exception
+    {
+        String query =
+                """
+                WITH FUNCTION stateful_inc(x bigint)
+                RETURNS bigint
+                LANGUAGE PYTHON
+                NOT DETERMINISTIC
+                WITH (handler = 'inc')
+                AS $$
+                counter = 0
+                def inc(x):
+                    global counter
+                    counter += 1
+                    return x + counter
+                $$
+                SELECT stateful_inc(nationkey)
+                FROM nation
+                WHERE nationkey = 10
+                """;
+
+        // Sequential queries must not leak module-level Python state even when ScalarFunctionImplementation
+        // and compiled projections are cached across queries via content-hashed FunctionId.
+        for (int i = 0; i < 3; i++) {
+            assertThat(assertions.query(query))
+                    .matches("VALUES bigint '11'");
+        }
+
+        // Concurrent queries invoking the identical Python UDF must remain strictly isolated.
+        try (ExecutorService executor = Executors.newFixedThreadPool(4)) {
+            List<Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                futures.add(executor.submit(() -> assertThat(assertions.query(query))
+                        .matches("VALUES bigint '11'")));
+            }
+            for (Future<?> future : futures) {
+                future.get();
+            }
+        }
     }
 
     private AssertProvider<QueryAssert> pythonIdentity(String argumentType, String returnType, String argument)
