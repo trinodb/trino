@@ -22,6 +22,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 
+import java.time.DateTimeException;
 import java.util.Collection;
 import java.util.concurrent.TimeUnit;
 
@@ -47,7 +48,7 @@ public class PropertyValues
                         try {
                             return Literal.parse(value, column.getType());
                         }
-                        catch (IllegalArgumentException | ClassCastException e) {
+                        catch (IllegalArgumentException | ClassCastException | ArithmeticException | DateTimeException e) {
                             throw new TrinoException(INVALID_COLUMN_PROPERTY, "The `%s` property must only contain valid %s literals, failed to parse `%s`".formatted(property, column.getType().getDisplayName(), value), e);
                         }
                     })
@@ -69,7 +70,7 @@ public class PropertyValues
         try {
             return Literal.parse((String) propertyValue, column.getType());
         }
-        catch (IllegalArgumentException e) {
+        catch (IllegalArgumentException | ArithmeticException | DateTimeException e) {
             throw new TrinoException(INVALID_COLUMN_PROPERTY, "The `%s` property must be a valid %s literal".formatted(property, column.getType().getDisplayName()), e);
         }
     }

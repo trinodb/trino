@@ -38,6 +38,7 @@ import java.util.regex.Pattern;
 import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.spi.type.TimestampType.MAX_SHORT_PRECISION;
+import static java.lang.Math.addExact;
 import static java.lang.Math.multiplyExact;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -173,7 +174,7 @@ final class DateTimeParsing
             throw new IllegalArgumentException(format("Cannot parse '%s' as short timestamp. Max allowed precision = %s", value, MAX_SHORT_PRECISION));
         }
 
-        return multiplyExact(epochSecond, MICROSECONDS_PER_SECOND) + rescale(fractionValue, precision, 6);
+        return toEpochMicros(epochSecond, rescale(fractionValue, precision, 6));
     }
 
     private static LongTimestamp parseLongTimestamp(String value)
@@ -232,7 +233,7 @@ final class DateTimeParsing
             throw new IllegalArgumentException(format("Cannot parse '%s' as short timestamp. Max allowed precision = %s", value, MAX_SHORT_PRECISION));
         }
 
-        long epochMillis = epochSecond * 1000 + rescale(fractionValue, precision, 3);
+        long epochMillis = addExact(multiplyExact(epochSecond, 1000), rescale(fractionValue, precision, 3));
         return DateTimeEncoding.packDateTimeWithZone(epochMillis, timezone);
     }
 
@@ -344,8 +345,18 @@ final class DateTimeParsing
     private static LongTimestamp longTimestamp(long epochSecond, long fractionInPicos)
     {
         return new LongTimestamp(
-                multiplyExact(epochSecond, MICROSECONDS_PER_SECOND) + fractionInPicos / PICOSECONDS_PER_MICROSECOND,
+                toEpochMicros(epochSecond, fractionInPicos / PICOSECONDS_PER_MICROSECOND),
                 (int) (fractionInPicos % PICOSECONDS_PER_MICROSECOND));
+    }
+
+    /// `epochSecond * MICROSECONDS_PER_SECOND + microsOfSecond`, failing only when the sum overflows.
+    /// In the earliest representable second the product alone is below `Long.MIN_VALUE`.
+    private static long toEpochMicros(long epochSecond, long microsOfSecond)
+    {
+        if (epochSecond < 0) {
+            return addExact(multiplyExact(epochSecond + 1, MICROSECONDS_PER_SECOND), microsOfSecond - MICROSECONDS_PER_SECOND);
+        }
+        return addExact(multiplyExact(epochSecond, MICROSECONDS_PER_SECOND), microsOfSecond);
     }
 
     private static long rescale(long value, int fromPrecision, int toPrecision)
