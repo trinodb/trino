@@ -23,6 +23,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
 import java.util.concurrent.TimeUnit;
 
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
@@ -817,6 +818,40 @@ public class TestDate
 
         assertTrinoExceptionThrownBy(assertions.operator(ADD, "INTERVAL '3' hour", "DATE '2001-1-22'")::evaluate)
                 .hasMessage("Cannot add hour, minutes or seconds to a date");
+    }
+
+    @Test
+    public void testPlusIntervalOutOfRange()
+    {
+        assertThat(assertions.expression("a + INTERVAL '1' DAY").binding("a", "DATE '5881580-07-10'"))
+                .matches("DATE '5881580-07-11'");
+
+        for (String interval : List.of("INTERVAL '1' DAY", "INTERVAL '1' MONTH")) {
+            for (String expression : List.of("a + b", "b + a", "a + b > DATE '2020-01-01'", "year(a + b)")) {
+                assertTrinoExceptionThrownBy(assertions.expression(expression)
+                        .binding("a", "DATE '5881580-07-11'")
+                        .binding("b", interval)::evaluate)
+                        .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                        .hasMessage("Date out of range");
+            }
+        }
+    }
+
+    @Test
+    public void testMinusIntervalOutOfRange()
+    {
+        assertThat(assertions.expression("a - INTERVAL '1' DAY").binding("a", "DATE '-5877641-06-24'"))
+                .matches("DATE '-5877641-06-23'");
+
+        for (String interval : List.of("INTERVAL '1' DAY", "INTERVAL '1' MONTH")) {
+            for (String expression : List.of("a - b", "a - b < DATE '2020-01-01'", "year(a - b)")) {
+                assertTrinoExceptionThrownBy(assertions.expression(expression)
+                        .binding("a", "DATE '-5877641-06-23'")
+                        .binding("b", interval)::evaluate)
+                        .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                        .hasMessage("Date out of range");
+            }
+        }
     }
 
     private static SqlDate toDate(DateTime dateTime)

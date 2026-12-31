@@ -14,6 +14,7 @@
 package io.trino.type;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.type.DateTimeEncoding;
 import io.trino.spi.type.LongTimeWithTimeZone;
@@ -39,6 +40,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.DateTimeEncoding.packTimeWithTimeZone;
 import static io.trino.spi.type.DateTimeEncoding.unpackMillisUtc;
 import static io.trino.spi.type.DateTimeEncoding.unpackZoneKey;
@@ -252,6 +254,15 @@ public final class DateTimes
     public static final long HOURS_PER_DAY = 24;
 
     private DateTimes() {}
+
+    /// Returns `epochDay` unchanged, or fails if it is outside the range of the DATE type.
+    public static long checkDateRange(long epochDay)
+    {
+        if (epochDay != (int) epochDay) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Date out of range");
+        }
+        return epochDay;
+    }
 
     public static long scaleEpochMicrosToMillis(long value)
     {
