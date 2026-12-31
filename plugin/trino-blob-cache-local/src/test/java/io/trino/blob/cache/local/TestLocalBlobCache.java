@@ -749,7 +749,8 @@ final class TestLocalBlobCache
                 int seed = thread;
                 futures.add(executor.submit(() -> {
                     Random random = new Random(seed);
-                    while (cache.cache.getDiskStats().getEvictedPages() < 100) {
+                    // Bounded, because readers that run until pages are evicted can starve the page writes that eviction needs
+                    for (int i = 0; i < 2_000 && cache.cache.getDiskStats().getEvictedPages() < 100; i++) {
                         TestingSource source = sources.get(random.nextInt(sources.size()));
                         if (random.nextInt(10) == 0) {
                             cache.cache.tryInvalidate(source.key, cache.salt);
@@ -762,6 +763,7 @@ final class TestLocalBlobCache
             for (Future<?> future : futures) {
                 future.get();
             }
+            assertEventually(() -> assertThat(cache.cache.getDiskStats().getEvictedPages()).isGreaterThan(0));
             assertThat(cache.cache.getDiskStats().getCorruptPages()).isEqualTo(0);
             assertThat(cache.cache.getDiskStats().getFailedWrites()).isEqualTo(0);
             assertThat(cache.cache.getDiskStats().getFailedReads()).isEqualTo(0);
