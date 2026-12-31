@@ -17,6 +17,7 @@ import com.google.api.gax.paging.Page;
 import com.google.auth.Credentials;
 import com.google.auth.oauth2.GoogleCredentials;
 import com.google.cloud.storage.Blob;
+import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
 import com.google.cloud.storage.StorageBatch;
 import com.google.cloud.storage.StorageBatchResult;
@@ -105,16 +106,23 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Strings.nullToEmpty;
 import static com.google.common.base.Throwables.getCausalChain;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.util.concurrent.Futures.getDone;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.listeningDecorator;
@@ -128,6 +136,7 @@ import static io.trino.plugin.exchange.filesystem.FileSystemExchangeFutures.tran
 import static io.trino.plugin.exchange.filesystem.FileSystemExchangeManager.PATH_SEPARATOR;
 import static io.trino.plugin.exchange.filesystem.s3.ExchangeS3Config.S3SseType.KMS;
 import static io.trino.plugin.exchange.filesystem.s3.S3FileSystemExchangeStorage.CompatibilityMode.GCP;
+import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
 import static java.util.Objects.requireNonNull;
@@ -144,6 +153,8 @@ public class S3FileSystemExchangeStorage
         implements FileSystemExchangeStorage
 {
     private static final Logger log = Logger.get(S3FileSystemExchangeStorage.class);
+    private static final int GCS_DELETE_BATCH_SIZE = 100;
+    private static final int GCS_DELETE_CONCURRENCY = 16;
 
     public enum CompatibilityMode
     {
@@ -336,20 +347,144 @@ public class S3FileSystemExchangeStorage
         if (directories.isEmpty()) {
             return stats.getDeleteRecursively().record(immediateVoidFuture());
         }
-        return stats.getDeleteRecursively().record(translateFailures(deleteExecutor.submit(() -> {
-            StorageBatch batch = storage.batch();
-            List<StorageBatchResult<Boolean>> results = new ArrayList<>();
-            for (URI dir : directories) {
-                Page<Blob> blobs = storage.list(getBucketName(dir), Storage.BlobListOption.prefix(keyFromUri(dir) + PATH_SEPARATOR));
-                for (Blob blob : blobs.iterateAll()) {
-                    results.add(batch.delete(blob.getBlobId()));
+
+        ListenableFuture<List<List<BlobId>>> listFuture = listBlobsGcp(storage, deleteExecutor, directories);
+
+        ListenableFuture<Void> deleteFuture = Futures.transformAsync(
+                listFuture,
+                blobIdLists -> {
+                    List<BlobId> blobIds = blobIdLists.stream()
+                            .flatMap(Collection::stream)
+                            .collect(toImmutableSet())
+                            .asList();
+                    if (blobIds.isEmpty()) {
+                        return immediateVoidFuture();
+                    }
+                    return deleteGcsBatches(storage, deleteExecutor, blobIds);
+                },
+                directExecutor());
+
+        return stats.getDeleteRecursively().record(translateFailures(deleteFuture));
+    }
+
+    private static ListenableFuture<List<List<BlobId>>> listBlobsGcp(
+            Storage storage,
+            ListeningExecutorService deleteExecutor,
+            List<URI> directories)
+    {
+        AtomicInteger nextIndex = new AtomicInteger();
+        AtomicBoolean failed = new AtomicBoolean();
+        int workerCount = min(directories.size(), GCS_DELETE_CONCURRENCY);
+        ImmutableList.Builder<ListenableFuture<List<BlobId>>> workerFutures = ImmutableList.builderWithExpectedSize(workerCount);
+        for (int i = 0; i < workerCount; i++) {
+            try {
+                workerFutures.add(deleteExecutor.submit(() -> {
+                    ImmutableList.Builder<BlobId> blobIds = ImmutableList.builder();
+                    while (!failed.get()) {
+                        int index = nextIndex.getAndIncrement();
+                        if (index >= directories.size()) {
+                            break;
+                        }
+                        try {
+                            URI dir = directories.get(index);
+                            Page<Blob> blobs = storage.list(getBucketName(dir), Storage.BlobListOption.prefix(keyFromUri(dir) + PATH_SEPARATOR));
+                            for (Blob blob : blobs.iterateAll()) {
+                                blobIds.add(blob.getBlobId());
+                            }
+                        }
+                        catch (Throwable t) {
+                            failed.set(true);
+                            throw t;
+                        }
+                    }
+                    return blobIds.build();
+                }));
+            }
+            catch (RejectedExecutionException e) {
+                if (i == 0) {
+                    throw e;
+                }
+                break;
+            }
+        }
+        return Futures.allAsList(workerFutures.build());
+    }
+
+    private static ListenableFuture<Void> deleteGcsBatches(Storage storage, ListeningExecutorService deleteExecutor, List<BlobId> blobIds)
+    {
+        List<List<BlobId>> batches = Lists.partition(blobIds, GCS_DELETE_BATCH_SIZE);
+        AtomicInteger nextIndex = new AtomicInteger();
+        int workerCount = min(batches.size(), GCS_DELETE_CONCURRENCY);
+        ImmutableList.Builder<ListenableFuture<Void>> workerFutures = ImmutableList.builderWithExpectedSize(workerCount);
+        for (int i = 0; i < workerCount; i++) {
+            try {
+                workerFutures.add(deleteExecutor.submit(() -> {
+                    Throwable failure = null;
+                    while (true) {
+                        int index = nextIndex.getAndIncrement();
+                        if (index >= batches.size()) {
+                            break;
+                        }
+                        try {
+                            deleteGcsBatch(storage, batches.get(index));
+                        }
+                        catch (Exception e) {
+                            if (failure == null) {
+                                failure = e;
+                            }
+                            else {
+                                failure.addSuppressed(e);
+                            }
+                        }
+                    }
+                    if (failure != null) {
+                        throwIfUnchecked(failure);
+                        throw new RuntimeException(failure);
+                    }
+                    return null;
+                }));
+            }
+            catch (RejectedExecutionException e) {
+                if (i == 0) {
+                    throw e;
+                }
+                break;
+            }
+        }
+        List<ListenableFuture<Void>> futures = workerFutures.build();
+        return Futures.whenAllComplete(futures).call(() -> {
+            Throwable failure = null;
+            for (ListenableFuture<Void> workerFuture : futures) {
+                try {
+                    getDone(workerFuture);
+                }
+                catch (ExecutionException e) {
+                    Throwable cause = e.getCause();
+                    if (failure == null) {
+                        failure = cause;
+                    }
+                    else {
+                        failure.addSuppressed(cause);
+                    }
                 }
             }
-            if (!results.isEmpty()) {
-                batch.submit();
-                results.forEach(StorageBatchResult::get);
+            if (failure != null) {
+                throwIfUnchecked(failure);
+                throw new RuntimeException(failure);
             }
-        })));
+            return null;
+        }, directExecutor());
+    }
+
+    private static void deleteGcsBatch(Storage storage, List<BlobId> blobIds)
+    {
+        StorageBatch batch = storage.batch();
+        List<StorageBatchResult<Boolean>> results = new ArrayList<>(blobIds.size());
+        for (BlobId blobId : blobIds) {
+            results.add(batch.delete(blobId));
+        }
+        batch.submit();
+        results.forEach(StorageBatchResult::get);
     }
 
     @Override

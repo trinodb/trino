@@ -40,9 +40,12 @@ import java.util.NavigableSet;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentSkipListSet;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -60,6 +63,77 @@ final class TestS3FileSystemExchangeStorageGcpDelete
     private static final Pattern LIST_PATH = Pattern.compile("/b/([^/]+)/o$");
     private static final Pattern DELETE_REQUEST_LINE = Pattern.compile("^DELETE \\S*/b/([^/]+)/o/([^?\\s]+)", Pattern.MULTILINE);
     private static final String BOUNDARY = "batch_boundary";
+
+    @Test
+    void testChunkedParallelDeleteAboveThousandBlobs()
+            throws Exception
+    {
+        try (FakeGcsServer server = new FakeGcsServer();
+                Storage storage = createStorage(server.baseUrl())) {
+            ImmutableList.Builder<URI> directories = ImmutableList.builder();
+            for (int dir = 0; dir < 12; dir++) {
+                String dirPrefix = "exchange/dir-%02d/".formatted(dir);
+                directories.add(URI.create("gs://bucket/" + dirPrefix));
+                for (int file = 0; file < 100; file++) {
+                    server.addObject("bucket", "%s0_%03d.data".formatted(dirPrefix, file));
+                }
+            }
+
+            ListeningExecutorService executor = createExecutor(16);
+            try {
+                S3FileSystemExchangeStorageStats stats = new S3FileSystemExchangeStorageStats();
+                deleteRecursivelyGcp(storage, executor, stats, directories.build()).get(30, SECONDS);
+
+                assertThat(server.objects("bucket")).isEmpty();
+                assertThat(server.listRequests.get()).isEqualTo(12);
+                assertThat(server.batchRequests.get()).isEqualTo(12);
+                assertThat(server.maxOpsPerBatch.get()).isEqualTo(100);
+                shutdownAndAwait(executor);
+                assertThat(stats.getDeleteRecursively().getFinished().getAllTime().snapshot().count()).isEqualTo(1);
+                assertThat(stats.getDeleteRecursively().getFailed().getAllTime().snapshot().count()).isEqualTo(0);
+            }
+            finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void testBoundedConcurrentListingAndBatchDeletion()
+            throws Exception
+    {
+        CountDownLatch listBarrier = new CountDownLatch(16);
+        CountDownLatch batchBarrier = new CountDownLatch(16);
+        try (FakeGcsServer server = new FakeGcsServer(listBarrier, batchBarrier);
+                Storage storage = createStorage(server.baseUrl())) {
+            ImmutableList.Builder<URI> directories = ImmutableList.builder();
+            for (int dir = 0; dir < 20; dir++) {
+                String dirPrefix = "exchange/dir-%02d/".formatted(dir);
+                directories.add(URI.create("gs://bucket/" + dirPrefix));
+                for (int file = 0; file < 100; file++) {
+                    server.addObject("bucket", "%s0_%03d.data".formatted(dirPrefix, file));
+                }
+            }
+
+            ListeningExecutorService executor = createExecutor(24);
+            try {
+                S3FileSystemExchangeStorageStats stats = new S3FileSystemExchangeStorageStats();
+                deleteRecursivelyGcp(storage, executor, stats, directories.build()).get(30, SECONDS);
+
+                assertThat(listBarrier.getCount()).isEqualTo(0);
+                assertThat(batchBarrier.getCount()).isEqualTo(0);
+                assertThat(server.maxConcurrentLists.get()).isEqualTo(16);
+                assertThat(server.maxConcurrentBatches.get()).isEqualTo(16);
+                assertThat(server.objects("bucket")).isEmpty();
+                assertThat(server.listRequests.get()).isEqualTo(20);
+                assertThat(server.batchRequests.get()).isEqualTo(20);
+                assertThat(server.maxOpsPerBatch.get()).isEqualTo(100);
+            }
+            finally {
+                executor.shutdownNow();
+            }
+        }
+    }
 
     @Test
     void testEmptyDirectoriesAndZeroBlobs()
@@ -111,9 +185,17 @@ final class TestS3FileSystemExchangeStorageGcpDelete
                         .hasMessageContaining("file uri");
                 assertThat(server.listRequests.get()).isEqualTo(0);
 
-                // dir-1/ must not match sibling prefix dir-10/
-                deleteRecursivelyGcp(storage, executor, stats, ImmutableList.of(URI.create("gs://bucket/exchange/dir-1/"))).get(30, SECONDS);
+                // Overlapping prefixes should be deduplicated and dir-1/ must not match sibling prefix dir-10/
+                deleteRecursivelyGcp(
+                        storage,
+                        executor,
+                        stats,
+                        ImmutableList.of(
+                                URI.create("gs://bucket/exchange/dir-1/"),
+                                URI.create("gs://bucket/exchange/dir-1/sub/")))
+                        .get(30, SECONDS);
                 assertThat(server.objects("bucket")).containsExactly("exchange/dir-10/keep.data");
+                assertThat(server.totalDeleteOps.get()).isEqualTo(2);
             }
             finally {
                 executor.shutdownNow();
@@ -214,7 +296,7 @@ final class TestS3FileSystemExchangeStorageGcpDelete
             }
             server.force500.add("bucket/exchange/dir/file-150.data");
 
-            ListeningExecutorService executor = createExecutor(4);
+            ListeningExecutorService executor = createExecutor(8);
             try {
                 S3FileSystemExchangeStorageStats stats = new S3FileSystemExchangeStorageStats();
                 ListenableFuture<Void> future = deleteRecursivelyGcp(storage, executor, stats, ImmutableList.of(URI.create("gs://bucket/exchange/dir/")));
@@ -272,6 +354,116 @@ final class TestS3FileSystemExchangeStorageGcpDelete
         }
     }
 
+    @Test
+    void testPropagatesDroppedBatchConnection()
+            throws Exception
+    {
+        try (FakeGcsServer server = new FakeGcsServer();
+                Storage storage = createStorage(server.baseUrl())) {
+            for (int i = 0; i < 300; i++) {
+                server.addObject("bucket", "exchange/dir/file-%03d.data".formatted(i));
+            }
+            server.dropSecondBatch.set(true);
+
+            ListeningExecutorService executor = createExecutor(4);
+            try {
+                S3FileSystemExchangeStorageStats stats = new S3FileSystemExchangeStorageStats();
+                ListenableFuture<Void> future = deleteRecursivelyGcp(storage, executor, stats, ImmutableList.of(URI.create("gs://bucket/exchange/dir/")));
+
+                assertThatThrownBy(() -> future.get(30, SECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .cause()
+                        .isInstanceOf(IOException.class)
+                        .hasCauseInstanceOf(StorageException.class);
+                assertThat(server.batchRequests.get()).isEqualTo(3);
+                assertThat(server.objects("bucket")).hasSize(100);
+                shutdownAndAwait(executor);
+                assertThat(stats.getDeleteRecursively().getFailed().getAllTime().snapshot().count()).isEqualTo(1);
+            }
+            finally {
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void testShutdownDuringBatchDeletionCompletesAllBatches()
+            throws Exception
+    {
+        CountDownLatch batchStarted = new CountDownLatch(1);
+        CountDownLatch allowBatches = new CountDownLatch(1);
+        try (FakeGcsServer server = new FakeGcsServer();
+                Storage storage = createStorage(server.baseUrl())) {
+            server.onBatchEntered = batchStarted;
+            server.batchRelease = allowBatches;
+            ImmutableList.Builder<URI> directories = ImmutableList.builder();
+            for (int dir = 0; dir < 20; dir++) {
+                String dirPrefix = "exchange/dir-%02d/".formatted(dir);
+                directories.add(URI.create("gs://bucket/" + dirPrefix));
+                for (int file = 0; file < 100; file++) {
+                    server.addObject("bucket", "%s0_%03d.data".formatted(dirPrefix, file));
+                }
+            }
+
+            ListeningExecutorService executor = createExecutor(16);
+            try {
+                S3FileSystemExchangeStorageStats stats = new S3FileSystemExchangeStorageStats();
+                ListenableFuture<Void> future = deleteRecursivelyGcp(storage, executor, stats, directories.build());
+
+                assertThat(batchStarted.await(5, SECONDS)).isTrue();
+                executor.shutdown();
+                allowBatches.countDown();
+
+                future.get(30, SECONDS);
+                assertThat(executor.awaitTermination(5, SECONDS)).isTrue();
+                assertThat(server.objects("bucket")).isEmpty();
+                assertThat(server.batchRequests.get()).isEqualTo(20);
+                assertThat(stats.getDeleteRecursively().getFinished().getAllTime().snapshot().count()).isEqualTo(1);
+            }
+            finally {
+                allowBatches.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
+    @Test
+    void testShutdownDuringListingFailsCleanly()
+            throws Exception
+    {
+        CountDownLatch listStarted = new CountDownLatch(1);
+        CountDownLatch allowLists = new CountDownLatch(1);
+        try (FakeGcsServer server = new FakeGcsServer();
+                Storage storage = createStorage(server.baseUrl())) {
+            server.onListEntered = listStarted;
+            server.listRelease = allowLists;
+            server.addObject("bucket", "exchange/dir/a.data");
+
+            ListeningExecutorService executor = createExecutor(4);
+            try {
+                S3FileSystemExchangeStorageStats stats = new S3FileSystemExchangeStorageStats();
+                ListenableFuture<Void> future = deleteRecursivelyGcp(storage, executor, stats, ImmutableList.of(URI.create("gs://bucket/exchange/dir/")));
+
+                assertThat(listStarted.await(5, SECONDS)).isTrue();
+                executor.shutdown();
+                allowLists.countDown();
+
+                assertThatThrownBy(() -> future.get(30, SECONDS))
+                        .isInstanceOf(ExecutionException.class)
+                        .cause()
+                        .isInstanceOf(IOException.class)
+                        .hasCauseInstanceOf(RejectedExecutionException.class);
+                assertThat(executor.awaitTermination(5, SECONDS)).isTrue();
+                assertThat(server.batchRequests.get()).isEqualTo(0);
+                assertThat(stats.getDeleteRecursively().getFailed().getAllTime().snapshot().count()).isEqualTo(1);
+            }
+            finally {
+                allowLists.countDown();
+                executor.shutdownNow();
+            }
+        }
+    }
+
     private static void shutdownAndAwait(ExecutorService executor)
             throws InterruptedException
     {
@@ -300,18 +492,38 @@ final class TestS3FileSystemExchangeStorageGcpDelete
     {
         private final HttpServer server;
         private final ExecutorService executor;
+        private final CountDownLatch listBarrier;
+        private final CountDownLatch batchBarrier;
 
         private final Map<String, NavigableSet<String>> objectsByBucket = new ConcurrentHashMap<>();
         final Set<String> force404 = ConcurrentHashMap.newKeySet();
         final Set<String> force500 = ConcurrentHashMap.newKeySet();
         final Set<String> failListPrefix = ConcurrentHashMap.newKeySet();
+        final AtomicBoolean dropSecondBatch = new AtomicBoolean();
         final AtomicInteger listRequests = new AtomicInteger();
         final AtomicInteger batchRequests = new AtomicInteger();
         final AtomicInteger maxOpsPerBatch = new AtomicInteger();
+        final AtomicInteger totalDeleteOps = new AtomicInteger();
+        final AtomicInteger inFlightLists = new AtomicInteger();
+        final AtomicInteger maxConcurrentLists = new AtomicInteger();
+        final AtomicInteger inFlightBatches = new AtomicInteger();
+        final AtomicInteger maxConcurrentBatches = new AtomicInteger();
+        volatile CountDownLatch onListEntered;
+        volatile CountDownLatch listRelease;
+        volatile CountDownLatch onBatchEntered;
+        volatile CountDownLatch batchRelease;
 
         FakeGcsServer()
                 throws IOException
         {
+            this(null, null);
+        }
+
+        FakeGcsServer(CountDownLatch listBarrier, CountDownLatch batchBarrier)
+                throws IOException
+        {
+            this.listBarrier = listBarrier;
+            this.batchBarrier = batchBarrier;
             this.executor = Executors.newVirtualThreadPerTaskExecutor();
             this.server = HttpServer.create(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0), 128);
             this.server.setExecutor(executor);
@@ -354,11 +566,56 @@ final class TestS3FileSystemExchangeStorageGcpDelete
                 throws IOException
         {
             listRequests.incrementAndGet();
+            HttpResponse response;
+            int active = inFlightLists.incrementAndGet();
+            maxConcurrentLists.accumulateAndGet(active, Math::max);
+            try {
+                response = buildListResponse(exchange, bucket);
+            }
+            finally {
+                // Decrement before writing response bytes so the client cannot observe completion and issue the next request first
+                inFlightLists.decrementAndGet();
+            }
+            if (response != null) {
+                sendResponse(exchange, response.status(), response.contentType(), response.body());
+            }
+        }
+
+        private HttpResponse buildListResponse(HttpExchange exchange, String bucket)
+        {
+            CountDownLatch entered = onListEntered;
+            if (entered != null) {
+                entered.countDown();
+            }
+            CountDownLatch release = listRelease;
+            if (release != null) {
+                try {
+                    if (!release.await(5, SECONDS)) {
+                        return new HttpResponse(500, "application/json", "{\"error\":{\"code\":500,\"message\":\"List release gate timed out\"}}");
+                    }
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+            if (listBarrier != null) {
+                listBarrier.countDown();
+                try {
+                    if (!listBarrier.await(5, SECONDS)) {
+                        return new HttpResponse(500, "application/json", "{\"error\":{\"code\":500,\"message\":\"List concurrency barrier timed out\"}}");
+                    }
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+
             Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
             String prefix = params.getOrDefault("prefix", "");
             if (failListPrefix.contains(bucket + "/" + prefix)) {
-                sendResponse(exchange, 500, "application/json", "{\"error\":{\"code\":500,\"message\":\"List failed\"}}");
-                return;
+                return new HttpResponse(500, "application/json", "{\"error\":{\"code\":500,\"message\":\"List failed\"}}");
             }
 
             int maxResults = Integer.parseInt(params.getOrDefault("maxResults", "1000"));
@@ -400,19 +657,73 @@ final class TestS3FileSystemExchangeStorageGcpDelete
                 json.append(']');
             }
             json.append('}');
-            sendResponse(exchange, 200, "application/json", json.toString());
+            return new HttpResponse(200, "application/json", json.toString());
         }
 
         private void handleBatch(HttpExchange exchange)
                 throws IOException
         {
-            batchRequests.incrementAndGet();
+            int batchNumber = batchRequests.incrementAndGet();
+            HttpResponse response;
+            int active = inFlightBatches.incrementAndGet();
+            maxConcurrentBatches.accumulateAndGet(active, Math::max);
+            try {
+                response = buildBatchResponse(exchange, batchNumber);
+            }
+            finally {
+                // Decrement before writing response bytes or closing the socket
+                inFlightBatches.decrementAndGet();
+            }
+            if (response == null) {
+                exchange.close();
+                return;
+            }
+            sendResponse(exchange, response.status(), response.contentType(), response.body());
+        }
+
+        private HttpResponse buildBatchResponse(HttpExchange exchange, int batchNumber)
+                throws IOException
+        {
+            CountDownLatch entered = onBatchEntered;
+            if (entered != null) {
+                entered.countDown();
+            }
+            CountDownLatch release = batchRelease;
+            if (release != null) {
+                try {
+                    if (!release.await(5, SECONDS)) {
+                        return new HttpResponse(500, "application/json", "{\"error\":{\"code\":500,\"message\":\"Batch release gate timed out\"}}");
+                    }
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+            if (batchBarrier != null) {
+                batchBarrier.countDown();
+                try {
+                    if (!batchBarrier.await(5, SECONDS)) {
+                        return new HttpResponse(500, "application/json", "{\"error\":{\"code\":500,\"message\":\"Batch concurrency barrier timed out\"}}");
+                    }
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return null;
+                }
+            }
+
             String body = new String(exchange.getRequestBody().readAllBytes(), UTF_8);
+            if (dropSecondBatch.get() && batchNumber == 2) {
+                return null;
+            }
+
             StringBuilder content = new StringBuilder();
             Matcher matcher = DELETE_REQUEST_LINE.matcher(body);
             int ops = 0;
             while (matcher.find()) {
                 ops++;
+                totalDeleteOps.incrementAndGet();
                 String bucket = URLDecoder.decode(matcher.group(1), UTF_8);
                 String name = URLDecoder.decode(matcher.group(2), UTF_8);
                 String key = bucket + "/" + name;
@@ -430,8 +741,10 @@ final class TestS3FileSystemExchangeStorageGcpDelete
             }
             maxOpsPerBatch.accumulateAndGet(ops, Math::max);
             content.append("--").append(BOUNDARY).append("--\r\n");
-            sendResponse(exchange, 200, "multipart/mixed; boundary=" + BOUNDARY, content.toString());
+            return new HttpResponse(200, "multipart/mixed; boundary=" + BOUNDARY, content.toString());
         }
+
+        private record HttpResponse(int status, String contentType, String body) {}
 
         private static void sendResponse(HttpExchange exchange, int status, String contentType, String body)
                 throws IOException
