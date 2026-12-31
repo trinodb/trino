@@ -33,11 +33,13 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.scalar.ArrayTransformFunction.ARRAY_TRANSFORM_NAME;
 import static io.trino.operator.scalar.JsonStringArrayExtractScalar.JSON_STRING_ARRAY_EXTRACT_SCALAR_NAME;
 import static io.trino.operator.scalar.JsonStringToArrayCast.JSON_STRING_TO_ARRAY_NAME;
+import static io.trino.type.JsonType.JSON;
 
 /**
  * Optimize case of transformation with cast and json_extract_scalars E.g,
@@ -80,10 +82,12 @@ public class SpecializeTransformWithJsonParse
                 return Optional.empty();
             }
 
-            if (arguments.getLast() instanceof Lambda transform
-                    && transform.body() instanceof Call(ResolvedFunction innerTransformFunction, List<Expression> innerTransformArguments)
-                    && innerTransformFunction.name().equals(builtinFunctionName("json_extract_scalar"))) {
-                Constant jsonPath = (Constant) innerTransformArguments.getLast();
+            // The replacement extracts from the original JSON elements, so the lambda must do that too
+            if (arguments.getLast() instanceof Lambda(List<Symbol> lambdaArguments, Call(ResolvedFunction innerTransformFunction, List<Expression> innerTransformArguments))
+                    && innerTransformFunction.name().equals(builtinFunctionName("json_extract_scalar"))
+                    && getOnlyElement(lambdaArguments).type().equals(JSON)
+                    && innerTransformArguments.getFirst().equals(getOnlyElement(lambdaArguments).toSymbolReference())
+                    && innerTransformArguments.getLast() instanceof Constant jsonPath) {
                 Call newCall = new Call(
                         metadata.resolveBuiltinFunction(
                                 getCharVarcharCoercion(session),
