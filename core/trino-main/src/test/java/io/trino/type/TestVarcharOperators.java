@@ -591,6 +591,39 @@ public class TestVarcharOperators
                 .hasMessage("Cannot cast '+ Infinity' to NUMBER");
     }
 
+    @Test
+    public void testCastWithExtremeExponentToNumber()
+    {
+        String manyDigits = "1".repeat(210);
+        for (String value : new String[] {"0e2147483647", "-0e2147483647", "0e-2147483647"}) {
+            assertThat(assertions.expression("CAST('%s' AS number)".formatted(value)))
+                    .isEqualTo(new SqlNumber("0"));
+            assertThat(assertions.expression("CAST(a AS number)")
+                    .binding("a", "'%s'".formatted(value)))
+                    .isEqualTo(new SqlNumber("0"));
+        }
+
+        for (String value : new String[] {
+                "1e2147483647",
+                "100e2147483647",
+                "-100e2147483647",
+                manyDigits + "e2147483647",
+                "-" + manyDigits + "e2147483647",
+                "1e-2147483647",
+                "100e-2147483647",
+                "-100e-2147483647",
+                manyDigits + "e-2147483647",
+        }) {
+            assertTrinoExceptionThrownBy(assertions.expression("CAST('%s' AS number)".formatted(value))::evaluate)
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage("Cannot cast '%s' to NUMBER".formatted(value));
+            assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS number)")
+                    .binding("a", "'%s'".formatted(value))::evaluate)
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage("Cannot cast '%s' to NUMBER".formatted(value));
+        }
+    }
+
     private static int getNumberMaxDecimalPrecision()
     {
         try {
