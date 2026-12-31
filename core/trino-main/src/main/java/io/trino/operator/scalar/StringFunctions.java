@@ -1113,7 +1113,7 @@ public final class StringFunctions
         }
 
         checkCondition(
-                (leftCodePoints.length * (rightCodePoints.length - 1)) <= 1_000_000,
+                (long) leftCodePoints.length * (rightCodePoints.length - 1) <= 1_000_000,
                 INVALID_FUNCTION_ARGUMENT,
                 "The combined inputs for Levenshtein distance are too large");
 

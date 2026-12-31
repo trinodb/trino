@@ -370,6 +370,44 @@ public class TestStringFunctions
     }
 
     @Test
+    public void testLevenshteinDistanceSizeLimit()
+    {
+        assertThat(assertions.function("levenshtein_distance", "rpad('', 500000, 'a')", "'bbb'"))
+                .isEqualTo(500000L);
+
+        assertThat(assertions.function("levenshtein_distance", "'bbb'", "rpad('', 500000, 'a')"))
+                .isEqualTo(500000L);
+
+        assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "rpad('', 500001, 'a')", "'bbb'")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The combined inputs for Levenshtein distance are too large");
+
+        assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "'bbb'", "rpad('', 500001, 'a')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The combined inputs for Levenshtein distance are too large");
+    }
+
+    @Test
+    public void testLevenshteinDistanceSizeLimitWithHugeInputs()
+    {
+        assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "rpad('', 50000, 'a')", "rpad('', 50000, 'b')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The combined inputs for Levenshtein distance are too large");
+
+        assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "rpad('', 65536, 'a')", "rpad('', 65537, 'b')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The combined inputs for Levenshtein distance are too large");
+
+        assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "rpad('', 5000000, 'a')", "rpad('', 500, 'b')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The combined inputs for Levenshtein distance are too large");
+
+        assertTrinoExceptionThrownBy(assertions.function("levenshtein_distance", "rpad('', 500, 'b')", "rpad('', 5000000, 'a')")::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("The combined inputs for Levenshtein distance are too large");
+    }
+
+    @Test
     public void testHammingDistance()
     {
         assertThat(assertions.function("hamming_distance", "''", "''"))
