@@ -24,19 +24,27 @@ import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.HashAggregationOperator;
 import io.trino.operator.OperatorStats;
+import io.trino.operator.RetryPolicy;
 import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskContext;
+import io.trino.operator.output.TestPagePartitioner.TestOutputBuffer;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.Signature;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
+import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.FrameBoundType;
 import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.PlanFragmentId;
+import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.WindowNode;
 import io.trino.sql.planner.plan.WindowNode.Frame;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.RemoteRequest;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport.Source;
 import io.trino.testing.NullOutputOperator.NullOutputFactory;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
@@ -49,7 +57,9 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -66,7 +76,11 @@ import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.LocalExecutionPlanner.shouldUseMinMaxWindowFunction;
 import static io.trino.sql.planner.SchedulingOrderVisitor.scheduleOrder;
+import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
+import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
@@ -89,6 +103,10 @@ import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 @Execution(CONCURRENT)
 public class TestLocalExecutionPlanner
 {
+    private static final Session BLOOM_SESSION = Session.builder(TEST_SESSION)
+            .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
+            .build();
+
     private QueryRunner runner;
 
     @BeforeAll
@@ -206,16 +224,13 @@ public class TestLocalExecutionPlanner
         Symbol probeKey = builder.symbol("probe", BIGINT);
         Symbol buildKey = builder.symbol("build", BIGINT);
         JoinNode join = builder.join(INNER, PARTITIONED, builder.tableScan(ImmutableList.of(probeKey), false), builder.tableScan(ImmutableList.of(buildKey), false), new JoinNode.EquiJoinClause(probeKey, buildKey));
-        Session bloomSession = Session.builder(TEST_SESSION)
-                .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
-                .build();
-        Session dynamicFilteringDisabledSession = Session.builder(bloomSession)
+        Session dynamicFilteringDisabledSession = Session.builder(BLOOM_SESSION)
                 .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
                 .build();
-        Session queryRetrySession = Session.builder(bloomSession)
+        Session queryRetrySession = Session.builder(BLOOM_SESSION)
                 .setSystemProperty(RETRY_POLICY, "QUERY")
                 .build();
-        Session taskRetrySession = Session.builder(bloomSession)
+        Session taskRetrySession = Session.builder(BLOOM_SESSION)
                 .setSystemProperty(RETRY_POLICY, "TASK")
                 .build();
 
@@ -229,11 +244,64 @@ public class TestLocalExecutionPlanner
             }
 
             // with them, the output is wired while the task is planned, and rejects a request that none of its operators consumes
-            TaskContext taskContext = createTaskContext(executor, executor, bloomSession);
+            TaskContext taskContext = createTaskContext(executor, executor, BLOOM_SESSION);
             createTestingPlanner().plan(taskContext, join, join.getOutputSymbols(), scheduleOrder(join), new NullOutputFactory());
             RuntimeConstraintRequest request = RuntimeConstraintRequest.bloomFilter(join.getId(), ImmutableList.of(0));
             taskContext.addRuntimeConstraintWiringRequests(ImmutableList.of(request));
             assertThat(taskContext.getRuntimeConstraintWiringReport().rejectedOutputRequests()).containsExactly(request);
+        }
+    }
+
+    @Test
+    public void testRuntimeConstraintRequestReachesProducingFragments()
+    {
+        // the probe side of a partitioned join gathers two remote sources: one through a projection that moves the key, and
+        // one, which reads two fragments, through a local exchange input that reorders its columns
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        PlanFragmentId projectedFragment = new PlanFragmentId("1");
+        List<PlanFragmentId> reorderedFragments = ImmutableList.of(new PlanFragmentId("2"), new PlanFragmentId("3"));
+        Symbol firstValue = builder.symbol("first_value", BIGINT);
+        Symbol firstKey = builder.symbol("first_key", BIGINT);
+        Symbol projectedKey = builder.symbol("projected_key", BIGINT);
+        Symbol projectedValue = builder.symbol("projected_value", BIGINT);
+        Symbol secondValue = builder.symbol("second_value", BIGINT);
+        Symbol secondOther = builder.symbol("second_other", BIGINT);
+        Symbol secondKey = builder.symbol("second_key", BIGINT);
+        Symbol probeKey = builder.symbol("probe_key", BIGINT);
+        Symbol probeValue = builder.symbol("probe_value", BIGINT);
+        Symbol buildKey = builder.symbol("build_key", BIGINT);
+        PlanNode projection = builder.project(
+                Assignments.of(projectedKey, firstKey.toSymbolReference(), projectedValue, firstValue.toSymbolReference()),
+                builder.remoteSource(ImmutableList.of(projectedFragment), ImmutableList.of(firstValue, firstKey), Optional.empty(), REPARTITION, RetryPolicy.NONE));
+        PlanNode reordered = builder.remoteSource(reorderedFragments, ImmutableList.of(secondValue, secondOther, secondKey), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        PlanNode probe = builder.exchange(exchange -> exchange
+                .scope(LOCAL)
+                .type(GATHER)
+                .singleDistributionPartitioningScheme(probeKey, probeValue)
+                .addSource(projection)
+                .addInputsSet(projectedKey, projectedValue)
+                .addSource(reordered)
+                .addInputsSet(secondKey, secondValue));
+        PlanNode build = builder.remoteSource(ImmutableList.of(new PlanFragmentId("4")), ImmutableList.of(buildKey), Optional.empty(), REPARTITION, RetryPolicy.NONE);
+        JoinNode join = builder.join(INNER, PARTITIONED, probe, build, new JoinNode.EquiJoinClause(probeKey, buildKey));
+        try (ScheduledExecutorService executor = newSingleThreadScheduledExecutor()) {
+            TaskContext taskContext = createTaskContext(executor, executor, BLOOM_SESSION);
+            createTestingPlanner().plan(
+                    taskContext,
+                    join,
+                    OptionalInt.of(4),
+                    new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), join.getOutputSymbols()),
+                    OptionalInt.empty(),
+                    scheduleOrder(join),
+                    new TestOutputBuffer());
+
+            RuntimeConstraintWiringReport report = taskContext.getRuntimeConstraintWiringReport();
+            // the join's request on its probe key reaches the fragments of each remote source, on the channel of the key there
+            assertThat(report.remoteRequests()).containsExactlyInAnyOrder(
+                    new RemoteRequest(ImmutableList.of(projectedFragment), RuntimeConstraintRequest.bloomFilter(join.getId(), ImmutableList.of(1))),
+                    new RemoteRequest(reorderedFragments, RuntimeConstraintRequest.bloomFilter(join.getId(), ImmutableList.of(2))));
+            // the request leaves the task, so the build, whose pipeline is wired before the probe's, registers its filter
+            assertThat(report.sources()).extracting(Source::sourceId).containsExactly(join.getId());
         }
     }
 
