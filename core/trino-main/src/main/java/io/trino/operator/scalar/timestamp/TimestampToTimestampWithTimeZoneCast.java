@@ -23,6 +23,7 @@ import io.trino.spi.function.ScalarOperator;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.type.LongTimestamp;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.TimeZoneKey;
 import org.joda.time.DateTimeZone;
 
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
@@ -53,8 +54,13 @@ public final class TimestampToTimestampWithTimeZoneCast
             ConnectorSession session,
             @SqlType("timestamp(sourcePrecision)") long timestamp)
     {
+        return shortToShort(targetPrecision, session.getTimeZoneKey(), timestamp);
+    }
+
+    public static long shortToShort(long targetPrecision, TimeZoneKey timeZoneKey, long timestamp)
+    {
         long epochMillis = rescale(roundDiv(timestamp, scaleFactor((int) targetPrecision, 6)), (int) targetPrecision, 3);
-        return toShort(session, epochMillis);
+        return toShort(timeZoneKey, epochMillis);
     }
 
     @LiteralParameters({"sourcePrecision", "targetPrecision"})
@@ -65,7 +71,7 @@ public final class TimestampToTimestampWithTimeZoneCast
             @SqlType("timestamp(sourcePrecision)") LongTimestamp timestamp)
     {
         long epochMillis = rescale(roundDiv(timestamp.getEpochMicros(), scaleFactor((int) targetPrecision, 6)), (int) targetPrecision, 3);
-        return toShort(session, epochMillis);
+        return toShort(session.getTimeZoneKey(), epochMillis);
     }
 
     @LiteralParameters({"sourcePrecision", "targetPrecision"})
@@ -76,6 +82,11 @@ public final class TimestampToTimestampWithTimeZoneCast
             ConnectorSession session,
             @SqlType("timestamp(sourcePrecision)") long epochMicros)
     {
+        return shortToLong(sourcePrecision, targetPrecision, session.getTimeZoneKey(), epochMicros);
+    }
+
+    public static LongTimestampWithTimeZone shortToLong(long sourcePrecision, long targetPrecision, TimeZoneKey timeZoneKey, long epochMicros)
+    {
         if (sourcePrecision > targetPrecision) {
             try {
                 epochMicros = round(epochMicros, (int) (6 - targetPrecision));
@@ -85,7 +96,7 @@ public final class TimestampToTimestampWithTimeZoneCast
             }
         }
 
-        return toLong(session, epochMicros, 0);
+        return toLong(timeZoneKey, epochMicros, 0);
     }
 
     @LiteralParameters({"sourcePrecision", "targetPrecision"})
@@ -97,7 +108,7 @@ public final class TimestampToTimestampWithTimeZoneCast
             @SqlType("timestamp(sourcePrecision)") LongTimestamp timestamp)
     {
         if (sourcePrecision <= targetPrecision) {
-            return toLong(session, timestamp.getEpochMicros(), timestamp.getPicosOfMicro());
+            return toLong(session.getTimeZoneKey(), timestamp.getEpochMicros(), timestamp.getPicosOfMicro());
         }
 
         long epochMicros = timestamp.getEpochMicros();
@@ -126,34 +137,34 @@ public final class TimestampToTimestampWithTimeZoneCast
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Timestamp out of range", e);
         }
 
-        return toLong(session, epochMicros, picosOfMicro);
+        return toLong(session.getTimeZoneKey(), epochMicros, picosOfMicro);
     }
 
-    private static long toShort(ConnectorSession session, long epochMillis)
+    private static long toShort(TimeZoneKey timeZoneKey, long epochMillis)
     {
-        // This cast does treat TIMESTAMP as wall time in session TZ. This means that in order to get
+        // This cast does treat TIMESTAMP as wall time in the given TZ. This means that in order to get
         // its UTC representation we need to shift the value by the offset of TZ.
-        DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
+        DateTimeZone zone = getDateTimeZone(timeZoneKey);
         epochMillis = localMillisToUtc(zone, epochMillis);
 
         try {
-            return packDateTimeWithZone(epochMillis, session.getTimeZoneKey());
+            return packDateTimeWithZone(epochMillis, timeZoneKey);
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Out of range for timestamp with time zone: " + epochMillis, e);
         }
     }
 
-    private static LongTimestampWithTimeZone toLong(ConnectorSession session, long epochMicros, int picoOfMicroFraction)
+    private static LongTimestampWithTimeZone toLong(TimeZoneKey timeZoneKey, long epochMicros, int picoOfMicroFraction)
     {
-        // This cast does treat TIMESTAMP as wall time in session TZ. This means that in order to get
+        // This cast does treat TIMESTAMP as wall time in the given TZ. This means that in order to get
         // its UTC representation we need to shift the value by the offset of TZ.
-        DateTimeZone zone = getDateTimeZone(session.getTimeZoneKey());
+        DateTimeZone zone = getDateTimeZone(timeZoneKey);
         long epochMillis = localMillisToUtc(zone, scaleEpochMicrosToMillis(epochMicros));
 
         int picoOfMilliFraction = getMicrosOfMilli(epochMicros) * PICOSECONDS_PER_MICROSECOND + picoOfMicroFraction;
         try {
-            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, picoOfMilliFraction, session.getTimeZoneKey());
+            return LongTimestampWithTimeZone.fromEpochMillisAndFraction(epochMillis, picoOfMilliFraction, timeZoneKey);
         }
         catch (IllegalArgumentException e) {
             throw new TrinoException(INVALID_CAST_ARGUMENT, "Out of range for timestamp with time zone: " + epochMillis, e);

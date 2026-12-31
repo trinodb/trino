@@ -941,6 +941,131 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastDateAtTimestampWithTimeZoneBound()
+    {
+        for (int precision : List.of(0, 3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastThroughVariant("DATE '73326-09-11'", type, "TIMESTAMP '73326-09-11 00:00:00 UTC'");
+            assertCastThroughVariant("DATE '-69387-04-23'", type, "TIMESTAMP '-69387-04-23 00:00:00 UTC'");
+
+            assertCastThroughVariantFails("DATE '73326-09-12'", "DATE", type, "Date cannot be represented as timestamp with time zone: 26062498");
+            assertCastThroughVariantFails("DATE '-69387-04-22'", "DATE", type, "Date cannot be represented as timestamp with time zone: -26062498");
+        }
+    }
+
+    @Test
+    void testCastTimestampAtTimestampWithTimeZoneBound()
+    {
+        for (int precision : List.of(0, 3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastThroughVariant("TIMESTAMP '73326-09-11 20:14:45'", type, "TIMESTAMP '73326-09-11 20:14:45 UTC'");
+            assertCastThroughVariant("TIMESTAMP '-69387-04-22 03:45:15'", type, "TIMESTAMP '-69387-04-22 03:45:15 UTC'");
+
+            assertCastThroughVariantFails("TIMESTAMP '73326-09-11 20:14:46'", "TIMESTAMP(0)", type, "Out of range for timestamp with time zone: 2251799813686000");
+            assertCastThroughVariantFails("TIMESTAMP '-69387-04-22 03:45:14'", "TIMESTAMP(0)", type, "Out of range for timestamp with time zone: -2251799813686000");
+            assertCastThroughVariantFails("TIMESTAMP '200000-01-01 00:00:00'", "TIMESTAMP(0)", type, "Out of range for timestamp with time zone: 6249223180800000");
+        }
+
+        for (int precision : List.of(3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+            assertCastThroughVariant("TIMESTAMP '73326-09-11 20:14:45.247'", type, "TIMESTAMP '73326-09-11 20:14:45.247 UTC'");
+            assertCastThroughVariant("TIMESTAMP '-69387-04-22 03:45:14.752'", type, "TIMESTAMP '-69387-04-22 03:45:14.752 UTC'");
+        }
+
+        for (int precision : List.of(6, 9, 12)) {
+            assertCastThroughVariant("TIMESTAMP '73326-09-11 20:14:45.247999'", "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision), "TIMESTAMP '73326-09-11 20:14:45.247999 UTC'");
+        }
+
+        assertCastThroughVariantFails("TIMESTAMP '73326-09-11 20:14:45.5'", "TIMESTAMP(1)", "TIMESTAMP(0) WITH TIME ZONE", "Out of range for timestamp with time zone: 2251799813686000");
+        for (int precision : List.of(3, 4)) {
+            assertCastThroughVariantFails("TIMESTAMP '73326-09-11 20:14:45.247999'", "TIMESTAMP(6)", "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision), "Out of range for timestamp with time zone: 2251799813685248");
+        }
+    }
+
+    @Test
+    void testCastStringAtTimestampWithTimeZoneBound()
+    {
+        for (int precision : List.of(3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastThroughVariant("VARCHAR '73326-09-11 20:14:45.247 UTC'", type, "TIMESTAMP '73326-09-11 20:14:45.247 UTC'");
+            assertCastThroughVariant("VARCHAR '-69387-04-22 03:45:14.752'", type, "TIMESTAMP '-69387-04-22 03:45:14.752 UTC'");
+        }
+
+        for (int precision : List.of(0, 3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastStringThroughVariantFails("73326-09-11 20:14:46 UTC", type);
+            assertCastStringThroughVariantFails("-69387-04-22 03:45:14 UTC", type);
+            assertCastStringThroughVariantFails("80000-01-01 00:00:00", type);
+            assertCastStringThroughVariantFails("99999999999-01-01", type);
+            assertCastStringThroughVariantFails("2020-01-01 00:00:00." + "1".repeat(50), type);
+        }
+    }
+
+    @Test
+    void testCastStringWithUnparsableNumberToTimestamp()
+    {
+        for (int precision : List.of(0, 3, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s)".formatted(precision);
+
+            assertCastStringThroughVariantFails("99999999999-01-01", type);
+            assertCastStringThroughVariantFails("-99999999999-01-01 00:00:00", type);
+            assertCastStringThroughVariantFails("2020-01-01 00:00:00." + "1".repeat(50), type);
+        }
+    }
+
+    @Test
+    void testCastStringWithSurroundingWhitespaceToTimestamp()
+    {
+        for (int precision : List.of(0, 3, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s)".formatted(precision);
+            assertCastThroughVariant("VARCHAR ' 2020-01-02 03:04:05 '", type, "TIMESTAMP '2020-01-02 03:04:05'");
+            assertCastThroughVariant("VARCHAR ' 2020-01-02 03:04:05 UTC '", type + " WITH TIME ZONE", "TIMESTAMP '2020-01-02 03:04:05 UTC'");
+        }
+    }
+
+    private void assertCastThroughVariant(String value, String type, String expected)
+    {
+        String expectedValue = "CAST(%s AS %s)".formatted(expected, type);
+        assertThat(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(value, type)))
+                .matches(expectedValue);
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS %s)".formatted(type))
+                .binding("a", value))
+                .matches(expectedValue);
+    }
+
+    private void assertCastStringThroughVariantFails(String value, String type)
+    {
+        String message = "Value cannot be cast to timestamp: " + value;
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS %s)".formatted(type))
+                .binding("a", "VARCHAR '%s'".formatted(value))::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage(message);
+        assertCastThroughVariantFails("VARCHAR '%s'".formatted(value), "VARCHAR", type, message);
+    }
+
+    private void assertCastThroughVariantFails(String value, String valueType, String type, String message)
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(value, type))::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage(message);
+
+        for (String expression : List.of(
+                "CAST(CAST(a AS VARIANT) AS %2$s)",
+                "CAST(CAST(ARRAY[a] AS VARIANT) AS ARRAY(%2$s))",
+                "CAST(CAST(MAP(ARRAY['k'], ARRAY[a]) AS VARIANT) AS MAP(VARCHAR, %2$s))",
+                "CAST(CAST(CAST(ROW(a) AS ROW(x %1$s)) AS VARIANT) AS ROW(x %2$s))")) {
+            assertTrinoExceptionThrownBy(assertions.expression(expression.formatted(valueType, type))
+                    .binding("a", value)::evaluate)
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage(message);
+        }
+    }
+
+    @Test
     void testCastWithUuid()
     {
         UUID uuid = UUID.fromString("123e4567-e89b-12d3-a456-426655440000");

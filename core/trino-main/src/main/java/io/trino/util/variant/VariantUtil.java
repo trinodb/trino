@@ -20,7 +20,9 @@ import io.airlift.slice.SliceOutput;
 import io.airlift.slice.Slices;
 import io.trino.operator.scalar.time.TimeOperators;
 import io.trino.operator.scalar.timestamp.DateToTimestampCast;
+import io.trino.operator.scalar.timestamp.TimestampToTimestampWithTimeZoneCast;
 import io.trino.operator.scalar.timestamp.VarcharToTimestampCast;
+import io.trino.operator.scalar.timestamptz.DateToTimestampWithTimeZoneCast;
 import io.trino.operator.scalar.timestamptz.VarcharToTimestampWithTimeZoneCast;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayBlockBuilder;
@@ -83,9 +85,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.TimeUnit;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.slice.SliceUtf8.trim;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.base.util.JsonUtils.jsonFactoryBuilder;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
@@ -776,13 +778,13 @@ public final class VariantUtil
                         // round is always required since the max precision is 6 (microseconds)
                         yield rescale(roundDiv(nanos, scaleFactor(precision, 9)), precision, 6);
                     }
-                    case STRING -> VarcharToTimestampCast.castToShortTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+                    case STRING -> VarcharToTimestampCast.castToShort(precision, VariantDecoder.getString(data, offset));
                     case BOOLEAN_TRUE, BOOLEAN_FALSE,
                          INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
                          BINARY, TIME_NTZ_MICROS, UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d): %s".formatted(precision, primitiveType));
                 };
             }
-            case SHORT_STRING -> VarcharToTimestampCast.castToShortTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+            case SHORT_STRING -> VarcharToTimestampCast.castToShort(precision, VariantDecoder.getString(data, offset));
             case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d): %s".formatted(precision, basicType));
         };
     }
@@ -820,13 +822,13 @@ public final class VariantUtil
                         }
                         yield new LongTimestamp(micros, nanosOfMicro * PICOSECONDS_PER_NANOSECOND);
                     }
-                    case STRING -> VarcharToTimestampCast.castToLongTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+                    case STRING -> VarcharToTimestampCast.castToLong(precision, VariantDecoder.getString(data, offset));
                     case BOOLEAN_TRUE, BOOLEAN_FALSE,
                          INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
                          BINARY, TIME_NTZ_MICROS, UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d): %s".formatted(precision, primitiveType));
                 };
             }
-            case SHORT_STRING -> VarcharToTimestampCast.castToLongTimestamp(precision, VariantDecoder.getStringUtf8(data, offset));
+            case SHORT_STRING -> VarcharToTimestampCast.castToLong(precision, VariantDecoder.getString(data, offset));
             case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d): %s".formatted(precision, basicType));
         };
     }
@@ -849,31 +851,33 @@ public final class VariantUtil
                 PrimitiveType primitiveType = Header.getPrimitiveType(header);
                 yield switch (primitiveType) {
                     case NULL -> null;
-                    case DATE -> packDateTimeWithZone(TimeUnit.DAYS.toMillis(VariantDecoder.getDate(data, offset)), UTC_KEY);
+                    case DATE -> DateToTimestampWithTimeZoneCast.castToShort(UTC_KEY, VariantDecoder.getDate(data, offset));
                     // round is always required as the max precision is 3 (milliseconds), and both micros and nanos have higher precision
-                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
-                        long micros = VariantDecoder.getTimestampMicros(data, offset);
-                        yield packDateTimeWithZone(rescale(roundDiv(micros, scaleFactor(precision, 6)), precision, 3), UTC_KEY);
-                    }
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> TimestampToTimestampWithTimeZoneCast.shortToShort(precision, UTC_KEY, VariantDecoder.getTimestampMicros(data, offset));
                     case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
                         long nanos = VariantDecoder.getTimestampNanos(data, offset);
                         yield packDateTimeWithZone(rescale(roundDiv(nanos, scaleFactor(precision, 9)), precision, 3), UTC_KEY);
                     }
-                    case STRING -> parseShortTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+                    case STRING -> parseShortTimestampWithTimeZone(VariantDecoder.getString(data, offset), precision);
                     case BOOLEAN_TRUE, BOOLEAN_FALSE,
                          INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
                          BINARY, TIME_NTZ_MICROS,
                          UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, primitiveType));
                 };
             }
-            case SHORT_STRING -> parseShortTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+            case SHORT_STRING -> parseShortTimestampWithTimeZone(VariantDecoder.getString(data, offset), precision);
             case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, basicType));
         };
     }
 
-    private static long parseShortTimestampWithTimeZone(String value, int precision)
+    private static long parseShortTimestampWithTimeZone(Slice value, int precision)
     {
-        return VarcharToTimestampWithTimeZoneCast.toShort(precision, value, timezone -> timezone == null ? UTC : ZoneId.of(timezone));
+        try {
+            return VarcharToTimestampWithTimeZoneCast.toShort(precision, trim(value), timezone -> timezone == null ? UTC : ZoneId.of(timezone));
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value.toStringUtf8(), e);
+        }
     }
 
     public static LongTimestampWithTimeZone asLongTimestampWithTimeZone(Variant variant, int precision)
@@ -894,20 +898,8 @@ public final class VariantUtil
                 PrimitiveType primitiveType = Header.getPrimitiveType(header);
                 yield switch (primitiveType) {
                     case NULL -> null;
-                    case DATE -> fromEpochMillisAndFraction(TimeUnit.DAYS.toMillis(VariantDecoder.getDate(data, offset)), 0, UTC_KEY);
-                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> {
-                        long micros = VariantDecoder.getTimestampMicros(data, offset);
-                        long millis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
-                        int microsOfMilli = floorMod(micros, MICROSECONDS_PER_MILLISECOND);
-                        if (precision < 6) {
-                            microsOfMilli = (int) round(microsOfMilli, 6 - precision);
-                            if (microsOfMilli == MICROSECONDS_PER_MILLISECOND) {
-                                millis++;
-                                microsOfMilli = 0;
-                            }
-                        }
-                        yield fromEpochMillisAndFraction(millis, microsOfMilli * PICOSECONDS_PER_MICROSECOND, UTC_KEY);
-                    }
+                    case DATE -> DateToTimestampWithTimeZoneCast.castToLong(UTC_KEY, VariantDecoder.getDate(data, offset));
+                    case TIMESTAMP_UTC_MICROS, TIMESTAMP_NTZ_MICROS -> TimestampToTimestampWithTimeZoneCast.shortToLong(6, precision, UTC_KEY, VariantDecoder.getTimestampMicros(data, offset));
                     case TIMESTAMP_UTC_NANOS, TIMESTAMP_NTZ_NANOS -> {
                         long nanos = VariantDecoder.getTimestampNanos(data, offset);
                         long millis = floorDiv(nanos, NANOSECONDS_PER_MILLISECOND);
@@ -921,21 +913,26 @@ public final class VariantUtil
                         }
                         yield fromEpochMillisAndFraction(millis, nanosOfMilli * PICOSECONDS_PER_NANOSECOND, UTC_KEY);
                     }
-                    case STRING -> parseLongTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+                    case STRING -> parseLongTimestampWithTimeZone(VariantDecoder.getString(data, offset), precision);
                     case BOOLEAN_TRUE, BOOLEAN_FALSE,
                          INT8, INT16, INT32, INT64, DECIMAL4, DECIMAL8, DECIMAL16, FLOAT, DOUBLE,
                          BINARY, TIME_NTZ_MICROS,
                          UUID -> throw new VariantCastException("Unsupported VARIANT primitive type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, primitiveType));
                 };
             }
-            case SHORT_STRING -> parseLongTimestampWithTimeZone(VariantDecoder.getStringUtf8(data, offset), precision);
+            case SHORT_STRING -> parseLongTimestampWithTimeZone(VariantDecoder.getString(data, offset), precision);
             case OBJECT, ARRAY -> throw new VariantCastException("Unsupported VARIANT type for cast to TIMESTAMP(%d) WITH TIME ZONE: %s".formatted(precision, basicType));
         };
     }
 
-    private static LongTimestampWithTimeZone parseLongTimestampWithTimeZone(String value, int precision)
+    private static LongTimestampWithTimeZone parseLongTimestampWithTimeZone(Slice value, int precision)
     {
-        return VarcharToTimestampWithTimeZoneCast.toLong(precision, value, timezone -> timezone == null ? UTC : ZoneId.of(timezone));
+        try {
+            return VarcharToTimestampWithTimeZoneCast.toLong(precision, trim(value), timezone -> timezone == null ? UTC : ZoneId.of(timezone));
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_CAST_ARGUMENT, "Value cannot be cast to timestamp: " + value.toStringUtf8(), e);
+        }
     }
 
     public static Slice asUuid(Variant variant)
