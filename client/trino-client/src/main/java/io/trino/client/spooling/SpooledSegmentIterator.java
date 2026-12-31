@@ -17,6 +17,8 @@ import com.google.common.collect.AbstractIterator;
 import com.google.common.io.Closer;
 import io.trino.client.CloseableIterator;
 import io.trino.client.QueryDataDecoder;
+import io.trino.client.spooling.SegmentPrefetcher.PrefetchTask;
+import jakarta.annotation.Nullable;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -41,12 +43,19 @@ class SpooledSegmentIterator
     private final QueryDataDecoder decoder;
     private final Closer closer = Closer.create();
     private final LoadCancellation cancellation = new LoadCancellation();
+    @Nullable
+    private final PrefetchTask prefetched;
     private long currentRow;
     private boolean loaded;
     private boolean closed;
     private Iterator<List<Object>> iterator;
 
     public SpooledSegmentIterator(SpooledSegment spooledSegment, SegmentLoader loader, QueryDataDecoder decoder)
+    {
+        this(spooledSegment, loader, decoder, null);
+    }
+
+    public SpooledSegmentIterator(SpooledSegment spooledSegment, SegmentLoader loader, QueryDataDecoder decoder, @Nullable PrefetchTask prefetched)
     {
         this.segment = requireNonNull(spooledSegment, "spooledSegment is null");
         this.rowsCount = spooledSegment.getRowsCount();
@@ -55,6 +64,11 @@ class SpooledSegmentIterator
         // Register acknowledgement first so Closer (LIFO) closes the decoder and stream before acknowledging.
         // Failed segments are acknowledged too so storage can reclaim them immediately instead of waiting for TTL.
         closer.register(() -> loader.acknowledge(segment));
+        this.prefetched = prefetched;
+        if (prefetched != null) {
+            // Aborts the download, and releases the memory of a segment that was never asked for
+            closer.register(prefetched::cancel);
+        }
     }
 
     public void load()
@@ -63,14 +77,25 @@ class SpooledSegmentIterator
         checkState(!loaded, "Iterator is already loaded");
         checkState(iterator == null, "Iterator should be unloaded");
 
+        // A prefetch that failed before the segment is asked for may have failed long ago, on a fault that is over,
+        // so the segment is downloaded on demand, as it would be without prefetching
+        IOException prefetchFailure = prefetched == null ? null : prefetched.failure();
         try {
-            InputStream stream = closer.register(loader.load(segment, cancellation::onLoad));
-            iterator = closer.register(decoder.decode(stream, segment.getMetadata()));
+            if (prefetched != null && prefetchFailure == null) {
+                iterator = closer.register(decoder.decode(prefetched.await(), segment.getMetadata()));
+            }
+            else {
+                InputStream stream = closer.register(loader.load(segment, cancellation::onLoad));
+                iterator = closer.register(decoder.decode(stream, segment.getMetadata()));
+            }
             // A segment that declares no rows has no last row to make this check with
             verify(rowsCount > 0 || !iterator.hasNext(), "Segment has more rows than the %s declared", rowsCount);
             loaded = true;
         }
         catch (Throwable t) {
+            if (prefetchFailure != null && prefetchFailure != t) {
+                t.addSuppressed(prefetchFailure);
+            }
             try {
                 closer.close();
             }
@@ -93,7 +118,14 @@ class SpooledSegmentIterator
      */
     public void abort()
     {
-        cancellation.cancel();
+        try {
+            if (prefetched != null) {
+                prefetched.cancel();
+            }
+        }
+        finally {
+            cancellation.cancel();
+        }
     }
 
     public void unload()

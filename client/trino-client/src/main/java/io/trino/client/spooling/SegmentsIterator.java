@@ -13,9 +13,11 @@
  */
 package io.trino.client.spooling;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.AbstractIterator;
 import io.trino.client.CloseableIterator;
 import io.trino.client.QueryDataDecoder;
+import io.trino.client.spooling.SegmentPrefetcher.PrefetchTask;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -34,16 +36,25 @@ public class SegmentsIterator
     private final SegmentLoader loader;
     private final QueryDataDecoder decoder;
     private final Deque<Segment> remainingSegments;
+    private final SegmentPrefetcher prefetcher;
     // Held while a row is computed, so that close() releases a segment only when no other thread is reading it
     private final ReentrantLock lock = new ReentrantLock();
     private volatile CloseableIterator<List<Object>> currentIterator;
     private volatile boolean closed;
+    private boolean prefetchStarted;
 
     public SegmentsIterator(SegmentLoader loader, QueryDataDecoder decoder, List<Segment> segments)
+    {
+        this(loader, decoder, segments, new SegmentPrefetcher(loader));
+    }
+
+    @VisibleForTesting
+    SegmentsIterator(SegmentLoader loader, QueryDataDecoder decoder, List<Segment> segments, SegmentPrefetcher prefetcher)
     {
         verify(!segments.isEmpty(), "Expected at least a single segment to iterate over");
         this.loader = requireNonNull(loader, "loader is null");
         this.decoder = requireNonNull(decoder, "decoder is null");
+        this.prefetcher = requireNonNull(prefetcher, "prefetcher is null");
         this.remainingSegments = new ArrayDeque<>(segments);
         this.currentIterator = iterate(this.remainingSegments.removeFirst());
     }
@@ -54,19 +65,36 @@ public class SegmentsIterator
         lock.lock();
         try {
             checkState(!closed, "Iterator is already closed");
+            if (!prefetchStarted) {
+                // Not in the constructor, so that a result set that is never read downloads nothing
+                prefetchStarted = true;
+                prefetcher.fill(remainingSegments);
+            }
             if (currentIterator.hasNext()) {
                 return currentIterator.next();
             }
 
-            // Current iterator exhausted, move to next one
-            if (remainingSegments.isEmpty()) {
+            // Current iterator exhausted, move to next one. Prefetched segments come before the remaining ones.
+            PrefetchTask prefetched = prefetcher.poll();
+            if (prefetched != null) {
+                currentIterator = new SpooledSegmentIterator(prefetched.segment(), loader, decoder, prefetched);
+            }
+            else if (!remainingSegments.isEmpty()) {
+                currentIterator = iterate(remainingSegments.removeFirst());
+            }
+            else {
                 return endOfData();
             }
-            currentIterator = iterate(remainingSegments.removeFirst());
             // Checked again once the iterator is visible to close(), which then either aborts it or is seen here
             checkState(!closed, "Iterator is already closed");
+            prefetcher.fill(remainingSegments);
             verify(currentIterator.hasNext(), "New current iterator is empty");
             return currentIterator.next();
+        }
+        catch (Throwable t) {
+            // A failed iterator cannot be read again, so what it holds is released now, and not only when it is closed
+            releaseSegments(t);
+            throw t;
         }
         finally {
             lock.unlock();
@@ -110,21 +138,7 @@ public class SegmentsIterator
 
         lock.lock();
         try {
-            try {
-                currentIterator.close();
-            }
-            catch (IOException | RuntimeException e) {
-                exception.addSuppressed(e);
-            }
-
-            while (!remainingSegments.isEmpty()) {
-                try {
-                    iterate(remainingSegments.removeFirst()).close();
-                }
-                catch (IOException | RuntimeException e) {
-                    exception.addSuppressed(e);
-                }
-            }
+            releaseSegments(exception);
         }
         finally {
             lock.unlock();
@@ -135,9 +149,45 @@ public class SegmentsIterator
         }
     }
 
+    // Closes and acknowledges every segment, adding what goes wrong to the failure. The lock must be held.
+    private void releaseSegments(Throwable failure)
+    {
+        try {
+            currentIterator.close();
+        }
+        catch (IOException | RuntimeException e) {
+            addSuppressed(failure, e);
+        }
+
+        for (PrefetchTask prefetched = prefetcher.poll(); prefetched != null; prefetched = prefetcher.poll()) {
+            try {
+                new SpooledSegmentIterator(prefetched.segment(), loader, decoder, prefetched).close();
+            }
+            catch (IOException | RuntimeException e) {
+                addSuppressed(failure, e);
+            }
+        }
+
+        while (!remainingSegments.isEmpty()) {
+            try {
+                iterate(remainingSegments.removeFirst()).close();
+            }
+            catch (IOException | RuntimeException e) {
+                addSuppressed(failure, e);
+            }
+        }
+    }
+
+    private static void addSuppressed(Throwable failure, Throwable suppressed)
+    {
+        if (suppressed != failure) {
+            failure.addSuppressed(suppressed);
+        }
+    }
+
     @Override
     public String toString()
     {
-        return "SegmentsIterator{currentIterator=" + currentIterator + ", remainingSegments=" + remainingSegments + "}";
+        return "SegmentsIterator{currentIterator=" + currentIterator + ", prefetchedSegments=" + prefetcher + ", remainingSegments=" + remainingSegments + "}";
     }
 }
