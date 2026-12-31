@@ -1000,6 +1000,7 @@ class TestVariantOperators
             assertCastStringThroughVariantFails("73326-09-11 20:14:46 UTC", type);
             assertCastStringThroughVariantFails("-69387-04-22 03:45:14 UTC", type);
             assertCastStringThroughVariantFails("80000-01-01 00:00:00", type);
+            assertCastStringThroughVariantFails("300000000-01-01 00:00:00", type);
             assertCastStringThroughVariantFails("99999999999-01-01", type);
             assertCastStringThroughVariantFails("2020-01-01 00:00:00." + "1".repeat(50), type);
         }

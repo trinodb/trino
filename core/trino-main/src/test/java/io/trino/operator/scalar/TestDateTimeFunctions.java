@@ -244,7 +244,7 @@ public class TestDateTimeFunctions
 
         assertTrinoExceptionThrownBy(assertions.function("from_unixtime_nanos", "DECIMAL '123456789123456789000000000'")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
-                .hasMessage("long overflow");
+                .hasMessage("Millis overflow: epochSecond=123456789123456789, millisOfSecond=0");
     }
 
     @Test

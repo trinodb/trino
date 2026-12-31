@@ -2042,16 +2042,18 @@ public class TestTimestampWithTimeZone
                     "-584552079-01-01 00:00:00",
                     "999999999-12-31 23:59:59.999",
                     "-999999999-01-01 00:00:00")) {
-                assertTrinoExceptionThrownBy(assertions.expression("CAST(%s '%s' AS TIMESTAMP(3) WITH TIME ZONE)".formatted(type, value + zone), session)::evaluate)
-                        .hasErrorCode(INVALID_CAST_ARGUMENT)
-                        .hasMessage("Value cannot be cast to timestamp: " + value + zone);
-                assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS TIMESTAMP(3) WITH TIME ZONE)", session)
-                        .binding("a", "%s '%s'".formatted(type, value + zone))::evaluate)
-                        .hasErrorCode(INVALID_CAST_ARGUMENT)
-                        .hasMessage("Value cannot be cast to timestamp: " + value + zone);
-                assertThat(assertions.expression("TRY_CAST(a AS TIMESTAMP(3) WITH TIME ZONE)", session)
-                        .binding("a", "%s '%s'".formatted(type, value + zone)))
-                        .isNull(createTimestampWithTimeZoneType(3));
+                for (int precision : List.of(3, 6, 12)) {
+                    assertTrinoExceptionThrownBy(assertions.expression("CAST(%s '%s' AS TIMESTAMP(%s) WITH TIME ZONE)".formatted(type, value + zone, precision), session)::evaluate)
+                            .hasErrorCode(INVALID_CAST_ARGUMENT)
+                            .hasMessage("Value cannot be cast to timestamp: " + value + zone);
+                    assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS TIMESTAMP(%s) WITH TIME ZONE)".formatted(precision), session)
+                            .binding("a", "%s '%s'".formatted(type, value + zone))::evaluate)
+                            .hasErrorCode(INVALID_CAST_ARGUMENT)
+                            .hasMessage("Value cannot be cast to timestamp: " + value + zone);
+                    assertThat(assertions.expression("TRY_CAST(a AS TIMESTAMP(%s) WITH TIME ZONE)".formatted(precision), session)
+                            .binding("a", "%s '%s'".formatted(type, value + zone)))
+                            .isNull(createTimestampWithTimeZoneType(precision));
+                }
             }
         }
     }
