@@ -88,7 +88,7 @@ public final class SpillPathSelector
     }
 
     /// Returns a path that passes the first of the free space checks that any healthy path passes.
-    synchronized Path nextSpillPath(FreeSpaceCheck... freeSpaceChecks)
+    public synchronized Path nextSpillPath(FreeSpaceCheck... freeSpaceChecks)
     {
         int spillPathsCount = spillPaths.size();
         for (FreeSpaceCheck freeSpaceCheck : freeSpaceChecks) {
@@ -163,7 +163,7 @@ public final class SpillPathSelector
         }
     }
 
-    interface FreeSpaceCheck
+    public interface FreeSpaceCheck
     {
         boolean hasEnoughDiskSpace(Path path)
                 throws IOException;
