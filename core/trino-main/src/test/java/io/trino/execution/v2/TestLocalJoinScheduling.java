@@ -1636,7 +1636,9 @@ final class TestLocalJoinScheduling
         var deserializer = createTestingPagesSerdeFactory(getExchangeCompressionCodec(TEST_SESSION)).createDeserializer(Optional.empty());
         ImmutableList.Builder<Page> output = ImmutableList.builder();
         long token = 0;
-        long deadline = System.nanoTime() + SECONDS.toNanos(10);
+        // A spilled window sends no output until its merge finishes, which CI runners reach 4-13x later
+        // than a workstation; the class @Timeout still catches a hang
+        long deadline = System.nanoTime() + SECONDS.toNanos(25);
         while (true) {
             long remainingNanos = deadline - System.nanoTime();
             if (remainingNanos <= 0) {
