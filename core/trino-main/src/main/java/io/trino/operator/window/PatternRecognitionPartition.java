@@ -43,6 +43,7 @@ import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.sql.planner.plan.RowsPerMatch.WINDOW;
 import static java.lang.Math.max;
 
@@ -373,9 +374,6 @@ public final class PatternRecognitionPartition
     {
         peerGroupStart = currentPosition;
         // find end of peer group
-        peerGroupEnd = peerGroupStart + 1;
-        while ((peerGroupEnd < partitionEnd) && pagesIndex.positionIdenticalToPosition(peerGroupHashStrategy, peerGroupStart, peerGroupEnd)) {
-            peerGroupEnd++;
-        }
+        peerGroupEnd = findEndPosition(peerGroupStart, partitionEnd, (first, second) -> pagesIndex.positionIdenticalToPosition(peerGroupHashStrategy, first, second));
     }
 }

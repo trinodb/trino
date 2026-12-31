@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import io.trino.operator.PagesHashStrategy;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexComparator;
+import io.trino.operator.PositionSearcher.PositionComparator;
 import io.trino.operator.WindowOperator.FrameBoundKey;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.BlockBuilder;
@@ -30,6 +31,7 @@ import java.util.Map;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static io.trino.operator.PositionSearcher.findEndPosition;
 import static io.trino.operator.WindowOperator.FrameBoundKey.Type.END;
 import static io.trino.operator.WindowOperator.FrameBoundKey.Type.START;
 import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
@@ -46,7 +48,7 @@ public final class RegularWindowPartition
     private final int[] outputChannels;
     private final List<MappedWindowFunction> windowFunctions;
 
-    private final PagesHashStrategy peerGroupHashStrategy;
+    private final PositionComparator peerGroupComparator;
 
     private int peerGroupStart;
     private int peerGroupEnd;
@@ -67,13 +69,15 @@ public final class RegularWindowPartition
             PagesHashStrategy peerGroupHashStrategy,
             Map<FrameBoundKey, PagesIndexComparator> frameBoundComparators)
     {
+        checkArgument(partitionStart >= 0 && partitionStart < partitionEnd, "Invalid partition range [%s, %s)", partitionStart, partitionEnd);
+
         this.pagesIndex = pagesIndex;
         this.partitionStart = partitionStart;
         this.partitionEnd = partitionEnd;
         this.outputChannels = outputChannels;
         this.windowFunctions = ImmutableList.copyOf(windowFunctions);
         this.frames = ImmutableList.copyOf(frames);
-        this.peerGroupHashStrategy = peerGroupHashStrategy;
+        this.peerGroupComparator = (first, second) -> pagesIndex.positionIdenticalToPosition(peerGroupHashStrategy, first, second);
 
         // reset functions for new partition
         WindowIndex windowIndex = new PagesWindowIndex(pagesIndex, partitionStart, partitionEnd);
@@ -255,9 +259,6 @@ public final class RegularWindowPartition
         currentGroupIndex++;
         peerGroupStart = currentPosition;
         // find end of peer group
-        peerGroupEnd = peerGroupStart + 1;
-        while ((peerGroupEnd < partitionEnd) && pagesIndex.positionIdenticalToPosition(peerGroupHashStrategy, peerGroupStart, peerGroupEnd)) {
-            peerGroupEnd++;
-        }
+        peerGroupEnd = findEndPosition(peerGroupStart, partitionEnd, peerGroupComparator);
     }
 }
