@@ -37,9 +37,13 @@ public class GcsFileIterator
     {
         this.location = requireNonNull(location, "location is null");
         this.blobIterator = page.streamAll()
-                .filter(blob -> !blob.isDirectory())
-                .filter(blob -> !blob.getName().endsWith("/"))
+                .filter(GcsFileIterator::isFile)
                 .iterator();
+    }
+
+    static boolean isFile(Blob blob)
+    {
+        return !blob.isDirectory() && !blob.getName().endsWith("/");
     }
 
     @Override
