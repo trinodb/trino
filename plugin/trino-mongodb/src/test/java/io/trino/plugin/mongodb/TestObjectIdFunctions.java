@@ -27,7 +27,9 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.time.ZonedDateTime;
 
 import static io.trino.plugin.mongodb.ObjectIdType.OBJECT_ID;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.time.ZoneOffset.UTC;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -103,6 +105,50 @@ public class TestObjectIdFunctions
         assertThat(assertions.function("timestamp_objectid", "TIMESTAMP '1979-09-05 22:51:36 +00:00'"))
                 .hasType(OBJECT_ID)
                 .isEqualTo(new SqlVarbinary(new ObjectId("123456780000000000000000").toByteArray()));
+    }
+
+    @Test
+    public void testTimestampObjectidMinimum()
+    {
+        assertThat(assertions.function("timestamp_objectid", "TIMESTAMP '1970-01-01 00:00:00 UTC'"))
+                .hasType(OBJECT_ID)
+                .isEqualTo(new SqlVarbinary(new ObjectId("000000000000000000000000").toByteArray()));
+    }
+
+    @Test
+    public void testTimestampObjectidAboveSignedIntegerLimit()
+    {
+        assertThat(assertions.function("timestamp_objectid", "TIMESTAMP '2070-01-01 00:00:00 UTC'"))
+                .hasType(OBJECT_ID)
+                .isEqualTo(new SqlVarbinary(new ObjectId("bc1913800000000000000000").toByteArray()));
+    }
+
+    @Test
+    public void testTimestampObjectidMaximum()
+    {
+        assertThat(assertions.function("timestamp_objectid", "TIMESTAMP '2106-02-07 06:28:15 UTC'"))
+                .hasType(OBJECT_ID)
+                .isEqualTo(new SqlVarbinary(new ObjectId("ffffffff0000000000000000").toByteArray()));
+    }
+
+    @Test
+    public void testTimestampObjectidOutOfRange()
+    {
+        assertTrinoExceptionThrownBy(assertions.function("timestamp_objectid", "TIMESTAMP '1969-12-31 23:59:59 UTC'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp cannot be represented as ObjectId: 1969-12-31 23:59:59 UTC");
+
+        assertTrinoExceptionThrownBy(assertions.function("timestamp_objectid", "TIMESTAMP '1970-01-01 00:59:59 +01:00'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp cannot be represented as ObjectId: 1970-01-01 00:59:59 +01:00");
+
+        assertTrinoExceptionThrownBy(assertions.function("timestamp_objectid", "TIMESTAMP '2106-02-07 06:28:16 UTC'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp cannot be represented as ObjectId: 2106-02-07 06:28:16 UTC");
+
+        assertTrinoExceptionThrownBy(assertions.function("timestamp_objectid", "TIMESTAMP '2200-01-01 00:00:00 UTC'")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("Timestamp cannot be represented as ObjectId: 2200-01-01 00:00:00 UTC");
     }
 
     @Test
