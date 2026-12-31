@@ -83,7 +83,7 @@ public final class StringFunctions
     public static final String SPACE_TRIMMED_LENGTH_FUNCTION_NAME = "$space_trimmed_length";
 
     // See jdk.internal.util.ArraysSupport#SOFT_MAX_ARRAY_LENGTH for an explanation
-    private static final int MAX_PAD_RESULT_SIZE = Integer.MAX_VALUE - 8;
+    private static final int MAX_RESULT_SIZE = Integer.MAX_VALUE - 8;
 
     private static final byte[] ASCII_IDENTITY = new byte[128];
 
@@ -192,7 +192,7 @@ public final class StringFunctions
     }
 
     @Description("Greedily replaces occurrences of a pattern with a string")
-    @ScalarFunction(neverFails = true)
+    @ScalarFunction
     @LiteralParameters({"x", "y", "z", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + z * (x + 1))")
     @SqlType("varchar(u)")
@@ -201,7 +201,11 @@ public final class StringFunctions
         // Empty search?
         if (search.length() == 0) {
             // With empty `search` we insert `replace` in front of every character and the end
-            Slice buffer = Slices.allocate((countCodePoints(str) + 1) * replace.length() + str.length());
+            long resultBytes = (long) str.length() + replace.length();
+            for (int i = 0; i < str.length(); i += lengthOfCodePointSafe(str, i)) {
+                resultBytes += replace.length();
+            }
+            Slice buffer = Slices.allocate(checkReplaceResultSize(resultBytes));
             // Always start with replace
             buffer.setBytes(0, replace);
             int indexBuffer = replace.length();
@@ -221,6 +225,9 @@ public final class StringFunctions
 
             return buffer;
         }
+
+        checkReplaceResultFits(str, search, replace);
+
         // Allocate a reasonable buffer
         Slice buffer = Slices.allocate(str.length());
 
@@ -256,6 +263,33 @@ public final class StringFunctions
         }
 
         return buffer.slice(0, indexBuffer);
+    }
+
+    /// Fails if replacing a non-empty search string gives a result that is too large. Counting the matches takes an
+    /// extra pass over the value, so it is done only if a value of this length could have enough matches to exceed the
+    /// limit.
+    static void checkReplaceResultFits(Slice str, Slice search, Slice replace)
+    {
+        if (replace.length() <= search.length()) {
+            return;
+        }
+
+        long growthPerMatch = replace.length() - search.length();
+        int maxMatches = str.length() / search.length();
+        if (str.length() + maxMatches * growthPerMatch <= MAX_RESULT_SIZE) {
+            return;
+        }
+
+        long resultBytes = str.length();
+        for (int match = str.indexOf(search); match >= 0 && resultBytes <= MAX_RESULT_SIZE; match = str.indexOf(search, match + search.length())) {
+            resultBytes += growthPerMatch;
+        }
+        checkReplaceResultSize(resultBytes);
+    }
+
+    private static int checkReplaceResultSize(long sizeInBytes)
+    {
+        return checkResultSize(sizeInBytes, "Replaced value is too large");
     }
 
     @ColumnarScalar
@@ -1067,7 +1101,12 @@ public final class StringFunctions
 
     static int checkPadResultSize(long sizeInBytes)
     {
-        checkCondition(sizeInBytes <= MAX_PAD_RESULT_SIZE, INVALID_FUNCTION_ARGUMENT, "Padded value is too large");
+        return checkResultSize(sizeInBytes, "Padded value is too large");
+    }
+
+    private static int checkResultSize(long sizeInBytes, String errorMessage)
+    {
+        checkCondition(sizeInBytes <= MAX_RESULT_SIZE, INVALID_FUNCTION_ARGUMENT, errorMessage);
         return (int) sizeInBytes;
     }
 

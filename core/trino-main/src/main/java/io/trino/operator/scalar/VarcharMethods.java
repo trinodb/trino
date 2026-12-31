@@ -51,7 +51,7 @@ public final class VarcharMethods
     }
 
     @Description("Greedily replaces occurrences of a pattern with a string")
-    @ScalarFunction(value = "replace", neverFails = true)
+    @ScalarFunction("replace")
     @InstanceMethod
     @LiteralParameters({"x", "y", "z", "u"})
     @Constraint(variable = "u", expression = "min(2147483647, x + z * (x + 1))")

@@ -42,6 +42,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.semiJoin;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
@@ -198,5 +199,29 @@ public class TestPredicatePushdownWithoutDynamicFilter
                                                         tableScan("lineitem", ImmutableMap.of(
                                                                 "LINEITEM_OK", "orderkey",
                                                                 "LINEITEM_LINENUMBER", "linenumber"))))))));
+    }
+
+    @Test
+    public void testReplaceThatCannotGrowValueIsPushedBelowJoin()
+    {
+        ResolvedFunction replace = FUNCTIONS.resolveFunction("replace", fromTypes(createVarcharType(25), createVarcharType(1), createVarcharType(0)));
+        for (String call : ImmutableList.of("replace(c.name, '#', '')", "(c.name).replace('#', '')")) {
+            assertPlan("SELECT o.orderkey FROM orders o JOIN customer c ON o.custkey = c.custkey WHERE " + call + " = 'Customer000000001'",
+                    output(
+                            join(INNER, builder -> builder
+                                    .equiCriteria("O_CUSTKEY", "C_CUSTKEY")
+                                    .left(tableScan("orders", ImmutableMap.of("O_CUSTKEY", "custkey")))
+                                    .right(
+                                            anyTree(
+                                                    filter(
+                                                            comparison(
+                                                                    EQUAL,
+                                                                    new Call(replace, ImmutableList.of(
+                                                                            new Reference(createVarcharType(25), "C_NAME"),
+                                                                            new Constant(createVarcharType(1), Slices.utf8Slice("#")),
+                                                                            new Constant(createVarcharType(0), Slices.EMPTY_SLICE))),
+                                                                    new Constant(createVarcharType(25), Slices.utf8Slice("Customer000000001"))),
+                                                            tableScan("customer", ImmutableMap.of("C_CUSTKEY", "custkey", "C_NAME", "name"))))))));
+        }
     }
 }

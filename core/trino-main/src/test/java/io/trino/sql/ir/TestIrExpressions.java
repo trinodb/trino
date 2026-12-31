@@ -86,6 +86,7 @@ public class TestIrExpressions
     private static final CharVarcharCoercion CHAR_VARCHAR_COERCION = getCharVarcharCoercion(TEST_SESSION);
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution(createTestTransactionManager(), PLANNER_CONTEXT);
     private static final ResolvedFunction LENGTH = FUNCTIONS.resolveFunction("length", fromTypes(VARCHAR));
+    private static final ResolvedFunction REPLACE = FUNCTIONS.resolveFunction("replace", fromTypes(VARCHAR, VARCHAR, VARCHAR));
     private static final ResolvedFunction SPLIT_PART = FUNCTIONS.resolveFunction("split_part", fromTypes(VARCHAR, VARCHAR, BIGINT));
     private static final ResolvedFunction NEGATION_BIGINT = new TestingFunctionResolution().resolveOperator(NEGATION, ImmutableList.of(BIGINT));
     private static final ResolvedFunction RANDOM = new TestingFunctionResolution().resolveFunction("random", fromTypes());
@@ -261,6 +262,73 @@ public class TestIrExpressions
     {
         ResolvedFunction function = FUNCTIONS.resolveFunction("mod", fromTypes(leftType, right.type()));
         return mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(function, ImmutableList.of(new Reference(leftType, "x"), right)));
+    }
+
+    @Test
+    public void testMayFailReplaceByConstant()
+    {
+        // An empty replacement never grows the value
+        assertThat(replaceMayFail(varcharConstant("-"), varcharConstant(""))).isFalse();
+        assertThat(replaceMayFail(varcharConstant(""), varcharConstant(""))).isFalse();
+        assertThat(replaceMayFail(new Reference(VARCHAR, "search"), varcharConstant(""))).isFalse();
+
+        // Other replacements grow the value only when they are longer than the search in bytes
+        assertThat(replaceMayFail(varcharConstant(","), varcharConstant("."))).isFalse();
+        assertThat(replaceMayFail(varcharConstant("abc"), varcharConstant("x"))).isFalse();
+        assertThat(replaceMayFail(varcharConstant("ab"), varcharConstant("\u0105"))).isFalse();
+        assertThat(replaceMayFail(varcharConstant("a"), varcharConstant("\u0105"))).isTrue();
+        assertThat(replaceMayFail(varcharConstant("-"), varcharConstant("--"))).isTrue();
+        assertThat(replaceMayFail(varcharConstant(""), varcharConstant("x"))).isTrue();
+
+        // The result is null when any argument is null
+        assertThat(replaceMayFail(varcharConstant("-"), constantNull(VARCHAR))).isFalse();
+        assertThat(replaceMayFail(constantNull(VARCHAR), varcharConstant("abc"))).isFalse();
+    }
+
+    @Test
+    public void testMayFailReplaceByReference()
+    {
+        assertThat(replaceMayFail(varcharConstant("abc"), new Reference(VARCHAR, "replacement"))).isTrue();
+        assertThat(replaceMayFail(new Reference(VARCHAR, "search"), varcharConstant("x"))).isTrue();
+    }
+
+    @Test
+    public void testMayFailReplaceOfFailingValue()
+    {
+        Expression value = new Call(SPLIT_PART, ImmutableList.of(new Reference(VARCHAR, "x"), varcharConstant(","), new Reference(BIGINT, "index")));
+        assertThat(mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(REPLACE, ImmutableList.of(value, varcharConstant("-"), varcharConstant(""))))).isTrue();
+    }
+
+    @Test
+    public void testMayFailCustomReplaceOverload()
+    {
+        TestingFunctionResolution functions = new TestingFunctionResolution(InternalFunctionBundle.builder()
+                .scalars(CustomReplace.class)
+                .build());
+        ResolvedFunction replace = functions.resolveFunction("replace", fromTypes(BIGINT, VARCHAR, VARCHAR));
+        assertThat(mayFail(functions.getPlannerContext(), CHAR_VARCHAR_COERCION, new Call(replace, ImmutableList.of(new Reference(BIGINT, "x"), varcharConstant("-"), varcharConstant(""))))).isTrue();
+    }
+
+    public static final class CustomReplace
+    {
+        private CustomReplace() {}
+
+        @ScalarFunction("replace")
+        @SqlType(StandardTypes.BIGINT)
+        public static long replace(@SqlType(StandardTypes.BIGINT) long value, @SqlType(StandardTypes.VARCHAR) Slice search, @SqlType(StandardTypes.VARCHAR) Slice replacement)
+        {
+            return Long.parseLong(Long.toString(value).replace(search.toStringUtf8(), replacement.toStringUtf8()));
+        }
+    }
+
+    private static boolean replaceMayFail(Expression search, Expression replacement)
+    {
+        return mayFail(PLANNER_CONTEXT, CHAR_VARCHAR_COERCION, new Call(REPLACE, ImmutableList.of(new Reference(VARCHAR, "x"), search, replacement)));
+    }
+
+    private static Constant varcharConstant(String value)
+    {
+        return new Constant(VARCHAR, utf8Slice(value));
     }
 
     @Test
