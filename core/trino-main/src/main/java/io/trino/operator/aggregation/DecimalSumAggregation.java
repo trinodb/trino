@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowState;
+import io.trino.operator.window.ReusableWindowAccumulator.ExactRemoval;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.Int128ArrayBlock;
@@ -101,7 +102,7 @@ public final class DecimalSumAggregation
     }
 
     public static class DecimalSumWindowAccumulator
-            implements WindowAccumulator
+            implements ExactRemoval
     {
         // sum[0] is the high 64 bits, sum[1] the low 64 bits of the running 128-bit sum
         private final long[] sum;

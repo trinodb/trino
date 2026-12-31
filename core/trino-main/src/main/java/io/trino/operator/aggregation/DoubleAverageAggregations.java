@@ -28,6 +28,7 @@ import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowIndex;
 import io.trino.spi.type.StandardTypes;
 
+import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 
 @AggregationFunction(value = "avg", windowAccumulator = DoubleAverageAggregations.DoubleAverageWindowAccumulator.class)
@@ -99,8 +100,9 @@ public final class DoubleAverageAggregations
         @Override
         public void addInput(WindowIndex index, int startPosition, int endPosition)
         {
+            boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!index.isNull(0, i)) {
+                if (!checkNulls || !index.isNull(0, i)) {
                     sum += index.getDouble(0, i);
                     count++;
                 }
@@ -115,8 +117,9 @@ public final class DoubleAverageAggregations
                 return false;
             }
 
+            boolean checkNulls = mayHaveNull(index, 0);
             for (int i = startPosition; i <= endPosition; i++) {
-                if (!index.isNull(0, i)) {
+                if (!checkNulls || !index.isNull(0, i)) {
                     sum -= index.getDouble(0, i);
                     count--;
                 }

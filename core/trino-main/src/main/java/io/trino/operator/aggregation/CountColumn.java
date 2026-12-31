@@ -16,6 +16,7 @@ package io.trino.operator.aggregation;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.LongState;
 import io.trino.operator.window.CombinableWindowAccumulator;
+import io.trino.operator.window.ReusableWindowAccumulator.ExactRemoval;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.function.AggregationFunction;
@@ -63,7 +64,7 @@ public final class CountColumn
     }
 
     public static class CountColumnWindowAccumulator
-            implements CombinableWindowAccumulator
+            implements CombinableWindowAccumulator, ExactRemoval
     {
         private long count;
 

@@ -16,14 +16,37 @@ package io.trino.operator.window;
 import io.trino.spi.function.WindowAccumulator;
 
 /**
- * A removable window accumulator whose incremental state can stop being reusable after rounding or
- * floating-point overflow, requiring {@link AggregateWindowFunction} to rebuild the frame in frame order.
+ * Describes when a removable window accumulator can be updated incrementally.
  */
 public interface ReusableWindowAccumulator
         extends WindowAccumulator
 {
+    /**
+     * Returns whether the accumulator state can continue to be updated incrementally without rebuilding
+     * the frame in frame order.
+     */
     default boolean hasReusableState()
     {
         return true;
+    }
+
+    /**
+     * Returns whether {@link #removeInput} reverses {@link #addInput} without rounding while
+     * {@link #hasReusableState()} is {@code true}. Floating-point accumulators return {@code false}
+     * so {@code EXCLUDE} frames keep accumulating the contiguous frame before removing the excluded hole.
+     */
+    default boolean hasExactRemoval()
+    {
+        return false;
+    }
+
+    interface ExactRemoval
+            extends ReusableWindowAccumulator
+    {
+        @Override
+        default boolean hasExactRemoval()
+        {
+            return true;
+        }
     }
 }

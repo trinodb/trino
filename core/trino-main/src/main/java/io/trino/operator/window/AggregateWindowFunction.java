@@ -38,21 +38,18 @@ public class AggregateWindowFunction
     private WindowIndex windowIndex;
     private WindowAccumulator accumulator;
     private boolean checkReusableState;
+    private boolean hasExactRemoval;
     private int currentStart;
     private int currentEnd;
 
-    // When a hole is applied to a removable accumulator (see processRow), the accumulator holds the
-    // contiguous [currentStart, currentEnd] with these positions removed (the EXCLUDE hole), except for
-    // holeKeptRow, which lies within the hole and is retained (EXCLUDE TIES). The hole is restorable:
-    // adding the removed positions back yields the contiguous frame, so consecutive excluded frames
-    // slide incrementally instead of rebuilding. holeStart > holeEnd means no hole is applied.
+    // A removable accumulator may hold [currentStart, currentEnd] minus a hole, except for
+    // holeKeptRow (EXCLUDE TIES). Exact accumulators slide the surviving intervals directly.
+    // Others restore the hole before sliding. An empty hole has holeStart > holeEnd.
     private int holeStart;
     private int holeEnd = -1;
     private int holeKeptRow = -1;
 
-    // set when the accumulator holds a non-contiguous frame that was rebuilt from scratch (a hole on an
-    // accumulator that could not remove input, or an order-sensitive accumulator) and so cannot be
-    // reused by the incremental sliding path; forces a fresh rebuild on the next row
+    // A rebuilt excluded frame that cannot be reused has no contiguous bounds to restore.
     private boolean accumulatorHasExcludedFrame;
 
     // set after the first frame of the partition is built
@@ -63,6 +60,16 @@ public class AggregateWindowFunction
 
     // Set after the first row of a partition. Before that, the accumulator already holds an empty frame, but no row has used it.
     private boolean hasPreviousRow;
+
+    // Scratch buffers (at most 3 surviving intervals per frame, at most 6 diff intervals) for excluded-frame sliding
+    private final int[] oldStarts = new int[3];
+    private final int[] oldEnds = new int[3];
+    private final int[] newStarts = new int[3];
+    private final int[] newEnds = new int[3];
+    private final int[] removeStarts = new int[6];
+    private final int[] removeEnds = new int[6];
+    private final int[] addStarts = new int[6];
+    private final int[] addEnds = new int[6];
 
     // The result of the current accumulator, if more than one row has used it. It is backed by the result builder.
     @Nullable
@@ -87,8 +94,7 @@ public class AggregateWindowFunction
         processedRows = 0;
         hasPreviousRow = false;
         if (accumulator == null) {
-            accumulator = accumulatorFactory.get();
-            checkReusableState = accumulator instanceof ReusableWindowAccumulator;
+            createAccumulator();
             currentStart = -1;
             currentEnd = -1;
         }
@@ -165,6 +171,11 @@ public class AggregateWindowFunction
             return;
         }
 
+        if (hasHole && hasExactRemoval) {
+            updateExcludedAccumulator(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+            return;
+        }
+
         // Restore the accumulator to the contiguous [currentStart, currentEnd] by adding back any hole
         // applied for the previous row, so the incremental sliding logic below can treat it as contiguous.
         boolean restoredHole = false;
@@ -215,14 +226,240 @@ public class AggregateWindowFunction
         }
     }
 
+    private void updateExcludedAccumulator(int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
+    {
+        if (frameStart == currentStart
+                && frameEnd == currentEnd
+                && excludedStart == holeStart
+                && excludedEnd == holeEnd
+                && keptRow == holeKeptRow) {
+            return;
+        }
+        if (!hasReusableState()) {
+            buildExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+            return;
+        }
+        // Fast path for single-row holes (such as EXCLUDE CURRENT ROW) without interval-array diffing
+        if (currentStart >= 0
+                && frameStart >= 0
+                && holeStart == holeEnd
+                && holeKeptRow < 0
+                && excludedStart == excludedEnd
+                && keptRow < 0) {
+            updateSingleRowExcludedAccumulator(frameStart, frameEnd, excludedStart);
+            return;
+        }
+        int newCount = survivingIntervals(frameStart, frameEnd, excludedStart, excludedEnd, keptRow, newStarts, newEnds);
+        if (newCount == 0) {
+            resetAccumulator();
+            return;
+        }
+        int oldCount = survivingIntervals(currentStart, currentEnd, holeStart, holeEnd, holeKeptRow, oldStarts, oldEnds);
+        if (oldCount == 0) {
+            buildExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+            return;
+        }
+
+        int survivingRows = intervalRows(newStarts, newEnds, newCount);
+        int removeCount = subtractIntervals(oldStarts, oldEnds, oldCount, newStarts, newEnds, newCount, removeStarts, removeEnds);
+        int addCount = subtractIntervals(newStarts, newEnds, newCount, oldStarts, oldEnds, oldCount, addStarts, addEnds);
+        int deltaRows = intervalRows(removeStarts, removeEnds, removeCount) + intervalRows(addStarts, addEnds, addCount);
+
+        if (shouldRebuildExcludedFrame(deltaRows, survivingRows)) {
+            buildExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+            return;
+        }
+
+        for (int i = 0; i < removeCount; i++) {
+            if (!remove(removeStarts[i], removeEnds[i])) {
+                buildExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+                return;
+            }
+        }
+        for (int i = 0; i < addCount; i++) {
+            accumulate(addStarts[i], addEnds[i]);
+        }
+        if (!hasReusableState()) {
+            buildExcludedFrame(frameStart, frameEnd, excludedStart, excludedEnd, keptRow);
+            return;
+        }
+        currentStart = frameStart;
+        currentEnd = frameEnd;
+        holeStart = excludedStart;
+        holeEnd = excludedEnd;
+        holeKeptRow = keptRow;
+    }
+
+    private boolean shouldRebuildExcludedFrame(int deltaRows, int survivingRows)
+    {
+        // A one-row slide with EXCLUDE CURRENT ROW changes at most four positions.
+        // Keep small deltas in place to avoid allocating a new DISTINCT hash on each row.
+        return deltaRows > 4 && (deltaRows >= survivingRows || (deltaRows > 4 * WindowSegmentTree.LEAF_ROWS && canCombineWithSegmentTree()));
+    }
+
+    private void updateSingleRowExcludedAccumulator(int frameStart, int frameEnd, int excludedRow)
+    {
+        int survivingRows = frameEnd - frameStart;
+        if (survivingRows == 0) {
+            resetAccumulator();
+            return;
+        }
+        int overlapStart = max(frameStart, currentStart);
+        int overlapEnd = min(frameEnd, currentEnd);
+        if (overlapStart > overlapEnd) {
+            buildExcludedFrame(frameStart, frameEnd, excludedRow, excludedRow, -1);
+            return;
+        }
+        int deltaBound = (overlapStart - currentStart)
+                + (currentEnd - overlapEnd)
+                + max(0, currentStart - frameStart)
+                + max(0, frameEnd - currentEnd)
+                + 2;
+        if (shouldRebuildExcludedFrame(deltaBound, survivingRows)) {
+            buildExcludedFrame(frameStart, frameEnd, excludedRow, excludedRow, -1);
+            return;
+        }
+
+        int previousExcludedRow = holeStart;
+        if (!removeRangeSkipping(currentStart, min(currentEnd, frameStart - 1), previousExcludedRow)
+                || !removeRangeSkipping(max(currentStart, frameEnd + 1), currentEnd, previousExcludedRow)
+                || (excludedRow >= currentStart && excludedRow <= currentEnd && excludedRow != previousExcludedRow && !remove(excludedRow, excludedRow))) {
+            buildExcludedFrame(frameStart, frameEnd, excludedRow, excludedRow, -1);
+            return;
+        }
+
+        accumulateRangeSkipping(frameStart, min(frameEnd, currentStart - 1), excludedRow);
+        if (previousExcludedRow >= frameStart && previousExcludedRow <= frameEnd && previousExcludedRow != excludedRow) {
+            accumulate(previousExcludedRow, previousExcludedRow);
+        }
+        accumulateRangeSkipping(max(frameStart, currentEnd + 1), frameEnd, excludedRow);
+
+        if (!hasReusableState()) {
+            buildExcludedFrame(frameStart, frameEnd, excludedRow, excludedRow, -1);
+            return;
+        }
+        currentStart = frameStart;
+        currentEnd = frameEnd;
+        holeStart = excludedRow;
+        holeEnd = excludedRow;
+        holeKeptRow = -1;
+    }
+
+    private boolean removeRangeSkipping(int start, int end, int skip)
+    {
+        if (start > end) {
+            return true;
+        }
+        if (skip < start || skip > end) {
+            return remove(start, end);
+        }
+        return (start > skip - 1 || remove(start, skip - 1))
+                && (skip + 1 > end || remove(skip + 1, end));
+    }
+
+    private void accumulateRangeSkipping(int start, int end, int skip)
+    {
+        if (start > end) {
+            return;
+        }
+        if (skip < start || skip > end) {
+            accumulate(start, end);
+            return;
+        }
+        if (start <= skip - 1) {
+            accumulate(start, skip - 1);
+        }
+        if (skip + 1 <= end) {
+            accumulate(skip + 1, end);
+        }
+    }
+
+    private static int survivingIntervals(int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow, int[] starts, int[] ends)
+    {
+        if (frameStart < 0) {
+            return 0;
+        }
+        if (excludedStart > excludedEnd) {
+            starts[0] = frameStart;
+            ends[0] = frameEnd;
+            return 1;
+        }
+        int count = 0;
+        if (frameStart <= excludedStart - 1) {
+            starts[count] = frameStart;
+            ends[count] = excludedStart - 1;
+            count++;
+        }
+        if (keptRow >= excludedStart && keptRow <= excludedEnd) {
+            starts[count] = keptRow;
+            ends[count] = keptRow;
+            count++;
+        }
+        if (excludedEnd + 1 <= frameEnd) {
+            starts[count] = excludedEnd + 1;
+            ends[count] = frameEnd;
+            count++;
+        }
+        return count;
+    }
+
+    private static int subtractIntervals(
+            int[] aStarts,
+            int[] aEnds,
+            int aCount,
+            int[] bStarts,
+            int[] bEnds,
+            int bCount,
+            int[] outStarts,
+            int[] outEnds)
+    {
+        int outCount = 0;
+        int j = 0;
+        for (int i = 0; i < aCount; i++) {
+            int intervalStart = aStarts[i];
+            int intervalEnd = aEnds[i];
+            while (j < bCount && bEnds[j] < intervalStart) {
+                j++;
+            }
+            while (j < bCount && bStarts[j] <= intervalEnd) {
+                if (bStarts[j] > intervalStart) {
+                    outStarts[outCount] = intervalStart;
+                    outEnds[outCount] = bStarts[j] - 1;
+                    outCount++;
+                }
+                if (bEnds[j] >= intervalEnd) {
+                    intervalStart = intervalEnd + 1;
+                    break;
+                }
+                intervalStart = bEnds[j] + 1;
+                j++;
+            }
+            if (intervalStart <= intervalEnd) {
+                outStarts[outCount] = intervalStart;
+                outEnds[outCount] = intervalEnd;
+                outCount++;
+            }
+        }
+        return outCount;
+    }
+
+    private static int intervalRows(int[] starts, int[] ends, int count)
+    {
+        int rows = 0;
+        for (int i = 0; i < count; i++) {
+            rows += ends[i] - starts[i] + 1;
+        }
+        return rows;
+    }
+
     private void buildExcludedFrame(int frameStart, int frameEnd, int excludedStart, int excludedEnd, int keptRow)
     {
         resetAccumulator();
         // Accumulate the surviving positions in frame order so that order-sensitive aggregates (e.g. array_agg)
         // see them in the right order: the positions before the excluded range, then the kept row (EXCLUDE TIES),
         // which sits within the excluded range, then the positions after the excluded range.
-        // Every excluded frame uses the segment tree, even the first one, because peer rows can have the same frame.
-        // An aggregation that rounds could otherwise return different results for them.
+        // Use the segment tree for combinable aggregates even on the first excluded frame
+        // so peer rows with the same frame round identically.
         if (frameStart <= excludedStart - 1) {
             accumulateWithSegmentTree(frameStart, excludedStart - 1);
         }
@@ -232,7 +469,16 @@ public class AggregateWindowFunction
         if (excludedEnd + 1 <= frameEnd) {
             accumulateWithSegmentTree(excludedEnd + 1, frameEnd);
         }
-        accumulatorHasExcludedFrame = true;
+        if (hasRemoveInput && hasExactRemoval) {
+            currentStart = frameStart;
+            currentEnd = frameEnd;
+            holeStart = excludedStart;
+            holeEnd = excludedEnd;
+            holeKeptRow = keptRow;
+        }
+        else {
+            accumulatorHasExcludedFrame = true;
+        }
         hasBuiltFrame = true;
     }
 
@@ -337,13 +583,18 @@ public class AggregateWindowFunction
     // Add a range of a frame that is built from scratch, reusing the work done for earlier frames when possible.
     private void accumulateWithSegmentTree(int start, int end)
     {
-        if (accumulator instanceof CombinableWindowAccumulator combinableAccumulator
-                && combinableAccumulator.shouldCombine(windowIndex)) {
-            segmentTree.addInput(combinableAccumulator, start, end);
+        if (canCombineWithSegmentTree()) {
+            segmentTree.addInput((CombinableWindowAccumulator) accumulator, start, end);
         }
         else {
             accumulate(start, end);
         }
+    }
+
+    private boolean canCombineWithSegmentTree()
+    {
+        return accumulator instanceof CombinableWindowAccumulator combinableAccumulator
+                && combinableAccumulator.shouldCombine(windowIndex);
     }
 
     private boolean hasReusableState()
@@ -361,13 +612,25 @@ public class AggregateWindowFunction
         return accumulator.removeInput(windowIndex, start, end);
     }
 
+    private void createAccumulator()
+    {
+        accumulator = accumulatorFactory.get();
+        if (accumulator instanceof ReusableWindowAccumulator reusableAccumulator) {
+            checkReusableState = true;
+            hasExactRemoval = reusableAccumulator.hasExactRemoval();
+        }
+        else {
+            checkReusableState = false;
+            hasExactRemoval = false;
+        }
+    }
+
     private void resetAccumulator()
     {
         // currentStart >= 0 means the accumulator holds a contiguous frame; accumulatorHasExcludedFrame means it
         // holds a non-contiguous (EXCLUDE) frame while currentStart is -1. Either way there is state to discard.
         if (currentStart >= 0 || accumulatorHasExcludedFrame) {
-            accumulator = accumulatorFactory.get();
-            checkReusableState = accumulator instanceof ReusableWindowAccumulator;
+            createAccumulator();
             currentStart = -1;
             currentEnd = -1;
             accumulatorHasExcludedFrame = false;

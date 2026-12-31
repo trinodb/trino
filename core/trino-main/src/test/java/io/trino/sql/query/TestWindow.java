@@ -644,6 +644,192 @@ public class TestWindow
     }
 
     @Test
+    public void testFloatingPointSumAndAverageWithExclude()
+    {
+        // Floating-point sum and avg over EXCLUDE frames keep master's contiguous-frame-minus-hole order of operations
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, -1e16), (2, 3e0), (3, 1e16), (4, 1e16), (5, 1e0)) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '2.0000000000000004E16', '5.000000000000001E15'),
+                            (2, '1.0E16', '2.5E15'),
+                            (3, '4.0E0', '1.0E0'),
+                            (4, '4.0E0', '1.0E0'),
+                            (5, '1.0000000000000004E16', '2.500000000000001E15')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, 1e308), (2, -1e308), (3, -1e308), (4, 1e308)) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '-1.0E308', '-3.333333333333333E307'),
+                            (2, '1.0E308', '3.333333333333333E307'),
+                            (3, '1.0E308', '3.333333333333333E307'),
+                            (4, '-1.0E308', '-3.333333333333333E307')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar),
+                       CAST(sum(DISTINCT v) OVER w AS varchar), CAST(avg(DISTINCT v) OVER w AS varchar)
+                FROM (VALUES (1, 1e20), (2, 1e0)) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '0E0', '0E0', '0E0', '0E0'),
+                            (2, '1.0E20', '1.0E20', '1.0E20', '1.0E20')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, 1e0), (2, 1e-1), (3, 1e-1), (4, 1e0)) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '1.2000000000000002E0', '4.000000000000001E-1'),
+                            (2, '2.1E0', '7.000000000000001E-1'),
+                            (3, '2.1E0', '7.000000000000001E-1'),
+                            (4, '1.2000000000000002E0', '4.000000000000001E-1')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, 1e-1), (2, 2e-1), (3, 3e-1), (4, 7e-1), (5, 11e-1), (6, 6e-1)) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '5.000000000000001E-1', '2.5000000000000006E-1'),
+                            (2, '1.1E0', '3.666666666666667E-1'),
+                            (3, '2.1000000000000005E0', '5.250000000000001E-1'),
+                            (4, '2.2E0', '5.5E-1'),
+                            (5, '1.6E0', '5.333333333333333E-1'),
+                            (6, '1.8000000000000003E0', '9.000000000000001E-1')
+                        """);
+
+        // REAL variants (accumulated in double precision internally before casting output to REAL)
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, REAL '-1e16'), (2, REAL '3'), (3, REAL '1e16'), (4, REAL '1e16'), (5, REAL '1')) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '2.0E16', '5.0E15'),
+                            (2, '1.0E16', '2.5E15'),
+                            (3, '4.0E0', '1.0E0'),
+                            (4, '4.0E0', '1.0E0'),
+                            (5, '1.0E16', '2.5E15')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar),
+                       CAST(sum(DISTINCT v) OVER w AS varchar), CAST(avg(DISTINCT v) OVER w AS varchar)
+                FROM (VALUES (1, REAL '1e20'), (2, REAL '1')) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '0E0', '0E0', '0E0', '0E0'),
+                            (2, '1.0E20', '1.0E20', '1.0E20', '1.0E20')
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, REAL '1'), (2, REAL '0.1'), (3, REAL '0.1'), (4, REAL '1')) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '1.2E0', '4.0E-1'),
+                            (2, '2.1E0', '7.0E-1'),
+                            (3, '2.1E0', '7.0E-1'),
+                            (4, '1.2E0', '4.0E-1')
+                        """);
+
+        // EXCLUDE GROUP and EXCLUDE TIES
+        assertThat(assertions.query(
+                """
+                SELECT
+                    k,
+                    r,
+                    CAST(sum(v) OVER w_group AS varchar),
+                    CAST(avg(v) OVER w_group AS varchar),
+                    CAST(sum(v) OVER w_ties AS varchar),
+                    CAST(avg(v) OVER w_ties AS varchar)
+                FROM (VALUES
+                    (1, 1, 1e20),
+                    (1, 2, 1e20),
+                    (2, 3, 1e0),
+                    (2, 4, 1e0),
+                    (3, 5, -1e20),
+                    (3, 6, -1e20)) t(k, r, v)
+                WINDOW
+                    w_group AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                    w_ties AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, 1, '-2.0E20', '-5.0E19', '-1.0E20', '-2.0E19'),
+                            (1, 2, '-2.0E20', '-5.0E19', '-1.0E20', '-2.0E19'),
+                            (2, 3, '-2.0E0', '-5.0E-1', '-1.0E0', '-2.0E-1'),
+                            (2, 4, '-2.0E0', '-5.0E-1', '-1.0E0', '-2.0E-1'),
+                            (3, 5, '2.0E20', '5.0E19', '1.0E20', '2.0E19'),
+                            (3, 6, '2.0E20', '5.0E19', '1.0E20', '2.0E19')
+                        """);
+
+        // Removing the two peers overflows. Rebuild the remaining rows in frame order.
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, 1e308), (2, -1e308), (2, -1e308), (3, 1e308)) t(k, v)
+                WINDOW w AS (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '-1.0E308', '-3.333333333333333E307'),
+                            (2, 'Infinity', 'Infinity'),
+                            (2, 'Infinity', 'Infinity'),
+                            (3, '-1.0E308', '-3.333333333333333E307')
+                        """);
+    }
+
+    @Test
     public void testBigintSumInSlidingFrame()
     {
         // Two rows leave the frame of the last row. Without the first of them the sum is out of range,

@@ -210,6 +210,17 @@ public class TestWindowSegmentTree
     }
 
     @Test
+    public void testRemovalDoesNotImplyExactRemoval()
+    {
+        // Like an SPI accumulator, CountingAccumulator makes no promise about rounding.
+        AtomicLong addedRows = new AtomicLong();
+        WindowFunction function = new AggregateWindowFunction(() -> new CountingAccumulator(addedRows, new AtomicLong()), true, BIGINT);
+        function.reset(new PagesWindowIndex(createPagesIndex(3, new Column(BIGINT, row -> (long) row)), 0, 3));
+        function.processRow(BIGINT.createFixedSizeBlockBuilder(1), 0, 0, 0, 2, 0, 0, -1);
+        assertThat(addedRows.get()).isEqualTo(3);
+    }
+
+    @Test
     public void testWorkPerRow()
     {
         int rows = 10_000;
@@ -225,6 +236,18 @@ public class TestWindowSegmentTree
         assertWorkPerRow(countWork(rows, (row, last) -> new Frame(max(row - 2_000, 0), min(row + 2_000, last)), FrameExclusion.NO_OTHERS), rows, 1);
         assertWorkPerRow(countWork(rows, (row, last) -> new Frame(row, last), FrameExclusion.NO_OTHERS), rows, 1);
         assertWorkPerRow(countWork(rows, (_, last) -> new Frame(0, last), FrameExclusion.CURRENT_ROW), rows, 2);
+
+        // large peer-group exclusions (1 group, 2 equal half-partition groups, and 10 groups) on removable
+        // accumulators stay linear even without a segment tree instead of restoring/removing the group per row
+        for (int peerGroupSize : new int[] {rows, rows / 2, 1_000}) {
+            for (FrameExclusion exclusion : new FrameExclusion[] {FrameExclusion.GROUP, FrameExclusion.TIES}) {
+                long fullFrameWork = countNonCombinableRemovableWork(rows, peerGroupSize, (_, last) -> new Frame(0, last), exclusion);
+                assertThat(fullFrameWork).isLessThanOrEqualTo(5L * rows);
+
+                long slidingRowsWork = countNonCombinableRemovableWork(rows, peerGroupSize, (row, last) -> new Frame(max(row - 2_000, 0), min(row + 2_000, last)), exclusion);
+                assertThat(slidingRowsWork).isLessThanOrEqualTo(6L * rows);
+            }
+        }
     }
 
     private static void assertWorkPerRow(Work work, int rows, int ranges)
@@ -242,6 +265,26 @@ public class TestWindowSegmentTree
         WindowIndex partition = new PagesWindowIndex(createPagesIndex(rows, new Column(BIGINT, row -> (long) row)), 0, rows);
         evaluate(function, BIGINT, partition, createFrames(rows, frames), exclusion);
         return new Work(addedRows.get(), combines.get());
+    }
+
+    private static long countNonCombinableRemovableWork(int rows, int peerGroupSize, FrameFunction frames, FrameExclusion exclusion)
+    {
+        AtomicLong touchedRows = new AtomicLong();
+        WindowFunction function = new AggregateWindowFunction(() -> new RemovableCountingAccumulator(touchedRows), true, BIGINT);
+        WindowIndex partition = new PagesWindowIndex(createPagesIndex(rows, new Column(BIGINT, row -> (long) row)), 0, rows);
+        function.reset(partition);
+        BlockBuilder output = BIGINT.createBlockBuilder(null, rows);
+        List<Frame> frameList = createFrames(rows, frames);
+        for (int row = 0; row < rows; row++) {
+            Frame frame = frameList.get(row);
+            int peerGroupStart = row - (row % peerGroupSize);
+            int peerGroupEnd = min(rows - 1, peerGroupStart + peerGroupSize - 1);
+            int excludedStart = max(peerGroupStart, frame.start());
+            int excludedEnd = min(peerGroupEnd, frame.end());
+            int keptRow = (exclusion == FrameExclusion.TIES && row >= frame.start() && row <= frame.end()) ? row : -1;
+            function.processRow(output, peerGroupStart, peerGroupEnd, frame.start(), frame.end(), excludedStart, excludedEnd, keptRow);
+        }
+        return touchedRows.get();
     }
 
     @Test
@@ -424,9 +467,50 @@ public class TestWindowSegmentTree
         }
 
         @Override
+        public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
+        {
+            return true;
+        }
+
+        @Override
         public void combine(CombinableWindowAccumulator other)
         {
             combines.incrementAndGet();
+        }
+
+        @Override
+        public void output(BlockBuilder blockBuilder)
+        {
+            blockBuilder.appendNull();
+        }
+    }
+
+    private record RemovableCountingAccumulator(AtomicLong touchedRows)
+            implements ReusableWindowAccumulator.ExactRemoval
+    {
+        @Override
+        public long getEstimatedSize()
+        {
+            return 0;
+        }
+
+        @Override
+        public WindowAccumulator copy()
+        {
+            return this;
+        }
+
+        @Override
+        public void addInput(WindowIndex index, int startPosition, int endPosition)
+        {
+            touchedRows.addAndGet(endPosition - startPosition + 1);
+        }
+
+        @Override
+        public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
+        {
+            touchedRows.addAndGet(endPosition - startPosition + 1);
+            return true;
         }
 
         @Override

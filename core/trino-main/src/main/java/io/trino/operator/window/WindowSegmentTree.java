@@ -32,7 +32,7 @@ import static java.util.Objects.requireNonNull;
  */
 final class WindowSegmentTree
 {
-    private static final int LEAF_ROWS = 16;
+    static final int LEAF_ROWS = 16;
 
     private final Supplier<WindowAccumulator> accumulatorFactory;
 

@@ -107,6 +107,12 @@ public class RemovableDistinctWindowAccumulator
     }
 
     @Override
+    public boolean hasExactRemoval()
+    {
+        return delegate instanceof ReusableWindowAccumulator reusable && reusable.hasExactRemoval();
+    }
+
+    @Override
     public void addInput(WindowIndex index, int startPosition, int endPosition)
     {
         int position = startPosition;

@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.NullableLongState;
+import io.trino.operator.window.ReusableWindowAccumulator.ExactRemoval;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
@@ -64,7 +65,7 @@ public final class BigintSumAggregation
     }
 
     public static class LongSumWindowAccumulator
-            implements WindowAccumulator
+            implements ExactRemoval
     {
         private static final int INSTANCE_SIZE = instanceSize(LongSumWindowAccumulator.class);
 
