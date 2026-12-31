@@ -224,10 +224,6 @@ public class UnwrapDateTruncInComparison
             Object rangeEndInclusive;
             try {
                 rangeLow = functionInvoker.invoke(resolvedFunction, session.toConnectorSession(), ImmutableList.of(unitName, rightValue));
-                if (rightType == DATE) {
-                    // date_trunc does not check that the result is a valid date
-                    toIntExact((long) rangeLow);
-                }
                 rangeEndInclusive = calculateRangeEndInclusive(rangeLow, rightType, unit);
             }
             catch (ArithmeticException _) {
@@ -235,7 +231,7 @@ public class UnwrapDateTruncInComparison
                 return Optional.empty();
             }
             catch (TrinoException e) {
-                // The same holds for a constant that truncates below the minimum timestamp
+                // The same holds for a constant that truncates below the minimum value of the type
                 if (!e.getErrorCode().equals(NUMERIC_VALUE_OUT_OF_RANGE.toErrorCode())) {
                     throw e;
                 }

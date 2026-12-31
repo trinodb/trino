@@ -72,6 +72,7 @@ import static io.trino.spi.type.Timestamps.MILLISECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_SECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_SECOND;
+import static io.trino.type.DateTimes.checkDateRange;
 import static io.trino.type.DateTimes.scaleEpochMillisToMicros;
 import static io.trino.util.DateTimeZoneIndex.getChronology;
 import static io.trino.util.DateTimeZoneIndex.packDateTimeWithZone;
@@ -325,7 +326,7 @@ public final class DateTimeFunctions
         DateTimeFormatter formatter = ISODateTimeFormat.dateElementParser()
                 .withChronology(UTC_CHRONOLOGY);
         DateTime dateTime = parseDateTimeHelper(formatter, iso8601DateTime.toStringUtf8());
-        return MILLISECONDS.toDays(dateTime.getMillis());
+        return checkDateRange(MILLISECONDS.toDays(dateTime.getMillis()));
     }
 
     @Description("Truncate to the specified precision in the session timezone")
@@ -336,7 +337,7 @@ public final class DateTimeFunctions
     public static long truncateDate(@SqlType("varchar(x)") Slice unit, @SqlType(StandardTypes.DATE) long date)
     {
         long millis = getDateField(UTC_CHRONOLOGY, unit).roundFloor(DAYS.toMillis(date));
-        return MILLISECONDS.toDays(millis);
+        return checkDateRange(MILLISECONDS.toDays(millis));
     }
 
     @Description("Add the specified amount of date to the given date")
@@ -347,7 +348,7 @@ public final class DateTimeFunctions
     {
         try {
             long millis = getDateField(UTC_CHRONOLOGY, unit).add(DAYS.toMillis(date), value);
-            return MILLISECONDS.toDays(millis);
+            return checkDateRange(MILLISECONDS.toDays(millis));
         }
         catch (IllegalArgumentException | ArithmeticException e) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
@@ -535,7 +536,7 @@ public final class DateTimeFunctions
     public static long lastDayOfMonthFromDate(@SqlType(StandardTypes.DATE) long date)
     {
         int days = (int) date;
-        return (long) days - FastDate.dayOf(days) + FastDate.daysInMonthOf(days);
+        return checkDateRange((long) days - FastDate.dayOf(days) + FastDate.daysInMonthOf(days));
     }
 
     @Description("Day of the year of the given date")
