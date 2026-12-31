@@ -97,7 +97,7 @@ final class RowVariantWriter
     }
 
     @Override
-    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value)
+    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth)
     {
         if (value == null) {
             return NullPlannedValue.NULL_PLANNED_VALUE;
@@ -111,7 +111,7 @@ final class RowVariantWriter
             Optional<VariantWriter> fieldWriter = fieldWriters.get(i);
             if (fieldWriter.isPresent()) {
                 Object fieldValue = fieldTypes.get(i).getObject(blocks.getField(i), blocks.getPosition());
-                plannedValues.add(Optional.of(fieldWriter.get().plan(metadataBuilder, fieldValue)));
+                plannedValues.add(Optional.of(fieldWriter.get().plan(metadataBuilder, fieldValue, depth + 1)));
             }
             else {
                 plannedValues.add(Optional.empty());

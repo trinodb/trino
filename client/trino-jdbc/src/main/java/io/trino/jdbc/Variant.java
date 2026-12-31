@@ -18,6 +18,7 @@ import com.fasterxml.jackson.core.JsonFactoryBuilder;
 import com.fasterxml.jackson.core.JsonGenerator;
 import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.fasterxml.jackson.core.StreamReadFeature;
+import com.fasterxml.jackson.core.StreamWriteConstraints;
 import com.fasterxml.jackson.core.StreamWriteFeature;
 import com.fasterxml.jackson.core.util.JsonRecyclerPools;
 import org.gaul.modernizer_maven_annotations.SuppressModernizer;
@@ -61,6 +62,8 @@ import static java.util.Objects.requireNonNull;
  */
 public final class Variant
 {
+    // Mirrors io.trino.spi.variant.Variant.MAX_NESTING_DEPTH
+    private static final int MAX_NESTING_DEPTH = 1000;
     private static final JsonFactory JSON_FACTORY = jsonFactory();
     private static final DateTimeFormatter TIMESTAMP_FORMATTER = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss");
     private static final VarHandle SHORT_HANDLE = MethodHandles.byteArrayViewVarHandle(short[].class, LITTLE_ENDIAN);
@@ -401,6 +404,12 @@ public final class Variant
      */
     public Object toObject()
     {
+        return toObject(0);
+    }
+
+    private Object toObject(int depth)
+    {
+        checkNestingDepth(depth);
         switch (valueType) {
             case NULL:
                 return null;
@@ -439,13 +448,13 @@ public final class Variant
             case ARRAY:
                 List<Object> array = new ArrayList<>(getArrayLength());
                 for (Variant element : getArrayElements()) {
-                    array.add(element.toObject());
+                    array.add(element.toObject(depth + 1));
                 }
                 return unmodifiableList(array);
             case OBJECT:
                 Map<String, Object> object = new LinkedHashMap<>(getObjectFieldCount());
                 for (Map.Entry<String, Variant> entry : getObjectFields().entrySet()) {
-                    object.put(entry.getKey(), entry.getValue().toObject());
+                    object.put(entry.getKey(), entry.getValue().toObject(depth + 1));
                 }
                 return unmodifiableMap(object);
         }
@@ -459,7 +468,7 @@ public final class Variant
     {
         StringWriter writer = new StringWriter();
         try (JsonGenerator generator = JSON_FACTORY.createGenerator(writer)) {
-            writeJson(generator);
+            writeJson(generator, 0);
         }
         catch (IOException e) {
             throw new RuntimeException("Failed to serialize VARIANT to JSON", e);
@@ -467,9 +476,10 @@ public final class Variant
         return writer.toString();
     }
 
-    private void writeJson(JsonGenerator generator)
+    private void writeJson(JsonGenerator generator, int depth)
             throws IOException
     {
+        checkNestingDepth(depth);
         switch (valueType) {
             case NULL:
                 generator.writeNull();
@@ -528,7 +538,7 @@ public final class Variant
             case ARRAY:
                 generator.writeStartArray();
                 for (Variant element : getArrayElements()) {
-                    element.writeJson(generator);
+                    element.writeJson(generator, depth + 1);
                 }
                 generator.writeEndArray();
                 return;
@@ -536,12 +546,17 @@ public final class Variant
                 generator.writeStartObject();
                 for (Map.Entry<String, Variant> entry : getObjectFields().entrySet()) {
                     generator.writeFieldName(entry.getKey());
-                    entry.getValue().writeJson(generator);
+                    entry.getValue().writeJson(generator, depth + 1);
                 }
                 generator.writeEndObject();
                 return;
         }
         throw new AssertionError("Unhandled value type: " + valueType);
+    }
+
+    private static void checkNestingDepth(int depth)
+    {
+        checkArgument(depth <= MAX_NESTING_DEPTH, "VARIANT nesting depth exceeds %s", MAX_NESTING_DEPTH);
     }
 
     private void verifyValueType(ValueType expected)
@@ -558,6 +573,10 @@ public final class Variant
                         .maxStringLength(Integer.MAX_VALUE)
                         .maxNestingDepth(Integer.MAX_VALUE)
                         .maxNumberLength(Integer.MAX_VALUE)
+                        .build())
+                // Jackson counts open containers, so an array or object at the deepest allowed level is one past the limit
+                .streamWriteConstraints(StreamWriteConstraints.builder()
+                        .maxNestingDepth(MAX_NESTING_DEPTH + 1)
                         .build())
                 .enable(StreamReadFeature.USE_FAST_BIG_NUMBER_PARSER)
                 .enable(StreamReadFeature.USE_FAST_DOUBLE_PARSER)

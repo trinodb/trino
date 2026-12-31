@@ -24,7 +24,7 @@ record ArrayVariantWriter(ArrayType type, VariantWriter elementWriter)
         implements VariantWriter
 {
     @Override
-    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value)
+    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth)
     {
         if (value == null) {
             return NullPlannedValue.NULL_PLANNED_VALUE;
@@ -34,7 +34,7 @@ record ArrayVariantWriter(ArrayType type, VariantWriter elementWriter)
         Block array = (Block) value;
         PlannedValue[] planned = new PlannedValue[array.getPositionCount()];
         for (int position = 0; position < array.getPositionCount(); position++) {
-            planned[position] = elementWriter.plan(metadataBuilder, readNativeValue(elementType, array, position));
+            planned[position] = elementWriter.plan(metadataBuilder, readNativeValue(elementType, array, position), depth + 1);
         }
         return new PlannedArrayValue(planned);
     }

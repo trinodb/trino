@@ -16,6 +16,7 @@ package io.trino.spi.variant;
 import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.SliceOutput;
+import io.trino.spi.TrinoException;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Int128Math;
 import io.trino.spi.variant.Header.PrimitiveType;
@@ -24,8 +25,10 @@ import java.util.Collection;
 import java.util.Iterator;
 import java.util.function.Supplier;
 
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.variant.Header.PrimitiveType.DOUBLE;
 import static io.trino.spi.variant.Header.PrimitiveType.FLOAT;
+import static io.trino.spi.variant.Variant.MAX_NESTING_DEPTH;
 import static java.lang.Double.doubleToRawLongBits;
 
 public final class VariantUtils
@@ -460,6 +463,13 @@ public final class VariantUtils
     public static long hashCode(Metadata metadata, Slice slice, int offset, int length)
     {
         return VariantHashing.hashCode(metadata, slice, offset, length);
+    }
+
+    static void checkNestingDepth(int depth)
+    {
+        if (depth > MAX_NESTING_DEPTH) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "VARIANT nesting depth exceeds " + MAX_NESTING_DEPTH);
+        }
     }
 
     static void checkArgument(boolean test, String message)

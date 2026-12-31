@@ -14,10 +14,12 @@
 package io.trino.spi.variant;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.variant.Header.BasicType;
 
 import java.util.Arrays;
 import java.util.function.IntUnaryOperator;
 
+import static io.trino.spi.variant.Variant.MAX_NESTING_DEPTH;
 import static io.trino.spi.variant.VariantDecoder.decode;
 import static io.trino.spi.variant.VariantUtils.getOffsetSize;
 import static io.trino.spi.variant.VariantUtils.verify;
@@ -42,6 +44,9 @@ import static java.util.Objects.requireNonNull;
 /// 3. Writing the remapped Variant to an output slice with the `write()` method.
 public final class VariantFieldRemapper
 {
+    // A non-empty array or object header takes at least this many bytes before its first value
+    private static final int MIN_CONTAINER_HEADER_SIZE = 4;
+
     private enum RemapMode
     {
         NONE,
@@ -62,14 +67,67 @@ public final class VariantFieldRemapper
 
     public static VariantFieldRemapper create(Variant variant, Metadata.Builder metadataBuilder)
     {
+        return create(variant, metadataBuilder, 0);
+    }
+
+    /// Creates a remapper for a value that will be enclosed in `depth` arrays and objects.
+    ///
+    /// @throws io.trino.spi.TrinoException if the value, counted from that depth, is nested in more than
+    ///         [Variant#MAX_NESTING_DEPTH] arrays and objects
+    public static VariantFieldRemapper create(Variant variant, Metadata.Builder metadataBuilder, int depth)
+    {
         requireNonNull(variant, "variant is null");
         requireNonNull(metadataBuilder, "metadataBuilder is null");
+        checkNestingDepth(variant.data(), 0, depth);
 
         // Fast path: no fields, so there is nothing to merge/remap.
         if (variant.metadata().dictionarySize() == 0) {
             return new VariantFieldRemapper(variant.data());
         }
         return new Builder(variant, metadataBuilder).build();
+    }
+
+    /// Rejects a value nested in more than [Variant#MAX_NESTING_DEPTH] arrays and objects, where `depth`
+    /// is the number of containers enclosing the value at `offset`. Only container headers are read.
+    static void checkNestingDepth(Slice data, int offset, int depth)
+    {
+        VariantUtils.checkNestingDepth(depth);
+        // Each level of nesting starts at least MIN_CONTAINER_HEADER_SIZE bytes after the container
+        // enclosing it, so the bytes after this value bound how deeply it can nest
+        if (depth + (data.length() - 1 - offset) / MIN_CONTAINER_HEADER_SIZE <= MAX_NESTING_DEPTH) {
+            return;
+        }
+        // Every value starts with its own header byte, so a walk that visits more values than there are
+        // bytes in the value has reached shared children
+        if (checkNestingDepth(data, offset, depth, data.length() - offset) < 0) {
+            new NestingHeights(data, offset).height(offset, depth);
+        }
+    }
+
+    /// Walks the value at `offset` like [#checkNestingDepth(Slice,int,int)], visiting at most `budget` values.
+    ///
+    /// @return the budget left after the walk, or a negative number if the walk stopped because the budget ran out
+    private static int checkNestingDepth(Slice data, int offset, int depth, int budget)
+    {
+        VariantUtils.checkNestingDepth(depth);
+        budget--;
+        BasicType basicType = Header.getBasicType(data.getByte(offset));
+        if (budget < 0 || !basicType.isContainer()) {
+            return budget;
+        }
+        if (basicType == BasicType.ARRAY) {
+            VariantDecoder.ArrayLayout array = VariantDecoder.decodeArray(data, offset);
+            for (int index = 0; index < array.count() && budget >= 0; index++) {
+                budget = checkNestingDepth(data, array.elementStart(index), depth + 1, budget);
+            }
+        }
+        else {
+            VariantDecoder.ObjectHeader object = VariantDecoder.decodeObjectHeader(data, offset);
+            for (int index = 0; index < object.count() && budget >= 0; index++) {
+                budget = checkNestingDepth(data, object.valueOffset(index), depth + 1, budget);
+            }
+        }
+        return budget;
     }
 
     private VariantFieldRemapper(Slice variant)
@@ -279,6 +337,62 @@ public final class VariantFieldRemapper
                 yield length;
             }
         };
+    }
+
+    /// Computes the number of containers nested below each value along its deepest path. Containers can
+    /// share their values, so heights are cached by offset and shared children are checked once.
+    private static final class NestingHeights
+    {
+        private final Slice data;
+        private final Int2IntOpenHashMap heights = new Int2IntOpenHashMap(16);
+        // A container holding n values has a header of at least n + 3 bytes (header, count, and n + 1 offsets),
+        // and the headers of distinct containers do not overlap, so the containers hold fewer values than
+        // the value has bytes
+        private int remainingElements;
+
+        private NestingHeights(Slice data, int offset)
+        {
+            this.data = requireNonNull(data, "data is null");
+            this.remainingElements = data.length() - offset;
+        }
+
+        /// Returns the height of the value at `offset`, rejecting the value when `depth` plus its height
+        /// exceeds the limit.
+        public int height(int offset, int depth)
+        {
+            VariantUtils.checkNestingDepth(depth);
+            BasicType basicType = Header.getBasicType(data.getByte(offset));
+            if (!basicType.isContainer()) {
+                return 0;
+            }
+            int height = heights.get(offset);
+            if (height == Int2IntOpenHashMap.DEFAULT_RETURN_VALUE) {
+                height = 0;
+                if (basicType == BasicType.ARRAY) {
+                    VariantDecoder.ArrayLayout array = VariantDecoder.decodeArray(data, offset);
+                    countElements(array.count());
+                    for (int index = 0; index < array.count(); index++) {
+                        height = max(height, 1 + height(array.elementStart(index), depth + 1));
+                    }
+                }
+                else {
+                    VariantDecoder.ObjectHeader object = VariantDecoder.decodeObjectHeader(data, offset);
+                    countElements(object.count());
+                    for (int index = 0; index < object.count(); index++) {
+                        height = max(height, 1 + height(object.valueOffset(index), depth + 1));
+                    }
+                }
+                heights.putIfAbsent(offset, height);
+            }
+            VariantUtils.checkNestingDepth(depth + height);
+            return height;
+        }
+
+        private void countElements(int count)
+        {
+            remainingElements -= count;
+            VariantUtils.checkArgument(remainingElements >= 0, "Corrupt variant: containers overlap");
+        }
     }
 
     private static final class Builder

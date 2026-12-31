@@ -30,12 +30,12 @@ final class VariantVariantWriter
     private VariantVariantWriter() {}
 
     @Override
-    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value)
+    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth)
     {
         if (value == null) {
             return NullPlannedValue.NULL_PLANNED_VALUE;
         }
-        return new PlannedVariantValue(VariantFieldRemapper.create((Variant) value, metadataBuilder));
+        return new PlannedVariantValue(VariantFieldRemapper.create((Variant) value, metadataBuilder, depth));
     }
 
     private record PlannedVariantValue(VariantFieldRemapper variantFieldRemapper)

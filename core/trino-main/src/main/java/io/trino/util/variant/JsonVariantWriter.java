@@ -39,6 +39,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.Decimals.MAX_PRECISION;
+import static io.trino.spi.variant.Variant.MAX_NESTING_DEPTH;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_BOOLEAN_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DECIMAL16_SIZE;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_DOUBLE_SIZE;
@@ -74,7 +75,7 @@ final class JsonVariantWriter
     private JsonVariantWriter() {}
 
     @Override
-    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value)
+    public PlannedValue plan(Metadata.Builder metadataBuilder, Object value, int depth)
     {
         if (value == null) {
             return NULL_PLANNED_VALUE;
@@ -89,7 +90,7 @@ final class JsonVariantWriter
                 throw new IllegalArgumentException("Invalid JSON input for VARIANT: empty input");
             }
 
-            PlannedValue planned = planValue(parser, token, metadataBuilder);
+            PlannedValue planned = planValue(parser, token, metadataBuilder, depth);
 
             // Ensure we consumed exactly one top-level value
             JsonToken trailing = parser.nextToken();
@@ -104,9 +105,12 @@ final class JsonVariantWriter
         }
     }
 
-    private static PlannedValue planValue(JsonParser parser, JsonToken token, Metadata.Builder metadataBuilder)
+    private static PlannedValue planValue(JsonParser parser, JsonToken token, Metadata.Builder metadataBuilder, int depth)
             throws IOException
     {
+        if (depth > MAX_NESTING_DEPTH) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "VARIANT nesting depth exceeds " + MAX_NESTING_DEPTH);
+        }
         return switch (token.id()) {
             case ID_NULL -> NULL_PLANNED_VALUE;
             case ID_TRUE -> new PlannedBooleanValue(true);
@@ -123,8 +127,8 @@ final class JsonVariantWriter
                     yield new PlannedDecimal16Value(decimal.unscaledValue(), decimal.scale());
                 }
             };
-            case ID_START_OBJECT -> planObject(parser, metadataBuilder);
-            case ID_START_ARRAY -> planArray(parser, metadataBuilder);
+            case ID_START_OBJECT -> planObject(parser, metadataBuilder, depth);
+            case ID_START_ARRAY -> planArray(parser, metadataBuilder, depth);
 
             default -> throw new IllegalArgumentException("Unsupported JSON token for VARIANT: " + token);
         };
@@ -139,7 +143,7 @@ final class JsonVariantWriter
         return new PlannedDecimal16Value(value, 0);
     }
 
-    private static PlannedValue planObject(JsonParser parser, Metadata.Builder metadataBuilder)
+    private static PlannedValue planObject(JsonParser parser, Metadata.Builder metadataBuilder, int depth)
             throws IOException
     {
         // JSON object field order in VARIANT is lexicographical by field name bytes (via fieldId ordering),
@@ -171,7 +175,7 @@ final class JsonVariantWriter
                 throw new IllegalArgumentException("Invalid JSON input for VARIANT: unexpected EOF after field name");
             }
 
-            PlannedValue plannedValue = planValue(parser, valueToken, metadataBuilder);
+            PlannedValue plannedValue = planValue(parser, valueToken, metadataBuilder, depth + 1);
 
             fieldIds.add(provisionalFieldId);
             values.add(plannedValue);
@@ -180,7 +184,7 @@ final class JsonVariantWriter
         return new PlannedObjectValue(fieldIds.toIntArray(), values.toArray(PlannedValue[]::new));
     }
 
-    private static PlannedValue planArray(JsonParser parser, Metadata.Builder metadataBuilder)
+    private static PlannedValue planArray(JsonParser parser, Metadata.Builder metadataBuilder, int depth)
             throws IOException
     {
         List<PlannedValue> elements = new ArrayList<>();
@@ -188,7 +192,7 @@ final class JsonVariantWriter
             if (token == null) {
                 throw new IllegalArgumentException("Invalid JSON input for VARIANT: unexpected EOF in array");
             }
-            elements.add(planValue(parser, token, metadataBuilder));
+            elements.add(planValue(parser, token, metadataBuilder, depth + 1));
         }
         return new PlannedArrayValue(elements.toArray(PlannedValue[]::new));
     }

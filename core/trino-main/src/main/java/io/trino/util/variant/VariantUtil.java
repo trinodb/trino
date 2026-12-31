@@ -76,12 +76,14 @@ import io.trino.type.UnknownType;
 import io.trino.type.UuidOperators;
 import io.trino.type.VarcharOperators;
 import tools.jackson.core.JsonGenerator;
+import tools.jackson.core.StreamWriteConstraints;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.math.BigDecimal;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -126,6 +128,7 @@ import static io.trino.spi.variant.Header.PrimitiveType.BINARY;
 import static io.trino.spi.variant.Header.primitiveHeader;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA;
 import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
+import static io.trino.spi.variant.Variant.MAX_NESTING_DEPTH;
 import static io.trino.spi.variant.VariantEncoder.ENCODED_TIMESTAMP_SIZE;
 import static io.trino.type.BooleanOperators.castToVarchar;
 import static io.trino.type.DateTimes.formatTimestamp;
@@ -166,6 +169,10 @@ public final class VariantUtil
             // prevents characters outside BMP (e.g., emoji) from being escaped as surrogate pairs
             .enable(COMBINE_UNICODE_SURROGATES_IN_UTF8)
             .disable(ESCAPE_NON_ASCII)
+            // Jackson counts open containers, so an array or object at the deepest allowed level is one past the limit
+            .streamWriteConstraints(StreamWriteConstraints.builder()
+                    .maxNestingDepth(MAX_NESTING_DEPTH + 1)
+                    .build())
             .build());
 
     private VariantUtil() {}
@@ -1771,6 +1778,67 @@ public final class VariantUtil
     private static void toJsonValue(JsonGenerator generator, Metadata metadata, Slice data, int offset)
     {
         byte header = data.getByte(offset);
+        if (!Header.getBasicType(header).isContainer()) {
+            writeScalarJsonValue(generator, data, offset, header);
+            return;
+        }
+
+        // Render containers iteratively, so rendering depth is bounded only by the nesting limit
+        Slice metadataSlice = metadata.toSlice();
+        ArrayDeque<OpenJsonContainer> openContainers = new ArrayDeque<>();
+        int valueOffset = offset;
+        while (true) {
+            // The open containers are the containers enclosing this value
+            if (openContainers.size() > MAX_NESTING_DEPTH) {
+                throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "VARIANT nesting depth exceeds " + MAX_NESTING_DEPTH);
+            }
+            header = data.getByte(valueOffset);
+            switch (Header.getBasicType(header)) {
+                case ARRAY -> {
+                    generator.writeStartArray();
+                    openContainers.push(new OpenJsonContainer(VariantDecoder.decodeArray(data, valueOffset), null));
+                }
+                case OBJECT -> {
+                    generator.writeStartObject();
+                    openContainers.push(new OpenJsonContainer(null, VariantDecoder.decodeObjectHeader(data, valueOffset)));
+                }
+                default -> writeScalarJsonValue(generator, data, valueOffset, header);
+            }
+
+            // Move to the next value, closing every container that has no values left
+            while (true) {
+                OpenJsonContainer container = openContainers.peek();
+                if (container == null) {
+                    return;
+                }
+                if (container.next < container.count) {
+                    int index = container.next++;
+                    if (container.object == null) {
+                        valueOffset = container.array.elementOffset(index);
+                    }
+                    else {
+                        int fieldId = container.object.fieldId(index);
+                        // TODO: a malformed field id or name range is not reported as IllegalArgumentException here
+                        int nameStart = metadata.getFieldNameOffset(fieldId);
+                        int nameLength = metadata.getFieldNameEndOffset(fieldId) - nameStart;
+                        generator.writeName(metadataSlice.toString(nameStart, nameLength, UTF_8));
+                        valueOffset = container.object.valueOffset(index);
+                    }
+                    break;
+                }
+                if (container.object == null) {
+                    generator.writeEndArray();
+                }
+                else {
+                    generator.writeEndObject();
+                }
+                openContainers.pop();
+            }
+        }
+    }
+
+    private static void writeScalarJsonValue(JsonGenerator generator, Slice data, int offset, byte header)
+    {
         switch (Header.getBasicType(header)) {
             case PRIMITIVE -> {
                 switch (Header.getPrimitiveType(header)) {
@@ -1814,30 +1882,23 @@ public final class VariantUtil
                 }
             }
             case SHORT_STRING -> generator.writeString(VariantDecoder.getStringUtf8(data, offset));
-            case ARRAY -> {
-                generator.writeStartArray();
-                ArrayLayout array = VariantDecoder.decodeArray(data, offset);
-                int count = array.count();
-                for (int i = 0; i < count; i++) {
-                    toJsonValue(generator, metadata, data, array.elementOffset(i));
-                }
-                generator.writeEndArray();
-            }
-            case OBJECT -> {
-                generator.writeStartObject();
-                ObjectHeader object = VariantDecoder.decodeObjectHeader(data, offset);
-                Slice metadataSlice = metadata.toSlice();
-                int count = object.count();
-                for (int i = 0; i < count; i++) {
-                    int fieldId = object.fieldId(i);
-                    // TODO: a malformed field id or name range is not reported as IllegalArgumentException here
-                    int nameStart = metadata.getFieldNameOffset(fieldId);
-                    int nameLength = metadata.getFieldNameEndOffset(fieldId) - nameStart;
-                    generator.writeName(metadataSlice.toString(nameStart, nameLength, UTF_8));
-                    toJsonValue(generator, metadata, data, object.valueOffset(i));
-                }
-                generator.writeEndObject();
-            }
+            case ARRAY, OBJECT -> throw new IllegalStateException("Not a scalar value: " + Header.getBasicType(header));
+        }
+    }
+
+    // Exactly one of array and object is set
+    private static final class OpenJsonContainer
+    {
+        private final ArrayLayout array;
+        private final ObjectHeader object;
+        private final int count;
+        private int next;
+
+        private OpenJsonContainer(ArrayLayout array, ObjectHeader object)
+        {
+            this.array = array;
+            this.object = object;
+            this.count = array != null ? array.count() : object.count();
         }
     }
 }

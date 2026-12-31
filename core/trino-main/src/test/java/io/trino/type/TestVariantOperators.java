@@ -60,7 +60,10 @@ import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_MICROS;
 import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_NTZ_NANOS;
 import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_UTC_MICROS;
 import static io.trino.spi.variant.Header.PrimitiveType.TIMESTAMP_UTC_NANOS;
+import static io.trino.spi.variant.Variant.MAX_NESTING_DEPTH;
+import static io.trino.spi.variant.VariantEncoder.encodeArray;
 import static io.trino.spi.variant.VariantEncoder.encodeObject;
+import static io.trino.spi.variant.VariantEncoder.encodedArraySize;
 import static io.trino.spi.variant.VariantEncoder.encodedObjectSize;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.math.BigDecimal.ONE;
@@ -1297,6 +1300,78 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastNestingDepthLimit()
+    {
+        String deepest = "[".repeat(MAX_NESTING_DEPTH) + "1" + "]".repeat(MAX_NESTING_DEPTH);
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS JSON)")
+                .binding("a", "JSON '%s'".formatted(deepest)))
+                .isEqualTo(deepest);
+
+        String deepestObject = "{\"a\":".repeat(MAX_NESTING_DEPTH - 2) + "[{},[],null,{\"b\":1}]" + "}".repeat(MAX_NESTING_DEPTH - 2);
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS JSON)")
+                .binding("a", "JSON '%s'".formatted(deepestObject)))
+                .isEqualTo(deepestObject);
+
+        assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                .binding("a", "JSON '[%s]'".formatted(deepest))
+                .evaluate())
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+
+        // An empty array or object can be the deepest value
+        String deepestEmptyArray = "[".repeat(MAX_NESTING_DEPTH + 1) + "]".repeat(MAX_NESTING_DEPTH + 1);
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS JSON)")
+                .binding("a", "JSON '%s'".formatted(deepestEmptyArray)))
+                .isEqualTo(deepestEmptyArray);
+        String deepestEmptyObject = "[".repeat(MAX_NESTING_DEPTH) + "{}" + "]".repeat(MAX_NESTING_DEPTH);
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS JSON)")
+                .binding("a", "JSON '%s'".formatted(deepestEmptyObject)))
+                .isEqualTo(deepestEmptyObject);
+        assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                .binding("a", "JSON '[%s]'".formatted(deepestEmptyArray))
+                .evaluate())
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+
+        // Casting a VARIANT to JSON applies the same limit
+        assertThat(assertions.expression("CAST(a AS JSON)")
+                .binding("a", toVariantLiteral(nestedEmptyArrays(MAX_NESTING_DEPTH))))
+                .isEqualTo(deepestEmptyArray);
+        assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS JSON)")
+                .binding("a", toVariantLiteral(nestedEmptyArrays(MAX_NESTING_DEPTH + 1)))
+                .evaluate())
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+
+        // An array element or map value is nested in its container
+        String shallower = "[".repeat(MAX_NESTING_DEPTH - 1) + "1" + "]".repeat(MAX_NESTING_DEPTH - 1);
+        assertThat(assertions.expression("CAST(CAST(ARRAY[a] AS VARIANT) AS JSON)")
+                .binding("a", "JSON '%s'".formatted(shallower)))
+                .isEqualTo(deepest);
+        assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(ARRAY[a] AS VARIANT)")
+                .binding("a", "JSON '%s'".formatted(deepest))
+                .evaluate())
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+        assertThat(assertions.expression("CAST(CAST(MAP(ARRAY['k'], ARRAY[a]) AS VARIANT) AS JSON)")
+                .binding("a", "JSON '%s'".formatted(shallower)))
+                .isEqualTo("{\"k\":%s}".formatted(shallower));
+        assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(MAP(ARRAY['k'], ARRAY[a]) AS VARIANT)")
+                .binding("a", "JSON '%s'".formatted(deepest))
+                .evaluate())
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+        assertThat(assertions.expression("CAST(CAST(ARRAY[CAST(a AS VARIANT)] AS VARIANT) AS JSON)")
+                .binding("a", "JSON '%s'".formatted(shallower)))
+                .isEqualTo(deepest);
+        assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(ARRAY[CAST(a AS VARIANT)] AS VARIANT)")
+                .binding("a", "JSON '%s'".formatted(deepest))
+                .evaluate())
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("VARIANT nesting depth exceeds 1000");
+    }
+
+    @Test
     void testCastArrayWithNullNestedElementsToVariant()
     {
         // Array of arrays with a null element
@@ -2180,6 +2255,18 @@ class TestVariantOperators
         String hexMetadata = VarbinaryFunctions.toHex(variant.metadata().toSlice()).toStringUtf8();
         String hexValue = VarbinaryFunctions.toHex(variant.data()).toStringUtf8();
         return String.format("decode_variant(X'%s', X'%s')", hexMetadata, hexValue);
+    }
+
+    // An empty array nested in single-element arrays
+    private static Variant nestedEmptyArrays(int depth)
+    {
+        Slice value = Variant.EMPTY_ARRAY.data();
+        for (int i = 0; i < depth; i++) {
+            Slice array = Slices.allocate(encodedArraySize(1, value.length()));
+            encodeArray(List.of(value), array, 0);
+            value = array;
+        }
+        return Variant.from(Metadata.EMPTY_METADATA, value);
     }
 
     private static Variant createObjectWithSortedFields(Metadata metadata, List<ObjectField> fields)
