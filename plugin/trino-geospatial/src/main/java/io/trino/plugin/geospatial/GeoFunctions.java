@@ -147,6 +147,9 @@ public final class GeoFunctions
     private static final float MIN_LONGITUDE = -180;
     private static final float MAX_LONGITUDE = 180;
 
+    // A block holds less than 2^31 bytes, and a serialized point takes up to 33 bytes (3D with SRID)
+    private static final int MAX_INTERPOLATED_POINTS = 65_000_000;
+
     private static final int HADOOP_SHAPE_SIZE_WKID = 4;
     private static final int HADOOP_SHAPE_SIZE_TYPE = 1;
 
@@ -1004,8 +1007,15 @@ public final class GeoFunctions
             return null;
         }
 
-        List<Point> interpolatedPoints = interpolatePoints(geometry, distanceFraction, false);
-        return interpolatedPoints.getFirst();
+        LineString lineString = validateLineInterpolation(geometry, distanceFraction);
+        if (distanceFraction == 0) {
+            return withSrid(lineString.getStartPoint(), geometry.getSRID());
+        }
+        if (distanceFraction == 1) {
+            return withSrid(lineString.getEndPoint(), geometry.getSRID());
+        }
+
+        return interpolatePoint(new LengthIndexedLine(lineString), distanceFraction * lineString.getLength(), geometry.getSRID());
     }
 
     @SqlNullable
@@ -1020,43 +1030,41 @@ public final class GeoFunctions
             return null;
         }
 
-        List<Point> interpolatedPoints = interpolatePoints(geometry, fractionStep, true);
-        BlockBuilder blockBuilder = GEOMETRY.createBlockBuilder(null, interpolatedPoints.size());
-        for (Point point : interpolatedPoints) {
-            GEOMETRY.writeObject(blockBuilder, point);
+        LineString lineString = validateLineInterpolation(geometry, fractionStep);
+        if (fractionStep == 0 || fractionStep == 1) {
+            BlockBuilder blockBuilder = GEOMETRY.createBlockBuilder(null, 1);
+            GEOMETRY.writeObject(blockBuilder, lineInterpolatePoint(geometry, fractionStep));
+            return blockBuilder.build();
+        }
+
+        double pointCount = Math.floor(1 / fractionStep);
+        if (pointCount > MAX_INTERPOLATED_POINTS) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "fraction is too small: the number of points must not exceed " + MAX_INTERPOLATED_POINTS);
+        }
+
+        LengthIndexedLine indexedLine = new LengthIndexedLine(lineString);
+        double lineLength = lineString.getLength();
+        BlockBuilder blockBuilder = GEOMETRY.createBlockBuilder(null, (int) pointCount);
+        double currentFraction = fractionStep;
+        for (int i = 0; i < pointCount; i++) {
+            GEOMETRY.writeObject(blockBuilder, interpolatePoint(indexedLine, currentFraction * lineLength, geometry.getSRID()));
+            currentFraction += fractionStep;
         }
         return blockBuilder.build();
     }
 
-    private static List<Point> interpolatePoints(Geometry geometry, double fractionStep, boolean repeated)
+    private static LineString validateLineInterpolation(Geometry geometry, double fraction)
     {
         validateType("line_interpolate_point", geometry, EnumSet.of(LINE_STRING));
-        if (fractionStep < 0 || fractionStep > 1) {
+        if (isNaN(fraction) || fraction < 0 || fraction > 1) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "fraction must be between 0 and 1");
         }
+        return (LineString) geometry;
+    }
 
-        LineString lineString = (LineString) geometry;
-        LengthIndexedLine indexedLine = new LengthIndexedLine(lineString);
-        double lineLength = lineString.getLength();
-
-        if (fractionStep == 0) {
-            return ImmutableList.of(withSrid(lineString.getStartPoint(), geometry.getSRID()));
-        }
-        if (fractionStep == 1) {
-            return ImmutableList.of(withSrid(lineString.getEndPoint(), geometry.getSRID()));
-        }
-
-        int pointCount = repeated ? (int) Math.floor(1 / fractionStep) : 1;
-        List<Point> interpolatedPoints = new ArrayList<>(pointCount);
-
-        double currentFraction = fractionStep;
-        while (interpolatedPoints.size() < pointCount) {
-            Coordinate coord = indexedLine.extractPoint(currentFraction * lineLength);
-            interpolatedPoints.add(withSrid(GEOMETRY_FACTORY.createPoint(coord), geometry.getSRID()));
-            currentFraction += fractionStep;
-        }
-
-        return interpolatedPoints;
+    private static Point interpolatePoint(LengthIndexedLine indexedLine, double distance, int srid)
+    {
+        return withSrid(GEOMETRY_FACTORY.createPoint(indexedLine.extractPoint(distance)), srid);
     }
 
     @SqlNullable
