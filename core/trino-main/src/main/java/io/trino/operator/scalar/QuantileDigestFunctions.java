@@ -108,7 +108,7 @@ public final class QuantileDigestFunctions
         QuantileDigest digest = new QuantileDigest(input);
         BlockBuilder output = DOUBLE.createFixedSizeBlockBuilder(percentilesArrayBlock.getPositionCount());
         for (int i = 0; i < percentilesArrayBlock.getPositionCount(); i++) {
-            DOUBLE.writeDouble(output, sortableLongToDouble(digest.getQuantile(verifyQuantile(DOUBLE.getDouble(percentilesArrayBlock, i)))));
+            DOUBLE.writeDouble(output, sortableLongToDouble(digest.getQuantile(getQuantile(percentilesArrayBlock, i))));
         }
         return output.build();
     }
@@ -121,7 +121,7 @@ public final class QuantileDigestFunctions
         QuantileDigest digest = new QuantileDigest(input);
         BlockBuilder output = REAL.createFixedSizeBlockBuilder(percentilesArrayBlock.getPositionCount());
         for (int i = 0; i < percentilesArrayBlock.getPositionCount(); i++) {
-            REAL.writeLong(output, floatToRawIntBits(sortableIntToFloat((int) digest.getQuantile(verifyQuantile(DOUBLE.getDouble(percentilesArrayBlock, i))))));
+            REAL.writeLong(output, floatToRawIntBits(sortableIntToFloat((int) digest.getQuantile(getQuantile(percentilesArrayBlock, i)))));
         }
         return output.build();
     }
@@ -134,9 +134,15 @@ public final class QuantileDigestFunctions
         QuantileDigest digest = new QuantileDigest(input);
         BlockBuilder output = BIGINT.createFixedSizeBlockBuilder(percentilesArrayBlock.getPositionCount());
         for (int i = 0; i < percentilesArrayBlock.getPositionCount(); i++) {
-            BIGINT.writeLong(output, digest.getQuantile(verifyQuantile(DOUBLE.getDouble(percentilesArrayBlock, i))));
+            BIGINT.writeLong(output, digest.getQuantile(getQuantile(percentilesArrayBlock, i)));
         }
         return output.build();
+    }
+
+    static double getQuantile(Block quantiles, int position)
+    {
+        checkCondition(!quantiles.isNull(position), INVALID_FUNCTION_ARGUMENT, "Quantile cannot be null");
+        return verifyQuantile(DOUBLE.getDouble(quantiles, position));
     }
 
     public static double verifyQuantile(double quantile)
