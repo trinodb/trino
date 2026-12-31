@@ -123,6 +123,20 @@ public class TestTryFunction
                 .binding("a", "-9223372036854775807 - 1"))
                 .isNull(BIGINT);
 
+        // JSON and VARIANT arrays and objects cannot be cast to VARCHAR
+        assertThat(assertions.expression("try(CAST(a AS VARCHAR))")
+                .binding("a", "JSON '[1, 2]'"))
+                .isNull(VARCHAR);
+        assertThat(assertions.expression("try(CAST(a AS VARCHAR))")
+                .binding("a", "JSON '{\"x\": 1}'"))
+                .isNull(VARCHAR);
+        assertThat(assertions.expression("try(CAST(a AS VARCHAR))")
+                .binding("a", "CAST(JSON '[1, 2]' AS VARIANT)"))
+                .isNull(VARCHAR);
+        assertThat(assertions.expression("try(CAST(a AS VARCHAR))")
+                .binding("a", "CAST(JSON '{\"x\": 1}' AS VARIANT)"))
+                .isNull(VARCHAR);
+
         // Division by a non-zero constant that overflows
         assertThat(assertions.expression("try(a / -1)")
                 .binding("a", "INTEGER '-2147483648'"))
