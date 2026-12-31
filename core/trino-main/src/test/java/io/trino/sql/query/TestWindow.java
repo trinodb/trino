@@ -1039,4 +1039,79 @@ public class TestWindow
                             (8, 'g', BIGINT '1', false, true)
                         """);
     }
+
+    @Test
+    public void testTransientIntervalDayToSecondSumOverflow()
+    {
+        // Window sum(interval day to second) uses a 128-bit microsecond running total checked at output across all frames,
+        // whereas grouped sum(interval day to second) checks 64-bit overflow on every addition.
+        assertThat(assertions.query(
+                """
+                SELECT
+                    r,
+                    sum(v) OVER (),
+                    sum(v) OVER (ORDER BY k),
+                    sum(v) OVER (ORDER BY r ROWS BETWEEN 2 PRECEDING AND 2 FOLLOWING),
+                    sum(v) OVER (ORDER BY r ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+                FROM (VALUES
+                    (1, 1, INTERVAL '60000000' DAY(8)),
+                    (2, 2, INTERVAL '60000000' DAY(8)),
+                    (3, 2, -INTERVAL '60000000' DAY(8))) t(r, k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0))),
+                            (2, CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '0' DAY(9) AS INTERVAL DAY(9) TO SECOND(0))),
+                            (3, CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)), CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)))
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT k, sum(v) OVER (ORDER BY k ROWS BETWEEN s PRECEDING AND CURRENT ROW)
+                FROM (VALUES
+                    (1, INTERVAL '60000000' DAY(9), 0),
+                    (2, INTERVAL '-60000000' DAY(9), 0),
+                    (3, INTERVAL '60000000' DAY(9), 0),
+                    (4, INTERVAL '0' DAY(9), 3)) t(k, v, s)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0))),
+                            (2, CAST(INTERVAL '-60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0))),
+                            (3, CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0))),
+                            (4, CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0)))
+                        """);
+
+        assertThat(assertions.query(
+                """
+                SELECT *
+                FROM (VALUES (1, INTERVAL '60000000' DAY(8)), (2, INTERVAL '60000000' DAY(8)), (3, -INTERVAL '60000000' DAY(8))) t(k, v)
+                MATCH_RECOGNIZE (
+                    ORDER BY k
+                    MEASURES FINAL sum(v) AS total
+                    ONE ROW PER MATCH
+                    PATTERN (A+)
+                    DEFINE A AS true)
+                """))
+                .matches("VALUES CAST(INTERVAL '60000000' DAY(9) AS INTERVAL DAY(9) TO SECOND(0))");
+
+        assertThat(assertions.query(
+                """
+                SELECT sum(v) OVER ()
+                FROM (VALUES INTERVAL '60000000' DAY(8), INTERVAL '60000000' DAY(8)) t(v)
+                """))
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE).hasMessage("Interval day to second sum overflow");
+
+        assertThat(assertions.query(
+                """
+                SELECT sum(v)
+                FROM (VALUES
+                    INTERVAL '60000000' DAY(8),
+                    INTERVAL '60000000' DAY(8),
+                    -INTERVAL '60000000' DAY(8)) t(v)
+                """))
+                .failure().hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
+    }
 }

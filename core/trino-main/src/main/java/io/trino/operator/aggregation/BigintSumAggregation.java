@@ -15,7 +15,6 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.NullableLongState;
-import io.trino.operator.window.ReusableWindowAccumulator.ExactRemoval;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
@@ -65,13 +64,9 @@ public final class BigintSumAggregation
     }
 
     public static class LongSumWindowAccumulator
-            implements ExactRemoval
+            extends AbstractLongSumWindowAccumulator
     {
         private static final int INSTANCE_SIZE = instanceSize(LongSumWindowAccumulator.class);
-
-        private long count;
-        private long sumHigh;
-        private long sumLow;
 
         @UsedByGeneratedCode
         public LongSumWindowAccumulator() {}
@@ -122,22 +117,6 @@ public final class BigintSumAggregation
                 count--;
             }
             return true;
-        }
-
-        private void addSigned(long value)
-        {
-            long low = sumLow + value;
-            long carry = ((sumLow & value) | ((sumLow | value) & ~low)) >>> 63;
-            sumHigh += (value >> 63) + carry;
-            sumLow = low;
-        }
-
-        private void subtractSigned(long value)
-        {
-            long low = sumLow - value;
-            long borrow = ((~sumLow & value) | (~(sumLow ^ value) & low)) >>> 63;
-            sumHigh -= (value >> 63) + borrow;
-            sumLow = low;
         }
 
         @Override

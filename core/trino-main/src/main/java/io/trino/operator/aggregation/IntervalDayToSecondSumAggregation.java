@@ -13,10 +13,13 @@
  */
 package io.trino.operator.aggregation;
 
+import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.LongIntervalState;
+import io.trino.spi.TrinoException;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
+import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CombineFunction;
 import io.trino.spi.function.InputFunction;
 import io.trino.spi.function.LiteralParameter;
@@ -24,9 +27,14 @@ import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.OutputFunction;
 import io.trino.spi.function.SqlNullable;
 import io.trino.spi.function.SqlType;
+import io.trino.spi.function.WindowAccumulator;
+import io.trino.spi.function.WindowIndex;
 import io.trino.type.IntervalDayTimeType;
 import io.trino.type.LongInterval;
 
+import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.operator.window.InternalWindowIndex.mayHaveNull;
+import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.IntervalField.SECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
@@ -38,7 +46,7 @@ import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 // fractional-seconds precision (the canonical day-time interval that every operand widens to, and that
 // the sum cannot spuriously overflow). A precision above 6 carries picoseconds, so the accumulator keeps
 // a microsecond count plus the sub-microsecond fraction.
-@AggregationFunction("sum")
+@AggregationFunction(value = "sum", windowAccumulator = IntervalDayToSecondSumAggregation.IntervalDayToSecondSumWindowAccumulator.class)
 public final class IntervalDayToSecondSumAggregation
 {
     private IntervalDayToSecondSumAggregation() {}
@@ -99,6 +107,125 @@ public final class IntervalDayToSecondSumAggregation
         }
         else {
             type.writeObject(out, new LongInterval(state.getMicros(), (int) state.getPicosOfMicro()));
+        }
+    }
+
+    public static class IntervalDayToSecondSumWindowAccumulator
+            extends AbstractLongSumWindowAccumulator
+    {
+        private static final int INSTANCE_SIZE = instanceSize(IntervalDayToSecondSumWindowAccumulator.class);
+
+        private final IntervalDayTimeType outputType;
+        private final boolean shortInterval;
+        private int picosOfMicro;
+
+        @UsedByGeneratedCode
+        public IntervalDayToSecondSumWindowAccumulator(BoundSignature boundSignature)
+        {
+            this((IntervalDayTimeType) boundSignature.getReturnType(), 0, 0, 0, 0);
+        }
+
+        private IntervalDayToSecondSumWindowAccumulator(IntervalDayTimeType outputType, long count, long sumHigh, long sumLow, int picosOfMicro)
+        {
+            this.outputType = outputType;
+            this.shortInterval = outputType.isShort();
+            this.count = count;
+            this.sumHigh = sumHigh;
+            this.sumLow = sumLow;
+            this.picosOfMicro = picosOfMicro;
+        }
+
+        @Override
+        public long getEstimatedSize()
+        {
+            return INSTANCE_SIZE;
+        }
+
+        @Override
+        public WindowAccumulator copy()
+        {
+            return new IntervalDayToSecondSumWindowAccumulator(outputType, count, sumHigh, sumLow, picosOfMicro);
+        }
+
+        @Override
+        public void addInput(WindowIndex index, int startPosition, int endPosition)
+        {
+            boolean checkNulls = mayHaveNull(index, 0);
+            if (shortInterval) {
+                for (int i = startPosition; i <= endPosition; i++) {
+                    if (checkNulls && index.isNull(0, i)) {
+                        continue;
+                    }
+                    addSigned(index.getLong(0, i));
+                    count++;
+                }
+                return;
+            }
+            for (int i = startPosition; i <= endPosition; i++) {
+                if (checkNulls && index.isNull(0, i)) {
+                    continue;
+                }
+                LongInterval value = (LongInterval) index.getObject(0, i);
+                addSigned(value.getMicros());
+                int resultPicos = picosOfMicro + value.getPicosOfMicro();
+                if (resultPicos >= PICOSECONDS_PER_MICROSECOND) {
+                    resultPicos -= PICOSECONDS_PER_MICROSECOND;
+                    addSigned(1);
+                }
+                picosOfMicro = resultPicos;
+                count++;
+            }
+        }
+
+        @Override
+        public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
+        {
+            // Modular 128-bit microsecond accumulation reverses addInput without intermediate overflow
+            // when excluded or sliding rows temporarily push the running total past 64 bits.
+            boolean checkNulls = mayHaveNull(index, 0);
+            if (shortInterval) {
+                for (int i = startPosition; i <= endPosition; i++) {
+                    if (checkNulls && index.isNull(0, i)) {
+                        continue;
+                    }
+                    subtractSigned(index.getLong(0, i));
+                    count--;
+                }
+                return true;
+            }
+            for (int i = startPosition; i <= endPosition; i++) {
+                if (checkNulls && index.isNull(0, i)) {
+                    continue;
+                }
+                LongInterval value = (LongInterval) index.getObject(0, i);
+                subtractSigned(value.getMicros());
+                int resultPicos = picosOfMicro - value.getPicosOfMicro();
+                if (resultPicos < 0) {
+                    resultPicos += PICOSECONDS_PER_MICROSECOND;
+                    subtractSigned(1);
+                }
+                picosOfMicro = resultPicos;
+                count--;
+            }
+            return true;
+        }
+
+        @Override
+        public void output(BlockBuilder blockBuilder)
+        {
+            if (count == 0) {
+                blockBuilder.appendNull();
+                return;
+            }
+            if (sumHigh != (sumLow >> 63)) {
+                throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Interval day to second sum overflow");
+            }
+            if (shortInterval) {
+                outputType.writeLong(blockBuilder, sumLow);
+            }
+            else {
+                outputType.writeObject(blockBuilder, new LongInterval(sumLow, picosOfMicro));
+            }
         }
     }
 }

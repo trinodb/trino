@@ -302,7 +302,7 @@ public class TestWindowSegmentTree
         assertThat(isCombinable("sum", BIGINT)).isFalse();
         assertThat(isCombinable("sum", DOUBLE)).isFalse();
         assertThat(isCombinable("sum", REAL)).isFalse();
-        // the sum of a part of the frame can overflow
+        // Day-time interval sums use a removable 128-bit accumulator without a combine function
         assertThat(isCombinable("sum", createIntervalDayTimeType(DAY, SECOND, 9, 12))).isFalse();
 
         // a combine function of a plugin may not accept an empty state, or may change the other state
