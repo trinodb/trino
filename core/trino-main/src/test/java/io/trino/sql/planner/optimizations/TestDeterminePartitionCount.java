@@ -19,6 +19,7 @@ import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.connector.MockConnectorColumnHandle;
 import io.trino.connector.MockConnectorFactory;
+import io.trino.connector.MockConnectorPlugin;
 import io.trino.connector.MockConnectorTableHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.statistics.ColumnStatistics;
@@ -30,6 +31,7 @@ import io.trino.sql.planner.assertions.BasePlanTest;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.PlanTester;
 import org.intellij.lang.annotations.Language;
@@ -38,6 +40,7 @@ import org.junit.jupiter.api.Test;
 import java.util.Optional;
 import java.util.OptionalInt;
 
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.SystemSessionProperties.FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT;
@@ -48,6 +51,7 @@ import static io.trino.SystemSessionProperties.MAX_HASH_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.MIN_HASH_PARTITION_COUNT;
 import static io.trino.SystemSessionProperties.MIN_INPUT_ROWS_PER_TASK;
 import static io.trino.SystemSessionProperties.MIN_INPUT_SIZE_PER_TASK;
+import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.spi.statistics.TableStatistics.empty;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -82,6 +86,10 @@ public class TestDeterminePartitionCount
                     if (tableName.getTableName().equals("table_with_stats_a")
                             || tableName.getTableName().equals("table_with_stats_b")
                             || tableName.getTableName().equals("small_table_with_stats")
+                            || tableName.getTableName().equals("large_table_with_stats_a")
+                            || tableName.getTableName().equals("large_table_with_stats_b")
+                            || tableName.getTableName().equals("low_ndv_large_table_with_stats")
+                            || tableName.getTableName().equals("unknown_ndv_large_table_with_stats")
                             || tableName.getTableName().equals("table_without_stats_a")
                             || tableName.getTableName().equals("table_without_stats_b")) {
                         return new MockConnectorTableHandle(tableName);
@@ -107,6 +115,28 @@ public class TestDeterminePartitionCount
                                         new MockConnectorColumnHandle("column_a", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.of(20), Estimate.of(DataSize.of(1, KILOBYTE).toBytes()), Optional.empty()),
                                         new MockConnectorColumnHandle("column_b", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.of(20), Estimate.of(DataSize.of(1, KILOBYTE).toBytes()), Optional.empty())));
                     }
+                    if (tableName.getTableName().equals("large_table_with_stats_a")
+                            || tableName.getTableName().equals("large_table_with_stats_b")) {
+                        return new TableStatistics(
+                                Estimate.of(4_000_000),
+                                ImmutableMap.of(
+                                        new MockConnectorColumnHandle("column_a", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.of(4_000_000), Estimate.of(DataSize.of(1, GIGABYTE).toBytes()), Optional.empty()),
+                                        new MockConnectorColumnHandle("column_b", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.of(4_000_000), Estimate.of(DataSize.of(1, GIGABYTE).toBytes()), Optional.empty())));
+                    }
+                    if (tableName.getTableName().equals("low_ndv_large_table_with_stats")) {
+                        return new TableStatistics(
+                                Estimate.of(4_000_000),
+                                ImmutableMap.of(
+                                        new MockConnectorColumnHandle("column_a", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.of(10), Estimate.of(DataSize.of(1, GIGABYTE).toBytes()), Optional.empty()),
+                                        new MockConnectorColumnHandle("column_b", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.of(10), Estimate.of(DataSize.of(1, GIGABYTE).toBytes()), Optional.empty())));
+                    }
+                    if (tableName.getTableName().equals("unknown_ndv_large_table_with_stats")) {
+                        return new TableStatistics(
+                                Estimate.of(40_000_000),
+                                ImmutableMap.of(
+                                        new MockConnectorColumnHandle("column_a", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.unknown(), Estimate.of(DataSize.of(10, GIGABYTE).toBytes()), Optional.empty()),
+                                        new MockConnectorColumnHandle("column_b", VARCHAR), new ColumnStatistics(Estimate.of(0), Estimate.unknown(), Estimate.of(DataSize.of(10, GIGABYTE).toBytes()), Optional.empty())));
+                    }
                     return empty();
                 })
                 .withName(catalogName)
@@ -117,10 +147,9 @@ public class TestDeterminePartitionCount
                 .setSchema("default")
                 .build();
         PlanTester planTester = PlanTester.create(session, 100);
-        planTester.createCatalog(
-                catalogName,
-                connectorFactory,
-                ImmutableMap.of());
+        planTester.installPlugin(new MockConnectorPlugin(connectorFactory));
+        planTester.createCatalog(catalogName, catalogName, ImmutableMap.of());
+        planTester.createCatalog("mock_second", catalogName, ImmutableMap.of());
         return planTester;
     }
 
@@ -853,5 +882,239 @@ public class TestDeterminePartitionCount
                                         exchange(REMOTE, REPLICATE, FIXED_BROADCAST_DISTRIBUTION, OptionalInt.empty(),
                                                 node(DynamicFilterSourceNode.class,
                                                         tableScan("small_table_with_stats", ImmutableMap.of("column_b_7", "column_b")))))))));
+    }
+
+    @Test
+    public void testSpooledGroupByPartitionCountScaling()
+    {
+        // Projecting only count(column_b) produces 4M BIGINT rows (~36 MB < 128 MB), so scaling to 8 partitions
+        // is driven strictly by MIN_SPOOLED_OUTPUT_ROWS_PER_TASK (4M / 500k = 8).
+        @Language("SQL") String query =
+                """
+                SELECT count(column_b) FROM large_table_with_stats_a GROUP BY column_a
+                """;
+
+        Session baseSession = spooledSizingBaseSession();
+
+        // Without protocol spooling, 2 GB / 4M rows is capped at 4 partitions
+        assertDistributedPlan(
+                query,
+                baseSession,
+                output(
+                        project(
+                                node(AggregationNode.class,
+                                        exchange(LOCAL,
+                                                exchange(REMOTE, REPARTITION, OptionalInt.of(4),
+                                                        node(AggregationNode.class,
+                                                                node(TableScanNode.class))))))));
+
+        // With protocol spooling, 4M output rows scale to 8 partitions (500k rows per task)
+        assertDistributedPlan(
+                query,
+                spooled(baseSession),
+                output(
+                        project(
+                                node(AggregationNode.class,
+                                        exchange(LOCAL,
+                                                exchange(REMOTE, REPARTITION, OptionalInt.of(8),
+                                                        node(AggregationNode.class,
+                                                                node(TableScanNode.class))))))));
+
+        // Under retry_policy=TASK, hash-partitioned root stages also scale by spooled output
+        Session taskRetrySession = Session.builder(baseSession)
+                .setSystemProperty(RETRY_POLICY, "task")
+                .setSystemProperty(FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT, "50")
+                .setSystemProperty(FAULT_TOLERANT_EXECUTION_MIN_PARTITION_COUNT, "4")
+                .build();
+        assertDistributedPlan(
+                query,
+                taskRetrySession,
+                output(
+                        project(
+                                node(AggregationNode.class,
+                                        exchange(LOCAL,
+                                                exchange(REMOTE, REPARTITION, OptionalInt.of(4),
+                                                        node(AggregationNode.class,
+                                                                node(TableScanNode.class))))))));
+        assertDistributedPlan(
+                query,
+                spooled(taskRetrySession),
+                output(
+                        project(
+                                node(AggregationNode.class,
+                                        exchange(LOCAL,
+                                                exchange(REMOTE, REPARTITION, OptionalInt.of(8),
+                                                        node(AggregationNode.class,
+                                                                node(TableScanNode.class))))))));
+    }
+
+    @Test
+    public void testSpooledGroupBySmallOutputRemainsCompact()
+    {
+        @Language("SQL") String query =
+                """
+                SELECT column_a, count(column_b) FROM low_ndv_large_table_with_stats GROUP BY column_a
+                """;
+
+        // With min_hash_partition_count = 1 and query_max_memory_per_node = 1GB, 2 GB input requires 4 partitions
+        // while 10 output rows only require 1; spooled sizing raises partition count via max(...) rather than replacing 4 with 1.
+        Session session = Session.builder(spooledSizingBaseSession())
+                .setSystemProperty(MIN_HASH_PARTITION_COUNT, "1")
+                .build();
+        assertDistributedPlan(
+                query,
+                spooled(session),
+                output(
+                        node(AggregationNode.class,
+                                exchange(LOCAL,
+                                        exchange(REMOTE, REPARTITION, OptionalInt.of(4),
+                                                node(AggregationNode.class,
+                                                        node(TableScanNode.class)))))));
+    }
+
+    @Test
+    public void testSpooledGroupByUnknownOutputStatsKeepsInputBasedCount()
+    {
+        @Language("SQL") String query =
+                """
+                SELECT column_a, count(column_b) FROM unknown_ndv_large_table_with_stats GROUP BY column_a
+                """;
+
+        Session baseSession = spooledSizingBaseSession();
+
+        // Without NDV on the grouping key, output stats are unknown; keep the input-based count (40 from 20 GB * 2 / 1 GB)
+        // instead of returning empty and dropping the partition-count cap entirely.
+        assertDistributedPlan(
+                query,
+                baseSession,
+                output(
+                        node(AggregationNode.class,
+                                exchange(LOCAL,
+                                        exchange(REMOTE, REPARTITION, OptionalInt.of(40),
+                                                node(AggregationNode.class,
+                                                        node(TableScanNode.class)))))));
+
+        assertDistributedPlan(
+                query,
+                spooled(baseSession),
+                output(
+                        node(AggregationNode.class,
+                                exchange(LOCAL,
+                                        exchange(REMOTE, REPARTITION, OptionalInt.of(40),
+                                                node(AggregationNode.class,
+                                                        node(TableScanNode.class)))))));
+    }
+
+    @Test
+    public void testSpooledJoinPartitionCountScaling()
+    {
+        @Language("SQL") String query =
+                """
+                SELECT a.column_a, b.column_b
+                FROM large_table_with_stats_a a
+                JOIN large_table_with_stats_b b ON a.column_a = b.column_a
+                """;
+
+        Session baseSession = Session.builder(spooledSizingBaseSession())
+                .setSystemProperty(JOIN_DISTRIBUTION_TYPE, "partitioned")
+                .setSystemProperty(JOIN_REORDERING_STRATEGY, "none")
+                .build();
+
+        // Without protocol spooling, capped at 6 partitions (3 GB input * 2 / 1 GB query_max_memory_per_node)
+        assertDistributedPlan(
+                query,
+                baseSession,
+                output(
+                        join(INNER, builder -> builder
+                                .equiCriteria("column_a", "column_a_0")
+                                .left(exchange(REMOTE, REPARTITION, OptionalInt.of(6),
+                                        node(FilterNode.class,
+                                                tableScan("large_table_with_stats_a", ImmutableMap.of("column_a", "column_a")))))
+                                .right(exchange(LOCAL,
+                                        exchange(REMOTE,
+                                                REPARTITION,
+                                                OptionalInt.of(6),
+                                                tableScan("large_table_with_stats_b", ImmutableMap.of("column_a_0", "column_a", "column_b_1", "column_b"))))))));
+
+        // With protocol spooling, 2 GB / 4M rows output scales to 16 partitions (size-driven: 2 GB / 128 MB = 16 > 4M / 500k = 8)
+        assertDistributedPlan(
+                query,
+                spooled(baseSession),
+                output(
+                        join(INNER, builder -> builder
+                                .equiCriteria("column_a", "column_a_0")
+                                .left(exchange(REMOTE, REPARTITION, OptionalInt.of(16),
+                                        node(FilterNode.class,
+                                                tableScan("large_table_with_stats_a", ImmutableMap.of("column_a", "column_a")))))
+                                .right(exchange(LOCAL,
+                                        exchange(REMOTE,
+                                                REPARTITION,
+                                                OptionalInt.of(16),
+                                                tableScan("large_table_with_stats_b", ImmutableMap.of("column_a_0", "column_a", "column_b_1", "column_b"))))))));
+    }
+
+    @Test
+    public void testSpooledCrossCatalogUnionPartitionCountScaling()
+    {
+        @Language("SQL") String query =
+                """
+                SELECT column_a FROM large_table_with_stats_a
+                UNION ALL
+                SELECT column_a FROM mock_second.default.large_table_with_stats_b
+                """;
+
+        // Cross-catalog spooled UNION ALL runs on FIXED_ARBITRARY_DISTRIBUTION (8M rows / 2 GB -> 16 partitions)
+        assertDistributedPlan(
+                query,
+                spooled(spooledSizingBaseSession()),
+                output(
+                        exchange(REMOTE,
+                                REPARTITION,
+                                FIXED_ARBITRARY_DISTRIBUTION,
+                                OptionalInt.of(16),
+                                node(TableScanNode.class),
+                                node(TableScanNode.class))));
+    }
+
+    @Test
+    public void testSpooledOrderedQueryDoesNotScaleUpstreamExchange()
+    {
+        @Language("SQL") String query =
+                """
+                SELECT column_a, count(column_b) FROM large_table_with_stats_a GROUP BY column_a ORDER BY column_a
+                """;
+
+        // Root stage is REMOTE GATHER (single node), so spooling scaling does not apply to upstream hash exchange
+        assertDistributedPlan(
+                query,
+                spooled(spooledSizingBaseSession()),
+                output(
+                        exchange(REMOTE, GATHER, OptionalInt.empty(),
+                                exchange(LOCAL,
+                                        node(SortNode.class,
+                                                exchange(REMOTE, REPARTITION, OptionalInt.of(4),
+                                                        node(AggregationNode.class,
+                                                                exchange(LOCAL,
+                                                                        exchange(REMOTE, REPARTITION, OptionalInt.of(4),
+                                                                                node(AggregationNode.class,
+                                                                                        node(TableScanNode.class)))))))))));
+    }
+
+    private Session spooledSizingBaseSession()
+    {
+        return Session.builder(getPlanTester().getDefaultSession())
+                .setSystemProperty(MAX_HASH_PARTITION_COUNT, "100")
+                .setSystemProperty(MIN_HASH_PARTITION_COUNT, "4")
+                .setSystemProperty(MIN_INPUT_SIZE_PER_TASK, "5GB")
+                .setSystemProperty(MIN_INPUT_ROWS_PER_TASK, "10000000")
+                .setSystemProperty(QUERY_MAX_MEMORY_PER_NODE, "1GB")
+                .build();
+    }
+
+    private static Session spooled(Session session)
+    {
+        return Session.builder(session)
+                .setQueryDataEncoding(Optional.of("json+zstd"))
+                .build();
     }
 }
