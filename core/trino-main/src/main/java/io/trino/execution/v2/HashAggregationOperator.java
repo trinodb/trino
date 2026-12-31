@@ -893,7 +893,7 @@ public final class HashAggregationOperator
         // which is no smaller than draining directly.
         long outputReserve = Math.min(2L * DEFAULT_MAX_PAGE_SIZE_IN_BYTES, Math.max(MIN_WRITER_BUFFER_BYTES, builderBytes));
         long required = saturatedAdd(builderBytes, outputReserve);
-        if (required <= SINGLE_READER_OVERHEAD_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES)) {
+        if (required <= SINGLE_READER_OVERHEAD_BYTES + spillStorage.readerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES)) {
             return false;
         }
         if (required > finalPhaseBudgetShare()) {
@@ -948,7 +948,7 @@ public final class HashAggregationOperator
         // 5 B/group bucketing scratch is funded by the headroom ticket up to maxHeadroomTicketBytes;
         // any excess above maxHeadroomTicketBytes is an uncharged transient (matching the prior 4 B/group sort scratch).
         long bucketingBytes = sourceBuilder.getGroupIdsBucketingSize();
-        long overheadBytes = saturatedAdd(bucketingBytes, DEFAULT_MAX_PAGE_SIZE_IN_BYTES + spillStorage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES));
+        long overheadBytes = saturatedAdd(bucketingBytes, DEFAULT_MAX_PAGE_SIZE_IN_BYTES + spillStorage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES));
         long maxTicket = memory.maxHeadroomTicketBytes();
         long minBytes = Math.min(saturatedAdd(MIN_WRITER_BUFFER_BYTES, overheadBytes), maxTicket);
         long preferredBytes = Math.min(Math.max(minBytes, saturatedAdd(PREFERRED_WRITER_BUFFER_BYTES, overheadBytes)), maxTicket);
@@ -1652,7 +1652,7 @@ public final class HashAggregationOperator
             return 0;
         }
         long decodedPageBytes = Math.min(DEFAULT_MAX_PAGE_SIZE_IN_BYTES, Math.max(MIN_DECODED_PAGE_BYTES, rangeUncompressedBytes));
-        return readerBufferBytes(rangeDiskBytes, maxBufferBytes) + decodedPageBytes + spillStorage.serdeBufferBytes(decodedPageBytes);
+        return readerBufferBytes(rangeDiskBytes, maxBufferBytes) + decodedPageBytes + spillStorage.readerSerdeBufferBytes(decodedPageBytes);
     }
 
     private long maxRangeReaderOverhead(List<BucketedRun> runs, int startBucket, int endBucket, long maxBufferBytes)

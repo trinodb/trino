@@ -316,7 +316,13 @@ final class TestV2TaskPlanning
         var spillStorage = new SpillStorage()
         {
             @Override
-            public long serdeBufferBytes(long pageBytes)
+            public long writerSerdeBufferBytes(long pageBytes)
+            {
+                return 0;
+            }
+
+            @Override
+            public long readerSerdeBufferBytes(long pageBytes)
             {
                 return 0;
             }

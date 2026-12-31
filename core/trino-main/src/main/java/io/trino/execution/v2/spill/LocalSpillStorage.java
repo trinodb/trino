@@ -137,8 +137,21 @@ public final class LocalSpillStorage
     }
 
     @Override
-    public long serdeBufferBytes(long pageBytes)
+    public long writerSerdeBufferBytes(long pageBytes)
     {
+        return blockBufferBytes(pageBytes);
+    }
+
+    @Override
+    public long readerSerdeBufferBytes(long pageBytes)
+    {
+        return blockBufferBytes(pageBytes);
+    }
+
+    private long blockBufferBytes(long pageBytes)
+    {
+        // TODO (https://github.com/trinodb/trino/issues/33039) Count the serialized page too. Local spill does not
+        //  reserve memory for it yet.
         return serdeBufferCount * min(SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES, pageBytes);
     }
 

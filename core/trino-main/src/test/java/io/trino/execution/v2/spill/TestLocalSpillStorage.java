@@ -625,7 +625,7 @@ final class TestLocalSpillStorage
                 new IntArrayBlock(1, Optional.empty(), new int[] {slab.length}),
                 new VariableWidthBlock(1, Slices.wrappedBuffer(slab), new int[] {0, slab.length}, Optional.empty()));
         Page decoded = deserializer.deserialize(serializer.serialize(slabPage));
-        long serdeBufferBytes = storage(newDirectExecutorService(), ZSTD, true).serdeBufferBytes(slab.length);
+        long serdeBufferBytes = storage(newDirectExecutorService(), ZSTD, true).readerSerdeBufferBytes(slab.length);
         assertThat(serdeBufferBytes).isEqualTo(2 * SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES);
         // The cipher and other fixed state take a few more kilobytes.
         assertThat(deserializer.getRetainedSizeInBytes()).isBetween(serdeBufferBytes, serdeBufferBytes + DataSize.of(4, KILOBYTE).toBytes());

@@ -36,9 +36,15 @@ class ForwardingSpillStorage
     }
 
     @Override
-    public long serdeBufferBytes(long pageBytes)
+    public long writerSerdeBufferBytes(long pageBytes)
     {
-        return delegate.serdeBufferBytes(pageBytes);
+        return delegate.writerSerdeBufferBytes(pageBytes);
+    }
+
+    @Override
+    public long readerSerdeBufferBytes(long pageBytes)
+    {
+        return delegate.readerSerdeBufferBytes(pageBytes);
     }
 
     @Override

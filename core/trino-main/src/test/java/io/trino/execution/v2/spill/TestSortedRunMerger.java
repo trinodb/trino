@@ -288,7 +288,8 @@ final class TestSortedRunMerger
     {
         LocalSpillStorage storage = storage(codec, encryption);
         long block = SERIALIZED_PAGE_DEFAULT_BLOCK_SIZE_IN_BYTES;
-        assertThat(storage.serdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES)).isEqualTo(serdeBuffers * block);
+        assertThat(storage.writerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES)).isEqualTo(serdeBuffers * block);
+        assertThat(storage.readerSerdeBufferBytes(DEFAULT_MAX_PAGE_SIZE_IN_BYTES)).isEqualTo(serdeBuffers * block);
         // Two readers and a writer
         assertThat(minPassBytes(storage)).isEqualTo(DataSize.of(9, MEGABYTE).toBytes() + 3L * serdeBuffers * block);
         // A short run's blocks are no larger than its pages.
