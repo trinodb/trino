@@ -40,6 +40,7 @@ class SpooledSegmentIterator
     private final SegmentLoader loader;
     private final QueryDataDecoder decoder;
     private final Closer closer = Closer.create();
+    private final LoadCancellation cancellation = new LoadCancellation();
     private long currentRow;
     private boolean loaded;
     private boolean closed;
@@ -63,7 +64,7 @@ class SpooledSegmentIterator
         checkState(iterator == null, "Iterator should be unloaded");
 
         try {
-            InputStream stream = closer.register(loader.load(segment));
+            InputStream stream = closer.register(loader.load(segment, cancellation::onLoad));
             iterator = closer.register(decoder.decode(stream, segment.getMetadata()));
             // A segment that declares no rows has no last row to make this check with
             verify(rowsCount > 0 || !iterator.hasNext(), "Segment has more rows than the %s declared", rowsCount);
@@ -83,6 +84,16 @@ class SpooledSegmentIterator
             throwIfUnchecked(t);
             throw new RuntimeException(t);
         }
+    }
+
+    /**
+     * Makes a load or a read in progress fail. Closing what the iterator holds is left to
+     * the thread iterating, or to {@link #close()}. This is the only method that may be
+     * called while another thread iterates.
+     */
+    public void abort()
+    {
+        cancellation.cancel();
     }
 
     public void unload()

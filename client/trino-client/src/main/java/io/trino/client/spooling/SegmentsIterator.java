@@ -21,7 +21,9 @@ import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.locks.ReentrantLock;
 
+import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static java.util.Objects.requireNonNull;
 
@@ -32,7 +34,10 @@ public class SegmentsIterator
     private final SegmentLoader loader;
     private final QueryDataDecoder decoder;
     private final Deque<Segment> remainingSegments;
-    private CloseableIterator<List<Object>> currentIterator;
+    // Held while a row is computed, so that close() releases a segment only when no other thread is reading it
+    private final ReentrantLock lock = new ReentrantLock();
+    private volatile CloseableIterator<List<Object>> currentIterator;
+    private volatile boolean closed;
 
     public SegmentsIterator(SegmentLoader loader, QueryDataDecoder decoder, List<Segment> segments)
     {
@@ -46,28 +51,25 @@ public class SegmentsIterator
     @Override
     protected List<Object> computeNext()
     {
-        if (currentIterator.hasNext()) {
-            return currentIterator.next();
-        }
+        lock.lock();
+        try {
+            checkState(!closed, "Iterator is already closed");
+            if (currentIterator.hasNext()) {
+                return currentIterator.next();
+            }
 
-        // Current iterator exhausted, move to next one
-        if (moveToNextIterator()) {
+            // Current iterator exhausted, move to next one
+            if (remainingSegments.isEmpty()) {
+                return endOfData();
+            }
+            currentIterator = iterate(remainingSegments.removeFirst());
+            // Checked again once the iterator is visible to close(), which then either aborts it or is seen here
+            checkState(!closed, "Iterator is already closed");
             verify(currentIterator.hasNext(), "New current iterator is empty");
             return currentIterator.next();
         }
-
-        return endOfData();
-    }
-
-    private boolean moveToNextIterator()
-    {
-        if (!remainingSegments.isEmpty()) {
-            Segment segment = remainingSegments.removeFirst();
-            currentIterator = iterate(segment);
-            return true;
-        }
-        else {
-            return false;
+        finally {
+            lock.unlock();
         }
     }
 
@@ -84,27 +86,48 @@ public class SegmentsIterator
         throw new UnsupportedOperationException("Unsupported segment type: " + segment.getClass().getName());
     }
 
+    /**
+     * Unlike iteration, this may be called from any thread, also while another one iterates.
+     * It then waits for that thread to stop reading the current segment, which is prompt when
+     * the load can be aborted. A loader that takes no cancel handler cannot be, nor can a DNS lookup.
+     */
     @Override
     public void close()
             throws IOException
     {
         IOException exception = new IOException("Could not close all segments");
-        if (currentIterator != null) {
+        closed = true;
+        // A thread waiting for the current segment holds the lock, and must fail for it to be released
+        CloseableIterator<List<Object>> current = currentIterator;
+        if (current instanceof SpooledSegmentIterator) {
             try {
-                currentIterator.close();
+                ((SpooledSegmentIterator) current).abort();
             }
-            catch (IOException e) {
+            catch (RuntimeException e) {
                 exception.addSuppressed(e);
             }
         }
 
-        for (Segment segment : remainingSegments) {
+        lock.lock();
+        try {
             try {
-                iterate(segment).close();
+                currentIterator.close();
             }
-            catch (IOException e) {
+            catch (IOException | RuntimeException e) {
                 exception.addSuppressed(e);
             }
+
+            while (!remainingSegments.isEmpty()) {
+                try {
+                    iterate(remainingSegments.removeFirst()).close();
+                }
+                catch (IOException | RuntimeException e) {
+                    exception.addSuppressed(e);
+                }
+            }
+        }
+        finally {
+            lock.unlock();
         }
 
         if (exception.getSuppressed().length > 0) {
