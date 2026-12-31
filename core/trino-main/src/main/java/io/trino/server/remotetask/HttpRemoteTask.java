@@ -742,16 +742,32 @@ public final class HttpRemoteTask
         return runtimeConstraintFetcher;
     }
 
+    @VisibleForTesting
+    Optional<RuntimeConstraintBatchCollector<RuntimeConstraintId, RuntimeConstraintSnapshotReference>> getOutboundRuntimeConstraints()
+    {
+        return outboundRuntimeConstraints;
+    }
+
     /// Sends the snapshots of runtime constraints the task consumes, replacing any not yet sent for the same constraint.
-    /// The task fetches the payload of a final snapshot from the coordinator, so the update carries only a reference.
+    /// The task fetches the payload of a final snapshot from the coordinator, so the update carries only a reference. A
+    /// task that is done receives no more updates, so it drops the snapshots that arrive after that.
     @VisibleForTesting
     void addRuntimeConstraintSnapshots(List<RuntimeConstraintSnapshot> snapshots)
     {
         RuntimeConstraintBatchCollector<RuntimeConstraintId, RuntimeConstraintSnapshotReference> outbound = outboundRuntimeConstraints
                 .orElseThrow(() -> new IllegalStateException("task does not exchange runtime constraints: " + taskId));
+        if (getTaskStatus().state().isDone()) {
+            return;
+        }
         boolean changed = false;
         for (RuntimeConstraintSnapshot snapshot : snapshots) {
             changed |= outbound.update(toReference(snapshot), 0);
+        }
+        if (getTaskStatus().state().isDone()) {
+            // the task became done while the snapshots were added, and the cleanup that drops what it was not sent may
+            // already have run
+            outbound.acknowledge(Long.MAX_VALUE);
+            return;
         }
         if (changed) {
             triggerUpdate();

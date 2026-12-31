@@ -1237,6 +1237,14 @@ public class TestHttpRemoteTask
         remoteTask.cancel();
         assertThat(remoteTask.getRuntimeConstraintFetcher().orElseThrow().isRunning()).isFalse();
 
+        // once the done task's cleanup has run, a late snapshot is dropped rather than held for an update the task never receives
+        poll(() -> remoteTask.getTaskStatus().state().isDone() &&
+                remoteTask.getOutboundRuntimeConstraints().orElseThrow().getPendingBatch(Long.MAX_VALUE, Integer.MAX_VALUE).values().isEmpty());
+        RuntimeConstraintSnapshot late = RuntimeConstraintSnapshot.terminal(new RuntimeConstraintId("late"), 0, 1, DISABLED);
+        remoteTask.addRuntimeConstraintSnapshots(ImmutableList.of(late));
+        assertThat(remoteTask.getOutboundRuntimeConstraints().orElseThrow().getPendingBatch(Long.MAX_VALUE, Integer.MAX_VALUE).values())
+                .isEmpty();
+
         httpRemoteTaskFactory.stop();
     }
 
