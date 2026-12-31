@@ -37,6 +37,8 @@ import static io.trino.geospatial.GeometryType.LINE_STRING;
 import static io.trino.geospatial.GeometryType.MULTI_POINT;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static java.lang.Math.addExact;
+import static java.lang.Math.multiplyExact;
+import static java.lang.Math.subtractExact;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -115,14 +117,11 @@ public final class EncodedPolylineFunctions
 
         Coordinate[] coordinates = geometry.getCoordinates();
         for (Coordinate coordinate : coordinates) {
-            long latitude = Math.round(coordinate.getY() * 1e5);
-            long longitude = Math.round(coordinate.getX() * 1e5);
+            long latitude = scale(coordinate.getY());
+            long longitude = scale(coordinate.getX());
 
-            long latitudeDelta = latitude - lastLatitude;
-            long longitudeDelta = longitude - lastLongitude;
-
-            encode(latitudeDelta, output);
-            encode(longitudeDelta, output);
+            encode(zigzagDelta(latitude, lastLatitude), output);
+            encode(zigzagDelta(longitude, lastLongitude), output);
 
             lastLatitude = latitude;
             lastLongitude = longitude;
@@ -130,9 +129,29 @@ public final class EncodedPolylineFunctions
         return output.slice();
     }
 
+    private static long scale(double coordinate)
+    {
+        double scaled = coordinate * 1e5;
+        // 2^63 is rounded to Long.MAX_VALUE, which converts back to the same double. The negated condition also rejects NaN.
+        if (!(Math.abs(scaled) <= 0x1p63)) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot encode polyline: value out of range");
+        }
+        return Math.round(scaled);
+    }
+
+    private static long zigzagDelta(long value, long previous)
+    {
+        try {
+            long doubled = multiplyExact(subtractExact(value, previous), 2);
+            return doubled < 0 ? ~doubled : doubled;
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot encode polyline: value out of range", e);
+        }
+    }
+
     private static void encode(long value, DynamicSliceOutput output)
     {
-        value = value < 0 ? ~(value << 1) : value << 1;
         while (value >= 0x20) {
             output.appendByte((byte) ((0x20 | (value & 0x1F)) + 63));
             value >>= 5;
