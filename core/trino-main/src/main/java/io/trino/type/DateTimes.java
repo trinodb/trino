@@ -794,7 +794,7 @@ public final class DateTimes
     public static LongTimestampWithTimeZone longTimestampWithTimeZone(long epochSecond, long fractionInPicos, ZoneId zoneId)
     {
         return LongTimestampWithTimeZone.fromEpochMillisAndFraction(
-                multiplyExact(epochSecond, MILLISECONDS_PER_SECOND) + fractionInPicos / PICOSECONDS_PER_MILLISECOND,
+                toEpochMillis(epochSecond, fractionInPicos / PICOSECONDS_PER_MILLISECOND),
                 (int) (fractionInPicos % PICOSECONDS_PER_MILLISECOND),
                 getTimeZoneKey(zoneId.getId()));
     }
