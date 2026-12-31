@@ -15,6 +15,7 @@ package io.trino.operator.aggregation;
 
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.operator.aggregation.state.LongAndDoubleState;
+import io.trino.operator.window.ReusableWindowAccumulator;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.function.AggregationFunction;
 import io.trino.spi.function.AggregationState;
@@ -63,7 +64,7 @@ public final class DoubleAverageAggregations
     }
 
     public static class DoubleAverageWindowAccumulator
-            implements WindowAccumulator
+            implements ReusableWindowAccumulator
     {
         private long count;
         private double sum;
@@ -87,6 +88,12 @@ public final class DoubleAverageAggregations
         public WindowAccumulator copy()
         {
             return new DoubleAverageWindowAccumulator(count, sum);
+        }
+
+        @Override
+        public boolean hasReusableState()
+        {
+            return Double.isFinite(sum);
         }
 
         @Override

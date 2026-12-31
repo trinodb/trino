@@ -20,6 +20,7 @@ import io.trino.operator.FlatHashStrategyCompiler;
 import io.trino.operator.GroupByHash;
 import io.trino.operator.UpdateMemory;
 import io.trino.operator.Work;
+import io.trino.operator.window.ReusableWindowAccumulator;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.Block;
@@ -43,7 +44,7 @@ import static java.util.Objects.requireNonNull;
  * the aggregate sees a value only when its first row enters and its last row leaves.
  */
 public class RemovableDistinctWindowAccumulator
-        implements WindowAccumulator
+        implements ReusableWindowAccumulator
 {
     private static final int INSTANCE_SIZE = instanceSize(RemovableDistinctWindowAccumulator.class);
     private static final int EXPECTED_VALUES = 10_000;
@@ -100,6 +101,12 @@ public class RemovableDistinctWindowAccumulator
     }
 
     @Override
+    public boolean hasReusableState()
+    {
+        return !(delegate instanceof ReusableWindowAccumulator reusable) || reusable.hasReusableState();
+    }
+
+    @Override
     public void addInput(WindowIndex index, int startPosition, int endPosition)
     {
         int position = startPosition;
@@ -113,6 +120,8 @@ public class RemovableDistinctWindowAccumulator
     @Override
     public boolean removeInput(WindowIndex index, int startPosition, int endPosition)
     {
+        // TODO: A duplicate-only removal can leave a non-finite sum unchanged when the surviving
+        // values would sum to a finite result. Preserve the order of subsequent exclusions when fixing this.
         // The hash cannot drop a value, so ask for a new accumulator when most of the values are dead. A new
         // accumulator allocates space for the expected values, so fewer than that are not worth dropping, unless
         // the hash is large: wide values that left the frame would otherwise stay until EXPECTED_VALUES of them have.

@@ -37,6 +37,7 @@ public class AggregateWindowFunction
 
     private WindowIndex windowIndex;
     private WindowAccumulator accumulator;
+    private boolean checkReusableState;
     private int currentStart;
     private int currentEnd;
 
@@ -85,7 +86,15 @@ public class AggregateWindowFunction
         hasBuiltFrame = false;
         processedRows = 0;
         hasPreviousRow = false;
-        resetAccumulator();
+        if (accumulator == null) {
+            accumulator = accumulatorFactory.get();
+            checkReusableState = accumulator instanceof ReusableWindowAccumulator;
+            currentStart = -1;
+            currentEnd = -1;
+        }
+        else {
+            resetAccumulator();
+        }
     }
 
     @Override
@@ -158,9 +167,21 @@ public class AggregateWindowFunction
 
         // Restore the accumulator to the contiguous [currentStart, currentEnd] by adding back any hole
         // applied for the previous row, so the incremental sliding logic below can treat it as contiguous.
+        boolean restoredHole = false;
         if (holeStart <= holeEnd) {
-            addHole(holeStart, holeEnd, holeKeptRow);
-            clearHole();
+            if (!hasHole && !hasReusableState()) {
+                resetAccumulator();
+            }
+            else {
+                addHole(holeStart, holeEnd, holeKeptRow);
+                clearHole();
+                if (!hasHole && !hasReusableState()) {
+                    resetAccumulator();
+                }
+                else {
+                    restoredHole = true;
+                }
+            }
         }
 
         if (frameStart < 0) {
@@ -171,9 +192,12 @@ public class AggregateWindowFunction
             // same or expanding frame
             accumulate(currentEnd + 1, frameEnd);
             currentEnd = frameEnd;
+            if (!hasHole && restoredHole && !hasReusableState()) {
+                resetNewFrame(frameStart, frameEnd);
+            }
         }
         else {
-            buildNewFrame(frameStart, frameEnd);
+            buildNewFrame(frameStart, frameEnd, hasHole);
         }
 
         if (hasHole) {
@@ -249,9 +273,11 @@ public class AggregateWindowFunction
         holeKeptRow = -1;
     }
 
-    private void buildNewFrame(int frameStart, int frameEnd)
+    private void buildNewFrame(int frameStart, int frameEnd, boolean hasHole)
     {
-        if (hasRemoveInput) {
+        // With a pending exclusion, let removeHole reject a non-finite sum and rebuild just the
+        // surviving rows. Rebuilding the contiguous frame first can change floating-point rounding.
+        if (hasRemoveInput && (hasHole || hasReusableState())) {
             // Note that all the start/end intervals are inclusive on both ends!
             if (currentStart < 0) {
                 currentStart = 0;
@@ -277,6 +303,10 @@ public class AggregateWindowFunction
                 }
                 if (currentEnd < frameEnd) {
                     accumulate(currentEnd + 1, frameEnd);
+                }
+                if (!hasHole && !hasReusableState()) {
+                    resetNewFrame(frameStart, frameEnd);
+                    return;
                 }
                 currentStart = frameStart;
                 currentEnd = frameEnd;
@@ -316,6 +346,11 @@ public class AggregateWindowFunction
         }
     }
 
+    private boolean hasReusableState()
+    {
+        return !checkReusableState || ((ReusableWindowAccumulator) accumulator).hasReusableState();
+    }
+
     private void accumulate(int start, int end)
     {
         accumulator.addInput(windowIndex, start, end);
@@ -332,6 +367,7 @@ public class AggregateWindowFunction
         // holds a non-contiguous (EXCLUDE) frame while currentStart is -1. Either way there is state to discard.
         if (currentStart >= 0 || accumulatorHasExcludedFrame) {
             accumulator = accumulatorFactory.get();
+            checkReusableState = accumulator instanceof ReusableWindowAccumulator;
             currentStart = -1;
             currentEnd = -1;
             accumulatorHasExcludedFrame = false;

@@ -472,22 +472,174 @@ public class TestWindow
     public void testDoubleSumAndAverageInSlidingFrame()
     {
         // Two rows leave the frame of the last row. Without the first of them the sum is out of range,
-        // although it is in range for every frame.
+        // although it is in range for every frame. Cast to varchar so MaterializedRow checks all digits.
         assertThat(assertions.query(
                 """
-                SELECT a, sum(b) OVER w, avg(b) OVER w
+                SELECT a, CAST(sum(b) OVER w AS varchar), CAST(avg(b) OVER w AS varchar)
                 FROM (VALUES (0, -1e308), (1, 1e308), (2, 1e308), (3, 0e0), (4, 0e0), (6, 0e0)) AS t(a, b)
                 WINDOW w AS (ORDER BY a RANGE BETWEEN 4 PRECEDING AND CURRENT ROW)
                 """))
+                .skippingTypesCheck()
                 .matches(
                         """
                         VALUES
-                            (0, -1e308, -1e308),
-                            (1, 0e0, 0e0),
-                            (2, 1e308, 1e308 / 3),
-                            (3, 1e308, 1e308 / 4),
-                            (4, 1e308, 1e308 / 5),
-                            (6, 1e308, 1e308 / 4)
+                            (0, '-1.0E308', '-1.0E308'),
+                            (1, '0E0', '0E0'),
+                            (2, '1.0E308', '3.333333333333333E307'),
+                            (3, '1.0E308', '2.5E307'),
+                            (4, '1.0E308', '2.0E307'),
+                            (6, '1.0E308', '2.5E307')
+                        """);
+    }
+
+    @Test
+    public void testDoubleForwardFrameRebuildsNonFiniteState()
+    {
+        // Removing the first row and then adding the last overflows to positive infinity.
+        // Summing the second frame in order overflows to negative infinity instead.
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, 1e308), (2, -1e308), (3, -1e308), (4, 1e308), (5, 1.5e308), (6, 1.5e308)) t(k, v)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN CURRENT ROW AND 4 FOLLOWING)
+                ORDER BY k OFFSET 1 ROW FETCH FIRST 1 ROW ONLY
+                """))
+                .skippingTypesCheck()
+                .matches("VALUES (2, '-Infinity', '-Infinity')");
+    }
+
+    @Test
+    public void testDistinctDoubleSumWithSuccessiveExclusions()
+    {
+        // Removing the first occurrence of 1e308 leaves a duplicate. The next exclusion
+        // must rebuild the surviving rows in order, even though the previous sum was infinite.
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(DISTINCT v) OVER (
+                    ORDER BY k ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) AS varchar)
+                FROM (VALUES (1, 1e308), (2, 9e307), (3, -1e308), (4, 1e308), (5, 1e0)) t(k, v)
+                ORDER BY k OFFSET 1 ROW FETCH FIRST 1 ROW ONLY
+                """))
+                .skippingTypesCheck()
+                .matches("VALUES (2, '1.0E0')");
+    }
+
+    @Test
+    public void testDoubleBackwardFrameRebuildsNonFiniteState()
+    {
+        // On k = 5 the frame sum is Infinity, and on k = 6 the frame start moves backward without removing rows
+        // to include -1e308 at k = 1; AggregateWindowFunction must rebuild instead of sticking at Infinity.
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES
+                    (1, -1e308, 0, 0),
+                    (2, 1e308, 0, 0),
+                    (3, 1e308, 0, 0),
+                    (4, 0e0, 1, 2),
+                    (5, 0e0, 3, 1),
+                    (6, 0e0, 5, 0)) t(k, v, d, f)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN d PRECEDING AND f FOLLOWING)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '-1.0E308', '-1.0E308'),
+                            (2, '1.0E308', '1.0E308'),
+                            (3, '1.0E308', '1.0E308'),
+                            (4, '1.0E308', '2.5E307'),
+                            (5, 'Infinity', 'Infinity'),
+                            (6, '1.0E308', '1.6666666666666666E307')
+                        """);
+
+        // DISTINCT delegates ReusableWindowAccumulator state through RemovableDistinctWindowAccumulator
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(DISTINCT v) OVER w AS varchar), CAST(avg(DISTINCT v) OVER w AS varchar)
+                FROM (VALUES
+                    (1, -1e308, 0, 0),
+                    (2, 1e308, 0, 0),
+                    (3, 9e307, 0, 0),
+                    (4, 0e0, 1, 2),
+                    (5, 0e0, 3, 1),
+                    (6, 0e0, 5, 0)) t(k, v, d, f)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN d PRECEDING AND f FOLLOWING)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '-1.0E308', '-1.0E308'),
+                            (2, '1.0E308', '1.0E308'),
+                            (3, '9.0E307', '9.0E307'),
+                            (4, '9.0E307', '4.5E307'),
+                            (5, 'Infinity', 'Infinity'),
+                            (6, '9.0E307', '2.25E307')
+                        """);
+    }
+
+    @Test
+    public void testDoubleBackwardFrameWithExclusion()
+    {
+        // At k = 4, prepending the first two rows overflows before they cancel. Rebuilding the full
+        // frame before removing 1e308 would lose the final 1. Rebuilding the surviving rows keeps it.
+        assertThat(assertions.query(
+                """
+                SELECT k, CAST(sum(v) OVER w AS varchar), CAST(avg(v) OVER w AS varchar)
+                FROM (VALUES (1, 1e308, 0), (2, -1e308, 0), (3, 0e0, 0), (4, 1e308, 3), (5, 1e0, 0)) t(k, v, d)
+                WINDOW w AS (ORDER BY k ROWS BETWEEN d PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, '0E0', '0E0'),
+                            (2, '1.0E308', '3.333333333333333E307'),
+                            (3, '1.0E308', '5.0E307'),
+                            (4, '1.0E0', '2.5E-1'),
+                            (5, NULL, NULL)
+                        """);
+    }
+
+    @Test
+    public void testFloatingPointSpecialValuesInSlidingFrame()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT
+                    k,
+                    CAST(sum(d) OVER w AS varchar),
+                    CAST(avg(d) OVER w AS varchar),
+                    CAST(sum(d) OVER w_ex AS varchar),
+                    CAST(avg(d) OVER w_ex AS varchar),
+                    CAST(sum(CAST(d AS real)) OVER w AS varchar),
+                    CAST(avg(CAST(d AS real)) OVER w AS varchar),
+                    CAST(sum(CAST(d AS real)) OVER w_ex AS varchar),
+                    CAST(avg(CAST(d AS real)) OVER w_ex AS varchar)
+                FROM (VALUES
+                    (1, 1e0),
+                    (2, nan()),
+                    (3, infinity()),
+                    (4, 2e0),
+                    (5, -infinity()),
+                    (6, 3e0),
+                    (7, 4e0)) t(k, d)
+                WINDOW
+                    w AS (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING),
+                    w_ex AS (ORDER BY k ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW)
+                """))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                            (1, 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN'),
+                            (2, 'NaN', 'NaN', 'Infinity', 'Infinity', 'NaN', 'NaN', 'Infinity', 'Infinity'),
+                            (3, 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN'),
+                            (4, 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN', 'NaN'),
+                            (5, '-Infinity', '-Infinity', '5.0E0', '2.5E0', '-Infinity', '-Infinity', '5.0E0', '2.5E0'),
+                            (6, '-Infinity', '-Infinity', '-Infinity', '-Infinity', '-Infinity', '-Infinity', '-Infinity', '-Infinity'),
+                            (7, '7.0E0', '3.5E0', '3.0E0', '3.0E0', '7.0E0', '3.5E0', '3.0E0', '3.0E0')
                         """);
     }
 
