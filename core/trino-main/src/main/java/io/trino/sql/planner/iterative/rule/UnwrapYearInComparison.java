@@ -33,6 +33,7 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.optimizer.IrExpressionOptimizer;
 import io.trino.sql.planner.SymbolAllocator;
 
+import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -213,46 +214,44 @@ public class UnwrapYearInComparison
                 return Optional.empty();
             }
 
-            int year = toIntExact((Long) rightValue);
+            Object rangeStart;
+            Object rangeEndInclusive;
+            try {
+                int year = toIntExact((Long) rightValue);
+                rangeStart = calculateRangeStartInclusive(year, argumentType);
+                rangeEndInclusive = calculateRangeEndInclusive(year, argumentType);
+            }
+            catch (ArithmeticException | DateTimeException _) {
+                // The year extends beyond the values of the type
+                return Optional.empty();
+            }
             return Optional.of(switch (operator) {
                 case EQUAL -> between(
                         metadata,
                         getCharVarcharCoercion(session),
                         symbolAllocator,
                         argument,
-                        new Constant(argumentType, calculateRangeStartInclusive(year, argumentType)),
-                        new Constant(argumentType, calculateRangeEndInclusive(year, argumentType)));
+                        new Constant(argumentType, rangeStart),
+                        new Constant(argumentType, rangeEndInclusive));
                 case NOT_EQUAL -> not(metadata, getCharVarcharCoercion(session), between(
                         metadata,
                         getCharVarcharCoercion(session),
                         symbolAllocator,
                         argument,
-                        new Constant(argumentType, calculateRangeStartInclusive(year, argumentType)),
-                        new Constant(argumentType, calculateRangeEndInclusive(year, argumentType))));
+                        new Constant(argumentType, rangeStart),
+                        new Constant(argumentType, rangeEndInclusive)));
                 case IDENTICAL -> bindIfNecessary(symbolAllocator, "operand", argument, operand -> and(
                         not(metadata, getCharVarcharCoercion(session), new IsNull(operand)),
                         between(metadata,
                                 getCharVarcharCoercion(session),
                                 symbolAllocator,
                                 operand,
-                                new Constant(argumentType, calculateRangeStartInclusive(year, argumentType)),
-                                new Constant(argumentType, calculateRangeEndInclusive(year, argumentType)))));
-                case LESS_THAN -> {
-                    Object value = calculateRangeStartInclusive(year, argumentType);
-                    yield comparison(metadata, getCharVarcharCoercion(session), LESS_THAN, argument, new Constant(argumentType, value));
-                }
-                case LESS_THAN_OR_EQUAL -> {
-                    Object value = calculateRangeEndInclusive(year, argumentType);
-                    yield comparison(metadata, getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, argument, new Constant(argumentType, value));
-                }
-                case GREATER_THAN -> {
-                    Object value = calculateRangeEndInclusive(year, argumentType);
-                    yield comparison(metadata, getCharVarcharCoercion(session), GREATER_THAN, argument, new Constant(argumentType, value));
-                }
-                case GREATER_THAN_OR_EQUAL -> {
-                    Object value = calculateRangeStartInclusive(year, argumentType);
-                    yield comparison(metadata, getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, argument, new Constant(argumentType, value));
-                }
+                                new Constant(argumentType, rangeStart),
+                                new Constant(argumentType, rangeEndInclusive))));
+                case LESS_THAN -> comparison(metadata, getCharVarcharCoercion(session), LESS_THAN, argument, new Constant(argumentType, rangeStart));
+                case LESS_THAN_OR_EQUAL -> comparison(metadata, getCharVarcharCoercion(session), LESS_THAN_OR_EQUAL, argument, new Constant(argumentType, rangeEndInclusive));
+                case GREATER_THAN -> comparison(metadata, getCharVarcharCoercion(session), GREATER_THAN, argument, new Constant(argumentType, rangeEndInclusive));
+                case GREATER_THAN_OR_EQUAL -> comparison(metadata, getCharVarcharCoercion(session), GREATER_THAN_OR_EQUAL, argument, new Constant(argumentType, rangeStart));
             });
         }
     }
@@ -261,7 +260,7 @@ public class UnwrapYearInComparison
     {
         if (type == DATE) {
             LocalDate firstDay = LocalDate.ofYearDay(year, 1);
-            return firstDay.toEpochDay();
+            return (long) toIntExact(firstDay.toEpochDay());
         }
         if (type instanceof TimestampType timestampType) {
             long yearStartEpochSecond = LocalDateTime.of(year, 1, 1, 0, 0).toEpochSecond(UTC);
@@ -279,7 +278,7 @@ public class UnwrapYearInComparison
     {
         if (type == DATE) {
             LocalDate lastDay = LocalDate.ofYearDay(year, 1).with(lastDayOfYear());
-            return lastDay.toEpochDay();
+            return (long) toIntExact(lastDay.toEpochDay());
         }
         if (type instanceof TimestampType timestampType) {
             long nextYearStartEpochSecond = LocalDateTime.of(year + 1, 1, 1, 0, 0).toEpochSecond(UTC);
