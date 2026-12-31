@@ -55,6 +55,15 @@ public final class IpAddressFunctions
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid network IP address");
         }
 
+        // We do regex match instead of instanceof Inet4Address because InetAddress.ofLiteral() normalizes
+        // IPv4 mapped IPv6 addresses (e.g., ::ffff:0102:0304) to Inet4Address. We need to be able to
+        // distinguish between the two formats in the CIDR string to be able to interpret the prefix length correctly.
+        boolean isIpV4 = IPV4_PATTERN.matcher(cidrBase).matches();
+        // InetAddress.ofLiteral() also accepts IPv4 addresses in other forms, such as 10.1 for 10.0.0.1
+        if (!isIpV4 && !cidrBase.contains(":")) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid network IP address");
+        }
+
         byte[] cidrBytes = toBytes(cidrAddress);
 
         int prefixLength;
@@ -68,10 +77,7 @@ public final class IpAddressFunctions
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid prefix length");
         }
 
-        // We do regex match instead of instanceof Inet4Address because InetAddress.ofLiteral() normalizes
-        // IPv4 mapped IPv6 addresses (e.g., ::ffff:0102:0304) to Inet4Address. We need to be able to
-        // distinguish between the two formats in the CIDR string to be able to interpret the prefix length correctly.
-        if (IPV4_PATTERN.matcher(cidrBase).matches()) {
+        if (isIpV4) {
             if (!isValidIpV4Cidr(cidrBytes, 12, prefixLength)) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid CIDR");
             }
