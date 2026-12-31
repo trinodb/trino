@@ -13,38 +13,54 @@
  */
 package io.trino.plugin.redshift;
 
+import com.google.common.base.VerifyException;
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.plugin.base.mapping.DefaultIdentifierMapping;
 import io.trino.plugin.jdbc.BaseJdbcConfig;
+import io.trino.plugin.jdbc.ConnectionFactory;
 import io.trino.plugin.jdbc.DefaultQueryBuilder;
 import io.trino.plugin.jdbc.JdbcColumnHandle;
 import io.trino.plugin.jdbc.JdbcExpression;
 import io.trino.plugin.jdbc.JdbcJoinCondition;
 import io.trino.plugin.jdbc.JdbcMetadataConfig;
 import io.trino.plugin.jdbc.JdbcMetadataSessionProperties;
+import io.trino.plugin.jdbc.JdbcNamedRelationHandle;
+import io.trino.plugin.jdbc.JdbcSplit;
 import io.trino.plugin.jdbc.JdbcStatisticsConfig;
+import io.trino.plugin.jdbc.JdbcTableHandle;
 import io.trino.plugin.jdbc.JdbcTypeHandle;
 import io.trino.plugin.jdbc.PredicatePushdownController;
 import io.trino.plugin.jdbc.PredicatePushdownController.DomainPushdownResult;
+import io.trino.plugin.jdbc.RemoteTableName;
 import io.trino.plugin.jdbc.expression.ParameterizedExpression;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.connector.AggregateFunction;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.JoinCondition;
+import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.expression.Call;
 import io.trino.spi.expression.FunctionName;
 import io.trino.spi.expression.Variable;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.CharType;
 import io.trino.spi.type.Type;
 import io.trino.testing.TestingConnectorSession;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.SQLException;
 import java.sql.Types;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.jdbc.JdbcMetadataSessionProperties.DOMAIN_COMPACTION_THRESHOLD;
@@ -60,6 +76,7 @@ import static io.trino.spi.type.CharType.createCharType;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestRedshiftClient
 {
@@ -69,14 +86,9 @@ public class TestRedshiftClient
     private static final JdbcColumnHandle VARCHAR_COLUMN = column("c_varchar", createVarcharType(3), Types.VARCHAR, "varchar", 3);
     private static final JdbcColumnHandle TIMESTAMP_TZ_COLUMN = column("c_timestamptz", TIMESTAMP_TZ_MICROS, Types.TIMESTAMP_WITH_TIMEZONE, "timestamptz", 35);
 
-    private static final RedshiftClient CLIENT = new RedshiftClient(
-            new BaseJdbcConfig(),
-            new RedshiftConfig(),
-            _ -> { throw new UnsupportedOperationException(); },
-            new JdbcStatisticsConfig(),
-            new DefaultQueryBuilder(RemoteQueryModifier.NONE),
-            new DefaultIdentifierMapping(),
-            RemoteQueryModifier.NONE);
+    private static final RedshiftClient CLIENT = createClient(_ -> {
+        throw new UnsupportedOperationException();
+    });
 
     private static final ConnectorSession SESSION = session(Map.of());
 
@@ -139,6 +151,173 @@ public class TestRedshiftClient
             assertThat(implementAggregation(function, VARCHAR_COLUMN)).isPresent();
         }
         assertThat(implementAggregation("count", CHAR_COLUMN)).isPresent();
+    }
+
+    @Test
+    public void testGetConnectionSkipsSetReadOnlyWhenAlreadyWritable()
+            throws SQLException
+    {
+        RecordingConnection sessionRecording = new RecordingConnection(false, null, null);
+        RedshiftClient sessionClient = createClient(_ -> sessionRecording.connection());
+        try (Connection connection = sessionClient.getConnection(SESSION)) {
+            assertThat(connection.isReadOnly()).isFalse();
+            assertThat(sessionRecording.setReadOnlyCalls()).isEmpty();
+        }
+        assertThat(sessionRecording.isClosed()).isTrue();
+
+        RecordingConnection splitRecording = new RecordingConnection(false, null, null);
+        RedshiftClient splitClient = createClient(_ -> splitRecording.connection());
+        try (Connection connection = splitClient.getConnection(SESSION, new JdbcSplit(Optional.empty()), tableHandle(Optional.empty()))) {
+            assertThat(connection.isReadOnly()).isFalse();
+            assertThat(splitRecording.setReadOnlyCalls()).isEmpty();
+        }
+        assertThat(splitRecording.isClosed()).isTrue();
+    }
+
+    @Test
+    public void testGetConnectionDisablesReadOnlyWhenConnectionOpensReadOnly()
+            throws SQLException
+    {
+        RecordingConnection sessionRecording = new RecordingConnection(true, null, null);
+        RedshiftClient sessionClient = createClient(_ -> sessionRecording.connection());
+        try (Connection connection = sessionClient.getConnection(SESSION)) {
+            assertThat(connection.isReadOnly()).isFalse();
+            assertThat(sessionRecording.setReadOnlyCalls()).containsExactly(false);
+        }
+        assertThat(sessionRecording.isClosed()).isTrue();
+
+        RecordingConnection splitRecording = new RecordingConnection(true, null, null);
+        RedshiftClient splitClient = createClient(_ -> splitRecording.connection());
+        try (Connection connection = splitClient.getConnection(SESSION, new JdbcSplit(Optional.empty()), tableHandle(Optional.empty()))) {
+            assertThat(connection.isReadOnly()).isFalse();
+            assertThat(splitRecording.setReadOnlyCalls()).containsExactly(false);
+        }
+        assertThat(splitRecording.isClosed()).isTrue();
+    }
+
+    @Test
+    public void testGetConnectionClosesAndSuppressesCloseFailure()
+    {
+        SQLException setReadOnlySqlException = new SQLException("setReadOnly failed");
+        SQLException closeExceptionForSqlFailure = new SQLException("close failed");
+        RecordingConnection sqlFailureRecording = new RecordingConnection(true, setReadOnlySqlException, closeExceptionForSqlFailure);
+        RedshiftClient sqlFailureClient = createClient(_ -> sqlFailureRecording.connection());
+
+        assertThatThrownBy(() -> sqlFailureClient.getConnection(SESSION))
+                .isSameAs(setReadOnlySqlException)
+                .hasSuppressedException(closeExceptionForSqlFailure);
+        assertThat(sqlFailureRecording.isClosed()).isTrue();
+        assertThat(sqlFailureRecording.setReadOnlyCalls()).containsExactly(false);
+
+        RuntimeException setReadOnlyRuntimeException = new RuntimeException("unexpected failure");
+        SQLException closeExceptionForRuntimeFailure = new SQLException("close failed");
+        RecordingConnection runtimeFailureRecording = new RecordingConnection(true, setReadOnlyRuntimeException, closeExceptionForRuntimeFailure);
+        RedshiftClient runtimeFailureClient = createClient(_ -> runtimeFailureRecording.connection());
+
+        assertThatThrownBy(() -> runtimeFailureClient.getConnection(SESSION))
+                .isSameAs(setReadOnlyRuntimeException)
+                .hasSuppressedException(closeExceptionForRuntimeFailure);
+        assertThat(runtimeFailureRecording.isClosed()).isTrue();
+        assertThat(runtimeFailureRecording.setReadOnlyCalls()).containsExactly(false);
+    }
+
+    @Test
+    public void testGetConnectionRejectsUnexpectedTableAuthorization()
+    {
+        AtomicInteger openConnections = new AtomicInteger();
+        RedshiftClient client = createClient(_ -> {
+            openConnections.incrementAndGet();
+            return new RecordingConnection(false, null, null).connection();
+        });
+
+        assertThatThrownBy(() -> client.getConnection(SESSION, new JdbcSplit(Optional.empty()), tableHandle(Optional.of("auth"))))
+                .isInstanceOf(VerifyException.class)
+                .hasMessageContaining("Unexpected authorization is required for table");
+        assertThat(openConnections.get()).isZero();
+    }
+
+    private static RedshiftClient createClient(ConnectionFactory connectionFactory)
+    {
+        return new RedshiftClient(
+                new BaseJdbcConfig(),
+                new RedshiftConfig(),
+                connectionFactory,
+                new JdbcStatisticsConfig(),
+                new DefaultQueryBuilder(RemoteQueryModifier.NONE),
+                new DefaultIdentifierMapping(),
+                RemoteQueryModifier.NONE);
+    }
+
+    private static JdbcTableHandle tableHandle(Optional<String> authorization)
+    {
+        SchemaTableName schemaTableName = new SchemaTableName("public", "test_table");
+        RemoteTableName remoteTableName = new RemoteTableName(Optional.empty(), Optional.of("public"), "test_table");
+        return new JdbcTableHandle(
+                new JdbcNamedRelationHandle(schemaTableName, remoteTableName, Optional.empty()),
+                TupleDomain.all(),
+                ImmutableList.of(),
+                Optional.empty(),
+                OptionalLong.empty(),
+                Optional.empty(),
+                Optional.of(ImmutableSet.of()),
+                0,
+                authorization,
+                ImmutableList.of());
+    }
+
+    private static final class RecordingConnection
+    {
+        private boolean readOnly;
+        private boolean closed;
+        private final List<Boolean> setReadOnlyCalls = new ArrayList<>();
+        private final Connection connection;
+
+        public RecordingConnection(boolean initialReadOnly, Throwable setReadOnlyFailure, SQLException closeFailure)
+        {
+            this.readOnly = initialReadOnly;
+            this.connection = (Connection) Proxy.newProxyInstance(
+                    Connection.class.getClassLoader(),
+                    new Class<?>[] {Connection.class},
+                    (proxy, method, args) -> switch (method.getName()) {
+                        case "isReadOnly" -> readOnly;
+                        case "setReadOnly" -> {
+                            boolean requested = (Boolean) args[0];
+                            setReadOnlyCalls.add(requested);
+                            if (setReadOnlyFailure != null) {
+                                throw setReadOnlyFailure;
+                            }
+                            readOnly = requested;
+                            yield null;
+                        }
+                        case "isClosed" -> closed;
+                        case "close" -> {
+                            closed = true;
+                            if (closeFailure != null) {
+                                throw closeFailure;
+                            }
+                            yield null;
+                        }
+                        case "toString" -> "RecordingConnection";
+                        case "hashCode" -> System.identityHashCode(proxy);
+                        case "equals" -> proxy == args[0];
+                        default -> throw new UnsupportedOperationException(method.getName());
+                    });
+        }
+
+        public Connection connection()
+        {
+            return connection;
+        }
+
+        public List<Boolean> setReadOnlyCalls()
+        {
+            return ImmutableList.copyOf(setReadOnlyCalls);
+        }
+
+        public boolean isClosed()
+        {
+            return closed;
+        }
     }
 
     private static Optional<JdbcExpression> implementAggregation(String function, JdbcColumnHandle column)

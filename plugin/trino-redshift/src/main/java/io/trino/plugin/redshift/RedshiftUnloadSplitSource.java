@@ -118,8 +118,6 @@ public class RedshiftUnloadSplitSource
                 JdbcTableHandle filteredTableHandle = jdbcTableHandle.intersectedWithConstraint(pushedDownDynamicFilter(connection, dynamicFilter));
                 String redshiftSelectSql = buildRedshiftSelectSql(session, connection, filteredTableHandle, columns);
                 try (PreparedStatement statement = buildRedshiftUnloadSql(session, connection, columns, redshiftSelectSql, unloadOutputPath)) {
-                    // Exclusively set readOnly to false to avoid query failing with "ERROR: transaction is read-only".
-                    connection.setReadOnly(false);
                     log.debug("Executing: %s", statement);
                     long start = System.nanoTime();
                     statement.execute(); // Return value of `statement.execute()` is not useful to determine whether UNLOAD command produced any result as it always return false.
