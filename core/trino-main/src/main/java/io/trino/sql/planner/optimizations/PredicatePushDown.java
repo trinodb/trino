@@ -841,7 +841,12 @@ public class PredicatePushDown
             // SELECT * FROM nation LEFT OUTER JOIN region ON nation.regionkey = region.regionkey and nation.name = region.name WHERE nation.name = 'blah'
 
             EqualityInference potentialNullSymbolInferenceWithoutInnerInferred = new EqualityInference(plannerContext, getCharVarcharCoercion(session), outerOnlyInheritedEqualities, outerEffectivePredicate, joinPredicate);
-            innerPushdownConjuncts.addAll(potentialNullSymbolInferenceWithoutInnerInferred.generateScopeEqualities(innerScope));
+            // Inferred predicates can see unmatched inner rows on which the original
+            // predicate was never evaluated. Only copy expressions that cannot fail.
+            Predicate<Expression> safeToInfer = expression -> !mayFail(plannerContext, getCharVarcharCoercion(session), expression);
+            potentialNullSymbolInferenceWithoutInnerInferred.generateScopeEqualities(innerScope).stream()
+                    .filter(safeToInfer)
+                    .forEach(innerPushdownConjuncts::add);
 
             // TODO: we can further improve simplifying the equalities by considering other relationships from the outer side
             EqualityInference.EqualityPartition joinEqualityPartition = new EqualityInference(plannerContext, getCharVarcharCoercion(session), joinPredicate).generateEqualitiesPartitionedBy(innerScope);
@@ -862,7 +867,7 @@ public class PredicatePushDown
 
                     // A conjunct can only be pushed down into an inner side if it can be rewritten in terms of the outer side
                     Expression innerRewritten = potentialNullSymbolInference.rewrite(outerRewritten, innerScope);
-                    if (innerRewritten != null) {
+                    if (innerRewritten != null && safeToInfer.test(innerRewritten)) {
                         innerPushdownConjuncts.add(innerRewritten);
                     }
                 }
@@ -875,6 +880,7 @@ public class PredicatePushDown
             EqualityInference.nonInferrableConjuncts(plannerContext, getCharVarcharCoercion(session), outerEffectivePredicate)
                     .map(conjunct -> potentialNullSymbolInference.rewrite(conjunct, innerScope))
                     .filter(Objects::nonNull)
+                    .filter(safeToInfer)
                     .forEach(innerPushdownConjuncts::add);
 
             // See if we can push down join predicates to the inner side

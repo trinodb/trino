@@ -13,9 +13,13 @@
  */
 package io.trino.cost;
 
+import com.google.common.collect.ImmutableBiMap;
 import io.trino.cost.StatsCalculator.Context;
 import io.trino.matching.Pattern;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.FilterNode;
+import io.trino.sql.planner.plan.TableScanNode;
 
 import java.util.Optional;
 
@@ -46,7 +50,11 @@ public class FilterStatsRule
     public Optional<PlanNodeStatsEstimate> doCalculate(FilterNode node, Context context)
     {
         PlanNodeStatsEstimate sourceStats = context.statsProvider().getStats(node.getSource());
-        PlanNodeStatsEstimate estimate = filterStatsCalculator.filterStats(sourceStats, node.getPredicate(), context.session());
+        TupleDomain<Symbol> enforced = TupleDomain.all();
+        if (context.lookup().resolve(node.getSource()) instanceof TableScanNode scan && !scan.getEnforcedConstraint().isAll()) {
+            enforced = scan.getEnforcedConstraint().transformKeys(ImmutableBiMap.copyOf(scan.getAssignments()).inverse()::get);
+        }
+        PlanNodeStatsEstimate estimate = filterStatsCalculator.filterStats(sourceStats, node.getPredicate(), context.session(), enforced);
         if (isDefaultFilterFactorEnabled(context.session()) && estimate.isOutputRowCountUnknown()) {
             estimate = sourceStats.mapOutputRowCount(_ -> sourceStats.getOutputRowCount() * UNKNOWN_FILTER_COEFFICIENT);
         }

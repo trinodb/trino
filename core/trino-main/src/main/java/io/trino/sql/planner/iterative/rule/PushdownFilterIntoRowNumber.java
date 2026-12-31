@@ -24,7 +24,7 @@ import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Booleans;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.planner.DomainTranslator;
+import io.trino.sql.planner.FilterConjuncts;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.Rule;
 import io.trino.sql.planner.plan.FilterNode;
@@ -35,11 +35,9 @@ import java.util.Optional;
 import java.util.OptionalInt;
 
 import static com.google.common.base.Verify.verify;
-import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.type.BigintType.BIGINT;
-import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.plan.Patterns.filter;
 import static io.trino.sql.planner.plan.Patterns.rowNumber;
 import static io.trino.sql.planner.plan.Patterns.source;
@@ -53,12 +51,10 @@ public class PushdownFilterIntoRowNumber
     private static final Pattern<FilterNode> PATTERN = filter().with(source().matching(rowNumber().capturedAs(CHILD)));
 
     private final PlannerContext plannerContext;
-    private final DomainTranslator domainTranslator;
 
     public PushdownFilterIntoRowNumber(PlannerContext plannerContext)
     {
         this.plannerContext = requireNonNull(plannerContext, "plannerContext is null");
-        this.domainTranslator = new DomainTranslator(plannerContext.getMetadata());
     }
 
     @Override
@@ -72,8 +68,8 @@ public class PushdownFilterIntoRowNumber
     {
         Session session = context.getSession();
 
-        DomainTranslator.ExtractionResult extractionResult = DomainTranslator.getExtractionResult(plannerContext, session, node.getPredicate());
-        TupleDomain<Symbol> tupleDomain = extractionResult.tupleDomain();
+        FilterConjuncts predicates = new FilterConjuncts(plannerContext, session, node.getPredicate());
+        TupleDomain<Symbol> tupleDomain = predicates.tupleDomain();
 
         RowNumberNode source = captures.get(CHILD);
         Symbol rowNumberSymbol = source.getRowNumberSymbol();
@@ -100,16 +96,13 @@ public class PushdownFilterIntoRowNumber
             return Result.empty();
         }
 
-        TupleDomain<Symbol> newTupleDomain = tupleDomain.filter((symbol, _) -> !symbol.equals(rowNumberSymbol));
-        Expression newPredicate = combineConjuncts(
-                extractionResult.remainingExpression(),
-                domainTranslator.toPredicate(getCharVarcharCoercion(session), newTupleDomain));
+        Expression newPredicate = predicates.remainingPredicate(rowNumberSymbol);
 
         if (newPredicate.equals(Booleans.TRUE)) {
             return Result.ofPlanNode(source);
         }
 
-        if (!newPredicate.equals(node.getPredicate())) {
+        if (needRewriteSource || !newPredicate.equals(node.getPredicate())) {
             return Result.ofPlanNode(new FilterNode(node.getId(), source, newPredicate));
         }
 

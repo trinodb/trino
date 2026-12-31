@@ -18,6 +18,7 @@ import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.trino.Session;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Booleans;
@@ -34,6 +35,8 @@ import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.DomainTranslator;
+import io.trino.sql.planner.DomainTranslator.ExtractionResult;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.util.DisjointSet;
@@ -47,6 +50,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
+import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -67,6 +71,8 @@ import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.isConstantNull;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.not;
+import static io.trino.sql.ir.IrUtils.combineConjuncts;
+import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.type.BooleanOperators.NOT_FUNCTION_NAME;
 import static java.lang.Double.NaN;
@@ -96,9 +102,84 @@ public class FilterStatsCalculator
             Expression predicate,
             Session session)
     {
+        return filterStats(statsEstimate, predicate, session, TupleDomain.all());
+    }
+
+    PlanNodeStatsEstimate filterStats(PlanNodeStatsEstimate statsEstimate, Expression predicate, Session session, TupleDomain<Symbol> enforced)
+    {
         Expression simplifiedExpression = simplifyExpression(session, predicate);
         return new FilterExpressionStatsCalculatingVisitor(statsEstimate, session)
-                .process(simplifiedExpression);
+                .process(withInferredBounds(simplifiedExpression, session, enforced));
+    }
+
+    // Calls without a dedicated estimator (e.g. LIKE and starts_with) can imply
+    // bounds on an input column. Use those bounds only for costing, retaining
+    // the unknown selectivity of any residual. Never expand an IN or an OR here.
+    private Expression withInferredBounds(Expression predicate, Session session, TupleDomain<Symbol> enforced)
+    {
+        List<Expression> conjuncts = extractConjuncts(predicate);
+        if (conjuncts.stream().noneMatch(FilterStatsCalculator::needsDomainEstimate)) {
+            return predicate;
+        }
+
+        Function<Expression, ExtractionResult> extract = DomainTranslator.extractor(plannerContext, session);
+        List<TupleDomain<Symbol>> domains = new ArrayList<>();
+        List<Expression> remaining = new ArrayList<>();
+        for (Expression conjunct : conjuncts) {
+            if (needsDomainEstimate(conjunct)) {
+                ExtractionResult result = extract.apply(conjunct);
+                domains.add(result.tupleDomain());
+                remaining.add(result.remainingExpression());
+            }
+            else {
+                remaining.add(conjunct);
+            }
+        }
+        TupleDomain<Symbol> inferred = TupleDomain.intersect(domains);
+        if (inferred.isAll()) {
+            return predicate;
+        }
+        if (inferred.isNone()) {
+            return Booleans.FALSE;
+        }
+
+        // Intersect explicit and inferred bounds before estimating selectivity.
+        // A bound already present in the filter must only be estimated once.
+        Set<Symbol> constrained = inferred.getDomains().orElseThrow().keySet();
+        List<Expression> residuals = new ArrayList<>();
+        for (Expression term : remaining) {
+            if (isBoundOn(term, constrained)) {
+                ExtractionResult result = extract.apply(term);
+                domains.add(result.tupleDomain());
+                residuals.add(result.remainingExpression());
+            }
+            else {
+                residuals.add(term);
+            }
+        }
+        // The source statistics already account for bounds enforced by the scan.
+        TupleDomain<Symbol> unenforced = TupleDomain.intersect(domains)
+                .filter((symbol, domain) -> !domain.contains(enforced.getDomain(symbol, symbol.type())));
+        Expression bounds = new DomainTranslator(plannerContext.getMetadata()).toPredicate(getCharVarcharCoercion(session), unenforced);
+        return combineConjuncts(bounds, combineConjuncts(residuals));
+    }
+
+    private static boolean needsDomainEstimate(Expression expression)
+    {
+        return expression instanceof Call call &&
+                !call.function().name().equals(builtinFunctionName(NOT_FUNCTION_NAME)) &&
+                matchComparison(call) == null &&
+                !isDynamicFilter(call);
+    }
+
+    private static boolean isBoundOn(Expression expression, Set<Symbol> symbols)
+    {
+        Comparison comparison = matchComparison(expression);
+        if (!(comparison instanceof Comparison.Equal || comparison instanceof Comparison.LessThan || comparison instanceof Comparison.LessThanOrEqual)) {
+            return false;
+        }
+        return (comparison.left() instanceof Reference left && comparison.right() instanceof Constant && symbols.contains(Symbol.from(left))) ||
+                (comparison.right() instanceof Reference right && comparison.left() instanceof Constant && symbols.contains(Symbol.from(right)));
     }
 
     private Expression simplifyExpression(Session session, Expression predicate)

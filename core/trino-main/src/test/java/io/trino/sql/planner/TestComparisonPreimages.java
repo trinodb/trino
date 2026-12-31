@@ -145,6 +145,12 @@ public class TestComparisonPreimages
         assertThat(FUNCTIONS.getMetadata().getDomainProjection(SESSION, year.function())).isPresent();
         assertThat(preimages.hasProjection(SESSION, functionPreimages, year)).isTrue();
         assertThat(preimages.hasProjection(SESSION, functionPreimages, new Cast(SMALLINT_INPUT, BIGINT))).isTrue();
+        assertThat(preimages.canExtract(SESSION, functionPreimages, year)).isTrue();
+        assertThat(preimages.canExtract(SESSION, functionPreimages, new Cast(SMALLINT_INPUT, BIGINT))).isTrue();
+        assertThat(preimages.canExtract(SESSION, functionPreimages, year(new Cast(new Reference(VarcharType.VARCHAR, "ds"), DATE)))).isTrue();
+        Call lower = call("lower", new Reference(VarcharType.VARCHAR, "s"));
+        assertThat(preimages.canExtract(SESSION, functionPreimages, lower)).isFalse();
+        assertThat(preimages.canExtract(SESSION, functionPreimages, new Cast(lower, VarcharType.createVarcharType(10)))).isFalse();
     }
 
     @Test

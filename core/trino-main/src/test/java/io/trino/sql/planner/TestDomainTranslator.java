@@ -18,10 +18,15 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.Session;
+import io.trino.metadata.AbstractMockMetadata;
+import io.trino.metadata.Metadata;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.SqlMap;
 import io.trino.spi.block.SqlRow;
+import io.trino.spi.function.DomainProjection;
+import io.trino.spi.function.OperatorType;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.Range;
@@ -33,6 +38,7 @@ import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.TrinoNumber;
 import io.trino.spi.type.Type;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
@@ -45,6 +51,7 @@ import io.trino.sql.ir.Let;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.TestingIr;
 import io.trino.sql.planner.DomainTranslator.ExtractionResult;
+import io.trino.type.CharVarcharCoercion;
 import io.trino.type.LikePattern;
 import io.trino.type.LikePatternType;
 import io.trino.util.DateTimeUtils;
@@ -57,12 +64,17 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -104,6 +116,7 @@ import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.IrUtils.or;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.type.ColorType.COLOR;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
@@ -2438,6 +2451,277 @@ public class TestDomainTranslator
                 greaterThan(columnOffset, lowLiteral),
                 tupleDomain(C_TIMESTAMP_TZ, Domain.create(ValueSet.ofRanges(Range.greaterThan(TIMESTAMP_TZ_MILLIS, low)), false)),
                 greaterThan(columnOffset, lowLiteral));
+
+        // A non-constant time zone preserves the instant for positive IN.
+        List<Expression> timestamps = IntStream.range(0, 50)
+                .mapToObj(i -> (Expression) new Constant(TIMESTAMP_TZ_MILLIS, packDateTimeWithZone(TIMESTAMP_VALUE + i * 86_400_000L, UTC_KEY)))
+                .collect(toImmutableList());
+        Expression atTimeZoneIn = new In(atTimeZone, timestamps);
+        ExtractionResult atTimeZoneInResult = fromPredicate(atTimeZoneIn);
+        assertThat(atTimeZoneInResult.remainingExpression()).isEqualTo(atTimeZoneIn);
+        assertThat(atTimeZoneInResult.tupleDomain()).isEqualTo(tupleDomain(
+                C_TIMESTAMP_TZ,
+                Domain.multipleValues(
+                        TIMESTAMP_TZ_MILLIS,
+                        timestamps.stream().map(e -> ((Constant) e).value()).collect(toImmutableList()))));
+        assertUnsupportedPredicate(not(atTimeZoneIn));
+
+        // Constant valid zone delegates to AtTimeZonePreimage and extracts exact discrete complement
+        Expression constantZoneNotIn = not(new In(atTimeZone(C_TIMESTAMP_TZ.toSymbolReference(), stringLiteral("UTC")), timestamps));
+        assertPredicateTranslates(
+                constantZoneNotIn,
+                tupleDomain(
+                        C_TIMESTAMP_TZ,
+                        Domain.create(
+                                ValueSet.copyOf(
+                                                TIMESTAMP_TZ_MILLIS,
+                                                timestamps.stream().map(e -> ((Constant) e).value()).collect(toImmutableList()))
+                                        .complement(),
+                                false)));
+    }
+
+    @Test
+    public void testLargeVarcharCastToDateInAndNotIn()
+    {
+        LocalDate start = LocalDate.of(2025, 1, 1);
+        List<Expression> dates = IntStream.range(0, 365)
+                .mapToObj(i -> (Expression) new Constant(DATE, start.plusDays(i * 2L).toEpochDay()))
+                .collect(toImmutableList());
+
+        Expression castDate = cast(C_VARCHAR, DATE);
+        Expression notInPredicate = not(new In(castDate, dates));
+        ExtractionResult notInResult = fromPredicate(notInPredicate);
+        assertThat(notInResult.remainingExpression()).isEqualTo(notInPredicate);
+        assertThat(notInResult.tupleDomain().isAll()).isFalse();
+        Domain excludedDomain = notInResult.tupleDomain().getDomains().orElseThrow().get(C_VARCHAR);
+        assertThat(excludedDomain.isNullAllowed()).isFalse();
+        // Canonical excluded spellings are pruned by the conservative domain
+        assertThat(excludedDomain.includesNullableValue(utf8Slice("2025-01-01"))).isFalse();
+        assertThat(excludedDomain.includesNullableValue(utf8Slice("2025-1-01"))).isFalse();
+        assertThat(excludedDomain.includesNullableValue(utf8Slice("2025-01-11"))).isFalse();
+        // Non-canonical spellings and non-excluded dates must remain included for the residual NOT IN
+        assertThat(excludedDomain.includesNullableValue(utf8Slice(" 2025-01-01 "))).isTrue();
+        assertThat(excludedDomain.includesNullableValue(utf8Slice("+2025-01-01"))).isTrue();
+        assertThat(excludedDomain.includesNullableValue(utf8Slice("2025-1-1"))).isTrue();
+        assertThat(excludedDomain.includesNullableValue(utf8Slice("2025-01-02"))).isTrue();
+        assertThat(excludedDomain.includesNullableValue(utf8Slice("2024-06-15"))).isTrue();
+        assertThat(excludedDomain.includesNullableValue(null)).isFalse();
+
+        // NOT IN with NULL constant is always false/null
+        List<Expression> datesWithNull = new ArrayList<>(dates);
+        datesWithNull.add(nullLiteral(DATE));
+        assertPredicateIsAlwaysFalse(not(new In(castDate, datesWithNull)));
+
+        // NOT IN with mixed constants and non-constant item still extracts constant domain and preserves NOT IN
+        List<Expression> mixedItems = new ArrayList<>(dates.subList(0, 20));
+        mixedItems.add(C_DATE.toSymbolReference());
+        Expression mixedNotIn = not(new In(castDate, mixedItems));
+        ExtractionResult mixedNotInResult = fromPredicate(mixedNotIn);
+        assertThat(mixedNotInResult.remainingExpression()).isEqualTo(mixedNotIn);
+        Domain mixedDomain = mixedNotInResult.tupleDomain().getDomains().orElseThrow().get(C_VARCHAR);
+        assertThat(mixedDomain.includesNullableValue(utf8Slice("2025-01-01"))).isFalse();
+        assertThat(mixedDomain.includesNullableValue(utf8Slice(" 2025-01-01 "))).isTrue();
+
+        // Positive IN preserves IN and extracts conservative domain
+        Expression inPredicate = new In(castDate, dates);
+        ExtractionResult inResult = fromPredicate(inPredicate);
+        assertThat(inResult.remainingExpression()).isEqualTo(inPredicate);
+        Domain includedDomain = inResult.tupleDomain().getDomains().orElseThrow().get(C_VARCHAR);
+        assertThat(includedDomain.isNullAllowed()).isFalse();
+        assertThat(includedDomain.includesNullableValue(utf8Slice("2025-01-01"))).isTrue();
+        assertThat(includedDomain.includesNullableValue(utf8Slice(" 2025-01-01 "))).isTrue();
+        assertThat(includedDomain.includesNullableValue(utf8Slice("2025-1-1"))).isTrue();
+        assertThat(includedDomain.includesNullableValue(utf8Slice("2024-06-15"))).isFalse();
+
+        // Positive IN with NULL constant still extracts conservative domain and preserves IN
+        Expression inWithNull = new In(castDate, datesWithNull);
+        ExtractionResult inWithNullResult = fromPredicate(inWithNull);
+        assertThat(inWithNullResult.remainingExpression()).isEqualTo(inWithNull);
+        assertThat(inWithNullResult.tupleDomain()).isEqualTo(inResult.tupleDomain());
+
+        // Positive IN with a non-constant item cannot narrow the domain
+        assertUnsupportedPredicate(new In(castDate, mixedItems));
+
+        // Legacy mode preserves IN/NOT IN as well
+        Expression legacyIn = new In(castDate, dates.subList(0, 3));
+        ExtractionResult legacyInResult = fromPredicate(LEGACY_PREIMAGES_SESSION, legacyIn);
+        assertThat(legacyInResult.remainingExpression()).isEqualTo(legacyIn);
+        assertThat(legacyInResult.tupleDomain().isAll()).isFalse();
+        assertUnsupportedPredicate(LEGACY_PREIMAGES_SESSION, notInPredicate);
+    }
+
+    @Test
+    public void testUnprojectableLargeInPredicate()
+    {
+        AtomicInteger equalOperatorResolutions = new AtomicInteger();
+        Metadata countingMetadata = new AbstractMockMetadata()
+        {
+            private final Metadata delegate = PLANNER_CONTEXT.getMetadata();
+
+            @Override
+            public ResolvedFunction resolveBuiltinFunction(CharVarcharCoercion charVarcharCoercion, String name, List<? extends Type> parameterTypes)
+            {
+                return delegate.resolveBuiltinFunction(charVarcharCoercion, name, parameterTypes);
+            }
+
+            @Override
+            public ResolvedFunction resolveOperator(CharVarcharCoercion charVarcharCoercion, OperatorType operatorType, List<? extends Type> argumentTypes)
+            {
+                if (operatorType == OperatorType.EQUAL) {
+                    equalOperatorResolutions.incrementAndGet();
+                }
+                return delegate.resolveOperator(charVarcharCoercion, operatorType, argumentTypes);
+            }
+
+            @Override
+            public ResolvedFunction getCoercion(CharVarcharCoercion charVarcharCoercion, Type fromType, Type toType)
+            {
+                return delegate.getCoercion(charVarcharCoercion, fromType, toType);
+            }
+
+            @Override
+            public Optional<DomainProjection> getDomainProjection(Session session, ResolvedFunction function)
+            {
+                return delegate.getDomainProjection(session, function);
+            }
+        };
+        PlannerContext countingContext = plannerContextBuilder().withMetadata(countingMetadata).build();
+
+        List<Expression> values = IntStream.range(0, 5000)
+                .mapToObj(i -> (Expression) new Constant(VARCHAR, utf8Slice("v" + i)))
+                .collect(toImmutableList());
+        Expression lower = new Call(
+                functionResolution.resolveFunction("lower", fromTypes(VARCHAR)),
+                ImmutableList.of(C_VARCHAR.toSymbolReference()));
+        Expression lowerIn = new In(lower, values);
+        Expression lowerNotIn = not(lowerIn);
+        assertThat(DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, lowerIn))
+                .isEqualTo(new ExtractionResult(TupleDomain.all(), lowerIn));
+        assertThat(DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, lowerNotIn))
+                .isEqualTo(new ExtractionResult(TupleDomain.all(), lowerNotIn));
+        assertThat(equalOperatorResolutions.get()).isEqualTo(0);
+
+        // Cast over an unprojectable function also short-circuits without resolving EQUAL
+        Expression castOverLower = cast(lower, createVarcharType(10));
+        List<Expression> boundedValues = IntStream.range(0, 5000)
+                .mapToObj(i -> (Expression) new Constant(createVarcharType(10), utf8Slice("v" + i)))
+                .collect(toImmutableList());
+        Expression castLowerIn = new In(castOverLower, boundedValues);
+        Expression castLowerNotIn = not(castLowerIn);
+        assertThat(DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, castLowerIn))
+                .isEqualTo(new ExtractionResult(TupleDomain.all(), castLowerIn));
+        assertThat(DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, castLowerNotIn))
+                .isEqualTo(new ExtractionResult(TupleDomain.all(), castLowerNotIn));
+        assertThat(equalOperatorResolutions.get()).isEqualTo(0);
+
+        // Positive IN over a projectable expression with a non-constant item also short-circuits
+        Expression positiveMixed = new In(
+                cast(C_VARCHAR, DATE),
+                ImmutableList.of(new Constant(DATE, LocalDate.of(2025, 1, 1).toEpochDay()), C_DATE.toSymbolReference()));
+        assertThat(DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, positiveMixed))
+                .isEqualTo(new ExtractionResult(TupleDomain.all(), positiveMixed));
+        assertThat(equalOperatorResolutions.get()).isEqualTo(0);
+
+        // Structural NOT IN is handled directly without resolving EQUAL
+        Expression structuralWithNull = not(in(C_ROW, ImmutableList.of(new Constant(ROW_TYPE, ROW_VALUE_1), nullLiteral(ROW_TYPE))));
+        Expression structuralWithoutNull = not(in(C_ROW, ImmutableList.of(new Constant(ROW_TYPE, ROW_VALUE_1), new Constant(ROW_TYPE, ROW_VALUE_2))));
+        assertThat(DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, structuralWithNull))
+                .isEqualTo(new ExtractionResult(TupleDomain.none(), TRUE));
+        assertThat(DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, structuralWithoutNull))
+                .isEqualTo(new ExtractionResult(TupleDomain.all(), structuralWithoutNull));
+        assertThat(equalOperatorResolutions.get()).isEqualTo(0);
+
+        // Expandable IN resolves EQUAL once for the entire list rather than once per element
+        LocalDate start = LocalDate.of(2025, 1, 1);
+        List<Expression> dates = IntStream.range(0, 50)
+                .mapToObj(i -> (Expression) new Constant(DATE, start.plusDays(i * 2L).toEpochDay()))
+                .collect(toImmutableList());
+        Expression expandableNotIn = not(new In(cast(C_VARCHAR, DATE), dates));
+        ExtractionResult expandableResult = DomainTranslator.getExtractionResult(countingContext, TEST_SESSION, expandableNotIn);
+        assertThat(expandableResult.remainingExpression()).isEqualTo(expandableNotIn);
+        assertThat(expandableResult.tupleDomain().isAll()).isFalse();
+        assertThat(equalOperatorResolutions.get()).isEqualTo(1);
+    }
+
+    @Test
+    public void testDateTruncLargeInAndNotIn()
+    {
+        Expression dateTrunc = new Call(
+                functionResolution.resolveFunction("date_trunc", fromTypes(VARCHAR, C_TIMESTAMP.type())),
+                ImmutableList.of(new Constant(VARCHAR, utf8Slice("day")), C_TIMESTAMP.toSymbolReference()));
+        LocalDate start = LocalDate.of(2025, 1, 1);
+
+        // Small scattered NOT IN (N <= 10) keeps exact multi-range domain
+        List<Expression> smallScattered = IntStream.range(0, 5)
+                .mapToObj(i -> (Expression) new Constant(C_TIMESTAMP.type(), start.plusDays(i * 2L).atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L))
+                .collect(toImmutableList());
+        ExtractionResult smallResult = fromPredicate(not(new In(dateTrunc, smallScattered)));
+        assertThat(smallResult.remainingExpression()).isEqualTo(TRUE);
+        assertThat(smallResult.tupleDomain().getDomains().orElseThrow().get(C_TIMESTAMP).getValues().getRanges().getRangeCount()).isEqualTo(6);
+
+        // Consecutive excluded days leave two ranges.
+        List<Expression> consecutive = IntStream.range(0, 100)
+                .mapToObj(i -> (Expression) new Constant(C_TIMESTAMP.type(), start.plusDays(i).atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L))
+                .collect(toImmutableList());
+        ExtractionResult consecutiveResult = fromPredicate(not(new In(dateTrunc, consecutive)));
+        assertThat(consecutiveResult.remainingExpression()).isEqualTo(TRUE);
+        assertThat(consecutiveResult.tupleDomain()).isEqualTo(tupleDomain(
+                C_TIMESTAMP,
+                Domain.create(
+                        ValueSet.ofRanges(
+                                Range.lessThan(C_TIMESTAMP.type(), start.atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L),
+                                Range.greaterThanOrEqual(C_TIMESTAMP.type(), start.plusDays(100).atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L)),
+                        false)));
+
+        // Scattered excluded days retain the exact full multi-range domain so
+        // enforcing connectors can eliminate the filter completely
+        List<Expression> largeScattered = IntStream.range(0, 500)
+                .mapToObj(i -> (Expression) new Constant(C_TIMESTAMP.type(), start.plusDays(i * 2L).atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L))
+                .collect(toImmutableList());
+        Expression largeNotIn = not(new In(dateTrunc, largeScattered));
+        ExtractionResult largeNotInResult = fromPredicate(largeNotIn);
+        assertThat(largeNotInResult.remainingExpression()).isEqualTo(TRUE);
+        Domain largeNotInDomain = largeNotInResult.tupleDomain().getDomains().orElseThrow().get(C_TIMESTAMP);
+        assertThat(largeNotInDomain.isNullAllowed()).isFalse();
+        assertThat(largeNotInDomain.getValues().getRanges().getRangeCount()).isEqualTo(501);
+        assertThat(largeNotInDomain.includesNullableValue(start.atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L + 123_000L)).isFalse();
+        assertThat(largeNotInDomain.includesNullableValue(start.plusDays(1).atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L + 123_000L)).isTrue();
+
+        // Large scattered NOT IN with NULL constant is always false/null
+        List<Expression> largeScatteredWithNull = new ArrayList<>(largeScattered);
+        largeScatteredWithNull.add(nullLiteral(C_TIMESTAMP.type()));
+        assertPredicateIsAlwaysFalse(not(new In(dateTrunc, largeScatteredWithNull)));
+
+        // Scattered included days retain all 500 ranges with an exact TRUE residual.
+        Expression largeIn = new In(dateTrunc, largeScattered);
+        ExtractionResult largeInResult = fromPredicate(largeIn);
+        assertThat(largeInResult.remainingExpression()).isEqualTo(TRUE);
+        Domain largeInDomain = largeInResult.tupleDomain().getDomains().orElseThrow().get(C_TIMESTAMP);
+        assertThat(largeInDomain.isNullAllowed()).isFalse();
+        assertThat(largeInDomain.getValues().getRanges().getRangeCount()).isEqualTo(500);
+        assertThat(largeInDomain.includesNullableValue(start.atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L + 123_000L)).isTrue();
+        assertThat(largeInDomain.includesNullableValue(start.plusDays(1).atStartOfDay().toEpochSecond(ZoneOffset.UTC) * 1_000_000L + 123_000L)).isFalse();
+    }
+
+    @Test
+    public void testConstantLeftHandSideInPredicate()
+    {
+        assertPredicateTranslates(
+                not(new In(bigintLiteral(1L), ImmutableList.of(C_BIGINT.toSymbolReference(), C_BIGINT_1.toSymbolReference()))),
+                tupleDomain(
+                        C_BIGINT,
+                        Domain.create(ValueSet.of(BIGINT, 1L).complement(), false),
+                        C_BIGINT_1,
+                        Domain.create(ValueSet.of(BIGINT, 1L).complement(), false)),
+                TRUE);
+
+        Expression add = new Call(
+                functionResolution.resolveOperator(ADD, ImmutableList.of(BIGINT, BIGINT)),
+                ImmutableList.of(C_BIGINT_1.toSymbolReference(), bigintLiteral(1L)));
+        assertPredicateTranslates(
+                not(new In(bigintLiteral(1L), ImmutableList.of(C_BIGINT.toSymbolReference(), add))),
+                tupleDomain(C_BIGINT, Domain.create(ValueSet.of(BIGINT, 1L).complement(), false)),
+                not(equal(bigintLiteral(1L), add)));
     }
 
     private Expression atTimeZone(Expression timestamp, Expression zone)

@@ -41,11 +41,14 @@ import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.transaction.TestingTransactionManager;
 import io.trino.transaction.TransactionManager;
+import io.trino.type.LikePattern;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.util.Optional;
 import java.util.function.Consumer;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.FILTER_CONJUNCTION_INDEPENDENCE_FACTOR;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -72,6 +75,8 @@ import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static io.trino.type.JsonType.JSON;
+import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
+import static io.trino.type.LikePatternType.LIKE_PATTERN;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.NaN;
 import static java.lang.Double.POSITIVE_INFINITY;
@@ -347,6 +352,41 @@ public class TestFilterStatsCalculator
                 .outputRowsCountUnknown();
         assertExpression(comparison(EQUAL, new Reference(DOUBLE, "x"), new Call(SIN, ImmutableList.of(new Reference(DOUBLE, "x")))))
                 .outputRowsCountUnknown();
+    }
+
+    @Test
+    public void testInferredPrefixBounds()
+    {
+        Reference name = new Reference(MEDIUM_VARCHAR_TYPE, "mediumVarchar");
+        Expression lower = comparison(GREATER_THAN_OR_EQUAL, name, new Constant(MEDIUM_VARCHAR_TYPE, utf8Slice("forest")));
+        Expression upper = comparison(LESS_THAN, name, new Constant(MEDIUM_VARCHAR_TYPE, utf8Slice("foresu")));
+        Expression startsWith = new Call(
+                FUNCTIONS.resolveFunction("starts_with", fromTypes(MEDIUM_VARCHAR_TYPE, MEDIUM_VARCHAR_TYPE)),
+                ImmutableList.of(name, new Constant(MEDIUM_VARCHAR_TYPE, utf8Slice("forest"))));
+        Expression like = like(name, "forest%tree");
+
+        double rowsInRange = filterStats(Logical.and(lower, upper), session, standardInputStatistics).getOutputRowCount();
+        for (Expression prefix : ImmutableList.of(like, startsWith)) {
+            PlanNodeStatsEstimate estimate = filterStats(prefix, session, standardInputStatistics);
+            // Apply the same range estimate as for explicit bounds and account for the residual once.
+            PlanNodeStatsAssertion.assertThat(estimate)
+                    .outputRowsCount(rowsInRange * FilterStatsCalculator.UNKNOWN_FILTER_COEFFICIENT)
+                    .symbolStats(Symbol.from(name), stats -> stats.nullsFraction(0));
+            assertExpression(new Logical(AND, ImmutableList.of(lower, upper, prefix))).equalTo(estimate);
+            assertExpression(Logical.and(prefix, lower)).equalTo(estimate);
+            assertExpression(Logical.and(prefix, like(name, "for%"))).equalTo(estimate);
+            assertExpression(Logical.and(prefix, like(name, "other%"))).equalTo(zeroStatistics);
+            assertExpression(Logical.and(prefix, comparison(LESS_THAN, name, new Constant(MEDIUM_VARCHAR_TYPE, utf8Slice("a"))))).equalTo(zeroStatistics);
+        }
+        assertExpression(like(name, "%tree")).outputRowsCountUnknown();
+        assertExpression(not(like)).outputRowsCountUnknown();
+    }
+
+    private static Call like(Reference value, String pattern)
+    {
+        return new Call(
+                FUNCTIONS.resolveFunction(LIKE_FUNCTION_NAME, fromTypes(value.type(), LIKE_PATTERN)),
+                ImmutableList.of(value, new Constant(LIKE_PATTERN, LikePattern.compile(pattern, Optional.empty()))));
     }
 
     @Test

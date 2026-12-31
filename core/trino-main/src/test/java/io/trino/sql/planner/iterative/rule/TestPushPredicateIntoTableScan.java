@@ -24,6 +24,7 @@ import io.trino.connector.MockConnectorTableHandle;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TableHandle;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.plugin.base.expression.ConnectorExpressions;
 import io.trino.plugin.tpch.TpchColumnHandle;
 import io.trino.plugin.tpch.TpchTableHandle;
 import io.trino.plugin.tpch.TpchTransactionHandle;
@@ -40,6 +41,7 @@ import io.trino.spi.expression.Variable;
 import io.trino.spi.function.OperatorType;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
+import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.ArrayType;
@@ -48,12 +50,15 @@ import io.trino.spi.type.Type;
 import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Case;
+import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.WhenClause;
+import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
 import io.trino.sql.planner.DomainTranslator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.iterative.rule.PushPredicateIntoTableScan.PushPredicateIntoTableScanWithoutProject;
@@ -63,23 +68,32 @@ import io.trino.testing.TestingTransactionHandle;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 
+import java.time.LocalDate;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.spi.expression.StandardFunctions.GREATER_THAN_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.LESS_THAN_OR_EQUAL_OPERATOR_FUNCTION_NAME;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MILLIS;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.IrExpressions.not;
 import static io.trino.sql.ir.Logical.Operator.AND;
 import static io.trino.sql.ir.Logical.Operator.OR;
 import static io.trino.sql.ir.TestingIr.comparison;
@@ -89,6 +103,7 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
+import static java.util.concurrent.TimeUnit.DAYS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -110,6 +125,11 @@ public class TestPushPredicateIntoTableScan
             new MockConnectorTableHandle(new SchemaTableName("schema", "unpartitioned"));
     private static final ConnectorTableHandle CONNECTOR_LAMBDA_TABLE_HANDLE =
             new MockConnectorTableHandle(new SchemaTableName("schema", "lambda"));
+    private static final ConnectorTableHandle ENFORCED = new MockConnectorTableHandle(new SchemaTableName("schema", "enforced"));
+    private static final ConnectorTableHandle UNENFORCED = new MockConnectorTableHandle(new SchemaTableName("schema", "unenforced"));
+    private static final ConnectorTableHandle PARTIAL_EXPRESSION = new MockConnectorTableHandle(new SchemaTableName("schema", "partial_expression"));
+    private static final ConnectorTableHandle NARROWED = new MockConnectorTableHandle(new SchemaTableName("schema", "narrowed"));
+    private static final ConnectorTableHandle FILTERED = new MockConnectorTableHandle(new SchemaTableName("schema", "filtered"));
     private static final ConnectorTableHandle NAN_TABLE = new MockConnectorTableHandle(new SchemaTableName("schema", "nan_values"));
     private static final ConnectorTableHandle EXACT_NAN_TABLE = new MockConnectorTableHandle(new SchemaTableName("schema", "exact_nan_values"));
     private static final ConnectorTableHandle FILTERED_NAN_TABLE = new MockConnectorTableHandle(new SchemaTableName("schema", "filtered_nan_values"));
@@ -143,6 +163,108 @@ public class TestPushPredicateIntoTableScan
                 catalogHandle,
                 orders,
                 new TpchTransactionHandle());
+    }
+
+    @Test
+    public void testConservativeDomainAndPartialExpressionPushdown()
+    {
+        Session session = Session.builder(tester().getSession()).setCatalog(MOCK_CATALOG).build();
+        Expression excluded = excludedDates(session);
+        for (ConnectorTableHandle table : List.of(ENFORCED, UNENFORCED)) {
+            tester().assertThat(pushPredicateIntoTableScan)
+                    .withSession(session)
+                    .on(p -> {
+                        Symbol col = p.symbol("col", VARCHAR);
+                        return p.filter(excluded, p.tableScan(mockTableHandle(table), ImmutableList.of(col), ImmutableMap.of(col, MOCK_COLUMN_HANDLE)));
+                    })
+                    .matches(node(FilterNode.class, tableScan("filtered"))
+                            .with(FilterNode.class, filter -> filter.getPredicate().equals(excluded)));
+        }
+
+        // The connector consumes lower(region) and returns the second expression unchanged.
+        Expression region = comparison(
+                EQUAL,
+                new Call(FUNCTIONS.resolveFunction("lower", fromTypes(VARCHAR)), ImmutableList.of(new Reference(VARCHAR, "region"))),
+                new Constant(VARCHAR, utf8Slice("us")));
+        tester().assertThat(pushPredicateIntoTableScan)
+                .withSession(session)
+                .on(p -> {
+                    Symbol col = p.symbol("col", VARCHAR);
+                    Symbol regionSymbol = p.symbol("region", VARCHAR);
+                    return p.filter(
+                            Logical.and(region, excluded),
+                            p.tableScan(mockTableHandle(PARTIAL_EXPRESSION),
+                                    ImmutableList.of(col, regionSymbol),
+                                    ImmutableMap.of(col, MOCK_COLUMN_HANDLE, regionSymbol, new MockConnectorColumnHandle("region", VARCHAR))));
+                })
+                .matches(node(FilterNode.class, tableScan("filtered"))
+                        .with(FilterNode.class, filter -> filter.getPredicate().equals(excluded)));
+    }
+
+    @Test
+    public void testPreviouslyEnforcedAndConnectorNarrowedDomains()
+    {
+        Session session = Session.builder(tester().getSession()).setCatalog(MOCK_CATALOG).build();
+        Expression excluded = excludedDates(session);
+        Domain previous = Domain.create(ValueSet.ofRanges(Range.lessThan(VARCHAR, utf8Slice("2030-01-01"))), false);
+        IrExpressionEvaluator evaluator = new IrExpressionEvaluator(tester().getPlannerContext());
+
+        for (ConnectorTableHandle table : List.of(UNENFORCED, NARROWED)) {
+            tester().assertThat(pushPredicateIntoTableScan)
+                    .withSession(session)
+                    .on(p -> {
+                        Symbol col = p.symbol("col", VARCHAR);
+                        return p.filter(
+                                excluded,
+                                p.tableScan(mockTableHandle(table),
+                                        ImmutableList.of(col),
+                                        ImmutableMap.of(col, MOCK_COLUMN_HANDLE),
+                                        TupleDomain.withColumnDomains(ImmutableMap.of(MOCK_COLUMN_HANDLE, previous))));
+                    })
+                    .matches(node(FilterNode.class, tableScan("filtered"))
+                            .with(FilterNode.class, filter -> {
+                                assertThat(evaluator.evaluate(filter.getPredicate(), session, ImmutableMap.of("col", utf8Slice("2025-01-02")))).isEqualTo(true);
+                                assertThat(evaluator.evaluate(filter.getPredicate(), session, ImmutableMap.of("col", utf8Slice("2031-01-01")))).isEqualTo(false);
+                                assertThat(evaluator.evaluate(filter.getPredicate(), session, ImmutableMap.of("col", utf8Slice("2024-12-31")))).isEqualTo(table.equals(UNENFORCED));
+                                return true;
+                            }));
+        }
+    }
+
+    @Test
+    public void testExactDomainAndNonDeterministicPredicate()
+    {
+        Session session = Session.builder(tester().getSession()).setCatalog(MOCK_CATALOG).build();
+        ColumnHandle timestamp = new MockConnectorColumnHandle("ts", TIMESTAMP_MILLIS);
+        Expression truncated = new Call(
+                FUNCTIONS.resolveFunction("date_trunc", fromTypes(VARCHAR, TIMESTAMP_MILLIS)),
+                ImmutableList.of(new Constant(VARCHAR, utf8Slice("day")), new Reference(TIMESTAMP_MILLIS, "ts")));
+        Expression dates = new In(truncated, IntStream.range(0, 12)
+                .mapToObj(index -> (Expression) new Constant(TIMESTAMP_MILLIS, DAYS.toMicros(2L * index)))
+                .collect(toImmutableList()));
+        Expression random = comparison(ComparisonOperator.LESS_THAN, FUNCTIONS.functionCallBuilder("random").build(), new Constant(DOUBLE, 0.5));
+        for (ConnectorTableHandle table : List.of(ENFORCED, UNENFORCED)) {
+            // date_trunc can fail. The non-deterministic guard stays in the engine exactly once.
+            Expression expected = table.equals(ENFORCED) ? random : Logical.and(random, dates);
+            tester().assertThat(pushPredicateIntoTableScan)
+                    .withSession(session)
+                    .on(p -> {
+                        Symbol ts = p.symbol("ts", TIMESTAMP_MILLIS);
+                        return p.filter(Logical.and(dates, random), p.tableScan(mockTableHandle(table), ImmutableList.of(ts), ImmutableMap.of(ts, timestamp)));
+                    })
+                    .matches(node(FilterNode.class, tableScan("filtered"))
+                            .with(FilterNode.class, filter -> filter.getPredicate().equals(expected)));
+        }
+    }
+
+    private Expression excludedDates(Session session)
+    {
+        LocalDate start = LocalDate.of(2025, 1, 1);
+        return not(tester().getMetadata(), getCharVarcharCoercion(session), new In(
+                new Cast(new Reference(VARCHAR, "col"), DATE),
+                IntStream.range(0, 400)
+                        .mapToObj(index -> (Expression) new Constant(DATE, start.plusDays(2L * index).toEpochDay()))
+                        .collect(toImmutableList())));
     }
 
     @Test
@@ -549,6 +671,29 @@ public class TestPushPredicateIntoTableScan
         MockConnectorFactory.Builder builder = MockConnectorFactory.builder();
         builder
                 .withApplyFilter((_, tableHandle, constraint) -> {
+                    if (tableHandle.equals(ENFORCED) || tableHandle.equals(UNENFORCED)) {
+                        Domain domain = getOnlyElement(constraint.getSummary().getDomains().orElseThrow().values());
+                        if (domain.getType().equals(TIMESTAMP_MILLIS)) {
+                            assertThat(domain.getValues().getRanges().getRangeCount()).isEqualTo(12);
+                            assertThat(constraint.getExpression()).isEqualTo(io.trino.spi.expression.Constant.TRUE);
+                        }
+                        else {
+                            assertThat(domain.includesNullableValue(utf8Slice("2025-01-01"))).isFalse();
+                            assertThat(domain.includesNullableValue(utf8Slice(" 2025-01-01 "))).isTrue();
+                        }
+                        return Optional.of(new ConstraintApplicationResult<>(
+                                FILTERED, tableHandle.equals(ENFORCED) ? TupleDomain.all() : constraint.getSummary(), constraint.getExpression(), false));
+                    }
+                    if (tableHandle.equals(PARTIAL_EXPRESSION)) {
+                        List<ConnectorExpression> conjuncts = ConnectorExpressions.extractConjuncts(constraint.getExpression());
+                        assertThat(conjuncts).hasSize(2);
+                        return Optional.of(new ConstraintApplicationResult<>(FILTERED, constraint.getSummary(), conjuncts.getLast(), false));
+                    }
+                    if (tableHandle.equals(NARROWED)) {
+                        TupleDomain<ColumnHandle> narrowed = TupleDomain.withColumnDomains(ImmutableMap.of(
+                                MOCK_COLUMN_HANDLE, singleValue(VARCHAR, utf8Slice("2025-01-02"))));
+                        return Optional.of(new ConstraintApplicationResult<>(FILTERED, narrowed, constraint.getExpression(), false));
+                    }
                     if (tableHandle.equals(NAN_TABLE) || tableHandle.equals(EXACT_NAN_TABLE)) {
                         assertThat(constraint.getSummary()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
                                 NAN_COLUMN, Domain.create(ValueSet.of(DOUBLE, 1.0).complement(), false))));

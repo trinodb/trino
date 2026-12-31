@@ -14,21 +14,31 @@
 
 package io.trino.cost;
 
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.Range;
+import io.trino.spi.predicate.TupleDomain;
+import io.trino.spi.predicate.ValueSet;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
+import io.trino.testing.TestingMetadata.TestingColumnHandle;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.testing.TestingHandles.TEST_TABLE_HANDLE;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 
@@ -52,6 +62,26 @@ public class TestFilterStatsRule
     {
         defaultFilterTester.close();
         defaultFilterTester = null;
+    }
+
+    @Test
+    public void testPrefixBoundsEnforcedByScan()
+    {
+        Symbol status = new Symbol(VARCHAR, "status");
+        TestingColumnHandle column = new TestingColumnHandle("orderstatus");
+        Expression prefix = new TestingFunctionResolution().functionCallBuilder("starts_with")
+                .addArgument(VARCHAR, status.toSymbolReference())
+                .addArgument(VARCHAR, new Constant(VARCHAR, utf8Slice("F")))
+                .build();
+        Domain enforced = Domain.create(ValueSet.ofRanges(Range.range(VARCHAR, utf8Slice("F"), true, utf8Slice("G"), false)), false);
+
+        defaultFilterTester.assertStatsFor(pb -> pb.filter(prefix, pb.tableScan(
+                        TEST_TABLE_HANDLE, ImmutableList.of(status), ImmutableMap.of(status, column), TupleDomain.withColumnDomains(ImmutableMap.of(column, enforced)))))
+                .withSourceStats(0, PlanNodeStatsEstimate.builder()
+                        .setOutputRowCount(100)
+                        .addSymbolStatistics(status, SymbolStatsEstimate.builder().setNullsFraction(0).setDistinctValuesCount(10).build())
+                        .build())
+                .check(check -> check.outputRowsCount(90));
     }
 
     @Test

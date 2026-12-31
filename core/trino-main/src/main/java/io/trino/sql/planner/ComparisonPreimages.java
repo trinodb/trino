@@ -113,6 +113,21 @@ public final class ComparisonPreimages
         return new Request(session, functionPreimages).hasProjection(expression);
     }
 
+    // A projection on the outermost function is insufficient if an argument
+    // further down the chain cannot be projected onto a column.
+    boolean canExtract(Session session, FunctionPreimages functionPreimages, Expression expression)
+    {
+        Request request = new Request(session, functionPreimages);
+        while (!(expression instanceof Reference)) {
+            Optional<BoundProjection> projection = request.bind(expression, CONSERVATIVE);
+            if (projection.isEmpty()) {
+                return false;
+            }
+            expression = projection.get().input();
+        }
+        return true;
+    }
+
     private static int occurrences(Expression expression, Expression input)
     {
         if (expression.equals(input)) {
