@@ -545,7 +545,8 @@ Yael Ben-Haim and Elad Tom-Tov, "A streaming parallel decision tree algorithm",
 J. Machine Learning Research 11 (2010), pp. 849--872.
 ```
 
-`buckets` must be a `bigint`. `value` and `weight` must be numeric.
+`buckets` must be a `bigint` between 2 and 2147483647. `value` and `weight` must
+be numeric.
 :::
 
 :::{function} qdigest_agg(x) -> qdigest([same as x])

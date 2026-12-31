@@ -14,6 +14,7 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.spi.Page;
@@ -30,8 +31,15 @@ import org.junit.jupiter.api.TestInstance;
 import java.util.Map;
 import java.util.OptionalInt;
 
+import static io.trino.block.BlockAssertions.createBlockOfReals;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
+import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
+import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregationFails;
 import static io.trino.operator.aggregation.AggregationTestUtils.getFinalBlock;
 import static io.trino.operator.aggregation.AggregationTestUtils.getIntermediateBlock;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.RealType.REAL;
@@ -47,13 +55,15 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 @TestInstance(PER_CLASS)
 public class TestRealHistogramAggregation
 {
+    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+
     private final TestingAggregationFunction function;
     private final Page input;
     private final QueryAssertions assertions = new QueryAssertions();
 
     public TestRealHistogramAggregation()
     {
-        function = new TestingFunctionResolution().getAggregateFunction("numeric_histogram", fromTypes(BIGINT, REAL, DOUBLE));
+        function = FUNCTION_RESOLUTION.getAggregateFunction("numeric_histogram", fromTypes(BIGINT, REAL, DOUBLE));
 
         input = makeInput(10);
     }
@@ -102,6 +112,29 @@ public class TestRealHistogramAggregation
         Map<Float, Float> expected = Maps.transformValues(extractSingleValue(singleStepResult), value -> value * 2);
 
         assertThat(extractSingleValue(actual)).isEqualTo(expected);
+    }
+
+    @Test
+    public void testTooLargeBucketCount()
+    {
+        for (long buckets : new long[] {Integer.MAX_VALUE + 1L, (1L << Integer.SIZE) + 3, Long.MAX_VALUE}) {
+            String expectedMessage = "numeric_histogram bucket count must be less than or equal to 2147483647; found " + buckets;
+            assertAggregationFails(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, REAL), createLongsBlock(buckets), createBlockOfReals(1.0f))
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage(expectedMessage);
+            assertAggregationFails(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, REAL, DOUBLE), createLongsBlock(buckets), createBlockOfReals(1.0f), createDoublesBlock(2.0))
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage(expectedMessage);
+        }
+    }
+
+    @Test
+    public void testLargestBucketCount()
+    {
+        Block buckets = createRepeatedValuesBlock(Integer.MAX_VALUE, 4);
+        Block values = createBlockOfReals(1.0f, 1.0f, 2.0f, 4.0f);
+        assertAggregation(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, REAL), ImmutableMap.of(1.0f, 2.0f, 2.0f, 1.0f, 4.0f, 1.0f), buckets, values);
+        assertAggregation(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, REAL, DOUBLE), ImmutableMap.of(1.0f, 4.0f, 2.0f, 2.0f, 4.0f, 2.0f), buckets, values, createRepeatedValuesBlock(2.0, 4));
     }
 
     @Test

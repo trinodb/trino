@@ -19,8 +19,8 @@ import io.airlift.slice.Slice;
 import io.airlift.slice.SliceInput;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
-import it.unimi.dsi.fastutil.Arrays;
 
+import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.PriorityQueue;
@@ -30,16 +30,25 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static it.unimi.dsi.fastutil.Arrays.MAX_ARRAY_SIZE;
+import static it.unimi.dsi.fastutil.Arrays.quickSort;
+import static java.lang.Math.clamp;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 public class NumericHistogram
 {
     private static final byte FORMAT_TAG = 0;
     private static final int INSTANCE_SIZE = instanceSize(NumericHistogram.class);
+    /// Large enough for typical bucket counts, so that their arrays never have to grow
+    private static final int INITIAL_CAPACITY = 2048;
 
     private final int maxBuckets;
-    private final double[] values;
-    private final double[] weights;
+    /// Number of entries that triggers compaction. The arrays grow up to this length.
+    private final int maxEntries;
+    private double[] values;
+    private double[] weights;
 
     private int nextIndex;
 
@@ -53,9 +62,12 @@ public class NumericHistogram
         checkArgument(maxBuckets >= 2, "maxBuckets must be >= 2");
         checkArgument(buffer >= 1, "buffer must be >= 1");
 
-        this.maxBuckets = maxBuckets;
-        this.values = new double[maxBuckets + buffer];
-        this.weights = new double[maxBuckets + buffer];
+        // the buckets and the buffer must fit in an array
+        this.maxBuckets = min(maxBuckets, MAX_ARRAY_SIZE - buffer);
+        this.maxEntries = this.maxBuckets + buffer;
+        int capacity = min(maxEntries, INITIAL_CAPACITY);
+        this.values = new double[capacity];
+        this.weights = new double[capacity];
     }
 
     public NumericHistogram(Slice serialized, int buffer)
@@ -67,10 +79,12 @@ public class NumericHistogram
 
         checkArgument(input.readByte() == FORMAT_TAG, "Unsupported format tag");
 
-        maxBuckets = input.readInt();
+        maxBuckets = min(input.readInt(), MAX_ARRAY_SIZE - buffer);
+        maxEntries = maxBuckets + buffer;
         nextIndex = input.readInt();
-        values = new double[maxBuckets + buffer];
-        weights = new double[maxBuckets + buffer];
+        int capacity = max(nextIndex, min(maxEntries, INITIAL_CAPACITY));
+        values = new double[capacity];
+        weights = new double[capacity];
 
         input.readDoubles(values, 0, nextIndex);
         input.readDoubles(weights, 0, nextIndex);
@@ -109,7 +123,12 @@ public class NumericHistogram
     public void add(double value, double weight)
     {
         if (nextIndex == values.length) {
-            compact();
+            if (nextIndex < maxEntries) {
+                ensureCapacity(nextIndex + 1);
+            }
+            else {
+                compact();
+            }
         }
 
         values[nextIndex] = value;
@@ -131,6 +150,7 @@ public class NumericHistogram
         count = mergeSameBuckets(newValues, newWeights, count);
 
         if (count <= maxBuckets) {
+            ensureCapacity(count);
             // copy back into this.values/this.weights
             System.arraycopy(newValues, 0, this.values, 0, count);
             System.arraycopy(newWeights, 0, this.weights, 0, count);
@@ -139,6 +159,7 @@ public class NumericHistogram
         }
 
         sort(newValues, newWeights, count);
+        ensureCapacity(maxBuckets);
         store(mergeBuckets(newValues, newWeights, count, maxBuckets));
     }
 
@@ -164,6 +185,16 @@ public class NumericHistogram
 
         // entries are guaranteed to be sorted as a side-effect of the call to mergeSameBuckets
         store(mergeBuckets(values, weights, nextIndex, maxBuckets));
+    }
+
+    private void ensureCapacity(int capacity)
+    {
+        if (capacity <= values.length) {
+            return;
+        }
+        int newCapacity = clamp(values.length * 2L, capacity, maxEntries);
+        values = Arrays.copyOf(values, newCapacity);
+        weights = Arrays.copyOf(weights, newCapacity);
     }
 
     private static PriorityQueue<Entry> mergeBuckets(double[] values, double[] weights, int count, int targetCount)
@@ -293,7 +324,7 @@ public class NumericHistogram
     private static void sort(final double[] values, final double[] weights, int nextIndex)
     {
         // sort x and y value arrays based on the x values
-        Arrays.quickSort(0, nextIndex, (a, b) -> Double.compare(values[a], values[b]), (a, b) -> {
+        quickSort(0, nextIndex, (a, b) -> Double.compare(values[a], values[b]), (a, b) -> {
             double temp = values[a];
             values[a] = values[b];
             values[b] = temp;
