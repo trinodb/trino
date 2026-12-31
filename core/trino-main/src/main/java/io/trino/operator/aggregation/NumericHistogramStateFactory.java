@@ -66,6 +66,12 @@ public class NumericHistogramStateFactory
         }
 
         @Override
+        public void addMemoryUsage(long value)
+        {
+            size += value;
+        }
+
+        @Override
         public long getEstimatedSize()
         {
             return size + histograms.sizeOf();
@@ -87,6 +93,12 @@ public class NumericHistogramStateFactory
         public void set(NumericHistogram value)
         {
             histogram = value;
+        }
+
+        @Override
+        public void addMemoryUsage(long value)
+        {
+            // the size is computed on demand
         }
 
         @Override

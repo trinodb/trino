@@ -135,4 +135,20 @@ public class TestNumericHistogram
         histogram1.mergeWith(histogram2);
         assertThat(histogram1.getBuckets()).isEqualTo(expected.getBuckets());
     }
+
+    @Test
+    public void testMergeManyBuckets()
+    {
+        NumericHistogram histogram1 = new NumericHistogram(3000, 100);
+        NumericHistogram histogram2 = new NumericHistogram(3000, 100);
+        for (int i = 0; i < 2000; i++) {
+            histogram1.add(i);
+            histogram2.add(i + 2000);
+        }
+
+        histogram1.mergeWith(new NumericHistogram(histogram2.serialize(), 100));
+
+        assertThat(histogram1.getBuckets()).hasSize(3000);
+        assertThat(histogram1.getBuckets().values().stream().mapToDouble(Double::doubleValue).sum()).isEqualTo(4000);
+    }
 }

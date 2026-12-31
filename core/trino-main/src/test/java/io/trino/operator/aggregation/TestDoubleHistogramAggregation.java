@@ -14,12 +14,15 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.aggregation.DoubleHistogramAggregation.State;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode.Step;
@@ -31,8 +34,15 @@ import org.junit.jupiter.api.TestInstance;
 import java.util.Map;
 import java.util.OptionalInt;
 
+import static io.trino.block.BlockAssertions.createDoubleSequenceBlock;
+import static io.trino.block.BlockAssertions.createDoublesBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
+import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
+import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregationFails;
 import static io.trino.operator.aggregation.AggregationTestUtils.getFinalBlock;
 import static io.trino.operator.aggregation.AggregationTestUtils.getIntermediateBlock;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -48,6 +58,8 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 @TestInstance(PER_CLASS)
 public class TestDoubleHistogramAggregation
 {
+    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+
     private final TestingAggregationFunction function;
     private final Type intermediateType;
     private final Type finalType;
@@ -56,7 +68,7 @@ public class TestDoubleHistogramAggregation
 
     public TestDoubleHistogramAggregation()
     {
-        function = new TestingFunctionResolution().getAggregateFunction("numeric_histogram", fromTypes(BIGINT, DOUBLE, DOUBLE));
+        function = FUNCTION_RESOLUTION.getAggregateFunction("numeric_histogram", fromTypes(BIGINT, DOUBLE, DOUBLE));
         intermediateType = function.getIntermediateType();
         finalType = function.getFinalType();
         input = makeInput(10);
@@ -126,6 +138,80 @@ public class TestDoubleHistogramAggregation
                 .isInstanceOf(TrinoException.class)
                 .hasMessage("numeric_histogram bucket count must be greater than one");
         getFinalBlock(finalType, singleStep);
+    }
+
+    @Test
+    public void testTooLargeBucketCount()
+    {
+        for (long buckets : new long[] {Integer.MAX_VALUE + 1L, (1L << Integer.SIZE) + 3, Long.MAX_VALUE}) {
+            String expectedMessage = "numeric_histogram bucket count must be less than or equal to 2147483647; found " + buckets;
+            assertAggregationFails(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, DOUBLE), createLongsBlock(buckets), createDoublesBlock(1.0))
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage(expectedMessage);
+            assertAggregationFails(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, DOUBLE, DOUBLE), createLongsBlock(buckets), createDoublesBlock(1.0), createDoublesBlock(2.0))
+                    .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                    .hasMessage(expectedMessage);
+        }
+    }
+
+    @Test
+    public void testLargestBucketCount()
+    {
+        Block buckets = createRepeatedValuesBlock(Integer.MAX_VALUE, 4);
+        Block values = createDoublesBlock(1.0, 1.0, 2.0, 4.0);
+        assertAggregation(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, DOUBLE), ImmutableMap.of(1.0, 2.0, 2.0, 1.0, 4.0, 1.0), buckets, values);
+        assertAggregation(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, DOUBLE, DOUBLE), ImmutableMap.of(1.0, 4.0, 2.0, 2.0, 4.0, 2.0), buckets, values, createRepeatedValuesBlock(2.0, 4));
+    }
+
+    @Test
+    public void testLargeBucketCountInQuery()
+    {
+        assertThat(assertions.query("SELECT numeric_histogram(2147483647, x) FROM (VALUES 1e0, 1e0, 2e0) t(x)"))
+                .matches("VALUES MAP(ARRAY[1e0, 2e0], ARRAY[2e0, 1e0])");
+        assertThat(assertions.query("SELECT numeric_histogram(1000000000, x) FROM (VALUES 1e0, 1e0, 2e0) t(x)"))
+                .matches("VALUES MAP(ARRAY[1e0, 2e0], ARRAY[2e0, 1e0])");
+        assertThat(assertions.query("SELECT numeric_histogram(2147483648, x) FROM (VALUES 1e0, 1e0, 2e0) t(x)"))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("numeric_histogram bucket count must be less than or equal to 2147483647; found 2147483648");
+    }
+
+    @Test
+    public void testManyDistinctValues()
+    {
+        int count = 10_000;
+        ImmutableMap.Builder<Double, Double> expected = ImmutableMap.builder();
+        for (int i = 0; i < count; i++) {
+            expected.put((double) i, 1.0);
+        }
+        assertAggregation(FUNCTION_RESOLUTION, "numeric_histogram", fromTypes(BIGINT, DOUBLE), expected.buildOrThrow(), createRepeatedValuesBlock(count, count), createDoubleSequenceBlock(0, count));
+    }
+
+    @Test
+    public void testGroupedStateMemoryAccounting()
+    {
+        NumericHistogramStateFactory stateFactory = new NumericHistogramStateFactory();
+        State state = stateFactory.createGroupedState();
+        long emptyStateSize = state.getEstimatedSize();
+
+        ((GroupedAccumulatorState) state).setGroupId(0);
+        for (int i = 0; i < 10_000; i++) {
+            DoubleHistogramAggregation.add(state, 20_000, i);
+        }
+        NumericHistogram first = state.get();
+        assertThat(first.estimatedInMemorySize()).isGreaterThan(10_000 * 2 * Double.BYTES);
+        assertThat(state.getEstimatedSize()).isEqualTo(emptyStateSize + first.estimatedInMemorySize());
+
+        ((GroupedAccumulatorState) state).setGroupId(1);
+        DoubleHistogramAggregation.add(state, 20_000, 1);
+        State other = stateFactory.createSingleState();
+        for (int i = 0; i < 5_000; i++) {
+            DoubleHistogramAggregation.add(other, 20_000, i);
+        }
+        DoubleHistogramAggregation.merge(state, other);
+        NumericHistogram second = state.get();
+        assertThat(second.estimatedInMemorySize()).isGreaterThan(5_000 * 2 * Double.BYTES);
+        assertThat(state.getEstimatedSize()).isEqualTo(emptyStateSize + first.estimatedInMemorySize() + second.estimatedInMemorySize());
     }
 
     @Test

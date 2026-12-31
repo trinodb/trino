@@ -50,6 +50,8 @@ public final class DoubleHistogramAggregation
         NumericHistogram get();
 
         void set(NumericHistogram value);
+
+        void addMemoryUsage(long value);
     }
 
     @InputFunction
@@ -58,11 +60,14 @@ public final class DoubleHistogramAggregation
         NumericHistogram histogram = state.get();
         if (histogram == null) {
             checkCondition(buckets >= 2, INVALID_FUNCTION_ARGUMENT, "numeric_histogram bucket count must be greater than one");
+            checkCondition(buckets <= Integer.MAX_VALUE, INVALID_FUNCTION_ARGUMENT, "numeric_histogram bucket count must be less than or equal to %s; found %s", Integer.MAX_VALUE, buckets);
             histogram = new NumericHistogram(toIntExact(buckets), ENTRY_BUFFER_SIZE);
             state.set(histogram);
         }
 
+        state.addMemoryUsage(-histogram.estimatedInMemorySize());
         histogram.add(value, weight);
+        state.addMemoryUsage(histogram.estimatedInMemorySize());
     }
 
     @InputFunction
@@ -81,7 +86,9 @@ public final class DoubleHistogramAggregation
             state.set(input);
         }
         else {
+            state.addMemoryUsage(-previous.estimatedInMemorySize());
             previous.mergeWith(input);
+            state.addMemoryUsage(previous.estimatedInMemorySize());
         }
     }
 
