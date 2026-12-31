@@ -65,8 +65,7 @@ public class MapBlockBuilder
                 blockBuilderStatus,
                 mapType.getKeyType().createBlockBuilder(blockBuilderStatus, expectedEntries),
                 mapType.getValueType().createBlockBuilder(blockBuilderStatus, expectedEntries),
-                new int[expectedEntries + 1],
-                null);
+                new int[expectedEntries + 1]);
     }
 
     private MapBlockBuilder(
@@ -74,8 +73,7 @@ public class MapBlockBuilder
             @Nullable BlockBuilderStatus blockBuilderStatus,
             BlockBuilder keyBlockBuilder,
             BlockBuilder valueBlockBuilder,
-            int[] offsets,
-            @Nullable long[] valueIsValid)
+            int[] offsets)
     {
         this.mapType = requireNonNull(mapType, "mapType is null");
 
@@ -83,7 +81,6 @@ public class MapBlockBuilder
 
         this.positionCount = 0;
         this.offsets = requireNonNull(offsets, "offsets is null");
-        this.valueIsValid = valueIsValid;
         this.keyBlockBuilder = requireNonNull(keyBlockBuilder, "keyBlockBuilder is null");
         this.valueBlockBuilder = requireNonNull(valueBlockBuilder, "valueBlockBuilder is null");
     }
@@ -322,8 +319,7 @@ public class MapBlockBuilder
                 blockBuilderStatus,
                 keyBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
                 valueBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
-                new int[expectedEntries + 1],
-                null);
+                new int[expectedEntries + 1]);
     }
 
     private boolean initializeValidityForFirstNull()
