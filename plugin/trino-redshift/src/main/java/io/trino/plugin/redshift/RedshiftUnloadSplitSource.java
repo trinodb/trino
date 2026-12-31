@@ -15,6 +15,7 @@ package io.trino.plugin.redshift;
 
 import com.amazon.redshift.jdbc.RedshiftPreparedStatement;
 import com.amazon.redshift.util.RedshiftException;
+import com.google.common.base.VerifyException;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.json.JsonMapperProvider;
@@ -26,17 +27,20 @@ import io.trino.filesystem.TrinoInputStream;
 import io.trino.plugin.base.metrics.LongCount;
 import io.trino.plugin.jdbc.JdbcClient;
 import io.trino.plugin.jdbc.JdbcColumnHandle;
+import io.trino.plugin.jdbc.JdbcSplit;
 import io.trino.plugin.jdbc.JdbcTableHandle;
 import io.trino.plugin.jdbc.PreparedQuery;
 import io.trino.plugin.jdbc.QueryBuilder;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.TrinoException;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.DynamicFilterSnapshot;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.spi.predicate.TupleDomain;
 import tools.jackson.core.JacksonException;
 import tools.jackson.databind.JsonNode;
 import tools.jackson.databind.json.JsonMapper;
@@ -58,6 +62,7 @@ import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.airlift.units.Duration.nanosSince;
 import static io.trino.plugin.redshift.RedshiftErrorCode.REDSHIFT_FILESYSTEM_ERROR;
 import static io.trino.plugin.redshift.RedshiftErrorCode.REDSHIFT_S3_CROSS_REGION_UNSUPPORTED;
+import static io.trino.plugin.redshift.RedshiftSplitManager.containsDecimalTypeColumn;
 import static java.util.Objects.requireNonNull;
 
 public class RedshiftUnloadSplitSource
@@ -66,12 +71,16 @@ public class RedshiftUnloadSplitSource
     private static final Logger log = Logger.get(RedshiftUnloadSplitSource.class);
     private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get();
 
+    private final ConnectorSession session;
+    private final boolean dynamicFilterApplies;
     private final JdbcClient jdbcClient;
     private final QueryBuilder queryBuilder;
     private final RemoteQueryModifier queryModifier;
     private final Optional<String> unloadAuthorization;
     private final String unloadOutputPath;
     private final TrinoFileSystem fileSystem;
+    // Completing this future starts the UNLOAD
+    private final CompletableFuture<TupleDomain<ColumnHandle>> dynamicFilterFuture = new CompletableFuture<>();
     private final CompletableFuture<Void> resultSetFuture;
 
     private List<FileInfo> unloadedFilePaths = ImmutableList.of();
@@ -83,6 +92,7 @@ public class RedshiftUnloadSplitSource
             JdbcClient jdbcClient,
             JdbcTableHandle jdbcTableHandle,
             List<JdbcColumnHandle> columns,
+            boolean dynamicFilterApplies,
             QueryBuilder queryBuilder,
             RemoteQueryModifier queryModifier,
             String unloadLocation,
@@ -90,10 +100,11 @@ public class RedshiftUnloadSplitSource
             TrinoFileSystem fileSystem)
     {
         requireNonNull(executor, "executor is null");
-        requireNonNull(session, "session is null");
+        this.session = requireNonNull(session, "session is null");
         this.jdbcClient = requireNonNull(jdbcClient, "jdbcClient is null");
         requireNonNull(jdbcTableHandle, "jdbcTableHandle is null");
         requireNonNull(columns, "columns is null");
+        this.dynamicFilterApplies = dynamicFilterApplies;
         this.queryBuilder = requireNonNull(queryBuilder, "queryBuilder is null");
         this.queryModifier = requireNonNull(queryModifier, "queryModifier is null");
         this.unloadAuthorization = requireNonNull(unloadAuthorization, "unloadAuthorization is null");
@@ -102,9 +113,10 @@ public class RedshiftUnloadSplitSource
         String queryFragmentId = session.getQueryId() + "/" + UUID.randomUUID();
         this.unloadOutputPath = unloadLocation + "/" + queryFragmentId + "/";
 
-        resultSetFuture = CompletableFuture.runAsync(() -> {
+        resultSetFuture = dynamicFilterFuture.thenAcceptAsync(dynamicFilter -> {
             try (Connection connection = jdbcClient.getConnection(session)) {
-                String redshiftSelectSql = buildRedshiftSelectSql(session, connection, jdbcTableHandle, columns);
+                JdbcTableHandle filteredTableHandle = jdbcTableHandle.intersectedWithConstraint(pushedDownDynamicFilter(connection, dynamicFilter));
+                String redshiftSelectSql = buildRedshiftSelectSql(session, connection, filteredTableHandle, columns);
                 try (PreparedStatement statement = buildRedshiftUnloadSql(session, connection, columns, redshiftSelectSql, unloadOutputPath)) {
                     // Exclusively set readOnly to false to avoid query failing with "ERROR: transaction is read-only".
                     connection.setReadOnly(false);
@@ -121,11 +133,26 @@ public class RedshiftUnloadSplitSource
                 throw new RuntimeException(e);
             }
         }, executor);
+
+        // Without a dynamic filter to wait for, the UNLOAD starts right away, in parallel with the other scans
+        if (!dynamicFilterApplies) {
+            dynamicFilterFuture.complete(TupleDomain.all());
+        }
     }
 
     @Override
     public CompletableFuture<List<ConnectorSplit>> getNextBatch(int maxSize, DynamicFilterSnapshot dynamicFilterSnapshot)
     {
+        TupleDomain<ColumnHandle> dynamicFilter = TupleDomain.all();
+        if (dynamicFilterApplies) {
+            dynamicFilter = dynamicFilterSnapshot.currentPredicate();
+        }
+        // UNLOAD renders literals, which the driver gets wrong for decimals, so read over JDBC, where the split gets the dynamic filter attached
+        if (containsDecimalTypeColumn(dynamicFilter)) {
+            finished = true;
+            return CompletableFuture.completedFuture(ImmutableList.of(new JdbcSplit(Optional.empty())));
+        }
+        dynamicFilterFuture.complete(dynamicFilter);
         return resultSetFuture
                 .thenApply(_ -> {
                     unloadedFilePaths = readUnloadedFilePaths();
@@ -161,6 +188,19 @@ public class RedshiftUnloadSplitSource
                         FileInfo::path,
                         fileInfo -> new LongCount(fileInfo.size())));
         return new Metrics(metrics);
+    }
+
+    /// Returns the part of the dynamic filter that the column pushdown controllers push down, since the engine enforces the whole filter.
+    private TupleDomain<ColumnHandle> pushedDownDynamicFilter(Connection connection, TupleDomain<ColumnHandle> dynamicFilter)
+    {
+        return dynamicFilter.transformDomains((columnHandle, domain) -> {
+            JdbcColumnHandle column = (JdbcColumnHandle) columnHandle;
+            return jdbcClient.toColumnMapping(session, connection, column.getJdbcTypeHandle())
+                    .orElseThrow(() -> new VerifyException("Unsupported column: " + column))
+                    .getPredicatePushdownController()
+                    .apply(session, domain)
+                    .getPushedDown();
+        });
     }
 
     private String buildRedshiftSelectSql(ConnectorSession session, Connection connection, JdbcTableHandle table, List<JdbcColumnHandle> columns)

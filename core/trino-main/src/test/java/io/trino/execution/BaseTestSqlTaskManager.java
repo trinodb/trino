@@ -59,6 +59,11 @@ import io.trino.spiller.NodeSpillConfig;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.OffsetNode;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload;
+import io.trino.sql.planner.runtimeconstraint.ProducerBindingId;
+import io.trino.sql.planner.runtimeconstraint.ProducerGroupId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
+import io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilterBuilder;
 import io.trino.util.EmbedVersion;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -71,6 +76,7 @@ import java.net.URI;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -79,17 +85,21 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import static com.google.common.util.concurrent.Futures.immediateFailedFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.QUERY_MAX_MEMORY_PER_NODE;
+import static io.trino.execution.SqlTaskManager.STUCK_SPLIT_STACK_TRACE_PREDICATE;
 import static io.trino.execution.TaskTestUtils.PLAN_FRAGMENT;
 import static io.trino.execution.TaskTestUtils.SPLIT;
 import static io.trino.execution.TaskTestUtils.TABLE_SCAN_NODE_ID;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.assertions.Assert.assertEventually;
 import static java.util.concurrent.TimeUnit.SECONDS;
@@ -169,7 +179,8 @@ public abstract class BaseTestSqlTaskManager
             assertThat(results.serializedPages()).isEmpty();
 
             // complete the task by calling destroy on it
-            TaskInfo info = sqlTaskManager.destroyTaskResults(taskId, OUT);
+            sqlTaskManager.destroyTaskResults(taskId, OUT);
+            TaskInfo info = sqlTaskManager.getTaskInfo(taskId);
             assertThat(info.outputBuffers().state()).isEqualTo(BufferState.FINISHED);
 
             taskInfo = sqlTaskManager.getTaskInfo(taskId, taskInfo.taskStatus().version()).get();
@@ -307,13 +318,28 @@ public abstract class BaseTestSqlTaskManager
             taskInfo = sqlTaskManager.getTaskInfo(taskId);
             assertThat(taskInfo.taskStatus().state()).isEqualTo(TaskState.CANCELED);
 
+            // a finished task keeps its contribution for the coordinator, which never fetches it here, until the task is dropped
+            TaskId finishedTaskId = newTaskId();
+            createTask(sqlTaskManager, finishedTaskId, ImmutableSet.of(SPLIT), PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds());
+            QueryContext queryContext = sqlTaskManager.getQueryContext(finishedTaskId.queryId());
+            SplitBlockBloomFilterBuilder builder = new SplitBlockBloomFilterBuilder(BLOCK_BYTES);
+            builder.insert(new long[] {11}, 1);
+            PartitionedBloomPayload contribution = PartitionedBloomPayload.ofPartition(1, ImmutableList.of(BIGINT), 0, builder.build());
+            assertThat(queryContext.getTaskContextByTaskId(finishedTaskId).getRuntimeConstraintManager()
+                    .addContribution(new ProducerGroupId("join"), new ProducerBindingId("join"), contribution, OptionalLong.empty()))
+                    .isTrue();
+            sqlTaskManager.destroyTaskResults(finishedTaskId, OUT);
+            assertEventually(() -> assertThat(sqlTaskManager.getTaskInfo(finishedTaskId).taskStatus().state()).isEqualTo(TaskState.FINISHED));
+            assertThat(queryContext.getUserMemoryReservation()).isGreaterThanOrEqualTo(contribution.getRetainedSizeInBytes());
+
             Thread.sleep(100);
             sqlTaskManager.removeOldTasks();
 
             for (TaskInfo info : sqlTaskManager.getAllTaskInfo()) {
                 assertThat(info.taskStatus().taskId())
-                        .isNotEqualTo(taskId);
+                        .isNotIn(taskId, finishedTaskId);
             }
+            assertThat(queryContext.getUserMemoryReservation()).isZero();
         }
     }
 
@@ -349,6 +375,10 @@ public abstract class BaseTestSqlTaskManager
                     ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
                     PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                     ImmutableMap.of(),
+                    false,
+                    ImmutableList.of(),
+                    Optional.empty(),
+                    0,
                     false);
             assertThat(reducesLimitsContext.isMemoryLimitsInitialized()).isTrue();
             assertThat(reducesLimitsContext.getMaxUserMemory()).isEqualTo(1);
@@ -365,6 +395,10 @@ public abstract class BaseTestSqlTaskManager
                     ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, ImmutableSet.of(SPLIT), true)),
                     PipelinedOutputBuffers.createInitial(PARTITIONED).withBuffer(OUT, 0).withNoMoreBufferIds(),
                     ImmutableMap.of(),
+                    false,
+                    ImmutableList.of(),
+                    Optional.empty(),
+                    0,
                     false);
             assertThat(attemptsIncreaseContext.isMemoryLimitsInitialized()).isTrue();
             assertThat(attemptsIncreaseContext.getMaxUserMemory()).isEqualTo(memoryConfig.getMaxQueryMemoryPerNode().toBytes());
@@ -382,6 +416,7 @@ public abstract class BaseTestSqlTaskManager
                 new EmbedVersion("testversion"),
                 new NoConnectorServicesProvider(),
                 createTestingPlanner(),
+                Optional.empty(),
                 languageFunctionProvider,
                 new MockLocationFactory(),
                 taskExecutor,
@@ -392,9 +427,12 @@ public abstract class BaseTestSqlTaskManager
                 nodeMemoryConfig,
                 new LocalSpillManager(new NodeSpillConfig()),
                 new NodeSpillConfig(),
+                false,
                 new TestingGcMonitor(),
                 noopTracer(),
-                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()));
+                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                _ -> immediateFailedFuture(new UnsupportedOperationException()),
+                STUCK_SPLIT_STACK_TRACE_PREDICATE);
     }
 
     private TaskInfo createTask(SqlTaskManager sqlTaskManager, TaskId taskId, Set<ScheduledSplit> splits, OutputBuffers outputBuffers)
@@ -408,6 +446,10 @@ public abstract class BaseTestSqlTaskManager
                 ImmutableList.of(new SplitAssignment(TABLE_SCAN_NODE_ID, splits, true)),
                 outputBuffers,
                 ImmutableMap.of(),
+                false,
+                ImmutableList.of(),
+                Optional.empty(),
+                0,
                 false);
     }
 
@@ -429,6 +471,10 @@ public abstract class BaseTestSqlTaskManager
                 ImmutableList.of(),
                 outputBuffers,
                 ImmutableMap.of(),
+                false,
+                ImmutableList.of(),
+                Optional.empty(),
+                0,
                 false);
     }
 
@@ -507,6 +553,12 @@ public abstract class BaseTestSqlTaskManager
         public URI createMemoryInfoLocation(InternalNode node)
         {
             return URI.create("http://fake.invalid/" + node.getNodeIdentifier() + "/memory");
+        }
+
+        @Override
+        public URI createLocalRuntimeConstraintPayloadLocation(QueryId queryId, RuntimeConstraintId constraintId, long version)
+        {
+            return URI.create("http://fake.invalid/runtimeconstraint/" + queryId + "/" + constraintId + "/" + version);
         }
     }
 

@@ -285,6 +285,64 @@ public class TestCheckpointWriter
     }
 
     @Test
+    public void testCheckpointWriteReadVariantInRowStatistics(@TempDir Path directory)
+            throws IOException
+    {
+        MetadataEntry metadataEntry = MetadataEntry.builder()
+                .setSchemaString(
+                        """
+                        {
+                          "type": "struct",
+                          "fields": [
+                            {"name": "id", "type": "integer", "nullable": true, "metadata": {}},
+                            {"name": "v", "type": "variant", "nullable": true, "metadata": {}},
+                            {"name": "row", "type": {
+                                "type": "struct",
+                                "fields": [
+                                  {"name": "s", "type": "integer", "nullable": true, "metadata": {}},
+                                  {"name": "v", "type": "variant", "nullable": true, "metadata": {}}
+                                ]}, "nullable": true, "metadata": {}}
+                          ]
+                        }""")
+                .setPartitionColumns(ImmutableList.of())
+                .setConfiguration(ImmutableMap.of(
+                        "delta.checkpoint.writeStatsAsJson", "false",
+                        "delta.checkpoint.writeStatsAsStruct", "true"))
+                .build();
+        ProtocolEntry protocolEntry = new ProtocolEntry(3, 7, Optional.of(ImmutableSet.of("variantType")), Optional.of(ImmutableSet.of("variantType")));
+        // Other writers collect min and max of the remaining fields when a row contains a variant
+        AddFileEntry addFileEntry = new AddFileEntry(
+                "path",
+                ImmutableMap.of(),
+                1000,
+                1001,
+                true,
+                Optional.of(
+                        """
+                        {
+                          "numRecords": 20,
+                          "minValues": {"id": 1, "row": {"s": 2}},
+                          "maxValues": {"id": 3, "row": {"s": 4}},
+                          "nullCount": {"id": 0, "v": 5, "row": {"s": 6, "v": 7}}
+                        }"""),
+                Optional.empty(),
+                ImmutableMap.of(),
+                Optional.empty());
+
+        String checkpointPath = writeCheckpoint(
+                new CheckpointWriter(typeManager, checkpointSchemaManager, "test"),
+                new CheckpointEntries(metadataEntry, protocolEntry, ImmutableSet.of(), ImmutableSet.of(addFileEntry), ImmutableSet.of()),
+                directory.resolve("variant.checkpoint.parquet"));
+
+        Map<String, Type> columnTypeMapping = extractSchema(metadataEntry, protocolEntry, typeManager).stream()
+                .collect(toImmutableMap(DeltaLakeColumnMetadata::physicalName, DeltaLakeColumnMetadata::physicalColumnType));
+        DeltaLakeJsonFileStatistics statistics = toJsonStatistics(columnTypeMapping, readCheckpoint(checkpointPath, metadataEntry, protocolEntry, true));
+        assertThat(statistics.getMinValues()).contains(ImmutableMap.of("id", 1L));
+        assertThat(statistics.getMaxValues()).contains(ImmutableMap.of("id", 3L));
+        assertThat(statistics.getNullCount()).contains(ImmutableMap.of("id", 0L, "v", 5L, "row", ImmutableMap.of("s", 6L, "v", 7L)));
+    }
+
+    @Test
     public void testCheckpointWriteReadParquetStatisticsRoundtrip()
             throws IOException
     {
@@ -794,7 +852,7 @@ public class TestCheckpointWriter
 
         CheckpointWriter writer = new CheckpointWriter(typeManager, checkpointSchemaManager, "test");
         String checkpointPath = directory.resolve("streamed.checkpoint.parquet").toUri().toString();
-        try (CheckpointWriter.CheckpointFileWriter checkpointFileWriter = writer.createWriter(metadataEntry, protocolEntry, createOutputFile(checkpointPath))) {
+        try (CheckpointWriter.CheckpointFileWriter checkpointFileWriter = writer.createWriter(metadataEntry, protocolEntry, Optional.empty(), createOutputFile(checkpointPath))) {
             assertThat(checkpointFileWriter.getEntryCount()).isEqualTo(2);
             checkpointFileWriter.writeTransaction(transactionEntry);
             checkpointFileWriter.writeAddFile(firstAdd);

@@ -24,6 +24,7 @@ import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.ErrorType;
 import io.trino.spi.Plugin;
 import io.trino.spi.QueryId;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.function.FunctionBundle;
 import io.trino.split.PageSourceManager;
 import io.trino.split.SplitManager;
@@ -34,7 +35,6 @@ import io.trino.sql.planner.Plan;
 import io.trino.transaction.TransactionManager;
 import org.intellij.lang.annotations.Language;
 
-import java.io.Closeable;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -44,11 +44,8 @@ import java.util.function.Function;
 import static io.trino.testing.TransactionBuilder.transaction;
 
 public interface QueryRunner
-        extends Closeable
+        extends UncheckedCloseable
 {
-    @Override
-    void close();
-
     TestingTrinoServer getCoordinator();
 
     int getNodeCount();

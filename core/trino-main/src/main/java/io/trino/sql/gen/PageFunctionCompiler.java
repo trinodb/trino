@@ -13,22 +13,22 @@
  */
 package io.trino.sql.gen;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.base.Suppliers;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.FieldDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.ParameterizedType;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.FieldDefinition;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Statement;
+import io.airlift.classfile.Variable;
 import io.trino.cache.CacheStatsMBean;
 import io.trino.cache.NonEvictableCache;
 import io.trino.metadata.FunctionManager;
@@ -45,6 +45,7 @@ import io.trino.operator.project.IsNullPageProjection;
 import io.trino.operator.project.PageFieldsToInputParametersRewriter;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.PageProjectionGroup;
 import io.trino.operator.project.RowConstructorPageProjection;
 import io.trino.operator.project.RowFieldPageProjection;
 import io.trino.operator.project.SelectedPositions;
@@ -56,13 +57,19 @@ import io.trino.spi.connector.SourcePage;
 import io.trino.spi.function.ColumnarScalarFunction;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeOperators;
-import io.trino.sql.gen.LambdaBytecodeGenerator.CompiledLambda;
+import io.trino.sql.gen.tile.FunctionKernelCompiler;
+import io.trino.sql.gen.tile.TilePageProjection;
+import io.trino.sql.gen.tile.TileProgram;
+import io.trino.sql.gen.variant.ShreddedVariantPageProjection;
+import io.trino.sql.gen.variant.ShreddedVariantPlans;
+import io.trino.sql.gen.variant.VariantPaths;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.FieldReference;
+import io.trino.sql.ir.IrUtils.FieldPath;
 import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
@@ -76,7 +83,7 @@ import org.weakref.jmx.Nested;
 
 import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -86,38 +93,40 @@ import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 import static com.google.common.base.Throwables.throwIfInstanceOf;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.and;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantBoolean;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantFalse;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.invokeStatic;
-import static io.airlift.bytecode.expression.BytecodeExpressions.isNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newArray;
-import static io.airlift.bytecode.expression.BytecodeExpressions.not;
+import static io.airlift.classfile.BytecodeExpressions.constantBoolean;
+import static io.airlift.classfile.BytecodeExpressions.constantFalse;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.invokeStatic;
+import static io.airlift.classfile.BytecodeExpressions.newArray;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static io.trino.operator.project.DictionaryAwarePageProjection.makeDictionaryAware;
 import static io.trino.operator.project.PageFieldsToInputParametersRewriter.rewritePageFieldsToInputParameters;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
+import static io.trino.spi.block.DictionaryId.randomDictionaryId;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
-import static io.trino.sql.gen.InputReferenceCompiler.generateInputReference;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.generateMethodsForLambda;
+import static io.trino.sql.gen.tile.TileProgramCompiler.compileTileProgram;
+import static io.trino.sql.gen.tile.TileProjectionGroup.compileTileProjectionGroups;
+import static io.trino.sql.gen.variant.VariantPaths.extractVariantPaths;
+import static io.trino.sql.ir.IrUtils.collectFieldPath;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.util.CompilerUtils.isClassDumpEnabled;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.Reflection.constructorMethodHandle;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
 import static java.util.Objects.requireNonNull;
 
 public class PageFunctionCompiler
 {
+    @VisibleForTesting
+    public static final int INTERRUPT_CHECK_INTERVAL = 1024;
+
     private final FunctionManager functionManager;
     private final Metadata metadata;
     private final TypeManager typeManager;
@@ -131,11 +140,13 @@ public class PageFunctionCompiler
     private final NonEvictableCache<CacheKey, CompiledProjection> projectionCache;
     private final NonEvictableCache<CacheKey, Class<? extends PageFilter>> filterCache;
 
-    // Templates cache generated bytes keyed on the expression structure with constant values
+    // Templates cache compiled units keyed on the expression structure with constant values
     // stripped: structurally identical expressions with different literals share one
     // compiled template
     private final ClassTemplateCache<PageProjectionWork> projectionTemplates;
     private final ClassTemplateCache<PageFilter> filterTemplates;
+
+    private final FunctionKernelCompiler functionKernelCompiler;
 
     private final CacheStatsMBean projectionCacheStats;
     private final CacheStatsMBean filterCacheStats;
@@ -154,6 +165,7 @@ public class PageFunctionCompiler
 
         projectionTemplates = new ClassTemplateCache<>(PageProjectionWork.class, expressionCacheSize);
         filterTemplates = new ClassTemplateCache<>(PageFilter.class, expressionCacheSize);
+        functionKernelCompiler = new FunctionKernelCompiler(functionManager, expressionCacheSize);
 
         if (expressionCacheSize > 0) {
             projectionCache = buildNonEvictableCache(
@@ -212,6 +224,14 @@ public class PageFunctionCompiler
         return filterTemplates.getStats();
     }
 
+    @Nullable
+    @Managed
+    @Nested
+    public CacheStatsMBean getFunctionKernelCache()
+    {
+        return functionKernelCompiler.getStats();
+    }
+
     public Supplier<PageProjection> compileProjection(Expression projection, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix)
     {
         return compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, true);
@@ -219,8 +239,37 @@ public class PageFunctionCompiler
 
     public Supplier<PageProjection> compileProjection(Expression projection, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix, boolean columnarProjectionEnabled)
     {
+        return compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled, false);
+    }
+
+    public Supplier<PageProjection> compileProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            boolean columnarProjectionEnabled,
+            boolean vectorizedExpressionsEnabled)
+    {
         requireNonNull(projection, "projection is null");
 
+        if (columnarProjectionEnabled && !(projection instanceof Reference) && !(projection instanceof Constant)) {
+            Optional<Supplier<PageProjection>> shreddedVariantProjection = compileShreddedVariantProjection(projection, layout, charVarcharCoercion, classNameSuffix, vectorizedExpressionsEnabled);
+            if (shreddedVariantProjection.isPresent()) {
+                return shreddedVariantProjection.get();
+            }
+        }
+        return compileDirectProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled, vectorizedExpressionsEnabled);
+    }
+
+    // Compiles the expression without looking for fields of shredded variants.
+    private Supplier<PageProjection> compileDirectProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            boolean columnarProjectionEnabled,
+            boolean vectorizedExpressionsEnabled)
+    {
         if (projection instanceof Reference reference) {
             Integer channel = layout.get(Symbol.from(reference));
             if (channel != null) {
@@ -260,7 +309,7 @@ public class PageFunctionCompiler
         }
 
         if (columnarProjectionEnabled && projection instanceof Cast cast) {
-            Optional<Supplier<PageProjection>> castProjection = compileCastProjection(cast, layout, charVarcharCoercion, classNameSuffix);
+            Optional<Supplier<PageProjection>> castProjection = compileCastProjection(cast, layout, charVarcharCoercion, classNameSuffix, vectorizedExpressionsEnabled);
             if (castProjection.isPresent()) {
                 return castProjection.get();
             }
@@ -277,6 +326,13 @@ public class PageFunctionCompiler
             Optional<Supplier<PageProjection>> columnarIsNull = compileColumnarIsNullProjection(isNull, layout);
             if (columnarIsNull.isPresent()) {
                 return columnarIsNull.get();
+            }
+        }
+
+        if (columnarProjectionEnabled && vectorizedExpressionsEnabled) {
+            Optional<Supplier<PageProjection>> tileProjection = compileTileProjection(projection, layout, charVarcharCoercion, classNameSuffix);
+            if (tileProjection.isPresent()) {
+                return tileProjection.get();
             }
         }
 
@@ -305,11 +361,35 @@ public class PageFunctionCompiler
         return () -> new GeneratedPageProjection(projection, deterministic, result.inputChannels(), constructor);
     }
 
+    private Optional<Supplier<PageProjection>> compileShreddedVariantProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            boolean vectorizedExpressionsEnabled)
+    {
+        Optional<VariantPaths> variantPaths = extractVariantPaths(projection, layout);
+        if (variantPaths.isEmpty()) {
+            return Optional.empty();
+        }
+
+        VariantPaths paths = variantPaths.orElseThrow();
+        Supplier<PageProjection> originalProjection = compileDirectProjection(projection, paths.layout(), charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled);
+        ShreddedVariantPlans<PageProjection> plans = new ShreddedVariantPlans<>(paths, types -> {
+            Expression rewritten = paths.rewrite(types, metadata, typeManager, charVarcharCoercion);
+            Supplier<PageProjection> shreddedProjection = compileDirectProjection(rewritten, paths.rewrittenLayout(types), charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled);
+            // The page processor only sees the variant, so the encoding of its shredded columns must be handled here
+            return () -> makeDictionaryAware(shreddedProjection.get(), _ -> randomDictionaryId());
+        });
+        return Optional.of(() -> new ShreddedVariantPageProjection(projection, originalProjection.get(), plans));
+    }
+
     private Optional<Supplier<PageProjection>> compileCastProjection(
             Cast cast,
             Map<Symbol, Integer> layout,
             CharVarcharCoercion charVarcharCoercion,
-            Optional<String> classNameSuffix)
+            Optional<String> classNameSuffix,
+            boolean vectorizedExpressionsEnabled)
     {
         Expression source = cast.expression();
         if (source instanceof Constant constant && (constant.value() == null || cast.kind() == Cast.Kind.REINTERPRET)) {
@@ -318,11 +398,47 @@ public class PageFunctionCompiler
         }
 
         if (cast.kind() == Cast.Kind.REINTERPRET) {
-            return Optional.of(compileProjection(source, layout, charVarcharCoercion, classNameSuffix));
+            return Optional.of(compileDirectProjection(source, layout, charVarcharCoercion, classNameSuffix, true, vectorizedExpressionsEnabled));
         }
 
         ResolvedFunction coercion = metadata.getCoercion(charVarcharCoercion, source.type(), cast.type());
         return compileColumnarProjection(cast, coercion, ImmutableList.of(source), layout);
+    }
+
+    /// Compiles the groups of projections that are evaluated together because they share work. The other projections are in no group.
+    public List<Supplier<PageProjectionGroup>> compileProjectionGroups(List<? extends Expression> projections, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion)
+    {
+        return compileTileProjectionGroups(
+                projections,
+                layout,
+                functionKernelCompiler,
+                cast -> metadata.getCoercion(charVarcharCoercion, cast.expression().type(), cast.type()));
+    }
+
+    private Optional<Supplier<PageProjection>> compileTileProjection(
+            Expression projection,
+            Map<Symbol, Integer> layout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix)
+    {
+        PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
+        Optional<TileProgram> program = compileTileProgram(
+                projection,
+                result.compactLayout(),
+                functionKernelCompiler,
+                cast -> metadata.getCoercion(charVarcharCoercion, cast.expression().type(), cast.type()));
+        if (program.isEmpty()) {
+            return Optional.empty();
+        }
+
+        // Most queries evaluate every page in tiles, so the class is generated when a page first needs it, once for all drivers
+        Supplier<Supplier<PageProjection>> generatedProjection = Suppliers.memoize(() ->
+                compileProjection(projection, result.compactLayout(), charVarcharCoercion, classNameSuffix, false, false));
+        return Optional.of(() -> new TilePageProjection(
+                projection,
+                program.orElseThrow(),
+                result.inputChannels(),
+                () -> generatedProjection.get().get()));
     }
 
     private Optional<Supplier<PageProjection>> compileColumnarProjection(
@@ -400,18 +516,13 @@ public class PageFunctionCompiler
                 return Optional.empty();
             }
         }
-        return Optional.of(new ProjectionArguments(new InputChannels(List.copyOf(inputChannels.keySet())), List.copyOf(arguments)));
+        return Optional.of(new ProjectionArguments(new InputChannels(ImmutableList.copyOf(inputChannels.keySet())), ImmutableList.copyOf(arguments)));
     }
 
     private static Optional<Supplier<PageProjection>> compileRowFieldProjection(FieldReference fieldReference, Map<Symbol, Integer> layout)
     {
-        List<Integer> fields = new ArrayList<>();
-        Expression base = fieldReference;
-        while (base instanceof FieldReference field) {
-            fields.add(field.field());
-            base = field.base();
-        }
-        if (!(base instanceof Reference reference)) {
+        FieldPath path = collectFieldPath(fieldReference);
+        if (!(path.base() instanceof Reference reference)) {
             return Optional.empty();
         }
 
@@ -419,20 +530,25 @@ public class PageFunctionCompiler
         if (inputChannel == null) {
             return Optional.empty();
         }
-        Collections.reverse(fields);
-        return Optional.of(() -> new RowFieldPageProjection(fieldReference, inputChannel, fields));
+        return Optional.of(() -> new RowFieldPageProjection(fieldReference, inputChannel, path.fields()));
     }
 
     private CompiledProjection compileProjectionClass(Expression projection, Map<Symbol, Integer> layout, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix)
     {
         PageFieldsToInputParametersRewriter.Result result = rewritePageFieldsToInputParameters(projection, layout);
 
-        Class<?> pageProjectionWorkClass;
+        Class<? extends PageProjectionWork> pageProjectionWorkClass;
         try {
             pageProjectionWorkClass = projectionTemplates.defineClass(
                     projection,
                     ImmutableList.of(charVarcharCoercion),
-                    callSiteBinder -> definePageProjectWorkClass(projection, result.compactLayout(), result.inputChannels(), callSiteBinder, charVarcharCoercion, classNameSuffix));
+                    (expression, bindings) -> definePageProjectWorkClass(
+                            expression,
+                            result.compactLayout(),
+                            result.inputChannels(),
+                            charVarcharCoercion,
+                            classNameSuffix,
+                            bindings));
         }
         catch (TrinoException e) {
             throw e;
@@ -457,32 +573,60 @@ public class PageFunctionCompiler
         return constructorMethodHandle(pageProjectionWorkClass, BlockBuilder.class, ConnectorSession.class, SourcePage.class, SelectedPositions.class);
     }
 
-    private static ParameterizedType generateProjectionWorkClassName(Optional<String> classNameSuffix)
+    private ClassDefinition definePageProjectWorkClass(
+            Expression projection,
+            Map<Symbol, Integer> compactLayout,
+            InputChannels inputChannels,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
     {
-        return makeClassName("PageProjectionWork", classNameSuffix);
-    }
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("PageProjectionWork", classNameSuffix))
+                .access(PUBLIC, FINAL)
+                .addInterface(PageProjectionWork.class);
 
-    private ClassDefinition definePageProjectWorkClass(Expression projection, Map<Symbol, Integer> compactLayout, InputChannels inputChannels, CallSiteBinder callSiteBinder, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix)
-    {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                generateProjectionWorkClassName(classNameSuffix),
-                type(Object.class),
-                type(PageProjectionWork.class));
+        FieldDefinition blockBuilderField = definition.field("blockBuilder", BlockBuilder.class).access(PRIVATE, FINAL).build();
+        FieldDefinition sessionField = definition.field("session", ConnectorSession.class).access(PRIVATE, FINAL).build();
+        FieldDefinition selectedPositionsField = definition.field("selectedPositions", SelectedPositions.class).access(PRIVATE, FINAL).build();
+        FieldDefinition pageField = definition.field("page", SourcePage.class).access(PRIVATE, FINAL).build();
 
-        FieldDefinition blockBuilderField = classDefinition.declareField(a(PRIVATE, FINAL), "blockBuilder", BlockBuilder.class);
-        FieldDefinition sessionField = classDefinition.declareField(a(PRIVATE, FINAL), "session", ConnectorSession.class);
-        FieldDefinition selectedPositionsField = classDefinition.declareField(a(PRIVATE, FINAL), "selectedPositions", SelectedPositions.class);
-        FieldDefinition pageField = classDefinition.declareField(a(PRIVATE, FINAL), "page", SourcePage.class);
+        Map<Integer, FieldDefinition> eagerBlockFields = new LinkedHashMap<>();
+        Map<Integer, MethodDefinition> lazyBlockLoaders = new HashMap<>();
+        for (int channel = 0; channel < inputChannels.size(); channel++) {
+            if (inputChannels.isEagerlyLoaded(channel)) {
+                eagerBlockFields.put(channel, definition.field("block_" + channel, Block.class).access(PRIVATE, FINAL).build());
+            }
+            else {
+                FieldDefinition blockField = definition.field("block_" + channel, Block.class).access(PRIVATE).build();
+                lazyBlockLoaders.put(channel, generateBlockLoader(definition, pageField, blockField, channel));
+            }
+        }
 
-        CachedInstanceBinder cachedInstanceBinder = new CachedInstanceBinder(classDefinition, callSiteBinder);
+        CachedInstanceBinder cachedInstances = new CachedInstanceBinder(definition);
+        Map<Lambda, MethodDefinition> compiledLambdas = generateMethodsForLambda(
+                definition,
+                cachedInstances,
+                projection,
+                functionManager,
+                metadata,
+                typeManager,
+                charVarcharCoercion,
+                templateBindings);
 
-        // process
-        generateProcessMethod(classDefinition, blockBuilderField, sessionField, selectedPositionsField);
+        MethodDefinition evaluateMethod = generateEvaluateMethod(
+                definition,
+                cachedInstances,
+                compiledLambdas,
+                projection,
+                compactLayout,
+                inputChannels,
+                eagerBlockFields,
+                lazyBlockLoaders,
+                charVarcharCoercion,
+                templateBindings,
+                blockBuilderField);
 
-        // evaluate
-        Map<Lambda, CompiledLambda> compiledLambdaMap = generateMethodsForLambda(classDefinition, callSiteBinder, cachedInstanceBinder, projection, functionManager, metadata, typeManager, charVarcharCoercion);
-        generateEvaluateMethod(classDefinition, callSiteBinder, cachedInstanceBinder, compiledLambdaMap, projection, compactLayout, inputChannels, charVarcharCoercion, blockBuilderField);
+        generateProcessMethod(definition, blockBuilderField, sessionField, selectedPositionsField, evaluateMethod);
 
         // constructor
         Parameter blockBuilder = arg("blockBuilder", BlockBuilder.class);
@@ -490,125 +634,147 @@ public class PageFunctionCompiler
         Parameter page = arg("page", SourcePage.class);
         Parameter selectedPositions = arg("selectedPositions", SelectedPositions.class);
 
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), blockBuilder, session, page, selectedPositions);
+        MethodDefinition constructor = definition.constructor(blockBuilder, session, page, selectedPositions).access(PUBLIC);
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
 
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
-
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class)
+        body.invokeSuperConstructor()
                 .append(thisVariable.setField(blockBuilderField, blockBuilder))
                 .append(thisVariable.setField(sessionField, session))
                 .append(thisVariable.setField(selectedPositionsField, selectedPositions))
                 .append(thisVariable.setField(pageField, page));
 
-        for (int channel = 0; channel < inputChannels.size(); channel++) {
-            if (inputChannels.isEagerlyLoaded(channel)) {
-                FieldDefinition blockField = classDefinition.declareField(a(PRIVATE, FINAL), "block_" + channel, Block.class);
-                body.append(thisVariable.setField(blockField, page.invoke("getBlock", Block.class, constantInt(channel))));
-            }
-            else {
-                generateBlockLoader(classDefinition, pageField, channel);
-            }
-        }
+        eagerBlockFields.forEach((channel, field) ->
+                body.append(thisVariable.setField(field, page.invoke("getBlock", Block.class, constantInt(channel)))));
 
-        cachedInstanceBinder.generateInitializations(thisVariable, body);
+        cachedInstances.generateInitializations(thisVariable, body);
         body.ret();
 
-        return classDefinition;
+        return definition;
     }
 
-    private static MethodDefinition generateProcessMethod(
-            ClassDefinition classDefinition,
+    private static void generateProcessMethod(
+            ClassDefinition definition,
             FieldDefinition blockBuilder,
             FieldDefinition session,
-            FieldDefinition selectedPositions)
+            FieldDefinition selectedPositions,
+            MethodDefinition evaluateMethod)
     {
-        MethodDefinition method = classDefinition.declareMethod(a(PUBLIC), "process", type(Block.class), ImmutableList.of());
+        MethodDefinition processPositionsMethod = generateProcessPositionsMethod(definition, session, selectedPositions, evaluateMethod);
+        MethodDefinition processRangeMethod = generateProcessRangeMethod(definition, session, evaluateMethod);
 
-        Scope scope = method.getScope();
-        Variable thisVariable = method.getThis();
-        BytecodeBlock body = method.getBody();
+        MethodDefinition method = definition.method("process", Block.class).access(PUBLIC);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
 
-        Variable from = scope.declareVariable("from", body, thisVariable.getField(selectedPositions).invoke("getOffset", int.class));
-        Variable to = scope.declareVariable("to", body, add(thisVariable.getField(selectedPositions).invoke("getOffset", int.class), thisVariable.getField(selectedPositions).invoke("size", int.class)));
-        Variable positions = scope.declareVariable(int[].class, "positions");
-        Variable index = scope.declareVariable(int.class, "index");
+        Variable from = body.declare("from", thisVariable.getField(selectedPositions).invoke("getOffset", int.class));
+        Variable to = body.declare("to", from.add(thisVariable.getField(selectedPositions).invoke("size", int.class)));
 
-        IfStatement ifStatement = new IfStatement()
-                .condition(thisVariable.getField(selectedPositions).invoke("isList", boolean.class));
-        body.append(ifStatement);
+        body.append(IfStatement.builder()
+                        .condition(thisVariable.getField(selectedPositions).invoke("isList", boolean.class))
+                        .then(thisVariable.invoke(processPositionsMethod, from, to))
+                        .otherwise(thisVariable.invoke(processRangeMethod, from, to))
+                        .build())
+                .ret(thisVariable.getField(blockBuilder).invoke("build", Block.class));
+    }
 
-        ifStatement.ifTrue(new BytecodeBlock()
-                .append(positions.set(thisVariable.getField(selectedPositions).invoke("getPositions", int[].class)))
-                .append(new ForLoop("positions loop")
-                        .initialize(index.set(from))
-                        .condition(lessThan(index, to))
-                        .update(index.increment())
-                        .body(new BytecodeBlock()
-                                .append(thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), positions.getElement(index))))));
+    private static MethodDefinition generateProcessPositionsMethod(
+            ClassDefinition definition,
+            FieldDefinition session,
+            FieldDefinition selectedPositions,
+            MethodDefinition evaluateMethod)
+    {
+        Parameter from = arg("from", int.class);
+        Parameter to = arg("to", int.class);
+        MethodDefinition method = definition.method("processPositions", void.class, from, to).access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
 
-        ifStatement.ifFalse(new ForLoop("range based loop")
-                .initialize(index.set(from))
-                .condition(lessThan(index, to))
-                .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(thisVariable.invoke("evaluate", void.class, thisVariable.getField(session), index))));
+        Variable positions = body.declare("positions", thisVariable.getField(selectedPositions).invoke("getPositions", int[].class));
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "positions loop",
+                index,
+                from,
+                to,
+                () -> thisVariable.invoke(evaluateMethod, thisVariable.getField(session), positions.getElement(index)));
+        body.ret();
+        return method;
+    }
 
-        body.comment("return this.blockBuilder.build();")
-                .append(thisVariable.getField(blockBuilder).invoke("build", Block.class))
-                .retObject();
+    private static MethodDefinition generateProcessRangeMethod(
+            ClassDefinition definition,
+            FieldDefinition session,
+            MethodDefinition evaluateMethod)
+    {
+        Parameter from = arg("from", int.class);
+        Parameter to = arg("to", int.class);
+        MethodDefinition method = definition.method("processRange", void.class, from, to).access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
 
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "range based loop",
+                index,
+                from,
+                to,
+                () -> thisVariable.invoke(evaluateMethod, thisVariable.getField(session), index));
+        body.ret();
         return method;
     }
 
     private MethodDefinition generateEvaluateMethod(
-            ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
-            CachedInstanceBinder cachedInstanceBinder,
-            Map<Lambda, CompiledLambda> compiledLambdaMap,
+            ClassDefinition definition,
+            CachedInstanceBinder cachedInstances,
+            Map<Lambda, MethodDefinition> compiledLambdas,
             Expression projection,
             Map<Symbol, Integer> compactLayout,
             InputChannels inputChannels,
+            Map<Integer, FieldDefinition> eagerBlockFields,
+            Map<Integer, MethodDefinition> lazyBlockLoaders,
             CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings,
             FieldDefinition blockBuilder)
     {
         Parameter session = arg("session", ConnectorSession.class);
         Parameter position = arg("position", int.class);
 
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PRIVATE),
-                "evaluate",
-                type(void.class),
-                ImmutableList.<Parameter>builder()
-                        .add(session)
-                        .add(position)
-                        .build());
-
+        MethodDefinition method = definition.method("evaluate", void.class, session, position).access(PRIVATE);
         if (isClassDumpEnabled()) {
-            method.comment("Projection: %s", projection);
+            method.comment("Projection: " + projection);
         }
 
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
-        Variable thisVariable = method.getThis();
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
+        Variable wasNull = body.declare("wasNull", constantFalse());
 
-        scope.declareVariable("wasNull", body, constantFalse());
+        BiFunction<Reference, Variable, BytecodeExpression> referenceCompiler = fieldReferenceCompilerProjection(
+                typeManager.getTypeOperators(),
+                compactLayout,
+                inputChannels,
+                eagerBlockFields,
+                lazyBlockLoaders,
+                thisVariable,
+                position);
+
         ExpressionBytecodeCompiler compiler = new ExpressionBytecodeCompiler(
-                classDefinition,
-                callSiteBinder,
-                cachedInstanceBinder,
-                fieldReferenceCompilerProjection(typeManager.getTypeOperators(), compactLayout, inputChannels, callSiteBinder),
+                definition,
+                cachedInstances,
+                referenceCompiler,
                 functionManager,
                 metadata,
                 typeManager,
                 charVarcharCoercion,
-                compiledLambdaMap,
-                ImmutableList.of(session, position));
+                templateBindings,
+                compiledLambdas,
+                thisVariable,
+                session);
 
-        body.append(compiler.compileToBlock(projection, projection.type(), scope, thisVariable.getField(blockBuilder)))
-                .ret();
+        compiler.compileToBlock(body, projection, projection.type(), wasNull, thisVariable.getField(blockBuilder));
+        body.ret();
         return method;
     }
 
@@ -658,7 +824,7 @@ public class PageFunctionCompiler
             return filterTemplates.defineClass(
                     filter,
                     ImmutableList.of(charVarcharCoercion),
-                    callSiteBinder -> defineFilterClass(filter, result.compactLayout(), callSiteBinder, charVarcharCoercion, classNameSuffix));
+                    (expression, bindings) -> defineFilterClass(expression, result.compactLayout(), charVarcharCoercion, classNameSuffix, bindings));
         }
         catch (TrinoException e) {
             throw e;
@@ -667,227 +833,329 @@ public class PageFunctionCompiler
             if (isCompilerLimitExceeded(e)) {
                 throw new TrinoException(
                         QUERY_EXCEEDED_COMPILER_LIMIT,
-                        "Query exceeded maximum filters. Please reduce the number of filters referenced and re-run the query.",
+                        "The filter expression is too large or complex",
                         e);
             }
-            throw new TrinoException(COMPILER_ERROR, filter.toString(), e.getCause());
+            throw new TrinoException(COMPILER_ERROR, filter.toString(), e.getCause() != null ? e.getCause() : e);
         }
     }
 
-    private static ParameterizedType generateFilterClassName(Optional<String> classNameSuffix)
+    private ClassDefinition defineFilterClass(
+            Expression filter,
+            Map<Symbol, Integer> compactLayout,
+            CharVarcharCoercion charVarcharCoercion,
+            Optional<String> classNameSuffix,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
     {
-        return makeClassName(PageFilter.class.getSimpleName(), classNameSuffix);
-    }
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc(PageFilter.class.getSimpleName(), classNameSuffix))
+                .access(PUBLIC, FINAL)
+                .addInterface(PageFilter.class);
 
-    private ClassDefinition defineFilterClass(Expression filter, Map<Symbol, Integer> compactLayout, CallSiteBinder callSiteBinder, CharVarcharCoercion charVarcharCoercion, Optional<String> classNameSuffix)
-    {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                generateFilterClassName(classNameSuffix),
-                type(Object.class),
-                type(PageFilter.class));
+        CachedInstanceBinder cachedInstances = new CachedInstanceBinder(definition);
 
-        CachedInstanceBinder cachedInstanceBinder = new CachedInstanceBinder(classDefinition, callSiteBinder);
+        FieldDefinition inputChannelsField = definition.field("inputChannels", InputChannels.class).access(PRIVATE, FINAL).build();
+        FieldDefinition selectedPositionsField = definition.field("selectedPositions", boolean[].class).access(PRIVATE).build();
 
-        FieldDefinition inputChannelsField = classDefinition.declareField(a(PRIVATE, FINAL), "inputChannels", InputChannels.class);
+        Map<Lambda, MethodDefinition> compiledLambdas = generateMethodsForLambda(
+                definition,
+                cachedInstances,
+                filter,
+                functionManager,
+                metadata,
+                typeManager,
+                charVarcharCoercion,
+                templateBindings);
 
-        Map<Lambda, CompiledLambda> compiledLambdaMap = generateMethodsForLambda(classDefinition, callSiteBinder, cachedInstanceBinder, filter, functionManager, metadata, typeManager, charVarcharCoercion);
-        generateFilterMethod(classDefinition, callSiteBinder, cachedInstanceBinder, compiledLambdaMap, filter, compactLayout, charVarcharCoercion);
+        MethodDefinition filterRowMethod = generateFilterMethod(
+                definition,
+                cachedInstances,
+                compiledLambdas,
+                filter,
+                compactLayout,
+                charVarcharCoercion,
+                templateBindings);
 
-        FieldDefinition selectedPositions = classDefinition.declareField(a(PRIVATE), "selectedPositions", boolean[].class);
-        generatePageFilterMethod(classDefinition, selectedPositions);
+        generatePageFilterMethod(definition, selectedPositionsField, filterRowMethod);
 
         // isDeterministic — baked into bytecode since it depends only on the expression, not the layout
-        classDefinition.declareMethod(a(PUBLIC), "isDeterministic", type(boolean.class))
-                .getBody()
-                .append(constantBoolean(isDeterministic(filter)))
-                .retBoolean();
+        definition.method("isDeterministic", boolean.class)
+                .access(PUBLIC)
+                .body()
+                .ret(constantBoolean(isDeterministic(filter)));
 
         // getInputChannels
-        MethodDefinition getInputChannelsMethod = classDefinition.declareMethod(a(PUBLIC), "getInputChannels", type(InputChannels.class));
-        getInputChannelsMethod.getBody()
-                .append(getInputChannelsMethod.getThis().getField(inputChannelsField))
-                .retObject();
+        MethodDefinition getInputChannelsMethod = definition.method("getInputChannels", InputChannels.class).access(PUBLIC);
+        getInputChannelsMethod.body()
+                .ret(getInputChannelsMethod.thisVariable().getField(inputChannelsField));
 
         // constructor(InputChannels inputChannels)
         Parameter inputChannelsParam = arg("inputChannels", InputChannels.class);
+        MethodDefinition constructor = definition.constructor(inputChannelsParam).access(PUBLIC);
+        CodeBlock.Builder body = constructor.body();
+        Variable thisVariable = constructor.thisVariable();
 
-        MethodDefinition constructorDefinition = classDefinition.declareConstructor(a(PUBLIC), inputChannelsParam);
-        BytecodeBlock body = constructorDefinition.getBody();
-        Variable thisVariable = constructorDefinition.getThis();
+        body.invokeSuperConstructor()
+                .append(thisVariable.setField(inputChannelsField, inputChannelsParam))
+                .append(thisVariable.setField(selectedPositionsField, newArray(boolean[].class, constantInt(0))));
 
-        body.comment("super();")
-                .append(thisVariable)
-                .invokeConstructor(Object.class);
-
-        body.append(thisVariable.setField(inputChannelsField, inputChannelsParam));
-        body.append(thisVariable.setField(selectedPositions, newArray(type(boolean[].class), 0)));
-
-        cachedInstanceBinder.generateInitializations(thisVariable, body);
+        cachedInstances.generateInitializations(thisVariable, body);
         body.ret();
 
-        return classDefinition;
+        return definition;
     }
 
-    private static MethodDefinition generatePageFilterMethod(ClassDefinition classDefinition, FieldDefinition selectedPositionsField)
+    private static void generatePageFilterMethod(ClassDefinition definition, FieldDefinition selectedPositionsField, MethodDefinition filterRowMethod)
     {
+        MethodDefinition filterPositionsMethod = generateFilterPositionsMethod(definition, filterRowMethod);
+        MethodDefinition filterRangeMethod = generateFilterRangeMethod(definition, filterRowMethod);
+
         Parameter session = arg("session", ConnectorSession.class);
         Parameter page = arg("page", SourcePage.class);
         Parameter activePositions = arg("activePositions", SelectedPositions.class);
 
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filter",
-                type(SelectedPositions.class),
-                ImmutableList.<Parameter>builder()
-                        .add(session)
-                        .add(page)
-                        .add(activePositions)
-                        .build());
+        MethodDefinition method = definition.method("filter", SelectedPositions.class, session, page, activePositions)
+                .access(PUBLIC);
 
-        Scope scope = method.getScope();
-        Variable thisVariable = method.getThis();
-        BytecodeBlock body = method.getBody();
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
 
-        Variable size = scope.declareVariable("size", body, activePositions.invoke("size", int.class));
-        Variable offset = scope.declareVariable("offset", body, activePositions.invoke("getOffset", int.class));
+        Variable size = body.declare("size", activePositions.invoke("size", int.class));
+        Variable offset = body.declare("offset", activePositions.invoke("getOffset", int.class));
 
-        body.append(new IfStatement("grow selectedPositions if necessary")
-                .condition(lessThan(thisVariable.getField(selectedPositionsField).length(), size))
-                .ifTrue(thisVariable.setField(selectedPositionsField, newArray(type(boolean[].class), size))));
+        body.append(IfStatement.builder()
+                .description("grow selectedPositions if necessary")
+                .condition(thisVariable.getField(selectedPositionsField).length().lessThan(size))
+                .then(thisVariable.setField(selectedPositionsField, newArray(boolean[].class, size)))
+                .build());
 
-        Variable selectedPositions = scope.declareVariable("selectedPositions", body, thisVariable.getField(selectedPositionsField));
-        Variable index = scope.declareVariable(int.class, "index");
-        Variable positions = scope.declareVariable(int[].class, "positions");
+        Variable selectedPositions = body.declare("selectedPositions", thisVariable.getField(selectedPositionsField));
 
-        body.append(new IfStatement("iterate activePositions")
+        body.append(IfStatement.builder()
+                .description("iterate activePositions")
                 .condition(activePositions.invoke("isList", boolean.class))
-                .ifTrue(new BytecodeBlock()
-                        .append(positions.set(activePositions.invoke("getPositions", int[].class)))
-                        .append(new ForLoop("positions loop")
-                                .initialize(index.set(constantInt(0)))
-                                .condition(lessThan(index, size))
-                                .update(index.increment())
-                                .body(selectedPositions.setElement(
-                                        index,
-                                        thisVariable.invoke("filter", boolean.class, session, page, positions.getElement(add(offset, index)))))))
-                .ifFalse(new ForLoop("range based loop")
-                        .initialize(index.set(constantInt(0)))
-                        .condition(lessThan(index, size))
-                        .update(index.increment())
-                        .body(selectedPositions.setElement(
-                                index,
-                                thisVariable.invoke("filter", boolean.class, session, page, add(offset, index))))));
+                .then(thisVariable.invoke(
+                        filterPositionsMethod,
+                        session,
+                        page,
+                        selectedPositions,
+                        activePositions.invoke("getPositions", int[].class),
+                        offset,
+                        size))
+                .otherwise(thisVariable.invoke(
+                        filterRangeMethod,
+                        session,
+                        page,
+                        selectedPositions,
+                        offset,
+                        size))
+                .build());
 
-        body.append(invokeStatic(
+        body.ret(invokeStatic(
                 PageFilter.class,
                 "positionsArrayToSelectedPositions",
                 SelectedPositions.class,
                 selectedPositions,
-                activePositions)
-                .ret());
+                activePositions));
+    }
 
+    private static MethodDefinition generateFilterPositionsMethod(ClassDefinition definition, MethodDefinition filterRowMethod)
+    {
+        Parameter session = arg("session", ConnectorSession.class);
+        Parameter page = arg("page", SourcePage.class);
+        Parameter selectedPositions = arg("selectedPositions", boolean[].class);
+        Parameter positions = arg("positions", int[].class);
+        Parameter offset = arg("offset", int.class);
+        Parameter size = arg("size", int.class);
+
+        MethodDefinition method = definition.method("filterPositions", void.class, session, page, selectedPositions, positions, offset, size)
+                .access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
+
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "positions loop",
+                index,
+                constantInt(0),
+                size,
+                () -> selectedPositions.setElement(
+                        index,
+                        thisVariable.invoke(filterRowMethod, session, page, positions.getElement(offset.add(index)))));
+        body.ret();
         return method;
     }
 
+    private static MethodDefinition generateFilterRangeMethod(ClassDefinition definition, MethodDefinition filterRowMethod)
+    {
+        Parameter session = arg("session", ConnectorSession.class);
+        Parameter page = arg("page", SourcePage.class);
+        Parameter selectedPositions = arg("selectedPositions", boolean[].class);
+        Parameter offset = arg("offset", int.class);
+        Parameter size = arg("size", int.class);
+
+        MethodDefinition method = definition.method("filterRange", void.class, session, page, selectedPositions, offset, size)
+                .access(PRIVATE);
+        CodeBlock.Builder body = method.body();
+        Variable thisVariable = method.thisVariable();
+
+        Variable index = body.declare(int.class, "index");
+        appendInterruptibleLoop(
+                body,
+                "range based loop",
+                index,
+                constantInt(0),
+                size,
+                () -> selectedPositions.setElement(
+                        index,
+                        thisVariable.invoke(filterRowMethod, session, page, offset.add(index))));
+        body.ret();
+        return method;
+    }
+
+    // Strip-mine interrupt checks into constant-sized full strips plus a tail loop so HotSpot C2
+    // sees canonical counted loops with no per-row volatile barrier and no Math.min bounds node.
+    private static void appendInterruptibleLoop(
+            CodeBlock.Builder body,
+            String description,
+            Variable index,
+            BytecodeExpression start,
+            BytecodeExpression end,
+            Supplier<Statement> iterationBody)
+    {
+        body.append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class));
+        Variable fullStripLimit = body.declare("fullStripLimit", end.subtract(constantInt(INTERRUPT_CHECK_INTERVAL)));
+        Variable chunkStart = body.declare(int.class, "chunkStart");
+        Variable chunkEnd = body.declare(int.class, "chunkEnd");
+        body.append(ForLoop.builder()
+                .description(description + " full strips")
+                .initialize(chunkStart.set(start))
+                .condition(chunkStart.lessThanOrEqual(fullStripLimit))
+                .update(chunkStart.set(chunkEnd))
+                .body(CodeBlock.blockBuilder()
+                        .append(chunkEnd.set(chunkStart.add(constantInt(INTERRUPT_CHECK_INTERVAL))))
+                        .append(ForLoop.builder()
+                                .description(description)
+                                .initialize(index.set(chunkStart))
+                                .condition(index.lessThan(chunkEnd))
+                                .update(index.increment())
+                                .body(iterationBody.get())
+                                .build())
+                        .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
+                        .build())
+                .build());
+        body.append(IfStatement.builder()
+                .description(description + " tail strip")
+                .condition(chunkStart.lessThan(end))
+                .then(CodeBlock.blockBuilder()
+                        .append(ForLoop.builder()
+                                .description(description + " tail")
+                                .initialize(index.set(chunkStart))
+                                .condition(index.lessThan(end))
+                                .update(index.increment())
+                                .body(iterationBody.get())
+                                .build())
+                        .append(invokeStatic(CompilerOperations.class, "checkInterrupted", void.class))
+                        .build())
+                .build());
+    }
+
     private MethodDefinition generateFilterMethod(
-            ClassDefinition classDefinition,
-            CallSiteBinder callSiteBinder,
-            CachedInstanceBinder cachedInstanceBinder,
-            Map<Lambda, CompiledLambda> compiledLambdaMap,
+            ClassDefinition definition,
+            CachedInstanceBinder cachedInstances,
+            Map<Lambda, MethodDefinition> compiledLambdas,
             Expression filter,
             Map<Symbol, Integer> compactLayout,
-            CharVarcharCoercion charVarcharCoercion)
+            CharVarcharCoercion charVarcharCoercion,
+            @Nullable ClassTemplateCache.Bindings templateBindings)
     {
         Parameter session = arg("session", ConnectorSession.class);
         Parameter page = arg("page", SourcePage.class);
         Parameter position = arg("position", int.class);
 
-        MethodDefinition method = classDefinition.declareMethod(
-                a(PUBLIC),
-                "filter",
-                type(boolean.class),
-                ImmutableList.<Parameter>builder()
-                        .add(session)
-                        .add(page)
-                        .add(position)
-                        .build());
-
+        MethodDefinition method = definition.method("filter", boolean.class, session, page, position).access(PUBLIC);
         if (isClassDumpEnabled()) {
-            method.comment("Filter: %s", filter);
+            method.comment("Filter: " + filter);
         }
 
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
+        CodeBlock.Builder body = method.body();
+        Variable wasNull = body.declare("wasNull", constantFalse());
 
-        Variable wasNullVariable = scope.declareVariable("wasNull", body, constantFalse());
         ExpressionBytecodeCompiler compiler = new ExpressionBytecodeCompiler(
-                classDefinition,
-                callSiteBinder,
-                cachedInstanceBinder,
-                fieldReferenceCompiler(typeManager.getTypeOperators(), compactLayout, callSiteBinder),
+                definition,
+                cachedInstances,
+                fieldReferenceCompiler(typeManager.getTypeOperators(), compactLayout, page, position),
                 functionManager,
                 metadata,
                 typeManager,
                 charVarcharCoercion,
-                compiledLambdaMap,
-                ImmutableList.of(page, position));
+                templateBindings,
+                compiledLambdas,
+                method.thisVariable(),
+                session);
 
-        Variable result = scope.declareVariable(boolean.class, "result");
-        body.append(compiler.compile(filter, scope))
-                // store result so we can check for null
-                .putVariable(result)
-                .append(and(not(wasNullVariable), result).ret());
+        BytecodeExpression resultExpression = compiler.compile(filter, body, wasNull);
+        Variable result = resultExpression instanceof Variable variable ? variable : body.declare("result", resultExpression);
+        body.ret(wasNull.not().and(result));
         return method;
     }
 
-    private static BiFunction<Reference, Scope, BytecodeNode> fieldReferenceCompilerProjection(TypeOperators typeOperators, Map<Symbol, Integer> compactLayout, InputChannels inputChannels, CallSiteBinder callSiteBinder)
+    private static BiFunction<Reference, Variable, BytecodeExpression> fieldReferenceCompilerProjection(
+            TypeOperators typeOperators,
+            Map<Symbol, Integer> compactLayout,
+            InputChannels inputChannels,
+            Map<Integer, FieldDefinition> eagerBlockFields,
+            Map<Integer, MethodDefinition> lazyBlockLoaders,
+            Variable thisVariable,
+            Parameter position)
     {
-        return (reference, scope) -> {
+        return (reference, wasNull) -> {
             int field = compactLayout.get(Symbol.from(reference));
             BytecodeExpression block;
             if (inputChannels.isEagerlyLoaded(field)) {
-                block = scope.getThis().getField("block_" + field, Block.class);
+                block = thisVariable.getField(eagerBlockFields.get(field));
             }
             else {
-                block = scope.getThis().invoke("loadBlock_" + field, Block.class);
+                block = thisVariable.invoke(lazyBlockLoaders.get(field));
             }
-            return generateInputReference(
+            return new InputReferenceExpression(
                     typeOperators,
-                    callSiteBinder,
-                    scope,
                     reference.type(),
                     block,
-                    scope.getVariable("position"));
+                    position,
+                    wasNull);
         };
     }
 
     // Loads the channel on first use and caches it, so channels in branches no row takes are never loaded
-    private static void generateBlockLoader(ClassDefinition classDefinition, FieldDefinition pageField, int channel)
+    private static MethodDefinition generateBlockLoader(ClassDefinition definition, FieldDefinition pageField, FieldDefinition blockField, int channel)
     {
-        FieldDefinition blockField = classDefinition.declareField(a(PRIVATE), "block_" + channel, Block.class);
-        MethodDefinition method = classDefinition.declareMethod(a(PRIVATE), "loadBlock_" + channel, type(Block.class));
-        Variable thisVariable = method.getThis();
-        method.getBody()
-                .append(new IfStatement()
-                        .condition(isNull(thisVariable.getField(blockField)))
-                        .ifTrue(thisVariable.setField(blockField, thisVariable.getField(pageField).invoke("getBlock", Block.class, constantInt(channel)))))
-                .append(thisVariable.getField(blockField))
-                .retObject();
+        MethodDefinition method = definition.method("loadBlock_" + channel, Block.class).access(PRIVATE);
+        Variable thisVariable = method.thisVariable();
+        method.body()
+                .append(IfStatement.builder()
+                        .condition(thisVariable.getField(blockField).isNull())
+                        .then(block(thisVariable.setField(blockField, thisVariable.getField(pageField).invoke("getBlock", Block.class, constantInt(channel)))))
+                        .build())
+                .ret(thisVariable.getField(blockField));
+        return method;
     }
 
-    private static BiFunction<Reference, Scope, BytecodeNode> fieldReferenceCompiler(TypeOperators typeOperators, Map<Symbol, Integer> compactLayout, CallSiteBinder callSiteBinder)
+    private static BiFunction<Reference, Variable, BytecodeExpression> fieldReferenceCompiler(
+            TypeOperators typeOperators,
+            Map<Symbol, Integer> compactLayout,
+            Parameter page,
+            Parameter position)
     {
-        return (reference, scope) -> {
+        return (reference, wasNull) -> {
             int field = compactLayout.get(Symbol.from(reference));
             // Reads through SourcePage.getBlock at each use site so channels skipped by short-circuit evaluation are never loaded
-            return generateInputReference(
+            return new InputReferenceExpression(
                     typeOperators,
-                    callSiteBinder,
-                    scope,
                     reference.type(),
-                    scope.getVariable("page").invoke("getBlock", Block.class, constantInt(field)),
-                    scope.getVariable("position"));
+                    page.invoke("getBlock", Block.class, constantInt(field)),
+                    position,
+                    wasNull);
         };
     }
 }

@@ -25,36 +25,47 @@ import io.airlift.stats.TDigest;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
+import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskFailureListener;
 import io.trino.execution.TaskId;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.operator.HttpPageBufferClient.ClientCallback;
+import io.trino.operator.PageBufferClient.ClientCallback;
 import io.trino.operator.WorkProcessor.ProcessState;
 import io.trino.plugin.base.metrics.TDigestHistogram;
+import io.trino.spi.UncheckedCloseable;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
 import java.net.URI;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.locks.Lock;
-import java.util.concurrent.locks.ReadWriteLock;
-import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.concurrent.locks.ReentrantLock;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.math.LongMath.saturatedMultiply;
 import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
 public class DirectExchangeClient
-        implements Closeable
+        implements UncheckedCloseable
 {
+    public interface FetchGate
+    {
+        /// Lock-free check; called under the exchange client's monitor.
+        boolean isOpen();
+
+        /// Completes when fetches may resume. Never fails.
+        ListenableFuture<Void> whenOpen();
+    }
+
     private static final Logger log = Logger.get(DirectExchangeClient.class);
 
     private final String selfAddress;
@@ -66,18 +77,20 @@ public class DirectExchangeClient
     private final boolean acknowledgePages;
     private final HttpClient httpClient;
     private final ScheduledExecutorService scheduledExecutor;
+    private final String localNodeInstanceId;
+    private final Optional<SqlTaskManager> localTaskManager;
 
     @GuardedBy("this")
     private boolean noMoreLocations;
 
-    private final Map<URI, HttpPageBufferClient> allClients = new ConcurrentHashMap<>();
+    private final Map<URI, PageBufferClient> allClients = new ConcurrentHashMap<>();
 
     @GuardedBy("this")
-    private final Set<HttpPageBufferClient> queuedClients = new LinkedHashSet<>();
+    private final Set<PageBufferClient> queuedClients = new LinkedHashSet<>();
     @GuardedBy("this")
-    private final Set<HttpPageBufferClient> runningClients = new LinkedHashSet<>();
+    private final Set<PageBufferClient> runningClients = new LinkedHashSet<>();
 
-    private final Set<HttpPageBufferClient> completedClients = ConcurrentHashMap.newKeySet();
+    private final Set<PageBufferClient> completedClients = ConcurrentHashMap.newKeySet();
     private final DirectExchangeBuffer buffer;
 
     @GuardedBy("this")
@@ -87,19 +100,23 @@ public class DirectExchangeClient
     @GuardedBy("this")
     private boolean closed;
     @GuardedBy("this")
+    @Nullable
+    private FetchGate fetchGate;
+    @GuardedBy("this")
+    private boolean gateListenerRegistered;
+    @GuardedBy("this")
     private final TDigest requestDuration = new TDigest();
 
     @GuardedBy("memoryContextLock")
     @Nullable
     private LocalMemoryContext memoryContext;
-    private final ReadWriteLock memoryContextLock = new ReentrantReadWriteLock();
-    private final Lock memoryContextReadLock = memoryContextLock.readLock();
-    private final Lock memoryContextWriteLock = memoryContextLock.writeLock();
+    private final Lock memoryContextLock = new ReentrantLock();
     private final Executor pageBufferClientCallbackExecutor;
     private final TaskFailureListener taskFailureListener;
 
     // DirectExchangeClientStatus.mergeWith assumes all clients have the same bufferCapacity.
     // Please change that method accordingly when this assumption becomes not true.
+    @VisibleForTesting
     public DirectExchangeClient(
             String selfAddress,
             DataIntegrityVerification dataIntegrityVerification,
@@ -115,11 +132,46 @@ public class DirectExchangeClient
             Executor pageBufferClientCallbackExecutor,
             TaskFailureListener taskFailureListener)
     {
+        this(selfAddress,
+                dataIntegrityVerification,
+                buffer,
+                maxResponseSize,
+                maxResponseContentLength,
+                concurrentRequestMultiplier,
+                maxErrorDuration,
+                acknowledgePages,
+                httpClient,
+                scheduledExecutor,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                taskFailureListener,
+                "",
+                Optional.empty());
+    }
+
+    DirectExchangeClient(
+            String selfAddress,
+            DataIntegrityVerification dataIntegrityVerification,
+            DirectExchangeBuffer buffer,
+            DataSize maxResponseSize,
+            DataSize maxResponseContentLength,
+            int concurrentRequestMultiplier,
+            Duration maxErrorDuration,
+            boolean acknowledgePages,
+            HttpClient httpClient,
+            ScheduledExecutorService scheduledExecutor,
+            LocalMemoryContext memoryContext,
+            Executor pageBufferClientCallbackExecutor,
+            TaskFailureListener taskFailureListener,
+            String localNodeInstanceId,
+            Optional<SqlTaskManager> localTaskManager)
+    {
         this.selfAddress = requireNonNull(selfAddress, "selfAddress is null");
         this.dataIntegrityVerification = requireNonNull(dataIntegrityVerification, "dataIntegrityVerification is null");
         this.buffer = requireNonNull(buffer, "buffer is null");
         this.maxResponseSize = maxResponseSize;
         this.maxResponseContentLength = requireNonNull(maxResponseContentLength, "maxResponseContentLength is null");
+        checkArgument(concurrentRequestMultiplier > 0, "concurrentRequestMultiplier must be at least 1: %s", concurrentRequestMultiplier);
         this.concurrentRequestMultiplier = concurrentRequestMultiplier;
         this.maxErrorDuration = maxErrorDuration;
         this.acknowledgePages = acknowledgePages;
@@ -128,34 +180,47 @@ public class DirectExchangeClient
         this.memoryContext = memoryContext;
         this.pageBufferClientCallbackExecutor = requireNonNull(pageBufferClientCallbackExecutor, "pageBufferClientCallbackExecutor is null");
         this.taskFailureListener = requireNonNull(taskFailureListener, "taskFailureListener is null");
+        this.localNodeInstanceId = requireNonNull(localNodeInstanceId, "localNodeInstanceId is null");
+        this.localTaskManager = requireNonNull(localTaskManager, "localTaskManager is null");
     }
 
-    public DirectExchangeClientStatus getStatus()
+    public synchronized DirectExchangeClientStatus getStatus()
+    {
+        return new DirectExchangeClientStatus(
+                buffer.getRetainedSizeInBytes(),
+                buffer.getMaxRetainedSizeInBytes(),
+                averageBytesPerRequest,
+                successfulRequests,
+                buffer.getBufferedPageCount(),
+                buffer.getSpilledPageCount(),
+                buffer.getSpilledBytes(),
+                noMoreLocations,
+                new TDigestHistogram(TDigest.copyOf(requestDuration)));
+    }
+
+    @VisibleForTesting
+    List<PageBufferClientStatus> getPageBufferClientStatuses()
     {
         // The stats created by this method is only for diagnostics.
         // It does not guarantee a consistent view between different exchange clients.
         // Guaranteeing a consistent view introduces significant lock contention.
         ImmutableList.Builder<PageBufferClientStatus> pageBufferClientStatusBuilder = ImmutableList.builder();
-        for (HttpPageBufferClient client : allClients.values()) {
+        for (PageBufferClient client : allClients.values()) {
             pageBufferClientStatusBuilder.add(client.getStatus());
         }
-        List<PageBufferClientStatus> pageBufferClientStatus = pageBufferClientStatusBuilder.build();
-        synchronized (this) {
-            return new DirectExchangeClientStatus(
-                    buffer.getRetainedSizeInBytes(),
-                    buffer.getMaxRetainedSizeInBytes(),
-                    averageBytesPerRequest,
-                    successfulRequests,
-                    buffer.getBufferedPageCount(),
-                    buffer.getSpilledPageCount(),
-                    buffer.getSpilledBytes(),
-                    noMoreLocations,
-                    pageBufferClientStatus,
-                    new TDigestHistogram(TDigest.copyOf(requestDuration)));
+        return pageBufferClientStatusBuilder.build();
+    }
+
+    public void addLocation(TaskId taskId, URI location, String nodeInstanceId)
+    {
+        // a task of a new attempt makes the buffer drop the pages of earlier attempts
+        if (addTaskLocation(taskId, location, nodeInstanceId)) {
+            // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
+            updateRetainedMemory();
         }
     }
 
-    public synchronized void addLocation(TaskId taskId, URI location, String nodeInstanceId)
+    private synchronized boolean addTaskLocation(TaskId taskId, URI location, String nodeInstanceId)
     {
         requireNonNull(location, "location is null");
         requireNonNull(nodeInstanceId, "nodeInstanceId is null");
@@ -163,31 +228,47 @@ public class DirectExchangeClient
         // Ignore new locations after close
         // NOTE: this MUST happen before checking no more locations is checked
         if (closed) {
-            return;
+            return false;
         }
 
         checkArgument(!allClients.containsKey(location), "location already exist: %s", location);
 
         checkState(!noMoreLocations, "No more locations already set");
-        buffer.addTask(taskId);
-        HttpPageBufferClient client = new HttpPageBufferClient(
-                selfAddress,
-                httpClient,
-                dataIntegrityVerification,
-                maxResponseSize,
-                maxResponseContentLength,
-                maxErrorDuration,
-                acknowledgePages,
-                taskId,
-                location,
-                nodeInstanceId,
-                new ExchangeClientCallback(),
-                scheduledExecutor,
-                pageBufferClientCallbackExecutor);
+        boolean pagesDropped = buffer.addTask(taskId);
+        PageBufferClient client;
+        if (localTaskManager.isPresent() && localNodeInstanceId.equals(nodeInstanceId)) {
+            client = new LocalPageBufferClient(
+                    localTaskManager.get(),
+                    taskId,
+                    location,
+                    maxResponseSize,
+                    maxResponseContentLength,
+                    acknowledgePages,
+                    new ExchangeClientCallback(),
+                    scheduledExecutor,
+                    pageBufferClientCallbackExecutor);
+        }
+        else {
+            client = new HttpPageBufferClient(
+                    selfAddress,
+                    httpClient,
+                    dataIntegrityVerification,
+                    maxResponseSize,
+                    maxResponseContentLength,
+                    maxErrorDuration,
+                    acknowledgePages,
+                    taskId,
+                    location,
+                    nodeInstanceId,
+                    new ExchangeClientCallback(),
+                    scheduledExecutor,
+                    pageBufferClientCallbackExecutor);
+        }
         allClients.put(location, client);
         queuedClients.add(client);
 
         scheduleRequestIfNecessary();
+        return pagesDropped;
     }
 
     public synchronized void noMoreLocations()
@@ -235,7 +316,7 @@ public class DirectExchangeClient
             return null;
         }
 
-        // updating retained memory might be expensive, therefore it needs to be updated outside of exclusive lock
+        // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
         updateRetainedMemory();
         scheduleRequestIfNecessary();
 
@@ -250,6 +331,11 @@ public class DirectExchangeClient
         return buffer.isFinished() && completedClients.size() == allClients.size();
     }
 
+    public void throwIfFailed()
+    {
+        buffer.throwIfFailed();
+    }
+
     @Override
     public synchronized void close()
     {
@@ -258,8 +344,16 @@ public class DirectExchangeClient
         }
         closed = true;
 
-        for (HttpPageBufferClient client : allClients.values()) {
+        for (PageBufferClient client : allClients.values()) {
             closeQuietly(client);
+            if (client instanceof LocalPageBufferClient) {
+                // Local close destroys the producer buffer synchronously; record completion here without
+                // reporting taskFinished into a buffer that is about to close (which would trigger
+                // DeduplicatingDirectExchangeBuffer's finish path during teardown).
+                completedClients.add(client);
+                runningClients.remove(client);
+                queuedClients.remove(client);
+            }
         }
         try {
             buffer.close();
@@ -272,11 +366,31 @@ public class DirectExchangeClient
         }
     }
 
+    public void setFetchGate(@Nullable FetchGate fetchGate)
+    {
+        synchronized (this) {
+            this.fetchGate = fetchGate;
+            gateListenerRegistered = false;
+        }
+        scheduleRequestIfNecessary();
+    }
+
     @VisibleForTesting
     synchronized int scheduleRequestIfNecessary()
     {
+        if (closed || queuedClients.isEmpty()) {
+            return 0;
+        }
+
         if ((buffer.isFinished() || buffer.isFailed()) && completedClients.size() == allClients.size()) {
             return 0;
+        }
+
+        if (fetchGate != null && !fetchGate.isOpen()) {
+            if (closed) {
+                return 0;
+            }
+            return scheduleCompletedClientsAndArmGateLocked();
         }
 
         long neededBytes = buffer.getRemainingCapacityInBytes();
@@ -285,55 +399,99 @@ public class DirectExchangeClient
         }
 
         long reservedBytesForScheduledClients = runningClients.stream()
-                .mapToLong(HttpPageBufferClient::getAverageRequestSizeInBytes)
+                .mapToLong(PageBufferClient::getAverageRequestSizeInBytes)
                 .sum();
+        long maxBytesToRequest = saturatedMultiply(neededBytes, concurrentRequestMultiplier) - reservedBytesForScheduledClients;
         long projectedBytesToBeRequested = 0;
         int clientCount = 0;
 
-        Iterator<HttpPageBufferClient> clientIterator = queuedClients.iterator();
+        Iterator<PageBufferClient> clientIterator = queuedClients.iterator();
         while (clientIterator.hasNext()) {
-            HttpPageBufferClient client = clientIterator.next();
-            if (projectedBytesToBeRequested >= neededBytes * concurrentRequestMultiplier - reservedBytesForScheduledClients) {
+            PageBufferClient client = clientIterator.next();
+            if (projectedBytesToBeRequested >= maxBytesToRequest) {
                 break;
             }
             projectedBytesToBeRequested += client.getAverageRequestSizeInBytes();
 
-            client.scheduleRequest();
-
-            // Remove the client from the queuedClient's set.
+            // Move the client to running before scheduling so callbacks see it as running
             clientIterator.remove();
             runningClients.add(client);
 
+            client.scheduleRequest();
             clientCount++;
         }
 
         return clientCount;
     }
 
+    @GuardedBy("this")
+    private int scheduleCompletedClientsAndArmGateLocked()
+    {
+        int clientCount = 0;
+        boolean hasGatedClients = false;
+        Iterator<PageBufferClient> clientIterator = queuedClients.iterator();
+        while (clientIterator.hasNext()) {
+            PageBufferClient client = clientIterator.next();
+            // Completed clients only send DELETE to release upstream buffers and fetch no data.
+            if (client.isCompleted()) {
+                // Move the client to running before scheduling so callbacks see it as running
+                clientIterator.remove();
+                runningClients.add(client);
+                client.scheduleRequest();
+                clientCount++;
+            }
+            else {
+                hasGatedClients = true;
+            }
+        }
+        if (hasGatedClients && !gateListenerRegistered) {
+            gateListenerRegistered = true;
+            FetchGate gate = fetchGate;
+            gate.whenOpen().addListener(() -> onFetchGateOpen(gate), pageBufferClientCallbackExecutor);
+        }
+        return clientCount;
+    }
+
+    private synchronized void onFetchGateOpen(FetchGate gate)
+    {
+        if (fetchGate != gate) {
+            return;
+        }
+        gateListenerRegistered = false;
+        if (closed) {
+            return;
+        }
+        scheduleRequestIfNecessary();
+    }
+
+    /**
+     * An added page may complete only one of the pending futures, so a caller must keep its future
+     * until it is done, instead of asking for another one.
+     */
     public ListenableFuture<Void> isBlocked()
     {
         return buffer.isBlocked();
     }
 
     @VisibleForTesting
-    Set<HttpPageBufferClient> getQueuedClients()
+    Set<PageBufferClient> getQueuedClients()
     {
         return queuedClients;
     }
 
     @VisibleForTesting
-    Set<HttpPageBufferClient> getRunningClients()
+    Set<PageBufferClient> getRunningClients()
     {
         return runningClients;
     }
 
     @VisibleForTesting
-    Map<URI, HttpPageBufferClient> getAllClients()
+    Map<URI, PageBufferClient> getAllClients()
     {
         return allClients;
     }
 
-    private boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+    private boolean addPages(PageBufferClient client, List<Slice> pages)
     {
         // If client is already completed, addPages is a no-op
         if (completedClients.contains(client)) {
@@ -348,7 +506,7 @@ public class DirectExchangeClient
             }
             // Buffer may already be closed at this point. In such situation the buffer is expected to simply ignore this call.
             buffer.addPages(client.getRemoteTaskId(), pages);
-            // updating retained memory might be expensive, therefore it needs to be updated outside of exclusive lock
+            // updating retained memory might be expensive, therefore it needs to be updated outside of the client lock
             updateRetainedMemory();
         }
 
@@ -357,9 +515,11 @@ public class DirectExchangeClient
                 return false;
             }
 
-            successfulRequests++;
-            // AVG_n = AVG_(n-1) * (n-1)/n + VALUE_n / n
-            averageBytesPerRequest = (long) (1.0 * averageBytesPerRequest * (successfulRequests - 1) / successfulRequests + (double) responseSize / successfulRequests);
+            if (client instanceof HttpPageBufferClient) {
+                successfulRequests++;
+                // AVG_n = AVG_(n-1) * (n-1)/n + VALUE_n / n
+                averageBytesPerRequest = (long) (1.0 * averageBytesPerRequest * (successfulRequests - 1) / successfulRequests + (double) responseSize / successfulRequests);
+            }
         }
 
         return true;
@@ -367,20 +527,21 @@ public class DirectExchangeClient
 
     private void updateRetainedMemory()
     {
-        memoryContextReadLock.lock();
+        // The size is read and charged under one lock, so a thread delayed between the two cannot overwrite a newer charge
+        memoryContextLock.lock();
         try {
             if (memoryContext != null) {
                 memoryContext.setBytes(buffer.getRetainedSizeInBytes());
             }
         }
         finally {
-            memoryContextReadLock.unlock();
+            memoryContextLock.unlock();
         }
     }
 
     private void releaseMemoryContext()
     {
-        memoryContextWriteLock.lock();
+        memoryContextLock.lock();
         try {
             if (memoryContext != null) {
                 memoryContext.setBytes(0);
@@ -389,13 +550,15 @@ public class DirectExchangeClient
             }
         }
         finally {
-            memoryContextWriteLock.unlock();
+            memoryContextLock.unlock();
         }
     }
 
-    private synchronized void requestComplete(HttpPageBufferClient client)
+    private synchronized void requestComplete(PageBufferClient client)
     {
-        requestDuration.add(client.getLastRequestDurationMillis());
+        if (client instanceof HttpPageBufferClient httpClient) {
+            requestDuration.add(httpClient.getLastRequestDurationMillis());
+        }
         if (!completedClients.contains(client) && !queuedClients.contains(client)) {
             queuedClients.add(client);
             runningClients.remove(client);
@@ -403,7 +566,7 @@ public class DirectExchangeClient
         scheduleRequestIfNecessary();
     }
 
-    private synchronized void clientFinished(HttpPageBufferClient client)
+    private synchronized void clientFinished(PageBufferClient client)
     {
         requireNonNull(client, "client is null");
         if (completedClients.add(client)) {
@@ -413,11 +576,12 @@ public class DirectExchangeClient
         scheduleRequestIfNecessary();
     }
 
-    private synchronized void clientFailed(HttpPageBufferClient client, Throwable cause)
+    private synchronized void clientFailed(PageBufferClient client, Throwable cause)
     {
         requireNonNull(client, "client is null");
         if (completedClients.add(client)) {
             runningClients.remove(client);
+            queuedClients.remove(client);
             buffer.taskFailed(client.getRemoteTaskId(), cause);
             scheduledExecutor.execute(() -> taskFailureListener.onTaskFailed(client.getRemoteTaskId(), cause));
             closeQuietly(client);
@@ -429,7 +593,7 @@ public class DirectExchangeClient
             implements ClientCallback
     {
         @Override
-        public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+        public boolean addPages(PageBufferClient client, List<Slice> pages)
         {
             requireNonNull(client, "client is null");
             requireNonNull(pages, "pages is null");
@@ -437,20 +601,20 @@ public class DirectExchangeClient
         }
 
         @Override
-        public void requestComplete(HttpPageBufferClient client)
+        public void requestComplete(PageBufferClient client)
         {
             requireNonNull(client, "client is null");
             DirectExchangeClient.this.requestComplete(client);
         }
 
         @Override
-        public void clientFinished(HttpPageBufferClient client)
+        public void clientFinished(PageBufferClient client)
         {
             DirectExchangeClient.this.clientFinished(client);
         }
 
         @Override
-        public void clientFailed(HttpPageBufferClient client, Throwable cause)
+        public void clientFailed(PageBufferClient client, Throwable cause)
         {
             requireNonNull(client, "client is null");
             requireNonNull(cause, "cause is null");
@@ -458,7 +622,7 @@ public class DirectExchangeClient
         }
     }
 
-    private static void closeQuietly(HttpPageBufferClient client)
+    private static void closeQuietly(PageBufferClient client)
     {
         try {
             client.close();

@@ -46,6 +46,7 @@ final class TestEncoderUtil
                 allNull(length),
                 alternatingValidity(length),
                 sparseValidity(length),
+                rareNullValidity(length),
                 randomValidity(length),
         };
     }
@@ -81,6 +82,17 @@ final class TestEncoderUtil
         return validity;
     }
 
+    private static long[] rareNullValidity(int length)
+    {
+        long[] validity = new long[Bitmap.wordsForBits(length)];
+        Bitmap.setBits(validity, 0, 0, length);
+        // Null only at the last position of every second word, so after every test offset the first word is fully valid
+        for (int position = 127; position < length; position += 128) {
+            Bitmap.clear(validity, 0, position);
+        }
+        return validity;
+    }
+
     private static long[] randomValidity(int length)
     {
         long[] validity = new long[Bitmap.wordsForBits(length)];
@@ -98,6 +110,10 @@ final class TestEncoderUtil
     {
         for (int offset : getTestOffsets()) {
             for (int length : getTestLengths()) {
+                if (length == 0) {
+                    // an empty range has no nulls, which is covered below
+                    continue;
+                }
                 long[] valueIsValid = new long[Bitmap.wordsForBits(offset + length)];
                 for (int position = 0; position < offset + length; position++) {
                     if (position % 3 != 0) {
@@ -106,10 +122,11 @@ final class TestEncoderUtil
                 }
 
                 DynamicSliceOutput output = new DynamicSliceOutput(Long.BYTES * Bitmap.wordsForBits(length) + 1);
-                EncoderUtil.encodeValidityAsLongs(output, valueIsValid, offset, length);
+                long[] encoded = EncoderUtil.encodeValidityAsLongs(output, valueIsValid, offset, length);
                 Slice slice = output.slice();
                 long[] decoded = EncoderUtil.decodeValidityAsLongs(slice.getInput(), length);
 
+                assertThat(encoded).isSameAs(valueIsValid);
                 assertThat(decoded).isNotNull();
                 for (int position = 0; position < length; position += Long.SIZE) {
                     int remaining = Math.min(Long.SIZE, length - position);
@@ -121,8 +138,22 @@ final class TestEncoderUtil
         }
 
         DynamicSliceOutput output = new DynamicSliceOutput(1);
-        EncoderUtil.encodeValidityAsLongs(output, null, 0, 10);
+        assertThat(EncoderUtil.encodeValidityAsLongs(output, null, 0, 10)).isNull();
         assertThat(EncoderUtil.decodeValidityAsLongs(output.slice().getInput(), 10)).isNull();
+
+        // a range without nulls is written as only the absent flag, even when the positions next to it are null
+        for (int[] range : new int[][] {{1, 100}, {64, 128}, {64, 0}}) {
+            int offset = range[0];
+            int length = range[1];
+            long[] valueIsValid = Bitmap.allocateWords(offset + length + 1, true);
+            Bitmap.clear(valueIsValid, 0, offset - 1);
+            Bitmap.clear(valueIsValid, 0, offset + length);
+
+            DynamicSliceOutput rangeOutput = new DynamicSliceOutput(1);
+            assertThat(EncoderUtil.encodeValidityAsLongs(rangeOutput, valueIsValid, offset, length)).isNull();
+            assertThat(rangeOutput.size()).isEqualTo(1);
+            assertThat(EncoderUtil.decodeValidityAsLongs(rangeOutput.slice().getInput(), length)).isNull();
+        }
     }
 
     public static void assertBlockEquals(Type type, Block actual, Block expected)

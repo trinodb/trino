@@ -80,6 +80,7 @@ import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.RowType.field;
 import static io.trino.spi.type.SmallintType.SMALLINT;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.Varchars.truncateToLength;
 import static java.lang.Float.floatToRawIntBits;
@@ -233,7 +234,7 @@ public class JsonDeserializer
         public Decoder(Type type)
         {
             this.type = requireNonNull(type, "type is null");
-            this.isScalarType = isScalarType(type);
+            this.isScalarType = !isStructural(type);
         }
 
         public final void decode(JsonParser parser, BlockBuilder builder)
@@ -251,11 +252,6 @@ public class JsonDeserializer
         }
 
         abstract void decodeValue(JsonParser parser, BlockBuilder builder);
-
-        private static boolean isScalarType(Type type)
-        {
-            return !(type instanceof ArrayType || type instanceof MapType || type instanceof RowType);
-        }
     }
 
     private static class BooleanDecoder

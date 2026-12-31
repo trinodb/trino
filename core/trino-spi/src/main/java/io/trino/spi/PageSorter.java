@@ -22,7 +22,19 @@ import java.util.List;
 public interface PageSorter
 {
     /**
-     * @return Iterator of sorted pages.
+     * Creates an empty buffer that sorts rows of the given types. Each page added to the buffer must have one channel per
+     * type.
+     *
+     * @param types the types of the channels of the added pages
+     * @param sortChannels the channels to sort by, as indexes into {@code types}, in order of precedence
+     * @param sortOrders the order of each of the {@code sortChannels}, one to one
      */
+    PageSortBuffer createSortBuffer(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders);
+
+    /**
+     * @return Iterator of sorted pages.
+     * @deprecated Use {@link #createSortBuffer(List, List, List)}, which reports the memory used by the rows and the sort.
+     */
+    @Deprecated
     Iterator<Page> sort(List<Type> types, List<Page> pages, List<Integer> sortChannels, List<SortOrder> sortOrders, int expectedPositions);
 }

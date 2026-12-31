@@ -25,18 +25,19 @@ import io.trino.operator.WorkProcessor.Transformation;
 import io.trino.operator.WorkProcessor.TransformationState;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.plan.AggregationNode;
 
-import java.io.Closeable;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 
 import static com.google.common.base.Verify.verify;
 import static java.util.Objects.requireNonNull;
 
 public class MergingHashAggregationBuilder
-        implements Closeable
+        implements UncheckedCloseable
 {
     private final List<AggregatorFactory> aggregatorFactories;
     private final AggregationNode.Step step;
@@ -50,6 +51,7 @@ public class MergingHashAggregationBuilder
     private final long memoryLimitForMerge;
     private final int overwriteIntermediateChannelOffset;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final AggregationMetrics aggregationMetrics;
 
     public MergingHashAggregationBuilder(
@@ -63,6 +65,7 @@ public class MergingHashAggregationBuilder
             long memoryLimitForMerge,
             int overwriteIntermediateChannelOffset,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             AggregationMetrics aggregationMetrics)
     {
         ImmutableList.Builder<Integer> groupByPartialChannels = ImmutableList.builderWithExpectedSize(groupByTypes.size());
@@ -81,6 +84,7 @@ public class MergingHashAggregationBuilder
         this.memoryLimitForMerge = memoryLimitForMerge;
         this.overwriteIntermediateChannelOffset = overwriteIntermediateChannelOffset;
         this.hashStrategyCompiler = hashStrategyCompiler;
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.aggregationMetrics = requireNonNull(aggregationMetrics, "aggregationMetrics is null");
 
         rebuildHashAggregationBuilder();
@@ -90,13 +94,14 @@ public class MergingHashAggregationBuilder
     {
         return sortedPages.flatTransform(new Transformation<>()
         {
-            private boolean reset = true;
+            private boolean reset;
             private long memorySize;
 
             @Override
             public TransformationState<WorkProcessor<Page>> process(Page inputPage)
             {
                 if (reset) {
+                    hashAggregationBuilder.close();
                     rebuildHashAggregationBuilder();
                     memorySize = 0;
                     reset = false;
@@ -151,8 +156,10 @@ public class MergingHashAggregationBuilder
                 false, // spillable
                 operatorContext,
                 Optional.of(DataSize.succinctBytes(0)),
+                OptionalInt.empty(),
                 Optional.of(overwriteIntermediateChannelOffset),
                 hashStrategyCompiler,
+                fusedAggregationCompiler,
                 // TODO: merging should also yield on memory reservations
                 () -> true,
                 aggregationMetrics);

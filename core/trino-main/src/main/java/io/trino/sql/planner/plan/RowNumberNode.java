@@ -24,7 +24,6 @@ import java.util.List;
 import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.collect.Iterables.concat;
 import static java.util.Objects.requireNonNull;
 
 @Immutable
@@ -43,6 +42,7 @@ public final class RowNumberNode
     private final boolean orderSensitive;
     private final Optional<Integer> maxRowCountPerPartition;
     private final Symbol rowNumberSymbol;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public RowNumberNode(
@@ -67,6 +67,11 @@ public final class RowNumberNode
         this.orderSensitive = orderSensitive;
         this.rowNumberSymbol = rowNumberSymbol;
         this.maxRowCountPerPartition = maxRowCountPerPartition;
+        List<Symbol> sourceOutputSymbols = source.getOutputSymbols();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(sourceOutputSymbols.size() + 1)
+                .addAll(sourceOutputSymbols)
+                .add(rowNumberSymbol)
+                .build();
     }
 
     @Override
@@ -78,7 +83,7 @@ public final class RowNumberNode
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.copyOf(concat(source.getOutputSymbols(), ImmutableList.of(rowNumberSymbol)));
+        return outputSymbols;
     }
 
     @JsonProperty

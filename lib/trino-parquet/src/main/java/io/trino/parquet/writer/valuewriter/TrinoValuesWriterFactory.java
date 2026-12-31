@@ -135,9 +135,18 @@ public class TrinoValuesWriterFactory
 
     private ValuesWriter dictWriterWithFallBack(ColumnDescriptor path, Encoding dictPageEncoding, Encoding dataPageEncoding, ValuesWriter writerToFallBackTo)
     {
-        if (dictionaryDisabledColumns.contains(String.join(".", path.getPath()))) {
+        if (isDictionaryDisabled(path)) {
             return writerToFallBackTo;
         }
         return new DictionaryFallbackValuesWriter(dictionaryWriter(path, dictPageEncoding, dataPageEncoding), writerToFallBackTo);
+    }
+
+    private boolean isDictionaryDisabled(ColumnDescriptor column)
+    {
+        if (dictionaryDisabledColumns.isEmpty()) {
+            return false;
+        }
+        String path = String.join(".", column.getPath());
+        return dictionaryDisabledColumns.stream().anyMatch(disabled -> path.equals(disabled) || path.startsWith(disabled + "."));
     }
 }

@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.hive;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -43,11 +42,13 @@ import io.trino.spi.PageSorter;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 
 import java.io.IOException;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -75,6 +76,9 @@ import static io.trino.plugin.hive.HiveErrorCode.HIVE_PARTITION_SCHEMA_MISMATCH;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_PATH_ALREADY_EXISTS;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_TABLE_READ_ONLY;
 import static io.trino.plugin.hive.HiveErrorCode.HIVE_UNSUPPORTED_FORMAT;
+import static io.trino.plugin.hive.HivePageSourceProvider.BUCKET_CHANNEL;
+import static io.trino.plugin.hive.HivePageSourceProvider.ORIGINAL_TRANSACTION_CHANNEL;
+import static io.trino.plugin.hive.HivePageSourceProvider.ROW_ID_CHANNEL;
 import static io.trino.plugin.hive.HiveSessionProperties.getInsertExistingPartitionsBehavior;
 import static io.trino.plugin.hive.HiveSessionProperties.getTimestampPrecision;
 import static io.trino.plugin.hive.LocationHandle.WriteMode.DIRECT_TO_TARGET_EXISTING_DIRECTORY;
@@ -133,15 +137,14 @@ public class HiveWriterFactory
     private final Table table;
     private final DataSize sortBufferSize;
     private final int maxOpenSortFiles;
-    private final boolean sortedWritingTempStagingPathEnabled;
-    private final String sortedWritingTempStagingPath;
+    private final Optional<SortedWriteStagingDirectory> sortedWriteStagingDirectory;
+    private final DiskSpaceManager diskSpaceManager;
     private final InsertExistingPartitionsBehavior insertExistingPartitionsBehavior;
 
     private final ConnectorSession session;
     private final OptionalInt bucketCount;
     private final List<SortingColumn> sortedBy;
     private final HiveWriterStats hiveWriterStats;
-    private final Optional<Type> rowType;
     private final Optional<HiveType> hiveRowtype;
 
     public HiveWriterFactory(
@@ -168,7 +171,8 @@ public class HiveWriterFactory
             ConnectorSession session,
             HiveWriterStats hiveWriterStats,
             boolean sortedWritingTempStagingPathEnabled,
-            String sortedWritingTempStagingPath)
+            String sortedWritingTempStagingPath,
+            DiskSpaceManager diskSpaceManager)
     {
         this.fileWriterFactories = ImmutableSet.copyOf(requireNonNull(fileWriterFactories, "fileWriterFactories is null"));
         this.fileSystem = fileSystemFactory.create(session);
@@ -190,8 +194,8 @@ public class HiveWriterFactory
         this.pageSorter = requireNonNull(pageSorter, "pageSorter is null");
         this.sortBufferSize = requireNonNull(sortBufferSize, "sortBufferSize is null");
         this.maxOpenSortFiles = maxOpenSortFiles;
-        this.sortedWritingTempStagingPathEnabled = sortedWritingTempStagingPathEnabled;
-        this.sortedWritingTempStagingPath = requireNonNull(sortedWritingTempStagingPath, "sortedWritingTempStagingPath is null");
+        requireNonNull(sortedWritingTempStagingPath, "sortedWritingTempStagingPath is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
         this.insertExistingPartitionsBehavior = getInsertExistingPartitionsBehavior(session);
 
         // divide input columns into partition and data columns
@@ -213,11 +217,9 @@ public class HiveWriterFactory
                     .filter(column -> !column.isPartitionKey())
                     .map(column -> new RowType.Field(Optional.of(column.getName()), column.getType()))
                     .collect(toImmutableList()));
-            this.rowType = Optional.of(mergeRowType);
             this.hiveRowtype = Optional.of(toHiveType(mergeRowType));
         }
         else {
-            this.rowType = Optional.empty();
             this.hiveRowtype = Optional.empty();
         }
         this.partitionColumnNames = partitionColumnNames.build();
@@ -242,6 +244,12 @@ public class HiveWriterFactory
 
         this.sortedBy = ImmutableList.copyOf(requireNonNull(sortedBy, "sortedBy is null"));
         this.session = requireNonNull(session, "session is null");
+        if (!sortedBy.isEmpty() && sortedWritingTempStagingPathEnabled) {
+            this.sortedWriteStagingDirectory = Optional.of(SortedWriteStagingDirectory.create(sortedWritingTempStagingPath, session.getIdentity().getUser(), fileSystem));
+        }
+        else {
+            this.sortedWriteStagingDirectory = Optional.empty();
+        }
         this.hiveWriterStats = requireNonNull(hiveWriterStats, "hiveWriterStats is null");
     }
 
@@ -487,11 +495,14 @@ public class HiveWriterFactory
         }
 
         if (!sortedBy.isEmpty()) {
+            TrinoFileSystem tempFileSystem = fileSystem;
+            Optional<Path> localTempDirectory = Optional.empty();
             Location tempFilePath;
-            if (sortedWritingTempStagingPathEnabled) {
-                String stagingPath = sortedWritingTempStagingPath.replace("${USER}", session.getIdentity().getUser());
-                Location tempPrefix = setSchemeToFileIfAbsent(Location.of(stagingPath));
-                tempFilePath = tempPrefix.appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
+            if (sortedWriteStagingDirectory.isPresent()) {
+                SortedWriteStagingDirectory stagingDirectory = sortedWriteStagingDirectory.get();
+                tempFileSystem = stagingDirectory.fileSystem();
+                localTempDirectory = stagingDirectory.localPath();
+                tempFilePath = stagingDirectory.location().appendPath(".tmp-sort.%s.%s".formatted(path.parentDirectory().fileName(), path.fileName()));
             }
             else {
                 tempFilePath = path.parentDirectory().appendPath(".tmp-sort." + path.fileName());
@@ -518,7 +529,7 @@ public class HiveWriterFactory
             }
 
             hiveFileWriter = new SortingFileWriter(
-                    fileSystem,
+                    tempFileSystem,
                     tempFilePath,
                     hiveFileWriter,
                     sortBufferSize,
@@ -528,7 +539,9 @@ public class HiveWriterFactory
                     sortOrders,
                     pageSorter,
                     typeManager.getTypeOperators(),
-                    ImmutableList.of());
+                    ImmutableList.of(),
+                    localTempDirectory,
+                    diskSpaceManager);
         }
 
         return new HiveWriter(
@@ -550,12 +563,12 @@ public class HiveWriterFactory
     {
         Location parentPath = setSchemeToFileIfAbsent(path.parentDirectory());
         Location tempFilePath = parentPath.appendPath(".tmp-sort." + path.fileName());
-        // The ORC columns are: operation, originalTransaction, bucket, rowId, row
-        // The deleted rows should be sorted by originalTransaction, then by rowId
-        List<Integer> sortFields = ImmutableList.of(1, 3);
-        List<SortOrder> sortOrders = ImmutableList.of(ASC_NULLS_FIRST, ASC_NULLS_FIRST);
+        // The columns are: originalTransaction, bucket, rowId
+        // Hive requires the deleted rows to be sorted by all three, and shows deleted rows again when they are not
+        List<Integer> sortFields = ImmutableList.of(ORIGINAL_TRANSACTION_CHANNEL, BUCKET_CHANNEL, ROW_ID_CHANNEL);
+        List<SortOrder> sortOrders = ImmutableList.of(ASC_NULLS_FIRST, ASC_NULLS_FIRST, ASC_NULLS_FIRST);
         // The types are indexed by sortField in the SortFileWriter stack
-        List<Type> types = ImmutableList.of(INTEGER, BIGINT, INTEGER, BIGINT, BIGINT, rowType.get());
+        List<Type> types = ImmutableList.of(BIGINT, INTEGER, BIGINT);
 
         return new SortingFileWriter(
                 fileSystem,
@@ -568,7 +581,9 @@ public class HiveWriterFactory
                 sortOrders,
                 pageSorter,
                 typeManager.getTypeOperators(),
-                ImmutableList.of());
+                ImmutableList.of(),
+                Optional.empty(),
+                diskSpaceManager);
     }
 
     private void validateSchema(Optional<String> partitionName, Map<String, String> schema)
@@ -691,7 +706,6 @@ public class HiveWriterFactory
                 .orElse("");
     }
 
-    @VisibleForTesting
     static Location setSchemeToFileIfAbsent(Location location)
     {
         if (location.scheme().isPresent()) {

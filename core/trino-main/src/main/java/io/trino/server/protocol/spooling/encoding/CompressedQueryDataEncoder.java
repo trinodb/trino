@@ -13,28 +13,32 @@
  */
 package io.trino.server.protocol.spooling.encoding;
 
+import io.airlift.slice.DynamicSliceOutput;
 import io.trino.client.spooling.DataAttributes;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
 import io.trino.spi.Page;
 
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.util.List;
 
-import static com.google.common.primitives.Ints.saturatedCast;
 import static io.trino.client.spooling.DataAttribute.SEGMENT_SIZE;
 import static io.trino.client.spooling.DataAttribute.UNCOMPRESSED_SIZE;
+import static java.lang.Math.clamp;
+import static java.util.Objects.requireNonNull;
 
 public abstract class CompressedQueryDataEncoder
         implements QueryDataEncoder
 {
+    private static final int MIN_INITIAL_BUFFER_SIZE = 256;
+    private static final int MAX_INITIAL_BUFFER_SIZE = 64 * 1024 * 1024;
+
     protected final QueryDataEncoder delegate;
     private final int compressionThreshold;
 
     protected CompressedQueryDataEncoder(QueryDataEncoder delegate, int compressionThreshold)
     {
-        this.delegate = delegate;
+        this.delegate = requireNonNull(delegate, "delegate is null");
         this.compressionThreshold = compressionThreshold;
     }
 
@@ -42,20 +46,21 @@ public abstract class CompressedQueryDataEncoder
     public DataAttributes encodeTo(OutputStream output, List<Page> pages)
             throws IOException
     {
-        ExposedByteArrayOutputStream buffer = new ExposedByteArrayOutputStream(pagesSize(pages));
+        DynamicSliceOutput buffer = new DynamicSliceOutput(initialBufferSize(pages));
         DataAttributes attributes = delegate.encodeTo(buffer, pages);
         int uncompressedSize = attributes.get(SEGMENT_SIZE, Integer.class);
+        byte[] bytes = buffer.getUnderlyingSlice().byteArray();
 
         // Do not compress data if below threshold
         if (uncompressedSize < compressionThreshold) {
-            buffer.writeTo(output);
+            output.write(bytes, 0, uncompressedSize);
             return attributes;
         }
 
         return attributes
                 .toBuilder()
                 // Compress directly from the backing array (only the first uncompressedSize bytes are read) to avoid copying the whole segment
-                .set(SEGMENT_SIZE, compress(buffer.buffer(), uncompressedSize, output)) // actual size of compressed data
+                .set(SEGMENT_SIZE, compress(bytes, uncompressedSize, output)) // actual size of compressed data
                 .set(UNCOMPRESSED_SIZE, uncompressedSize) // expected by the decoder if the data is compressed
                 .build();
     }
@@ -69,26 +74,12 @@ public abstract class CompressedQueryDataEncoder
     protected abstract int compress(byte[] buffer, int uncompressedSize, OutputStream output)
             throws IOException;
 
-    protected static int pagesSize(List<Page> pages)
+    protected static int initialBufferSize(List<Page> pages)
     {
-        return saturatedCast(pages.stream()
-                .mapToLong(Page::getSizeInBytes)
-                .sum());
-    }
-
-    // Exposes the backing array to avoid the defensive copy made by ByteArrayOutputStream.toByteArray().
-    // Safe because the buffer is consumed on the same thread immediately after encoding completes.
-    private static final class ExposedByteArrayOutputStream
-            extends ByteArrayOutputStream
-    {
-        public ExposedByteArrayOutputStream(int size)
-        {
-            super(size);
+        long totalSize = 0;
+        for (int i = 0; i < pages.size(); i++) {
+            totalSize += pages.get(i).getSizeInBytes();
         }
-
-        public byte[] buffer()
-        {
-            return buf;
-        }
+        return (int) clamp(totalSize, MIN_INITIAL_BUFFER_SIZE, MAX_INITIAL_BUFFER_SIZE);
     }
 }

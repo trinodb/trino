@@ -19,6 +19,7 @@ import io.trino.plugin.blackhole.BlackHolePlugin;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
+import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.RepeatedTest;
@@ -395,7 +396,15 @@ final class TestIcebergLocalConcurrentWrites
                             .build())
                     .forEach(MoreFutures::getDone);
 
-            assertQuery("SELECT * FROM " + tableName, "VALUES (21, 30), (31, 40)");
+            // TRUNCATE removes the rows of every INSERT that commits before it, so only the rows of INSERTs committing after it remain
+            List<List<Object>> rows = computeActual("SELECT a, part FROM " + tableName + " ORDER BY a").getMaterializedRows().stream()
+                    .map(MaterializedRow::getFields)
+                    .toList();
+            assertThat(rows).isIn(
+                    ImmutableList.of(ImmutableList.of(21, 30), ImmutableList.of(31, 40)),
+                    ImmutableList.of(ImmutableList.of(21, 30)),
+                    ImmutableList.of(ImmutableList.of(31, 40)),
+                    ImmutableList.of());
         }
         finally {
             assertUpdate("DROP TABLE " + tableName);

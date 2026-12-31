@@ -18,19 +18,27 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Multimap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.Session;
+import io.trino.metadata.FunctionManager;
+import io.trino.metadata.FunctionPreimages;
 import io.trino.metadata.Metadata;
+import io.trino.spi.block.Block;
+import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.IsNull;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
 import io.trino.spi.function.TypeParameter;
 import io.trino.spi.predicate.Domain;
+import io.trino.spi.predicate.EquatableValueSet;
 import io.trino.spi.predicate.FloatingPointValueSet;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.SortedRangeSet;
+import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.BooleanType;
 import io.trino.spi.type.Type;
+import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
@@ -43,7 +51,9 @@ import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.type.CharVarcharCoercion;
 
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -51,6 +61,8 @@ import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableListMultimap.toImmutableListMultimap;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.spi.type.StandardTypes.BOOLEAN;
 import static io.trino.spi.type.StandardTypes.VARCHAR;
@@ -58,11 +70,16 @@ import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
+import static io.trino.sql.planner.DomainCoercer.applySaturatedCasts;
 import static io.trino.type.TypeUtils.isDirectLongComparisonValidForContinuousValues;
+import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
 public final class DynamicFilters
 {
+    // the most ranges of a collected dynamic filter whose values are counted range by range
+    private static final int MAX_COUNTED_RANGES = 10_000;
+
     private DynamicFilters() {}
 
     public static Expression createDynamicFilterExpression(
@@ -132,6 +149,37 @@ public final class DynamicFilters
                                 descriptor.isNullAllowed())));
     }
 
+    public static TupleDomain<ColumnHandle> translateSummaryToTupleDomain(
+            Session session,
+            Metadata metadata,
+            FunctionManager functionManager,
+            TypeManager typeManager,
+            Collection<Descriptor> descriptors,
+            Domain summary,
+            Map<Symbol, ColumnHandle> columnHandles)
+    {
+        FunctionPreimages preimages = new FunctionPreimages(metadata, functionManager, typeManager);
+        return TupleDomain.withColumnDomains(descriptors.stream()
+                .collect(toImmutableMap(
+                        descriptor -> {
+                            Symbol probeSymbol = Symbol.from(descriptor.getInput());
+                            return requireNonNull(columnHandles.get(probeSymbol), () -> format("Missing probe column for %s", probeSymbol));
+                        },
+                        descriptor -> {
+                            Symbol symbol = Symbol.from(descriptor.getInput());
+                            Type targetType = symbol.type();
+                            Domain updatedSummary = descriptor.applyComparison(summary);
+                            if (!updatedSummary.getType().equals(targetType)) {
+                                if (isFunctionPreimagesEnabled(session)) {
+                                    return preimages.castPreimage(session, updatedSummary, targetType);
+                                }
+                                return applySaturatedCasts(metadata, functionManager, typeManager.getTypeOperators(), session, updatedSummary, targetType);
+                            }
+                            return updatedSummary;
+                        },
+                        Domain::intersect)));
+    }
+
     private static Symbol extractSourceSymbol(DynamicFilters.Descriptor descriptor)
     {
         Expression dynamicFilterExpression = descriptor.getInput();
@@ -177,6 +225,66 @@ public final class DynamicFilters
             return domain;
         }
         return Domain.create(ValueSet.ofRanges(span), domain.isNullAllowed());
+    }
+
+    /**
+     * The number of distinct values of a collected dynamic filter other than null, which an equality that does not match
+     * nulls keeps no rows for, counting NaN as a value, or NaN when unknown. A single value counts one and a range over a
+     * type whose values are consecutive integers counts the integers it spans, while all values, an unbounded range, a
+     * range over any other type and a domain of more than {@value #MAX_COUNTED_RANGES} ranges that are not all single
+     * values are unknown.
+     */
+    public static double distinctValues(Domain domain)
+    {
+        if (domain.isNone() || domain.isOnlyNull()) {
+            return 0;
+        }
+        if (domain.isAll()) {
+            return Double.NaN;
+        }
+        if (domain.getValues().isAll()) {
+            return Double.NaN;
+        }
+        return switch (domain.getValues()) {
+            case SortedRangeSet ranges -> {
+                if (ranges.isDiscreteSet()) {
+                    yield ranges.getRangeCount();
+                }
+                if (ranges.getRangeCount() > MAX_COUNTED_RANGES || !isDirectLongComparisonValidForContinuousValues(domain.getType())) {
+                    yield Double.NaN;
+                }
+                yield rangeValues(domain.getType(), ranges);
+            }
+            case FloatingPointValueSet values when values.isDiscreteSet() -> values.getOrderedValues().getRangeCount() + (values.isNaNAllowed() ? 1 : 0);
+            case EquatableValueSet values when values.inclusive() -> values.getValuesCount();
+            default -> Double.NaN;
+        };
+    }
+
+    /**
+     * The integers the ranges span, or NaN when a range is unbounded. The bounds are read from the sorted ranges, a low
+     * and a high bound for each range, where a null bound is unbounded.
+     */
+    private static double rangeValues(Type type, SortedRangeSet ranges)
+    {
+        Block bounds = ranges.getSortedRanges();
+        boolean[] inclusive = ranges.getInclusive();
+        double count = 0;
+        for (int low = 0; low < 2 * ranges.getRangeCount(); low += 2) {
+            int high = low + 1;
+            if (bounds.isNull(low) || bounds.isNull(high)) {
+                return Double.NaN;
+            }
+            long lowValue = type.getLong(bounds, low);
+            long highValue = type.getLong(bounds, high);
+            long difference = highValue - lowValue;
+            // the difference of the longs is exact unless it overflows, for a range of more than 2^63 integers
+            double width = difference >= 0 ? difference : (double) highValue - (double) lowValue;
+            count += width + 1
+                    - (inclusive[low] ? 0 : 1)
+                    - (inclusive[high] ? 0 : 1);
+        }
+        return count;
     }
 
     public static boolean isDynamicFilter(Expression expression)

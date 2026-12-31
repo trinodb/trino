@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.connector.TestingColumnHandle;
 import io.trino.cost.StatsAndCosts;
@@ -24,20 +25,32 @@ import io.trino.execution.DynamicFilterConfig;
 import io.trino.execution.StageId;
 import io.trino.execution.TaskId;
 import io.trino.operator.RetryPolicy;
+import io.trino.server.DynamicFilterBenefitEstimator.Benefit;
+import io.trino.server.DynamicFilterBenefitEstimator.ConditionalBenefit;
+import io.trino.server.DynamicFilterBenefitEstimator.FilterEstimate;
+import io.trino.server.DynamicFilterBenefitEstimator.GateEstimate;
 import io.trino.server.DynamicFilterService.DynamicFilterDomainStats;
 import io.trino.server.DynamicFilterService.DynamicFiltersStats;
+import io.trino.server.DynamicFilterWaitClassifier.Classification;
+import io.trino.server.DynamicFilterWaitClassifier.PathClass;
+import io.trino.server.DynamicFilterWaitClassifier.ScanPath;
 import io.trino.spi.QueryId;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.split.AdaptiveDynamicFilter;
+import io.trino.split.AdaptiveDynamicFilter.LazyDynamicFilter;
+import io.trino.split.AdaptiveDynamicFilter.Resolution;
+import io.trino.split.DynamicFilterWaitTier;
 import io.trino.sql.DynamicFilters;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.Partitioning;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PartitioningScheme;
+import io.trino.sql.planner.Plan;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.SubPlan;
 import io.trino.sql.planner.Symbol;
@@ -56,6 +69,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -69,12 +83,17 @@ import java.util.stream.LongStream;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK;
+import static io.trino.SystemSessionProperties.DYNAMIC_FILTERING_WAIT_POLICY;
 import static io.trino.SystemSessionProperties.FUNCTION_PREIMAGES_ENABLED;
 import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy.ADAPTIVE;
 import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
 import static io.trino.server.DynamicFilterService.getLazyDynamicFilters;
 import static io.trino.server.DynamicFilterService.getOutboundDynamicFilters;
@@ -94,6 +113,7 @@ import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SOURCE_DISTRIBUTION;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
+import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
 import static io.trino.sql.planner.plan.JoinType.INNER;
@@ -104,10 +124,14 @@ import static io.trino.util.DynamicFiltersTestUtil.getSimplifiedDomainString;
 import static io.trino.util.DynamicFiltersTestUtil.getSimplifiedRangeDomainString;
 import static java.util.stream.Collectors.joining;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestDynamicFilterService
 {
     private static final Session session = TestingSession.testSessionBuilder()
+            .build();
+    private static final Session ADAPTIVE_WAIT_SESSION = Session.builder(session)
+            .setSystemProperty(DYNAMIC_FILTERING_WAIT_POLICY, ADAPTIVE.name())
             .build();
 
     @Test
@@ -192,6 +216,7 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, df1),
                         new DynamicFilters.Descriptor(filterId2, df2),
@@ -284,6 +309,7 @@ public class TestDynamicFilterService
         // make sure dynamic filter on just column A is now completed
         DynamicFilter dynamicFilterColumnA = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, df1),
                         new DynamicFilters.Descriptor(filterId2, df2)),
@@ -360,6 +386,7 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, df1)),
                 ImmutableMap.of(
@@ -406,6 +433,7 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId1, df1)),
                 ImmutableMap.of(symbol1, new TestingColumnHandle("probeColumnA")));
 
@@ -449,6 +477,7 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId1, df1)),
                 ImmutableMap.of(
                         symbol1, new TestingColumnHandle("probeColumnA")));
@@ -512,6 +541,7 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, symbol1.toSymbolReference()),
                         new DynamicFilters.Descriptor(filterId2, symbol2.toSymbolReference())),
@@ -551,6 +581,7 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId1, df1)),
                 ImmutableMap.of(symbol1, new TestingColumnHandle("probeColumnA")));
         assertThat(dynamicFilter.getCurrentPredicate().isAll()).isTrue();
@@ -594,6 +625,7 @@ public class TestDynamicFilterService
         ColumnHandle column = new TestingColumnHandle("probeColumnA");
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId, df1)),
                 ImmutableMap.of(symbol1, column));
         assertThat(dynamicFilter.isBlocked().isDone()).isFalse();
@@ -641,11 +673,13 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter1 = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId1, symbol.toSymbolReference())),
                 ImmutableMap.of(symbol, handle));
 
         DynamicFilter dynamicFilter2 = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(filterId2, symbol.toSymbolReference())),
                 ImmutableMap.of(symbol, handle));
 
@@ -680,6 +714,7 @@ public class TestDynamicFilterService
 
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 queryId,
+                new PlanNodeId("scan"),
                 ImmutableList.of(
                         new DynamicFilters.Descriptor(filterId1, df1),
                         new DynamicFilters.Descriptor(filterId1, df2)),
@@ -1082,13 +1117,267 @@ public class TestDynamicFilterService
                 getSimplifiedDomainString(1L, 6L, 3, INTEGER))));
     }
 
+    @Test
+    public void testDynamicFilterResolvesAfterConsumers()
+    {
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        DynamicFilterId filterId = new DynamicFilterId("df");
+        DynamicFilterId nonLazyFilterId = new DynamicFilterId("non_lazy");
+        QueryId queryId = new QueryId("query");
+        StageId stageId = new StageId(queryId, 0);
+        Symbol symbol = new Symbol(INTEGER, "column");
+        dynamicFilterService.registerQuery(queryId, ADAPTIVE_WAIT_SESSION, ImmutableSet.of(filterId, nonLazyFilterId), ImmutableSet.of(filterId), ImmutableSet.of());
+        dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 0, 1);
+        DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                queryId,
+                new PlanNodeId("scan"),
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, symbol.toSymbolReference())),
+                ImmutableMap.of(symbol, new TestingColumnHandle("probeColumnA")));
+        LazyDynamicFilter lazyDynamicFilter = getOnlyElement(((AdaptiveDynamicFilter) dynamicFilter).lazyDynamicFilters());
+        // a scan whose dynamic filters are all non-lazy has nothing to wait for
+        assertThat(dynamicFilterService.createDynamicFilter(
+                queryId,
+                new PlanNodeId("other_scan"),
+                ImmutableList.of(new DynamicFilters.Descriptor(nonLazyFilterId, symbol.toSymbolReference())),
+                ImmutableMap.of(symbol, new TestingColumnHandle("probeColumnA"))))
+                .isNotInstanceOf(AdaptiveDynamicFilter.class);
+
+        // a consumer, such as a remote task forwarding the domain to workers, receives the domain before table scans stop waiting
+        List<Boolean> resolvedWhenConsumed = new ArrayList<>();
+        dynamicFilterService.registerDynamicFilterConsumer(queryId, 0, ImmutableSet.of(filterId), _ -> resolvedWhenConsumed.add(lazyDynamicFilter.resolved().isDone()));
+        dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 0), ImmutableMap.of(filterId, singleValue(INTEGER, 1L)));
+
+        assertThat(resolvedWhenConsumed).containsExactly(false);
+        assertThat(lazyDynamicFilter.resolved()).isDone();
+        assertThat(getFutureValue(lazyDynamicFilter.resolved())).isEqualTo(Resolution.COLLECTED);
+    }
+
+    @Test
+    public void testUnblockedDynamicFilterResolvesEachScan()
+    {
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        DynamicFilterId filterId = new DynamicFilterId("df");
+        PlanFragment fragment = createPlan(filterId, SOURCE_DISTRIBUTION, REPLICATE);
+        dynamicFilterService.registerQuery(ADAPTIVE_WAIT_SESSION, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
+        QueryId queryId = ADAPTIVE_WAIT_SESSION.getQueryId();
+        LazyDynamicFilter canceled = getOnlyLazyDynamicFilter(dynamicFilterService, queryId, fragment, filterId);
+        LazyDynamicFilter waiting = getOnlyLazyDynamicFilter(dynamicFilterService, queryId, fragment, filterId);
+
+        // a scan whose query ends cancels its wait, which leaves the other scans of the dynamic filter waiting
+        canceled.resolved().cancel(true);
+        assertThat(waiting.resolved()).isNotDone();
+
+        dynamicFilterService.unblockStageDynamicFilters(queryId, 0, fragment);
+        assertThat(getFutureValue(waiting.resolved())).isEqualTo(Resolution.UNBLOCKED);
+        assertThat(dynamicFilterService.getSummary(queryId, filterId)).isEmpty();
+    }
+
+    @Test
+    public void testAbandonStageDynamicFilters()
+    {
+        assertAbandonStageDynamicFilters(ADAPTIVE_WAIT_SESSION, 0, 0, false, true, Optional.of(Resolution.ABANDONED));
+        // the dynamic filters the stage's tasks collected stay collected
+        assertAbandonStageDynamicFilters(ADAPTIVE_WAIT_SESSION, 0, 0, true, true, Optional.of(Resolution.COLLECTED));
+        // a query retry keeps the adaptive wait, and a call for an earlier attempt is ignored
+        Session queryRetries = Session.builder(ADAPTIVE_WAIT_SESSION)
+                .setSystemProperty(RETRY_POLICY, RetryPolicy.QUERY.name())
+                .build();
+        assertAbandonStageDynamicFilters(queryRetries, 1, 1, false, true, Optional.of(Resolution.ABANDONED));
+        assertAbandonStageDynamicFilters(queryRetries, 1, 0, false, true, Optional.empty());
+        // the fixed wait policy keeps waiting for the connector budget
+        assertAbandonStageDynamicFilters(session, 0, 0, false, false, Optional.empty());
+        // with task retries, the adaptive wait policy waits like the fixed one
+        Session taskRetries = Session.builder(ADAPTIVE_WAIT_SESSION)
+                .setSystemProperty(RETRY_POLICY, RetryPolicy.TASK.name())
+                .build();
+        assertAbandonStageDynamicFilters(taskRetries, 0, 0, false, false, Optional.empty());
+
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        PlanFragment fragment = createPlan(new DynamicFilterId("df"), FIXED_HASH_DISTRIBUTION, REPARTITION);
+        dynamicFilterService.registerQuery(ADAPTIVE_WAIT_SESSION, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
+        assertThatThrownBy(() -> dynamicFilterService.abandonStageDynamicFilters(ADAPTIVE_WAIT_SESSION.getQueryId(), 1, fragment.getId()))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("retry attempt 1 has not been registered");
+        // the query was removed or does not use dynamic filters
+        dynamicFilterService.abandonStageDynamicFilters(new QueryId("unknown"), 0, fragment.getId());
+    }
+
+    @Test
+    public void testGatedDecision()
+    {
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        DynamicFilterId itemFilter = new DynamicFilterId("item");
+        DynamicFilterId firstGate = new DynamicFilterId("first_gate");
+        DynamicFilterId secondGate = new DynamicFilterId("second_gate");
+        QueryId queryId = new QueryId("query");
+        StageId stageId = new StageId(queryId, 0);
+        PlanNodeId scan = new PlanNodeId("scan");
+        PlanNodeId join = new PlanNodeId("join");
+        // the item filter of a scan in TPC-DS q23, whose build two gates can reduce, each on a column of 1M customers
+        Benefit benefit = new Benefit(ImmutableList.of(new FilterEstimate(itemFilter, 2e5, ImmutableMap.of(new Symbol(BIGINT, "item"), 2e5), Double.POSITIVE_INFINITY)), 1e8, 1e11);
+        ConditionalBenefit conditionalBenefit = new ConditionalBenefit(
+                scan,
+                join,
+                benefit,
+                1.5e6,
+                1e8,
+                ImmutableMap.of(),
+                ImmutableMap.of(
+                        firstGate, new GateEstimate(new Symbol(BIGINT, "bill_customer"), 1e6),
+                        secondGate, new GateEstimate(new Symbol(BIGINT, "ship_customer"), 1e6)),
+                0.5,
+                0.25);
+        Classification classification = new Classification(ImmutableList.of(
+                new ScanPath(scan, join, ImmutableSet.of(itemFilter), PathClass.BLOCKING, Optional.of(benefit), DynamicFilterWaitTier.CONDITIONAL, Optional.of(conditionalBenefit))));
+        Set<DynamicFilterId> dynamicFilters = ImmutableSet.of(itemFilter, firstGate, secondGate);
+        dynamicFilterService.registerQuery(queryId, ADAPTIVE_WAIT_SESSION, dynamicFilters, dynamicFilters, ImmutableSet.of(), classification);
+        dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 0, 1);
+        LazyDynamicFilter lazyDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, scan, itemFilter);
+        assertThat(lazyDynamicFilter.tier()).isEqualTo(DynamicFilterWaitTier.CONDITIONAL);
+
+        // the decision waits for every gate, and for the domain of the last one to reach its consumers
+        dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 0), ImmutableMap.of(firstGate, singleValue(INTEGER, 1L)));
+        assertThat(lazyDynamicFilter.decided()).isNotDone();
+        List<Boolean> decidedWhenConsumed = new ArrayList<>();
+        LazyDynamicFilter firstAttemptFilter = lazyDynamicFilter;
+        dynamicFilterService.registerDynamicFilterConsumer(queryId, 0, ImmutableSet.of(secondGate), _ -> decidedWhenConsumed.add(firstAttemptFilter.decided().isDone()));
+        dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 0), ImmutableMap.of(secondGate, singleValue(INTEGER, 2L)));
+        assertThat(decidedWhenConsumed).containsExactly(false);
+        assertThat(getFutureValue(lazyDynamicFilter.decided())).isEqualTo(DynamicFilterWaitTier.BENEFICIAL);
+
+        // a retry of the query decides again, and gates that are unblocked or keep every value reduce nothing
+        dynamicFilterService.registerQueryRetry(queryId, 1);
+        dynamicFilterService.stageCannotScheduleMoreTasks(stageId, 1, 1);
+        lazyDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, scan, itemFilter);
+        assertThat(lazyDynamicFilter.decided()).isNotDone();
+        dynamicFilterService.unblockStageDynamicFilters(queryId, 1, createPlan(firstGate, SOURCE_DISTRIBUTION, REPLICATE));
+        dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, 0, 1), ImmutableMap.of(secondGate, Domain.all(INTEGER)));
+        assertThat(getFutureValue(lazyDynamicFilter.decided())).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+    }
+
+    @Test
+    public void testGatedDecisionFromPlan()
+    {
+        // TPC-DS q23, where the customer filter gates the build of the item join
+        Plan plan = TestDynamicFilterWaitClassifier.storeSalesPlan();
+        PlanNodeId storeSales = searchFrom(plan.getRoot())
+                .where(node -> node instanceof TableScanNode && node.getOutputSymbols().contains(new Symbol(BIGINT, "store_item")))
+                .findOnlyElement()
+                .getId();
+        DynamicFilterId itemFilter = new DynamicFilterId("item");
+        PlanFragment fragment = new PlanFragment(
+                new PlanFragmentId("fragment"),
+                plan.getRoot(),
+                ImmutableSet.of(),
+                FIXED_HASH_DISTRIBUTION,
+                OptionalInt.empty(),
+                ImmutableList.of(),
+                new PartitioningScheme(Partitioning.create(SINGLE_DISTRIBUTION, ImmutableList.of()), ImmutableList.of()),
+                OptionalInt.empty(),
+                plan.getStatsAndCosts(),
+                ImmutableList.of(),
+                ImmutableMap.of());
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        dynamicFilterService.registerQuery(ADAPTIVE_WAIT_SESSION, plan.getRoot(), plan.getStatsAndCosts(), new SubPlan(fragment, ImmutableList.of()));
+        QueryId queryId = ADAPTIVE_WAIT_SESSION.getQueryId();
+        LazyDynamicFilter lazyDynamicFilter = lazyDynamicFilter(dynamicFilterService, queryId, storeSales, itemFilter);
+        assertThat(lazyDynamicFilter.tier()).isEqualTo(DynamicFilterWaitTier.CONDITIONAL);
+        assertThat(lazyDynamicFilter.decided()).isNotDone();
+
+        // a gate abandoned by a stage that ended without tasks reduces nothing
+        dynamicFilterService.abandonStageDynamicFilters(queryId, 0, fragment.getId());
+        assertThat(getFutureValue(lazyDynamicFilter.decided())).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+
+        // a probe below the floor for gated paths waits like any blocking path
+        Session highFloor = Session.builder(ADAPTIVE_WAIT_SESSION)
+                .setSystemProperty(DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK, "1TB")
+                .build();
+        dynamicFilterService = createDynamicFilterService();
+        dynamicFilterService.registerQuery(highFloor, plan.getRoot(), plan.getStatsAndCosts(), new SubPlan(fragment, ImmutableList.of()));
+        assertThat(lazyDynamicFilter(dynamicFilterService, queryId, storeSales, itemFilter).tier()).isEqualTo(DynamicFilterWaitTier.CONNECTOR_BUDGET);
+    }
+
+    private static LazyDynamicFilter lazyDynamicFilter(DynamicFilterService dynamicFilterService, QueryId queryId, PlanNodeId scan, DynamicFilterId filterId)
+    {
+        Symbol symbol = new Symbol(INTEGER, "column");
+        DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                queryId,
+                scan,
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, symbol.toSymbolReference())),
+                ImmutableMap.of(symbol, new TestingColumnHandle("column")));
+        return getOnlyElement(((AdaptiveDynamicFilter) dynamicFilter).lazyDynamicFilters());
+    }
+
+    private static void assertAbandonStageDynamicFilters(Session querySession, int queryAttempt, int abandonedAttempt, boolean collectedFirst, boolean adaptive, Optional<Resolution> resolution)
+    {
+        DynamicFilterService dynamicFilterService = createDynamicFilterService();
+        DynamicFilterId filterId = new DynamicFilterId("df");
+        PlanFragment fragment = createPlan(filterId, FIXED_HASH_DISTRIBUTION, REPARTITION);
+        dynamicFilterService.registerQuery(querySession, fragment.getRoot(), StatsAndCosts.empty(), new SubPlan(fragment, ImmutableList.of()));
+        QueryId queryId = querySession.getQueryId();
+        for (int attempt = 1; attempt <= queryAttempt; attempt++) {
+            dynamicFilterService.registerQueryRetry(queryId, attempt);
+        }
+        Symbol symbol = new Symbol(VARCHAR, "column");
+        DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                queryId,
+                getOnlyElement(fragment.getPartitionedSources()),
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, symbol.toSymbolReference())),
+                ImmutableMap.of(symbol, new TestingColumnHandle("column")));
+        assertThat(dynamicFilter instanceof AdaptiveDynamicFilter).isEqualTo(adaptive);
+
+        Domain domain = singleValue(VARCHAR, utf8Slice("value"));
+        Optional<Duration> collectionDuration = Optional.empty();
+        if (collectedFirst) {
+            StageId stageId = new StageId(queryId, 0);
+            dynamicFilterService.stageCannotScheduleMoreTasks(stageId, queryAttempt, 3);
+            for (int partitionId = 0; partitionId < 3; partitionId++) {
+                dynamicFilterService.addTaskDynamicFilters(new TaskId(stageId, partitionId, queryAttempt), ImmutableMap.of(filterId, domain));
+            }
+            collectionDuration = getOnlyElement(dynamicFilterService.getDynamicFilteringStats(queryId).getDynamicFilterDomainStats()).getCollectionDuration();
+            assertThat(collectionDuration).isPresent();
+        }
+
+        dynamicFilterService.abandonStageDynamicFilters(queryId, abandonedAttempt, fragment.getId());
+
+        if (resolution.isEmpty()) {
+            assertThat(dynamicFilterService.getSummary(queryId, filterId)).isEmpty();
+            assertThat(dynamicFilter.isAwaitable()).isTrue();
+            if (dynamicFilter instanceof AdaptiveDynamicFilter adaptiveDynamicFilter) {
+                assertThat(getOnlyElement(adaptiveDynamicFilter.lazyDynamicFilters()).resolved()).isNotDone();
+            }
+            return;
+        }
+        LazyDynamicFilter lazyDynamicFilter = getOnlyElement(((AdaptiveDynamicFilter) dynamicFilter).lazyDynamicFilters());
+        assertThat(getFutureValue(lazyDynamicFilter.resolved())).isEqualTo(resolution.orElseThrow());
+        if (resolution.orElseThrow() == Resolution.COLLECTED) {
+            assertThat(dynamicFilterService.getSummary(queryId, filterId)).contains(domain);
+            assertThat(getOnlyElement(dynamicFilterService.getDynamicFilteringStats(queryId).getDynamicFilterDomainStats()).getCollectionDuration()).isEqualTo(collectionDuration);
+            return;
+        }
+        assertThat(dynamicFilterService.getSummary(queryId, filterId)).contains(Domain.all(VARCHAR));
+        // the scan sits directly on the probe side of the join producing the filter
+        assertThat(lazyDynamicFilter.tier()).isEqualTo(DynamicFilterWaitTier.STREAMING);
+    }
+
+    private static LazyDynamicFilter getOnlyLazyDynamicFilter(DynamicFilterService dynamicFilterService, QueryId queryId, PlanFragment fragment, DynamicFilterId filterId)
+    {
+        Symbol symbol = new Symbol(VARCHAR, "column");
+        DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
+                queryId,
+                getOnlyElement(fragment.getPartitionedSources()),
+                ImmutableList.of(new DynamicFilters.Descriptor(filterId, symbol.toSymbolReference())),
+                ImmutableMap.of(symbol, new TestingColumnHandle("column")));
+        return getOnlyElement(((AdaptiveDynamicFilter) dynamicFilter).lazyDynamicFilters());
+    }
+
     private static boolean isStageSchedulingNeededToCollectDynamicFilters(PlanFragment stage, PlanFragment... otherStages)
     {
         DynamicFilterService dynamicFilterService = createDynamicFilterService();
         List<SubPlan> children = Stream.of(otherStages)
                 .map(otherStage -> new SubPlan(otherStage, ImmutableList.of()))
                 .collect(toImmutableList());
-        dynamicFilterService.registerQuery(session, stage.getRoot(), new SubPlan(stage, children));
+        dynamicFilterService.registerQuery(session, stage.getRoot(), StatsAndCosts.empty(), new SubPlan(stage, children));
         return dynamicFilterService.isStageSchedulingNeededToCollectDynamicFilters(session.getQueryId(), stage);
     }
 
@@ -1132,7 +1421,7 @@ public class TestDynamicFilterService
 
         RemoteSourceNode remote = new RemoteSourceNode(new PlanNodeId("remote_id"), new PlanFragmentId("plan_fragment_id"), ImmutableList.of(buildSymbol), Optional.empty(), exchangeType, RetryPolicy.NONE);
         return new PlanFragment(
-                new PlanFragmentId("plan_id"),
+                new PlanFragmentId("plan_" + consumedDynamicFilterId + "_" + producedDynamicFilterId),
                 new JoinNode(
                         new PlanNodeId("join_id"),
                         INNER,

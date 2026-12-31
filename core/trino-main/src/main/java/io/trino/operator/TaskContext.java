@@ -30,6 +30,7 @@ import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStateMachine;
+import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.memory.QueryContext;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -39,8 +40,13 @@ import io.trino.spi.predicate.Domain;
 import io.trino.sql.planner.LocalDynamicFiltersCollector;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.PlanNodeId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintContributionBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintUpdateBatch;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintWiringReport;
+import jakarta.annotation.Nullable;
 
 import java.time.Instant;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -50,6 +56,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -58,6 +65,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.Iterables.transform;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
+import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static java.lang.Math.max;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
@@ -109,14 +117,21 @@ public class TaskContext
     private long lastTaskStatCallNanos;
 
     private final MemoryTrackingContext taskMemoryContext;
+    @Nullable
+    private volatile V2TaskMemory v2TaskMemory;
     private final DynamicFiltersCollector dynamicFiltersCollector;
     private final Runnable notifyStatusChanged;
     private final Set<PlanNodeId> abandonedRemoteSources = ConcurrentHashMap.newKeySet();
+    private volatile boolean noMorePartitionedSplits;
+    private final AtomicBoolean outputBufferFull = new AtomicBoolean();
 
     // The collector is shared for dynamic filters collected from coordinator
     // as well as from local build-side of replicated joins. It is also shared
     // with multiple table scans (e.g. co-located joins).
     private final LocalDynamicFiltersCollector localDynamicFiltersCollector;
+    private final Object runtimeConstraintManagerLock = new Object();
+    // created when the task first exchanges a runtime constraint, so a task without one holds no manager
+    private volatile TaskRuntimeConstraintManager runtimeConstraintManager;
 
     public static TaskContext createTaskContext(
             QueryContext queryContext,
@@ -236,6 +251,7 @@ public class TaskContext
             terminatingStartTime.compareAndSet(null, Instant.now());
         }
         else if (newState.isDone()) {
+            getRuntimeConstraintManagerIfCreated().ifPresent(TaskRuntimeConstraintManager::taskFinished);
             Instant now = Instant.now();
             long majorGcCount = gcMonitor.getMajorGcCount();
             long majorGcTime = gcMonitor.getMajorGcTime().roundTo(NANOSECONDS);
@@ -254,6 +270,10 @@ public class TaskContext
             endNanos.compareAndSet(0, nanoTimeNow);
             endFullGcCount.compareAndSet(-1, majorGcCount);
             endFullGcTimeNanos.compareAndSet(-1, majorGcTime);
+
+            for (PipelineContext pipelineContext : pipelineContexts) {
+                pipelineContext.freezePipelineOperatorSuppliers();
+            }
         }
     }
 
@@ -274,17 +294,38 @@ public class TaskContext
 
     public DataSize getMemoryReservation()
     {
-        return DataSize.ofBytes(taskMemoryContext.getUserMemory());
+        return DataSize.ofBytes(getUserMemoryBytes());
     }
 
     public DataSize getPeakMemoryReservation()
     {
-        long userMemory = taskMemoryContext.getUserMemory();
+        long userMemory = getUserMemoryBytes();
+        V2TaskMemory v2Memory = v2TaskMemory;
+        if (v2Memory != null) {
+            userMemory = max(userMemory, v2Memory.peakReservedBytes());
+        }
         long currentPeakUserMemoryReservation = this.currentPeakUserMemoryReservation.get();
         if (userMemory > currentPeakUserMemoryReservation) {
             currentPeakUserMemoryReservation = this.currentPeakUserMemoryReservation.accumulateAndGet(userMemory, Math::max);
         }
         return DataSize.ofBytes(currentPeakUserMemoryReservation);
+    }
+
+    private long getUserMemoryBytes()
+    {
+        V2TaskMemory v2Memory = v2TaskMemory;
+        return (v2Memory != null ? v2Memory.reservedBytes() : 0) + taskMemoryContext.getUserMemory();
+    }
+
+    public void attachV2TaskMemory(V2TaskMemory v2TaskMemory)
+    {
+        this.v2TaskMemory = requireNonNull(v2TaskMemory, "v2TaskMemory is null");
+    }
+
+    @Nullable
+    public V2TaskMemory getV2TaskMemory()
+    {
+        return v2TaskMemory;
     }
 
     public DataSize getRevocableMemoryReservation()
@@ -311,7 +352,8 @@ public class TaskContext
 
     public AggregatedMemoryContext aggregateUserMemoryContext()
     {
-        return taskMemoryContext.aggregateUserMemoryContext();
+        V2TaskMemory v2Memory = v2TaskMemory;
+        return v2Memory != null ? v2Memory.sharedAggregatedAdapter() : taskMemoryContext.aggregateUserMemoryContext();
     }
 
     public AggregatedMemoryContext newAggregateMemoryContext()
@@ -437,6 +479,10 @@ public class TaskContext
 
     public void updateDomains(Map<DynamicFilterId, Domain> dynamicFilterDomains)
     {
+        // A terminating task may have read only part of its input, and with task retries the coordinator keeps the first domain it gets
+        if (isTerminatingOrDone()) {
+            return;
+        }
         dynamicFiltersCollector.updateDomains(dynamicFilterDomains);
     }
 
@@ -447,6 +493,38 @@ public class TaskContext
     public void remoteSourceAbandoned(PlanNodeId remoteSourceId)
     {
         if (abandonedRemoteSources.add(requireNonNull(remoteSourceId, "remoteSourceId is null"))) {
+            notifyStatusChanged.run();
+        }
+    }
+
+    /**
+     * Records that every partitioned source of the task has received all its splits,
+     * so the coordinator has no more splits to send when a split queue drains.
+     */
+    public void noMorePartitionedSplits()
+    {
+        noMorePartitionedSplits = true;
+    }
+
+    /**
+     * Reports that a partitioned pipeline started its last queued split, so that the coordinator
+     * learns the task has room for more splits without waiting for its next status poll.
+     */
+    public void partitionedSplitQueueDrained()
+    {
+        if (!noMorePartitionedSplits) {
+            notifyStatusChanged.run();
+        }
+    }
+
+    /**
+     * Records that the task waits for room in its full output buffer for the first time, so that a coordinator
+     * that starts the readers of a stage only once its output buffer fills learns of it from the task status.
+     * Only the first fill matters, since the readers stay started.
+     */
+    public void outputBufferFull()
+    {
+        if (outputBufferFull.compareAndSet(false, true)) {
             notifyStatusChanged.run();
         }
     }
@@ -471,6 +549,85 @@ public class TaskContext
         return dynamicFiltersCollector.getCurrentDynamicFilterDomains();
     }
 
+    /// Returns the task's runtime constraint manager, creating it on first use.
+    public TaskRuntimeConstraintManager getRuntimeConstraintManager()
+    {
+        TaskRuntimeConstraintManager manager = runtimeConstraintManager;
+        if (manager != null) {
+            return manager;
+        }
+        synchronized (runtimeConstraintManagerLock) {
+            if (runtimeConstraintManager == null) {
+                runtimeConstraintManager = new TaskRuntimeConstraintManager(
+                        taskStateMachine.getTaskId(),
+                        getRuntimeConstraintGeneration(),
+                        taskMemoryContext.aggregateUserMemoryContext().newLocalMemoryContext(TaskRuntimeConstraintManager.class.getSimpleName()),
+                        notifyStatusChanged);
+                // the state listener may have run before the manager existed
+                if (taskStateMachine.getState().isDone()) {
+                    runtimeConstraintManager.taskFinished();
+                }
+            }
+            return runtimeConstraintManager;
+        }
+    }
+
+    public Optional<TaskRuntimeConstraintManager> getRuntimeConstraintManagerIfCreated()
+    {
+        return Optional.ofNullable(runtimeConstraintManager);
+    }
+
+    public long getRuntimeConstraintContributionsSequence()
+    {
+        return getRuntimeConstraintManagerIfCreated().map(TaskRuntimeConstraintManager::getContributionSequence).orElse(0L);
+    }
+
+    public long getRuntimeConstraintUpdateAcknowledgement()
+    {
+        return getRuntimeConstraintManagerIfCreated().map(TaskRuntimeConstraintManager::getUpdateAcknowledgement).orElse(0L);
+    }
+
+    public RuntimeConstraintContributionBatch acknowledgeAndGetRuntimeConstraintContributions(long acknowledgedSequence)
+    {
+        return getRuntimeConstraintManagerIfCreated()
+                .map(manager -> manager.acknowledgeContributionsAndGetBatch(acknowledgedSequence))
+                .orElseGet(() -> RuntimeConstraintContributionBatch.empty(getRuntimeConstraintGeneration()));
+    }
+
+    public void acknowledgeRuntimeConstraintContributions(long acknowledgedSequence)
+    {
+        // contribution sequences start at 1, so the acknowledgement of a task update that fetched nothing releases nothing
+        if (acknowledgedSequence == 0) {
+            return;
+        }
+        getRuntimeConstraintManagerIfCreated().ifPresent(manager -> manager.acknowledgeContributions(acknowledgedSequence));
+    }
+
+    public void addRuntimeConstraintWiringRequests(List<RuntimeConstraintRequest> requests)
+    {
+        if (!requests.isEmpty()) {
+            getRuntimeConstraintManager().addWiringRequests(requests);
+        }
+    }
+
+    public RuntimeConstraintWiringReport getRuntimeConstraintWiringReport()
+    {
+        return getRuntimeConstraintManagerIfCreated()
+                .map(TaskRuntimeConstraintManager::getWiringReport)
+                .orElse(RuntimeConstraintWiringReport.EMPTY);
+    }
+
+    public void addRuntimeConstraintUpdates(RuntimeConstraintUpdateBatch updates, RuntimeConstraintPayloadLoader payloadLoader)
+    {
+        getRuntimeConstraintManager().applyUpdates(updates, payloadLoader);
+    }
+
+    private long getRuntimeConstraintGeneration()
+    {
+        // a retried query starts its tasks over in a new attempt, whose constraints must not mix with the previous attempt's
+        return getRetryPolicy(session) == RetryPolicy.QUERY ? taskStateMachine.getTaskId().attemptId() : 0;
+    }
+
     public TaskStats getTaskStats()
     {
         // check for end state to avoid callback ordering problems
@@ -478,98 +635,78 @@ public class TaskContext
 
         List<PipelineStats> pipelineStats = ImmutableList.copyOf(transform(pipelineContexts, PipelineContext::getPipelineStats));
 
-        long lastExecutionEndTime = 0;
-
-        int totalDrivers = 0;
-        int queuedDrivers = 0;
-        int queuedPartitionedDrivers = 0;
-        long queuedPartitionedSplitsWeight = 0;
-        int runningDrivers = 0;
-        int runningPartitionedDrivers = 0;
-        long runningPartitionedSplitsWeight = 0;
-        int blockedDrivers = 0;
-        int completedDrivers = 0;
-
-        long spilledDataSize = 0;
-
-        long totalScheduledTime = 0;
-        long totalCpuTime = 0;
-        long totalBlockedTime = 0;
-
-        long physicalInputDataSize = 0;
-        long physicalInputPositions = 0;
-        long physicalInputReadTime = 0;
-
-        long internalNetworkInputDataSize = 0;
-        long internalNetworkInputPositions = 0;
-
-        long processedInputDataSize = 0;
-        long processedInputPositions = 0;
-
-        long inputBlockedTime = 0;
-
-        long outputDataSize = 0;
-        long outputPositions = 0;
-
-        long outputBlockedTime = 0;
-
-        long physicalWrittenDataSize = 0;
-
-        boolean hasRunningPipelines = false;
-        boolean runningPipelinesFullyBlocked = true;
-        ImmutableSet.Builder<BlockedReason> blockedReasons = ImmutableSet.builder();
+        TaskStatsAccumulator accumulator = new TaskStatsAccumulator();
 
         for (PipelineStats pipeline : pipelineStats) {
             if (pipeline.getLastEndTime() != null) {
-                lastExecutionEndTime = max(pipeline.getLastEndTime().toEpochMilli(), lastExecutionEndTime);
+                accumulator.lastExecutionEndTime = max(pipeline.getLastEndTime().toEpochMilli(), accumulator.lastExecutionEndTime);
             }
             if (pipeline.getRunningDrivers() > 0 || pipeline.getRunningPartitionedDrivers() > 0 || pipeline.getBlockedDrivers() > 0) {
                 // pipeline is running
-                hasRunningPipelines = true;
-                runningPipelinesFullyBlocked &= pipeline.isFullyBlocked();
-                blockedReasons.addAll(pipeline.getBlockedReasons());
+                accumulator.hasRunningPipelines = true;
+                accumulator.runningPipelinesFullyBlocked &= pipeline.isFullyBlocked();
+                accumulator.addBlockedReasons(pipeline.getBlockedReasons());
             }
 
-            totalDrivers += pipeline.getTotalDrivers();
-            queuedDrivers += pipeline.getQueuedDrivers();
-            queuedPartitionedDrivers += pipeline.getQueuedPartitionedDrivers();
-            queuedPartitionedSplitsWeight += pipeline.getQueuedPartitionedSplitsWeight();
-            runningDrivers += pipeline.getRunningDrivers();
-            runningPartitionedDrivers += pipeline.getRunningPartitionedDrivers();
-            runningPartitionedSplitsWeight += pipeline.getRunningPartitionedSplitsWeight();
-            blockedDrivers += pipeline.getBlockedDrivers();
-            completedDrivers += pipeline.getCompletedDrivers();
+            accumulator.totalDrivers += pipeline.getTotalDrivers();
+            accumulator.queuedDrivers += pipeline.getQueuedDrivers();
+            accumulator.queuedPartitionedDrivers += pipeline.getQueuedPartitionedDrivers();
+            accumulator.queuedPartitionedSplitsWeight += pipeline.getQueuedPartitionedSplitsWeight();
+            accumulator.runningDrivers += pipeline.getRunningDrivers();
+            accumulator.runningPartitionedDrivers += pipeline.getRunningPartitionedDrivers();
+            accumulator.runningPartitionedSplitsWeight += pipeline.getRunningPartitionedSplitsWeight();
+            accumulator.blockedDrivers += pipeline.getBlockedDrivers();
+            accumulator.completedDrivers += pipeline.getCompletedDrivers();
 
-            spilledDataSize += pipeline.getSpilledDataSize().toBytes();
+            accumulator.spilledDataSize += pipeline.getSpilledDataSize().toBytes();
 
-            totalScheduledTime += pipeline.getTotalScheduledTime().roundTo(NANOSECONDS);
-            totalCpuTime += pipeline.getTotalCpuTime().roundTo(NANOSECONDS);
-            totalBlockedTime += pipeline.getTotalBlockedTime().roundTo(NANOSECONDS);
+            accumulator.totalScheduledTime += pipeline.getTotalScheduledTime().roundTo(NANOSECONDS);
+            accumulator.totalCpuTime += pipeline.getTotalCpuTime().roundTo(NANOSECONDS);
+            accumulator.totalBlockedTime += pipeline.getTotalBlockedTime().roundTo(NANOSECONDS);
 
             if (pipeline.isInputPipeline()) {
-                physicalInputDataSize += pipeline.getPhysicalInputDataSize().toBytes();
-                physicalInputPositions += pipeline.getPhysicalInputPositions();
-                physicalInputReadTime += pipeline.getPhysicalInputReadTime().roundTo(NANOSECONDS);
+                accumulator.physicalInputDataSize += pipeline.getPhysicalInputDataSize().toBytes();
+                accumulator.physicalInputPositions += pipeline.getPhysicalInputPositions();
+                accumulator.physicalInputReadTime += pipeline.getPhysicalInputReadTime().roundTo(NANOSECONDS);
 
-                internalNetworkInputDataSize += pipeline.getInternalNetworkInputDataSize().toBytes();
-                internalNetworkInputPositions += pipeline.getInternalNetworkInputPositions();
+                accumulator.internalNetworkInputDataSize += pipeline.getInternalNetworkInputDataSize().toBytes();
+                accumulator.internalNetworkInputPositions += pipeline.getInternalNetworkInputPositions();
 
-                processedInputDataSize += pipeline.getProcessedInputDataSize().toBytes();
-                processedInputPositions += pipeline.getProcessedInputPositions();
+                accumulator.processedInputDataSize += pipeline.getProcessedInputDataSize().toBytes();
+                accumulator.processedInputPositions += pipeline.getProcessedInputPositions();
 
-                inputBlockedTime += pipeline.getInputBlockedTime().roundTo(NANOSECONDS);
+                accumulator.inputBlockedTime += pipeline.getInputBlockedTime().roundTo(NANOSECONDS);
             }
 
             if (pipeline.isOutputPipeline()) {
-                outputDataSize += pipeline.getOutputDataSize().toBytes();
-                outputPositions += pipeline.getOutputPositions();
+                accumulator.outputDataSize += pipeline.getOutputDataSize().toBytes();
+                accumulator.outputPositions += pipeline.getOutputPositions();
 
-                outputBlockedTime += pipeline.getOutputBlockedTime().roundTo(NANOSECONDS);
+                accumulator.outputBlockedTime += pipeline.getOutputBlockedTime().roundTo(NANOSECONDS);
             }
 
-            physicalWrittenDataSize += pipeline.getPhysicalWrittenDataSize().toBytes();
+            accumulator.physicalWrittenDataSize += pipeline.getPhysicalWrittenDataSize().toBytes();
+        }
+        accumulator.writerInputDataSize = getWriterInputDataSize();
+
+        return createTaskStats(accumulator, pipelineStats);
+    }
+
+    public TaskStats getSummarizedTaskStats()
+    {
+        // check for end state to avoid callback ordering problems
+        updateStatsIfDone(taskStateMachine.getState());
+
+        TaskStatsAccumulator accumulator = new TaskStatsAccumulator();
+        for (PipelineContext pipelineContext : pipelineContexts) {
+            pipelineContext.accumulateSummarizedStats(accumulator);
         }
 
+        return createTaskStats(accumulator, ImmutableList.of());
+    }
+
+    private TaskStats createTaskStats(TaskStatsAccumulator accumulator, List<PipelineStats> pipelineStats)
+    {
         long startNanos = this.startNanos.get();
         if (startNanos == 0) {
             startNanos = System.nanoTime();
@@ -588,7 +725,7 @@ public class TaskContext
         int fullGcCount = getFullGcCount();
         Duration fullGcTime = getFullGcTime();
 
-        long userMemory = taskMemoryContext.getUserMemory();
+        long userMemory = getUserMemoryBytes();
 
         synchronized (cumulativeMemoryLock) {
             long currentTimeNanos = System.nanoTime();
@@ -603,53 +740,126 @@ public class TaskContext
             lastUserMemoryReservation = userMemory;
         }
 
-        boolean fullyBlocked = hasRunningPipelines && runningPipelinesFullyBlocked;
+        boolean fullyBlocked = accumulator.hasRunningPipelines && accumulator.runningPipelinesFullyBlocked;
 
         return new TaskStats(
                 taskStateMachine.getCreatedTime(),
                 executionStartTime.get(),
                 lastExecutionStartTime.get(),
                 terminatingStartTime.get(),
-                lastExecutionEndTime == 0 ? null : Instant.ofEpochMilli(lastExecutionEndTime),
+                accumulator.lastExecutionEndTime == 0 ? null : Instant.ofEpochMilli(accumulator.lastExecutionEndTime),
                 taskStateMachine.getEndTime(),
                 elapsedTime.convertToMostSuccinctTimeUnit(),
                 queuedTime.convertToMostSuccinctTimeUnit(),
-                totalDrivers,
-                queuedDrivers,
-                queuedPartitionedDrivers,
-                queuedPartitionedSplitsWeight,
-                runningDrivers,
-                runningPartitionedDrivers,
-                runningPartitionedSplitsWeight,
-                blockedDrivers,
-                completedDrivers,
+                accumulator.totalDrivers,
+                accumulator.queuedDrivers,
+                accumulator.queuedPartitionedDrivers,
+                accumulator.queuedPartitionedSplitsWeight,
+                accumulator.runningDrivers,
+                accumulator.runningPartitionedDrivers,
+                accumulator.runningPartitionedSplitsWeight,
+                accumulator.blockedDrivers,
+                accumulator.completedDrivers,
                 cumulativeUserMemory.get(),
                 succinctBytes(userMemory),
                 getPeakMemoryReservation().succinct(),
                 succinctBytes(taskMemoryContext.getRevocableMemory()),
-                succinctBytes(spilledDataSize),
-                new Duration(totalScheduledTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                new Duration(totalCpuTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                new Duration(totalBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                fullyBlocked && (runningDrivers > 0 || runningPartitionedDrivers > 0),
-                blockedReasons.build(),
-                succinctBytes(physicalInputDataSize),
-                physicalInputPositions,
-                new Duration(physicalInputReadTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                succinctBytes(internalNetworkInputDataSize),
-                internalNetworkInputPositions,
-                succinctBytes(processedInputDataSize),
-                processedInputPositions,
-                new Duration(inputBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                succinctBytes(outputDataSize),
-                outputPositions,
-                new Duration(outputBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
-                succinctBytes(getWriterInputDataSize()),
-                succinctBytes(physicalWrittenDataSize),
+                succinctBytes(accumulator.spilledDataSize),
+                new Duration(accumulator.totalScheduledTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(accumulator.totalCpuTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                new Duration(accumulator.totalBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                fullyBlocked && (accumulator.runningDrivers > 0 || accumulator.runningPartitionedDrivers > 0),
+                accumulator.buildBlockedReasons(),
+                succinctBytes(accumulator.physicalInputDataSize),
+                accumulator.physicalInputPositions,
+                new Duration(accumulator.physicalInputReadTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                succinctBytes(accumulator.internalNetworkInputDataSize),
+                accumulator.internalNetworkInputPositions,
+                succinctBytes(accumulator.processedInputDataSize),
+                accumulator.processedInputPositions,
+                new Duration(accumulator.inputBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                succinctBytes(accumulator.outputDataSize),
+                accumulator.outputPositions,
+                new Duration(accumulator.outputBlockedTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),
+                succinctBytes(accumulator.writerInputDataSize),
+                succinctBytes(accumulator.physicalWrittenDataSize),
                 getMaxWriterCount(),
                 fullGcCount,
                 fullGcTime,
                 pipelineStats);
+    }
+
+    static final class TaskStatsAccumulator
+    {
+        long lastExecutionEndTime;
+
+        int totalDrivers;
+        int queuedDrivers;
+        int queuedPartitionedDrivers;
+        long queuedPartitionedSplitsWeight;
+        int runningDrivers;
+        int runningPartitionedDrivers;
+        long runningPartitionedSplitsWeight;
+        int blockedDrivers;
+        int completedDrivers;
+
+        long spilledDataSize;
+
+        long totalScheduledTime;
+        long totalCpuTime;
+        long totalBlockedTime;
+
+        long physicalInputDataSize;
+        long physicalInputPositions;
+        long physicalInputReadTime;
+
+        long internalNetworkInputDataSize;
+        long internalNetworkInputPositions;
+
+        long processedInputDataSize;
+        long processedInputPositions;
+
+        long inputBlockedTime;
+
+        long outputDataSize;
+        long outputPositions;
+
+        long outputBlockedTime;
+
+        long writerInputDataSize;
+        long physicalWrittenDataSize;
+
+        boolean hasRunningPipelines;
+        boolean runningPipelinesFullyBlocked = true;
+        @Nullable
+        private EnumSet<BlockedReason> blockedReasons;
+
+        void addBlockedReason(BlockedReason reason)
+        {
+            if (blockedReasons == null) {
+                blockedReasons = EnumSet.noneOf(BlockedReason.class);
+            }
+            blockedReasons.add(reason);
+        }
+
+        void addBlockedReasons(Set<BlockedReason> reasons)
+        {
+            if (reasons.isEmpty()) {
+                return;
+            }
+            if (blockedReasons == null) {
+                blockedReasons = EnumSet.noneOf(BlockedReason.class);
+            }
+            blockedReasons.addAll(reasons);
+        }
+
+        Set<BlockedReason> buildBlockedReasons()
+        {
+            if (blockedReasons == null) {
+                return ImmutableSet.of();
+            }
+            return ImmutableSet.copyOf(blockedReasons);
+        }
     }
 
     public <C, R> R accept(QueryContextVisitor<C, R> visitor, C context)

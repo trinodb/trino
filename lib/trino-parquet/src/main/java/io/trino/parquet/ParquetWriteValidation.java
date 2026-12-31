@@ -39,7 +39,6 @@ import org.apache.parquet.schema.PrimitiveType;
 import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
@@ -689,9 +688,9 @@ public class ParquetWriteValidation
     private static void validateColumnDescriptorsSame(ColumnDescriptor actual, ColumnDescriptor expected, ParquetDataSourceId dataSourceId)
             throws ParquetCorruptionException
     {
-        // Column names are lower-cased by MetadataReader#readFooter
+        // Column names are lower-cased by MetadataReader#readFooter, except inside a group that looks like a variant
         validateParquet(
-                Arrays.equals(actual.getPath(), Arrays.stream(expected.getPath()).map(field -> field.toLowerCase(Locale.ENGLISH)).toArray()),
+                Arrays.equals(actual.getPath(), expected.getPath(), String.CASE_INSENSITIVE_ORDER),
                 dataSourceId,
                 "Column path %s did not match expected column path %s",
                 actual.getPath(),
@@ -715,12 +714,12 @@ public class ParquetWriteValidation
 
         PrimitiveType actualPrimitiveType = actual.getPrimitiveType();
         PrimitiveType expectedPrimitiveType = expected.getPrimitiveType();
-        // We don't use PrimitiveType#equals directly because column names are lower-cased by MetadataReader#readFooter
+        // We don't use PrimitiveType#equals directly because MetadataReader#readFooter changes the case of column names
         validateParquet(
                 actualPrimitiveType.getPrimitiveTypeName().equals(expectedPrimitiveType.getPrimitiveTypeName())
                         && actualPrimitiveType.getTypeLength() == expectedPrimitiveType.getTypeLength()
                         && actualPrimitiveType.getRepetition().equals(expectedPrimitiveType.getRepetition())
-                        && actualPrimitiveType.getName().equals(expectedPrimitiveType.getName().toLowerCase(Locale.ENGLISH))
+                        && actualPrimitiveType.getName().equalsIgnoreCase(expectedPrimitiveType.getName())
                         && Objects.equals(actualPrimitiveType.getLogicalTypeAnnotation(), expectedPrimitiveType.getLogicalTypeAnnotation()),
                 dataSourceId,
                 "Column %s primitive type %s did not match expected primitive type %s",

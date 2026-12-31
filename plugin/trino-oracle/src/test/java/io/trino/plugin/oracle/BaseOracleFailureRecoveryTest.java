@@ -40,7 +40,7 @@ public abstract class BaseOracleFailureRecoveryTest
             Module failureInjectionModule)
             throws Exception
     {
-        TestingOracleServer oracleServer = closeAfterClass(new TestingOracleServer());
+        TestingOracleServer oracleServer = closeAfterClass(TestingOracleServer.createShared());
         return OracleQueryRunner.builder(oracleServer)
                 .setExtraProperties(configProperties)
                 .setCoordinatorProperties(coordinatorProperties)

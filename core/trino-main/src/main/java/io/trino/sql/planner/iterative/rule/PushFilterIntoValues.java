@@ -21,7 +21,6 @@ import io.trino.matching.Captures;
 import io.trino.matching.Pattern;
 import io.trino.spi.block.SqlRow;
 import io.trino.spi.type.RowType;
-import io.trino.spi.type.Type;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -41,13 +40,13 @@ import java.util.Set;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SystemSessionProperties.getPushFilterIntoValuesMaxRowCount;
 import static io.trino.matching.Capture.newCapture;
-import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.NULL_BOOLEAN;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static io.trino.sql.planner.ExpressionSymbolInliner.inlineSymbols;
 import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
+import static io.trino.sql.planner.iterative.rule.Util.fieldConstants;
 import static io.trino.sql.planner.plan.Patterns.filter;
 import static io.trino.sql.planner.plan.Patterns.source;
 import static io.trino.sql.planner.plan.Patterns.values;
@@ -181,18 +180,11 @@ public class PushFilterIntoValues
 
     private Map<Symbol, Expression> buildMappings(List<Symbol> symbols, Constant row)
     {
+        List<Constant> fields = fieldConstants((RowType) row.type(), (SqlRow) row.value());
         ImmutableMap.Builder<Symbol, Expression> mappingBuilder = ImmutableMap.builder();
-
-        RowType type = (RowType) row.type();
-        SqlRow rowValue = (SqlRow) row.value();
-        for (int field = 0; field < type.getFields().size(); field++) {
-            Type fieldType = type.getFields().get(field).getType();
-
-            mappingBuilder.put(symbols.get(field), new Constant(
-                    fieldType,
-                    readNativeValue(fieldType, rowValue.getRawFieldBlock(field), rowValue.getRawIndex())));
+        for (int field = 0; field < fields.size(); field++) {
+            mappingBuilder.put(symbols.get(field), fields.get(field));
         }
-
         return mappingBuilder.buildOrThrow();
     }
 }

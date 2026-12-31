@@ -49,7 +49,7 @@ public class MergeProcessorOperator
         return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, rowChangeProcessor, pagePreprocessor));
     }
 
-    private static MergeRowChangeProcessor createRowChangeProcessor(
+    public static MergeRowChangeProcessor createRowChangeProcessor(
             MergeParadigmAndTypes merge,
             int rowIdChannel,
             int mergeRowChannel,

@@ -24,6 +24,7 @@ import io.airlift.units.MaxDuration;
 import io.airlift.units.MinDuration;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.util.PowerOfTwo;
+import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.DecimalMax;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
@@ -56,6 +57,8 @@ public class TaskManagerConfig
     public static final int MAX_WRITER_COUNT = 64;
 
     private boolean threadPerDriverSchedulerEnabled = true;
+    private boolean v2ExecutionEnabled;
+    private int v2SpillMaxMergeFanIn = 64;
     private boolean perOperatorCpuTimerEnabled = true;
     private boolean taskCpuTimerEnabled = true;
     private DataSize maxPartialAggregationMemoryUsage = DataSize.of(16, Unit.MEGABYTE);
@@ -166,10 +169,37 @@ public class TaskManagerConfig
     }
 
     @Config("task.termination-timeout")
-    @ConfigDescription("Maximum duration to wait for a task to complete termination before failing the task on the coordinator")
+    @ConfigDescription("Maximum duration to wait for a task to complete termination before failing the task on the coordinator or re-interrupting its active splits on a worker")
     public TaskManagerConfig setTaskTerminationTimeout(Duration taskTerminationTimeout)
     {
         this.taskTerminationTimeout = taskTerminationTimeout;
+        return this;
+    }
+
+    public boolean isV2ExecutionEnabled()
+    {
+        return v2ExecutionEnabled;
+    }
+
+    @Config("experimental.v2-execution-enabled")
+    @ConfigDescription("Enable the experimental V2 execution engine and use it by default for supported tasks")
+    public TaskManagerConfig setV2ExecutionEnabled(boolean v2ExecutionEnabled)
+    {
+        this.v2ExecutionEnabled = v2ExecutionEnabled;
+        return this;
+    }
+
+    @Min(2)
+    public int getV2SpillMaxMergeFanIn()
+    {
+        return v2SpillMaxMergeFanIn;
+    }
+
+    @Config("experimental.v2-spill-max-merge-fan-in")
+    @ConfigDescription("Maximum number of spilled runs the V2 engine merges in one pass")
+    public TaskManagerConfig setV2SpillMaxMergeFanIn(int v2SpillMaxMergeFanIn)
+    {
+        this.v2SpillMaxMergeFanIn = v2SpillMaxMergeFanIn;
         return this;
     }
 
@@ -437,6 +467,13 @@ public class TaskManagerConfig
         return this;
     }
 
+    @AssertTrue(message = "task.client.timeout must be at least twice task.status-refresh-max-wait and greater than task.info-update-interval")
+    public boolean isClientTimeoutValid()
+    {
+        return clientTimeout.toMillis() >= 2 * statusRefreshMaxWait.toMillis() &&
+                clientTimeout.compareTo(infoUpdateInterval) > 0;
+    }
+
     @NotNull
     public Duration getInfoMaxAge()
     {
@@ -613,7 +650,7 @@ public class TaskManagerConfig
     }
 
     @Config("task.interrupt-stuck-split-tasks-warning-threshold")
-    @ConfigDescription("Print out call stacks and generate JMX metrics for splits running longer than the threshold")
+    @ConfigDescription("Log long-running split call stacks, include them at /v1/maxActiveSplits, and generate JMX metrics after this threshold")
     public TaskManagerConfig setInterruptStuckSplitTasksWarningThreshold(Duration interruptStuckSplitTasksWarningThreshold)
     {
         this.interruptStuckSplitTasksWarningThreshold = interruptStuckSplitTasksWarningThreshold;

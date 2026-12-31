@@ -15,7 +15,6 @@ package io.trino.server;
 
 import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.Identity;
-import jakarta.servlet.http.HttpServletRequest;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Response;
 import jakarta.ws.rs.core.Response.ResponseBuilder;
@@ -70,14 +69,9 @@ public final class ServletSecurityUtils
         return Optional.ofNullable((Identity) request.getProperty(AUTHENTICATED_IDENTITY));
     }
 
-    public static Optional<Identity> authenticatedIdentity(HttpServletRequest request)
+    public static void clearAuthenticatedIdentity(ContainerRequestContext request)
     {
-        return Optional.ofNullable((Identity) request.getAttribute(AUTHENTICATED_IDENTITY));
-    }
-
-    public static void clearAuthenticatedIdentity(HttpServletRequest request)
-    {
-        request.setAttribute(AUTHENTICATED_IDENTITY, null);
+        request.removeProperty(AUTHENTICATED_IDENTITY);
     }
 
     public static void setAuthenticatedIdentity(ContainerRequestContext request, String username)

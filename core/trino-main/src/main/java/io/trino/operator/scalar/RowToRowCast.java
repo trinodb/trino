@@ -14,14 +14,11 @@
 package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.hash.Hashing;
-import com.google.common.io.BaseEncoding;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.operator.scalar.preimage.StructuralCastPreimage;
 import io.trino.spi.StandardErrorCode;
@@ -46,24 +43,20 @@ import io.trino.spi.function.Signature;
 import io.trino.spi.function.TypeVariableConstraint;
 import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.CallSiteBinder;
 
 import java.lang.invoke.MethodHandle;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newArray;
-import static io.airlift.bytecode.expression.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.BytecodeExpressions.boundConstant;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.BytecodeExpressions.constantNull;
+import static io.airlift.classfile.BytecodeExpressions.newArray;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.operator.scalar.BlockProjectionUtil.compactValidBitmap;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.set;
@@ -73,11 +66,9 @@ import static io.trino.spi.function.InvocationConvention.InvocationReturnConvent
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.NULLABLE_RETURN;
 import static io.trino.spi.function.OperatorType.CAST;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.Failures.internalError;
 import static io.trino.util.Reflection.methodHandle;
 import static java.lang.invoke.MethodHandles.collectArguments;
@@ -87,7 +78,10 @@ import static java.lang.invoke.MethodHandles.guardWithTest;
 import static java.lang.invoke.MethodHandles.lookup;
 import static java.lang.invoke.MethodHandles.zero;
 import static java.lang.invoke.MethodType.methodType;
-import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 
 public class RowToRowCast
         extends SqlScalarFunction
@@ -266,65 +260,50 @@ public class RowToRowCast
         List<Type> toTypes = toType.getFieldTypes();
         List<Type> fromTypes = fromType.getFieldTypes();
 
-        CallSiteBinder binder = new CallSiteBinder();
-
-        // Embed the hash code of input and output types into the generated class name instead of the raw type names,
-        // which ensures the class name does not hit the length limitation or invalid characters.
-        byte[] hashSuffix = Hashing.goodFastHash(128).hashBytes((fromType + "$" + toType).getBytes(UTF_8)).asBytes();
-
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName(String.join("$", "RowCast", BaseEncoding.base16().encode(hashSuffix))),
-                type(Object.class));
-        definition.declareDefaultConstructor(a(PRIVATE));
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("RowCast"))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PRIVATE);
 
         Parameter session = arg("session", ConnectorSession.class);
         Parameter row = arg("row", SqlRow.class);
 
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "castRow",
-                type(SqlRow.class),
-                session,
-                row);
+        MethodDefinition method = definition.method("castRow", SqlRow.class, session, row)
+                .access(PUBLIC, STATIC);
+        CodeBlock.Builder body = method.body();
 
-        Scope scope = method.getScope();
-        BytecodeBlock body = method.getBody();
+        Variable fieldBlocks = body.declare("fieldBlocks", newArray(Block[].class, toTypes.size()));
+        Variable rawIndex = body.declare("rawIndex", row.invoke("getRawIndex", int.class));
 
-        Variable fieldBlocks = scope.declareVariable("fieldBlocks", body, newArray(type(Block[].class), toTypes.size()));
-        Variable rawIndex = scope.declareVariable("rawIndex", body, row.invoke("getRawIndex", int.class));
-
-        Variable fieldBuilder = scope.declareVariable(BlockBuilder.class, "fieldBuilder");
         for (int i = 0; i < toTypes.size(); i++) {
             Type fromElementType = fromTypes.get(i);
             Type toElementType = toTypes.get(i);
 
-            body.append(fieldBuilder.set(constantType(binder, toElementType).invoke(
+            CodeBlock.Builder field = blockBuilder();
+            Variable fieldBuilder = field.declare("fieldBuilder", boundConstant(toElementType, Type.class).invoke(
                     "createBlockBuilder",
                     BlockBuilder.class,
                     constantNull(BlockBuilderStatus.class),
-                    constantInt(1))));
+                    constantInt(1)));
 
             if (fromElementType.equals(UNKNOWN)) {
-                body.append(fieldBuilder.invoke("appendNull", BlockBuilder.class).pop());
+                field.append(fieldBuilder.invoke("appendNull", BlockBuilder.class));
             }
             else {
                 MethodHandle castMethod = getNullSafeCast(functionDependencies, fromElementType, toElementType);
                 MethodHandle writeMethod = getNullSafeWrite(toElementType);
                 MethodHandle castAndWrite = collectArguments(writeMethod, 1, castMethod);
-                body.append(invoke(
-                        binder.bind(castAndWrite),
-                        "castAndWriteField",
+                field.append(boundMethodHandle(castAndWrite).invoke(
                         fieldBuilder,
                         session,
                         row.invoke("getRawFieldBlock", Block.class, constantInt(i)),
                         rawIndex));
             }
-            body.append(fieldBlocks.setElement(i, fieldBuilder.invoke("build", Block.class)));
+            field.append(fieldBlocks.setElement(i, fieldBuilder.invoke("build", Block.class)));
+            body.append(field.build());
         }
 
-        body.append(newInstance(SqlRow.class, constantInt(0), fieldBlocks).ret());
-        return defineHiddenClass(definition, Object.class, binder.getClassData());
+        body.ret(newInstance(SqlRow.class, constantInt(0), fieldBlocks));
+        return defineHiddenClass(definition.build(), Object.class);
     }
 
     private static MethodHandle getNullSafeWrite(Type type)

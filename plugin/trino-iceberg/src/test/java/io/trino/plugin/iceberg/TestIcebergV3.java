@@ -13,27 +13,36 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.HiveMetastore;
+import io.trino.parquet.metadata.BlockMetadata;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.geospatial.GeoPlugin;
 import io.trino.plugin.hive.HivePlugin;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.encryption.DefaultEncryptionManagerFactory;
 import io.trino.plugin.iceberg.encryption.EncryptionManagerFactory;
+import io.trino.plugin.iceberg.util.IcebergParquetSchemaConverter;
 import io.trino.plugin.tpch.TpchPlugin;
+import io.trino.spi.QueryId;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.spi.variant.Metadata;
 import io.trino.testing.AbstractTestQueryFramework;
 import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.MaterializedResult;
 import io.trino.testing.MaterializedRow;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.sql.TestTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
@@ -58,15 +67,32 @@ import org.apache.iceberg.formats.FormatModelRegistry;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.DataWriter;
 import org.apache.iceberg.io.OutputFileFactory;
+import org.apache.iceberg.mapping.MappingUtil;
+import org.apache.iceberg.mapping.NameMappingParser;
 import org.apache.iceberg.parquet.Parquet;
 import org.apache.iceberg.types.EdgeAlgorithm;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.GeometryType;
+import org.apache.iceberg.variants.ShreddedObject;
+import org.apache.iceberg.variants.ValueArray;
+import org.apache.iceberg.variants.Variant;
+import org.apache.iceberg.variants.VariantMetadata;
+import org.apache.iceberg.variants.Variants;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroup;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.io.LocalOutputFile;
+import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.IOException;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.LocalDateTime;
 import java.time.OffsetDateTime;
@@ -75,9 +101,15 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
@@ -90,13 +122,19 @@ import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDele
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.TestingSession.testSessionBuilder;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
 import static java.util.Locale.ENGLISH;
+import static java.util.stream.Collectors.joining;
 import static org.apache.iceberg.TableProperties.DEFAULT_FILE_FORMAT;
+import static org.apache.iceberg.TableProperties.DEFAULT_NAME_MAPPING;
 import static org.apache.iceberg.TableProperties.FORMAT_VERSION;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
+import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.SPLIT_SIZE;
 import static org.apache.iceberg.encryption.EncryptedFiles.encryptedOutput;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.geometryType;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT32;
+import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT64;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -380,6 +418,30 @@ public class TestIcebergV3
 
             assertUpdate("UPDATE " + table.getName() + " SET name = 'BOB1' WHERE name = 'BOB'", 1);
             assertThat((Long) computeScalar("SELECT \"$row_id\" FROM " + table.getName() + " WHERE name = 'BOB1'")).isEqualTo(beforeBobRowId);
+        }
+    }
+
+    @Test
+    void testUpdatePreservesRowIdsOfAvroFileWithMultipleSplits()
+    {
+        try (TestTable table = newTrinoTable("test_avro_row_ids_multiple_splits", "WITH (format = 'AVRO', format_version = 3) AS SELECT * FROM tpch.tiny.orders WITH NO DATA")) {
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "INSERT INTO " + table.getName() + " SELECT * FROM tpch.tiny.orders", 15000);
+            assertThat(computeScalar("SELECT count(*) FROM \"" + table.getName() + "$files\"")).isEqualTo(1L);
+
+            Session smallSplitSession = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "max_split_size", "100kB")
+                    .build();
+            assertThat(computeScalar(smallSplitSession, "SELECT count(DISTINCT \"$row_id\") FROM " + table.getName())).isEqualTo(15000L);
+            MaterializedResult rowIds = computeActual(smallSplitSession, "SELECT orderkey, \"$row_id\" FROM " + table.getName());
+
+            assertUpdate(smallSplitSession, "UPDATE " + table.getName() + " SET clerk = 'updated' WHERE custkey <= 100", 1018);
+            assertThat(query(smallSplitSession, "SELECT * FROM " + table.getName()))
+                    .skippingTypesCheck()
+                    .matches("SELECT orderkey, custkey, orderstatus, totalprice, orderdate, orderpriority, IF(custkey <= 100, 'updated', clerk), shippriority, comment FROM tpch.tiny.orders");
+            assertEqualsIgnoreOrder(computeActual(smallSplitSession, "SELECT orderkey, \"$row_id\" FROM " + table.getName()).getMaterializedRows(), rowIds.getMaterializedRows());
         }
     }
 
@@ -751,6 +813,348 @@ public class TestIcebergV3
         assertQuery("SELECT id, value FROM " + tableName, "VALUES (1, 42)");
 
         assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable("v3_nested_defaults", "(id INTEGER, meta ROW(k INTEGER)) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (0, NULL), (1, ROW(10)), (2, ROW(20))", 3);
+            loadTable(name).updateSchema()
+                    .addColumn("def_col", Types.IntegerType.get(), Expressions.lit(42))
+                    .addColumn("meta", "extra", Types.IntegerType.get(), Expressions.lit(77))
+                    .commit();
+            loadTable(name).updateSchema()
+                    .updateColumnDefault("meta.extra", Expressions.lit(91))
+                    .commit();
+            assertUpdate("INSERT INTO " + name + " VALUES (3, ROW(30, 100), 100), (4, ROW(40, NULL), NULL)", 2);
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, def_col, meta.extra FROM " + name,
+                        "VALUES (0, 42, NULL), (1, 42, 77), (2, 42, 77), (3, 100, 100), (4, NULL, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.k, meta.extra FROM " + name,
+                        "VALUES (0, NULL, NULL), (1, 10, 77), (2, 20, 77), (3, 30, 100), (4, 40, NULL)");
+                assertQuery(session, "SELECT id, meta.extra FROM " + name + " WHERE meta.extra = 77", "VALUES (1, 77), (2, 77)");
+                assertQuery(session, "SELECT id, meta.extra FROM " + name + " WHERE meta.extra IS NULL", "VALUES (0, NULL), (4, NULL)");
+                assertThat(query(session, "SELECT id, meta FROM " + name))
+                        .matches(
+                                """
+                                VALUES
+                                    (0, CAST(NULL AS ROW(k integer, extra integer))),
+                                    (1, CAST(ROW(10, 77) AS ROW(k integer, extra integer))),
+                                    (2, CAST(ROW(20, 77) AS ROW(k integer, extra integer))),
+                                    (3, CAST(ROW(30, 100) AS ROW(k integer, extra integer))),
+                                    (4, CAST(ROW(40, NULL) AS ROW(k integer, extra integer)))
+                                """);
+                assertThat(query(session, "SELECT meta, meta.extra FROM " + name + " WHERE meta.extra = 77"))
+                        .matches("VALUES (CAST(ROW(10, 77) AS ROW(k integer, extra integer)), 77), (CAST(ROW(20, 77) AS ROW(k integer, extra integer)), 77)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructMultipleBranchesInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_branches",
+                "(id INTEGER, meta ROW(a ROW(k INTEGER), b ROW(k INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (1, ROW(ROW(1), NULL)), (2, ROW(NULL, ROW(2))), (3, NULL)", 3);
+            loadTable(name).updateSchema()
+                    .addColumn("meta.a", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta.b", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.a.x, meta.b.y FROM " + name, "VALUES (1, 77, NULL), (2, NULL, 88), (3, NULL, NULL)");
+                assertQuery(session, "SELECT id, meta.a.k, meta.b.y FROM " + name, "VALUES (1, 1, NULL), (2, NULL, 88), (3, NULL, NULL)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructDeletedFieldsInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_deleted",
+                "(id INTEGER, meta ROW(old INTEGER, k INTEGER, details ROW(old DATE))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ROW(1, 2, ROW(DATE '2024-01-01'))),
+                        (2, ROW(2, 3, ROW(NULL))),
+                        (3, ROW(3, 4, NULL)),
+                        (4, NULL)
+                    """.formatted(name),
+                    4);
+            loadTable(name).updateSchema()
+                    .deleteColumn("meta.old")
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .deleteColumn("meta.details.old")
+                    .addColumn("meta.details", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .addColumn("meta.details", "z", Types.IntegerType.get())
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.x FROM " + name, "VALUES (1, 77), (2, 77), (3, 77), (4, NULL)");
+                assertQuery(session, "SELECT id, meta.details.y FROM " + name, "VALUES (1, 88), (2, 88), (3, NULL), (4, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT id, meta.k, meta.details.y, meta.x FROM " + name,
+                        "VALUES (1, 2, 88, 77), (2, 3, 88, 77), (3, 4, NULL, 77), (4, NULL, NULL, NULL)");
+                assertThat(query(session, "SELECT id, meta.details FROM " + name))
+                        .matches(
+                                """
+                                SELECT id, CAST(details AS ROW(y INTEGER, z INTEGER))
+                                FROM (VALUES (1, ROW(88, NULL)), (2, ROW(88, NULL)), (3, NULL), (4, NULL)) t(id, details)
+                                """);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructOnlyChildInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_only_child",
+                "(id INTEGER, a ROW(items ARRAY(INTEGER)), b ROW(tags MAP(VARCHAR, INTEGER)), c ROW(old INTEGER)) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ROW(ARRAY[1, 2]), ROW(MAP(ARRAY['a'], ARRAY[1])), ROW(1)),
+                        (2, ROW(ARRAY[]), ROW(MAP()), ROW(NULL)),
+                        (3, ROW(NULL), ROW(NULL), NULL),
+                        (4, NULL, NULL, NULL)
+                    """.formatted(name),
+                    4);
+            Table icebergTable = loadTable(name);
+            icebergTable.updateSchema()
+                    .addColumn("a", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("b", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .addColumn("c", "z", Types.IntegerType.get(), Expressions.lit(99))
+                    .commit();
+
+            String sql = "SELECT id, a.x, b.y, c.z FROM " + name;
+            String expected = "VALUES (1, 77, 88, 99), (2, 77, 88, 99), (3, 77, 88, NULL), (4, NULL, NULL, NULL)";
+            for (Session session : projectionSessions()) {
+                assertQuery(session, sql, expected);
+            }
+
+            // No field in the current structs remains in the original file.
+            icebergTable.updateSchema()
+                    .deleteColumn("a.items")
+                    .deleteColumn("b.tags")
+                    .deleteColumn("c.old")
+                    .commit();
+            for (Session session : projectionSessions()) {
+                assertQuery(session, sql, expected);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructComplexSiblingsInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_complex_siblings",
+                "(id INTEGER, meta ROW(k INTEGER, items ARRAY(INTEGER), tags MAP(VARCHAR, INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (1, ROW(1, ARRAY[2], MAP(ARRAY['a'], ARRAY[3]))), (2, NULL)", 2);
+            loadTable(name).updateSchema()
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.x, meta.items[1], meta.tags['a'] FROM " + name, "VALUES (1, 77, 2, 3), (2, NULL, NULL, NULL)");
+                assertQuery(session, "SELECT id, meta.items[1], meta.x FROM " + name, "VALUES (1, 2, 77), (2, NULL, NULL)");
+                assertQuery(session, "SELECT id, meta.tags['a'], meta.x FROM " + name, "VALUES (1, 3, 77), (2, NULL, NULL)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructMissingAncestorInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable("v3_nested_missing", "(id INTEGER, meta ROW(k INTEGER)) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO " + name + " VALUES (1, ROW(10))", 1);
+            Types.StructType details = Types.StructType.of(Types.NestedField.optional("extra")
+                    .withId(100)
+                    .ofType(Types.IntegerType.get())
+                    .withInitialDefault(Expressions.lit(77))
+                    .build());
+            loadTable(name).updateSchema()
+                    .addColumn("meta", "details", details)
+                    .addColumn("added", details)
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, meta.details.extra, added.extra, meta.details IS NULL, added IS NULL FROM " + name, "VALUES (1, NULL, NULL, true, true)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructInCollectionsInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_collections",
+                "(id INTEGER, items ARRAY(ROW(k INTEGER)), tags MAP(VARCHAR, ROW(k INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ARRAY[ROW(1), NULL, ROW(NULL)], MAP(ARRAY['a', 'b'], ARRAY[ROW(2), NULL])),
+                        (2, ARRAY[], MAP()),
+                        (3, NULL, NULL)
+                    """.formatted(name),
+                    3);
+            loadTable(name).updateSchema()
+                    .addColumn("items.element", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("tags.value", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .deleteColumn("tags.value.k")
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT id, cardinality(items), cardinality(tags) FROM " + name, "VALUES (1, 3, 2), (2, 0, 0), (3, NULL, NULL)");
+                assertQuery(
+                        session,
+                        "SELECT items[1].k, items[1].x, items[2] IS NULL, items[2].x, items[3].x, tags['a'].y, tags['b'] IS NULL, tags['b'].y FROM " + name + " WHERE id = 1",
+                        "VALUES (1, 77, true, NULL, 77, 88, true, NULL)");
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructRequiredParquetParent()
+            throws IOException
+    {
+        String name = "v3_required_struct_" + randomNameSuffix();
+        Types.StructType meta = Types.StructType.of(Types.NestedField.optional(2, "old", Types.IntegerType.get()));
+        Table table = createV3Table(name, new Schema(Types.NestedField.required(1, "meta", meta)));
+        try {
+            Record record = GenericRecord.create(table.schema());
+            record.setField("meta", GenericRecord.create(meta));
+            appendDataFile(table, FileFormat.PARQUET, List.of(record, record, record), null);
+            table.updateSchema()
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta", "y", Types.IntegerType.get(), Expressions.lit(88))
+                    .deleteColumn("meta.old")
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(session, "SELECT meta.y, meta.x FROM " + name, "VALUES (88, 77), (88, 77), (88, 77)");
+            }
+        }
+        finally {
+            catalog.dropTable(SESSION, new SchemaTableName("tpch", name));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructSiblingWithAbsentSubfieldInitialDefault(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_absent_sibling",
+                "(id INTEGER, meta ROW(inner_struct ROW(k INTEGER))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate("INSERT INTO %s VALUES (1, ROW(ROW(10))), (2, ROW(NULL)), (3, NULL)".formatted(name), 3);
+            loadTable(name).updateSchema()
+                    .addColumn("meta", "x", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta.inner_struct", "y", Types.IntegerType.get())
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, meta.x, meta.inner_struct.y FROM " + name,
+                        "VALUES (1, 77, NULL), (2, 77, NULL), (3, NULL, NULL)");
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(IcebergFileFormat.class)
+    void testV3NestedStructDefaultWithAbsentNestedSubfield(IcebergFileFormat format)
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_default_absent_sub",
+                "(id INTEGER, meta ROW(k INTEGER, details ROW(sub ROW(a INTEGER)))) WITH (format = '%s')".formatted(format))) {
+            String name = table.getName();
+            assertUpdate(
+                    "INSERT INTO %s VALUES (1, ROW(10, ROW(ROW(100)))), (2, ROW(20, ROW(NULL))), (3, ROW(30, NULL)), (4, NULL)".formatted(name),
+                    4);
+            loadTable(name).updateSchema()
+                    .addColumn("meta.details", "y", Types.IntegerType.get(), Expressions.lit(77))
+                    .addColumn("meta.details.sub", "z", Types.IntegerType.get())
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, meta.k, meta.details.y, meta.details.sub.z FROM " + name,
+                        "VALUES (1, 10, 77, NULL), (2, 20, 77, NULL), (3, 30, NULL, NULL), (4, NULL, NULL, NULL)");
+            }
+        }
+    }
+
+    @Test
+    void testV3NestedStructDroppedParquetLogicalTypes()
+    {
+        try (TestTable table = newTrinoTable(
+                "v3_nested_dropped_types",
+                "(id INTEGER, a ROW(d DECIMAL(9, 2)), b ROW(t TIMESTAMP(6)), c ROW(nested ROW(s VARCHAR, i INTEGER)), g ROW(geom GEOMETRY)) WITH (format = 'PARQUET')")) {
+            String name = table.getName();
+            assertUpdate(
+                    """
+                    INSERT INTO %s VALUES
+                        (1, ROW(DECIMAL '1.23'), ROW(TIMESTAMP '2020-01-01 00:00:00'), ROW(ROW('abc', 10)), ROW(ST_Point(1, 2))),
+                        (2, ROW(NULL), ROW(NULL), ROW(NULL), ROW(NULL)),
+                        (3, NULL, NULL, NULL, NULL)
+                    """.formatted(name),
+                    3);
+            loadTable(name).updateSchema()
+                    .addColumn("a", "x", Types.StringType.get(), Expressions.lit("new"))
+                    .addColumn("b", "y", Types.LongType.get(), Expressions.lit(42L))
+                    .addColumn("c", "z", Types.BooleanType.get(), Expressions.lit(true))
+                    .addColumn("g", "w", Types.IntegerType.get(), Expressions.lit(99))
+                    .deleteColumn("a.d")
+                    .deleteColumn("b.t")
+                    .deleteColumn("c.nested")
+                    .deleteColumn("g.geom")
+                    .commit();
+
+            for (Session session : projectionSessions()) {
+                assertQuery(
+                        session,
+                        "SELECT id, a.x, b.y, c.z, g.w, \"$row_id\" FROM " + name,
+                        "VALUES (1, 'new', 42, true, 99, 0), (2, 'new', 42, true, 99, 1), (3, NULL, NULL, NULL, NULL, 2)");
+            }
+        }
+    }
+
+    private List<Session> projectionSessions()
+    {
+        return Stream.of(true, false)
+                .map(enabled -> Session.builder(getSession())
+                        .setCatalogSessionProperty(ICEBERG_CATALOG, "projection_pushdown_enabled", enabled.toString())
+                        .build())
+                .collect(toImmutableList());
     }
 
     @Test
@@ -1854,7 +2258,6 @@ public class TestIcebergV3
                     "(TIMESTAMP '2024-01-15 11:00:00.000000001', 3)," +
                     "(TIMESTAMP '2024-01-15 11:30:45.123456789', 4)", 4);
 
-            // Debug: Check what's actually in the table
             assertThat(query("SELECT d, b FROM " + tableName + " ORDER BY b"))
                     .matches("VALUES " +
                             "(TIMESTAMP '2024-01-15 10:00:00.000000001', INTEGER '1'), " +
@@ -1862,7 +2265,7 @@ public class TestIcebergV3
                             "(TIMESTAMP '2024-01-15 11:00:00.000000001', INTEGER '3'), " +
                             "(TIMESTAMP '2024-01-15 11:30:45.123456789', INTEGER '4')");
 
-            // Test filter at hour boundary - this is the failing case
+            // Test filter at hour boundary
             assertThat(query("SELECT b FROM " + tableName + " WHERE d >= TIMESTAMP '2024-01-15 11:00:00.000000000' ORDER BY b"))
                     .matches("VALUES INTEGER '3', INTEGER '4'");
 
@@ -1922,7 +2325,504 @@ public class TestIcebergV3
                                 (CAST(CAST(ROW(3, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200'),
                                 (CAST(CAST(ROW(4, 'k') AS ROW(id integer, label varchar)) AS VARIANT), BIGINT '200')
                             """);
+
+            // The setting applies to all columns of a shredded variant
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES parquet_variant_shredding_mode = 'AUTO'");
+            assertUpdate("INSERT INTO " + table.getName() + " SELECT * FROM " + table.getName(), 1000);
+            columnsWithDictionary = getOnlyParquetDataFileMetadata(table.getName()).getBlocks().stream()
+                    .flatMap(block -> block.columns().stream())
+                    .filter(column -> column.getEncodingStats().hasDictionaryPages())
+                    .map(column -> column.getPath().toDotString())
+                    .collect(toImmutableList());
+            assertThat(columnsWithDictionary)
+                    .contains("dictionary.metadata", "dictionary.typed_value.id.typed_value")
+                    .allMatch(column -> column.startsWith("dictionary."));
         }
+    }
+
+    @Test
+    void testReadShreddedVariantWrittenByIceberg()
+            throws IOException
+    {
+        String tableName = "test_shredded_variant_" + randomNameSuffix();
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "v", Types.VariantType.get()));
+        Table table = createV3Table(tableName, schema);
+
+        MessageType shreddedType = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group typed_value {
+                    required group userId { optional binary value; optional int64 typed_value; }
+                    required group city { optional binary value; optional binary typed_value (STRING); }
+                    required group tags {
+                      optional binary value;
+                      optional group typed_value (LIST) {
+                        repeated group list {
+                          required group element { optional binary value; optional binary typed_value (STRING); }
+                        }
+                      }
+                    }
+                  }
+                }
+                """);
+        VariantMetadata metadata = Variants.metadata("city", "extra", "tags", "userId");
+        ValueArray tags = Variants.array();
+        tags.add(Variants.of("a"));
+        tags.add(Variants.of(7));
+        ShreddedObject shredded = Variants.object(metadata);
+        shredded.put("userId", Variants.of(100L));
+        shredded.put("city", Variants.of("Lima"));
+        shredded.put("tags", tags);
+        ShreddedObject partiallyShredded = Variants.object(metadata);
+        partiallyShredded.put("userId", Variants.of("unknown"));
+        partiallyShredded.put("extra", Variants.of(true));
+
+        String dataPath = table.location() + "/data/data-" + UUID.randomUUID() + ".parquet";
+        try (DataWriter<Record> writer = Parquet.writeData(table.io().newOutputFile(dataPath))
+                .forTable(table)
+                .withSpec(table.spec())
+                .withPartition(null)
+                .createWriterFunc(GenericParquetWriter::create)
+                .variantShreddingFunc((_, _) -> shreddedType.getType("typed_value"))
+                .build()) {
+            Record record = GenericRecord.create(schema);
+            writer.write(record.copy("id", 1, "v", Variant.of(metadata, shredded)));
+            writer.write(record.copy("id", 2, "v", Variant.of(metadata, partiallyShredded)));
+            writer.write(record.copy("id", 3, "v", Variant.of(metadata, Variants.of("text"))));
+            writer.write(record.copy("id", 4, "v", Variant.of(metadata, Variants.ofNull())));
+            writer.write(record.copy("id", 5));
+            writer.close();
+            DataFile dataFile = writer.toDataFile();
+            // Iceberg writes bounds for the shredded fields of the column
+            assertThat(dataFile.lowerBounds()).containsKey(2);
+            assertThat(dataFile.upperBounds()).containsKey(2);
+            table.newFastAppend().appendFile(dataFile).commit();
+        }
+        assertThat(getOnlyParquetDataFileMetadata(tableName).getFileMetaData().getSchema().containsPath(new String[] {"v", "typed_value", "userId", "typed_value"})).isTrue();
+
+        assertThat(query("SELECT id, CAST(v AS JSON) FROM " + tableName))
+                .matches(
+                        """
+                        VALUES
+                            (1, JSON '{"city":"Lima","tags":["a",7],"userId":100}'),
+                            (2, JSON '{"extra":true,"userId":"unknown"}'),
+                            (3, JSON '"text"'),
+                            (4, JSON 'null'),
+                            (5, NULL)
+                        """);
+        assertThat(query("SELECT CAST(v['userId'] AS BIGINT), CAST(v['tags'][1] AS VARCHAR) FROM " + tableName + " WHERE id = 1"))
+                .matches("VALUES (BIGINT '100', VARCHAR 'a')");
+        assertThat(query("SELECT id FROM " + tableName + " WHERE v IS NULL"))
+                .matches("VALUES 5");
+        // Only the file written by Trino has the size of the column
+        assertUpdate("INSERT INTO " + tableName + " VALUES (6, NULL), (7, CAST('text' AS VARIANT)), (8, CAST('text' AS VARIANT))", 3);
+        assertThat(query("SHOW STATS FOR (SELECT v FROM " + tableName + ")"))
+                .skippingTypesCheck()
+                .matches("VALUES ('v', NULL, NULL, 0.25e0, NULL, NULL, NULL), (NULL, NULL, NULL, NULL, 8e0, NULL, NULL)");
+        assertUpdate("DELETE FROM " + tableName + " WHERE v IS NULL OR id = 4", 3);
+        assertThat(query("SELECT id FROM " + tableName))
+                .matches("VALUES 1, 2, 3, 7, 8");
+
+        assertUpdate("DROP TABLE " + tableName);
+    }
+
+    @Test
+    void testWriteShreddedVariant()
+            throws IOException
+    {
+        String values =
+                """
+                SELECT x, CAST(CAST(ROW(x, 'name' || CAST(x AS varchar), IF(x % 100 = 0, x)) AS ROW(id bigint, name varchar, rare bigint)) AS VARIANT) v, ARRAY[CAST(x AS VARIANT)] a
+                FROM UNNEST(sequence(1, 10000)) AS t(x)
+                """;
+        String expected = "SELECT x, CAST(v AS JSON), CAST(a AS ARRAY(JSON)) FROM (" + values + ") UNION ALL VALUES (0, NULL, NULL), (-1, JSON '\"text\"', ARRAY[NULL])";
+        String shreddedColumns = MessageTypeParser.parseMessageType(
+                """
+                message table {
+                  optional int64 x = 1;
+                  optional group v (VARIANT(1)) = 2 {
+                    required binary metadata;
+                    optional binary value;
+                    optional group typed_value {
+                      required group id { optional binary value; optional int64 typed_value (INTEGER(64,true)); }
+                      required group name { optional binary value; optional binary typed_value (STRING); }
+                    }
+                  }
+                  optional group a (LIST) = 3 {
+                    repeated group list {
+                      optional group element (VARIANT(1)) = 4 { required binary metadata; optional binary value; optional int64 typed_value (INTEGER(64,true)); }
+                    }
+                  }
+                }
+                """).getFields().toString();
+
+        // A second writer can get too few rows to choose the columns
+        Session singleWriterSession = Session.builder(getSession())
+                .setSystemProperty("task_min_writer_count", "1")
+                .build();
+        try (TestTable source = newTrinoTable("test_write_shredded_variant_", "WITH (parquet_variant_shredding_mode = 'AUTO') AS " + values);
+                TestTable unshredded = newTrinoTable("test_write_unshredded_variant_", "AS " + values)) {
+            assertUpdate("INSERT INTO " + source.getName() + " VALUES (0, NULL, NULL), (-1, CAST('text' AS VARIANT), ARRAY[NULL])", 2);
+            assertUpdate(singleWriterSession, "ALTER TABLE " + source.getName() + " EXECUTE optimize");
+            assertThat(parquetColumns(source.getName())).containsExactly(shreddedColumns);
+
+            // Unshredded variants stay unshredded when the schema is preserved
+            String unshreddedColumns = IcebergParquetSchemaConverter.convert(loadTable(source.getName()).schema(), "table").getFields().toString();
+            assertThat(parquetColumns(unshredded.getName())).containsExactly(unshreddedColumns);
+
+            for (VariantShreddingMode mode : VariantShreddingMode.values()) {
+                Session session = Session.builder(singleWriterSession)
+                        .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", mode.name())
+                        .build();
+                String expectedColumns = mode == VariantShreddingMode.DISABLED ? unshreddedColumns : shreddedColumns;
+                try (TestTable copy = new TestTable(sql -> getQueryRunner().execute(session, sql), "test_copy_shredded_variant_", "AS SELECT * FROM " + source.getName())) {
+                    assertThat(parquetColumns(copy.getName())).containsExactly(expectedColumns);
+                    assertUpdate(session, "INSERT INTO " + copy.getName() + " SELECT * FROM " + source.getName() + " WHERE x % 2 = 1", 5000);
+                    // The first pages after a filter are small, and are merged without shredding
+                    assertThat(parquetColumns(copy.getName())).containsExactly(expectedColumns);
+                    assertUpdate(session, "ALTER TABLE " + copy.getName() + " EXECUTE optimize");
+                    assertThat(parquetColumns(copy.getName())).containsExactly(expectedColumns);
+                    assertThat(query("SELECT x, CAST(v AS JSON), CAST(a AS ARRAY(JSON)) FROM " + copy.getName()))
+                            .matches(expected + " UNION ALL SELECT * FROM (" + expected + ") t(x, v, a) WHERE x % 2 = 1");
+
+                    // The metrics of a variant do not depend on its columns, except for the size
+                    assertVariantMetrics(copy.getName(), "v", 2, 15002, 1);
+                    // The second null is the array that is null
+                    assertVariantMetrics(copy.getName(), "a.list.element", 4, 15002, 2);
+                    assertThat(query("SELECT count(*) FROM " + copy.getName() + " WHERE v IS NULL"))
+                            .matches("VALUES BIGINT '1'");
+                }
+            }
+        }
+    }
+
+    @Test
+    void testReadOnlyUsedVariantFields()
+    {
+        String fields = IntStream.range(0, 30)
+                .mapToObj("f%02d"::formatted)
+                .collect(joining(", "));
+        String fieldValues = IntStream.range(0, 30)
+                .mapToObj("to_hex(sha256(to_utf8(x || '-%s')))"::formatted)
+                .collect(joining(", "));
+        try (TestTable table = newTrinoTable(
+                "test_read_variant_fields_",
+                "WITH (parquet_variant_shredding_mode = 'AUTO') AS SELECT x, CAST(ROW(x) AS ROW(a varchar)) r, IF(x NOT LIKE '%%5', CAST(CAST(ROW(%s) AS ROW(%s)) AS VARIANT)) v FROM (SELECT CAST(x AS varchar) x FROM UNNEST(sequence(1, 10000)) AS t(x))"
+                        .formatted(fieldValues, fields.replaceAll("(f\\d+)", "$1 varchar")))) {
+            Session wholeVariant = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "projection_pushdown_enabled", "false")
+                    .build();
+            for (String query : List.of(
+                    "SELECT x, CAST(v['f01'] AS varchar) FROM %s",
+                    "SELECT x, CAST(v['f01'] AS varchar) FROM %s WHERE CAST(v['f02'] AS varchar) < '8'",
+                    "SELECT max(CAST(v['f01'] AS varchar)) FROM %s WHERE CAST(v['f02'] AS varchar) < '8'",
+                    "SELECT CAST(v['f01'] AS varchar) FROM %s WHERE r.a > '5'",
+                    "SELECT r.a, CAST(v['f01'] AS varchar) FROM %s",
+                    "SELECT TRY(CAST(v['f01'] AS varchar)) FROM %s",
+                    "SELECT TRY(CAST(v['f01'] AS varchar)) FROM %s WHERE TRY(CAST(v['f02'] AS varchar)) < '8'",
+                    "SELECT v['f01'], transform(ARRAY[1, 2], e -> CASE WHEN e = 1 THEN CAST(v['f03'] AS varchar) END) FROM %s")) {
+                String sql = query.formatted(table.getName());
+                MaterializedResultWithPlan pruned = getDistributedQueryRunner().executeWithPlan(getSession(), sql);
+                MaterializedResultWithPlan whole = getDistributedQueryRunner().executeWithPlan(wholeVariant, sql);
+                assertEqualsIgnoreOrder(pruned.result(), whole.result(), sql);
+                assertThat(getPhysicalInputBytes(pruned.queryId())).as(sql)
+                        .isLessThan(getPhysicalInputBytes(whole.queryId()) / 5);
+            }
+
+            String plan = (String) computeScalar("EXPLAIN SELECT v['f01'] FROM " + table.getName());
+            assertThat(plan).contains(":v:variant{['f01']}");
+            // The statistics, which include the null fraction, are those of the whole column
+            assertThat(getScanCpuEstimate(plan)).isEqualTo(getScanCpuEstimate((String) computeScalar("EXPLAIN SELECT v FROM " + table.getName())));
+
+            // The other use of the column needs all fields
+            for (String query : List.of(
+                    "SELECT v['f01'], CAST(v AS JSON) FROM %s",
+                    "SELECT v['f01'], transform(ARRAY['f03'], name -> CAST(v[name] AS varchar)) FROM %s",
+                    "SELECT v['f01'] FROM %s WHERE json_format(CAST(v AS JSON)) LIKE '%%A\"}'")) {
+                String sql = query.formatted(table.getName());
+                assertEqualsIgnoreOrder(computeActual(sql), computeActual(wholeVariant, sql), sql);
+            }
+        }
+    }
+
+    private static String getScanCpuEstimate(String plan)
+    {
+        Matcher matcher = Pattern.compile("Scan.*?Estimates: \\{.*?cpu: ([^,]*)", Pattern.DOTALL).matcher(plan);
+        assertThat(matcher.find()).as(plan).isTrue();
+        return matcher.group(1);
+    }
+
+    @Test
+    void testReadUsedVariantFieldsWithEqualityDelete()
+            throws IOException
+    {
+        try (TestTable table = newTrinoTable("test_variant_fields_equality_delete_", "(v VARIANT)")) {
+            // The table property would also shred the variant in the delete file
+            Session session = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", "AUTO")
+                    .build();
+            assertUpdate(session, "INSERT INTO " + table.getName() + " SELECT CAST(CAST(ROW(x, -x) AS ROW(a bigint, b bigint)) AS VARIANT) FROM UNNEST(sequence(1, 1000)) AS t(x)", 1000);
+            assertThat(parquetFiles(table.getName()))
+                    .allMatch(metadata -> metadata.getFileMetaData().getSchema().getType("v").asGroupType().containsField("typed_value"));
+
+            // The delete compares both fields, although the query uses only one of them
+            VariantMetadata metadata = Variants.metadata("a", "b");
+            ShreddedObject deleted = Variants.object(metadata);
+            deleted.put("a", Variants.of(7L));
+            deleted.put("b", Variants.of(-7L));
+            writeEqualityDeleteForTable(loadTable(table.getName()), fileSystemFactory, Optional.empty(), Optional.empty(), ImmutableMap.of("v", Variant.of(metadata, deleted)), Optional.empty());
+
+            assertThat(query("SELECT CAST(v['a'] AS bigint) FROM " + table.getName()))
+                    .matches("SELECT x FROM UNNEST(sequence(1, 1000)) AS t(x) WHERE x <> 7");
+        }
+    }
+
+    @Test
+    void testSkipRowGroupsByVariantField()
+    {
+        try (TestTable table = newTrinoTable("test_skip_variant_row_groups_", "(v VARIANT) WITH (parquet_variant_shredding_mode = 'AUTO')")) {
+            String insert = "INSERT INTO " + table.getName() + " SELECT CAST(MAP(ARRAY['a', 'o'], ARRAY[CAST(x AS VARIANT), CAST(MAP(ARRAY['b'], ARRAY[x]) AS VARIANT)]) AS VARIANT) FROM (SELECT %s FROM UNNEST(sequence(1, 1000)) AS t(x)) AS t(x)";
+            // The first two files have a narrower type than the predicate
+            assertUpdate(insert.formatted("CAST(x AS integer)"), 1000);
+            assertUpdate(insert.formatted("CAST(9500 + x AS integer)"), 1000);
+            assertUpdate(insert.formatted("20000 + x"), 1000);
+            // The matching value does not have the type of the shredded field
+            assertUpdate(insert.formatted("IF(x = 7, CAST(DOUBLE '10005' AS VARIANT), CAST(x AS VARIANT))"), 1000);
+            assertThat(parquetFiles(table.getName()).stream()
+                    .map(metadata -> metadata.getFileMetaData().getSchema().getType("v", "typed_value", "a", "typed_value").asPrimitiveType().getPrimitiveTypeName()))
+                    .containsExactlyInAnyOrder(INT32, INT32, INT64, INT64);
+            // This file does not have a column for the field
+            Session unshredded = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", "DISABLED")
+                    .build();
+            assertUpdate(unshredded, insert.formatted("x"), 1000);
+
+            String matchingRows = "VALUES BIGINT '10005', BIGINT '10005'";
+            for (String predicate : List.of(
+                    "CAST(v['a'] AS bigint) = 10005",
+                    "TRY_CAST(v['a'] AS bigint) = 10005",
+                    "10004 < CAST(v['a'] AS bigint) AND 10006 > CAST(v['a'] AS bigint)",
+                    "CAST(v['a'] AS bigint) BETWEEN 10005 AND 10005",
+                    "CAST(v['a'] AS bigint) IN (10005, 20000)",
+                    "CAST(v['o']['b'] AS bigint) = 10005")) {
+                assertPhysicalInputPositions(getSession(), "SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE " + predicate, matchingRows, 3000);
+            }
+            // The type of the predicate is not the type of the shredded fields
+            assertPhysicalInputPositions(getSession(), "SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE CAST(v['a'] AS double) = 10005", matchingRows, 5000);
+
+            String query = "SELECT CAST(v['a'] AS bigint) FROM " + table.getName() + " WHERE CAST(v['a'] AS bigint) = 10005";
+            Session ignoreStatistics = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_ignore_statistics", "true")
+                    .build();
+            assertPhysicalInputPositions(ignoreStatistics, query, matchingRows, 5000);
+            // The limit is for the rows that match, which are not in the first file
+            assertThat(query("SELECT count(*) FROM (" + query + " LIMIT 10)")).matches("VALUES BIGINT '2'");
+            assertThat((String) computeScalar("EXPLAIN " + query)).contains("variant predicates on [v['a']::bigint]");
+        }
+    }
+
+    private void assertPhysicalInputPositions(Session session, String sql, String expectedValues, long expectedPositions)
+    {
+        assertQueryStats(
+                session,
+                sql,
+                stats -> assertThat(stats.getPhysicalInputPositions()).as(sql).isEqualTo(expectedPositions),
+                results -> assertThat(results.getMaterializedRows()).as(sql).isEqualTo(computeActual(expectedValues).getMaterializedRows()));
+    }
+
+    private long getPhysicalInputBytes(QueryId queryId)
+    {
+        return getDistributedQueryRunner().getCoordinator().getQueryManager().getFullQueryInfo(queryId).getQueryStats().getPhysicalInputDataSize().toBytes();
+    }
+
+    private Set<String> parquetColumns(String tableName)
+    {
+        return parquetFiles(tableName).stream()
+                .map(metadata -> metadata.getFileMetaData().getSchema())
+                // OPTIMIZE adds the row lineage columns
+                .map(schema -> schema.getFields().subList(0, 3).toString())
+                .collect(toImmutableSet());
+    }
+
+    private List<ParquetMetadata> parquetFiles(String tableName)
+    {
+        return computeActual("SELECT file_path FROM \"" + tableName + "$files\"").getOnlyColumnAsSet().stream()
+                .map(path -> getParquetFileMetadata(fileSystemFactory.create(SESSION).newInputFile(Location.of((String) path))))
+                .collect(toImmutableList());
+    }
+
+    private void assertVariantMetrics(String tableName, String variantPath, int fieldId, long valueCount, long nullCount)
+            throws IOException
+    {
+        long variantSize = 0;
+        for (ParquetMetadata metadata : parquetFiles(tableName)) {
+            for (BlockMetadata block : metadata.getBlocks()) {
+                variantSize += block.columns().stream()
+                        .filter(column -> column.getPath().toDotString().startsWith(variantPath + "."))
+                        .mapToLong(ColumnChunkMetadata::getTotalSize)
+                        .sum();
+            }
+        }
+        assertThat(query(
+                """
+                SELECT sum(column_sizes[%1$s]), sum(value_counts[%1$s]), sum(null_value_counts[%1$s])
+                FROM "%2$s$files"
+                """.formatted(fieldId, tableName)))
+                .matches("VALUES (BIGINT '%s', BIGINT '%s', BIGINT '%s')".formatted(variantSize, valueCount, nullCount));
+        assertThat(SnapshotChanges.builderFor(loadTable(tableName)).build().addedDataFiles()).allSatisfy(dataFile -> {
+            assertThat(dataFile.lowerBounds()).doesNotContainKey(fieldId);
+            assertThat(dataFile.upperBounds()).doesNotContainKey(fieldId);
+        });
+    }
+
+    @Test
+    void testParquetVariantShreddingModeTableProperty()
+            throws IOException
+    {
+        assertQueryFails(
+                "CREATE TABLE test_invalid_shredding_mode (v variant) WITH (parquet_variant_shredding_mode = 'PRESERVE')",
+                ".*\\QInvalid value [PRESERVE]. Valid values: [DISABLED, AUTO]\\E.*");
+        assertQueryFails(
+                "CREATE TABLE test_extra_shredding_property (v variant) WITH (extra_properties = MAP(ARRAY['write.parquet.shred-variants'], ARRAY['true']))",
+                "\\QIllegal keys in extra_properties: [write.parquet.shred-variants]");
+        Session autoSession = Session.builder(getSession())
+                .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", "AUTO")
+                .build();
+        Session disabledSession = Session.builder(getSession())
+                .setCatalogSessionProperty(ICEBERG_CATALOG, "parquet_variant_shredding_mode", "DISABLED")
+                .build();
+        try (TestTable table = newTrinoTable("test_shredding_mode_", "(v variant) WITH (parquet_variant_shredding_mode = 'AUTO')")) {
+            assertThat(loadTable(table.getName()).properties()).containsEntry(PARQUET_SHRED_VARIANTS, "true");
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).contains("parquet_variant_shredding_mode = 'AUTO'");
+            // The table property wins over the catalog default, and the session property wins over the table property
+            assertThat(isShreddedByInsert(getSession(), table.getName())).isTrue();
+            assertThat(isShreddedByInsert(disabledSession, table.getName())).isFalse();
+
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES parquet_variant_shredding_mode = 'DISABLED'");
+            assertThat(loadTable(table.getName()).properties()).containsEntry(PARQUET_SHRED_VARIANTS, "false");
+            assertThat(isShreddedByInsert(getSession(), table.getName())).isFalse();
+            assertThat(isShreddedByInsert(autoSession, table.getName())).isTrue();
+
+            assertUpdate("ALTER TABLE " + table.getName() + " SET PROPERTIES parquet_variant_shredding_mode = DEFAULT");
+            assertThat(loadTable(table.getName()).properties()).doesNotContainKey(PARQUET_SHRED_VARIANTS);
+            assertThat((String) computeScalar("SHOW CREATE TABLE " + table.getName())).doesNotContain("parquet_variant_shredding_mode");
+            assertThat(isShreddedByInsert(getSession(), table.getName())).isFalse();
+            assertThat(isShreddedByInsert(autoSession, table.getName())).isTrue();
+        }
+    }
+
+    /// Replaces the rows of the table, and returns whether the new file is shredded.
+    private boolean isShreddedByInsert(Session session, String tableName)
+            throws IOException
+    {
+        assertUpdate("TRUNCATE TABLE " + tableName);
+        assertUpdate(session, "INSERT INTO " + tableName + " VALUES CAST(1 AS VARIANT)", 1);
+        return getOnlyParquetDataFileMetadata(tableName).getFileMetaData().getSchema().containsPath(new String[] {"v", "typed_value"});
+    }
+
+    @Test
+    void testShreddedVariantWithNameMapping()
+            throws IOException
+    {
+        // The names in a variant are case-sensitive, but the names in a struct that only looks like an unannotated variant are not
+        String tableName = "test_shredded_variant_name_mapping_" + randomNameSuffix();
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "Event", Types.VariantType.get()),
+                Types.NestedField.optional(2, "Item", Types.StructType.of(
+                        Types.NestedField.optional(3, "metadata", Types.BinaryType.get()),
+                        Types.NestedField.optional(4, "typed_value", Types.StructType.of(
+                                Types.NestedField.optional(5, "ItemId", Types.IntegerType.get()))))),
+                Types.NestedField.optional(6, "Nested", Types.StructType.of(
+                        Types.NestedField.optional(7, "Event", Types.VariantType.get()),
+                        Types.NestedField.optional(8, "Events", Types.ListType.ofOptional(9, Types.VariantType.get())),
+                        Types.NestedField.optional(10, "EventsByName", Types.MapType.ofOptional(11, 12, Types.StringType.get(), Types.VariantType.get())))));
+        Table table = createV3Table(tableName, schema);
+        table.updateProperties()
+                .set(DEFAULT_NAME_MAPPING, NameMappingParser.toJson(MappingUtil.create(table.schema())))
+                .commit();
+
+        MessageType fileSchema = MessageTypeParser.parseMessageType(
+                """
+                message schema {
+                  optional group Event {
+                    required binary metadata;
+                    optional group typed_value {
+                      required group UserId { optional int32 typed_value; }
+                      required group userid { optional int32 typed_value; }
+                    }
+                  }
+                  optional group Item {
+                    optional binary metadata;
+                    optional group typed_value { optional int32 ItemId; }
+                  }
+                  optional group Nested {
+                    optional int32 Unmapped;
+                    optional group Event {
+                      required binary metadata;
+                      optional group typed_value { required group UserId { optional int32 typed_value; } }
+                    }
+                    optional group Events (LIST) {
+                      repeated group list {
+                        optional group element {
+                          required binary metadata;
+                          optional group typed_value { required group UserId { optional int32 typed_value; } }
+                        }
+                      }
+                    }
+                    optional group EventsByName (MAP) {
+                      repeated group key_value {
+                        required binary key (STRING);
+                        optional group value {
+                          required binary metadata;
+                          optional group typed_value { required group UserId { optional int32 typed_value; } }
+                        }
+                      }
+                    }
+                  }
+                }
+                """);
+        Path file = Files.createDirectories(Path.of(table.location()).resolve("data")).resolve("data.parquet");
+        try (ParquetWriter<Group> writer = ExampleParquetWriter.builder(new LocalOutputFile(file)).withType(fileSchema).build()) {
+            Group row = new SimpleGroup(fileSchema);
+            Group event = row.addGroup("Event")
+                    .append("metadata", Binary.fromConstantByteArray(Metadata.EMPTY_METADATA_SLICE.getBytes()))
+                    .addGroup("typed_value");
+            event.addGroup("UserId").append("typed_value", 1);
+            event.addGroup("userid").append("typed_value", 2);
+            row.addGroup("Item").addGroup("typed_value").append("ItemId", 3);
+            Group nested = row.addGroup("Nested").append("Unmapped", 4);
+            Group mapEntry = nested.addGroup("EventsByName").addGroup("key_value").append("key", "first");
+            List<Group> nestedEvents = ImmutableList.of(
+                    nested.addGroup("Event"),
+                    nested.addGroup("Events").addGroup("list").addGroup("element"),
+                    mapEntry.addGroup("value"));
+            for (int i = 0; i < nestedEvents.size(); i++) {
+                nestedEvents.get(i)
+                        .append("metadata", Binary.fromConstantByteArray(Metadata.EMPTY_METADATA_SLICE.getBytes()))
+                        .addGroup("typed_value").addGroup("UserId").append("typed_value", 5 + i);
+            }
+            writer.write(row);
+        }
+        table.newFastAppend()
+                .appendFile(DataFiles.builder(table.spec())
+                        .withPath(file.toString())
+                        .withFormat(FileFormat.PARQUET)
+                        .withFileSizeInBytes(Files.size(file))
+                        .withRecordCount(1)
+                        .build())
+                .commit();
+
+        assertThat(query("SELECT CAST(event AS JSON) FROM " + tableName))
+                .matches("VALUES JSON '{\"UserId\":1,\"userid\":2}'");
+        assertThat(query("SELECT item.typed_value.itemid FROM " + tableName + " WHERE item.typed_value.itemid = 3"))
+                .matches("VALUES 3");
+        // The mapping does not list a field of the struct, or the columns of the variants. This reads the whole struct.
+        assertThat(query("SELECT nested IS NULL, CAST(nested.event AS JSON), CAST(nested.events[1] AS JSON), CAST(nested.eventsbyname['first'] AS JSON) FROM " + tableName))
+                .matches("VALUES (false, JSON '{\"UserId\":5}', JSON '{\"UserId\":6}', JSON '{\"UserId\":7}')");
+
+        assertUpdate("DROP TABLE " + tableName);
     }
 
     private ParquetMetadata getOnlyParquetDataFileMetadata(String tableName)
@@ -2141,75 +3041,25 @@ public class TestIcebergV3
     }
 
     @Test
-    void testWriteCustomSridAllowedWhenMatching()
-    {
-        String hadoopTableName = "hadoop_geometry_custom_srid_match_" + randomNameSuffix();
-        Path hadoopTableLocation = dataDirectory.resolve(hadoopTableName);
-
-        Schema schema = new Schema(
-                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "geom", Types.GeometryType.of("EPSG:3857")));
-
-        HADOOP_TABLES.create(
-                schema,
-                PartitionSpec.unpartitioned(),
-                SortOrder.unsorted(),
-                ImmutableMap.of(
-                        "format-version", "3",
-                        "write.format.default", "PARQUET"),
-                hadoopTableLocation.toString());
-
-        String registered = "registered_geom_custom_srid_match_" + randomNameSuffix();
-        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')"
-                .formatted(registered, hadoopTableLocation));
-
-        assertUpdate("INSERT INTO " + registered + " VALUES (1, ST_SetSRID(ST_GeometryFromText('POINT Z (1 2 3)'), 3857))", 1);
-
-        assertThat(query("SELECT ST_AsEWKT(geom) FROM " + registered))
-                .matches("VALUES VARCHAR 'SRID=3857;POINT Z (1 2 3)'");
-
-        assertUpdate("DROP TABLE " + registered);
-    }
-
-    @Test
     void testUnsupportedGeographyAlgorithm()
     {
-        String hadoopTableName = "hadoop_unsupported_algo_" + randomNameSuffix();
-        Path hadoopTableLocation = dataDirectory.resolve(hadoopTableName);
-
-        Schema schema = new Schema(
-                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "geog", Types.GeographyType.of("OGC:CRS84", EdgeAlgorithm.VINCENTY)));
-
-        HADOOP_TABLES.create(
-                schema,
-                PartitionSpec.unpartitioned(),
-                SortOrder.unsorted(),
-                ImmutableMap.of(
-                        "format-version", "3",
-                        "write.format.default", "PARQUET"),
-                hadoopTableLocation.toString());
-
-        String registered = "registered_unsupported_algo_" + randomNameSuffix();
-        assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')"
-                .formatted(registered, hadoopTableLocation));
-
-        assertQueryFails(
-                "SELECT * FROM " + registered,
-                ".*Unsupported geography algorithm.*");
-
-        assertUpdate("DROP TABLE " + registered);
+        assertUnsupportedGeographyType(Types.GeographyType.of("OGC:CRS84", EdgeAlgorithm.VINCENTY), ".*Unsupported geography algorithm.*");
     }
 
     @Test
     void testUnsupportedGeographyCrs()
     {
-        String hadoopTableName = "hadoop_unsupported_crs_" + randomNameSuffix();
+        assertUnsupportedGeographyType(Types.GeographyType.of("EPSG:3857", EdgeAlgorithm.SPHERICAL), ".*Unsupported geography CRS.*");
+    }
+
+    private void assertUnsupportedGeographyType(Types.GeographyType geographyType, @Language("RegExp") String expectedMessageRegExp)
+    {
+        String hadoopTableName = "hadoop_unsupported_geog_" + randomNameSuffix();
         Path hadoopTableLocation = dataDirectory.resolve(hadoopTableName);
 
         Schema schema = new Schema(
                 Types.NestedField.optional(1, "id", Types.IntegerType.get()),
-                Types.NestedField.optional(2, "geog", Types.GeographyType.of("EPSG:3857", EdgeAlgorithm.SPHERICAL)));
+                Types.NestedField.optional(2, "geog", geographyType));
 
         HADOOP_TABLES.create(
                 schema,
@@ -2220,15 +3070,15 @@ public class TestIcebergV3
                         "write.format.default", "PARQUET"),
                 hadoopTableLocation.toString());
 
-        String registered = "registered_unsupported_crs_" + randomNameSuffix();
+        String registered = "registered_unsupported_geog_" + randomNameSuffix();
         assertUpdate("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')"
                 .formatted(registered, hadoopTableLocation));
-
-        assertQueryFails(
-                "SELECT * FROM " + registered,
-                ".*Unsupported geography CRS.*");
-
-        assertUpdate("DROP TABLE " + registered);
+        try {
+            assertQueryFails("SELECT * FROM " + registered, expectedMessageRegExp);
+        }
+        finally {
+            assertUpdate("DROP TABLE " + registered);
+        }
     }
 
     @Test
@@ -2245,7 +3095,6 @@ public class TestIcebergV3
                     "(TIMESTAMP '2024-01-15 11:00:00.000000001 UTC', 3)," +
                     "(TIMESTAMP '2024-01-15 11:30:45.123456789 UTC', 4)", 4);
 
-            // Debug: Check what's actually in the table
             assertThat(query("SELECT d, b FROM " + tableName + " ORDER BY b"))
                     .matches("VALUES " +
                             "(TIMESTAMP '2024-01-15 10:00:00.000000001 UTC', INTEGER '1'), " +
@@ -2253,7 +3102,7 @@ public class TestIcebergV3
                             "(TIMESTAMP '2024-01-15 11:00:00.000000001 UTC', INTEGER '3'), " +
                             "(TIMESTAMP '2024-01-15 11:30:45.123456789 UTC', INTEGER '4')");
 
-            // Test filter at hour boundary - this is the failing case
+            // Test filter at hour boundary
             assertThat(query("SELECT b FROM " + tableName + " WHERE d >= TIMESTAMP '2024-01-15 11:00:00.000000000 UTC' ORDER BY b"))
                     .matches("VALUES INTEGER '3', INTEGER '4'");
         }
@@ -2559,6 +3408,12 @@ public class TestIcebergV3
     private static void appendDataFile(Table table, FileFormat format, Record record, StructLike partition)
             throws IOException
     {
+        appendDataFile(table, format, List.of(record), partition);
+    }
+
+    private static void appendDataFile(Table table, FileFormat format, List<Record> records, StructLike partition)
+            throws IOException
+    {
         String dataPath = Path.of(table.location()).resolve("data")
                 .resolve(UUID.randomUUID() + "." + format.name().toLowerCase(ENGLISH))
                 .toString();
@@ -2568,7 +3423,9 @@ public class TestIcebergV3
                 .spec(table.spec())
                 .partition(partition)
                 .build()) {
-            writer.write(record);
+            for (Record record : records) {
+                writer.write(record);
+            }
             writer.close();
             table.newFastAppend().appendFile(writer.toDataFile()).commit();
         }

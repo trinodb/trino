@@ -26,7 +26,6 @@ import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Multimaps;
 import com.google.common.collect.SetMultimap;
 import com.google.common.collect.Sets;
-import com.google.common.io.Closer;
 import com.google.common.primitives.ImmutableLongArray;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -86,10 +85,12 @@ import io.trino.metadata.Split;
 import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.operator.RetryPolicy;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.server.DynamicFilterService;
 import io.trino.spi.ErrorCode;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.exchange.Exchange;
 import io.trino.spi.exchange.ExchangeContext;
 import io.trino.spi.exchange.ExchangeId;
@@ -118,9 +119,6 @@ import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import jakarta.annotation.Nullable;
 
-import java.io.Closeable;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.lang.ref.SoftReference;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -351,7 +349,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 nodePartitioningManager,
                 session,
                 maxPartitionCount);
-        Closer closer = Closer.create();
+        UncheckedCloser closer = UncheckedCloser.create();
         NodeAllocator nodeAllocator = closer.register(nodeAllocatorService.getNodeAllocator(session));
         try {
             scheduler = new Scheduler(
@@ -453,8 +451,27 @@ public class EventDrivenFaultTolerantQueryScheduler
         return stageRegistry.getTotalCpuTime();
     }
 
+    @Override
+    public long getPhysicalInputDataSize()
+    {
+        return stageRegistry.getPhysicalInputDataSize();
+    }
+
+    @Override
+    public long getPhysicalWrittenDataSize()
+    {
+        return stageRegistry.getPhysicalWrittenDataSize();
+    }
+
+    @Override
+    public long getOutputDataSize()
+    {
+        return stageRegistry.getOutputDataSize();
+    }
+
+    @VisibleForTesting
     @ThreadSafe
-    private static class StageRegistry
+    static class StageRegistry
     {
         private final QueryStateMachine queryStateMachine;
         private final Metadata metadata;
@@ -593,6 +610,33 @@ public class EventDrivenFaultTolerantQueryScheduler
                     .mapToLong(stage -> stage.getTotalCpuTime().toMillis())
                     .sum();
             return new Duration(millis, MILLISECONDS);
+        }
+
+        public long getPhysicalInputDataSize()
+        {
+            long bytes = 0;
+            for (SqlStage stage : stages.values()) {
+                bytes += stage.getPhysicalInputDataSize();
+            }
+            return bytes;
+        }
+
+        public long getPhysicalWrittenDataSize()
+        {
+            long bytes = 0;
+            for (SqlStage stage : stages.values()) {
+                bytes += stage.getPhysicalWrittenDataSize();
+            }
+            return bytes;
+        }
+
+        public long getOutputDataSize()
+        {
+            SqlStage rootStage = stages.get(StageId.create(queryStateMachine.getQueryId(), plan.get().getFragment().getId()));
+            if (rootStage == null) {
+                return 0;
+            }
+            return rootStage.getOutputDataSize();
         }
 
         public void failTaskRemotely(TaskId taskId, Throwable failureCause)
@@ -956,7 +1000,7 @@ public class EventDrivenFaultTolerantQueryScheduler
             }
         }
 
-        private Optional<Throwable> closeAndAddSuppressed(Optional<Throwable> existingFailure, Closeable closeable)
+        private Optional<Throwable> closeAndAddSuppressed(Optional<Throwable> existingFailure, UncheckedCloseable closeable)
         {
             try {
                 closeable.close();
@@ -1502,7 +1546,7 @@ public class EventDrivenFaultTolerantQueryScheduler
                 boolean speculative,
                 boolean eager)
         {
-            Closer closer = Closer.create();
+            UncheckedCloser closer = UncheckedCloser.create();
 
             try {
                 PlanFragment fragment = subPlan.getFragment();
@@ -2817,14 +2861,9 @@ public class EventDrivenFaultTolerantQueryScheduler
 
         public void abort()
         {
-            Closer closer = createStageExecutionCloser();
+            UncheckedCloser closer = createStageExecutionCloser();
             closer.register(stage::abort);
-            try {
-                closer.close();
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closer.close();
         }
 
         public void fail(Throwable t)
@@ -2833,20 +2872,15 @@ public class EventDrivenFaultTolerantQueryScheduler
                 // stage already done; ignore
                 return;
             }
-            Closer closer = createStageExecutionCloser();
+            UncheckedCloser closer = createStageExecutionCloser();
             closer.register(() -> stage.fail(t));
-            try {
-                closer.close();
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
-            }
+            closer.close();
             taskDescriptorLoadingComplete();
         }
 
-        private Closer createStageExecutionCloser()
+        private UncheckedCloser createStageExecutionCloser()
         {
-            Closer closer = Closer.create();
+            UncheckedCloser closer = UncheckedCloser.create();
             closer.register(taskSource);
             closer.register(this::closeExchange);
             return closer;

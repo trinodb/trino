@@ -20,9 +20,11 @@ import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session;
 import io.trino.execution.TaskId;
+import io.trino.execution.v2.V2DriverAccounting;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.context.MemoryTrackingContext;
 import io.trino.operator.OperationTimer.OperationTiming;
+import io.trino.operator.TaskContext.TaskStatsAccumulator;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
@@ -75,6 +77,8 @@ public class DriverContext
     private final AtomicReference<Optional<Duration>> blockedTimeout = new AtomicReference<>(Optional.empty());
 
     private final MemoryTrackingContext driverMemoryContext;
+    @Nullable
+    private volatile V2DriverAccounting v2Accounting;
 
     private final DriverYieldSignal yieldSignal;
 
@@ -230,7 +234,19 @@ public class DriverContext
 
     public long getMemoryUsage()
     {
-        return driverMemoryContext.getUserMemory();
+        V2DriverAccounting accounting = v2Accounting;
+        return (accounting != null ? accounting.getMemoryUsage() : 0) + driverMemoryContext.getUserMemory();
+    }
+
+    @Nullable
+    public V2DriverAccounting getV2Accounting()
+    {
+        return v2Accounting;
+    }
+
+    public void setV2Accounting(@Nullable V2DriverAccounting v2Accounting)
+    {
+        this.v2Accounting = v2Accounting;
     }
 
     public long getRevocableMemoryUsage()
@@ -250,6 +266,10 @@ public class DriverContext
 
     public long getInputDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getInputDataSize();
+        }
         OperatorContext inputOperator = getFirst(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getInputDataSize();
@@ -259,6 +279,10 @@ public class DriverContext
 
     public long getInputPositions()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getInputPositions();
+        }
         OperatorContext inputOperator = getFirst(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getInputPositions();
@@ -268,6 +292,10 @@ public class DriverContext
 
     public long getOutputDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getOutputDataSize();
+        }
         OperatorContext inputOperator = getLast(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getOutputDataSize();
@@ -277,6 +305,10 @@ public class DriverContext
 
     public long getOutputPositions()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getOutputPositions();
+        }
         OperatorContext inputOperator = getLast(operatorContexts, null);
         if (inputOperator != null) {
             return inputOperator.getOutputPositions();
@@ -286,6 +318,10 @@ public class DriverContext
 
     public long getWriterInputDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getWriterInputDataSize();
+        }
         // Avoid using stream api for performance reasons
         long writerInputDataSize = 0;
         for (OperatorContext context : operatorContexts) {
@@ -296,6 +332,10 @@ public class DriverContext
 
     public long getPhysicalWrittenDataSize()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getPhysicalWrittenDataSize();
+        }
         // Avoid using stream api for performance reasons
         long physicalWrittenBytes = 0;
         for (OperatorContext context : operatorContexts) {
@@ -316,6 +356,10 @@ public class DriverContext
 
     public List<OperatorStats> getOperatorStats()
     {
+        V2DriverAccounting accounting = v2Accounting;
+        if (accounting != null) {
+            return accounting.getOperatorStats();
+        }
         ImmutableList.Builder<OperatorStats> builder = ImmutableList.builderWithExpectedSize(operatorContexts.size());
         for (OperatorContext operatorContext : operatorContexts) {
             builder.add(operatorContext.getOperatorStats());
@@ -372,6 +416,126 @@ public class DriverContext
     {
         // endNanos is always valid once executionEndTime is not null
         return nanosBetween(createNanos, executionEndTime == null ? System.nanoTime() : endNanos.get());
+    }
+
+    // A driver that has finished but has not yet been removed from the pipeline still counts as
+    // running or blocked in driver counts, but is excluded from fully-blocked and blocked reasons.
+    enum SummarizedDriverState
+    {
+        QUEUED,
+        RUNNING,
+        BLOCKED,
+        FINISHED_RUNNING,
+        FINISHED_BLOCKED,
+    }
+
+    SummarizedDriverState accumulateSummarizedStats(TaskStatsAccumulator accumulator, boolean inputPipeline, boolean outputPipeline)
+    {
+        accumulator.totalScheduledTime += getTotalScheduledTimeNanos();
+        accumulator.totalCpuTime += getTotalCpuTimeNanos();
+
+        BlockedMonitor blockedMonitor = this.blockedMonitor.get();
+        accumulator.totalBlockedTime += getTotalBlockedTimeNanos(blockedMonitor);
+
+        Instant executionStartTime = this.executionStartTime.get();
+        Instant executionEndTime = this.executionEndTime.get();
+        boolean started = executionStartTime != null;
+        boolean unfinished = started && executionEndTime == null;
+        boolean fullyBlocked = blockedMonitor != null;
+
+        OperatorContext firstOperator = null;
+        OperatorContext lastOperator = null;
+        long spilledDataSize = 0;
+        long writerInputDataSize = 0;
+        long physicalWrittenDataSize = 0;
+        for (OperatorContext operator : operatorContexts) {
+            if (firstOperator == null) {
+                firstOperator = operator;
+            }
+            lastOperator = operator;
+
+            spilledDataSize += operator.getSpilledBytes();
+            writerInputDataSize += operator.getWriterInputDataSize();
+            physicalWrittenDataSize += operator.getPhysicalWrittenDataSize();
+            if (unfinished) {
+                BlockedReason blockedReason = operator.getBlockedReason();
+                if (blockedReason != null) {
+                    accumulator.addBlockedReason(blockedReason);
+                }
+            }
+        }
+
+        accumulator.spilledDataSize += spilledDataSize;
+        accumulator.writerInputDataSize += writerInputDataSize;
+        accumulator.physicalWrittenDataSize += physicalWrittenDataSize;
+
+        if (v2Accounting != null) {
+            // a V2 driver records its operator stats in its V2 accounting rather than in operator contexts
+            accumulateV2SummarizedStats(accumulator, inputPipeline, outputPipeline, unfinished);
+        }
+
+        if (firstOperator != null) {
+            long inputBlockedWallNanos = 0;
+            if (inputPipeline) {
+                inputBlockedWallNanos = firstOperator.getBlockedWallNanos();
+                accumulator.physicalInputDataSize += firstOperator.getPhysicalInputDataSize();
+                accumulator.physicalInputPositions += firstOperator.getPhysicalInputPositions();
+                accumulator.physicalInputReadTime += firstOperator.getPhysicalInputReadTimeNanos();
+
+                accumulator.internalNetworkInputDataSize += firstOperator.getInternalNetworkInputDataSize();
+                accumulator.internalNetworkInputPositions += firstOperator.getInternalNetworkPositions();
+
+                accumulator.processedInputDataSize += firstOperator.getInputDataSize();
+                accumulator.processedInputPositions += firstOperator.getInputPositions();
+                accumulator.inputBlockedTime += inputBlockedWallNanos;
+            }
+
+            if (outputPipeline) {
+                long outputBlockedWallNanos = inputPipeline && firstOperator == lastOperator ? inputBlockedWallNanos : lastOperator.getBlockedWallNanos();
+                accumulator.outputDataSize += lastOperator.getOutputDataSize();
+                accumulator.outputPositions += lastOperator.getOutputPositions();
+                accumulator.outputBlockedTime += outputBlockedWallNanos;
+            }
+        }
+
+        if (!started) {
+            return SummarizedDriverState.QUEUED;
+        }
+        if (unfinished) {
+            return fullyBlocked ? SummarizedDriverState.BLOCKED : SummarizedDriverState.RUNNING;
+        }
+        return fullyBlocked ? SummarizedDriverState.FINISHED_BLOCKED : SummarizedDriverState.FINISHED_RUNNING;
+    }
+
+    // TODO: add the V2OperatorStats counters to the accumulator directly, instead of building a DriverStats
+    private void accumulateV2SummarizedStats(TaskStatsAccumulator accumulator, boolean inputPipeline, boolean outputPipeline, boolean unfinished)
+    {
+        DriverStats driverStats = getDriverStats();
+        accumulator.spilledDataSize += driverStats.getSpilledDataSize().toBytes();
+        accumulator.writerInputDataSize += getWriterInputDataSize();
+        accumulator.physicalWrittenDataSize += driverStats.getPhysicalWrittenDataSize().toBytes();
+        if (unfinished) {
+            accumulator.addBlockedReasons(driverStats.getBlockedReasons());
+        }
+
+        if (inputPipeline) {
+            accumulator.physicalInputDataSize += driverStats.getPhysicalInputDataSize().toBytes();
+            accumulator.physicalInputPositions += driverStats.getPhysicalInputPositions();
+            accumulator.physicalInputReadTime += driverStats.getPhysicalInputReadTime().roundTo(NANOSECONDS);
+
+            accumulator.internalNetworkInputDataSize += driverStats.getInternalNetworkInputDataSize().toBytes();
+            accumulator.internalNetworkInputPositions += driverStats.getInternalNetworkInputPositions();
+
+            accumulator.processedInputDataSize += driverStats.getProcessedInputDataSize().toBytes();
+            accumulator.processedInputPositions += driverStats.getProcessedInputPositions();
+            accumulator.inputBlockedTime += driverStats.getInputBlockedTime().roundTo(NANOSECONDS);
+        }
+
+        if (outputPipeline) {
+            accumulator.outputDataSize += driverStats.getOutputDataSize().toBytes();
+            accumulator.outputPositions += driverStats.getOutputPositions();
+            accumulator.outputBlockedTime += driverStats.getOutputBlockedTime().roundTo(NANOSECONDS);
+        }
     }
 
     public DriverStats getDriverStats()
@@ -465,7 +629,7 @@ public class DriverContext
                 executionEndTime,
                 queuedTime.convertToMostSuccinctTimeUnit(),
                 elapsedTime.convertToMostSuccinctTimeUnit(),
-                succinctBytes(driverMemoryContext.getUserMemory()),
+                succinctBytes(getMemoryUsage()),
                 succinctBytes(driverMemoryContext.getRevocableMemory()),
                 succinctBytes(spilledDataSize),
                 new Duration(totalScheduledTime, NANOSECONDS).convertToMostSuccinctTimeUnit(),

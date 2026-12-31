@@ -14,10 +14,12 @@
 package io.trino;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.math.IntMath;
 import com.google.inject.Inject;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterConfig.DynamicFilterWaitPolicy;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.CompressionCodec;
@@ -39,7 +41,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
 
-import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.execution.QueryManagerConfig.FAULT_TOLERANT_EXECUTION_MAX_PARTITION_COUNT_LIMIT;
 import static io.trino.execution.QueryManagerConfig.MAX_TASK_RETRY_ATTEMPTS;
@@ -52,7 +54,6 @@ import static io.trino.spi.session.PropertyMetadata.enumProperty;
 import static io.trino.spi.session.PropertyMetadata.integerProperty;
 import static io.trino.spi.session.PropertyMetadata.longProperty;
 import static io.trino.spi.session.PropertyMetadata.stringProperty;
-import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.TimeZoneKey.getTimeZoneKey;
 import static io.trino.type.CharVarcharCoercion.LEGACY;
@@ -114,6 +115,8 @@ public final class SystemSessionProperties
     public static final String ITERATIVE_OPTIMIZER_TIMEOUT = "iterative_optimizer_timeout";
     public static final String ENABLE_FORCED_EXCHANGE_BELOW_GROUP_ID = "enable_forced_exchange_below_group_id";
     public static final String EXCHANGE_COMPRESSION_CODEC = "exchange_compression_codec";
+    public static final String EXCHANGE_ADAPTIVE_COMPRESSION_ENABLED = "exchange_adaptive_compression_enabled";
+    public static final String EXCHANGE_PACKED_BLOCK_ENCODINGS_ENABLED = "exchange_packed_block_encodings_enabled";
     public static final String ENABLE_INTERMEDIATE_AGGREGATIONS = "enable_intermediate_aggregations";
     public static final String PUSH_AGGREGATION_THROUGH_OUTER_JOIN = "push_aggregation_through_outer_join";
     public static final String PUSH_PARTIAL_AGGREGATION_THROUGH_JOIN = "push_partial_aggregation_through_join";
@@ -131,6 +134,8 @@ public final class SystemSessionProperties
     public static final String PREFER_PARTIAL_AGGREGATION = "prefer_partial_aggregation";
     public static final String OPTIMIZE_TOP_N_RANKING = "optimize_top_n_ranking";
     public static final String MAX_GROUPING_SETS = "max_grouping_sets";
+    public static final String CONCURRENT_METADATA_ENABLED = "concurrent_metadata_enabled";
+    public static final String CONCURRENT_METADATA_MAX_CONCURRENCY = "concurrent_metadata_max_concurrency";
     public static final String ENABLE_STATS_CALCULATOR = "enable_stats_calculator";
     public static final String STATISTICS_PRECALCULATION_FOR_PUSHDOWN_ENABLED = "statistics_precalculation_for_pushdown_enabled";
     public static final String COLLECT_PLAN_STATISTICS_FOR_ALL_QUERIES = "collect_plan_statistics_for_all_queries";
@@ -144,8 +149,14 @@ public final class SystemSessionProperties
     public static final String COMPLEX_EXPRESSION_PUSHDOWN = "complex_expression_pushdown";
     public static final String PREDICATE_PUSHDOWN_USE_TABLE_PROPERTIES = "predicate_pushdown_use_table_properties";
     public static final String ENABLE_DYNAMIC_FILTERING = "enable_dynamic_filtering";
+    public static final String ENABLE_BLOOM_DYNAMIC_FILTERING = "enable_bloom_dynamic_filtering";
+    public static final String BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT = "bloom_dynamic_filtering_wait_timeout";
     public static final String ENABLE_DYNAMIC_ROW_FILTERING = "enable_dynamic_row_filtering";
     public static final String DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD = "dynamic_row_filtering_selectivity_threshold";
+    public static final String DYNAMIC_FILTERING_WAIT_POLICY = "dynamic_filtering_wait_policy";
+    public static final String DYNAMIC_FILTERING_MAX_WAIT = "dynamic_filtering_max_wait";
+    public static final String DYNAMIC_FILTERING_BLOCKING_MAX_WAIT = "dynamic_filtering_blocking_max_wait";
+    public static final String DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK = "dynamic_filtering_gated_min_probe_work";
     public static final String QUERY_MAX_MEMORY_PER_NODE = "query_max_memory_per_node";
     public static final String IGNORE_DOWNSTREAM_PREFERENCES = "ignore_downstream_preferences";
     public static final String FILTERING_SEMI_JOIN_TO_INNER = "rewrite_filtering_semi_join_to_inner_join";
@@ -219,6 +230,7 @@ public final class SystemSessionProperties
     public static final String USE_EXACT_PARTITIONING = "use_exact_partitioning";
     public static final String USE_COST_BASED_PARTITIONING = "use_cost_based_partitioning";
     public static final String PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT = "push_filter_into_values_max_row_count";
+    public static final String EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT = "evaluate_unnest_over_values_max_row_count";
     public static final String FORCE_SPILLING_JOIN = "force_spilling_join";
     public static final String JOIN_SHORT_CIRCUIT_ENABLED = "join_short_circuit_enabled";
     public static final String PAGE_PARTITIONING_BUFFER_POOL_SIZE = "page_partitioning_buffer_pool_size";
@@ -226,7 +238,11 @@ public final class SystemSessionProperties
     public static final String CLOSE_IDLE_WRITERS_TRIGGER_DURATION = "close_idle_writers_trigger_duration";
     public static final String COLUMNAR_FILTER_EVALUATION_ENABLED = "columnar_filter_evaluation_enabled";
     public static final String COLUMNAR_PROJECTION_ENABLED = "columnar_projection_enabled";
+    public static final String VECTORIZED_EXPRESSIONS_ENABLED = "vectorized_expressions_enabled";
+    public static final String FLAT_AGGREGATION_STATE_ENABLED = "flat_aggregation_state_enabled";
+    public static final String FUSED_AGGREGATION_UPDATE_ENABLED = "fused_aggregation_update_enabled";
     public static final String ADAPTIVE_FILTER_REORDERING_ENABLED = "adaptive_filter_reordering_enabled";
+    public static final String FLAT_SORT_BUFFER_ENABLED = "flat_sort_buffer_enabled";
     public static final String SPOOLING_ENABLED = "spooling_enabled";
     public static final String DEBUG_ADAPTIVE_PLANNER = "debug_adaptive_planner";
     public static final String SOURCE_PAGES_VALIDATION_ENABLED = "output_pages_validation_enabled";
@@ -276,15 +292,12 @@ public final class SystemSessionProperties
                         "Maximum estimated size of a table that can be broadcast when using automatic join type selection",
                         optimizerConfig.getJoinMaxBroadcastTableSize(),
                         false),
-                new PropertyMetadata<>(
+                doubleProperty(
                         JOIN_MULTI_CLAUSE_INDEPENDENCE_FACTOR,
                         "Scales the strength of independence assumption for selectivity estimates of multi-clause joins",
-                        DOUBLE,
-                        Double.class,
                         optimizerConfig.getJoinMultiClauseIndependenceFactor().toDouble(),
-                        false,
                         value -> validateDoubleRange(value, JOIN_MULTI_CLAUSE_INDEPENDENCE_FACTOR, 0.0, 1.0),
-                        value -> value),
+                        false),
                 booleanProperty(
                         DETERMINE_PARTITION_COUNT_FOR_WRITE_ENABLED,
                         "Determine the number of partitions based on amount of data read and processed by the query for write queries",
@@ -349,11 +362,7 @@ public final class SystemSessionProperties
                         TASK_SCALE_WRITERS_MAX_WRITER_MEMORY_PERCENTAGE,
                         "Maximum percentage of memory per node that can be used by concurrent writers within a task before stopping writer scaling",
                         taskManagerConfig.getScaleWritersMaxWriterMemoryPercentage(),
-                        value -> {
-                            if (value < 0.0 || value > 100.0) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be between 0.0 and 100.0: %s", TASK_SCALE_WRITERS_MAX_WRITER_MEMORY_PERCENTAGE, value));
-                            }
-                        },
+                        value -> validateDoubleRange(value, TASK_SCALE_WRITERS_MAX_WRITER_MEMORY_PERCENTAGE, 0.0, 100.0),
                         false),
                 dataSizeProperty(
                         WRITER_SCALING_MIN_DATA_PROCESSED,
@@ -466,6 +475,7 @@ public final class SystemSessionProperties
                         QUERY_PRIORITY,
                         "The priority of queries. Larger numbers are higher priority",
                         1,
+                        value -> validateIntegerValue(value, QUERY_PRIORITY, 1, false),
                         false),
                 booleanProperty(
                         USE_TABLE_SCAN_NODE_PARTITIONING,
@@ -483,24 +493,19 @@ public final class SystemSessionProperties
                         JoinReorderingStrategy.class,
                         optimizerConfig.getJoinReorderingStrategy(),
                         false),
-                new PropertyMetadata<>(
+                integerProperty(
                         MAX_REORDERED_JOINS,
                         "The maximum number of joins to reorder as one group in cost-based join reordering",
-                        INTEGER,
-                        Integer.class,
                         optimizerConfig.getMaxReorderedJoins(),
-                        false,
                         value -> {
-                            int intValue = (int) value;
-                            if (intValue < 2) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be greater than or equal to 2: %s", MAX_REORDERED_JOINS, intValue));
+                            if (value < 2) {
+                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be greater than or equal to 2: %s", MAX_REORDERED_JOINS, value));
                             }
-                            if (intValue > 62) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be less than or equal to 62: %s", MAX_REORDERED_JOINS, intValue));
+                            if (value > 62) {
+                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be less than or equal to 62: %s", MAX_REORDERED_JOINS, value));
                             }
-                            return intValue;
                         },
-                        value -> value),
+                        false),
                 booleanProperty(
                         COLOCATED_JOIN,
                         "Use a colocated join when possible",
@@ -541,6 +546,16 @@ public final class SystemSessionProperties
                         "Compression codec used for data in exchanges, supports NONE, LZ4, ZSTD",
                         CompressionCodec.class,
                         featuresConfig.getExchangeCompressionCodec(),
+                        false),
+                booleanProperty(
+                        EXCHANGE_ADAPTIVE_COMPRESSION_ENABLED,
+                        "Skip compressing exchange data where earlier data of the same stream did not compress",
+                        featuresConfig.isExchangeAdaptiveCompressionEnabled(),
+                        false),
+                booleanProperty(
+                        EXCHANGE_PACKED_BLOCK_ENCODINGS_ENABLED,
+                        "Serialize exchange data with packed block encodings",
+                        featuresConfig.isExchangePackedBlockEncodingsEnabled(),
                         false),
                 booleanProperty(
                         ENABLE_INTERMEDIATE_AGGREGATIONS,
@@ -589,20 +604,16 @@ public final class SystemSessionProperties
                         true,
                         true),
                 booleanProperty(
-                        // Useful to make EXPLAIN or SHOW STATS provide stats for a query involving TopN
                         USE_PARTIAL_DISTINCT_LIMIT,
                         "Use partial Distinct Limit",
                         true,
                         true),
-                new PropertyMetadata<>(
+                integerProperty(
                         MAX_RECURSION_DEPTH,
                         "Maximum recursion depth for recursive common table expression",
-                        INTEGER,
-                        Integer.class,
                         featuresConfig.getMaxRecursionDepth(),
-                        false,
                         value -> validateIntegerValue(value, MAX_RECURSION_DEPTH, 1, false),
-                        object -> object),
+                        false),
                 enumProperty(
                         MARK_DISTINCT_STRATEGY,
                         "Deprecated. Strategy to use for distinct aggregations.",
@@ -631,6 +642,17 @@ public final class SystemSessionProperties
                         featuresConfig.getMaxGroupingSets(),
                         true),
                 booleanProperty(
+                        CONCURRENT_METADATA_ENABLED,
+                        "Look up the tables of a query and their statistics concurrently, in catalogs that support it",
+                        featuresConfig.isConcurrentMetadataEnabled(),
+                        false),
+                integerProperty(
+                        CONCURRENT_METADATA_MAX_CONCURRENCY,
+                        "Maximum number of concurrent metadata lookups for a query",
+                        featuresConfig.getConcurrentMetadataMaxConcurrency(),
+                        value -> validateIntegerValue(value, CONCURRENT_METADATA_MAX_CONCURRENCY, 1, false),
+                        false),
+                booleanProperty(
                         ENABLE_STATS_CALCULATOR,
                         "Enable statistics calculator",
                         optimizerConfig.isEnableStatsCalculator(),
@@ -652,7 +674,7 @@ public final class SystemSessionProperties
                         Integer.class,
                         null,
                         false,
-                        value -> min(taskManagerConfig.getMaxDriversPerTask(), validateNullablePositiveIntegerValue(value, MAX_DRIVERS_PER_TASK)),
+                        value -> min(taskManagerConfig.getMaxDriversPerTask(), validateIntegerValue(value, MAX_DRIVERS_PER_TASK, 1, true)),
                         object -> object),
                 booleanProperty(
                         IGNORE_STATS_CALCULATOR_FAILURES,
@@ -664,15 +686,12 @@ public final class SystemSessionProperties
                         "use a default filter factor for unknown filters in a filter node",
                         optimizerConfig.isDefaultFilterFactorEnabled(),
                         false),
-                new PropertyMetadata<>(
+                doubleProperty(
                         FILTER_CONJUNCTION_INDEPENDENCE_FACTOR,
                         "Scales the strength of independence assumption for selectivity estimates of the conjunction of multiple filters",
-                        DOUBLE,
-                        Double.class,
                         optimizerConfig.getFilterConjunctionIndependenceFactor().toDouble(),
-                        false,
                         value -> validateDoubleRange(value, FILTER_CONJUNCTION_INDEPENDENCE_FACTOR, 0.0, 1.0),
-                        value -> value),
+                        false),
                 booleanProperty(
                         NON_ESTIMATABLE_PREDICATE_APPROXIMATION_ENABLED,
                         "Approximate the cost of filters which cannot be accurately estimated even with complete statistics",
@@ -705,6 +724,16 @@ public final class SystemSessionProperties
                         dynamicFilterConfig.isEnableDynamicFiltering(),
                         false),
                 booleanProperty(
+                        ENABLE_BLOOM_DYNAMIC_FILTERING,
+                        "Filter the probe side of partitioned joins before it is shuffled, with a Bloom filter of each join task's build keys",
+                        dynamicFilterConfig.isBloomFilterEnabled(),
+                        false),
+                durationProperty(
+                        BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT,
+                        "Maximum time the probe side of a join waits for its Bloom filter before it sends rows unfiltered",
+                        dynamicFilterConfig.getBloomFilterWaitTimeout(),
+                        false),
+                booleanProperty(
                         ENABLE_DYNAMIC_ROW_FILTERING,
                         "Enable fine-grained filtering of rows in the scan operator using dynamic filters",
                         dynamicFilterConfig.isEnableDynamicRowFiltering(),
@@ -713,12 +742,29 @@ public final class SystemSessionProperties
                         DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD,
                         "Avoid using dynamic row filters when fraction of rows selected is above threshold",
                         dynamicFilterConfig.getDynamicRowFilterSelectivityThreshold().toDouble(),
-                        value -> {
-                            if (value < 0 || value > 1) {
-                                throw new TrinoException(INVALID_SESSION_PROPERTY, format("%s must be in the range [0, 1]: %s", DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, value));
-                            }
-                        },
+                        value -> validateDoubleRange(value, DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, 0.0, 1.0),
                         false),
+                enumProperty(
+                        DYNAMIC_FILTERING_WAIT_POLICY,
+                        "How long table scans wait for dynamic filters before enumerating splits: FIXED waits for the time the connector requests, ADAPTIVE also uses the query plan",
+                        DynamicFilterWaitPolicy.class,
+                        dynamicFilterConfig.getWaitPolicy(),
+                        false),
+                durationProperty(
+                        DYNAMIC_FILTERING_MAX_WAIT,
+                        "Under the ADAPTIVE wait policy, maximum time from its first split request that a table scan whose path to the join has only streaming operators waits for a dynamic filter. The scan still waits at least for the time its connector requests",
+                        dynamicFilterConfig.getMaxWait(),
+                        false),
+                durationProperty(
+                        DYNAMIC_FILTERING_BLOCKING_MAX_WAIT,
+                        "Under the ADAPTIVE wait policy, maximum time after query scheduling starts that a table scan whose path to the join crosses a blocking operator waits for a dynamic filter predicted to be beneficial. The scan still waits at least for the time its connector requests",
+                        dynamicFilterConfig.getBlockingMaxWait(),
+                        false),
+                dataSizeProperty(
+                        DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK,
+                        "Under the ADAPTIVE wait policy, minimum estimated probe side work for a table scan to wait longer than the connector requests for a dynamic filter whose build side another dynamic filter can reduce",
+                        DataSize.of(1, GIGABYTE),
+                        true),
                 dataSizeProperty(
                         QUERY_MAX_MEMORY_PER_NODE,
                         "Maximum amount of memory a query can use per node",
@@ -765,15 +811,12 @@ public final class SystemSessionProperties
                         "Use legacy window filter pushdown optimizer",
                         optimizerConfig.isUseLegacyWindowFilterPushdown(),
                         false),
-                new PropertyMetadata<>(
+                integerProperty(
                         MAX_UNACKNOWLEDGED_SPLITS_PER_TASK,
                         "Maximum number of leaf splits awaiting delivery to a given task",
-                        INTEGER,
-                        Integer.class,
                         nodeSchedulerConfig.getMaxUnacknowledgedSplitsPerTask(),
-                        false,
                         value -> validateIntegerValue(value, MAX_UNACKNOWLEDGED_SPLITS_PER_TASK, 1, false),
-                        object -> object),
+                        false),
                 booleanProperty(
                         MERGE_PROJECT_WITH_VALUES,
                         "Inline project expressions into values",
@@ -834,13 +877,7 @@ public final class SystemSessionProperties
                         TASK_RETRY_ATTEMPTS_PER_TASK,
                         "Maximum number of task retry attempts per single task",
                         queryManagerConfig.getTaskRetryAttemptsPerTask(),
-                        value -> {
-                            if (value < 0 || value > MAX_TASK_RETRY_ATTEMPTS) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 0 and not greater than %s", TASK_RETRY_ATTEMPTS_PER_TASK, MAX_TASK_RETRY_ATTEMPTS));
-                            }
-                        },
+                        value -> validateIntegerValue(value, TASK_RETRY_ATTEMPTS_PER_TASK, 0, MAX_TASK_RETRY_ATTEMPTS, false),
                         false),
                 integerProperty(
                         MAX_TASKS_WAITING_FOR_EXECUTION_PER_QUERY,
@@ -864,15 +901,9 @@ public final class SystemSessionProperties
                         false),
                 doubleProperty(
                         RETRY_DELAY_SCALE_FACTOR,
-                        "Maximum delay before initiating a retry attempt. Delay increases exponentially for each subsequent attempt starting from 'retry_initial_delay'",
+                        "Factor by which retry delay is scaled on subsequent failures",
                         queryManagerConfig.getRetryDelayScaleFactor(),
-                        value -> {
-                            if (value < 1.0) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0", RETRY_DELAY_SCALE_FACTOR));
-                            }
-                        },
+                        value -> validateDoubleMinimum(value, RETRY_DELAY_SCALE_FACTOR, 1.0),
                         false),
                 booleanProperty(
                         HIDE_INACCESSIBLE_COLUMNS,
@@ -1030,13 +1061,7 @@ public final class SystemSessionProperties
                         FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER,
                         "Multiplier used for heuristic estimation is stage is small; the bigger the more conservative estimation is",
                         queryManagerConfig.getFaultTolerantExecutionSmallStageSourceSizeMultiplier(),
-                        value -> {
-                            if (value < 1.0) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER, value));
-                            }
-                        },
+                        value -> validateDoubleMinimum(value, FAULT_TOLERANT_EXECUTION_SMALL_STAGE_SOURCE_SIZE_MULTIPLIER, 1.0),
                         true),
                 booleanProperty(
                         FAULT_TOLERANT_EXECUTION_SMALL_STAGE_REQUIRE_NO_MORE_PARTITIONS,
@@ -1062,13 +1087,7 @@ public final class SystemSessionProperties
                         FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO,
                         "The ratio of difference in estimated size of right and left side of join to consider reordering",
                         queryManagerConfig.getFaultTolerantExecutionAdaptiveJoinReorderingSizeDifferenceRatio().toDouble(),
-                        value -> {
-                            if (value < 1.0) {
-                                throw new TrinoException(
-                                        INVALID_SESSION_PROPERTY,
-                                        format("%s must be greater than or equal to 1.0: %s", FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO, value));
-                            }
-                        },
+                        value -> validateDoubleMinimum(value, FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_SIZE_DIFFERENCE_RATIO, 1.0),
                         true),
                 dataSizeProperty(
                         FAULT_TOLERANT_EXECUTION_ADAPTIVE_JOIN_REORDERING_MIN_SIZE_THRESHOLD,
@@ -1138,6 +1157,11 @@ public final class SystemSessionProperties
                         "Maximum number of rows in values for which filter is pushed down into values",
                         optimizerConfig.getPushFilterIntoValuesMaxRowCount(),
                         false),
+                integerProperty(
+                        EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT,
+                        "Maximum number of rows produced by replacing unnest of constant arrays and maps with values",
+                        optimizerConfig.getEvaluateUnnestOverValuesMaxRowCount(),
+                        false),
                 booleanProperty(
                         FORCE_SPILLING_JOIN,
                         "Force the usage of spliing join operator in favor of the non-spilling one, even if spill is not enabled",
@@ -1159,9 +1183,29 @@ public final class SystemSessionProperties
                         featuresConfig.isColumnarProjectionEnabled(),
                         false),
                 booleanProperty(
+                        VECTORIZED_EXPRESSIONS_ENABLED,
+                        "Evaluates supported filters and projections many rows at a time, with vector instructions where the hardware supports them; requires columnar evaluation",
+                        featuresConfig.isVectorizedExpressionsEnabled(),
+                        false),
+                booleanProperty(
+                        FLAT_AGGREGATION_STATE_ENABLED,
+                        "Store eligible fixed-width hash aggregation states in one flat row per group",
+                        featuresConfig.isFlatAggregationStateEnabled(),
+                        false),
+                booleanProperty(
+                        FUSED_AGGREGATION_UPDATE_ENABLED,
+                        "Update the flat states of hash aggregations together in generated loops; requires flat aggregation state",
+                        featuresConfig.isFusedAggregationUpdateEnabled(),
+                        false),
+                booleanProperty(
                         ADAPTIVE_FILTER_REORDERING_ENABLED,
                         "Reorder conjunctive/disjunctive filter terms at runtime based on observed selectivity and performance",
                         featuresConfig.isAdaptiveFilterReorderingEnabled(),
+                        false),
+                booleanProperty(
+                        FLAT_SORT_BUFFER_ENABLED,
+                        "Use a flat sort buffer where supported",
+                        featuresConfig.isFlatSortBufferEnabled(),
                         false),
                 integerProperty(
                         PAGE_PARTITIONING_BUFFER_POOL_SIZE,
@@ -1418,9 +1462,7 @@ public final class SystemSessionProperties
 
     public static int getQueryPriority(Session session)
     {
-        Integer priority = session.getSystemProperty(QUERY_PRIORITY, Integer.class);
-        checkArgument(priority > 0, "Query priority must be positive");
-        return priority;
+        return session.getSystemProperty(QUERY_PRIORITY, Integer.class);
     }
 
     public static Duration getSplitConcurrencyAdjustmentInterval(Session session)
@@ -1450,9 +1492,7 @@ public final class SystemSessionProperties
 
     public static DataSize getAggregationOperatorUnspillMemoryLimit(Session session)
     {
-        DataSize memoryLimitForMerge = session.getSystemProperty(AGGREGATION_OPERATOR_UNSPILL_MEMORY_LIMIT, DataSize.class);
-        checkArgument(memoryLimitForMerge.toBytes() >= 0, "%s must be positive", AGGREGATION_OPERATOR_UNSPILL_MEMORY_LIMIT);
-        return memoryLimitForMerge;
+        return session.getSystemProperty(AGGREGATION_OPERATOR_UNSPILL_MEMORY_LIMIT, DataSize.class);
     }
 
     public static Duration getOptimizerTimeout(Session session)
@@ -1468,6 +1508,16 @@ public final class SystemSessionProperties
     public static CompressionCodec getExchangeCompressionCodec(Session session)
     {
         return session.getSystemProperty(EXCHANGE_COMPRESSION_CODEC, CompressionCodec.class);
+    }
+
+    public static boolean isExchangeAdaptiveCompressionEnabled(Session session)
+    {
+        return session.getSystemProperty(EXCHANGE_ADAPTIVE_COMPRESSION_ENABLED, Boolean.class);
+    }
+
+    public static boolean isExchangePackedBlockEncodingsEnabled(Session session)
+    {
+        return session.getSystemProperty(EXCHANGE_PACKED_BLOCK_ENCODINGS_ENABLED, Boolean.class);
     }
 
     public static boolean isEnableIntermediateAggregations(Session session)
@@ -1562,6 +1612,16 @@ public final class SystemSessionProperties
         return session.getSystemProperty(MAX_GROUPING_SETS, Integer.class);
     }
 
+    public static boolean isConcurrentMetadataEnabled(Session session)
+    {
+        return session.getSystemProperty(CONCURRENT_METADATA_ENABLED, Boolean.class);
+    }
+
+    public static int getConcurrentMetadataMaxConcurrency(Session session)
+    {
+        return session.getSystemProperty(CONCURRENT_METADATA_MAX_CONCURRENCY, Integer.class);
+    }
+
     private static void validateHideInaccessibleColumns(boolean value, boolean defaultValue)
     {
         if (defaultValue && !value) {
@@ -1578,19 +1638,13 @@ public final class SystemSessionProperties
         return OptionalInt.of(value);
     }
 
-    private static void validateValueIsPowerOfTwo(Object value, String property)
+    private static void validateValueIsPowerOfTwo(int value, String property)
     {
-        int intValue = (int) value;
-        if (Integer.bitCount(intValue) != 1) {
+        if (!IntMath.isPowerOfTwo(value)) {
             throw new TrinoException(
                     INVALID_SESSION_PROPERTY,
-                    format("%s must be a power of 2: %s", property, intValue));
+                    format("%s must be a power of 2: %s", property, value));
         }
-    }
-
-    private static Integer validateNullablePositiveIntegerValue(Object value, String property)
-    {
-        return validateIntegerValue(value, property, 1, true);
     }
 
     private static Integer validateIntegerValue(Object value, String property, int lowerBoundIncluded, boolean allowNull)
@@ -1626,15 +1680,22 @@ public final class SystemSessionProperties
         }
     }
 
-    private static double validateDoubleRange(Object value, String property, double lowerBoundIncluded, double upperBoundIncluded)
+    private static void validateDoubleRange(double value, String property, double lowerBoundIncluded, double upperBoundIncluded)
     {
-        double doubleValue = (double) value;
-        if (doubleValue < lowerBoundIncluded || doubleValue > upperBoundIncluded) {
+        if (!Double.isFinite(value) || value < lowerBoundIncluded || value > upperBoundIncluded) {
             throw new TrinoException(
                     INVALID_SESSION_PROPERTY,
-                    format("%s must be in the range [%.2f, %.2f]: %.2f", property, lowerBoundIncluded, upperBoundIncluded, doubleValue));
+                    format("%s must be in the range [%s, %s]: %s", property, lowerBoundIncluded, upperBoundIncluded, value));
         }
-        return doubleValue;
+    }
+
+    private static void validateDoubleMinimum(double value, String property, double lowerBoundIncluded)
+    {
+        if (Double.isNaN(value) || value < lowerBoundIncluded) {
+            throw new TrinoException(
+                    INVALID_SESSION_PROPERTY,
+                    format("%s must be greater than or equal to %s: %s", property, lowerBoundIncluded, value));
+        }
     }
 
     public static boolean isEnableStatsCalculator(Session session)
@@ -1697,6 +1758,16 @@ public final class SystemSessionProperties
         return session.getSystemProperty(ENABLE_DYNAMIC_FILTERING, Boolean.class);
     }
 
+    public static boolean isEnableBloomDynamicFiltering(Session session)
+    {
+        return session.getSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, Boolean.class);
+    }
+
+    public static Duration getBloomDynamicFilteringWaitTimeout(Session session)
+    {
+        return session.getSystemProperty(BLOOM_DYNAMIC_FILTERING_WAIT_TIMEOUT, Duration.class);
+    }
+
     public static boolean isEnableDynamicRowFiltering(Session session)
     {
         return session.getSystemProperty(ENABLE_DYNAMIC_ROW_FILTERING, Boolean.class);
@@ -1705,6 +1776,26 @@ public final class SystemSessionProperties
     public static double getDynamicRowFilterSelectivityThreshold(Session session)
     {
         return session.getSystemProperty(DYNAMIC_ROW_FILTERING_SELECTIVITY_THRESHOLD, Double.class);
+    }
+
+    public static DynamicFilterWaitPolicy getDynamicFilteringWaitPolicy(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_WAIT_POLICY, DynamicFilterWaitPolicy.class);
+    }
+
+    public static Duration getDynamicFilteringMaxWait(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_MAX_WAIT, Duration.class);
+    }
+
+    public static Duration getDynamicFilteringBlockingMaxWait(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_BLOCKING_MAX_WAIT, Duration.class);
+    }
+
+    public static DataSize getDynamicFilteringGatedMinProbeWork(Session session)
+    {
+        return session.getSystemProperty(DYNAMIC_FILTERING_GATED_MIN_PROBE_WORK, DataSize.class);
     }
 
     public static DataSize getQueryMaxMemoryPerNode(Session session)
@@ -2067,6 +2158,11 @@ public final class SystemSessionProperties
         return session.getSystemProperty(PUSH_FILTER_INTO_VALUES_MAX_ROW_COUNT, Integer.class);
     }
 
+    public static int getEvaluateUnnestOverValuesMaxRowCount(Session session)
+    {
+        return session.getSystemProperty(EVALUATE_UNNEST_OVER_VALUES_MAX_ROW_COUNT, Integer.class);
+    }
+
     public static boolean isForceSpillingOperator(Session session)
     {
         return session.getSystemProperty(FORCE_SPILLING_JOIN, Boolean.class);
@@ -2102,9 +2198,29 @@ public final class SystemSessionProperties
         return session.getSystemProperty(COLUMNAR_PROJECTION_ENABLED, Boolean.class);
     }
 
+    public static boolean isVectorizedExpressionsEnabled(Session session)
+    {
+        return session.getSystemProperty(VECTORIZED_EXPRESSIONS_ENABLED, Boolean.class);
+    }
+
+    public static boolean isFlatAggregationStateEnabled(Session session)
+    {
+        return session.getSystemProperty(FLAT_AGGREGATION_STATE_ENABLED, Boolean.class);
+    }
+
+    public static boolean isFusedAggregationUpdateEnabled(Session session)
+    {
+        return session.getSystemProperty(FUSED_AGGREGATION_UPDATE_ENABLED, Boolean.class);
+    }
+
     public static boolean isAdaptiveFilterReorderingEnabled(Session session)
     {
         return session.getSystemProperty(ADAPTIVE_FILTER_REORDERING_ENABLED, Boolean.class);
+    }
+
+    public static boolean isFlatSortBufferEnabled(Session session)
+    {
+        return session.getSystemProperty(FLAT_SORT_BUFFER_ENABLED, Boolean.class);
     }
 
     public static boolean isSpoolingEnabled(Session session)

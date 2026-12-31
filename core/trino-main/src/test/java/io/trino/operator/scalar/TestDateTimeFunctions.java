@@ -248,25 +248,110 @@ public class TestDateTimeFunctions
     }
 
     @Test
+    public void testFromUnixTimeNanosDecimalRange()
+    {
+        // largest valid values
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '2251799813685247999999'"))
+                .matches("TIMESTAMP '+73326-09-12 09:14:45.247999999 Pacific/Apia'");
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '2251799813685247999999.499'"))
+                .matches("TIMESTAMP '+73326-09-12 09:14:45.247999999 Pacific/Apia'");
+
+        // smallest valid values
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '-2251799813685248000000'"))
+                .matches("TIMESTAMP '-69387-04-22 16:18:18.752000000 Pacific/Apia'");
+        assertThat(assertions.function("from_unixtime_nanos", "DECIMAL '-2251799813685248000000.499'"))
+                .matches("TIMESTAMP '-69387-04-22 16:18:18.752000000 Pacific/Apia'");
+
+        // just outside of the timestamp with time zone range
+        assertInvalidFromUnixTimeNanosDecimal("2251799813685248000000");
+        assertInvalidFromUnixTimeNanosDecimal("2251799813685247999999.500");
+        assertInvalidFromUnixTimeNanosDecimal("-2251799813685248000001");
+        assertInvalidFromUnixTimeNanosDecimal("-2251799813685248000000.500");
+
+        // far outside of the timestamp with time zone range
+        assertInvalidFromUnixTimeNanosDecimal("10000000000000000000000");
+        assertInvalidFromUnixTimeNanosDecimal("-10000000000000000000000");
+        assertInvalidFromUnixTimeNanosDecimal("10000000000000000000000.123");
+        assertInvalidFromUnixTimeNanosDecimal("-10000000000000000000000.123");
+    }
+
+    @Test
+    public void testFromUnixTimeNanosDecimalWithOverflowingSeconds()
+    {
+        assertInvalidFromUnixTimeNanosDecimal("9223372036854775808000000000");
+        assertInvalidFromUnixTimeNanosDecimal("-9223372036854775808000000001");
+        assertInvalidFromUnixTimeNanosDecimal("18446744073709551616000000000");
+        assertInvalidFromUnixTimeNanosDecimal("-18446744073709551616000000000");
+        assertInvalidFromUnixTimeNanosDecimal("18446744073709551616000000000.123");
+        assertInvalidFromUnixTimeNanosDecimal("-18446744073709551616000000000.123");
+        assertInvalidFromUnixTimeNanosDecimal("18446744074944119506000000005");
+        assertInvalidFromUnixTimeNanosDecimal("-18446744074944119506000000005");
+        assertInvalidFromUnixTimeNanosDecimal("99999999999999999999999999999999999999");
+        assertInvalidFromUnixTimeNanosDecimal("-99999999999999999999999999999999999999");
+    }
+
+    private void assertInvalidFromUnixTimeNanosDecimal(String unixTimeNanos)
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("from_unixtime_nanos(DECIMAL '%s')".formatted(unixTimeNanos))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+
+        assertTrinoExceptionThrownBy(assertions.expression("from_unixtime_nanos(a)")
+                .binding("a", "DECIMAL '%s'".formatted(unixTimeNanos))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+    }
+
+    @Test
     public void testFromUnixTimeWithOffset()
     {
         assertThat(assertions.function("from_unixtime", "980172245", "1", "10"))
                 .matches("TIMESTAMP '2001-01-22 15:14:05.000 +01:10'");
 
-        // test invalid minute offsets
-        assertTrinoExceptionThrownBy(assertions.function("from_unixtime", "0", "1", "10000")::evaluate)
-                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+        // test largest valid offsets
+        assertThat(assertions.function("from_unixtime", "0", "14", "0"))
+                .matches("TIMESTAMP '1970-01-01 14:00:00.000 +14:00'");
+        assertThat(assertions.function("from_unixtime", "0", "-14", "0"))
+                .matches("TIMESTAMP '1969-12-31 10:00:00.000 -14:00'");
+        assertThat(assertions.function("from_unixtime", "0", "0", "840"))
+                .matches("TIMESTAMP '1970-01-01 14:00:00.000 +14:00'");
+        assertThat(assertions.function("from_unixtime", "0", "0", "-840"))
+                .matches("TIMESTAMP '1969-12-31 10:00:00.000 -14:00'");
 
-        assertTrinoExceptionThrownBy(assertions.function("from_unixtime", "0", "10000", "0")::evaluate)
-                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
-
-        assertTrinoExceptionThrownBy(assertions.function("from_unixtime", "0", "-100", "100")::evaluate)
-                .hasErrorCode(INVALID_FUNCTION_ARGUMENT);
+        // test invalid offsets
+        assertInvalidFromUnixTimeOffset("14", "1", "Invalid offset minutes 841");
+        assertInvalidFromUnixTimeOffset("-14", "-1", "Invalid offset minutes -841");
+        assertInvalidFromUnixTimeOffset("1", "10000", "Invalid offset minutes 10060");
+        assertInvalidFromUnixTimeOffset("10000", "0", "Invalid offset minutes 600000");
+        assertInvalidFromUnixTimeOffset("-100", "100", "Invalid offset minutes -5900");
 
         // test millisecond overflow
         assertTrinoExceptionThrownBy(assertions.function("from_unixtime", "123456789123456789", "1", "1")::evaluate)
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
                 .hasMessage("Millis overflow: 9223372036854775807");
+    }
+
+    @Test
+    public void testFromUnixTimeWithOverflowingOffset()
+    {
+        // hours to minutes conversion overflows
+        assertInvalidFromUnixTimeOffset("4611686018427387904", "0", "Invalid offset: 4611686018427387904 hours 0 minutes");
+        assertInvalidFromUnixTimeOffset("-4611686018427387904", "0", "Invalid offset: -4611686018427387904 hours 0 minutes");
+        assertInvalidFromUnixTimeOffset("4611686018427387905", "30", "Invalid offset: 4611686018427387905 hours 30 minutes");
+        assertInvalidFromUnixTimeOffset("-4611686018427387905", "-30", "Invalid offset: -4611686018427387905 hours -30 minutes");
+
+        // adding minutes overflows
+        assertInvalidFromUnixTimeOffset("153722867280912930", "9223372036854775807", "Invalid offset: 153722867280912930 hours 9223372036854775807 minutes");
+        assertInvalidFromUnixTimeOffset("-153722867280912930", "-9223372036854775807", "Invalid offset: -153722867280912930 hours -9223372036854775807 minutes");
+    }
+
+    private void assertInvalidFromUnixTimeOffset(String hours, String minutes, String message)
+    {
+        assertTrinoExceptionThrownBy(assertions.function("from_unixtime", "0", hours, minutes)::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(message);
+
+        assertTrinoExceptionThrownBy(assertions.expression("from_unixtime(0, BIGINT '%s', BIGINT '%s')".formatted(hours, minutes))::evaluate)
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(message);
     }
 
     @Test

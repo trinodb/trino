@@ -39,11 +39,14 @@ class TestFileSystemSpoolingConfig
                 .setLayout(SIMPLE)
                 .setEncryptionEnabled(true)
                 .setExplicitAckEnabled(true)
+                .setExplicitAckMaxPending(65536)
+                .setExplicitAckThreads(4)
                 .setTtl(new Duration(12, TimeUnit.HOURS))
                 .setDirectAccessTtl(new Duration(1, TimeUnit.HOURS))
                 .setPruningEnabled(true)
                 .setPruningInterval(new Duration(5, TimeUnit.MINUTES))
-                .setPruningBatchSize(250));
+                .setPruningBatchSize(1000)
+                .setPruningThreads(8));
     }
 
     @Test
@@ -57,11 +60,14 @@ class TestFileSystemSpoolingConfig
                 .put("fs.layout", "PARTITIONED")
                 .put("fs.segment.encryption", "false")
                 .put("fs.segment.explicit-ack", "false")
+                .put("fs.segment.explicit-ack.max-pending", "1024")
+                .put("fs.segment.explicit-ack.threads", "2")
                 .put("fs.segment.ttl", "1h")
                 .put("fs.segment.direct.ttl", "2h")
                 .put("fs.segment.pruning.enabled", "false")
                 .put("fs.segment.pruning.interval", "12h")
                 .put("fs.segment.pruning.batch-size", "5")
+                .put("fs.segment.pruning.threads", "4")
                 .buildOrThrow();
 
         FileSystemSpoolingConfig expected = new FileSystemSpoolingConfig()
@@ -72,11 +78,14 @@ class TestFileSystemSpoolingConfig
                 .setLayout(PARTITIONED)
                 .setEncryptionEnabled(false)
                 .setExplicitAckEnabled(false)
+                .setExplicitAckMaxPending(1024)
+                .setExplicitAckThreads(2)
                 .setTtl(new Duration(1, TimeUnit.HOURS))
                 .setDirectAccessTtl(new Duration(2, TimeUnit.HOURS))
                 .setPruningEnabled(false)
                 .setPruningInterval(new Duration(12, TimeUnit.HOURS))
-                .setPruningBatchSize(5);
+                .setPruningBatchSize(5)
+                .setPruningThreads(4);
 
         assertFullMapping(properties, expected);
     }

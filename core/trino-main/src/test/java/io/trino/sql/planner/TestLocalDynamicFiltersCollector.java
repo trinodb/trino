@@ -480,6 +480,35 @@ public class TestLocalDynamicFiltersCollector
     }
 
     @Test
+    public void testMultipleComparisonsSingleFilterAndProbeColumn()
+    {
+        LocalDynamicFiltersCollector collector = new LocalDynamicFiltersCollector(TEST_SESSION);
+        DynamicFilterId filterId = new DynamicFilterId("filter");
+        collector.register(ImmutableSet.of(filterId));
+        SymbolAllocator symbolAllocator = emptySymbolAllocator();
+
+        Symbol symbol = symbolAllocator.newSymbol("symbol", BIGINT);
+        ColumnHandle column = new TestingColumnHandle("column");
+        // Same dynamic filter applied twice to one probe column, as in a join on l.x >= r.y AND l.x <= r.y.
+        DynamicFilter filter = createDynamicFilter(
+                collector,
+                ImmutableList.of(
+                        new DynamicFilters.Descriptor(filterId, symbol.toSymbolReference(), GREATER_THAN_OR_EQUAL),
+                        new DynamicFilters.Descriptor(filterId, symbol.toSymbolReference(), LESS_THAN_OR_EQUAL)),
+                ImmutableMap.of(symbol, column));
+
+        CompletableFuture<?> isBlocked = filter.isBlocked();
+        assertThat(isBlocked.isDone()).isFalse();
+
+        collector.collectDynamicFilterDomains(ImmutableMap.of(filterId, Domain.multipleValues(BIGINT, ImmutableList.of(1L, 2L, 3L))));
+
+        assertThat(filter.isComplete()).isTrue();
+        assertThat(isBlocked.isDone()).isTrue();
+        assertThat(filter.getCurrentPredicate()).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                column, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 1L, true, 3L, true)), false))));
+    }
+
+    @Test
     public void testIsNotDistinctFrom()
     {
         LocalDynamicFiltersCollector collector = new LocalDynamicFiltersCollector(TEST_SESSION);

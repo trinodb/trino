@@ -34,6 +34,7 @@ import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
+import io.trino.spi.connector.ConcurrentConnectorMetadata;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorCapabilities;
@@ -60,6 +61,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableLayout;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableProperties;
+import io.trino.spi.connector.ConnectorTableSchema;
 import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.ConnectorViewDefinition;
@@ -180,7 +182,7 @@ public class MockConnector
     private final Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles;
     private final Optional<ConnectorNodePartitioningProvider> partitioningProvider;
     private final Optional<ConnectorAccessControl> accessControl;
-    private final Function<SchemaTableName, List<List<?>>> data;
+    private final BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data;
     private final Function<SchemaTableName, Metrics> metrics;
     private final Function<SchemaTableName, Metrics> splitSourceMetrics;
     private final Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources;
@@ -199,6 +201,7 @@ public class MockConnector
     private final WriterScalingOptions writerScalingOptions;
     private final Supplier<Set<ConnectorCapabilities>> capabilities;
     private final boolean allowSplittingReadIntoMultipleSubQueries;
+    private final boolean concurrentMetadata;
     private final boolean singleStatementWritesOnly;
     private final Supplier<ConnectorTransactionHandle> beginTransaction;
     private final Consumer<ConnectorTransactionHandle> commit;
@@ -244,7 +247,7 @@ public class MockConnector
             Optional<Function<ConnectorSession, Set<String>>> listEnabledRoles,
             Optional<ConnectorNodePartitioningProvider> partitioningProvider,
             Optional<ConnectorAccessControl> accessControl,
-            Function<SchemaTableName, List<List<?>>> data,
+            BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data,
             Function<SchemaTableName, Metrics> metrics,
             Function<SchemaTableName, Metrics> splitSourceMetrics,
             Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources,
@@ -263,6 +266,7 @@ public class MockConnector
             WriterScalingOptions writerScalingOptions,
             Supplier<Set<ConnectorCapabilities>> capabilities,
             boolean allowSplittingReadIntoMultipleSubQueries,
+            boolean concurrentMetadata,
             boolean singleStatementWritesOnly,
             Supplier<ConnectorTransactionHandle> beginTransaction,
             Consumer<ConnectorTransactionHandle> commit,
@@ -326,6 +330,7 @@ public class MockConnector
         this.writerScalingOptions = requireNonNull(writerScalingOptions, "writerScalingOptions is null");
         this.capabilities = requireNonNull(capabilities, "capabilities is null");
         this.allowSplittingReadIntoMultipleSubQueries = allowSplittingReadIntoMultipleSubQueries;
+        this.concurrentMetadata = concurrentMetadata;
         this.singleStatementWritesOnly = singleStatementWritesOnly;
         this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
         this.commit = requireNonNull(commit, "commit is null");
@@ -1085,6 +1090,58 @@ public class MockConnector
         }
 
         @Override
+        public Optional<ConcurrentConnectorMetadata> getConcurrentMetadata()
+        {
+            if (!concurrentMetadata) {
+                return Optional.empty();
+            }
+            return Optional.of(new ConcurrentConnectorMetadata()
+            {
+                @Override
+                public Optional<ConnectorMaterializedViewDefinition> getMaterializedView(ConnectorSession session, SchemaTableName viewName)
+                {
+                    return MockConnectorMetadata.this.getMaterializedView(session, viewName);
+                }
+
+                @Override
+                public Optional<CatalogSchemaTableName> redirectTable(ConnectorSession session, SchemaTableName tableName)
+                {
+                    return MockConnectorMetadata.this.redirectTable(session, tableName);
+                }
+
+                @Override
+                public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
+                {
+                    return MockConnectorMetadata.this.getView(session, viewName);
+                }
+
+                @Override
+                public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName, Optional<ConnectorTableVersion> startVersion, Optional<ConnectorTableVersion> endVersion)
+                {
+                    return MockConnectorMetadata.this.getTableHandle(session, tableName, startVersion, endVersion);
+                }
+
+                @Override
+                public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle table)
+                {
+                    return MockConnectorMetadata.this.getTableSchema(session, table);
+                }
+
+                @Override
+                public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle tableHandle)
+                {
+                    return MockConnectorMetadata.this.getColumnHandles(session, tableHandle);
+                }
+
+                @Override
+                public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
+                {
+                    return MockConnectorMetadata.this.getTableStatistics(session, tableHandle);
+                }
+            });
+        }
+
+        @Override
         public BeginTableExecuteResult<ConnectorTableExecuteHandle, ConnectorTableHandle> beginTableExecute(ConnectorSession session, ConnectorTableExecuteHandle tableExecuteHandle, ConnectorTableHandle updatedSourceTableHandle)
         {
             return new BeginTableExecuteResult<>(tableExecuteHandle, updatedSourceTableHandle);
@@ -1204,7 +1261,7 @@ public class MockConnector
                     .map(MockConnectorColumnHandle::type)
                     .collect(toImmutableList());
             Map<String, Integer> columnIndexes = getColumnIndexes(tableName);
-            List<List<?>> records = data.apply(tableName).stream()
+            List<List<?>> records = data.apply(tableName, split).stream()
                     .map(record -> {
                         ImmutableList.Builder<Object> projectedRow = ImmutableList.builder();
                         for (MockConnectorColumnHandle column : projection) {

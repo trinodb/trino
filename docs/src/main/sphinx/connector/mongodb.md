@@ -347,6 +347,9 @@ Creates an ObjectId from a TIMESTAMP WITH TIME ZONE:
 SELECT timestamp_objectid(TIMESTAMP '2021-08-07 17:51:36 +00:00');
 -- 61 0e c8 28 00 00 00 00 00 00 00 00
 ```
+
+The timestamp must be between `1970-01-01 00:00:00 UTC` and
+`2106-02-07 06:28:15 UTC`, the range that an ObjectId can represent.
 :::
 
 In MongoDB, you can filter all the documents created after `2021-08-07 17:51:36`

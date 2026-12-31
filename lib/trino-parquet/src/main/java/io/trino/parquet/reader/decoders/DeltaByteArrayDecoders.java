@@ -43,8 +43,9 @@ public class DeltaByteArrayDecoders
     {
         private final int boundedLength;
 
-        public BoundedVarcharDeltaByteArrayDecoder(VarcharType varcharType)
+        public BoundedVarcharDeltaByteArrayDecoder(VarcharType varcharType, boolean vectorizedDecodingEnabled)
         {
+            super(vectorizedDecodingEnabled);
             checkArgument(
                     !varcharType.isUnbounded(),
                     "Trino type %s is not a bounded varchar",
@@ -79,8 +80,9 @@ public class DeltaByteArrayDecoders
     {
         private final int maxLength;
 
-        public CharDeltaByteArrayDecoder(CharType charType)
+        public CharDeltaByteArrayDecoder(CharType charType, boolean vectorizedDecodingEnabled)
         {
+            super(vectorizedDecodingEnabled);
             this.maxLength = charType.getLength();
         }
 
@@ -101,6 +103,11 @@ public class DeltaByteArrayDecoders
     public static final class BinaryDeltaByteArrayDecoder
             extends AbstractDeltaByteArrayDecoder
     {
+        public BinaryDeltaByteArrayDecoder(boolean vectorizedDecodingEnabled)
+        {
+            super(vectorizedDecodingEnabled);
+        }
+
         @Override
         protected int truncatedLength(Slice slice, int offset, int length)
         {
@@ -118,6 +125,7 @@ public class DeltaByteArrayDecoders
     private abstract static class AbstractDeltaByteArrayDecoder
             implements ValueDecoder<BinaryBuffer>
     {
+        private final boolean vectorizedDecodingEnabled;
         private int[] prefixLengths;
         private int[] suffixLengths;
         private int inputLengthsOffset;
@@ -126,12 +134,17 @@ public class DeltaByteArrayDecoders
         private byte[] firstPrefix = new byte[0];
         private SimpleSliceInputStream input;
 
+        protected AbstractDeltaByteArrayDecoder(boolean vectorizedDecodingEnabled)
+        {
+            this.vectorizedDecodingEnabled = vectorizedDecodingEnabled;
+        }
+
         @Override
         public void init(SimpleSliceInputStream input)
         {
             this.input = requireNonNull(input, "input is null");
-            this.prefixLengths = readDeltaEncodedLengths(input);
-            this.suffixLengths = readDeltaEncodedLengths(input);
+            this.prefixLengths = readDeltaEncodedLengths(input, vectorizedDecodingEnabled);
+            this.suffixLengths = readDeltaEncodedLengths(input, vectorizedDecodingEnabled);
         }
 
         @Override
@@ -331,9 +344,9 @@ public class DeltaByteArrayDecoders
         }
     }
 
-    private static int[] readDeltaEncodedLengths(SimpleSliceInputStream input)
+    private static int[] readDeltaEncodedLengths(SimpleSliceInputStream input, boolean vectorizedDecodingEnabled)
     {
-        DeltaBinaryPackedIntDecoder decoder = new DeltaBinaryPackedIntDecoder();
+        DeltaBinaryPackedIntDecoder decoder = new DeltaBinaryPackedIntDecoder(vectorizedDecodingEnabled);
         decoder.init(input);
         int valueCount = decoder.getValueCount();
         int[] lengths = new int[valueCount];

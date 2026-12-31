@@ -51,6 +51,133 @@ public class TrinoDatabaseMetaData
 {
     private static final String SEARCH_STRING_ESCAPE = "\\";
 
+    private static final ClientTypeSignature VARCHAR_TYPE_SIGNATURE = new ClientTypeSignature(
+            ClientStandardTypes.VARCHAR,
+            ImmutableList.of(ClientTypeSignatureParameter.ofLong(VARCHAR_UNBOUNDED_LENGTH)));
+    private static final ClientTypeSignature BIGINT_TYPE_SIGNATURE = new ClientTypeSignature(ClientStandardTypes.BIGINT);
+    private static final ClientTypeSignature SMALLINT_TYPE_SIGNATURE = new ClientTypeSignature(ClientStandardTypes.SMALLINT);
+    private static final ClientTypeSignature UNKNOWN_TYPE_SIGNATURE = new ClientTypeSignature(ClientStandardTypes.UNKNOWN);
+
+    // Column names and types reproduce those returned by the former server queries,
+    // including where they differ from the JDBC specification (_col3-_col5 in getProcedures,
+    // DATA_TYPE as varchar in getUDTs, and IS_NULLABLE as bigint in getPseudoColumns).
+    private static final List<Column> PROCEDURES_COLUMNS = ImmutableList.of(
+            varcharColumn("PROCEDURE_CAT"),
+            varcharColumn("PROCEDURE_SCHEM"),
+            varcharColumn("PROCEDURE_NAME"),
+            unknownColumn("_col3"),
+            unknownColumn("_col4"),
+            unknownColumn("_col5"),
+            varcharColumn("REMARKS"),
+            bigintColumn("PROCEDURE_TYPE"),
+            varcharColumn("SPECIFIC_NAME"));
+
+    private static final List<Column> PROCEDURE_COLUMNS_COLUMNS = ImmutableList.of(
+            varcharColumn("PROCEDURE_CAT"),
+            varcharColumn("PROCEDURE_SCHEM"),
+            varcharColumn("PROCEDURE_NAME"),
+            varcharColumn("COLUMN_NAME"),
+            bigintColumn("COLUMN_TYPE"),
+            bigintColumn("DATA_TYPE"),
+            varcharColumn("TYPE_NAME"),
+            bigintColumn("PRECISION"),
+            bigintColumn("LENGTH"),
+            bigintColumn("SCALE"),
+            bigintColumn("RADIX"),
+            bigintColumn("NULLABLE"),
+            varcharColumn("REMARKS"),
+            varcharColumn("COLUMN_DEF"),
+            bigintColumn("SQL_DATA_TYPE"),
+            bigintColumn("SQL_DATETIME_SUB"),
+            bigintColumn("CHAR_OCTET_LENGTH"),
+            bigintColumn("ORDINAL_POSITION"),
+            varcharColumn("IS_NULLABLE"),
+            varcharColumn("SPECIFIC_NAME"));
+
+    private static final List<Column> PRIMARY_KEYS_COLUMNS = ImmutableList.of(
+            varcharColumn("TABLE_CAT"),
+            varcharColumn("TABLE_SCHEM"),
+            varcharColumn("TABLE_NAME"),
+            varcharColumn("COLUMN_NAME"),
+            smallintColumn("KEY_SEQ"),
+            varcharColumn("PK_NAME"));
+
+    private static final List<Column> IMPORTED_KEYS_COLUMNS = ImmutableList.of(
+            varcharColumn("PKTABLE_CAT"),
+            varcharColumn("PKTABLE_SCHEM"),
+            varcharColumn("PKTABLE_NAME"),
+            varcharColumn("PKCOLUMN_NAME"),
+            varcharColumn("FKTABLE_CAT"),
+            varcharColumn("FKTABLE_SCHEM"),
+            varcharColumn("FKTABLE_NAME"),
+            varcharColumn("FKCOLUMN_NAME"),
+            smallintColumn("KEY_SEQ"),
+            smallintColumn("UPDATE_RULE"),
+            smallintColumn("DELETE_RULE"),
+            varcharColumn("FK_NAME"),
+            varcharColumn("PK_NAME"),
+            smallintColumn("DEFERRABILITY"));
+
+    private static final List<Column> UDTS_COLUMNS = ImmutableList.of(
+            varcharColumn("TYPE_CAT"),
+            varcharColumn("TYPE_SCHEM"),
+            varcharColumn("TYPE_NAME"),
+            varcharColumn("CLASS_NAME"),
+            varcharColumn("DATA_TYPE"),
+            varcharColumn("REMARKS"),
+            varcharColumn("BASE_TYPE"));
+
+    private static final List<Column> SUPER_TYPES_COLUMNS = ImmutableList.of(
+            varcharColumn("TYPE_CAT"),
+            varcharColumn("TYPE_SCHEM"),
+            varcharColumn("TYPE_NAME"),
+            varcharColumn("SUPERTYPE_CAT"),
+            varcharColumn("SUPERTYPE_SCHEM"),
+            varcharColumn("SUPERTYPE_NAME"));
+
+    private static final List<Column> SUPER_TABLES_COLUMNS = ImmutableList.of(
+            varcharColumn("TABLE_CAT"),
+            varcharColumn("TABLE_SCHEM"),
+            varcharColumn("TABLE_NAME"),
+            varcharColumn("SUPERTABLE_NAME"));
+
+    private static final List<Column> ATTRIBUTES_COLUMNS = ImmutableList.of(
+            varcharColumn("TYPE_CAT"),
+            varcharColumn("TYPE_SCHEM"),
+            varcharColumn("TYPE_NAME"),
+            varcharColumn("ATTR_NAME"),
+            bigintColumn("DATA_TYPE"),
+            varcharColumn("ATTR_TYPE_NAME"),
+            bigintColumn("ATTR_SIZE"),
+            bigintColumn("DECIMAL_DIGITS"),
+            bigintColumn("NUM_PREC_RADIX"),
+            bigintColumn("NULLABLE"),
+            varcharColumn("REMARKS"),
+            varcharColumn("ATTR_DEF"),
+            bigintColumn("SQL_DATA_TYPE"),
+            bigintColumn("SQL_DATETIME_SUB"),
+            bigintColumn("CHAR_OCTET_LENGTH"),
+            bigintColumn("ORDINAL_POSITION"),
+            varcharColumn("IS_NULLABLE"),
+            varcharColumn("SCOPE_CATALOG"),
+            varcharColumn("SCOPE_SCHEMA"),
+            varcharColumn("SCOPE_TABLE"),
+            bigintColumn("SOURCE_DATA_TYPE"));
+
+    private static final List<Column> PSEUDO_COLUMNS_COLUMNS = ImmutableList.of(
+            varcharColumn("TABLE_CAT"),
+            varcharColumn("TABLE_SCHEM"),
+            varcharColumn("TABLE_NAME"),
+            varcharColumn("COLUMN_NAME"),
+            bigintColumn("DATA_TYPE"),
+            bigintColumn("COLUMN_SIZE"),
+            bigintColumn("DECIMAL_DIGITS"),
+            bigintColumn("NUM_PREC_RADIX"),
+            varcharColumn("COLUMN_USAGE"),
+            varcharColumn("REMARKS"),
+            bigintColumn("CHAR_OCTET_LENGTH"),
+            bigintColumn("IS_NULLABLE"));
+
     private final TrinoConnection connection;
     private final boolean assumeLiteralNamesInMetadataCallsForNonConformingClients;
     private final boolean assumeLiteralUnderscoreInMetadataCallsForNonConformingClients;
@@ -922,30 +1049,14 @@ public class TrinoDatabaseMetaData
     public ResultSet getProcedures(String catalog, String schemaPattern, String procedureNamePattern)
             throws SQLException
     {
-        schemaPattern = escapeIfNecessary(schemaPattern);
-        procedureNamePattern = escapeIfNecessary(procedureNamePattern);
-        return selectEmpty("" +
-                "SELECT PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME,\n " +
-                "  null, null, null, REMARKS, PROCEDURE_TYPE, SPECIFIC_NAME\n" +
-                "FROM system.jdbc.procedures\n" +
-                "ORDER BY PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME, SPECIFIC_NAME");
+        return emptyResultSet(PROCEDURES_COLUMNS);
     }
 
     @Override
     public ResultSet getProcedureColumns(String catalog, String schemaPattern, String procedureNamePattern, String columnNamePattern)
             throws SQLException
     {
-        schemaPattern = escapeIfNecessary(schemaPattern);
-        procedureNamePattern = escapeIfNecessary(procedureNamePattern);
-        columnNamePattern = escapeIfNecessary(columnNamePattern);
-        return selectEmpty("" +
-                "SELECT PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME, " +
-                "  COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, TYPE_NAME,\n" +
-                "  PRECISION, LENGTH, SCALE, RADIX,\n" +
-                "  NULLABLE, REMARKS, COLUMN_DEF, SQL_DATA_TYPE, SQL_DATETIME_SUB,\n" +
-                "  CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, SPECIFIC_NAME\n" +
-                "FROM system.jdbc.procedure_columns\n" +
-                "ORDER BY PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME, SPECIFIC_NAME, COLUMN_NAME");
+        return emptyResultSet(PROCEDURE_COLUMNS_COLUMNS);
     }
 
     @Override
@@ -1065,38 +1176,14 @@ public class TrinoDatabaseMetaData
     public ResultSet getPrimaryKeys(String catalog, String schema, String table)
             throws SQLException
     {
-        String query = "SELECT " +
-                " CAST(NULL AS varchar) TABLE_CAT, " +
-                " CAST(NULL AS varchar) TABLE_SCHEM, " +
-                " CAST(NULL AS varchar) TABLE_NAME, " +
-                " CAST(NULL AS varchar) COLUMN_NAME, " +
-                " CAST(NULL AS smallint) KEY_SEQ, " +
-                " CAST(NULL AS varchar) PK_NAME " +
-                "WHERE false";
-        return select(query);
+        return emptyResultSet(PRIMARY_KEYS_COLUMNS);
     }
 
     @Override
     public ResultSet getImportedKeys(String catalog, String schema, String table)
             throws SQLException
     {
-        String query = "SELECT " +
-                " CAST(NULL AS varchar) PKTABLE_CAT, " +
-                " CAST(NULL AS varchar) PKTABLE_SCHEM, " +
-                " CAST(NULL AS varchar) PKTABLE_NAME, " +
-                " CAST(NULL AS varchar) PKCOLUMN_NAME, " +
-                " CAST(NULL AS varchar) FKTABLE_CAT, " +
-                " CAST(NULL AS varchar) FKTABLE_SCHEM, " +
-                " CAST(NULL AS varchar) FKTABLE_NAME, " +
-                " CAST(NULL AS varchar) FKCOLUMN_NAME, " +
-                " CAST(NULL AS smallint) KEY_SEQ, " +
-                " CAST(NULL AS smallint) UPDATE_RULE, " +
-                " CAST(NULL AS smallint) DELETE_RULE, " +
-                " CAST(NULL AS varchar) FK_NAME, " +
-                " CAST(NULL AS varchar) PK_NAME, " +
-                " CAST(NULL AS smallint) DEFERRABILITY " +
-                "WHERE false";
-        return select(query);
+        return emptyResultSet(IMPORTED_KEYS_COLUMNS);
     }
 
     @Override
@@ -1222,13 +1309,7 @@ public class TrinoDatabaseMetaData
     public ResultSet getUDTs(String catalog, String schemaPattern, String typeNamePattern, int[] types)
             throws SQLException
     {
-        schemaPattern = escapeIfNecessary(schemaPattern);
-        typeNamePattern = escapeIfNecessary(typeNamePattern);
-        return selectEmpty("" +
-                "SELECT TYPE_CAT, TYPE_SCHEM, TYPE_NAME,\n" +
-                "  CLASS_NAME, DATA_TYPE, REMARKS, BASE_TYPE\n" +
-                "FROM system.jdbc.udts\n" +
-                "ORDER BY DATA_TYPE, TYPE_CAT, TYPE_SCHEM, TYPE_NAME");
+        return emptyResultSet(UDTS_COLUMNS);
     }
 
     @Override
@@ -1270,42 +1351,21 @@ public class TrinoDatabaseMetaData
     public ResultSet getSuperTypes(String catalog, String schemaPattern, String typeNamePattern)
             throws SQLException
     {
-        schemaPattern = escapeIfNecessary(schemaPattern);
-        typeNamePattern = escapeIfNecessary(typeNamePattern);
-        return selectEmpty("" +
-                "SELECT TYPE_CAT, TYPE_SCHEM, TYPE_NAME,\n" +
-                "  SUPERTYPE_CAT, SUPERTYPE_SCHEM, SUPERTYPE_NAME\n" +
-                "FROM system.jdbc.super_types\n" +
-                "ORDER BY TYPE_CAT, TYPE_SCHEM, TYPE_NAME");
+        return emptyResultSet(SUPER_TYPES_COLUMNS);
     }
 
     @Override
     public ResultSet getSuperTables(String catalog, String schemaPattern, String tableNamePattern)
             throws SQLException
     {
-        schemaPattern = escapeIfNecessary(schemaPattern);
-        tableNamePattern = escapeIfNecessary(tableNamePattern);
-        return selectEmpty("" +
-                "SELECT TABLE_CAT, TABLE_SCHEM, TABLE_NAME, SUPERTABLE_NAME\n" +
-                "FROM system.jdbc.super_tables\n" +
-                "ORDER BY TABLE_CAT, TABLE_SCHEM, TABLE_NAME");
+        return emptyResultSet(SUPER_TABLES_COLUMNS);
     }
 
     @Override
     public ResultSet getAttributes(String catalog, String schemaPattern, String typeNamePattern, String attributeNamePattern)
             throws SQLException
     {
-        schemaPattern = escapeIfNecessary(schemaPattern);
-        typeNamePattern = escapeIfNecessary(typeNamePattern);
-        attributeNamePattern = escapeIfNecessary(attributeNamePattern);
-        return selectEmpty("" +
-                "SELECT TYPE_CAT, TYPE_SCHEM, TYPE_NAME, ATTR_NAME, DATA_TYPE,\n" +
-                "  ATTR_TYPE_NAME, ATTR_SIZE, DECIMAL_DIGITS, NUM_PREC_RADIX, NULLABLE,\n" +
-                "  REMARKS, ATTR_DEF, SQL_DATA_TYPE, SQL_DATETIME_SUB, CHAR_OCTET_LENGTH,\n" +
-                "  ORDINAL_POSITION, IS_NULLABLE, SCOPE_CATALOG, SCOPE_SCHEMA, SCOPE_TABLE,\n" +
-                "SOURCE_DATA_TYPE\n" +
-                "FROM system.jdbc.attributes\n" +
-                "ORDER BY TYPE_CAT, TYPE_SCHEM, TYPE_NAME, ORDINAL_POSITION");
+        return emptyResultSet(ATTRIBUTES_COLUMNS);
     }
 
     @Override
@@ -1428,13 +1488,11 @@ public class TrinoDatabaseMetaData
     public ResultSet getClientInfoProperties()
             throws SQLException
     {
-        ClientTypeSignature varchar = new ClientTypeSignature("varchar", ImmutableList.of(ClientTypeSignatureParameter.ofLong(VARCHAR_UNBOUNDED_LENGTH)));
-
         ImmutableList.Builder<Column> columns = ImmutableList.builder();
-        columns.add(new Column("NAME", "varchar", varchar));
+        columns.add(varcharColumn("NAME"));
         columns.add(new Column("MAX_LEN", "integer", new ClientTypeSignature(ClientStandardTypes.INTEGER)));
-        columns.add(new Column("DEFAULT_VALUE", "varchar", varchar));
-        columns.add(new Column("DESCRIPTION", "varchar", varchar));
+        columns.add(varcharColumn("DEFAULT_VALUE"));
+        columns.add(varcharColumn("DESCRIPTION"));
 
         ImmutableList.Builder<List<Object>> results = ImmutableList.builder();
 
@@ -1474,15 +1532,7 @@ public class TrinoDatabaseMetaData
     public ResultSet getPseudoColumns(String catalog, String schemaPattern, String tableNamePattern, String columnNamePattern)
             throws SQLException
     {
-        schemaPattern = escapeIfNecessary(schemaPattern);
-        tableNamePattern = escapeIfNecessary(tableNamePattern);
-        columnNamePattern = escapeIfNecessary(columnNamePattern);
-        return selectEmpty("" +
-                "SELECT TABLE_CAT, TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, DATA_TYPE,\n" +
-                "  COLUMN_SIZE, DECIMAL_DIGITS, NUM_PREC_RADIX, COLUMN_USAGE, REMARKS,\n" +
-                "  CHAR_OCTET_LENGTH, IS_NULLABLE\n" +
-                "FROM system.jdbc.pseudo_columns\n" +
-                "ORDER BY TABLE_CAT, table_SCHEM, TABLE_NAME, COLUMN_NAME");
+        return emptyResultSet(PSEUDO_COLUMNS_COLUMNS);
     }
 
     @Override
@@ -1510,10 +1560,31 @@ public class TrinoDatabaseMetaData
         return iface.isInstance(this);
     }
 
-    private ResultSet selectEmpty(String sql)
+    private ResultSet emptyResultSet(List<Column> columns)
             throws SQLException
     {
-        return select(sql + " LIMIT 0");
+        connection.checkOpen();
+        return new InMemoryTrinoResultSet(columns, ImmutableList.of());
+    }
+
+    private static Column varcharColumn(String name)
+    {
+        return new Column(name, ClientStandardTypes.VARCHAR, VARCHAR_TYPE_SIGNATURE);
+    }
+
+    private static Column bigintColumn(String name)
+    {
+        return new Column(name, ClientStandardTypes.BIGINT, BIGINT_TYPE_SIGNATURE);
+    }
+
+    private static Column smallintColumn(String name)
+    {
+        return new Column(name, ClientStandardTypes.SMALLINT, SMALLINT_TYPE_SIGNATURE);
+    }
+
+    private static Column unknownColumn(String name)
+    {
+        return new Column(name, ClientStandardTypes.UNKNOWN, UNKNOWN_TYPE_SIGNATURE);
     }
 
     private ResultSet select(String sql)

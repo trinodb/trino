@@ -73,7 +73,7 @@ public class TestQueryManagerConfig
                 .setMaxStateMachineCallbackThreads("1")
                 .setMaxSplitManagerCallbackThreads("100")
                 .setRemoteTaskMaxErrorDuration(new Duration(1, MINUTES))
-                .setRemoteTaskMaxCallbackThreads("1000")
+                .setRemoteTaskMaxCallbackThreads(Integer.toString(max(16, Runtime.getRuntime().availableProcessors())))
                 .setQueryExecutionPolicy("phased")
                 .setQueryMaxRunTime(new Duration(100, DAYS))
                 .setQueryMaxExecutionTime(new Duration(100, DAYS))

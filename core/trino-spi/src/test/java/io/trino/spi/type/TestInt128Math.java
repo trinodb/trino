@@ -20,10 +20,12 @@ import java.math.BigInteger;
 import java.math.RoundingMode;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.Decimals.bigIntegerTenToNth;
 import static io.trino.spi.type.Int128Math.add;
 import static io.trino.spi.type.Int128Math.compareAbsolute;
 import static io.trino.spi.type.Int128Math.divideRoundUp;
+import static io.trino.spi.type.Int128Math.floorDiv;
 import static io.trino.spi.type.Int128Math.multiply;
 import static io.trino.spi.type.Int128Math.multiply256Destructive;
 import static io.trino.spi.type.Int128Math.negate;
@@ -33,7 +35,7 @@ import static io.trino.spi.type.Int128Math.rescaleTruncate;
 import static io.trino.spi.type.Int128Math.shiftLeftMultiPrecision;
 import static io.trino.spi.type.Int128Math.shiftRight;
 import static io.trino.spi.type.Int128Math.shiftRightMultiPrecision;
-import static java.lang.String.format;
+import static java.lang.Integer.toUnsignedLong;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -220,6 +222,13 @@ final class TestInt128Math
         assertMultiply(Integer.MAX_VALUE, Integer.MIN_VALUE, (long) Integer.MAX_VALUE * Integer.MIN_VALUE);
         assertMultiply(new BigInteger("99999999999999"), new BigInteger("-1000000000000000000000000"), new BigInteger("-99999999999999000000000000000000000000"));
         assertMultiply(new BigInteger("12380837221737387489365741632769922889"), 3, new BigInteger("37142511665212162468097224898309768667"));
+        assertMultiply(Long.MIN_VALUE, 0, 0);
+        assertMultiply(Long.MIN_VALUE, 1, Long.MIN_VALUE);
+        assertMultiply(Long.MIN_VALUE, -1, BigInteger.valueOf(Long.MIN_VALUE).negate());
+        assertMultiply(Long.MIN_VALUE, 2, BigInteger.valueOf(Long.MIN_VALUE).multiply(TWO));
+        assertMultiply(Long.MIN_VALUE, Long.MIN_VALUE, BigInteger.valueOf(Long.MIN_VALUE).multiply(BigInteger.valueOf(Long.MIN_VALUE)));
+        assertMultiply(Long.MIN_VALUE, Long.MAX_VALUE, BigInteger.valueOf(Long.MIN_VALUE).multiply(BigInteger.valueOf(Long.MAX_VALUE)));
+        assertMultiply(Long.MAX_VALUE, Long.MIN_VALUE, BigInteger.valueOf(Long.MAX_VALUE).multiply(BigInteger.valueOf(Long.MIN_VALUE)));
     }
 
     @Test
@@ -272,6 +281,8 @@ final class TestInt128Math
     public void testShiftRight()
     {
         assertShiftRight(Int128.valueOf(0), 0, true, Int128.valueOf(0));
+        assertShiftRight(Int128.valueOf(42), 0, false, Int128.valueOf(42));
+        assertShiftRight(Int128.MAX_VALUE, 0, true, Int128.MAX_VALUE);
         assertShiftRight(Int128.valueOf(0), 33, true, Int128.valueOf(0));
 
         assertShiftRight(Int128.valueOf(1), 1, true, Int128.valueOf(1));
@@ -285,6 +296,20 @@ final class TestInt128Math
         assertShiftRight(Int128.valueOf(3L << 33), 34, true, Int128.valueOf(2));
         assertShiftRight(Int128.valueOf(3L << 33), 34, false, Int128.valueOf(1));
         assertShiftRight(Int128.valueOf(BigInteger.valueOf(0x7FFFFFFFFFFFFFFFL).setBit(63).setBit(64)), 1, true, Int128.valueOf(BigInteger.ONE.shiftLeft(64)));
+
+        // shift == 64 rounds based on bit 63 of low
+        assertShiftRight(Int128.valueOf(0, Long.MIN_VALUE), 64, true, Int128.valueOf(1));
+        assertShiftRight(Int128.valueOf(1, Long.MIN_VALUE), 64, true, Int128.valueOf(2));
+        assertShiftRight(Int128.MAX_VALUE, 64, true, Int128.valueOf(0, Long.MIN_VALUE));
+        BigInteger maxDecimalWithBit63 = MAX_DECIMAL.toBigInteger().setBit(63);
+        assertShiftRight(Int128.valueOf(maxDecimalWithBit63), 64, true, Int128.valueOf(maxDecimalWithBit63.shiftRight(64).add(BigInteger.ONE)));
+
+        assertShiftRight(Int128.valueOf(1, 0), 65, true, Int128.valueOf(1));
+        assertShiftRight(Int128.valueOf(1, 0), 65, false, Int128.valueOf(0));
+        assertShiftRight(Int128.MAX_VALUE, 127, true, Int128.valueOf(1));
+        assertShiftRight(Int128.MAX_VALUE, 127, false, Int128.valueOf(0));
+        assertShiftRight(Int128.MAX_VALUE, 128, true, Int128.valueOf(0));
+        assertShiftRight(Int128.MAX_VALUE, 129, false, Int128.valueOf(0));
 
         assertShiftRight(MAX_DECIMAL, 1, true, Int128.valueOf(MAX_DECIMAL.toBigInteger().shiftRight(1).add(BigInteger.ONE)));
         assertShiftRight(MAX_DECIMAL, 66, true, Int128.valueOf(MAX_DECIMAL.toBigInteger().shiftRight(66).add(BigInteger.ONE)));
@@ -343,7 +368,7 @@ final class TestInt128Math
         assertDivideAllSigns(new int[] {1, 1, 0xFFFFFFFF, 0}, new int[] {0xFFFFFFFF, 0x7FFFFFFF, 0, 0});
 
         // qhat is greater than q by 2
-        assertDivideAllSigns(new int[] {1, 1, 0xFFFFFFFF, 0}, new int[] {0xFFFFFFFF, 0x7FFFFFFF, 0, 0});
+        assertDivideAllSigns(Int128.valueOf(0x7FFFFFFFL, Long.MIN_VALUE), 0, Int128.valueOf(0, 0x80000000FFFFFFFFL), 0);
 
         // overflow after multiplyAndSubtract
         assertDivideAllSigns(new int[] {0x00000003, 0x00000000, 0x80000000, 0}, new int[] {0x00000001, 0x00000000, 0x20000000, 0});
@@ -375,11 +400,7 @@ final class TestInt128Math
         assertDivideAllSigns(new int[] {0x0000FFFF, 0x0000FFFF, 0, 0}, new int[] {0x0000FFFF, 0x0000FFFF, 0, 0});
         assertDivideAllSigns(new int[] {0x0000FFFF, 0x0000FFFF, 0, 0}, new int[] {0x00000000, 0x0000FFFF, 0, 0});
         assertDivideAllSigns(new int[] {0x000089AB, 0x00004567, 0x00000123, 0}, new int[] {0x00000000, 0x00000001, 0, 0});
-        assertDivideAllSigns(new int[] {0x000089AB, 0x00004567, 0x00000123, 0}, new int[] {0x00000000, 0x00000001, 0, 0});
         assertDivideAllSigns(new int[] {0x00000000, 0x0000FFFE, 0x00008000, 0}, new int[] {0x0000FFFF, 0x00008000, 0, 0});
-        assertDivideAllSigns(new int[] {0x00000003, 0x00000000, 0x80000000, 0}, new int[] {0x00000001, 0x00000000, 0x20000000, 0});
-        assertDivideAllSigns(new int[] {0x00000003, 0x00000000, 0x00008000, 0}, new int[] {0x00000001, 0x00000000, 0x00002000, 0});
-        assertDivideAllSigns(new int[] {0, 0, 0x00008000, 0x00007FFF}, new int[] {1, 0, 0x00008000, 0});
         assertDivideAllSigns(new int[] {0, 0x0000FFFE, 0, 0x00008000}, new int[] {0x0000FFFF, 0, 0x00008000, 0});
         assertDivideAllSigns(new int[] {0, 0xFFFFFFFE, 0, 0x80000000}, new int[] {0x0000FFFF, 0, 0x80000000, 0});
         assertDivideAllSigns(new int[] {0, 0xFFFFFFFE, 0, 0x80000000}, new int[] {0xFFFFFFFF, 0, 0x80000000, 0});
@@ -397,6 +418,137 @@ final class TestInt128Math
         assertDivideAllSigns("34354576602352622842481633786816220283", 0, "31137583115118564930544829855652258045", 0);
         assertDivideAllSigns("96690614752287690630596513604374991473", 0, "10039352042372909488692220528497751229", 0);
         assertDivideAllSigns("87568357716090115374029040878755891076", 0, "46106713604991337798209343815577148589", 0);
+
+        // quotient is between 2^127 and 2^128
+        assertDivideAllSigns("9999", 37, "316", 0);
+        // quotient rounds up to 2^128
+        assertDivideAllSigns("91876239068653385135111144006577417093", 6, "270000", 0);
+        // quotient rounds up to 2^127
+        assertDivideAllSigns("68056473384187692692674921486353642291", 1, "4", 0);
+
+        // Int128.MAX_VALUE quotient and remainder do not overflow
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.ONE, 0);
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.MAX_VALUE, 0);
+
+        // divisorScaleFactor > 0 rounding boundaries
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.MAX_VALUE, 1);
+        assertDivideAllSigns("1", 0, "1", 1);
+        assertDivideAllSigns("4", 0, "1", 1);
+        assertDivideAllSigns("5", 0, "1", 1);
+        assertDivideAllSigns("14", 0, "1", 1);
+        assertDivideAllSigns("15", 0, "1", 1);
+        assertDivideAllSigns("499", 0, "1", 3);
+        assertDivideAllSigns("500", 0, "1", 3);
+        assertDivideAllSigns("1234", 0, "10", 2);
+        assertDivideAllSigns("1500", 0, "10", 2);
+        assertDivideAllSigns("1", 10, "3", 11);
+        assertDivideAllSigns("15", 10, "3", 11);
+        // scaledDivisor in [2^127, 2^128)
+        assertDivideAllSigns("170141183460469231731687303715884105724", 0, "34028236692093846346337460743176821145", 1);
+        assertDivideAllSigns("170141183460469231731687303715884105725", 0, "34028236692093846346337460743176821145", 1);
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.valueOf("34028236692093846346337460743176821145"), 1);
+        // scaledDivisor >= 2^128
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.valueOf("34028236692093846346337460743176821146"), 1);
+        assertDivideAllSigns(MAX_DECIMAL, 0, MAX_DECIMAL, 37);
+
+        // divideRoundUp with large common scale factors (raw remainder overflows 128 bits, quotient fits)
+        assertDivideAllSigns("40000000000000000000000000000000000000", 10, "99999999999999999999999999999999999999", 10);
+        assertDivideAllSigns("50000000000000000000000000000000000000", 10, "99999999999999999999999999999999999999", 10);
+        assertDivideAllSigns("10000000000000000000000000000000000000", 37, "30000000000000000000000000000000000000", 37);
+        assertDivideAllSigns("20000000000000000000000000000000000000", 37, "30000000000000000000000000000000000000", 37);
+
+        // remainder in [2^127, 2^128) overflows signed Int128
+        assertDivideAllSigns("20000000000000000000000000000000000000", 1, "30000000000000000000000000000000000000", 1);
+        assertDivideAllSigns(Int128.valueOf(TWO.pow(124)), 1, Int128.valueOf(TWO.pow(125)), 1);
+        // remainder is 2^127 + 2 (high == Long.MIN_VALUE, low != 0), overflowing signed Int128
+        assertDivideAllSigns("17014118346046923173168730371588410573", 1, "10000000000000000000000000000000000000", 2);
+        // remainder at signed Int128 boundaries and overflowing 128-bit unsigned
+        assertDivideAllSigns(Int128.MAX_VALUE, 0, Int128.valueOf("10000000000000000000000000000000000000"), 2);
+        Int128 twoTo126 = Int128.valueOf(TWO.pow(126));
+        assertDivideAllSigns(twoTo126, 1, twoTo126, 2);
+
+        // quotient exceeds 128 bits, remainder fits
+        assertDivideAllSigns("10000000000000000000000000000000000000", 2, "1", 0);
+        assertDivideAllSigns("20000000000000000000000000000000000000", 2, "3", 0);
+        // maximum SQL decimal scale factor (38) where quotient is ~250 bits
+        assertDivideAllSigns("10000000000000000000000000000000000000", 38, "3", 0);
+        assertDivideAllSigns(MAX_DECIMAL, 38, Int128.ONE, 0);
+        // rounding with equal dividend and divisor scale factors
+        assertDivideAllSigns("2", 1, "5", 1);
+        assertDivideAllSigns("3", 1, "5", 1);
+
+        // multi-precision rounding edge cases:
+        // short dividend (< divisor word length) with carry from low word, exactly 0.5 -> rounds to 1
+        assertDivideAllSigns("2147483648", "4294967296");
+        // unsigned last-word comparison (2^31 * 2 vs 0x80000000 in word 0, 1 in word 1 -> rounds to 0)
+        assertDivideAllSigns("2147483648", "6442450944");
+        // one-word divisor with unsigned remainder 2^31 -> rounds to 2
+        assertDivideAllSigns("6442450943", "4294967295");
+
+        // quotient boundary around ±2^127:
+        // 2^127 + 2/6 truncates to 2^127 without rounding up (fits when negative, overflows when positive)
+        assertDivideAllSigns("102084710076281539039012382229530463437", 1, "6", 0);
+        // 2^127 + 6/8 truncates to 2^127 and rounds up to 2^127 + 1 (overflows for both signs)
+        assertDivideAllSigns("136112946768375385385349842972707284583", 1, "8", 0);
+
+        // Int128.MIN_VALUE dividend and divisor
+        Int128 twoTo126Minus1 = Int128.valueOf(TWO.pow(126).subtract(BigInteger.ONE));
+        Int128 largeDivisor = Int128.valueOf("10000000000000000000000000000000000000");
+
+        assertDivide(Int128.MIN_VALUE, 0, Int128.ONE, 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-1), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(2), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-2), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(3), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-3), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.MIN_VALUE, 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.MAX_VALUE, 0);
+
+        assertDivide(Int128.ZERO, 0, Int128.MIN_VALUE, 0);
+        assertDivide(Int128.MAX_VALUE, 0, Int128.MIN_VALUE, 0);
+        assertDivide(negate(Int128.MAX_VALUE), 0, Int128.MIN_VALUE, 0);
+        assertDivide(twoTo126, 0, Int128.MIN_VALUE, 0);
+        assertDivide(negate(twoTo126), 0, Int128.MIN_VALUE, 0);
+        assertDivide(twoTo126Minus1, 0, Int128.MIN_VALUE, 0);
+        assertDivide(negate(twoTo126Minus1), 0, Int128.MIN_VALUE, 0);
+
+        // Int128.MIN_VALUE with scale factors
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(10), 0);
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(-10), 0);
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(20), 0);
+        assertDivide(Int128.MIN_VALUE, 1, Int128.valueOf(-20), 0);
+        assertDivide(Int128.MIN_VALUE, 38, Int128.valueOf(3), 0);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.ONE, 1);
+        assertDivide(Int128.MIN_VALUE, 0, Int128.valueOf(-1), 1);
+        assertDivide(Int128.MIN_VALUE, 0, largeDivisor, 2);
+        assertDivide(twoTo126, 5, Int128.MIN_VALUE, 5);
+        assertDivide(twoTo126Minus1, 5, Int128.MIN_VALUE, 5);
+
+        assertThatThrownBy(() -> divideRoundUp(0, 1, 0, 0, 0, 1))
+                .isInstanceOf(ArithmeticException.class)
+                .hasMessage("Division by zero");
+    }
+
+    @Test
+    void testFloorDiv()
+    {
+        Int128 twoTo126 = Int128.valueOf(TWO.pow(126));
+        Int128 negativeTwoTo126 = Int128.valueOf(TWO.pow(126).negate());
+
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.ONE)).isEqualTo(Int128.MIN_VALUE);
+        assertThatThrownBy(() -> floorDiv(Int128.MIN_VALUE, Int128.valueOf(-1)))
+                .isInstanceOf(ArithmeticException.class)
+                .hasMessage("Overflow");
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(2))).isEqualTo(negativeTwoTo126);
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(-2))).isEqualTo(twoTo126);
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(3))).isEqualTo(Int128.valueOf("-56713727820156410577229101238628035243"));
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.valueOf(-3))).isEqualTo(Int128.valueOf("56713727820156410577229101238628035242"));
+        assertThat(floorDiv(Int128.MIN_VALUE, Int128.MIN_VALUE)).isEqualTo(Int128.ONE);
+        assertThat(floorDiv(Int128.MAX_VALUE, Int128.MIN_VALUE)).isEqualTo(Int128.valueOf(-1));
+        assertThat(floorDiv(negate(Int128.MAX_VALUE), Int128.MIN_VALUE)).isEqualTo(Int128.ZERO);
+        assertThat(floorDiv(Int128.ONE, Int128.MIN_VALUE)).isEqualTo(Int128.valueOf(-1));
+        assertThat(floorDiv(Int128.valueOf(-1), Int128.MIN_VALUE)).isEqualTo(Int128.ZERO);
+        assertThat(floorDiv(Int128.ZERO, Int128.MIN_VALUE)).isEqualTo(Int128.ZERO);
     }
 
     @Test
@@ -438,7 +590,7 @@ final class TestInt128Math
     {
         assertThat(negate(negate(MIN_DECIMAL))).isEqualTo(MIN_DECIMAL);
         assertThat(negate(MIN_DECIMAL)).isEqualTo(MAX_DECIMAL);
-        assertThat(negate(MIN_DECIMAL)).isEqualTo(MAX_DECIMAL);
+        assertThat(negate(MAX_DECIMAL)).isEqualTo(MIN_DECIMAL);
 
         assertThat(negate(Int128.valueOf(1))).isEqualTo(Int128.valueOf(-1));
         assertThat(negate(Int128.valueOf(-1))).isEqualTo(Int128.valueOf(1));
@@ -719,9 +871,13 @@ final class TestInt128Math
 
     private static void assertShiftRight(Int128 decimal, int rightShifts, boolean roundUp, Int128 expectedResult)
     {
-        long[] result = new long[2];
+        long[] result = new long[] {-1, -1};
         shiftRight(decimal.getHigh(), decimal.getLow(), rightShifts, roundUp, result, 0);
         assertThat(Int128.valueOf(result)).isEqualTo(expectedResult);
+
+        long[] offsetResult = new long[] {-1, -1, -1};
+        shiftRight(decimal.getHigh(), decimal.getLow(), rightShifts, roundUp, offsetResult, 1);
+        assertThat(offsetResult).containsExactly(-1, expectedResult.getHigh(), expectedResult.getLow());
     }
 
     private static void assertDivideAllSigns(int[] dividend, int[] divisor)
@@ -771,61 +927,79 @@ final class TestInt128Math
         BigInteger expectedQuotient = new BigDecimal(rescaledDividend).divide(new BigDecimal(rescaledDivisor), RoundingMode.HALF_UP).toBigIntegerExact();
         BigInteger expectedRemainder = rescaledDividend.remainder(rescaledDivisor);
 
-        boolean overflowIsExpected = expectedQuotient.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) >= 0 || expectedRemainder.abs().compareTo(Int128.MAX_VALUE.toBigInteger()) >= 0;
+        boolean quotientOverflowIsExpected = dividendRescaleFactor >= MAX_PRECISION
+                || divisorRescaleFactor >= MAX_PRECISION
+                || !fitsInInt128(expectedQuotient);
+        boolean remainderOverflowIsExpected = !fitsInInt128(expectedRemainder);
 
-        Int128 quotient;
-        Int128 remainder;
-        try {
-            quotient = divideRoundUp(
+        String expression = "%s / %s ([%s * 10^%d] / [%s * 10^%d])".formatted(
+                rescaledDividend,
+                rescaledDivisor,
+                dividendBigInteger,
+                dividendRescaleFactor,
+                divisorBigInteger,
+                divisorRescaleFactor);
+
+        if (quotientOverflowIsExpected) {
+            assertThatThrownBy(() -> divideRoundUp(
+                    dividend.getHigh(),
+                    dividend.getLow(),
+                    dividendRescaleFactor,
+                    divisor.getHigh(),
+                    divisor.getLow(),
+                    divisorRescaleFactor))
+                    .as("quotient of %s", expression)
+                    .isInstanceOf(ArithmeticException.class)
+                    .hasMessage("Overflow");
+        }
+        else {
+            Int128 quotient = divideRoundUp(
                     dividend.getHigh(),
                     dividend.getLow(),
                     dividendRescaleFactor,
                     divisor.getHigh(),
                     divisor.getLow(),
                     divisorRescaleFactor);
+            assertThat(quotient.toBigInteger())
+                    .as("quotient of %s", expression)
+                    .isEqualTo(expectedQuotient);
+        }
 
-            remainder = remainder(
+        if (remainderOverflowIsExpected) {
+            assertThatThrownBy(() -> remainder(
+                    dividend.getHigh(),
+                    dividend.getLow(),
+                    dividendRescaleFactor,
+                    divisor.getHigh(),
+                    divisor.getLow(),
+                    divisorRescaleFactor))
+                    .as("remainder of %s", expression)
+                    .isInstanceOf(ArithmeticException.class)
+                    .hasMessage("Overflow");
+        }
+        else {
+            Int128 remainder = remainder(
                     dividend.getHigh(),
                     dividend.getLow(),
                     dividendRescaleFactor,
                     divisor.getHigh(),
                     divisor.getLow(),
                     divisorRescaleFactor);
-
-            if (overflowIsExpected) {
-                throw new AssertionError("overflow is expected");
-            }
-
-            BigInteger actualQuotient = quotient.toBigInteger();
-            BigInteger actualRemainder = remainder.toBigInteger();
-
-            if (expectedQuotient.equals(actualQuotient) && expectedRemainder.equals(actualRemainder)) {
-                return;
-            }
-
-            throw new AssertionError(format(
-                    "%s / %s ([%s * 2^%d] / [%s * 2^%d]) Expected: %s(%s). Actual: %s(%s)",
-                    rescaledDividend,
-                    rescaledDivisor,
-                    dividendBigInteger,
-                    dividendRescaleFactor,
-                    divisorBigInteger,
-                    divisorRescaleFactor,
-                    expectedQuotient,
-                    expectedRemainder,
-                    actualQuotient,
-                    actualRemainder));
+            assertThat(remainder.toBigInteger())
+                    .as("remainder of %s", expression)
+                    .isEqualTo(expectedRemainder);
         }
-        catch (ArithmeticException e) {
-            if (!overflowIsExpected) {
-                throw new AssertionError("overflow wasn't expected");
-            }
-        }
+    }
+
+    private static boolean fitsInInt128(BigInteger value)
+    {
+        return value.compareTo(Int128.MIN_VALUE.toBigInteger()) >= 0
+                && value.compareTo(Int128.MAX_VALUE.toBigInteger()) <= 0;
     }
 
     private static boolean isShort(BigInteger value)
     {
-        return value.abs().shiftRight(63).equals(BigInteger.ZERO);
+        return value.bitLength() < Long.SIZE;
     }
 
     private static void assertMultiply(BigInteger a, long b, BigInteger result)
@@ -893,7 +1067,7 @@ final class TestInt128Math
     {
         checkArgument(value.length == 4, "Expected int[4]");
         return Int128.valueOf(
-                (((long) value[0]) << 32) | value[1],
-                (((long) value[2]) << 32) | value[3]);
+                (((long) value[3]) << 32) | toUnsignedLong(value[2]),
+                (((long) value[1]) << 32) | toUnsignedLong(value[0]));
     }
 }

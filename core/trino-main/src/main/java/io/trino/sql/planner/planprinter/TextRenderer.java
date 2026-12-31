@@ -13,16 +13,17 @@
  */
 package io.trino.sql.planner.planprinter;
 
-import com.google.common.base.Joiner;
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.trino.cost.PlanNodeStatsAndCostSummary;
 import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
+import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.plan.PlanNodeId;
 
-import java.util.Iterator;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -31,7 +32,6 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.Function;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static java.lang.Double.NEGATIVE_INFINITY;
@@ -40,8 +40,6 @@ import static java.lang.Double.isFinite;
 import static java.lang.Double.isNaN;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
-import static java.util.stream.Collectors.joining;
-import static java.util.stream.Collectors.toList;
 
 public class TextRenderer
         implements Renderer<String>
@@ -59,81 +57,123 @@ public class TextRenderer
     public String render(PlanRepresentation plan)
     {
         StringBuilder output = new StringBuilder();
+        // Scratch space for one node section at a time; each use resets it
+        // and finishes before recursing into children, which overwrite it.
+        StringBuilder nodeBuffer = new StringBuilder();
         NodeRepresentation root = plan.getRoot();
         boolean hasChildren = hasChildren(root, plan);
-        return writeTextOutput(output, plan, Indent.newInstance(level, hasChildren), root, false);
+        writeTextOutput(output, nodeBuffer, plan, Indent.newInstance(level, hasChildren), root, false);
+        return output.toString();
     }
 
-    private String writeTextOutput(StringBuilder output, PlanRepresentation plan, Indent indent, NodeRepresentation node, boolean isAdaptivePlanInitialNode)
+    private void writeTextOutput(
+            StringBuilder output,
+            StringBuilder nodeBuffer,
+            PlanRepresentation plan,
+            Indent indent,
+            NodeRepresentation node,
+            boolean isAdaptivePlanInitialNode)
     {
-        output.append(indent.nodeIndent())
-                .append(node.getName())
-                .append(node.getDescriptor().entrySet().stream()
-                        .filter(entry -> !(entry.getValue().isEmpty() || entry.getValue().equals("[]")))
-                        .map(entry -> entry.getKey() + " = " + entry.getValue())
-                        .collect(joining(", ", "[", "]")))
-                .append("\n");
-
-        String columns = node.getOutputs().stream()
-                .map(s -> s.name() + ":" + s.type())
-                .collect(joining(", "));
-
-        output.append(indentMultilineString("Layout: [" + columns + "]\n", indent.detailIndent()));
-
-        String reorderJoinStatsAndCost = printReorderJoinStatsAndCost(node);
-        if (!reorderJoinStatsAndCost.isEmpty()) {
-            output.append(indentMultilineString(reorderJoinStatsAndCost, indent.detailIndent()));
+        output.append(indent.nodeIndent()).append(node.getName()).append('[');
+        boolean firstDescriptor = true;
+        for (Map.Entry<String, String> entry : node.getDescriptor().entrySet()) {
+            String value = entry.getValue();
+            if (value.isEmpty() || value.equals("[]")) {
+                continue;
+            }
+            if (!firstDescriptor) {
+                output.append(", ");
+            }
+            output.append(entry.getKey()).append(" = ").append(value);
+            firstDescriptor = false;
         }
+        output.append("]\n");
 
-        List<PlanNodeStatsAndCostSummary> estimates = node.getEstimates();
-        if (!estimates.isEmpty()) {
-            output.append(indentMultilineString(printEstimates(estimates), indent.detailIndent()));
+        printNodeDetails(output, nodeBuffer, plan, indent.detailIndent(), node);
+
+        // Print the initial children first, then the children
+        printChildren(output, nodeBuffer, plan, node.getInitialChildren(), indent, true);
+        printChildren(output, nodeBuffer, plan, node.getChildren(), indent, isAdaptivePlanInitialNode);
+    }
+
+    private void printNodeDetails(
+            StringBuilder output,
+            StringBuilder nodeBuffer,
+            PlanRepresentation plan,
+            String detailIndent,
+            NodeRepresentation node)
+    {
+        nodeBuffer.setLength(0);
+        nodeBuffer.append("Layout: [");
+        List<Symbol> outputs = node.getOutputs();
+        for (int i = 0; i < outputs.size(); i++) {
+            if (i > 0) {
+                nodeBuffer.append(", ");
+            }
+            Symbol symbol = outputs.get(i);
+            nodeBuffer.append(symbol.name()).append(':').append(symbol.type());
         }
+        nodeBuffer.append("]\n");
+        appendIndented(output, nodeBuffer, detailIndent);
 
-        String stats = printStats(plan, node);
-        if (!stats.isEmpty()) {
-            output.append(indentMultilineString(stats, indent.detailIndent()));
-        }
+        printReorderJoinStatsAndCost(output, detailIndent, node);
+        printEstimates(output, detailIndent, node.getEstimates());
 
-        if (!node.getDetails().isEmpty()) {
-            String details = indentMultilineString(Joiner.on("\n").join(node.getDetails()), indent.detailIndent());
-            output.append(details);
-            if (!details.endsWith("\n")) {
+        nodeBuffer.setLength(0);
+        printStats(nodeBuffer, plan, node);
+        appendIndented(output, nodeBuffer, detailIndent);
+
+        List<String> details = node.getDetails();
+        if (!details.isEmpty()) {
+            CharSequence joinedDetails;
+            if (details.size() == 1) {
+                joinedDetails = details.getFirst();
+            }
+            else {
+                nodeBuffer.setLength(0);
+                for (int i = 0; i < details.size(); i++) {
+                    if (i > 0) {
+                        nodeBuffer.append('\n');
+                    }
+                    nodeBuffer.append(details.get(i));
+                }
+                joinedDetails = nodeBuffer;
+            }
+            appendIndented(output, joinedDetails, detailIndent);
+            if (joinedDetails.isEmpty() || joinedDetails.charAt(joinedDetails.length() - 1) != '\n') {
                 output.append('\n');
             }
         }
-
-        // Print the initial children first, then the children
-        printChildren(output, plan, node.getInitialChildren(), indent, true);
-        printChildren(output, plan, node.getChildren(), indent, isAdaptivePlanInitialNode);
-
-        return output.toString();
     }
 
     private void printChildren(
             StringBuilder output,
+            StringBuilder nodeBuffer,
             PlanRepresentation plan,
             List<PlanNodeId> childrenIds,
             Indent indent,
             boolean isAdaptivePlanInitialNode)
     {
-        List<NodeRepresentation> children = childrenIds.stream()
-                .map(isAdaptivePlanInitialNode ? plan::getInitialNode : plan::getNode)
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .collect(toList());
+        if (childrenIds.isEmpty()) {
+            return;
+        }
 
-        for (Iterator<NodeRepresentation> iterator = children.iterator(); iterator.hasNext(); ) {
-            NodeRepresentation child = iterator.next();
-            writeTextOutput(output, plan, indent.forChild(!iterator.hasNext(), hasChildren(child, plan)), child, isAdaptivePlanInitialNode);
+        List<NodeRepresentation> children = new ArrayList<>(childrenIds.size());
+        for (PlanNodeId childId : childrenIds) {
+            Optional<NodeRepresentation> child = isAdaptivePlanInitialNode ? plan.getInitialNode(childId) : plan.getNode(childId);
+            child.ifPresent(children::add);
+        }
+
+        for (int i = 0; i < children.size(); i++) {
+            NodeRepresentation child = children.get(i);
+            writeTextOutput(output, nodeBuffer, plan, indent.forChild(i == children.size() - 1, hasChildren(child, plan)), child, isAdaptivePlanInitialNode);
         }
     }
 
-    private String printStats(PlanRepresentation plan, NodeRepresentation node)
+    private void printStats(StringBuilder output, PlanRepresentation plan, NodeRepresentation node)
     {
-        StringBuilder output = new StringBuilder();
         if (node.getStats().isEmpty() || !(plan.getTotalCpuTime().isPresent() && plan.getTotalScheduledTime().isPresent() && plan.getTotalBlockedTime().isPresent())) {
-            return "";
+            return;
         }
 
         PlanNodeStats nodeStats = node.getStats().get();
@@ -160,13 +200,8 @@ public class TextRenderer
         printMetrics(output, "connector metrics:", BasicOperatorStats::getConnectorMetrics, nodeStats);
         printConnectorSplitSourceMetrics(output, node);
         printMetrics(output, "metrics:", BasicOperatorStats::getMetrics, nodeStats);
+        printOutputOperatorMetrics(output, nodeStats);
         printDistributions(output, nodeStats);
-
-        if (nodeStats instanceof WindowPlanNodeStats windowPlanNodeStats) {
-            printWindowOperatorStats(output, windowPlanNodeStats.getWindowOperatorStats());
-        }
-
-        return output.toString();
     }
 
     private void printMetrics(StringBuilder output, String label, Function<BasicOperatorStats, Metrics> metricsGetter, PlanNodeStats stats)
@@ -191,6 +226,14 @@ public class TextRenderer
         }
         Metrics metrics = node.getSplitSourceMetrics();
         printMetrics(output, "splits generation metrics:", metrics.getMetrics());
+    }
+
+    private void printOutputOperatorMetrics(StringBuilder output, PlanNodeStats stats)
+    {
+        if (!verbose) {
+            return;
+        }
+        printMetrics(output, "Output metrics:", stats.getOutputOperatorMetrics().getMetrics());
     }
 
     private void printMetrics(StringBuilder output, String label, Map<String, Metric<?>> metrics)
@@ -234,20 +277,6 @@ public class TextRenderer
         }
     }
 
-    private void printWindowOperatorStats(StringBuilder output, WindowOperatorStats stats)
-    {
-        if (!verbose) {
-            // these stats are too detailed for non-verbose mode
-            return;
-        }
-
-        output.append(format("Active Drivers: [ %d / %d ]\n", stats.getActiveDrivers(), stats.getTotalDrivers()));
-        output.append(format("Index size: std.dev.: %s bytes, %s rows\n", formatDouble(stats.getIndexSizeStdDev()), formatDouble(stats.getIndexPositionsStdDev())));
-        output.append(format("Index count per driver: std.dev.: %s\n", formatDouble(stats.getIndexCountPerDriverStdDev())));
-        output.append(format("Rows per driver: std.dev.: %s\n", formatDouble(stats.getRowsPerDriverStdDev())));
-        output.append(format("Size of partition: std.dev.: %s\n", formatDouble(stats.getPartitionRowsStdDev())));
-    }
-
     private static Map<String, String> translateOperatorTypes(Set<String> operators)
     {
         if (operators.size() == 1) {
@@ -262,55 +291,95 @@ public class TextRenderer
                     "HashBuilderOperator", "Right (build) ");
         }
 
+        if (operators.contains("HashJoinOperator")) {
+            if (operators.contains("HashBuilderSink")) {
+                return ImmutableMap.of(
+                        "HashJoinOperator", "Left (probe) ",
+                        "HashBuilderSink", "Right (build) ");
+            }
+            if (operators.contains("HashBuildStagingSink")) {
+                return ImmutableMap.of(
+                        "HashJoinOperator", "Left (probe) ",
+                        "HashBuildStagingSink", "Right (build) ");
+            }
+        }
+
         return ImmutableMap.of();
     }
 
-    private String printReorderJoinStatsAndCost(NodeRepresentation node)
+    private void printReorderJoinStatsAndCost(StringBuilder output, String detailIndent, NodeRepresentation node)
     {
-        if (verbose && node.getReorderJoinStatsAndCost().isPresent()) {
-            return format("Reorder joins cost : %s\n", formatPlanNodeStatsAndCostSummary(node.getReorderJoinStatsAndCost().get()));
+        if (!verbose) {
+            return;
         }
-        return "";
+        Optional<PlanNodeStatsAndCostSummary> reorderJoinStatsAndCost = node.getReorderJoinStatsAndCost();
+        if (reorderJoinStatsAndCost.isPresent()) {
+            output.append(detailIndent).append("Reorder joins cost : ");
+            appendPlanNodeStatsAndCostSummary(output, reorderJoinStatsAndCost.get());
+            output.append('\n');
+        }
     }
 
-    private String printEstimates(List<PlanNodeStatsAndCostSummary> estimates)
+    private static void printEstimates(StringBuilder output, String detailIndent, List<PlanNodeStatsAndCostSummary> estimates)
     {
-        return estimates.stream()
-                .map(this::formatPlanNodeStatsAndCostSummary)
-                .collect(joining("/", "Estimates: ", "\n"));
+        if (estimates.isEmpty()) {
+            return;
+        }
+        output.append(detailIndent).append("Estimates: ");
+        for (int i = 0; i < estimates.size(); i++) {
+            if (i > 0) {
+                output.append('/');
+            }
+            appendPlanNodeStatsAndCostSummary(output, estimates.get(i));
+        }
+        output.append('\n');
     }
 
-    private String formatPlanNodeStatsAndCostSummary(PlanNodeStatsAndCostSummary stats)
+    private static void appendPlanNodeStatsAndCostSummary(StringBuilder output, PlanNodeStatsAndCostSummary stats)
     {
         requireNonNull(stats, "stats is null");
-        return format(
-                "{rows: %s (%s), cpu: %s, memory: %s, network: %s}",
-                formatAsLong(stats.getOutputRowCount()),
-                formatAsDataSize(stats.getOutputSizeInBytes()),
-                formatAsCpuCost(stats.getCpuCost()),
-                formatAsDataSize(stats.getMemoryCost()),
-                formatAsDataSize(stats.getNetworkCost()));
+        output.append("{rows: ");
+        appendAsLong(output, stats.getOutputRowCount());
+        output.append(" (");
+        output.append(formatAsDataSize(stats.getOutputSizeInBytes()));
+        output.append("), cpu: ");
+        appendAsCpuCost(output, stats.getCpuCost());
+        output.append(", memory: ");
+        output.append(formatAsDataSize(stats.getMemoryCost()));
+        output.append(", network: ");
+        output.append(formatAsDataSize(stats.getNetworkCost()));
+        output.append('}');
     }
 
     private static boolean hasChildren(NodeRepresentation node, PlanRepresentation plan)
     {
-        return node.getChildren().stream()
-                .map(plan::getNode)
-                .anyMatch(Optional::isPresent);
+        for (PlanNodeId childId : node.getChildren()) {
+            if (plan.getNode(childId).isPresent()) {
+                return true;
+            }
+        }
+        return false;
     }
 
-    private static String formatAsLong(double value)
+    private static void appendAsLong(StringBuilder output, double value)
     {
         if (isFinite(value)) {
-            return format(Locale.US, "%d", Math.round(value));
+            output.append(Math.round(value));
         }
-
-        return "?";
+        else {
+            output.append('?');
+        }
     }
 
-    private static String formatAsCpuCost(double value)
+    private static void appendAsCpuCost(StringBuilder output, double value)
     {
-        return formatAsDataSize(value).replaceAll("B$", "");
+        String dataSize = formatAsDataSize(value);
+        if (dataSize.endsWith("B")) {
+            output.append(dataSize, 0, dataSize.length() - 1);
+        }
+        else {
+            output.append(dataSize);
+        }
     }
 
     private static String formatAsDataSize(double value)
@@ -348,16 +417,42 @@ public class TextRenderer
         return "    ".repeat(indent);
     }
 
-    private static String indentMultilineString(String string, String indent)
+    // Matches string.replaceAll("(?m)^", indent): indents start of each line across Java's
+    // five multiline terminators (counting CRLF once) without indenting after a trailing terminator.
+    @VisibleForTesting
+    static void appendIndented(StringBuilder output, CharSequence string, String indent)
     {
-        return string.replaceAll("(?m)^", indent);
+        int length = string.length();
+        int lineStart = 0;
+        for (int i = 0; i < length; i++) {
+            char c = string.charAt(i);
+            if (isLineTerminator(c)) {
+                if (c == '\r' && i + 1 < length && string.charAt(i + 1) == '\n') {
+                    i++;
+                }
+                output.append(indent).append(string, lineStart, i + 1);
+                lineStart = i + 1;
+            }
+        }
+        if (lineStart < length) {
+            output.append(indent).append(string, lineStart, length);
+        }
+    }
+
+    private static boolean isLineTerminator(char c)
+    {
+        return c == '\n' || c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029';
     }
 
     private static class Indent
     {
         private static final String VERTICAL_LINE = "\u2502";
-        private static final String LAST_NODE = "\u2514\u2500";
-        private static final String INTERMEDIATE_NODE = "\u251c\u2500";
+        private static final String LAST_NODE = "\u2514\u2500 ";
+        private static final String LAST_NODE_NEXT = "   ";
+        private static final String INTERMEDIATE_NODE = "\u251c\u2500 ";
+        private static final String INTERMEDIATE_NODE_NEXT = VERTICAL_LINE + "  ";
+        private static final String DETAIL_WITHOUT_CHILDREN = "    ";
+        private static final String DETAIL_WITH_CHILDREN = VERTICAL_LINE + "   ";
 
         private final String firstLinePrefix;
         private final String nextLinesPrefix;
@@ -382,12 +477,12 @@ public class TextRenderer
             String next;
 
             if (last) {
-                first = pad(LAST_NODE, 3);
-                next = pad("", 3);
+                first = LAST_NODE;
+                next = LAST_NODE_NEXT;
             }
             else {
-                first = pad(INTERMEDIATE_NODE, 3);
-                next = pad(VERTICAL_LINE, 3);
+                first = INTERMEDIATE_NODE;
+                next = INTERMEDIATE_NODE_NEXT;
             }
 
             return new Indent(nextLinesPrefix + first, nextLinesPrefix + next, hasChildren);
@@ -400,20 +495,10 @@ public class TextRenderer
 
         public String detailIndent()
         {
-            String indent = "";
-
             if (hasChildren) {
-                indent = VERTICAL_LINE;
+                return nextLinesPrefix + DETAIL_WITH_CHILDREN;
             }
-
-            return nextLinesPrefix + pad(indent, 4);
-        }
-
-        private static String pad(String text, int length)
-        {
-            checkArgument(text.length() <= length, "text is longer that length");
-
-            return text + " ".repeat(length - text.length());
+            return nextLinesPrefix + DETAIL_WITHOUT_CHILDREN;
         }
     }
 }

@@ -2100,6 +2100,7 @@ public class TestMongoConnectorTest
     public void testCollatedVarcharPushdownCorrectness()
     {
         assertSelectPushdownCorrectness(
+                getSession(),
                 () -> createCollatedVarcharTable("test_collated_varchar_pushdown_correctness"),
                 "varchar(10)",
                 varcharPushdownValues(),
@@ -2110,6 +2111,7 @@ public class TestMongoConnectorTest
     public void testDeleteWithCollatedVarcharPushdownCorrectness()
     {
         assertDeletePushdownCorrectness(
+                getSession(),
                 () -> createCollatedVarcharTable("test_delete_collated_varchar_pushdown_correctness"),
                 varcharPushdownValues(),
                 varcharPushdownPredicates());

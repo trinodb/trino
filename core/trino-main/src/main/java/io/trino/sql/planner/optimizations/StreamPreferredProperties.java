@@ -25,7 +25,6 @@ import java.util.Collection;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
-import java.util.function.Function;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -135,8 +134,9 @@ public class StreamPreferredProperties
                 }
             }
             else {
-                // If there are common columns between our requirements and the desired partitionSymbols, both can be satisfied in one shot
-                Set<Symbol> common = Sets.intersection(ImmutableSet.copyOf(desiredPartitioning), ImmutableSet.copyOf(partitioningColumns.get()));
+                // If there are common columns between our requirements and the desired partitionSymbols, both can be satisfied in one shot.
+                // The common columns keep the order of our requirements.
+                Set<Symbol> common = Sets.intersection(ImmutableSet.copyOf(partitioningColumns.get()), ImmutableSet.copyOf(desiredPartitioning));
 
                 // If we find common partitioning columns, use them, else use child's partitioning columns
                 if (!common.isEmpty()) {
@@ -207,6 +207,17 @@ public class StreamPreferredProperties
         return distribution.isPresent() && distribution.get() != SINGLE;
     }
 
+    /**
+     * Returns the exactly required partitioning columns when all of them are among the given symbols.
+     */
+    public Optional<List<Symbol>> exactPartitioningWithin(List<Symbol> symbols)
+    {
+        if (!exactColumnOrder) {
+            return Optional.empty();
+        }
+        return partitioningColumns.filter(symbols::containsAll);
+    }
+
     public Optional<List<Symbol>> getPartitioningColumns()
     {
         return partitioningColumns;
@@ -215,27 +226,6 @@ public class StreamPreferredProperties
     public boolean isOrderSensitive()
     {
         return orderSensitive;
-    }
-
-    public StreamPreferredProperties translate(Function<Symbol, Optional<Symbol>> translator)
-    {
-        return new StreamPreferredProperties(
-                distribution,
-                partitioningColumns.flatMap(partitioning -> translateSymbols(partitioning, translator)),
-                orderSensitive);
-    }
-
-    private static Optional<List<Symbol>> translateSymbols(Iterable<Symbol> partitioning, Function<Symbol, Optional<Symbol>> translator)
-    {
-        ImmutableList.Builder<Symbol> newPartitioningColumns = ImmutableList.builder();
-        for (Symbol partitioningColumn : partitioning) {
-            Optional<Symbol> translated = translator.apply(partitioningColumn);
-            if (translated.isEmpty()) {
-                return Optional.empty();
-            }
-            newPartitioningColumns.add(translated.get());
-        }
-        return Optional.of(newPartitioningColumns.build());
     }
 
     @Override

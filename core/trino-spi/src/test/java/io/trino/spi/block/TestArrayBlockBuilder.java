@@ -14,8 +14,11 @@
 package io.trino.spi.block;
 
 import com.google.common.collect.ImmutableList;
+import io.airlift.slice.Slices;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.MapType;
+import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
@@ -23,7 +26,9 @@ import java.util.Arrays;
 import java.util.List;
 
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.spi.block.MapHashTables.HASH_MULTIPLIER;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.Long.BYTES;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -96,6 +101,48 @@ final class TestArrayBlockBuilder
 
         // multiple nulls
         assertIsAllNulls(blockBuilder().appendNull().appendNull().build(), 2);
+    }
+
+    @Test
+    void testBuildRegionScopesNestedMap()
+    {
+        MapType mapType = new MapType(VARCHAR, INTEGER, new TypeOperators());
+        ArrayBlockBuilder arrayBuilder = new ArrayBlockBuilder(mapType, null, 3);
+        for (int row = 0; row < 3; row++) {
+            int currentRow = row;
+            arrayBuilder.buildEntry(elementBuilder -> {
+                MapBlockBuilder mapBuilder = (MapBlockBuilder) elementBuilder;
+                mapBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                    for (int entryIndex = 0; entryIndex < 5; entryIndex++) {
+                        VARCHAR.writeString(keyBuilder, "row_" + currentRow + "_key_" + entryIndex);
+                        INTEGER.writeLong(valueBuilder, currentRow * 100 + entryIndex);
+                    }
+                });
+            });
+        }
+
+        ArrayBlock region = (ArrayBlock) arrayBuilder.buildRegion(2, 1);
+        MapBlock nestedMapBlock = (MapBlock) region.getRawElementBlock();
+        assertThat(nestedMapBlock.isHashTablesPresent()).isFalse();
+        long retainedBefore = nestedMapBlock.getRetainedSizeInBytes();
+
+        SqlMap map = nestedMapBlock.getMap(0);
+        int position = map.seekKey(Slices.utf8Slice("row_2_key_3"));
+        assertThat(position).isEqualTo(3);
+        assertThat(INTEGER.getInt(map.getRawValueBlock(), map.getRawOffset() + position)).isEqualTo(203);
+        // Hash table covers only row 2's 5 entries, not all 15 buffered entries
+        assertThat(nestedMapBlock.getRetainedSizeInBytes()).isEqualTo(retainedBefore);
+        assertThat(nestedMapBlock.getHashTables().get()).hasSize(5 * HASH_MULTIPLIER);
+
+        ArrayBlockBuilder allNullBuilder = new ArrayBlockBuilder(mapType, null, 3);
+        allNullBuilder.appendNull();
+        allNullBuilder.appendNull();
+        allNullBuilder.appendNull();
+        assertIsAllNulls(allNullBuilder.buildRegion(1, 2), 2);
+
+        assertThatThrownBy(() -> arrayBuilder.buildRegion(2, 2))
+                .isInstanceOf(IndexOutOfBoundsException.class)
+                .hasMessage("Invalid position 2 and length 2 in block with 3 positions");
     }
 
     @Test

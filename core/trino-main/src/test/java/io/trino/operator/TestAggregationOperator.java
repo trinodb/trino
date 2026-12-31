@@ -26,12 +26,14 @@ import io.trino.operator.aggregation.AccumulatorFactory;
 import io.trino.operator.aggregation.AggregatorFactory;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.TestingAggregationFunction;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.block.BitArrayBlock;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.type.TypeOperators;
 import io.trino.spiller.SpillSpaceTracker;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.testing.MaterializedResult;
@@ -233,7 +235,9 @@ public class TestAggregationOperator
                 ImmutableList.of(0),
                 ImmutableList.of(0),
                 ImmutableList.of(ASC_NULLS_LAST),
-                new PagesIndex.TestingFactory(false));
+                new PagesIndex.TestingFactory(false),
+                true,
+                new FlatSortCodecCompiler(new TypeOperators()));
         AggregatorFactory aggregatorFactory = new AggregatorFactory(
                 distinctOrderedFactory,
                 SINGLE,
@@ -281,7 +285,7 @@ public class TestAggregationOperator
             }
             operator.finish();
 
-            // each of the two aggregators yields after every sorted page but the last, then once more after releasing its buffer
+            // each of the two aggregators yields before sorting and after every sorted page but the last, then once more after releasing its buffer
             memoryPool.reserve(otherTaskId, "test", memoryPool.getFreeBytes());
             int yields = 0;
             Page output = operator.getOutput();
@@ -304,6 +308,9 @@ public class TestAggregationOperator
                 assertThat(actual).isEqualTo(LongStream.range(0, rows).toArray());
             }
             assertThat(operator.isFinished()).isTrue();
+
+            DurationTiming accumulatorTime = (DurationTiming) operator.getOperatorContext().getOperatorStats().getMetrics().getMetrics().get(AggregationMetrics.ACCUMULATOR_TIME_METRIC_NAME);
+            assertThat(accumulatorTime.getDuration()).isPositive();
         }
     }
 }

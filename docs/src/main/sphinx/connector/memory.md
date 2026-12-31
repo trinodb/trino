@@ -86,6 +86,31 @@ Upon execution of a `TRUNCATE` and a `DROP TABLE` operation, memory is not relea
 immediately. It is instead released after the next write operation to the
 catalog.
 
+### `NOT NULL` column constraint
+
+The Memory connector supports setting `NOT NULL` constraints on table columns
+when creating tables with {doc}`CREATE TABLE </sql/create-table>`:
+
+```sql
+CREATE TABLE example_table (
+    id BIGINT NOT NULL,
+    name VARCHAR NOT NULL,
+    note VARCHAR
+);
+```
+
+Inserts fail if they attempt to write a `NULL` value into a
+`NOT NULL` column.
+
+The `NOT NULL` constraint can be removed from a top-level column by using the
+{doc}`ALTER TABLE </sql/alter-table>` syntax:
+
+```sql
+ALTER TABLE example_table ALTER COLUMN name DROP NOT NULL;
+```
+
+Dropping the constraint from nested fields is not supported.
+
 (memory-dynamic-filtering)=
 ## Dynamic filtering
 

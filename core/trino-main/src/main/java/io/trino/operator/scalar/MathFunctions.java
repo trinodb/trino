@@ -70,6 +70,7 @@ import static io.trino.spi.type.Int128Math.rescale;
 import static io.trino.spi.type.Int128Math.rescaleTruncate;
 import static io.trino.spi.type.Int128Math.subtract;
 import static io.trino.type.DecimalOperators.moduloScalarFunction;
+import static io.trino.type.NumberOperators.toTrinoNumber;
 import static io.trino.util.Failures.checkCondition;
 import static java.lang.Character.MAX_RADIX;
 import static java.lang.Character.MIN_RADIX;
@@ -89,11 +90,11 @@ public final class MathFunctions
     private static final Int128[] DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE;
 
     static {
-        DECIMAL_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION];
-        DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION];
+        DECIMAL_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION + 1];
+        DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE = new Int128[Decimals.MAX_PRECISION + 1];
         DECIMAL_HALF_UNSCALED_FOR_SCALE[0] = Int128.ZERO;
         DECIMAL_ALMOST_HALF_UNSCALED_FOR_SCALE[0] = Int128.ZERO;
-        for (int scale = 1; scale < Decimals.MAX_PRECISION; ++scale) {
+        for (int scale = 1; scale <= Decimals.MAX_PRECISION; ++scale) {
             DECIMAL_HALF_UNSCALED_FOR_SCALE[scale] = Int128.valueOf(
                     BigInteger.TEN
                             .pow(scale)
@@ -974,13 +975,22 @@ public final class MathFunctions
     }
 
     @Description("Round to given number of decimal places")
-    @ScalarFunction(neverFails = true)
+    @ScalarFunction
     @SqlType(StandardTypes.NUMBER)
     public static TrinoNumber round(@SqlType(StandardTypes.NUMBER) TrinoNumber num, @SqlType(StandardTypes.INTEGER) long decimals)
     {
         return switch (num.toBigDecimal()) {
             case NotANumber(), Infinity(_) -> num;
-            case BigDecimalValue(BigDecimal value) -> TrinoNumber.from(value.setScale(toIntExact(decimals), RoundingMode.HALF_UP));
+            case BigDecimalValue(BigDecimal value) -> {
+                // Avoid computing a huge power of ten when the result is the input or zero
+                if (decimals >= value.scale()) {
+                    yield num;
+                }
+                if (value.precision() - value.scale() < -decimals) {
+                    yield TrinoNumber.from(BigDecimal.ZERO);
+                }
+                yield toTrinoNumber(value.setScale(toIntExact(decimals), RoundingMode.HALF_UP));
+            }
         };
     }
 
@@ -1071,11 +1081,15 @@ public final class MathFunctions
         @SqlType("decimal(rp, s)")
         @Constraint(variable = "rp", expression = "min(38, p + 1)")
         public static Int128 roundNLong(
+                @LiteralParameter("p") int numPrecision,
                 @LiteralParameter("s") int numScale,
                 @LiteralParameter("rp") int resultPrecision,
                 @SqlType("decimal(p, s)") Int128 num,
                 @SqlType(StandardTypes.INTEGER) long decimals)
         {
+            if (numPrecision - numScale + decimals < 0) {
+                return Int128.ZERO;
+            }
             if (decimals >= numScale) {
                 return num;
             }
@@ -1098,12 +1112,13 @@ public final class MathFunctions
         @SqlType("decimal(rp, s)")
         @Constraint(variable = "rp", expression = "min(38, p + 1)")
         public static Int128 roundNShortLong(
+                @LiteralParameter("p") int numPrecision,
                 @LiteralParameter("s") int numScale,
                 @LiteralParameter("rp") int resultPrecision,
                 @SqlType("decimal(p, s)") long num,
                 @SqlType(StandardTypes.INTEGER) long decimals)
         {
-            return roundNLong(numScale, resultPrecision, Int128.valueOf(num), decimals);
+            return roundNLong(numPrecision, numScale, resultPrecision, Int128.valueOf(num), decimals);
         }
     }
 

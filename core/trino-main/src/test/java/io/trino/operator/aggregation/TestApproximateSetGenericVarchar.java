@@ -21,7 +21,6 @@ import java.util.List;
 import java.util.concurrent.ThreadLocalRandom;
 
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static java.nio.charset.StandardCharsets.UTF_8;
 
 public class TestApproximateSetGenericVarchar
         extends AbstractTestApproximateSetGeneric
@@ -35,15 +34,15 @@ public class TestApproximateSetGenericVarchar
     @Override
     protected Object randomValue()
     {
-        int length = ThreadLocalRandom.current().nextInt(100);
+        ThreadLocalRandom random = ThreadLocalRandom.current();
+        int length = random.nextInt(100);
 
-        StringBuilder sb = new StringBuilder();
+        char[] chars = new char[length];
         for (int i = 0; i < length; i++) {
-            sb.append(Character.toString(ThreadLocalRandom.current().nextInt(1000)));
+            chars[i] = (char) random.nextInt(1000);
         }
-        byte[] bytes = sb.toString().getBytes(UTF_8);
 
-        return Slices.wrappedBuffer(bytes);
+        return Slices.utf8Slice(new String(chars));
     }
 
     @Override

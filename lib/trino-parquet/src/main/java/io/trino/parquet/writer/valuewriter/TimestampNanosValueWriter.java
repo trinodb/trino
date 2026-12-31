@@ -21,7 +21,7 @@ import org.apache.parquet.schema.PrimitiveType;
 
 import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
-import static java.lang.Math.multiplyExact;
+import static java.lang.Math.floorDiv;
 import static java.math.RoundingMode.UNNECESSARY;
 
 public class TimestampNanosValueWriter
@@ -79,7 +79,12 @@ public class TimestampNanosValueWriter
 
     private static long toEpochNanos(Fixed12Block block, int position)
     {
-        return multiplyExact(block.getFixed12First(position), NANOSECONDS_PER_MICROSECOND) +
-                LongMath.divide(block.getFixed12Second(position), PICOSECONDS_PER_NANOSECOND, UNNECESSARY);
+        long epochMicros = block.getFixed12First(position);
+        // Near Long.MIN_VALUE the product can overflow even though the result fits, and then the wrapped sum is still exact
+        long epochNanos = epochMicros * NANOSECONDS_PER_MICROSECOND + LongMath.divide(block.getFixed12Second(position), PICOSECONDS_PER_NANOSECOND, UNNECESSARY);
+        if (floorDiv(epochNanos, NANOSECONDS_PER_MICROSECOND) != epochMicros) {
+            throw new ArithmeticException("long overflow");
+        }
+        return epochNanos;
     }
 }

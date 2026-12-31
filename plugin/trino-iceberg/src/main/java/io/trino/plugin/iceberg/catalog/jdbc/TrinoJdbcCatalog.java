@@ -95,6 +95,7 @@ import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_UNSUPPORTED_VIEW_
 import static io.trino.plugin.iceberg.IcebergSchemaProperties.LOCATION_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergSchemaProperties.SUPPORTED_SCHEMA_PROPERTIES;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFromMetadata;
+import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableWithMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.isGcEnabled;
 import static io.trino.plugin.iceberg.IcebergUtil.loadIcebergTable;
@@ -412,6 +413,12 @@ public class TrinoJdbcCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        return true;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
         TableMetadata metadata;
@@ -419,7 +426,7 @@ public class TrinoJdbcCatalog
             metadata = uncheckedCacheGet(
                     tableMetadataCache,
                     schemaTableName,
-                    () -> loadIcebergTable(this, tableOperationsProvider, session, schemaTableName).operations().current());
+                    () -> buildSchemaIndexes(loadIcebergTable(this, tableOperationsProvider, session, schemaTableName).operations().current()));
         }
         catch (UncheckedExecutionException e) {
             throwIfUnchecked(e.getCause());
@@ -587,11 +594,12 @@ public class TrinoJdbcCatalog
             return Optional.empty();
         }
 
-        if (!jdbcCatalog.viewExists(toIdentifier(viewIdentifier))) {
+        try {
+            return loadViewDefinition(viewIdentifier);
+        }
+        catch (ViewNotFoundException e) {
             return Optional.empty();
         }
-
-        return loadViewDefinition(viewIdentifier);
     }
 
     private Optional<ConnectorViewDefinition> loadViewDefinition(SchemaTableName viewIdentifier)

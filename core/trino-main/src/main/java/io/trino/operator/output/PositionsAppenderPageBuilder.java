@@ -22,7 +22,6 @@ import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.Type;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 
 import java.util.List;
 import java.util.Optional;
@@ -87,13 +86,13 @@ public final class PositionsAppenderPageBuilder
         }
     }
 
-    public void appendToOutputPartition(Page page, IntArrayList positions)
+    public void appendToOutputPartition(Page page, int[] positions, int offset, int length)
     {
-        declarePositions(positions.size());
+        declarePositions(length);
 
         for (int channel = 0; channel < channelAppenders.length; channel++) {
             Block block = page.getBlock(channel);
-            channelAppenders[channel].append(positions, block);
+            channelAppenders[channel].append(positions, offset, length, block);
         }
     }
 
@@ -226,32 +225,53 @@ public final class PositionsAppenderPageBuilder
     }
 
     /**
-     * True when appending {@code page} flattens a buffered dictionary whose flattened size already fills a page.
+     * Flushes the builder dictionary-encoded and returns the flushed page when flattening the buffered dictionaries that
+     * {@code page} does not continue, including those of row fields, would fill a page. Other channels count at their
+     * current size. Otherwise, seals each such dictionary into its channel's local dictionary, or flattens it when it
+     * cannot be sealed or the local dictionary would save too little.
      */
-    public boolean requiresFlushBeforeFlattening(Page page)
-    {
-        if (declaredPositions == 0 || !appendFlattensDictionary(page)) {
-            return false;
-        }
-        return computeAppenderSizes().getDirectSizeInBytes() >= maxPageSizeInBytes;
-    }
-
-    private boolean appendFlattensDictionary(Page page)
-    {
-        for (int channel = 0; channel < channelAppenders.length; channel++) {
-            if (channelAppenders[channel].appendFlattensDictionary(page.getBlock(channel))) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    public Optional<Page> flushOrFlattenBeforeRelease()
+    Optional<Page> flushOrSealStaleDictionaries(Page page, DictionarySealScratch scratch)
     {
         if (declaredPositions == 0) {
             return Optional.empty();
         }
 
+        int firstStaleChannel = 0;
+        while (firstStaleChannel < channelAppenders.length && !channelAppenders[firstStaleChannel].appendFlattensDictionary(page.getBlock(firstStaleChannel))) {
+            firstStaleChannel++;
+        }
+        if (firstStaleChannel == channelAppenders.length) {
+            return Optional.empty();
+        }
+
+        long sizeInBytes = 0;
+        for (int channel = 0; channel < firstStaleChannel; channel++) {
+            sizeInBytes += channelAppenders[channel].getSizeInBytes();
+        }
+        for (int channel = firstStaleChannel; channel < channelAppenders.length && sizeInBytes < maxPageSizeInBytes; channel++) {
+            sizeInBytes += channelAppenders[channel].computeFlattenedSizeInBytes(page.getBlock(channel), maxPageSizeInBytes - sizeInBytes);
+        }
+        if (sizeInBytes >= maxPageSizeInBytes) {
+            // flattening would fill the page, so flush it with the dictionary encoding preserved
+            return Optional.of(build(scratch));
+        }
+
+        for (int channel = firstStaleChannel; channel < channelAppenders.length; channel++) {
+            channelAppenders[channel].sealStaleDictionaries(page.getBlock(channel), scratch, maxPageSizeInBytes);
+        }
+        return Optional.empty();
+    }
+
+    Optional<Page> flushOrFlattenBeforeRelease(DictionarySealScratch scratch)
+    {
+        if (declaredPositions == 0) {
+            return Optional.empty();
+        }
+
+        // no later run can share the entries of a local dictionary, so finish each one before judging it
+        for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
+            positionsAppender.finishLocalDictionary(scratch, maxPageSizeInBytes);
+        }
         for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
             if (positionsAppender.shouldForceFlushBeforeRelease()) {
                 // dictionary encoding will be preserved, so force the current page to be flushed
@@ -272,7 +292,21 @@ public final class PositionsAppenderPageBuilder
         return Optional.empty();
     }
 
-    public Page build()
+    /**
+     * Finishes the local dictionary of each channel that has one, sealing its open dictionary run, then builds the page.
+     */
+    Page build(DictionarySealScratch scratch)
+    {
+        for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
+            positionsAppender.finishLocalDictionary(scratch, maxPageSizeInBytes);
+        }
+        return build();
+    }
+
+    /**
+     * Builds the page; no channel may have an open dictionary run beside a local dictionary.
+     */
+    private Page build()
     {
         Block[] blocks = new Block[channelAppenders.length];
         for (int i = 0; i < blocks.length; i++) {
@@ -283,6 +317,20 @@ public final class PositionsAppenderPageBuilder
         Page page = new Page(declaredPositions, blocks);
         reset();
         return page;
+    }
+
+    /**
+     * True when a channel's open dictionary run reads from {@code dictionary}.
+     */
+    @VisibleForTesting
+    boolean retainsDictionary(Block dictionary)
+    {
+        for (UnnestingPositionsAppender positionsAppender : channelAppenders) {
+            if (positionsAppender.retainsDictionary(dictionary)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void reset()

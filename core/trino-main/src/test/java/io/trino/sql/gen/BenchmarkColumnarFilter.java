@@ -33,11 +33,13 @@ import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.SourcePage;
 import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.In;
 import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolsExtractor;
@@ -64,9 +66,11 @@ import java.util.stream.LongStream;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.Slices.EMPTY_SLICE;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.block.Bitmap.set;
@@ -101,12 +105,15 @@ public class BenchmarkColumnarFilter
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
     private static final String COL_0 = "$col_0";
     private static final String COL_1 = "$col_1";
+    private static final String ROW_ID = "$row_id";
 
     private PageProcessor compiledProcessor;
     private List<Page> inputPages;
     private Random random;
     @Param({"true", "false"})
     public boolean columnarEvaluationEnabled;
+    @Param("false")
+    public boolean vectorized;
     @Param({"0", "10"})
     public int nullsPercentage;
     @Param
@@ -115,6 +122,9 @@ public class BenchmarkColumnarFilter
     public String dataType = StandardTypes.INTEGER;
     @Param("MIXED")
     public PageShape pageShape = PageShape.MIXED;
+    // percentage of the non-null values that EMPTY and NOT_EMPTY select, which the other filters ignore
+    @Param("50")
+    public int selectedPercentage = 50;
 
     public enum PageShape
     {
@@ -144,6 +154,16 @@ public class BenchmarkColumnarFilter
                         new Reference(type, COL_0));
             }
         },
+        COLUMN_LESS_THAN_CONSTANT {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return comparison(
+                        ComparisonOperator.LESS_THAN,
+                        new Reference(type, COL_0),
+                        constant(type, CONSTANT));
+            }
+        },
         LESS_THAN_TWO_COLUMNS {
             @Override
             Expression getExpression(Type type)
@@ -164,6 +184,30 @@ public class BenchmarkColumnarFilter
                         new Reference(type, COL_1));
             }
         },
+        NOT_EQUAL {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return comparison(
+                        ComparisonOperator.NOT_EQUAL,
+                        new Reference(type, COL_0),
+                        constant(type, CONSTANT));
+            }
+        },
+        EMPTY {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return comparison(ComparisonOperator.EQUAL, new Reference(type, COL_0), new Constant(type, EMPTY_SLICE));
+            }
+        },
+        NOT_EMPTY {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return comparison(ComparisonOperator.NOT_EQUAL, new Reference(type, COL_0), new Constant(type, EMPTY_SLICE));
+            }
+        },
         IDENTICAL_TWO_COLUMNS {
             @Override
             Expression getExpression(Type type)
@@ -182,6 +226,26 @@ public class BenchmarkColumnarFilter
                         .<Expression>mapToObj(index -> constant(type, CONSTANT - 10 + index * 2))
                         .collect(toImmutableList());
                 return new In(new Reference(type, COL_0), values);
+            }
+        },
+        NOT_IN {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return call(
+                        FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)),
+                        IN.getExpression(type));
+            }
+        },
+        NOT_AND {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return call(
+                        FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)),
+                        new Logical(Logical.Operator.AND, ImmutableList.of(
+                                comparison(ComparisonOperator.GREATER_THAN_OR_EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)),
+                                comparison(ComparisonOperator.LESS_THAN, new Reference(type, COL_1), constant(type, CONSTANT)))));
             }
         },
         IS_NULL {
@@ -215,6 +279,50 @@ public class BenchmarkColumnarFilter
                         FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)),
                         new Reference(type, COL_0));
             }
+        },
+        BOOLEAN_VALUE_OR_FALSE {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return new Coalesce(new Reference(type, COL_0), new Constant(BOOLEAN, false));
+            }
+        },
+        NOT_BOOLEAN_VALUE_OR_FALSE {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return call(
+                        FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)),
+                        BOOLEAN_VALUE_OR_FALSE.getExpression(type));
+            }
+        },
+        AND_ROW_WISE_LAST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.and(comparison(ComparisonOperator.EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)), rowWiseTerm(type));
+            }
+        },
+        AND_ROW_WISE_FIRST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.and(rowWiseTerm(type), comparison(ComparisonOperator.EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)));
+            }
+        },
+        UNSELECTIVE_AND_ROW_WISE_LAST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.and(comparison(ComparisonOperator.NOT_EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)), rowWiseTerm(type));
+            }
+        },
+        OR_ROW_WISE_LAST {
+            @Override
+            Expression getExpression(Type type)
+            {
+                return Logical.or(comparison(ComparisonOperator.EQUAL, new Reference(type, COL_0), constant(type, CONSTANT)), rowWiseTerm(type));
+            }
         }
         /**/;
 
@@ -223,7 +331,22 @@ public class BenchmarkColumnarFilter
         boolean readsBooleanColumn()
         {
             // these filters read a BOOLEAN column whatever the dataType
-            return this == BOOLEAN_VALUE || this == NOT_BOOLEAN_VALUE;
+            return this == BOOLEAN_VALUE || this == NOT_BOOLEAN_VALUE || this == BOOLEAN_VALUE_OR_FALSE || this == NOT_BOOLEAN_VALUE_OR_FALSE;
+        }
+
+        boolean comparesWithEmptyVarchar()
+        {
+            // these filters read a VARCHAR column whatever the dataType
+            return this == EMPTY || this == NOT_EMPTY;
+        }
+
+        private static Expression rowWiseTerm(Type type)
+        {
+            // COALESCE is not evaluated columnarly
+            return comparison(
+                    ComparisonOperator.LESS_THAN,
+                    new Coalesce(new Reference(type, COL_1), constant(type, CONSTANT)),
+                    constant(type, CONSTANT));
         }
     }
 
@@ -241,13 +364,21 @@ public class BenchmarkColumnarFilter
         for (int channel = 0; channel < channelCount; channel++) {
             layoutBuilder.put(referencedSymbols.get(channel), channel);
         }
+        layoutBuilder.put(new Symbol(BIGINT, ROW_ID), channelCount);
         Map<Symbol, Integer> layout = layoutBuilder.buildOrThrow();
 
         inputPages = createPages(channelCount);
 
         if (columnarEvaluationEnabled) {
             checkState(
-                    createColumnarFilterEvaluator(getCharVarcharCoercion(TEST_SESSION), true, Optional.of(filter), layout, FUNCTION_RESOLUTION.getColumnarFilterCompiler(), true).isPresent(),
+                    createColumnarFilterEvaluator(
+                            getCharVarcharCoercion(TEST_SESSION),
+                            true,
+                            Optional.of(filter),
+                            layout,
+                            FUNCTION_RESOLUTION.getColumnarFilterCompiler(),
+                            (expression, filterLayout) -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, filterLayout, getCharVarcharCoercion(TEST_SESSION), Optional.empty()),
+                            true).isPresent(),
                     "%s on %s is not evaluated columnar",
                     filterProvider,
                     columnType());
@@ -259,13 +390,23 @@ public class BenchmarkColumnarFilter
                         columnarEvaluationEnabled,
                         true,
                         true,
+                        vectorized,
                         Optional.of(filter),
                         Optional.empty(),
-                        ImmutableList.of(referencedSymbols.getFirst().toSymbolReference()),
+                        ImmutableList.of(outputSymbol(referencedSymbols).toSymbolReference()),
                         layout,
                         Optional.empty(),
                         OptionalInt.empty())
                 .apply(DynamicFilter.EMPTY);
+    }
+
+    private Symbol outputSymbol(List<Symbol> referencedSymbols)
+    {
+        // copying strings would hide the cost of the filter, and equal strings do not show which rows were selected
+        if (filterProvider.comparesWithEmptyVarchar()) {
+            return new Symbol(BIGINT, ROW_ID);
+        }
+        return referencedSymbols.getFirst();
     }
 
     private List<Page> createPages(int channelCount)
@@ -315,10 +456,11 @@ public class BenchmarkColumnarFilter
 
     private static Page buildPage(int channelCount, IntFunction<Block> blockForChannel)
     {
-        Block[] blocks = new Block[channelCount];
+        Block[] blocks = new Block[channelCount + 1];
         for (int channel = 0; channel < channelCount; channel++) {
             blocks[channel] = blockForChannel.apply(channel);
         }
+        blocks[channelCount] = createLongSequenceBlock(0, POSITIONS);
         return new Page(blocks);
     }
 
@@ -342,7 +484,7 @@ public class BenchmarkColumnarFilter
 
     private List<Object> outputValues()
     {
-        Type type = toType(columnType());
+        Type type = filterProvider.comparesWithEmptyVarchar() ? BIGINT : toType(columnType());
         LocalMemoryContext context = newSimpleAggregatedMemoryContext().newLocalMemoryContext(PageProcessor.class.getSimpleName());
         List<Object> values = new ArrayList<>();
         for (Page inputPage : inputPages) {
@@ -368,12 +510,17 @@ public class BenchmarkColumnarFilter
             if (filterProvider.readsBooleanColumn()) {
                 dataTypes = ImmutableList.of(StandardTypes.BOOLEAN);
             }
+            if (filterProvider.comparesWithEmptyVarchar()) {
+                dataTypes = ImmutableList.of(StandardTypes.VARCHAR);
+            }
             for (String dataType : dataTypes) {
                 for (int nullsPercentage : ImmutableList.of(0, 10)) {
                     // MIXED covers value, dictionary, RLE and mixed-shape pages
-                    List<Object> rowWiseValues = createBenchmark(filterProvider, dataType, nullsPercentage, false).outputValues();
-                    List<Object> columnarValues = createBenchmark(filterProvider, dataType, nullsPercentage, true).outputValues();
+                    List<Object> rowWiseValues = createBenchmark(filterProvider, dataType, nullsPercentage, false, false).outputValues();
+                    List<Object> columnarValues = createBenchmark(filterProvider, dataType, nullsPercentage, true, false).outputValues();
+                    List<Object> vectorizedValues = createBenchmark(filterProvider, dataType, nullsPercentage, true, true).outputValues();
                     checkSameValues(columnarValues, rowWiseValues, "%s %s nulls %s".formatted(filterProvider, dataType, nullsPercentage));
+                    checkSameValues(vectorizedValues, rowWiseValues, "%s %s nulls %s vectorized".formatted(filterProvider, dataType, nullsPercentage));
                 }
             }
         }
@@ -393,10 +540,13 @@ public class BenchmarkColumnarFilter
         if (filterProvider.readsBooleanColumn()) {
             return StandardTypes.BOOLEAN;
         }
+        if (filterProvider.comparesWithEmptyVarchar()) {
+            return StandardTypes.VARCHAR;
+        }
         return dataType;
     }
 
-    private static BenchmarkColumnarFilter createBenchmark(FilterProvider filterProvider, String dataType, int nullsPercentage, boolean columnarEvaluationEnabled)
+    private static BenchmarkColumnarFilter createBenchmark(FilterProvider filterProvider, String dataType, int nullsPercentage, boolean columnarEvaluationEnabled, boolean vectorized)
     {
         BenchmarkColumnarFilter benchmark = new BenchmarkColumnarFilter();
         benchmark.filterProvider = filterProvider;
@@ -404,6 +554,7 @@ public class BenchmarkColumnarFilter
         benchmark.nullsPercentage = nullsPercentage;
         benchmark.pageShape = PageShape.MIXED;
         benchmark.columnarEvaluationEnabled = columnarEvaluationEnabled;
+        benchmark.vectorized = vectorized;
         benchmark.setup();
         benchmark.evaluateFilter();
         return benchmark;
@@ -508,13 +659,22 @@ public class BenchmarkColumnarFilter
         BlockBuilder builder = VARCHAR.createBlockBuilder(null, positionsCount);
         for (int position = 0; position < positionsCount; position++) {
             if (random.nextInt(100) >= nullsPercentage) {
-                VARCHAR.writeSlice(builder, utf8Slice(varcharValue(randomValue())));
+                VARCHAR.writeSlice(builder, isEmptyValue() ? EMPTY_SLICE : utf8Slice(varcharValue(randomValue())));
             }
             else {
                 builder.appendNull();
             }
         }
         return builder.buildValueBlock();
+    }
+
+    private boolean isEmptyValue()
+    {
+        if (!filterProvider.comparesWithEmptyVarchar()) {
+            return false;
+        }
+        boolean selected = random.nextInt(100) < selectedPercentage;
+        return selected == (filterProvider == FilterProvider.EMPTY);
     }
 
     private long randomValue()

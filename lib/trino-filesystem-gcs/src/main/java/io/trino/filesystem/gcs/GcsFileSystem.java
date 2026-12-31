@@ -70,7 +70,6 @@ import static com.google.common.collect.Iterables.transform;
 import static io.airlift.concurrent.MoreFutures.getFutureValue;
 import static io.trino.filesystem.TrinoFileSystem.checkStartingFrom;
 import static io.trino.filesystem.gcs.GcsUtils.encodedKey;
-import static io.trino.filesystem.gcs.GcsUtils.getBlob;
 import static io.trino.filesystem.gcs.GcsUtils.handleGcsException;
 import static io.trino.filesystem.gcs.GcsUtils.keySha256Checksum;
 import static java.util.Objects.requireNonNull;
@@ -168,7 +167,12 @@ public class GcsFileSystem
     {
         GcsLocation gcsLocation = new GcsLocation(location);
         checkIsValidFile(gcsLocation);
-        getBlob(storage, gcsLocation).ifPresent(Blob::delete);
+        try {
+            storage.delete(BlobId.of(gcsLocation.bucket(), gcsLocation.path()));
+        }
+        catch (RuntimeException e) {
+            throw handleGcsException(e, "deleting file", gcsLocation);
+        }
     }
 
     @Override

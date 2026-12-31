@@ -16,12 +16,11 @@ package io.trino.operator.join;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
-
-import java.io.Closeable;
+import io.trino.spi.UncheckedCloseable;
 
 @NotThreadSafe
 public interface LookupSource
-        extends Closeable
+        extends UncheckedCloseable
 {
     long getInMemorySizeInBytes();
 
@@ -51,7 +50,4 @@ public interface LookupSource
     boolean isJoinPositionEligible(long currentJoinPosition, int probePosition, Page allProbeChannelsPage);
 
     boolean isEmpty();
-
-    @Override
-    void close();
 }

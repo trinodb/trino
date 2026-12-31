@@ -47,6 +47,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.Consumer;
 import java.util.function.Function;
@@ -94,7 +95,8 @@ public class ScanFilterAndProjectOperator
             DynamicFilter dynamicFilter,
             List<Type> types,
             DataSize minOutputPageSize,
-            int minOutputPageRowCount)
+            int minOutputPageRowCount,
+            OptionalLong downstreamLimit)
     {
         this.pageSourceProvider = requireNonNull(pageSourceProvider, "pageSourceProvider is null");
         pages = split.flatTransform(
@@ -110,7 +112,8 @@ public class ScanFilterAndProjectOperator
                         types,
                         operatorContext.aggregateUserMemoryContext(),
                         minOutputPageSize,
-                        minOutputPageRowCount));
+                        minOutputPageRowCount,
+                        downstreamLimit));
     }
 
     @Override
@@ -217,6 +220,7 @@ public class ScanFilterAndProjectOperator
         final LocalMemoryContext outputMemoryContext;
         final DataSize minOutputPageSize;
         final int minOutputPageRowCount;
+        final OptionalLong downstreamLimit;
 
         SplitToPages(
                 Session session,
@@ -230,7 +234,8 @@ public class ScanFilterAndProjectOperator
                 List<Type> types,
                 AggregatedMemoryContext aggregatedMemoryContext,
                 DataSize minOutputPageSize,
-                int minOutputPageRowCount)
+                int minOutputPageRowCount,
+                OptionalLong downstreamLimit)
         {
             this.session = requireNonNull(session, "session is null");
             this.yieldSignal = requireNonNull(yieldSignal, "yieldSignal is null");
@@ -247,6 +252,7 @@ public class ScanFilterAndProjectOperator
             this.outputMemoryContext = localAggregatedMemoryContext.newLocalMemoryContext(ScanFilterAndProjectOperator.class.getSimpleName());
             this.minOutputPageSize = requireNonNull(minOutputPageSize, "minOutputPageSize is null");
             this.minOutputPageRowCount = minOutputPageRowCount;
+            this.downstreamLimit = requireNonNull(downstreamLimit, "downstreamLimit is null");
         }
 
         @Override
@@ -290,7 +296,7 @@ public class ScanFilterAndProjectOperator
                         // Note this is monitoring the original source page not the result page
                         return workProcessor.withProcessStateMonitor(new ProcessedBytesMonitor(page, bytes -> processedBytes += bytes));
                     })
-                    .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, processor, localAggregatedMemoryContext))
+                    .transformProcessor(processor -> mergePages(types, minOutputPageSize.toBytes(), minOutputPageRowCount, downstreamLimit, processor, localAggregatedMemoryContext))
                     .blocking(() -> memoryContext.setBytes(localAggregatedMemoryContext.getBytes()));
         }
     }
@@ -327,10 +333,16 @@ public class ScanFilterAndProjectOperator
     private class ConnectorPageSourceToPages
             implements WorkProcessor.Process<SourcePage>
     {
+        private boolean polled;
+
         @Override
         public ProcessState<SourcePage> process()
         {
             if (pageSource.isFinished()) {
+                if (!polled) {
+                    // Opening the split can read input even when it produces no pages.
+                    recordInput();
+                }
                 return ProcessState.finished();
             }
 
@@ -340,11 +352,9 @@ public class ScanFilterAndProjectOperator
             }
 
             SourcePage page = pageSource.getNextSourcePage();
-
-            // update operator stats
+            polled = true;
             processedPositions += page == null ? 0 : page.getPositionCount();
-            updatePhysicalInputStats(pageSource);
-            metrics = pageSource.getMetrics();
+            recordInput();
 
             if (page == null) {
                 if (pageSource.isFinished()) {
@@ -354,6 +364,12 @@ public class ScanFilterAndProjectOperator
             }
 
             return ProcessState.ofResult(page);
+        }
+
+        private void recordInput()
+        {
+            updatePhysicalInputStats(pageSource);
+            metrics = pageSource.getMetrics();
         }
     }
 
@@ -377,6 +393,7 @@ public class ScanFilterAndProjectOperator
         private final List<Type> types;
         private final DataSize minOutputPageSize;
         private final int minOutputPageRowCount;
+        private final OptionalLong downstreamLimit;
         private boolean closed;
 
         public ScanFilterAndProjectOperatorFactory(
@@ -392,6 +409,7 @@ public class ScanFilterAndProjectOperator
                 List<Type> types,
                 DataSize minOutputPageSize,
                 int minOutputPageRowCount,
+                OptionalLong downstreamLimit,
                 AggregatedMemoryContext pageSourceProviderMemoryContext)
         {
             this.operatorId = operatorId;
@@ -405,6 +423,7 @@ public class ScanFilterAndProjectOperator
             this.types = requireNonNull(types, "types is null");
             this.minOutputPageSize = requireNonNull(minOutputPageSize, "minOutputPageSize is null");
             this.minOutputPageRowCount = minOutputPageRowCount;
+            this.downstreamLimit = requireNonNull(downstreamLimit, "downstreamLimit is null");
             this.pageSourceProvider = pageSourceProvider.createPageSourceProvider(table.catalogHandle(), pageSourceProviderMemoryContext);
         }
 
@@ -467,7 +486,8 @@ public class ScanFilterAndProjectOperator
                     dynamicFilter,
                     types,
                     minOutputPageSize,
-                    minOutputPageRowCount);
+                    minOutputPageRowCount,
+                    downstreamLimit);
             pageSourceProvider.retain();
             return operator;
         }

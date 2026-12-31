@@ -39,11 +39,13 @@ import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveColumnProjectionInfo;
 import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.HivePageSourceFactory;
+import io.trino.plugin.hive.PrunedPageSource;
 import io.trino.plugin.hive.Schema;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.acid.AcidSchema;
 import io.trino.plugin.hive.acid.AcidTransaction;
 import io.trino.plugin.hive.coercions.TypeCoercer;
+import io.trino.plugin.hive.orc.OriginalFilesUtils.SyntheticRowIdPrefix;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.LongArrayBlock;
@@ -66,7 +68,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -106,6 +107,7 @@ import static io.trino.plugin.hive.HiveSessionProperties.isUseOrcColumnNames;
 import static io.trino.plugin.hive.orc.OrcFileWriter.computeBucketValue;
 import static io.trino.plugin.hive.orc.OrcPageSource.handleException;
 import static io.trino.plugin.hive.orc.OrcTypeTranslator.createCoercer;
+import static io.trino.plugin.hive.orc.OriginalFilesUtils.getSyntheticRowIdPrefix;
 import static io.trino.plugin.hive.util.HiveUtil.splitError;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.block.RowBlock.fromFieldBlocks;
@@ -123,7 +125,6 @@ import static java.util.stream.Collectors.toList;
 public class OrcPageSourceFactory
         implements HivePageSourceFactory
 {
-    private static final Block ORIGINAL_FILE_TRANSACTION_ID_BLOCK = writeNativeValue(BIGINT, 0L);
     private static final Pattern DEFAULT_HIVE_COLUMN_NAME_PATTERN = Pattern.compile("_col\\d+");
     private final OrcReaderOptions orcReaderOptions;
     private final TrinoFileSystemFactory fileSystemFactory;
@@ -185,8 +186,6 @@ public class OrcPageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction,
             MemoryContext memoryContext)
     {
@@ -208,8 +207,6 @@ public class OrcPageSourceFactory
                 legacyTimeZone,
                 withSessionOrcReaderOptions(orcReaderOptions, session),
                 acidInfo,
-                bucketNumber,
-                originalFile,
                 transaction,
                 stats,
                 memoryContext));
@@ -229,8 +226,6 @@ public class OrcPageSourceFactory
             DateTimeZone legacyFileTimeZone,
             OrcReaderOptions options,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction,
             FileFormatDataSourceStats stats,
             MemoryContext memoryContext)
@@ -257,13 +252,15 @@ public class OrcPageSourceFactory
         }
 
         AggregatedMemoryContext memoryUsage = newAggregatedMemoryContext(memoryContext);
+        ConnectorPageSource prunedSource;
         try {
             Optional<OrcReader> optionalOrcReader = OrcReader.createOrcReader(orcDataSource, options);
             if (optionalOrcReader.isEmpty()) {
                 return new EmptyPageSource();
             }
             OrcReader reader = optionalOrcReader.get();
-            if (!originalFile && acidInfo.isPresent() && !acidInfo.get().orcAcidVersionValidated()) {
+            boolean originalFilesPresent = acidInfo.isPresent() && acidInfo.get().hasOriginalFiles();
+            if (!originalFilesPresent && acidInfo.isPresent() && !acidInfo.get().orcAcidVersionValidated()) {
                 validateOrcAcidVersion(path, reader);
             }
 
@@ -272,7 +269,10 @@ public class OrcPageSourceFactory
             List<Type> fileReadTypes = new ArrayList<>();
             List<OrcReader.ProjectedLayout> fileReadLayouts = new ArrayList<>();
             TransformConnectorPageSource.Builder transforms = TransformConnectorPageSource.builder();
-            boolean originalFilesPresent = acidInfo.isPresent() && hasOriginalFiles(acidInfo.get());
+            if (isFullAcid && originalFilesPresent && hasAcidSchema(reader)) {
+                // Original files are detected by file name, so verify the schema to avoid reading ACID files as original files
+                throw new TrinoException(HIVE_BAD_DATA, "Original file is an ACID file: " + path);
+            }
             if (isFullAcid && !originalFilesPresent) {
                 verifyAcidSchema(reader, path);
                 Map<String, OrcColumn> acidColumnsByName = uniqueIndex(fileColumns, orcColumn -> orcColumn.getColumnName().toLowerCase(ENGLISH));
@@ -404,7 +404,7 @@ public class OrcPageSourceFactory
             }
 
             Optional<Long> originalFileRowId = acidInfo
-                    .filter(OrcPageSourceFactory::hasOriginalFiles)
+                    .filter(AcidInfo::hasOriginalFiles)
                     // TODO reduce number of file footer accesses. Currently this is quadratic to the number of original files.
                     .map(_ -> OriginalFilesUtils.getPrecedingRowCount(
                             acidInfo.get().originalFiles(),
@@ -414,10 +414,16 @@ public class OrcPageSourceFactory
                             options,
                             stats));
 
+            Optional<SyntheticRowIdPrefix> syntheticRowIdPrefix = acidInfo
+                    .filter(AcidInfo::hasOriginalFiles)
+                    .map(info -> getSyntheticRowIdPrefix(info, path));
+
             boolean appendRowNumberColumn = false;
             if (transaction.isMerge()) {
-                if (originalFile) {
-                    transforms.transform(new MergedRowAdaptationWithOriginalFiles(originalFileRowId.orElse(0L), bucketNumber.orElse(0)));
+                if (originalFilesPresent) {
+                    transforms.transform(new MergedRowAdaptationWithOriginalFiles(
+                            originalFileRowId.orElse(0L),
+                            syntheticRowIdPrefix.orElseThrow()));
                     appendRowNumberColumn = true;
                 }
                 else {
@@ -446,7 +452,7 @@ public class OrcPageSourceFactory
                             session.getIdentity(),
                             fileSystemFactory,
                             info,
-                            bucketNumber,
+                            syntheticRowIdPrefix,
                             memoryUsage));
 
             ConnectorPageSource pageSource = new OrcPageSource(
@@ -456,8 +462,13 @@ public class OrcPageSourceFactory
                     originalFileRowId,
                     memoryUsage,
                     stats,
-                    reader.getCompressionKind());
-            return transforms.build(pageSource);
+                    reader.getCompressionKind(),
+                    memoryContext);
+            ConnectorPageSource source = transforms.build(pageSource);
+            if (recordReader.getStartRowPosition().isPresent()) {
+                return source;
+            }
+            prunedSource = source;
         }
         catch (Exception e) {
             try {
@@ -473,6 +484,9 @@ public class OrcPageSourceFactory
             }
             throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, splitError(e, path, start, length), e);
         }
+
+        // The page source owns the input now. Do not retry a failed close in the setup handler.
+        return PrunedPageSource.finish(prunedSource, memoryUsage);
     }
 
     private static void validateOrcAcidVersion(Location path, OrcReader reader)
@@ -550,9 +564,15 @@ public class OrcPageSourceFactory
         return builder.build();
     }
 
-    private static boolean hasOriginalFiles(AcidInfo acidInfo)
+    /// Check the schema, not `hive.acid.key.index`, because Trino CTAS writes it to original files too.
+    private static boolean hasAcidSchema(OrcReader reader)
     {
-        return !acidInfo.originalFiles().isEmpty();
+        List<String> columnNames = reader.getRootColumn().getNestedColumns().stream()
+                .map(column -> column.getColumnName().toLowerCase(ENGLISH))
+                .collect(toImmutableList());
+        return columnNames.equals(AcidSchema.ACID_COLUMN_NAMES.stream()
+                .map(name -> name.toLowerCase(ENGLISH))
+                .collect(toImmutableList()));
     }
 
     private static void verifyFileHasColumnNames(List<OrcColumn> columns, Location path)
@@ -585,19 +605,21 @@ public class OrcPageSourceFactory
 
     /**
      * The rowId contains the ACID columns - - originalTransaction, rowId, bucket,
-     * derived from the original file.  The transactionId is always zero,
-     * and the rowIds count up from the startingRowId.
+     * derived from the original file. The transactionId is the write ID of the base or
+     * delta directory containing the file or zero, and the rowIds count up from the startingRowId.
      */
     private static final class MergedRowAdaptationWithOriginalFiles
             implements Function<SourcePage, Block>
     {
         private final long startingRowId;
+        private final Block transactionBlock;
         private final Block bucketBlock;
 
-        public MergedRowAdaptationWithOriginalFiles(long startingRowId, int bucketId)
+        public MergedRowAdaptationWithOriginalFiles(long startingRowId, SyntheticRowIdPrefix prefix)
         {
             this.startingRowId = startingRowId;
-            this.bucketBlock = writeNativeValue(INTEGER, (long) computeBucketValue(bucketId, 0));
+            this.transactionBlock = writeNativeValue(BIGINT, prefix.writeId());
+            this.bucketBlock = writeNativeValue(INTEGER, (long) computeBucketValue(prefix.bucket(), prefix.statementId()));
         }
 
         @Override
@@ -617,7 +639,7 @@ public class OrcPageSourceFactory
             return fromFieldBlocks(
                     positionCount,
                     new Block[] {
-                            RunLengthEncodedBlock.create(ORIGINAL_FILE_TRANSACTION_ID_BLOCK, positionCount),
+                            RunLengthEncodedBlock.create(transactionBlock, positionCount),
                             RunLengthEncodedBlock.create(bucketBlock, positionCount),
                             rowNumberBlock,
                     });

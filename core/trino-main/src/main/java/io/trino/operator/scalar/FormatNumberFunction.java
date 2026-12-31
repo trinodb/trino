@@ -54,10 +54,15 @@ public final class FormatNumberFunction
     @SqlType(StandardTypes.VARCHAR)
     public Slice formatNumber(@SqlType(StandardTypes.DOUBLE) double value)
     {
-        return utf8Slice(format((long) value));
+        if (!Double.isFinite(value)) {
+            // same as a cast to varchar
+            return utf8Slice(Double.toString(value));
+        }
+        // Drop the fraction. Unlike Math.ceil, this turns -0.5 into 0, not -0.
+        return utf8Slice(format(value - value % 1));
     }
 
-    private String format(long count)
+    private String format(double count)
     {
         double fractional = count;
         String unit = "";

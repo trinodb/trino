@@ -129,7 +129,7 @@ public class S3FileSystemStats
 
     @Managed
     @Nested
-    public AwsSdkV2ApiCallStats uploadPart()
+    public AwsSdkV2ApiCallStats getUploadPart()
     {
         return uploadPart;
     }

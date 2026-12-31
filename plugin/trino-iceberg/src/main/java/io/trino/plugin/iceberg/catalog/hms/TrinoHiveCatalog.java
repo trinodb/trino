@@ -112,6 +112,7 @@ import static io.trino.plugin.iceberg.IcebergMaterializedViewProperties.STORAGE_
 import static io.trino.plugin.iceberg.IcebergSchemaProperties.LOCATION_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isUseFileSizeFromMetadata;
 import static io.trino.plugin.iceberg.IcebergTableName.isMaterializedViewStorage;
+import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableWithMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.isGcEnabled;
 import static io.trino.plugin.iceberg.IcebergUtil.loadIcebergTable;
@@ -488,6 +489,12 @@ public class TrinoHiveCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        return true;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
         TableMetadata metadata;
@@ -495,7 +502,7 @@ public class TrinoHiveCatalog
             metadata = uncheckedCacheGet(
                     tableMetadataCache,
                     schemaTableName,
-                    () -> loadIcebergTable(this, tableOperationsProvider, session, schemaTableName).operations().current());
+                    () -> buildSchemaIndexes(loadIcebergTable(this, tableOperationsProvider, session, schemaTableName).operations().current()));
         }
         catch (UncheckedExecutionException e) {
             throwIfUnchecked(e.getCause());
@@ -890,7 +897,7 @@ public class TrinoHiveCatalog
                 throw new TrinoException(ICEBERG_INVALID_METADATA, "Storage location missing in definition of materialized view " + materializedView.getTableName());
             }
             TrinoFileSystem fileSystem = fileSystemFactory.create(session);
-            return TableMetadataParser.read(fileIoFactory.create(fileSystem, isUseFileSizeFromMetadata(session)), storageMetadataLocation);
+            return buildSchemaIndexes(TableMetadataParser.read(fileIoFactory.create(fileSystem, isUseFileSizeFromMetadata(session)), storageMetadataLocation));
         });
     }
 

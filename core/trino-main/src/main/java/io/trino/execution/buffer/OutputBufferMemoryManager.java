@@ -15,13 +15,17 @@ package io.trino.execution.buffer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Ticker;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.stats.TDigest;
+import io.airlift.units.Duration;
 import io.trino.memory.context.LocalMemoryContext;
+import io.trino.plugin.base.metrics.DurationTiming;
 import io.trino.plugin.base.util.Lazy;
+import io.trino.spi.metrics.Metrics;
 import jakarta.annotation.Nullable;
 
 import java.util.concurrent.Executor;
@@ -30,7 +34,10 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
+import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_BLOCKED_TIME_METRIC_NAME;
 import static java.util.Objects.requireNonNull;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
 /**
  * OutputBufferMemoryManager will block when any condition below holds
@@ -64,9 +71,17 @@ final class OutputBufferMemoryManager
     @GuardedBy("this")
     private final TDigest bufferUtilization = new TDigest();
     @GuardedBy("this")
-    private long lastBufferUtilizationRecordTime;
+    private long lastRecordTime;
     @GuardedBy("this")
     private double lastBufferUtilization;
+    @GuardedBy("this")
+    private boolean lastBufferFull;
+    @GuardedBy("this")
+    private boolean lastBlockedOnMemory;
+    @GuardedBy("this")
+    private long bufferFullTimeNanos;
+    @GuardedBy("this")
+    private long memoryBlockedTimeNanos;
 
     public OutputBufferMemoryManager(long maxBufferedBytes, Lazy<LocalMemoryContext> memoryContextSupplier, Executor notificationExecutor)
     {
@@ -82,7 +97,7 @@ final class OutputBufferMemoryManager
         this.memoryContextSupplier = requireNonNull(memoryContextSupplier, "memoryContextSupplier is null");
         this.notificationExecutor = requireNonNull(notificationExecutor, "notificationExecutor is null");
         this.ticker = requireNonNull(ticker, "ticker is null");
-        this.lastBufferUtilizationRecordTime = ticker.read();
+        this.lastRecordTime = ticker.read();
         this.lastBufferUtilization = 0;
     }
 
@@ -128,7 +143,7 @@ final class OutputBufferMemoryManager
                     this.bufferBlockedFuture = null;
                 }
             }
-            recordBufferUtilization(currentBufferedBytes);
+            recordBufferState(currentBufferedBytes);
         }
         // Reduce contention by reading first and only updating if the new value might become the maximum (uncommon)
         if (currentBufferedBytes > peakMemoryUsage.get()) {
@@ -141,16 +156,25 @@ final class OutputBufferMemoryManager
         }
     }
 
-    private synchronized void recordBufferUtilization(long currentBufferedBytes)
+    private synchronized void recordBufferState(long currentBufferedBytes)
     {
         long recordTime = ticker.read();
-        long elapsed = recordTime - lastBufferUtilizationRecordTime;
+        long elapsed = recordTime - lastRecordTime;
         // TDigest rejects non-positive weights
         if (elapsed > 0) {
             bufferUtilization.add(lastBufferUtilization, elapsed);
-            lastBufferUtilizationRecordTime = recordTime;
+            if (lastBufferFull) {
+                bufferFullTimeNanos += elapsed;
+            }
+            if (lastBlockedOnMemory) {
+                memoryBlockedTimeNanos += elapsed;
+            }
+            lastRecordTime = recordTime;
         }
         lastBufferUtilization = getUtilization(currentBufferedBytes);
+        // the blocking state that holds from now until the next recording
+        lastBufferFull = isBufferFull();
+        lastBlockedOnMemory = !blockedOnMemory.isDone();
     }
 
     public ListenableFuture<Void> getBufferBlockedFuture()
@@ -178,6 +202,7 @@ final class OutputBufferMemoryManager
         SettableFuture<Void> future = null;
         synchronized (this) {
             blockOnFull.set(false);
+            recordBufferState(bufferedBytes.get());
 
             if (blockedOnMemory.isDone()) {
                 future = this.bufferBlockedFuture;
@@ -206,8 +231,17 @@ final class OutputBufferMemoryManager
     public synchronized TDigest getUtilizationHistogram()
     {
         // always get most up to date histogram
-        recordBufferUtilization(bufferedBytes.get());
+        recordBufferState(bufferedBytes.get());
         return TDigest.copyOf(bufferUtilization);
+    }
+
+    public synchronized Metrics getMetrics()
+    {
+        // always get most up to date blocked times
+        recordBufferState(bufferedBytes.get());
+        return new Metrics(ImmutableMap.of(
+                BUFFER_FULL_TIME_METRIC_NAME, new DurationTiming(new Duration(bufferFullTimeNanos, NANOSECONDS)),
+                MEMORY_BLOCKED_TIME_METRIC_NAME, new DurationTiming(new Duration(memoryBlockedTimeNanos, NANOSECONDS))));
     }
 
     public boolean isOverutilized()
@@ -223,14 +257,11 @@ final class OutputBufferMemoryManager
     @VisibleForTesting
     void onMemoryAvailable()
     {
-        // Check if the buffer is full before synchronizing and skip notifying listeners
-        if (isBufferFull()) {
-            return;
-        }
-
         SettableFuture<Void> future;
         synchronized (this) {
-            // re-check after synchronizing and ensure the current memory future is completed
+            // record the end of the memory wait even if the buffer stays full
+            recordBufferState(bufferedBytes.get());
+            // skip notifying listeners if the buffer is full or the current memory future is not completed
             if (isBufferFull() || !blockedOnMemory.isDone()) {
                 return;
             }

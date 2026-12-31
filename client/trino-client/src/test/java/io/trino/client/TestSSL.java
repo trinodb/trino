@@ -14,18 +14,11 @@
 package io.trino.client;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableMap;
 import com.google.common.io.Resources;
-import com.google.inject.Injector;
-import io.airlift.bootstrap.Bootstrap;
-import io.airlift.bootstrap.LifeCycleManager;
-import io.airlift.http.server.HttpServerInfo;
-import io.airlift.http.server.testing.TestingHttpServerModule;
-import io.airlift.node.testing.TestingNodeModule;
-import jakarta.servlet.Servlet;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
+import mockwebserver3.Dispatcher;
+import mockwebserver3.MockResponse;
+import mockwebserver3.MockWebServer;
+import mockwebserver3.RecordedRequest;
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
 import okhttp3.Response;
@@ -37,15 +30,31 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 
+import javax.net.ssl.ExtendedSSLSession;
+import javax.net.ssl.KeyManager;
+import javax.net.ssl.KeyManagerFactory;
+import javax.net.ssl.SNIHostName;
+import javax.net.ssl.SNIServerName;
+import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLHandshakeException;
+import javax.net.ssl.SSLSession;
+import javax.net.ssl.SSLSocket;
+import javax.net.ssl.X509ExtendedKeyManager;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
+import java.net.Socket;
 import java.net.UnknownHostException;
+import java.security.KeyStore;
+import java.security.Principal;
+import java.security.PrivateKey;
+import java.security.cert.X509Certificate;
 import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
 
+import static com.google.common.net.HttpHeaders.CONTENT_TYPE;
 import static io.trino.client.OkHttpUtil.setupSsl;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -59,38 +68,45 @@ public class TestSSL
     private static final String ALL_CERTS = Resources.getResource("certs/certs.crt").getPath();
     private static final String LOCALHOST_CERT = Resources.getResource("certs/localhost.crt").getPath();
     private static final String DIFFERENTHOST_CERT = Resources.getResource("certs/differenthost.crt").getPath();
-    private LifeCycleManager lifeCycleManager;
+    private static final String KEY_STORE_PASSWORD = "Pass1234";
+    private MockWebServer server;
     private int httpsPort;
 
     @BeforeAll
     public void setUp()
+            throws Exception
     {
-        Bootstrap app = new Bootstrap(
-                new TestingNodeModule(),
-                new TestingHttpServerModule("test-ssl"),
-                binder -> binder.bind(Servlet.class).toInstance(new TestingHttpServlet()))
-                .setRequiredConfigurationProperties(
-                        ImmutableMap.<String, String>builder()
-                                .put("http-server.http.enabled", "false")
-                                .put("http-server.https.enabled", "true")
-                                .put("http-server.https.keystore.path", Resources.getResource("certs/certs.jks").getPath())
-                                .put("http-server.https.keystore.key", "Pass1234")
-                                .buildOrThrow());
+        KeyStore keyStore = KeyStore.getInstance(KeyStore.getDefaultType());
+        try (InputStream inputStream = Resources.getResource("certs/certs.jks").openStream()) {
+            keyStore.load(inputStream, KEY_STORE_PASSWORD.toCharArray());
+        }
+        KeyManagerFactory keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm());
+        keyManagerFactory.init(keyStore, KEY_STORE_PASSWORD.toCharArray());
+        X509ExtendedKeyManager delegate = (X509ExtendedKeyManager) keyManagerFactory.getKeyManagers()[0];
+        SSLContext sslContext = SSLContext.getInstance("TLS");
+        sslContext.init(new KeyManager[] {new SniKeyManager(delegate)}, null, null);
 
-        Injector injector = app
-                .doNotInitializeLogging()
-                .quiet()
-                .initialize();
-
-        lifeCycleManager = injector.getInstance(LifeCycleManager.class);
-        httpsPort = injector.getInstance(HttpServerInfo.class).getHttpsUri().getPort();
+        server = new MockWebServer();
+        server.useHttps(sslContext.getSocketFactory());
+        server.setDispatcher(new Dispatcher()
+        {
+            @Override
+            public MockResponse dispatch(RecordedRequest request)
+            {
+                return new MockResponse.Builder()
+                        .addHeader(CONTENT_TYPE, "text/plain")
+                        .body("OK")
+                        .build();
+            }
+        });
+        server.start(InetAddress.getByName("127.0.0.1"), 0);
+        httpsPort = server.getPort();
     }
 
     @AfterAll
     public void tearDown()
-            throws IOException
     {
-        lifeCycleManager.stop();
+        server.close();
     }
 
     @ParameterizedTest
@@ -152,15 +168,64 @@ public class TestSSL
         return clientBuilder.build();
     }
 
-    private static class TestingHttpServlet
-            extends HttpServlet
+    private static final class SniKeyManager
+            extends X509ExtendedKeyManager
     {
-        @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
-                throws IOException
+        private final X509ExtendedKeyManager delegate;
+
+        private SniKeyManager(X509ExtendedKeyManager delegate)
         {
-            response.setContentType("text/plain");
-            response.getWriter().write("OK");
+            this.delegate = delegate;
+        }
+
+        @Override
+        public String[] getClientAliases(String keyType, Principal[] issuers)
+        {
+            return delegate.getClientAliases(keyType, issuers);
+        }
+
+        @Override
+        public String chooseClientAlias(String[] keyType, Principal[] issuers, Socket socket)
+        {
+            return delegate.chooseClientAlias(keyType, issuers, socket);
+        }
+
+        @Override
+        public String[] getServerAliases(String keyType, Principal[] issuers)
+        {
+            return delegate.getServerAliases(keyType, issuers);
+        }
+
+        @Override
+        public String chooseServerAlias(String keyType, Principal[] issuers, Socket socket)
+        {
+            SSLSession session = ((SSLSocket) socket).getHandshakeSession();
+            if (session instanceof ExtendedSSLSession) {
+                for (SNIServerName name : ((ExtendedSSLSession) session).getRequestedServerNames()) {
+                    if (name instanceof SNIHostName) {
+                        String hostName = ((SNIHostName) name).getAsciiName();
+                        if (hostName.equals("localhost")) {
+                            return "localhost";
+                        }
+                        if (hostName.equals("differenthost.local")) {
+                            return "differenthost";
+                        }
+                    }
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public X509Certificate[] getCertificateChain(String alias)
+        {
+            return delegate.getCertificateChain(alias);
+        }
+
+        @Override
+        public PrivateKey getPrivateKey(String alias)
+        {
+            return delegate.getPrivateKey(alias);
         }
     }
 }

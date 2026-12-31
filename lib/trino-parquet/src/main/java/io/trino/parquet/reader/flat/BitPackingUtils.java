@@ -41,9 +41,10 @@ public class BitPackingUtils
      */
     public static int unpack(long[] values, int offset, byte packedByte)
     {
+        // Counting before the OR measured faster in the nulls decoder
+        int nonNullCount = bitCount(packedByte);
         orPackedBits(values, 0, offset, packedByte & 0xFF, Byte.SIZE);
-
-        return bitCount(packedByte);
+        return nonNullCount;
     }
 
     /**
@@ -51,8 +52,10 @@ public class BitPackingUtils
      */
     public static int unpack(long[] values, int offset, long packedBits)
     {
+        // Counting before the OR measured faster in the nulls decoder
+        int nonNullCount = Long.bitCount(packedBits);
         orPackedBits(values, 0, offset, packedBits, Long.SIZE);
-        return Long.bitCount(packedBits);
+        return nonNullCount;
     }
 
     public static int bitCount(byte value)

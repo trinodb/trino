@@ -185,6 +185,32 @@ public class TestWindowFrameGroups
     }
 
     @Test
+    public void testWideDecimalOffset()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT array_agg(a) OVER (ORDER BY a GROUPS BETWEEN CAST(1 AS decimal(38, 0)) PRECEDING AND CAST(1 AS decimal(20, 0)) FOLLOWING)
+                FROM (VALUES 1, 2, 2, 3, 4) t(a)
+                """))
+                .matches("VALUES ARRAY[1, 2, 2], ARRAY[1, 2, 2, 3], ARRAY[1, 2, 2, 3], ARRAY[2, 2, 3, 4], ARRAY[3, 4]");
+    }
+
+    @Test
+    public void testNonConstantWideDecimalOffset()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT array_agg(a) OVER (ORDER BY a GROUPS BETWEEN x PRECEDING AND CURRENT ROW)
+                FROM (VALUES
+                    (1, DECIMAL '00000000000000000000000000000000000000'),
+                    (2, DECIMAL '99999999999999999999999999999999999999'),
+                    (3, DECIMAL '00000000000000000000000000000000000001'),
+                    (4, DECIMAL '00000000000000000000000000000000000000')) t(a, x)
+                """))
+                .matches("VALUES ARRAY[1], ARRAY[1, 2], ARRAY[2, 3], ARRAY[4]");
+    }
+
+    @Test
     public void testNoValueFrameBounds()
     {
         assertThat(assertions.query("SELECT array_agg(a) OVER(ORDER BY a ASC NULLS FIRST GROUPS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) " +
@@ -533,5 +559,155 @@ public class TestWindowFrameGroups
                         "ARRAY[null, null, 1, 2, 2, 3, 3, 3], " +
                         "ARRAY[null, null, 1, 2, 2, 3, 3, 3], " +
                         "ARRAY[null, null, 1, 2, 2, 3, 3, 3]");
+    }
+
+    @Test
+    public void testNonConstantFrameEndFollowingOverflowsInteger()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT p, a, array_agg(a) OVER (PARTITION BY p ORDER BY a GROUPS BETWEEN CURRENT ROW AND x FOLLOWING)
+                FROM (VALUES
+                    ('large first', 1, 2147483648),
+                    ('large first', 2, 0),
+                    ('large first', 2, 0),
+                    ('large first', 3, 1),
+                    ('large first', 4, 1),
+                    ('large first', 4, 1),
+                    ('large first', 5, 0),
+                    ('large first', 5, 0),
+                    ('small first', 1, 1),
+                    ('small first', 2, 9223372036854775807),
+                    ('small first', 2, 9223372036854775807),
+                    ('small first', 3, 0),
+                    ('small first', 3, 0),
+                    ('small first', 4, 1),
+                    ('small first', 5, 0)) t(p, a, x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            ('large first', 1, ARRAY[1, 2, 2, 3, 4, 4, 5, 5]),
+                            ('large first', 2, ARRAY[2, 2]),
+                            ('large first', 2, ARRAY[2, 2]),
+                            ('large first', 3, ARRAY[3, 4, 4]),
+                            ('large first', 4, ARRAY[4, 4, 5, 5]),
+                            ('large first', 4, ARRAY[4, 4, 5, 5]),
+                            ('large first', 5, ARRAY[5, 5]),
+                            ('large first', 5, ARRAY[5, 5]),
+                            ('small first', 1, ARRAY[1, 2, 2]),
+                            ('small first', 2, ARRAY[2, 2, 3, 3, 4, 5]),
+                            ('small first', 2, ARRAY[2, 2, 3, 3, 4, 5]),
+                            ('small first', 3, ARRAY[3, 3]),
+                            ('small first', 3, ARRAY[3, 3]),
+                            ('small first', 4, ARRAY[4, 5]),
+                            ('small first', 5, ARRAY[5])
+                        """);
+    }
+
+    @Test
+    public void testNonConstantFrameStartFollowingOverflowsInteger()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT p, a, array_agg(a) OVER (PARTITION BY p ORDER BY a GROUPS BETWEEN x FOLLOWING AND UNBOUNDED FOLLOWING)
+                FROM (VALUES
+                    ('large first', 1, 2147483648),
+                    ('large first', 2, 1),
+                    ('large first', 2, 1),
+                    ('large first', 3, 0),
+                    ('large first', 4, 1),
+                    ('large first', 4, 1),
+                    ('large first', 5, 0),
+                    ('large first', 5, 0),
+                    ('small first', 1, 1),
+                    ('small first', 2, 9223372036854775807),
+                    ('small first', 2, 9223372036854775807),
+                    ('small first', 3, 0),
+                    ('small first', 3, 0),
+                    ('small first', 4, 1),
+                    ('small first', 5, 0),
+                    ('two groups', 1, 2147483648),
+                    ('two groups', 2, 0)) t(p, a, x)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            ('large first', 1, null),
+                            ('large first', 2, ARRAY[3, 4, 4, 5, 5]),
+                            ('large first', 2, ARRAY[3, 4, 4, 5, 5]),
+                            ('large first', 3, ARRAY[3, 4, 4, 5, 5]),
+                            ('large first', 4, ARRAY[5, 5]),
+                            ('large first', 4, ARRAY[5, 5]),
+                            ('large first', 5, ARRAY[5, 5]),
+                            ('large first', 5, ARRAY[5, 5]),
+                            ('small first', 1, ARRAY[2, 2, 3, 3, 4, 5]),
+                            ('small first', 2, null),
+                            ('small first', 2, null),
+                            ('small first', 3, ARRAY[3, 3, 4, 5]),
+                            ('small first', 3, ARRAY[3, 3, 4, 5]),
+                            ('small first', 4, ARRAY[5]),
+                            ('small first', 5, ARRAY[5]),
+                            ('two groups', 1, null),
+                            ('two groups', 2, ARRAY[2])
+                        """);
+    }
+
+    @Test
+    public void testNonConstantFrameStartAndEndFollowingOverflowInteger()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a GROUPS BETWEEN x FOLLOWING AND y FOLLOWING)
+                FROM (VALUES
+                    (1, 2147483648, 2147483648),
+                    (2, 1, 2),
+                    (2, 1, 2),
+                    (3, 0, 9223372036854775807),
+                    (4, 9223372036854775807, 1),
+                    (4, 9223372036854775807, 1),
+                    (5, 0, 0)) t(a, x, y)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, null),
+                            (2, ARRAY[3, 4, 4]),
+                            (2, ARRAY[3, 4, 4]),
+                            (3, ARRAY[3, 4, 4, 5]),
+                            (4, null),
+                            (4, null),
+                            (5, ARRAY[5])
+                        """);
+    }
+
+    @Test
+    public void testNonConstantFrameStartAndEndPrecedingOverflowInteger()
+    {
+        assertThat(assertions.query(
+                """
+                SELECT a, array_agg(a) OVER (ORDER BY a GROUPS BETWEEN x PRECEDING AND y PRECEDING)
+                FROM (VALUES
+                    (1, 9223372036854775807, 0),
+                    (2, 0, 2147483649),
+                    (2, 0, 2147483649),
+                    (3, 2147483650, 1),
+                    (4, 1, 1),
+                    (4, 1, 1),
+                    (5, 9223372036854775807, 9223372036854775807),
+                    (6, 2, 0)) t(a, x, y)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, ARRAY[1]),
+                            (2, null),
+                            (2, null),
+                            (3, ARRAY[1, 2, 2]),
+                            (4, ARRAY[3]),
+                            (4, ARRAY[3]),
+                            (5, null),
+                            (6, ARRAY[4, 4, 5, 6])
+                        """);
     }
 }

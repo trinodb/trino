@@ -14,8 +14,8 @@
 package io.trino.plugin.hive;
 
 import io.trino.Session;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.hive.metastore.glue.GlueHiveMetastore;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.connector.SchemaNotFoundException;
 import io.trino.testing.AbstractTestQueryFramework;
 import org.intellij.lang.annotations.Language;

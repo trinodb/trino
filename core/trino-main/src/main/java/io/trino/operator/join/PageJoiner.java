@@ -17,16 +17,16 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.WorkProcessor;
 import io.trino.operator.join.DefaultPageJoiner.SavedRow;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spiller.PartitioningSpiller;
 import io.trino.spiller.PartitioningSpillerFactory;
 
-import java.io.Closeable;
 import java.util.Iterator;
 import java.util.Map;
 import java.util.Optional;
 
 public interface PageJoiner
-        extends WorkProcessor.Transformation<Page, Page>, Closeable
+        extends WorkProcessor.Transformation<Page, Page>, UncheckedCloseable
 {
     interface PageJoinerFactory
     {

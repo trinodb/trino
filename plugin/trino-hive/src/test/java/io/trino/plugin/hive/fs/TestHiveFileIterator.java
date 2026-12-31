@@ -20,6 +20,7 @@ import static io.trino.plugin.hive.fs.HiveFileIterator.containsHiddenPathPartAft
 import static io.trino.plugin.hive.fs.HiveFileIterator.isHiddenFileOrDirectory;
 import static io.trino.plugin.hive.fs.HiveFileIterator.isHiddenOrWithinHiddenParentDirectory;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestHiveFileIterator
 {
@@ -41,6 +42,16 @@ public class TestHiveFileIterator
 
         // root path containing "arbitrary" characters
         assertThat(isHiddenOrWithinHiddenParentDirectory(Location.of("file:///root/With spaces and | pipes/.hidden/file.txt"), Location.of("file:///root/With spaces and | pipes/.hidden"))).isFalse();
+
+        // path outside the root path
+        assertThatThrownBy(() -> isHiddenOrWithinHiddenParentDirectory(Location.of("file:///other/file.txt"), Location.of("file:///root-path")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("path file:///other/file.txt does not start with prefix file:///root-path");
+
+        // path in a sibling directory whose name starts with the root directory name
+        assertThatThrownBy(() -> isHiddenOrWithinHiddenParentDirectory(Location.of("file:///root-path_b/file.txt"), Location.of("file:///root-path")))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("path file:///root-path_b/file.txt is not within file:///root-path");
     }
 
     @Test

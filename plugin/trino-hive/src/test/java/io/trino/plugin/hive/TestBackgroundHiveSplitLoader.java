@@ -38,6 +38,7 @@ import io.trino.metastore.HiveBucketProperty;
 import io.trino.metastore.HivePartition;
 import io.trino.metastore.StorageFormat;
 import io.trino.metastore.Table;
+import io.trino.plugin.hive.AcidInfo.OriginalFileInfo;
 import io.trino.plugin.hive.HiveColumnHandle.ColumnType;
 import io.trino.plugin.hive.fs.CachingDirectoryLister;
 import io.trino.plugin.hive.fs.DirectoryLister;
@@ -77,6 +78,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutionException;
@@ -87,6 +89,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.base.Throwables.throwIfUnchecked;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.io.Resources.getResource;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.slice.Slices.utf8Slice;
@@ -100,6 +103,7 @@ import static io.trino.metastore.HiveType.HIVE_STRING;
 import static io.trino.plugin.hive.BackgroundHiveSplitLoader.BucketSplitInfo.createBucketSplitInfo;
 import static io.trino.plugin.hive.BackgroundHiveSplitLoader.getBucketNumber;
 import static io.trino.plugin.hive.BackgroundHiveSplitLoader.hasAttemptId;
+import static io.trino.plugin.hive.BackgroundHiveSplitLoader.isOriginalFormatFile;
 import static io.trino.plugin.hive.DynamicFilterState.completedState;
 import static io.trino.plugin.hive.HiveColumnHandle.createBaseColumn;
 import static io.trino.plugin.hive.HiveColumnHandle.pathColumnHandle;
@@ -129,6 +133,7 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.concurrent.Executors.newCachedThreadPool;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.assertj.core.api.Assertions.tuple;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -424,6 +429,16 @@ public class TestBackgroundHiveSplitLoader
     }
 
     @Test
+    public void testIsOriginalFormatFile()
+    {
+        assertThat(isOriginalFormatFile("000000_0")).isTrue();
+        assertThat(isOriginalFormatFile("000003_0_copy_1")).isTrue();
+        assertThat(isOriginalFormatFile("bucket_00000")).isFalse();
+        assertThat(isOriginalFormatFile("bucket_00000_1")).isFalse();
+        assertThat(isOriginalFormatFile("data.orc")).isFalse();
+    }
+
+    @Test
     public void testGetBucketNumber()
     {
         // legacy Presto naming pattern
@@ -681,6 +696,79 @@ public class TestBackgroundHiveSplitLoader
         backgroundHiveSplitLoader.start(hiveSplitSource);
         List<String> splits = drain(hiveSplitSource);
         assertThat(splits).contains(originalFile.toString());
+    }
+
+    @Test
+    public void testFullAcidTableWithOriginalFormatFilesInDeltaDirectories()
+            throws Exception
+    {
+        List<HiveSplit> splits = originalFormatFileSplits(
+                Optional.empty(),
+                Map.of(
+                        "delta_0000001_0000001_0000/000000_0", "test",
+                        "delta_0000001_0000001_0000/000000_0_copy_1", "test",
+                        "delta_0000001_0000001_0000/000000_0_copy_2", "",
+                        "delta_0000001_0000001_0000/000001_0", "test",
+                        "delta_0000002_0000002_0000/000000_0", "test"));
+
+        assertThat(splits)
+                .extracting(HiveSplit::getPath, split -> split.getAcidInfo().orElseThrow().bucketId(), TestBackgroundHiveSplitLoader::originalFileNames)
+                .containsExactlyInAnyOrder(
+                        tuple("memory:///my_table/delta_0000001_0000001_0000/000000_0", 0, List.of("000000_0", "000000_0_copy_1")),
+                        tuple("memory:///my_table/delta_0000001_0000001_0000/000000_0_copy_1", 0, List.of("000000_0", "000000_0_copy_1")),
+                        tuple("memory:///my_table/delta_0000001_0000001_0000/000001_0", 1, List.of("000001_0")),
+                        tuple("memory:///my_table/delta_0000002_0000002_0000/000000_0", 0, List.of("000000_0")));
+    }
+
+    @Test
+    public void testBucketedFullAcidTableWithOriginalFormatFilesInDeltaDirectories()
+            throws Exception
+    {
+        List<HiveSplit> splits = originalFormatFileSplits(
+                Optional.of(new HiveTablePartitioning(true, BUCKETING_V1, BUCKET_COUNT, BUCKET_COLUMN_HANDLES, false, List.of(), true)),
+                Map.of(
+                        "delta_0000001_0000001_0000/000000_0", "test",
+                        "delta_0000001_0000001_0000/000001_0", "test"));
+
+        assertThat(splits)
+                .extracting(HiveSplit::getPath, HiveSplit::getTableBucketNumber, TestBackgroundHiveSplitLoader::originalFileNames)
+                .containsExactlyInAnyOrder(
+                        tuple("memory:///my_table/delta_0000001_0000001_0000/000000_0", OptionalInt.of(0), List.of("000000_0")),
+                        tuple("memory:///my_table/delta_0000001_0000001_0000/000001_0", OptionalInt.of(1), List.of("000001_0")));
+    }
+
+    private List<HiveSplit> originalFormatFileSplits(Optional<HiveTablePartitioning> tablePartitioning, Map<String, String> files)
+            throws Exception
+    {
+        TrinoFileSystemFactory fileSystemFactory = new MemoryFileSystemFactory();
+        TrinoFileSystem fileSystem = fileSystemFactory.create(ConnectorIdentity.ofUser("test"));
+        Location tableLocation = Location.of("memory:///my_table");
+        Table table = table(tableLocation.toString(), List.of(), Optional.empty(), Map.of(TRANSACTIONAL, "true"));
+        for (Map.Entry<String, String> file : files.entrySet()) {
+            try (OutputStream outputStream = fileSystem.newOutputFile(tableLocation.appendPath(file.getKey())).create()) {
+                outputStream.write(file.getValue().getBytes(UTF_8));
+            }
+        }
+
+        ValidWriteIdList validWriteIdsList = new ValidWriteIdList(format("4$%s.%s:3:9223372036854775807::", table.getDatabaseName(), table.getTableName()));
+        BackgroundHiveSplitLoader backgroundHiveSplitLoader = backgroundHiveSplitLoader(
+                fileSystemFactory,
+                TupleDomain.all(),
+                Optional.empty(),
+                table,
+                tablePartitioning,
+                Optional.of(validWriteIdsList));
+        HiveSplitSource hiveSplitSource = hiveSplitSource(backgroundHiveSplitLoader);
+        backgroundHiveSplitLoader.start(hiveSplitSource);
+        return drainSplits(hiveSplitSource);
+    }
+
+    private static List<String> originalFileNames(HiveSplit split)
+    {
+        return split.getAcidInfo().orElseThrow().originalFiles().stream()
+                .map(OriginalFileInfo::name)
+                .sorted()
+                .collect(toImmutableList());
     }
 
     @Test

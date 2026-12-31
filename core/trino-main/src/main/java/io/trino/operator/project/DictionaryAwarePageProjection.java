@@ -42,6 +42,16 @@ public class DictionaryAwarePageProjection
     // The projected dictionary that is itself a dictionary, which is copied when another page shares its input dictionary
     private DictionaryBlock lastNestedOutputDictionary;
 
+    /// Returns a projection that evaluates each value of a dictionary once, or the given projection if it can not do that.
+    public static PageProjection makeDictionaryAware(PageProjection projection, Function<DictionaryBlock, DictionaryId> sourceIdFunction)
+    {
+        // input projections preserve the encoding of their input on their own
+        if (projection.getInputChannels().size() == 1 && projection.isDeterministic() && !(projection instanceof InputPageProjection)) {
+            return new DictionaryAwarePageProjection(projection, sourceIdFunction);
+        }
+        return projection;
+    }
+
     public DictionaryAwarePageProjection(PageProjection projection, Function<DictionaryBlock, DictionaryId> sourceIdFunction)
     {
         this.projection = requireNonNull(projection, "projection is null");
@@ -84,7 +94,10 @@ public class DictionaryAwarePageProjection
                 lastOutputDictionary = dictionaryOutput;
             }
         }
-        catch (Exception _) {
+        catch (Exception e) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw e;
+            }
             // Processing of dictionary failed, but we ignore the exception here
             // and force reprocessing of the whole block using the normal code.
             // The second pass may not fail due to filtering.
@@ -125,6 +138,15 @@ public class DictionaryAwarePageProjection
     // This is not part of project, so project is small enough to be inlined into the page processor
     private Block projectDictionary(DictionaryBlock dictionaryBlock, Block outputDictionary, SelectedPositions selectedPositions)
     {
+        // Nested dictionaries need a private copy because they may rewrite the IDs in place.
+        // Only retain the backing array if at least half of it is used.
+        if (selectedPositions.isAllPositions(dictionaryBlock.getPositionCount()) &&
+                !(outputDictionary instanceof DictionaryBlock) &&
+                dictionaryBlock.getRawIdsOffset() == 0 &&
+                dictionaryBlock.getRawIds().length <= 2L * selectedPositions.size()) {
+            return createProjectedDictionaryBlock(selectedPositions.size(), outputDictionary, dictionaryBlock.getRawIds(), sourceIdFunction.apply(dictionaryBlock));
+        }
+
         int[] outputIds = filterDictionaryIds(dictionaryBlock, selectedPositions);
         if (outputDictionary instanceof DictionaryBlock nestedDictionary) {
             // The projected dictionary is itself a dictionary, so each page maps its selected ids to the values

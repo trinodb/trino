@@ -19,6 +19,8 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.parquet.Column;
+import io.trino.parquet.ParquetCorruptionException;
+import io.trino.parquet.ParquetDataSourceId;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
@@ -39,7 +41,6 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.connector.MemoryContext;
-import io.trino.spi.connector.MemoryUsageReportingPageSource;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.io.MessageColumnIO;
 import org.apache.parquet.schema.MessageType;
@@ -50,12 +51,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
 import static io.trino.parquet.ParquetTypeUtils.constructField;
 import static io.trino.parquet.ParquetTypeUtils.getColumnIO;
 import static io.trino.parquet.ParquetTypeUtils.getDescriptors;
 import static io.trino.parquet.ParquetTypeUtils.lookupColumnByName;
 import static io.trino.parquet.metadata.PrunedBlockMetadata.createPrunedColumnsMetadata;
+import static io.trino.plugin.redshift.RedshiftErrorCode.REDSHIFT_PARQUET_BAD_DATA;
 import static io.trino.plugin.redshift.RedshiftErrorCode.REDSHIFT_PARQUET_CURSOR_ERROR;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -96,15 +98,18 @@ public class RedshiftPageSourceProvider
         TrinoInputFile inputFile = fileSystem.newInputFile(location, redshiftUnloadSplit.length());
         ParquetReader parquetReader;
         try {
-            parquetReader = parquetReader(inputFile, columns);
+            parquetReader = parquetReader(inputFile, columns, memoryContext);
         }
         catch (IOException e) {
+            if (e instanceof ParquetCorruptionException) {
+                throw new TrinoException(REDSHIFT_PARQUET_BAD_DATA, e);
+            }
             throw new TrinoException(REDSHIFT_PARQUET_CURSOR_ERROR, format("Failed to open Parquet file: %s", path), e);
         }
-        return new MemoryUsageReportingPageSource(new RedshiftParquetPageSource(parquetReader), memoryContext);
+        return new RedshiftParquetPageSource(parquetReader);
     }
 
-    private ParquetReader parquetReader(TrinoInputFile inputFile, List<ColumnHandle> columns)
+    private ParquetReader parquetReader(TrinoInputFile inputFile, List<ColumnHandle> columns, MemoryContext memoryContext)
             throws IOException
     {
         ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
@@ -114,7 +119,7 @@ public class RedshiftPageSourceProvider
         MessageColumnIO messageColumn = getColumnIO(fileSchema, fileSchema);
         Map<List<String>, ColumnDescriptor> descriptorsByPath = getDescriptors(fileSchema, fileSchema);
         DateTimeZone timeZone = DateTimeZone.UTC;
-        List<Column> fields = fields(columns, messageColumn);
+        List<Column> fields = fields(dataSource.getId(), columns, messageColumn);
         long nextStart = 0;
         ImmutableList.Builder<RowGroupInfo> rowGroupInfoBuilder = ImmutableList.builder();
         for (BlockMetadata block : parquetMetadata.getBlocks()) {
@@ -128,7 +133,7 @@ public class RedshiftPageSourceProvider
                 rowGroupInfoBuilder.build(),
                 dataSource,
                 timeZone,
-                newSimpleAggregatedMemoryContext(),
+                newAggregatedMemoryContext(memoryContext),
                 options,
                 RedshiftParquetPageSource::handleException,
                 ImmutableList.of(),
@@ -136,12 +141,13 @@ public class RedshiftPageSourceProvider
                 Optional.empty());
     }
 
-    private static List<Column> fields(List<ColumnHandle> columns, MessageColumnIO messageColumn)
+    private static List<Column> fields(ParquetDataSourceId dataSourceId, List<ColumnHandle> columns, MessageColumnIO messageColumn)
+            throws ParquetCorruptionException
     {
         ImmutableList.Builder<Column> parquetColumnFieldsBuilder = ImmutableList.builder();
         for (ColumnHandle column : columns) {
             JdbcColumnHandle jdbcColumn = (JdbcColumnHandle) column;
-            constructField(jdbcColumn.getColumnType(), lookupColumnByName(messageColumn, jdbcColumn.getColumnName()))
+            constructField(dataSourceId, jdbcColumn.getColumnType(), lookupColumnByName(messageColumn, jdbcColumn.getColumnName()))
                     .ifPresent(field -> parquetColumnFieldsBuilder.add(new Column(jdbcColumn.getColumnName(), field)));
         }
 

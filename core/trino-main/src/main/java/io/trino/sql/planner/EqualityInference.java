@@ -18,11 +18,18 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import io.trino.metadata.Metadata;
+import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.sql.PlannerContext;
+import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.ExpressionRewriter;
+import io.trino.sql.ir.ExpressionTreeRewriter;
+import io.trino.sql.ir.In;
 import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.IrUtils;
+import io.trino.sql.ir.IsNull;
 import io.trino.sql.ir.Reference;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.util.DisjointSet;
@@ -32,6 +39,7 @@ import java.util.Arrays;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -41,12 +49,15 @@ import java.util.function.Predicate;
 import java.util.stream.Stream;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.IrExpressions.comparison;
+import static io.trino.sql.ir.IrExpressions.isAtTimeZone;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.mayReturnNullOnNonNullInput;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
-import static io.trino.sql.planner.ExpressionNodeInliner.replaceExpression;
+import static io.trino.type.TypeUtils.equalValuesAreIndistinguishable;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -54,6 +65,8 @@ import static java.util.Objects.requireNonNull;
  */
 public class EqualityInference
 {
+    private static final int MAX_CACHED_SCOPES = 4;
+
     private final CharVarcharCoercion charVarcharCoercion;
     private final Metadata metadata;
     // Comparator used to determine Expression preference when determining canonicals
@@ -63,14 +76,42 @@ public class EqualityInference
     private final Map<Expression, EqualityClass> classByExpression;
     // Cached per-expression facts, computed once and shared by the comparator and the scope checks
     private final Map<Expression, ExpressionInfo> expressionInfo = new HashMap<>();
+    // Per-scope cached scoped canonicals for the first MAX_CACHED_SCOPES immutable scopes,
+    // retained for the life of this inference (keyed by identity to avoid hashing and comparing set contents)
+    private Map<Set<Symbol>, Map<EqualityClass, ScopedCanonical>> scopedCanonicalCaches;
 
     /**
      * One set of mutually equal expressions. {@code members} holds them all, {@code primary} holds
      * only the ones the inference was given, keeping the expressions derived by substitution apart.
+     * {@code references} holds all {@link Reference} members sorted in canonical preference order,
+     * {@code symbolFreeCanonical} holds the best zero-symbol member if any exists, and
+     * {@code nonReferenceMembers} holds non-reference members with precomputed scope/cost metadata
+     * when {@code symbolFreeCanonical} is absent.
      */
-    private record EqualityClass(Expression canonical, List<Expression> members, List<Expression> primary) {}
+    private record EqualityClass(
+            List<Expression> members,
+            List<Expression> primary,
+            Expression symbolFreeCanonical,
+            List<ReferenceMember> references,
+            List<ExpressionMember> nonReferenceMembers) {}
+
+    private record ReferenceMember(Reference reference, Symbol symbol) {}
+
+    private record ExpressionMember(Expression expression, int symbolCount, int subExpressionCount, Set<Symbol> uniqueSymbols) {}
 
     private record ExpressionInfo(List<Expression> subExpressions, int symbolCount, Set<Symbol> uniqueSymbols) {}
+
+    private static final class ScopedCanonical
+    {
+        private final Reference bestReference;
+        private boolean nonReferenceResolved;
+        private Expression bestNonReference;
+
+        private ScopedCanonical(Reference bestReference)
+        {
+            this.bestReference = bestReference;
+        }
+    }
 
     public EqualityInference(PlannerContext plannerContext, CharVarcharCoercion charVarcharCoercion, Expression... expressions)
     {
@@ -119,9 +160,11 @@ public class EqualityInference
                             .stream()
                             .filter(e -> !e.equals(subExpression))
                             .forEach(equivalentSubExpression -> {
-                                Expression rewritten = replaceExpression(expression, ImmutableMap.of(subExpression, equivalentSubExpression));
-                                equalities.findAndUnion(expression, rewritten);
-                                derivedExpressions.add(rewritten);
+                                Expression rewritten = substitute(expression, ImmutableMap.of(subExpression, equivalentSubExpression));
+                                if (!rewritten.equals(expression)) {
+                                    equalities.findAndUnion(expression, rewritten);
+                                    derivedExpressions.add(rewritten);
+                                }
                             }));
         }
 
@@ -129,19 +172,20 @@ public class EqualityInference
         // 1) Prefer fewer input symbols
         // 2) Prefer smaller expression trees
         // 3) Sort the expressions alphabetically - creates a stable consistent ordering (extremely useful for unit testing)
+        // Note: getScopedCanonical and findBestScopedNonReference rely on this order — a zero-symbol member
+        // beats any expression with symbols, and a Reference (1 symbol, size 1) beats every other expression
+        // with symbols (with ties among References broken alphabetically).
         // TODO: be more precise in determining the cost of an expression
         Comparator<Expression> canonicalComparator = (left, right) -> {
             ExpressionInfo leftInfo = expressionInfo(left);
             ExpressionInfo rightInfo = expressionInfo(right);
-            int bySymbols = Integer.compare(leftInfo.symbolCount(), rightInfo.symbolCount());
-            if (bySymbols != 0) {
-                return bySymbols;
-            }
-            int bySize = Integer.compare(leftInfo.subExpressions().size(), rightInfo.subExpressions().size());
-            if (bySize != 0) {
-                return bySize;
-            }
-            return left.toString().compareTo(right.toString());
+            return compareCanonicalCost(
+                    left,
+                    leftInfo.symbolCount(),
+                    leftInfo.subExpressions().size(),
+                    right,
+                    rightInfo.symbolCount(),
+                    rightInfo.subExpressions().size());
         };
 
         ImmutableList.Builder<EqualityClass> equalityClasses = ImmutableList.builder();
@@ -150,12 +194,41 @@ public class EqualityInference
             if (equalityGroup.isEmpty()) {
                 continue;
             }
-            Expression canonical = equalityGroup.stream().min(canonicalComparator).get();
             List<Expression> members = ImmutableList.copyOf(equalityGroup);
-            List<Expression> primary = members.stream()
-                    .filter(expression -> !derivedExpressions.contains(expression))
-                    .collect(toImmutableList());
-            EqualityClass equalityClass = new EqualityClass(canonical, members, primary);
+            ImmutableList.Builder<Expression> primary = ImmutableList.builder();
+            List<ReferenceMember> references = new ArrayList<>();
+            ImmutableList.Builder<ExpressionMember> nonReferenceMembers = ImmutableList.builder();
+            ExpressionMember symbolFreeCanonical = null;
+
+            for (Expression member : members) {
+                boolean isDerived = derivedExpressions.contains(member);
+                if (!isDerived) {
+                    primary.add(member);
+                }
+
+                if (member instanceof Reference reference) {
+                    references.add(new ReferenceMember(reference, Symbol.from(reference)));
+                }
+                else {
+                    ExpressionMember expressionMember = createExpressionMember(member, !isDerived);
+                    if (expressionMember.symbolCount() == 0) {
+                        if (symbolFreeCanonical == null || compare(expressionMember, symbolFreeCanonical) < 0) {
+                            symbolFreeCanonical = expressionMember;
+                        }
+                    }
+                    else {
+                        nonReferenceMembers.add(expressionMember);
+                    }
+                }
+            }
+
+            references.sort(Comparator.comparing(member -> member.reference().toString()));
+            EqualityClass equalityClass = new EqualityClass(
+                    members,
+                    primary.build(),
+                    symbolFreeCanonical == null ? null : symbolFreeCanonical.expression(),
+                    ImmutableList.copyOf(references),
+                    symbolFreeCanonical == null ? nonReferenceMembers.build() : ImmutableList.of());
             equalityClasses.add(equalityClass);
             for (Expression member : members) {
                 classByExpression.put(member, equalityClass);
@@ -184,7 +257,7 @@ public class EqualityInference
      */
     public Expression rewrite(Expression expression, Set<Symbol> scope)
     {
-        return rewrite(expression, scope::contains, true);
+        return rewrite(expression, scope::contains, true, scopedCanonicalCache(scope, false));
     }
 
     /**
@@ -217,6 +290,11 @@ public class EqualityInference
      */
     public EqualityPartition generateEqualitiesPartitionedBy(Set<Symbol> scope)
     {
+        Predicate<Symbol> symbolScope = scope::contains;
+        Predicate<Symbol> complementScope = symbol -> !scope.contains(symbol);
+        Map<EqualityClass, ScopedCanonical> scopeCache = scopedCanonicalCache(scope, true);
+        Map<EqualityClass, ScopedCanonical> complementCache = equalityClasses.isEmpty() ? null : new IdentityHashMap<>(equalityClasses.size());
+
         ImmutableSet.Builder<Expression> scopeEqualities = ImmutableSet.builder();
         ImmutableSet.Builder<Expression> scopeComplementEqualities = ImmutableSet.builder();
         ImmutableSet.Builder<Expression> scopeStraddlingEqualities = ImmutableSet.builder();
@@ -228,11 +306,11 @@ public class EqualityInference
 
             // Try to push each non-derived expression into one side of the scope
             for (Expression candidate : equalityClass.primary()) {
-                Expression scopeRewritten = rewrite(candidate, scope::contains, false);
+                Expression scopeRewritten = rewrite(candidate, symbolScope, false, scopeCache);
                 if (scopeRewritten != null) {
                     scopeExpressions.add(scopeRewritten);
                 }
-                Expression scopeComplementRewritten = rewrite(candidate, symbol -> !scope.contains(symbol), false);
+                Expression scopeComplementRewritten = rewrite(candidate, complementScope, false, complementCache);
                 if (scopeComplementRewritten != null) {
                     scopeComplementExpressions.add(scopeComplementRewritten);
                 }
@@ -259,8 +337,8 @@ public class EqualityInference
             // Compile single equality between matching and complement scope.
             // Only consider expressions that don't have derived expression in other scope.
             // Otherwise, redundant equality would be generated.
-            Expression matchingConnecting = getConnecting(scopeExpressions, symbol -> !scope.contains(symbol));
-            Expression complementConnecting = getConnecting(scopeComplementExpressions, scope::contains);
+            Expression matchingConnecting = getConnecting(scopeExpressions, complementScope, complementCache);
+            Expression complementConnecting = getConnecting(scopeComplementExpressions, symbolScope, scopeCache);
             if (matchingConnecting != null && complementConnecting != null && !matchingConnecting.equals(complementConnecting)) {
                 scopeStraddlingEqualities.add(comparison(metadata, charVarcharCoercion, ComparisonOperator.EQUAL, matchingConnecting, complementConnecting));
             }
@@ -294,11 +372,13 @@ public class EqualityInference
      */
     public List<Expression> generateScopeEqualities(Set<Symbol> scope)
     {
-        ImmutableList.Builder<Expression> equalities = ImmutableList.builder();
+        Predicate<Symbol> symbolScope = scope::contains;
+        Map<EqualityClass, ScopedCanonical> scopeCache = scopedCanonicalCache(scope, true);
+        ImmutableSet.Builder<Expression> equalities = ImmutableSet.builder();
         for (EqualityClass equalityClass : equalityClasses) {
             Set<Expression> scopeExpressions = new LinkedHashSet<>();
             for (Expression candidate : equalityClass.primary()) {
-                Expression rewritten = rewrite(candidate, scope::contains, false);
+                Expression rewritten = rewrite(candidate, symbolScope, false, scopeCache);
                 if (rewritten != null) {
                     scopeExpressions.add(rewritten);
                 }
@@ -313,7 +393,7 @@ public class EqualityInference
                 }
             }
         }
-        return equalities.build();
+        return equalities.build().asList();
     }
 
     /**
@@ -338,14 +418,14 @@ public class EqualityInference
                 .filter(e -> !isInferenceCandidate(plannerContext, charVarcharCoercion, e));
     }
 
-    private Expression rewrite(Expression expression, Predicate<Symbol> symbolScope, boolean allowFullReplacement)
+    private Expression rewrite(Expression expression, Predicate<Symbol> symbolScope, boolean allowFullReplacement, Map<EqualityClass, ScopedCanonical> cache)
     {
         Map<Expression, Expression> expressionRemap = null;
         for (Expression subExpression : extractSubExpressions(expression)) {
             if (!allowFullReplacement && subExpression.equals(expression)) {
                 continue;
             }
-            Expression canonical = getScopedCanonical(subExpression, symbolScope);
+            Expression canonical = getScopedCanonical(subExpression, symbolScope, cache);
             if (canonical != null) {
                 if (expressionRemap == null) {
                     expressionRemap = new HashMap<>();
@@ -358,12 +438,87 @@ public class EqualityInference
         // larger subtrees over smaller subtrees
         // TODO: this rewrite can probably be made more sophisticated
         // no substitution leaves the expression as it is
-        Expression rewritten = expressionRemap == null ? expression : replaceExpression(expression, expressionRemap);
-        if (!isScoped(rewritten, symbolScope)) {
+        Expression rewritten = expressionRemap == null ? expression : substitute(expression, expressionRemap);
+        if (!isScoped(expressionInfo(rewritten).uniqueSymbols(), symbolScope)) {
             // If the rewritten is still not compliant with the symbol scope, just give up
             return null;
         }
         return rewritten;
+    }
+
+    /**
+     * Replaces sub-expressions with the equal expressions in {@code mappings}. Equal values of some
+     * types can still be told apart, as {@code 0.0} and {@code -0.0} by {@code 1 / x}, so a
+     * sub-expression of such a type is replaced only where its parent gives the same result for
+     * equal values.
+     */
+    private static Expression substitute(Expression expression, Map<Expression, Expression> mappings)
+    {
+        return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
+        {
+            @Override
+            protected Expression rewriteExpression(Expression node, Boolean compared, ExpressionTreeRewriter<Boolean> treeRewriter)
+            {
+                Expression replacement = mappings.get(node);
+                if (replacement != null && (compared || equalValuesAreIndistinguishable(node.type()))) {
+                    return replacement;
+                }
+                return treeRewriter.defaultRewrite(node, operandsCompared(node, compared));
+            }
+        }, expression, false);
+    }
+
+    /**
+     * Returns the symbols the expression reads in a way that can tell equal values apart, as
+     * {@code 1 / x} tells {@code 0.0} and {@code -0.0} apart. Symbols read only by a comparison or
+     * another expression that depends only on the compared value, such as {@code IN} or
+     * {@code IS NULL}, are not included.
+     */
+    public static Set<Symbol> extractDistinguishingSymbols(Expression expression)
+    {
+        ImmutableSet.Builder<Symbol> symbols = ImmutableSet.builder();
+        addDistinguishingSymbols(expression, false, symbols);
+        return symbols.build();
+    }
+
+    private static void addDistinguishingSymbols(Expression expression, boolean compared, ImmutableSet.Builder<Symbol> symbols)
+    {
+        if (expression instanceof Reference reference) {
+            if (!compared && !equalValuesAreIndistinguishable(reference.type())) {
+                symbols.add(Symbol.from(reference));
+            }
+            return;
+        }
+        boolean operandsCompared = operandsCompared(expression, compared);
+        for (Expression child : expression.children()) {
+            addDistinguishingSymbols(child, operandsCompared, symbols);
+        }
+    }
+
+    /**
+     * Whether the operands of the expression are only compared, given whether the expression itself is.
+     */
+    private static boolean operandsCompared(Expression expression, boolean compared)
+    {
+        // a coalesce returns one of its operands, so they are compared when it is
+        return dependsOnlyOnComparedValue(expression) || (compared && expression instanceof Coalesce);
+    }
+
+    /**
+     * Whether the expression gives the same result for operands that compare equal.
+     */
+    private static boolean dependsOnlyOnComparedValue(Expression expression)
+    {
+        return switch (expression) {
+            case In _, IsNull _ -> true;
+            case Call call -> matchComparison(call) != null ||
+                    // a dynamic filter compares the value with the values of the other side
+                    isDynamicFilter(call) ||
+                    // at_timezone and to_unixtime depend only on the instant of a timestamp with time zone
+                    isAtTimeZone(call) ||
+                    (call.function().name().equals(builtinFunctionName("to_unixtime")) && call.arguments().size() == 1 && call.arguments().getFirst().type() instanceof TimestampWithTimeZoneType);
+            default -> false;
+        };
     }
 
     /**
@@ -384,14 +539,14 @@ public class EqualityInference
      * The canonical expression of one side of a scope that can connect to the other side, which is
      * one that is either constant or cannot itself be rewritten into {@code otherScope}.
      */
-    private Expression getConnecting(Collection<Expression> expressions, Predicate<Symbol> otherScope)
+    private Expression getConnecting(Collection<Expression> expressions, Predicate<Symbol> otherScope, Map<EqualityClass, ScopedCanonical> otherScopeCache)
     {
         Expression connecting = null;
         for (Expression expression : expressions) {
             if (connecting != null && canonicalComparator.compare(expression, connecting) >= 0) {
                 continue;
             }
-            if (expressionInfo(expression).symbolCount() == 0 || rewrite(expression, otherScope, false) == null) {
+            if (expressionInfo(expression).symbolCount() == 0 || rewrite(expression, otherScope, false, otherScopeCache) == null) {
                 connecting = expression;
             }
         }
@@ -400,53 +555,181 @@ public class EqualityInference
 
     /**
      * Returns a canonical expression that is fully contained by the symbolScope and that is equivalent
-     * to the specified expression. Returns null if unable to find a canonical.
+     * to the specified expression. Returns null if unable to find a canonical. For a {@link Reference}
+     * input, returns null unless at least one {@link Reference} in its equality class is in scope,
+     * even when a symbol-free canonical is available.
      */
     @VisibleForTesting
     Expression getScopedCanonical(Expression expression, Predicate<Symbol> symbolScope)
+    {
+        return getScopedCanonical(expression, symbolScope, null);
+    }
+
+    private Expression getScopedCanonical(Expression expression, Predicate<Symbol> symbolScope, Map<EqualityClass, ScopedCanonical> cache)
     {
         EqualityClass equalityClass = classByExpression.get(expression);
         if (equalityClass == null) {
             return null;
         }
 
-        Collection<Expression> equivalences = equalityClass.members();
         if (expression instanceof Reference) {
-            boolean inScope = false;
-            for (Expression equivalence : equivalences) {
-                if (equivalence instanceof Reference && symbolScope.test(Symbol.from(equivalence))) {
-                    inScope = true;
-                    break;
-                }
-            }
-
-            if (!inScope) {
+            Reference bestReference = cache == null
+                    ? findBestScopedReference(equalityClass, symbolScope)
+                    : cachedScopedCanonical(cache, equalityClass, symbolScope).bestReference;
+            if (bestReference == null) {
                 return null;
             }
+            if (equalityClass.symbolFreeCanonical() != null) {
+                return equalityClass.symbolFreeCanonical();
+            }
+            return bestReference;
         }
 
-        Expression canonical = null;
-        for (Expression equivalence : equivalences) {
-            if (isScoped(equivalence, symbolScope) && (canonical == null || canonicalComparator.compare(equivalence, canonical) < 0)) {
-                canonical = equivalence;
-            }
+        if (equalityClass.symbolFreeCanonical() != null) {
+            return equalityClass.symbolFreeCanonical();
         }
-        return canonical;
+        if (cache == null) {
+            Reference bestReference = findBestScopedReference(equalityClass, symbolScope);
+            if (bestReference != null) {
+                return bestReference;
+            }
+            return findBestScopedNonReference(equalityClass, symbolScope);
+        }
+        ScopedCanonical cached = cachedScopedCanonical(cache, equalityClass, symbolScope);
+        if (cached.bestReference != null) {
+            return cached.bestReference;
+        }
+        if (!cached.nonReferenceResolved) {
+            cached.bestNonReference = findBestScopedNonReference(equalityClass, symbolScope);
+            cached.nonReferenceResolved = true;
+        }
+        return cached.bestNonReference;
     }
 
-    private boolean isScoped(Expression expression, Predicate<Symbol> symbolScope)
+    private static ScopedCanonical cachedScopedCanonical(Map<EqualityClass, ScopedCanonical> cache, EqualityClass equalityClass, Predicate<Symbol> symbolScope)
     {
-        for (Symbol symbol : extractUniqueSymbols(expression)) {
+        ScopedCanonical cached = cache.get(equalityClass);
+        if (cached == null) {
+            cached = new ScopedCanonical(findBestScopedReference(equalityClass, symbolScope));
+            cache.put(equalityClass, cached);
+        }
+        return cached;
+    }
+
+    private Map<EqualityClass, ScopedCanonical> scopedCanonicalCache(Set<Symbol> scope, boolean createTransientCache)
+    {
+        if (equalityClasses.isEmpty()) {
+            return null;
+        }
+        if (scope instanceof ImmutableSet<Symbol>) {
+            if (scopedCanonicalCaches == null) {
+                scopedCanonicalCaches = new IdentityHashMap<>(MAX_CACHED_SCOPES);
+            }
+            Map<EqualityClass, ScopedCanonical> cache = scopedCanonicalCaches.get(scope);
+            if (cache != null) {
+                return cache;
+            }
+            if (scopedCanonicalCaches.size() < MAX_CACHED_SCOPES) {
+                cache = new IdentityHashMap<>(equalityClasses.size());
+                scopedCanonicalCaches.put(scope, cache);
+                return cache;
+            }
+        }
+        return createTransientCache ? new IdentityHashMap<>(equalityClasses.size()) : null;
+    }
+
+    private static Reference findBestScopedReference(EqualityClass equalityClass, Predicate<Symbol> symbolScope)
+    {
+        for (ReferenceMember member : equalityClass.references()) {
+            if (symbolScope.test(member.symbol())) {
+                return member.reference();
+            }
+        }
+        return null;
+    }
+
+    private static Expression findBestScopedNonReference(EqualityClass equalityClass, Predicate<Symbol> symbolScope)
+    {
+        ExpressionMember best = null;
+        for (ExpressionMember member : equalityClass.nonReferenceMembers()) {
+            if (best != null && compareSymbolAndSize(member.symbolCount(), member.subExpressionCount(), best.symbolCount(), best.subExpressionCount()) > 0) {
+                continue;
+            }
+            if (!isScoped(member.uniqueSymbols(), symbolScope)) {
+                continue;
+            }
+            if (best == null || compare(member, best) < 0) {
+                best = member;
+            }
+        }
+        return best == null ? null : best.expression();
+    }
+
+    private ExpressionMember createExpressionMember(Expression expression, boolean cacheInfo)
+    {
+        if (cacheInfo) {
+            ExpressionInfo info = expressionInfo(expression);
+            return new ExpressionMember(expression, info.symbolCount(), info.subExpressions().size(), info.uniqueSymbols());
+        }
+        // Derived members are not traversed by equality generation, so bypass the expressionInfo
+        // cache to avoid retaining a preorder sub-expression list for every derived expression.
+        List<Symbol> symbols = SymbolsExtractor.extractAll(expression);
+        return new ExpressionMember(expression, symbols.size(), countSubExpressions(expression), ImmutableSet.copyOf(symbols));
+    }
+
+    // Counts expression nodes without allocating a preorder list as IrUtils.preOrder would.
+    private static int countSubExpressions(Expression expression)
+    {
+        int count = 1;
+        for (Expression child : expression.children()) {
+            count += countSubExpressions(child);
+        }
+        return count;
+    }
+
+    private static int compare(ExpressionMember left, ExpressionMember right)
+    {
+        return compareCanonicalCost(
+                left.expression(),
+                left.symbolCount(),
+                left.subExpressionCount(),
+                right.expression(),
+                right.symbolCount(),
+                right.subExpressionCount());
+    }
+
+    private static int compareCanonicalCost(
+            Expression left,
+            int leftSymbolCount,
+            int leftSubExpressionCount,
+            Expression right,
+            int rightSymbolCount,
+            int rightSubExpressionCount)
+    {
+        int bySymbolAndSize = compareSymbolAndSize(leftSymbolCount, leftSubExpressionCount, rightSymbolCount, rightSubExpressionCount);
+        if (bySymbolAndSize != 0) {
+            return bySymbolAndSize;
+        }
+        return left.toString().compareTo(right.toString());
+    }
+
+    private static int compareSymbolAndSize(int leftSymbolCount, int leftSubExpressionCount, int rightSymbolCount, int rightSubExpressionCount)
+    {
+        int bySymbols = Integer.compare(leftSymbolCount, rightSymbolCount);
+        if (bySymbols != 0) {
+            return bySymbols;
+        }
+        return Integer.compare(leftSubExpressionCount, rightSubExpressionCount);
+    }
+
+    private static boolean isScoped(Set<Symbol> uniqueSymbols, Predicate<Symbol> symbolScope)
+    {
+        for (Symbol symbol : uniqueSymbols) {
             if (!symbolScope.test(symbol)) {
                 return false;
             }
         }
         return true;
-    }
-
-    private Set<Symbol> extractUniqueSymbols(Expression expression)
-    {
-        return expressionInfo(expression).uniqueSymbols();
     }
 
     private List<Expression> extractSubExpressions(Expression expression)

@@ -39,4 +39,10 @@ public interface QueryScheduler
     long getTotalMemoryReservation();
 
     Duration getTotalCpuTime();
+
+    long getPhysicalInputDataSize();
+
+    long getPhysicalWrittenDataSize();
+
+    long getOutputDataSize();
 }

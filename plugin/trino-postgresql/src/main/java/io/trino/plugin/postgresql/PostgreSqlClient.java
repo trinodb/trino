@@ -286,7 +286,7 @@ public class PostgreSqlClient
             return FULL_PUSHDOWN.apply(session, domain);
         }
 
-        if (isEnableStringPushdownWithCollate(session)) {
+        if (isEnableStringPushdownWithCollate(session) && !(domain.getType() instanceof CharType)) {
             return FULL_PUSHDOWN.apply(session, domain);
         }
 
@@ -363,12 +363,11 @@ public class PostgreSqlClient
                 .map("$not(value: boolean)").to("NOT value")
                 .map("$is_null(value)").to("value IS NULL")
                 .map("$nullif(first, second)").to("NULLIF(first, second)")
-                .withTypeClass("collatable_type", ImmutableSet.of("char", "varchar"))
-                .when(pushdownWithCollateEnabled).map("$less_than(left: collatable_type, right: collatable_type)").to("left < right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$less_than_or_equal(left: collatable_type, right: collatable_type)").to("left <= right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$greater_than(left: collatable_type, right: collatable_type)").to("left > right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$greater_than_or_equal(left: collatable_type, right: collatable_type)").to("left >= right COLLATE \"C\"")
-                .when(pushdownWithCollateEnabled).map("$between(value: collatable_type, min: collatable_type, max: collatable_type)").to("value COLLATE \"C\" BETWEEN min AND max")
+                .when(pushdownWithCollateEnabled).map("$less_than(left: varchar, right: varchar)").to("left < right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$less_than_or_equal(left: varchar, right: varchar)").to("left <= right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$greater_than(left: varchar, right: varchar)").to("left > right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$greater_than_or_equal(left: varchar, right: varchar)").to("left >= right COLLATE \"C\"")
+                .when(pushdownWithCollateEnabled).map("$between(value: varchar, min: varchar, max: varchar)").to("value COLLATE \"C\" BETWEEN min AND max")
                 .build();
 
         this.projectFunctionRewriter = new ProjectFunctionRewriter<>(
@@ -937,10 +936,11 @@ public class PostgreSqlClient
     {
         for (JdbcSortItem sortItem : sortOrder) {
             Type sortItemType = sortItem.column().getColumnType();
-            if (sortItemType instanceof CharType || sortItemType instanceof VarcharType) {
-                if (!isCollatable(sortItem.column())) {
-                    return false;
-                }
+            if (sortItemType instanceof CharType) {
+                return false;
+            }
+            if (sortItemType instanceof VarcharType && !isCollatable(sortItem.column())) {
+                return false;
             }
         }
         return true;
@@ -1334,13 +1334,14 @@ public class PostgreSqlClient
     {
         RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
         String schemaName = remoteTableName.getSchemaName().orElse(null);
-        Optional<Long> rowCount = statisticsDao.getRowCountFromPgClass(schemaName, remoteTableName.getTableName());
-        if (rowCount.isEmpty()) {
+        Optional<PgClassStatistics> optionalPgClassStatistics = statisticsDao.getPgClassStatistics(schemaName, remoteTableName.getTableName());
+        if (optionalPgClassStatistics.isEmpty()) {
             // Table not found
             return Optional.empty();
         }
 
-        if (statisticsDao.isPartitionedTable(schemaName, remoteTableName.getTableName())) {
+        PgClassStatistics pgClassStatistics = optionalPgClassStatistics.get();
+        if (pgClassStatistics.partitioned()) {
             Optional<Long> partitionedTableRowCount = statisticsDao.getRowCountPartitionedTableFromPgClass(schemaName, remoteTableName.getTableName());
             if (partitionedTableRowCount.isPresent()) {
                 return partitionedTableRowCount;
@@ -1349,13 +1350,14 @@ public class PostgreSqlClient
             return statisticsDao.getRowCountPartitionedTableFromPgStats(schemaName, remoteTableName.getTableName());
         }
 
-        if (rowCount.get() == 0) {
+        long rowCount = pgClassStatistics.rowCount();
+        if (rowCount == 0) {
             // `pg_class.reltuples = 0` may mean an empty table or a recently populated table (CTAS, LOAD or INSERT)
             // `pg_stat_all_tables.n_live_tup` can be way off, so we use it only as a fallback
-            rowCount = statisticsDao.getRowCountFromPgStat(schemaName, remoteTableName.getTableName());
+            return statisticsDao.getRowCountFromPgStat(schemaName, remoteTableName.getTableName());
         }
 
-        return rowCount;
+        return Optional.of(rowCount);
     }
 
     @Override
@@ -1412,11 +1414,14 @@ public class PostgreSqlClient
         boolean isVarchar = Stream.of(joinCondition.getLeftColumn(), joinCondition.getRightColumn())
                 .map(JdbcColumnHandle::getColumnType)
                 .anyMatch(type -> type instanceof CharType || type instanceof VarcharType);
+        boolean isChar = Stream.of(joinCondition.getLeftColumn(), joinCondition.getRightColumn())
+                .map(JdbcColumnHandle::getColumnType)
+                .anyMatch(CharType.class::isInstance);
         if (isVarchar) {
             // PostgreSQL is case sensitive by default, but orders varchars differently
             JoinCondition.Operator operator = joinCondition.getOperator();
             return switch (operator) {
-                case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> isEnableStringPushdownWithCollate(session);
+                case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> isEnableStringPushdownWithCollate(session) && !isChar;
                 case EQUAL, NOT_EQUAL, IDENTICAL -> true;
             };
         }
@@ -2039,16 +2044,18 @@ public class PostgreSqlClient
             this.handle = requireNonNull(handle, "handle is null");
         }
 
-        Optional<Long> getRowCountFromPgClass(String schema, String tableName)
+        Optional<PgClassStatistics> getPgClassStatistics(String schema, String tableName)
         {
-            return handle.createQuery("" +
-                            "SELECT reltuples " +
-                            "FROM pg_class " +
-                            "WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = :schema) " +
-                            "AND relname = :table_name")
+            return handle.createQuery(
+                            """
+                            SELECT reltuples, relkind = 'p' AS partitioned
+                            FROM pg_class
+                            WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = :schema)
+                            AND relname = :table_name
+                            """)
                     .bind("schema", schema)
                     .bind("table_name", tableName)
-                    .mapTo(Long.class)
+                    .map((rs, _) -> new PgClassStatistics(rs.getLong("reltuples"), rs.getBoolean("partitioned")))
                     .findOne();
         }
 
@@ -2064,7 +2071,7 @@ public class PostgreSqlClient
         Optional<Long> getRowCountPartitionedTableFromPgClass(String schema, String tableName)
         {
             return handle.createQuery("" +
-                            "SELECT SUM(child.reltuples) " +
+                            "SELECT SUM(child.reltuples) FILTER (WHERE child.reltuples >= 0) " +
                             "FROM pg_inherits " +
                             "JOIN pg_class parent ON pg_inherits.inhparent = parent.oid " +
                             "JOIN pg_class child ON pg_inherits.inhrelid = child.oid " +
@@ -2104,22 +2111,9 @@ public class PostgreSqlClient
                             Optional.ofNullable(rs.getObject("avg_width", Integer.class))))
                     .list();
         }
-
-        boolean isPartitionedTable(String schema, String tableName)
-        {
-            return handle.createQuery("" +
-                            "SELECT true " +
-                            "FROM pg_class " +
-                            "WHERE relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = :schema) " +
-                            "AND relname = :table_name " +
-                            "AND relkind = 'p'")
-                    .bind("schema", schema)
-                    .bind("table_name", tableName)
-                    .mapTo(Boolean.class)
-                    .findOne()
-                    .orElse(false);
-        }
     }
+
+    private record PgClassStatistics(long rowCount, boolean partitioned) {}
 
     private record ColumnStatisticsResult(
             String columnName,

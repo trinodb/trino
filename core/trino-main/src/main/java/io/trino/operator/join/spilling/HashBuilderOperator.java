@@ -16,7 +16,6 @@ package io.trino.operator.join.spilling;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import io.airlift.concurrent.MoreFutures;
@@ -33,6 +32,7 @@ import io.trino.operator.PagesIndex;
 import io.trino.operator.SpillMetrics;
 import io.trino.operator.join.JoinBridgeManager;
 import io.trino.operator.join.LookupSourceSupplier;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.metrics.Metric;
 import io.trino.spi.metrics.Metrics;
@@ -42,7 +42,6 @@ import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
 
-import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Optional;
@@ -707,14 +706,11 @@ public class HashBuilderOperator
         state = State.CLOSED;
         finishMemoryRevoke = finishMemoryRevoke.map(_ -> () -> {});
 
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             closer.register(index::clear);
             spiller.ifPresent(closer::register);
             closer.register(() -> localUserMemoryContext.setBytes(0));
             closer.register(() -> localRevocableMemoryContext.setBytes(0));
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
         }
     }
 }

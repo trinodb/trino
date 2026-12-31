@@ -15,17 +15,22 @@ package io.trino.execution;
 
 import io.airlift.configuration.Config;
 import io.airlift.configuration.ConfigDescription;
+import io.airlift.configuration.ConfigHidden;
 import io.airlift.configuration.DefunctConfig;
 import io.airlift.configuration.LegacyConfig;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.airlift.units.MaxDataSize;
 import io.airlift.units.MaxRatio;
+import io.airlift.units.MinDuration;
 import io.airlift.units.Ratio;
+import io.trino.plugin.base.configuration.HeapSizeParser;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotNull;
 
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static java.util.concurrent.TimeUnit.SECONDS;
 
 @DefunctConfig({
         "dynamic-filtering-max-per-driver-row-count",
@@ -83,6 +88,14 @@ public class DynamicFilterConfig
     private int partitionedRangeRowLimitPerDriver = 30_000;
     private DataSize partitionedMaxSizePerOperator = DataSize.of(5, MEGABYTE);
     private DataSize maxSizePerFilter = DataSize.of(10, MEGABYTE);
+    private DynamicFilterWaitPolicy waitPolicy = DynamicFilterWaitPolicy.FIXED;
+    private Duration maxWait = new Duration(60, SECONDS);
+    private Duration blockingMaxWait = new Duration(10, SECONDS);
+    private boolean bloomFilterEnabled;
+    private DataSize bloomFilterMaxSize = DataSize.of(16, MEGABYTE);
+    private Duration bloomFilterWaitTimeout = new Duration(1, SECONDS);
+    private DataSize bloomFilterMaxTotalSizePerQuery = DataSize.of(64, MEGABYTE);
+    private DataSize bloomFilterMaxTotalSizePerCoordinator = HeapSizeParser.DEFAULT.parse("5%");
 
     public boolean isEnableDynamicFiltering()
     {
@@ -247,5 +260,135 @@ public class DynamicFilterConfig
     {
         this.maxSizePerFilter = maxSizePerFilter;
         return this;
+    }
+
+    @NotNull
+    public DynamicFilterWaitPolicy getWaitPolicy()
+    {
+        return waitPolicy;
+    }
+
+    @Config("dynamic-filtering.wait-policy")
+    @ConfigDescription("How long table scans wait for dynamic filters before enumerating splits: FIXED waits for the time the connector requests, ADAPTIVE also uses the query plan")
+    public DynamicFilterConfig setWaitPolicy(DynamicFilterWaitPolicy waitPolicy)
+    {
+        this.waitPolicy = waitPolicy;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("0s")
+    public Duration getMaxWait()
+    {
+        return maxWait;
+    }
+
+    @Config("dynamic-filtering.max-wait")
+    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time from its first split request that a table scan whose path to the join has only streaming operators waits for a dynamic filter. The scan still waits at least for the time its connector requests")
+    public DynamicFilterConfig setMaxWait(Duration maxWait)
+    {
+        this.maxWait = maxWait;
+        return this;
+    }
+
+    @NotNull
+    @MinDuration("0s")
+    public Duration getBlockingMaxWait()
+    {
+        return blockingMaxWait;
+    }
+
+    @Config("dynamic-filtering.blocking-max-wait")
+    @ConfigDescription("Under the ADAPTIVE wait policy, maximum time after query scheduling starts that a table scan whose path to the join crosses a blocking operator waits for a dynamic filter predicted to be beneficial. The scan still waits at least for the time its connector requests")
+    public DynamicFilterConfig setBlockingMaxWait(Duration blockingMaxWait)
+    {
+        this.blockingMaxWait = blockingMaxWait;
+        return this;
+    }
+
+    public boolean isBloomFilterEnabled()
+    {
+        return bloomFilterEnabled;
+    }
+
+    @Config("dynamic-filtering.bloom-filter.enabled")
+    @ConfigDescription("Filter the probe side of partitioned joins before it is shuffled, with a Bloom filter of each join task's build keys")
+    public DynamicFilterConfig setBloomFilterEnabled(boolean bloomFilterEnabled)
+    {
+        this.bloomFilterEnabled = bloomFilterEnabled;
+        return this;
+    }
+
+    // a task fetches the filters through the exchange client, which reads at most 64 MB, with 1 MB left for their header
+    @NotNull
+    @MaxDataSize("63MB")
+    public DataSize getBloomFilterMaxSize()
+    {
+        return bloomFilterMaxSize;
+    }
+
+    @Config("dynamic-filtering.bloom-filter.max-size")
+    @ConfigDescription("Maximum size of the Bloom filters of one join, over all of its partitions")
+    public DynamicFilterConfig setBloomFilterMaxSize(DataSize bloomFilterMaxSize)
+    {
+        this.bloomFilterMaxSize = bloomFilterMaxSize;
+        return this;
+    }
+
+    @NotNull
+    public Duration getBloomFilterWaitTimeout()
+    {
+        return bloomFilterWaitTimeout;
+    }
+
+    @Config("dynamic-filtering.bloom-filter.wait-timeout")
+    @ConfigDescription("Maximum time the probe side of a join waits for its Bloom filter before it sends rows unfiltered")
+    public DynamicFilterConfig setBloomFilterWaitTimeout(Duration bloomFilterWaitTimeout)
+    {
+        this.bloomFilterWaitTimeout = bloomFilterWaitTimeout;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getBloomFilterMaxTotalSizePerQuery()
+    {
+        return bloomFilterMaxTotalSizePerQuery;
+    }
+
+    @ConfigHidden
+    @Config("dynamic-filtering.bloom-filter.max-total-size-per-query")
+    @ConfigDescription("Maximum total size of the Bloom filters of one query that the coordinator holds")
+    public DynamicFilterConfig setBloomFilterMaxTotalSizePerQuery(DataSize bloomFilterMaxTotalSizePerQuery)
+    {
+        this.bloomFilterMaxTotalSizePerQuery = bloomFilterMaxTotalSizePerQuery;
+        return this;
+    }
+
+    @NotNull
+    public DataSize getBloomFilterMaxTotalSizePerCoordinator()
+    {
+        return bloomFilterMaxTotalSizePerCoordinator;
+    }
+
+    @ConfigHidden
+    @Config("dynamic-filtering.bloom-filter.max-total-size-per-coordinator")
+    @ConfigDescription("Maximum total size of the Bloom filters of all queries that the coordinator holds, as a size or a percentage of the heap")
+    public DynamicFilterConfig setBloomFilterMaxTotalSizePerCoordinator(String bloomFilterMaxTotalSizePerCoordinator)
+    {
+        this.bloomFilterMaxTotalSizePerCoordinator = HeapSizeParser.DEFAULT.parse(bloomFilterMaxTotalSizePerCoordinator);
+        return this;
+    }
+
+    public enum DynamicFilterWaitPolicy
+    {
+        /**
+         * Table scans wait for dynamic filters for the time their connector requests.
+         */
+        FIXED,
+        /**
+         * Table scans also wait longer when the query plan shows that waiting does not delay the query,
+         * or predicts that the dynamic filter is worth the delay.
+         */
+        ADAPTIVE,
     }
 }

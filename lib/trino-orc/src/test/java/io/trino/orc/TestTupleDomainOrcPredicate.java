@@ -92,6 +92,24 @@ public class TestTupleDomainOrcPredicate
     }
 
     @Test
+    public void testZeroBloomFilterMembership()
+    {
+        for (double zero : List.of(0.0, -0.0)) {
+            BloomFilter doubleBloomFilter = new BloomFilter(100, 0.01);
+            assertThat(checkInBloomFilter(doubleBloomFilter, zero, DOUBLE)).isFalse();
+            doubleBloomFilter.addDouble(zero);
+            assertThat(checkInBloomFilter(doubleBloomFilter, 0.0, DOUBLE)).isTrue();
+            assertThat(checkInBloomFilter(doubleBloomFilter, -0.0, DOUBLE)).isTrue();
+
+            BloomFilter realBloomFilter = new BloomFilter(100, 0.01);
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits((float) zero), REAL)).isFalse();
+            realBloomFilter.addFloat((float) zero);
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits(0.0f), REAL)).isTrue();
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits(-0.0f), REAL)).isTrue();
+        }
+    }
+
+    @Test
     public void testSkipNaNBloomFilter()
     {
         for (Type type : List.of(DOUBLE, REAL)) {

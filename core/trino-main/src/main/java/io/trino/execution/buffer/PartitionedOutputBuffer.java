@@ -139,6 +139,36 @@ public class PartitionedOutputBuffer
                 Optional.of(infos.build()),
                 Optional.of(new TDigestHistogram(memoryManager.getUtilizationHistogram())),
                 Optional.empty(),
+                Optional.of(memoryManager.getMetrics()));
+    }
+
+    @Override
+    public OutputBufferInfo getSummarizedInfo()
+    {
+        //
+        // NOTE: this code must be lock free so we do not hang for state machine updates
+        //
+
+        // always get the state first before any other stats
+        BufferState state = stateMachine.getState();
+
+        int totalBufferedPages = 0;
+        for (ClientBuffer partition : partitions) {
+            totalBufferedPages += partition.getBufferedPages();
+        }
+
+        return new OutputBufferInfo(
+                "PARTITIONED",
+                state,
+                state.canAddBuffers(),
+                state.canAddPages(),
+                memoryManager.getBufferedBytes(),
+                totalBufferedPages,
+                totalRowsAdded.sum(),
+                totalPagesAdded.sum(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
                 Optional.empty());
     }
 
@@ -220,6 +250,15 @@ public class PartitionedOutputBuffer
         checkArgument(maxSize.toBytes() > 0, "maxSize must be at least 1 byte");
 
         return partitions.get(outputBufferId.id()).getPages(startingSequenceId, maxSize);
+    }
+
+    @Override
+    public ListenableFuture<BufferResult> readAhead(OutputBufferId outputBufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        requireNonNull(outputBufferId, "outputBufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+
+        return partitions.get(outputBufferId.id()).readAhead(readerId, sequenceId, maxBytes);
     }
 
     @Override

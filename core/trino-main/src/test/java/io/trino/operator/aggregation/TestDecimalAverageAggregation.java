@@ -18,6 +18,7 @@ import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongState;
 import io.trino.operator.aggregation.state.LongDecimalWithOverflowAndLongStateFactory;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.Int128ArrayBlock;
+import io.trino.spi.function.GroupedAccumulatorState;
 import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Decimals;
 import io.trino.spi.type.Int128;
@@ -63,6 +64,21 @@ public class TestDecimalAverageAggregation
         assertThat(getDecimal(state)).isEqualTo(Int128.valueOf(1L << 63, 0));
 
         assertAverageEquals(state, TWO.pow(126));
+    }
+
+    @Test
+    void testMinInt128SumWithoutOverflow()
+    {
+        LongDecimalWithOverflowAndLongState state = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
+
+        addToState(state, TWO.pow(126).negate());
+        addToState(state, TWO.pow(126).negate());
+
+        assertThat(state.getLong()).isEqualTo(2);
+        assertThat(state.getOverflow()).isEqualTo(0);
+        assertThat(getDecimal(state)).isEqualTo(Int128.MIN_VALUE);
+
+        assertAverageEquals(state, TWO.pow(126).negate());
     }
 
     @Test
@@ -164,6 +180,30 @@ public class TestDecimalAverageAggregation
         assertAverageEquals(state, expectedAverage);
     }
 
+    @Test
+    public void testCombineIntoEmptyState()
+    {
+        for (BigInteger value : ImmutableList.of(Decimals.MAX_UNSCALED_DECIMAL.toBigInteger(), Decimals.MIN_UNSCALED_DECIMAL.toBigInteger())) {
+            LongDecimalWithOverflowAndLongState otherState = new LongDecimalWithOverflowAndLongStateFactory().createSingleState();
+            addToState(otherState, value);
+            addToState(otherState, value);
+            addToState(otherState, value);
+            assertThat(otherState.getOverflow()).isNotZero();
+
+            LongDecimalWithOverflowAndLongState groupedState = new LongDecimalWithOverflowAndLongStateFactory().createGroupedState();
+            ((GroupedAccumulatorState) groupedState).ensureCapacity(2);
+            ((GroupedAccumulatorState) groupedState).setGroupId(1);
+
+            for (LongDecimalWithOverflowAndLongState state : ImmutableList.of(new LongDecimalWithOverflowAndLongStateFactory().createSingleState(), groupedState)) {
+                DecimalAverageAggregation.combine(state, otherState);
+                assertThat(state.getLong()).isEqualTo(otherState.getLong());
+                assertThat(state.getOverflow()).isEqualTo(otherState.getOverflow());
+                assertThat(getDecimal(state)).isEqualTo(getDecimal(otherState));
+                assertAverageEquals(state, value);
+            }
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(ints = {1, 2, 18, 38})
     public void testOverflowWithScale(int scale)
@@ -262,9 +302,6 @@ public class TestDecimalAverageAggregation
 
     private Int128 getDecimal(LongDecimalWithOverflowAndLongState state)
     {
-        long[] decimal = state.getDecimalArray();
-        int offset = state.getDecimalArrayOffset();
-
-        return Int128.valueOf(decimal[offset], decimal[offset + 1]);
+        return Int128.valueOf(state.getDecimalHigh(), state.getDecimalLow());
     }
 }

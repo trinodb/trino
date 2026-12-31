@@ -21,10 +21,7 @@ import com.google.common.io.Resources;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import com.google.inject.Key;
-import io.airlift.http.server.HttpConfig;
-import io.airlift.http.server.HttpServerConfig;
 import io.airlift.http.server.HttpServerInfo;
-import io.airlift.http.server.testing.TestingHttpServer;
 import io.airlift.node.NodeInfo;
 import io.airlift.security.pem.PemReader;
 import io.jsonwebtoken.Claims;
@@ -37,6 +34,7 @@ import io.trino.server.protocol.PreparedStatementEncoder;
 import io.trino.server.protocol.spooling.QueryDataEncoder;
 import io.trino.server.security.PasswordAuthenticatorManager;
 import io.trino.server.security.ResourceSecurity;
+import io.trino.server.security.jwt.TestingJwkServer;
 import io.trino.server.security.oauth2.ChallengeFailedException;
 import io.trino.server.security.oauth2.OAuth2Client;
 import io.trino.server.security.oauth2.TokenPairSerializer;
@@ -45,9 +43,6 @@ import io.trino.server.testing.TestingTrinoServer;
 import io.trino.spi.security.AccessDeniedException;
 import io.trino.spi.security.BasicPrincipal;
 import io.trino.spi.security.Identity;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import jakarta.ws.rs.GET;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.ContainerRequestFilter;
@@ -112,12 +107,11 @@ import static io.trino.server.ui.FormWebUiAuthenticationFilter.UI_DISABLED;
 import static io.trino.server.ui.OAuthIdTokenCookie.ID_TOKEN_COOKIE;
 import static io.trino.server.ui.OAuthWebUiCookie.OAUTH2_COOKIE;
 import static io.trino.testing.assertions.Assert.assertEventually;
-import static jakarta.servlet.http.HttpServletResponse.SC_NOT_FOUND;
-import static jakarta.servlet.http.HttpServletResponse.SC_OK;
-import static jakarta.servlet.http.HttpServletResponse.SC_SEE_OTHER;
-import static jakarta.servlet.http.HttpServletResponse.SC_TEMPORARY_REDIRECT;
-import static jakarta.servlet.http.HttpServletResponse.SC_UNAUTHORIZED;
-import static jakarta.ws.rs.core.Response.Status.UNAUTHORIZED;
+import static jakarta.ws.rs.core.Response.Status.TEMPORARY_REDIRECT;
+import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
+import static java.net.HttpURLConnection.HTTP_OK;
+import static java.net.HttpURLConnection.HTTP_SEE_OTHER;
+import static java.net.HttpURLConnection.HTTP_UNAUTHORIZED;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Objects.requireNonNull;
 import static java.util.concurrent.TimeUnit.MINUTES;
@@ -290,7 +284,7 @@ public class TestWebUi
 
         assertRedirect(client, getLocation(baseUri, "/ui/query.html", "abc123"), getLocation(baseUri, LEGACY_LOGIN_FORM, "/ui/query.html?abc123"), false);
 
-        assertResponseCode(client, getValidApiLocation(baseUri), SC_UNAUTHORIZED);
+        assertResponseCode(client, getValidApiLocation(baseUri), HTTP_UNAUTHORIZED);
 
         assertOk(client, getValidLegacyAssetsLocation(baseUri));
 
@@ -329,9 +323,9 @@ public class TestWebUi
 
         assertOk(client, getValidApiLocation(baseUri));
 
-        assertResponseCode(client, getLocation(baseUri, "/ui/unknown"), SC_NOT_FOUND);
+        assertResponseCode(client, getLocation(baseUri, "/ui/unknown"), HTTP_NOT_FOUND);
 
-        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), SC_NOT_FOUND);
+        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), HTTP_NOT_FOUND);
         assertRedirect(client, getLogoutLocation(baseUri), getLoginHtmlLocation(baseUri), false);
         assertThat(cookieManager.getCookieStore().getCookies()).isEmpty();
     }
@@ -371,7 +365,7 @@ public class TestWebUi
                 .post(formData.build())
                 .build();
         try (Response response = client.newCall(request).execute()) {
-            assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+            assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
             assertThat(response.header(LOCATION)).isEqualTo(getLoginHtmlLocation(httpsUrl));
             assertThat(cookieManager.getCookieStore().getCookies()).isEmpty();
         }
@@ -407,7 +401,7 @@ public class TestWebUi
                 .url(getLocation(baseUri, "/ui/username/"))
                 .build();
         try (Response response = client.newCall(request).execute()) {
-            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.code()).isEqualTo(HTTP_OK);
             assertThat(response.header("user")).isEqualTo(TEST_USER);
         }
     }
@@ -431,9 +425,9 @@ public class TestWebUi
 
         @ResourceSecurity(WEB_UI)
         @GET
-        public jakarta.ws.rs.core.Response echoToken(@Context HttpServletRequest servletRequest, @Context HttpHeaders httpHeaders)
+        public jakarta.ws.rs.core.Response echoToken(@Context ContainerRequestContext requestContext)
         {
-            Identity identity = sessionContextFactory.extractAuthorizedIdentity(servletRequest, httpHeaders);
+            Identity identity = sessionContextFactory.extractAuthorizedIdentity(requestContext);
             return jakarta.ws.rs.core.Response.ok()
                     .header("user", identity.getUser())
                     .build();
@@ -454,7 +448,7 @@ public class TestWebUi
                 .post(formData.build())
                 .build();
         Response response = client.newCall(request).execute();
-        assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+        assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
         assertThat(response.header(LOCATION)).isEqualTo(getUiLocation(baseUri));
     }
 
@@ -481,7 +475,7 @@ public class TestWebUi
 
         assertRedirect(client, getLocation(baseUri, "/ui/query.html", "abc123"), getDisabledLocation(baseUri));
 
-        assertResponseCode(client, getValidApiLocation(baseUri), SC_UNAUTHORIZED);
+        assertResponseCode(client, getValidApiLocation(baseUri), HTTP_UNAUTHORIZED);
 
         assertRedirect(client, getLoginLocation(baseUri), getDisabledLocation(baseUri));
 
@@ -611,11 +605,11 @@ public class TestWebUi
 
         assertOk(client, getValidApiLocation(baseUri));
 
-        assertResponseCode(client, getLocation(baseUri, "/ui/unknown"), SC_NOT_FOUND);
+        assertResponseCode(client, getLocation(baseUri, "/ui/unknown"), HTTP_NOT_FOUND);
 
-        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), SC_NOT_FOUND);
+        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), HTTP_NOT_FOUND);
 
-        assertResponseCode(client, getLegacyUiLocation(baseUri), SC_NOT_FOUND);
+        assertResponseCode(client, getLegacyUiLocation(baseUri), HTTP_NOT_FOUND);
     }
 
     @Test
@@ -691,15 +685,14 @@ public class TestWebUi
     public void testJwtWithJwkAuthenticator()
             throws Exception
     {
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(SECURE_PROPERTIES)
-                        .put("http-server.authentication.type", "jwt")
-                        .put("http-server.authentication.jwt.key-file", jwkServer.getBaseUrl().toString())
-                        .buildOrThrow())
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(SECURE_PROPERTIES)
+                                .put("http-server.authentication.type", "jwt")
+                                .put("http-server.authentication.jwt.key-file", jwkServer.getBaseUrl().toString())
+                                .buildOrThrow())
+                        .build()) {
             HttpServerInfo httpServerInfo = server.getInstance(Key.get(HttpServerInfo.class));
             String nodeId = server.getInstance(Key.get(NodeInfo.class)).getNodeId();
 
@@ -721,9 +714,6 @@ public class TestWebUi
                     .build();
             testAlwaysAuthorized(httpServerInfo.getHttpsUri(), clientWithJwt, nodeId);
         }
-        finally {
-            jwkServer.stop();
-        }
     }
 
     @Test
@@ -731,21 +721,17 @@ public class TestWebUi
             throws Exception
     {
         OAuth2ClientStub oauthClient = new OAuth2ClientStub();
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(OAUTH2_PROPERTIES)
-                        .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
-                        .buildOrThrow())
-                .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
-                        .setBinding()
-                        .toInstance(oauthClient))
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(OAUTH2_PROPERTIES)
+                                .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
+                                .buildOrThrow())
+                        .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
+                                .setBinding()
+                                .toInstance(oauthClient))
+                        .build()) {
             assertAuth2Authentication(server, oauthClient.getAccessToken(), oauthClient.getIdToken(), false, true);
-        }
-        finally {
-            jwkServer.stop();
         }
     }
 
@@ -754,22 +740,18 @@ public class TestWebUi
             throws Exception
     {
         OAuth2ClientStub oauthClient = new OAuth2ClientStub(false, Duration.ofSeconds(5));
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(OAUTH2_PROPERTIES)
-                        .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
-                        .put("http-server.authentication.oauth2.scopes", "")
-                        .buildOrThrow())
-                .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
-                        .setBinding()
-                        .toInstance(oauthClient))
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(OAUTH2_PROPERTIES)
+                                .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
+                                .put("http-server.authentication.oauth2.scopes", "")
+                                .buildOrThrow())
+                        .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
+                                .setBinding()
+                                .toInstance(oauthClient))
+                        .build()) {
             assertAuth2Authentication(server, oauthClient.getAccessToken(), Optional.empty(), false, true);
-        }
-        finally {
-            jwkServer.stop();
         }
     }
 
@@ -778,23 +760,19 @@ public class TestWebUi
             throws Exception
     {
         OAuth2ClientStub oauthClient = new OAuth2ClientStub(false, Duration.ofSeconds(5));
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(OAUTH2_PROPERTIES)
-                        .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
-                        .put("http-server.authentication.oauth2.refresh-tokens", "true")
-                        .put("http-server.authentication.oauth2.refresh-tokens.issued-token.timeout", REFRESH_TOKEN_TIMEOUT.getSeconds() + "s")
-                        .buildOrThrow())
-                .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
-                        .setBinding()
-                        .toInstance(oauthClient))
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(OAUTH2_PROPERTIES)
+                                .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
+                                .put("http-server.authentication.oauth2.refresh-tokens", "true")
+                                .put("http-server.authentication.oauth2.refresh-tokens.issued-token.timeout", REFRESH_TOKEN_TIMEOUT.getSeconds() + "s")
+                                .buildOrThrow())
+                        .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
+                                .setBinding()
+                                .toInstance(oauthClient))
+                        .build()) {
             assertAuth2Authentication(server, oauthClient.getAccessToken(), oauthClient.getIdToken(), true, true);
-        }
-        finally {
-            jwkServer.stop();
         }
     }
 
@@ -804,19 +782,18 @@ public class TestWebUi
     {
         // the first issued authorization token will be expired
         OAuth2ClientStub oauthClient = new OAuth2ClientStub(false, Duration.ZERO);
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(OAUTH2_PROPERTIES)
-                        .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
-                        .put("http-server.authentication.oauth2.refresh-tokens", "true")
-                        .put("http-server.authentication.oauth2.refresh-tokens.issued-token.timeout", REFRESH_TOKEN_TIMEOUT.getSeconds() + "s")
-                        .buildOrThrow())
-                .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
-                        .setBinding()
-                        .toInstance(oauthClient))
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(OAUTH2_PROPERTIES)
+                                .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
+                                .put("http-server.authentication.oauth2.refresh-tokens", "true")
+                                .put("http-server.authentication.oauth2.refresh-tokens.issued-token.timeout", REFRESH_TOKEN_TIMEOUT.getSeconds() + "s")
+                                .buildOrThrow())
+                        .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
+                                .setBinding()
+                                .toInstance(oauthClient))
+                        .build()) {
             CookieManager cookieManager = new CookieManager();
             OkHttpClient client = this.client.newBuilder()
                     .cookieJar(new JavaNetCookieJar(cookieManager))
@@ -829,11 +806,8 @@ public class TestWebUi
             HttpCookie cookie = getOnlyElement(cookieManager.getCookieStore().getCookies());
             assertCookieWithRefreshToken(server, cookie, oauthClient.getAccessToken());
 
-            assertResponseCode(client, getValidApiLocation(baseUri), SC_TEMPORARY_REDIRECT);
+            assertResponseCode(client, getValidApiLocation(baseUri), TEMPORARY_REDIRECT.getStatusCode());
             assertOk(client, getValidApiLocation(baseUri));
-        }
-        finally {
-            jwkServer.stop();
         }
     }
 
@@ -842,19 +816,18 @@ public class TestWebUi
             throws Exception
     {
         OAuth2ClientStub oauthClient = new OAuth2ClientStub(false, Duration.ofSeconds(5));
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(OAUTH2_PROPERTIES)
-                        .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
-                        .put("http-server.authentication.oauth2.refresh-tokens", "true")
-                        .put("http-server.authentication.oauth2.refresh-tokens.issued-token.timeout", "10s")
-                        .buildOrThrow())
-                .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
-                        .setBinding()
-                        .toInstance(oauthClient))
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(OAUTH2_PROPERTIES)
+                                .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
+                                .put("http-server.authentication.oauth2.refresh-tokens", "true")
+                                .put("http-server.authentication.oauth2.refresh-tokens.issued-token.timeout", "10s")
+                                .buildOrThrow())
+                        .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
+                                .setBinding()
+                                .toInstance(oauthClient))
+                        .build()) {
             CookieManager cookieManager = new CookieManager();
             OkHttpClient client = this.client.newBuilder()
                     .cookieJar(new JavaNetCookieJar(cookieManager))
@@ -869,16 +842,13 @@ public class TestWebUi
 
             // wait for the cookie to expire
             assertEventually(() -> assertThat(cookieManager.getCookieStore().getCookies()).isEmpty());
-            assertResponseCode(client, getValidApiLocation(baseUri), UNAUTHORIZED.getStatusCode());
+            assertResponseCode(client, getValidApiLocation(baseUri), HTTP_UNAUTHORIZED);
 
             // create fake cookie with previous cookie value to check token validity
             HttpCookie biscuit = new HttpCookie(cookie.getName(), cookie.getValue());
             biscuit.setPath(cookie.getPath());
             cookieManager.getCookieStore().add(baseUri, biscuit);
-            assertResponseCode(client, getValidApiLocation(baseUri), UNAUTHORIZED.getStatusCode());
-        }
-        finally {
-            jwkServer.stop();
+            assertResponseCode(client, getValidApiLocation(baseUri), HTTP_UNAUTHORIZED);
         }
     }
 
@@ -894,29 +864,25 @@ public class TestWebUi
                 Duration.ofSeconds(5),
                 true,
                 true);
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(OAUTH2_PROPERTIES)
-                        .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
-                        .put("http-server.authentication.oauth2.principal-field", "preferred_username")
-                        .put("http-server.authentication.oauth2.user-mapping.pattern", "(.*)@.*")
-                        .buildOrThrow())
-                .setAdditionalModule(binder -> {
-                    newOptionalBinder(binder, OAuth2Client.class)
-                            .setBinding()
-                            .toInstance(oauthClient);
-                    jaxrsBinder(binder).bind(AuthenticatedIdentityCapturingFilter.class);
-                })
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(OAUTH2_PROPERTIES)
+                                .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
+                                .put("http-server.authentication.oauth2.principal-field", "preferred_username")
+                                .put("http-server.authentication.oauth2.user-mapping.pattern", "(.*)@.*")
+                                .buildOrThrow())
+                        .setAdditionalModule(binder -> {
+                            newOptionalBinder(binder, OAuth2Client.class)
+                                    .setBinding()
+                                    .toInstance(oauthClient);
+                            jaxrsBinder(binder).bind(AuthenticatedIdentityCapturingFilter.class);
+                        })
+                        .build()) {
             assertAuth2Authentication(server, oauthClient.getAccessToken(), oauthClient.getIdToken(), false, true);
             Identity identity = server.getInstance(Key.get(AuthenticatedIdentityCapturingFilter.class)).getAuthenticatedIdentity();
             assertThat(identity.getUser()).isEqualTo("test-user");
             assertThat(identity.getPrincipal()).isEqualTo(Optional.of(new BasicPrincipal("test-user@email.com")));
-        }
-        finally {
-            jwkServer.stop();
         }
     }
 
@@ -925,22 +891,18 @@ public class TestWebUi
             throws Exception
     {
         OAuth2ClientStub oauthClient = new OAuth2ClientStub(ImmutableMap.of(), Duration.ofSeconds(5), false, false);
-        TestingHttpServer jwkServer = createTestingJwkServer();
-        jwkServer.start();
-        try (TestingTrinoServer server = TestingTrinoServer.builder()
-                .setProperties(ImmutableMap.<String, String>builder()
-                        .putAll(OAUTH2_PROPERTIES)
-                        .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
-                        .put("http-server.authentication.oauth2.scopes", "")
-                        .buildOrThrow())
-                .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
-                        .setBinding()
-                        .toInstance(oauthClient))
-                .build()) {
+        try (TestingJwkServer jwkServer = new TestingJwkServer();
+                TestingTrinoServer server = TestingTrinoServer.builder()
+                        .setProperties(ImmutableMap.<String, String>builder()
+                                .putAll(OAUTH2_PROPERTIES)
+                                .put("http-server.authentication.oauth2.jwks-url", jwkServer.getBaseUrl().toString())
+                                .put("http-server.authentication.oauth2.scopes", "")
+                                .buildOrThrow())
+                        .setAdditionalModule(binder -> newOptionalBinder(binder, OAuth2Client.class)
+                                .setBinding()
+                                .toInstance(oauthClient))
+                        .build()) {
             assertAuth2Authentication(server, oauthClient.getAccessToken(), oauthClient.getIdToken(), false, false);
-        }
-        finally {
-            jwkServer.stop();
         }
     }
 
@@ -960,9 +922,9 @@ public class TestWebUi
         URI baseUri = httpServerInfo.getHttpsUri();
         testRootRedirect(baseUri, client);
         assertRedirect(client, getUiLocation(baseUri), "http://example.com/authorize", false);
-        assertResponseCode(client, getValidApiLocation(baseUri), UNAUTHORIZED.getStatusCode());
+        assertResponseCode(client, getValidApiLocation(baseUri), HTTP_UNAUTHORIZED);
         assertRedirect(client, getLocation(baseUri, "/ui/unknown"), "http://example.com/authorize", false);
-        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), UNAUTHORIZED.getStatusCode());
+        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), HTTP_UNAUTHORIZED);
 
         loginWithCallbackEndpoint(client, baseUri);
         HttpCookie cookie = getCookie(cookieManager, OAUTH2_COOKIE);
@@ -996,8 +958,8 @@ public class TestWebUi
         assertOk(client, getUiLocation(baseUri));
         assertOk(client, getUiLocation(baseUri));
         assertOk(client, getValidApiLocation(baseUri));
-        assertResponseCode(client, getLocation(baseUri, "/ui/unknown"), SC_NOT_FOUND);
-        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), SC_NOT_FOUND);
+        assertResponseCode(client, getLocation(baseUri, "/ui/unknown"), HTTP_NOT_FOUND);
+        assertResponseCode(client, getLocation(baseUri, "/ui/api/unknown"), HTTP_NOT_FOUND);
 
         // logout
         Request request = new Request.Builder()
@@ -1014,7 +976,7 @@ public class TestWebUi
                 expectedRedirect = uriBuilder.build().toString();
             }
 
-            assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+            assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
             String locationHeader = response.header(HttpHeaders.LOCATION);
             assertThat(locationHeader).isNotNull();
             assertThat(locationHeader).isEqualTo(expectedRedirect);
@@ -1067,9 +1029,9 @@ public class TestWebUi
 
         assertRedirect(authorizedClient, getLogoutLocation(baseUri), getUiLocation(baseUri), false);
 
-        assertResponseCode(authorizedClient, getLocation(baseUri, "/ui/unknown"), SC_NOT_FOUND);
+        assertResponseCode(authorizedClient, getLocation(baseUri, "/ui/unknown"), HTTP_NOT_FOUND);
 
-        assertResponseCode(authorizedClient, getLocation(baseUri, "/ui/api/unknown"), SC_NOT_FOUND);
+        assertResponseCode(authorizedClient, getLocation(baseUri, "/ui/api/unknown"), HTTP_NOT_FOUND);
     }
 
     private static void testNeverAuthorized(URI baseUri, OkHttpClient notAuthorizedClient)
@@ -1077,18 +1039,18 @@ public class TestWebUi
     {
         testRootRedirect(baseUri, notAuthorizedClient);
 
-        assertResponseCode(notAuthorizedClient, getUiLocation(baseUri), SC_UNAUTHORIZED);
-        assertResponseCode(notAuthorizedClient, getValidApiLocation(baseUri), SC_UNAUTHORIZED);
-        assertResponseCode(notAuthorizedClient, getLoginLocation(baseUri), SC_UNAUTHORIZED, true);
-        assertResponseCode(notAuthorizedClient, getLogoutLocation(baseUri), SC_UNAUTHORIZED);
-        assertResponseCode(notAuthorizedClient, getLocation(baseUri, "/ui/unknown"), SC_UNAUTHORIZED);
-        assertResponseCode(notAuthorizedClient, getLocation(baseUri, "/ui/api/unknown"), SC_UNAUTHORIZED);
+        assertResponseCode(notAuthorizedClient, getUiLocation(baseUri), HTTP_UNAUTHORIZED);
+        assertResponseCode(notAuthorizedClient, getValidApiLocation(baseUri), HTTP_UNAUTHORIZED);
+        assertResponseCode(notAuthorizedClient, getLoginLocation(baseUri), HTTP_UNAUTHORIZED, true);
+        assertResponseCode(notAuthorizedClient, getLogoutLocation(baseUri), HTTP_UNAUTHORIZED);
+        assertResponseCode(notAuthorizedClient, getLocation(baseUri, "/ui/unknown"), HTTP_UNAUTHORIZED);
+        assertResponseCode(notAuthorizedClient, getLocation(baseUri, "/ui/api/unknown"), HTTP_UNAUTHORIZED);
     }
 
     private static Optional<String> assertOk(OkHttpClient client, String url)
             throws IOException
     {
-        return assertResponseCode(client, url, SC_OK);
+        return assertResponseCode(client, url, HTTP_OK);
     }
 
     private static void assertRedirect(OkHttpClient client, String url, String redirectLocation)
@@ -1111,7 +1073,7 @@ public class TestWebUi
             request = request.newBuilder().post(formBody).build();
         }
         try (Response response = client.newCall(request).execute()) {
-            assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+            assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
             assertThat(response.header(LOCATION)).isEqualTo(redirectLocation);
         }
 
@@ -1123,7 +1085,7 @@ public class TestWebUi
                     .header(X_FORWARDED_PORT, "123")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+                assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
                 assertThat(response.header(LOCATION)).isEqualTo(uriBuilderFrom(URI.create(redirectLocation))
                         .scheme("test")
                         .host("my-load-balancer.local")
@@ -1137,7 +1099,7 @@ public class TestWebUi
                     .header(X_FORWARDED_HOST, "my-load-balancer.local:123")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+                assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
                 assertThat(response.header(LOCATION)).isEqualTo(uriBuilderFrom(URI.create(redirectLocation))
                         .scheme("test")
                         .host("my-load-balancer.local")
@@ -1151,7 +1113,7 @@ public class TestWebUi
                     .header(X_FORWARDED_PORT, "123")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+                assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
                 assertThat(response.header(LOCATION)).isEqualTo(uriBuilderFrom(URI.create(redirectLocation))
                         .scheme("test")
                         .port(123)
@@ -1163,7 +1125,7 @@ public class TestWebUi
                     .header(X_FORWARDED_PROTO, "test")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+                assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
                 assertThat(response.header(LOCATION)).isEqualTo(uriBuilderFrom(URI.create(redirectLocation))
                         .scheme("test")
                         .toString());
@@ -1174,7 +1136,7 @@ public class TestWebUi
                     .header(X_FORWARDED_PORT, "123")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+                assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
                 assertThat(response.header(LOCATION)).isEqualTo(uriBuilderFrom(URI.create(redirectLocation))
                         .host("my-load-balancer.local")
                         .port(123)
@@ -1186,7 +1148,7 @@ public class TestWebUi
                     .header(X_FORWARDED_HOST, "my-load-balancer.local:123")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+                assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
                 assertThat(response.header(LOCATION)).isEqualTo(uriBuilderFrom(URI.create(redirectLocation))
                         .host("my-load-balancer.local")
                         .port(123)
@@ -1198,7 +1160,7 @@ public class TestWebUi
                     .header(X_FORWARDED_HOST, "my-load-balancer.local")
                     .build();
             try (Response response = client.newCall(request).execute()) {
-                assertThat(response.code()).isEqualTo(SC_SEE_OTHER);
+                assertThat(response.code()).isEqualTo(HTTP_SEE_OTHER);
                 assertThat(response.header(LOCATION)).isEqualTo(uriBuilderFrom(URI.create(redirectLocation))
                         .host("my-load-balancer.local")
                         .defaultPort()
@@ -1315,28 +1277,6 @@ public class TestWebUi
     private static String getLocation(URI baseUri, String path, String query)
     {
         return uriBuilderFrom(baseUri).replacePath(path).replaceParameter(query).toString();
-    }
-
-    private static TestingHttpServer createTestingJwkServer()
-            throws IOException
-    {
-        NodeInfo nodeInfo = new NodeInfo("test");
-        HttpServerConfig config = new HttpServerConfig();
-        HttpServerInfo httpServerInfo = new HttpServerInfo(config, Optional.of(new HttpConfig().setHttpPort(0)), Optional.empty(), nodeInfo);
-
-        return new TestingHttpServer("testing-jwk-server", httpServerInfo, nodeInfo, config, new JwkServlet());
-    }
-
-    private static class JwkServlet
-            extends HttpServlet
-    {
-        @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
-                throws IOException
-        {
-            String jwkKeys = Resources.toString(Resources.getResource("jwk/jwk-public.json"), UTF_8);
-            response.getWriter().println(jwkKeys);
-        }
     }
 
     private static class OAuth2ClientStub

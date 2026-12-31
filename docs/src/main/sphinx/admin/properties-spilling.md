@@ -33,8 +33,17 @@ cause JVM to pause for lengthy periods, causing queries to fail.
 - **Type:** {ref}`prop-type-ratio`
 - **Default value:** `0.9`
 
-If disk space usage ratio of a given spill path is above this threshold,
-this spill path is not eligible for spilling.
+The fraction of the disk of a spill path that may be in use. The threshold
+applies to the whole disk and not only to the spill files on it. A spill path
+whose disk has no room left under the threshold is not used for new spills, and
+a spill that needs more room than the disk has left under it fails.
+
+The `alluxio` [file system cache](/object-storage/file-system-cache) and the
+temporary files of sorted writes on the same disk stay within the threshold too.
+The cache gives space back when spilling needs it, so a disk that is full of
+cached data still counts as available. The threshold is enforced by reclaiming
+cache space and can be exceeded until a later disk space reading triggers a
+successful reclaim.
 
 ## `spiller-threads`
 

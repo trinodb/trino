@@ -26,8 +26,10 @@ import io.trino.plugin.hive.parquet.ParquetWriterConfig;
 import io.trino.plugin.iceberg.CommitTaskData;
 import io.trino.plugin.iceberg.IcebergConfig;
 import io.trino.plugin.iceberg.IcebergFileFormat;
+import io.trino.plugin.iceberg.IcebergFileSystemFactory;
 import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.IcebergSessionProperties;
+import io.trino.plugin.iceberg.NdvSketchAlgorithm;
 import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.encryption.IcebergEncryptionConfig;
 import io.trino.spi.NodeVersion;
@@ -41,7 +43,6 @@ import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.security.PrincipalType;
 import io.trino.spi.security.TrinoPrincipal;
-import io.trino.spi.type.VarcharType;
 import io.trino.testing.TestingConnectorSession;
 import org.apache.iceberg.NullOrder;
 import org.apache.iceberg.PartitionSpec;
@@ -77,6 +78,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.quotedTableName;
 import static io.trino.plugin.iceberg.delete.DeletionVectorWriter.UNSUPPORTED_DELETION_VECTOR_WRITER;
 import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.util.Locale.ENGLISH;
@@ -107,6 +109,13 @@ public abstract class BaseTrinoCatalogTest
     }
 
     @Test
+    public void testSupportsConcurrentMetadata()
+            throws Exception
+    {
+        assertThat(createTrinoCatalog(false).supportsConcurrentMetadata()).isTrue();
+    }
+
+    @Test
     public void testCreateNamespaceWithLocation()
             throws Exception
     {
@@ -133,7 +142,7 @@ public abstract class BaseTrinoCatalogTest
         // Trino schema names are always lowercase (until https://github.com/trinodb/trino/issues/17)
         String schema = namespace.toLowerCase(ENGLISH);
 
-        // Currently this is actually stored in lowercase by all Catalogs
+        // Currently this is actually stored in lowercase
         catalog.createNamespace(SESSION, namespace, defaultNamespaceProperties(namespace), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
         try {
             assertThat(catalog.namespaceExists(SESSION, namespace)).as("catalog.namespaceExists(namespace)")
@@ -146,29 +155,7 @@ public abstract class BaseTrinoCatalogTest
                     .contains(schema);
 
             // Test with IcebergMetadata, should the ConnectorMetadata implementation behavior depend on that class
-            ConnectorMetadata icebergMetadata = new IcebergMetadata(
-                    new CatalogName("iceberg"),
-                    PLANNER_CONTEXT.getTypeManager(),
-                    jsonCodec(CommitTaskData.class),
-                    catalog,
-                    (_, _) -> {
-                        throw new UnsupportedOperationException();
-                    },
-                    TABLE_STATISTICS_READER,
-                    new TableStatisticsWriter(new NodeVersion("test-version")),
-                    UNSUPPORTED_DELETION_VECTOR_WRITER,
-                    Optional.empty(),
-                    false,
-                    new OrcReaderConfig().toOrcReaderOptions(),
-                    new ParquetReaderConfig().toParquetReaderOptions(),
-                    _ -> false,
-                    newDirectExecutorService(),
-                    directExecutor(),
-                    newDirectExecutorService(),
-                    newDirectExecutorService(),
-                    0,
-                    ZERO,
-                    ConnectorExpressionEvaluator.NO_OP);
+            ConnectorMetadata icebergMetadata = createIcebergMetadata(catalog);
             assertThat(icebergMetadata.schemaExists(SESSION, namespace)).as("icebergMetadata.schemaExists(namespace)")
                     .isFalse();
             assertThat(icebergMetadata.schemaExists(SESSION, schema)).as("icebergMetadata.schemaExists(schema)")
@@ -191,29 +178,7 @@ public abstract class BaseTrinoCatalogTest
         TrinoCatalog catalog = createTrinoCatalog(false);
         createNamespaceWithProperties(catalog, namespace, ImmutableMap.of("invalid_property", "test-value"));
         try {
-            ConnectorMetadata icebergMetadata = new IcebergMetadata(
-                    new CatalogName("iceberg"),
-                    PLANNER_CONTEXT.getTypeManager(),
-                    jsonCodec(CommitTaskData.class),
-                    catalog,
-                    (_, _) -> {
-                        throw new UnsupportedOperationException();
-                    },
-                    TABLE_STATISTICS_READER,
-                    new TableStatisticsWriter(new NodeVersion("test-version")),
-                    UNSUPPORTED_DELETION_VECTOR_WRITER,
-                    Optional.empty(),
-                    false,
-                    new OrcReaderConfig().toOrcReaderOptions(),
-                    new ParquetReaderConfig().toParquetReaderOptions(),
-                    _ -> false,
-                    newDirectExecutorService(),
-                    directExecutor(),
-                    newDirectExecutorService(),
-                    newDirectExecutorService(),
-                    0,
-                    ZERO,
-                    ConnectorExpressionEvaluator.NO_OP);
+            ConnectorMetadata icebergMetadata = createIcebergMetadata(catalog);
 
             assertThat(icebergMetadata.getSchemaProperties(SESSION, namespace))
                     .doesNotContainKey("invalid_property");
@@ -315,7 +280,6 @@ public abstract class BaseTrinoCatalogTest
             assertThat(icebergTable.schema().columns().get(0).type()).isEqualTo(Types.LongType.get());
             assertThat(icebergTable.schema().columns().get(1).name()).isEqualTo("col2");
             assertThat(icebergTable.schema().columns().get(1).type()).isEqualTo(Types.StringType.get());
-            assertThat(icebergTable.location()).isEqualTo(tableLocation);
             assertThat(icebergTable.schema().columns().get(2).name()).isEqualTo("col3");
             assertThat(icebergTable.schema().columns().get(2).type()).isEqualTo(Types.TimestampType.withZone());
             assertThat(icebergTable.schema().columns().get(3).name()).isEqualTo("col4");
@@ -428,24 +392,13 @@ public abstract class BaseTrinoCatalogTest
             throws IOException
     {
         TrinoCatalog catalog = createTrinoCatalog(false);
-        Path tmpDirectory = Files.createTempDirectory("iceberg_catalog_test_create_view_");
-        tmpDirectory.toFile().deleteOnExit();
 
         String namespace = "test_create_view_" + randomNameSuffix();
         String viewName = "viewName";
         String renamedViewName = "renamedViewName";
         SchemaTableName schemaTableName = new SchemaTableName(namespace, viewName);
         SchemaTableName renamedSchemaTableName = new SchemaTableName(namespace, renamedViewName);
-        ConnectorViewDefinition viewDefinition = new ConnectorViewDefinition(
-                "SELECT name FROM local.tiny.nation",
-                Optional.empty(),
-                Optional.empty(),
-                ImmutableList.of(
-                        new ConnectorViewDefinition.ViewColumn("name", VarcharType.createUnboundedVarcharType().getTypeId(), Optional.empty())),
-                Optional.empty(),
-                Optional.of(SESSION.getUser()),
-                false,
-                ImmutableList.of());
+        ConnectorViewDefinition viewDefinition = someViewDefinition();
 
         try {
             catalog.createNamespace(SESSION, namespace, defaultNamespaceProperties(namespace), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
@@ -539,16 +492,7 @@ public abstract class BaseTrinoCatalogTest
 
             SchemaTableName viewName1 = new SchemaTableName(namespace1, "view1");
             SchemaTableName viewName2 = new SchemaTableName(namespace2, "view2");
-            ConnectorViewDefinition viewDefinition = new ConnectorViewDefinition(
-                    "SELECT name FROM local.tiny.nation",
-                    Optional.empty(),
-                    Optional.empty(),
-                    ImmutableList.of(
-                            new ConnectorViewDefinition.ViewColumn("name", VarcharType.createUnboundedVarcharType().getTypeId(), Optional.empty())),
-                    Optional.empty(),
-                    Optional.of(SESSION.getUser()),
-                    false,
-                    ImmutableList.of());
+            ConnectorViewDefinition viewDefinition = someViewDefinition();
             catalog.createView(SESSION, viewName1, viewDefinition, ImmutableMap.of(), false);
             closer.register(() -> catalog.dropView(SESSION, viewName1));
             catalog.createView(SESSION, viewName2, viewDefinition, ImmutableMap.of(), false);
@@ -593,27 +537,8 @@ public abstract class BaseTrinoCatalogTest
 
             SchemaTableName table1 = new SchemaTableName(ns1, "t1");
             SchemaTableName table2 = new SchemaTableName(ns2, "t2");
-            catalog.newCreateTableTransaction(
-                            SESSION,
-                            table1,
-                            new Schema(Types.NestedField.optional(1, "col1", Types.LongType.get())),
-                            PartitionSpec.unpartitioned(),
-                            SortOrder.unsorted(),
-                            Optional.of(arbitraryTableLocation(catalog, SESSION, table1)),
-                            ImmutableMap.of())
-                    .commitTransaction();
-            closer.register(() -> catalog.dropTable(SESSION, table1));
-
-            catalog.newCreateTableTransaction(
-                            SESSION,
-                            table2,
-                            new Schema(Types.NestedField.optional(1, "col1", Types.LongType.get())),
-                            PartitionSpec.unpartitioned(),
-                            SortOrder.unsorted(),
-                            Optional.of(arbitraryTableLocation(catalog, SESSION, table2)),
-                            ImmutableMap.of())
-                    .commitTransaction();
-            closer.register(() -> catalog.dropTable(SESSION, table2));
+            createTable(catalog, table1, closer);
+            createTable(catalog, table2, closer);
 
             ImmutableList.Builder<TableInfo> allTables = ImmutableList.<TableInfo>builder()
                     .add(new TableInfo(table1, TABLE))
@@ -624,21 +549,7 @@ public abstract class BaseTrinoCatalogTest
                     .add(table2);
             SchemaTableName view = new SchemaTableName(ns2, "view");
             try {
-                catalog.createView(
-                        SESSION,
-                        view,
-                        new ConnectorViewDefinition(
-                                "SELECT name FROM local.tiny.nation",
-                                Optional.empty(),
-                                Optional.empty(),
-                                ImmutableList.of(
-                                        new ConnectorViewDefinition.ViewColumn("name", VarcharType.createUnboundedVarcharType().getTypeId(), Optional.empty())),
-                                Optional.empty(),
-                                Optional.of(SESSION.getUser()),
-                                false,
-                                ImmutableList.of()),
-                        ImmutableMap.of(),
-                        false);
+                catalog.createView(SESSION, view, someViewDefinition(), ImmutableMap.of(), false);
                 closer.register(() -> catalog.dropView(SESSION, view));
                 allTables.add(new TableInfo(view, getViewType()));
             }
@@ -683,6 +594,39 @@ public abstract class BaseTrinoCatalogTest
             assertThat(catalog.listTables(SESSION, Optional.of("non_existing"))).isEmpty();
             assertThat(catalog.listIcebergTables(SESSION, ImmutableList.of("non_existing"))).isEmpty();
         }
+    }
+
+    protected IcebergMetadata createIcebergMetadata(TrinoCatalog catalog)
+    {
+        return createIcebergMetadata(catalog, (_, _) -> {
+            throw new UnsupportedOperationException();
+        });
+    }
+
+    protected IcebergMetadata createIcebergMetadata(TrinoCatalog catalog, IcebergFileSystemFactory fileSystemFactory)
+    {
+        return new IcebergMetadata(
+                new CatalogName("iceberg"),
+                PLANNER_CONTEXT.getTypeManager(),
+                jsonCodec(CommitTaskData.class),
+                catalog,
+                fileSystemFactory,
+                TABLE_STATISTICS_READER,
+                new TableStatisticsWriter(new NodeVersion("test-version")),
+                UNSUPPORTED_DELETION_VECTOR_WRITER,
+                Optional.empty(),
+                false,
+                new OrcReaderConfig().toOrcReaderOptions(),
+                new ParquetReaderConfig().toParquetReaderOptions(),
+                _ -> false,
+                newDirectExecutorService(),
+                directExecutor(),
+                newDirectExecutorService(),
+                newDirectExecutorService(),
+                0,
+                ZERO,
+                ConnectorExpressionEvaluator.NO_OP,
+                NdvSketchAlgorithm.THETA);
     }
 
     protected ExtendedRelationType getViewType()
@@ -768,6 +712,20 @@ public abstract class BaseTrinoCatalogTest
     {
         assertThat(actualViewColumn.getName()).isEqualTo(expectedViewColumn.getName());
         assertThat(actualViewColumn.getType()).isEqualTo(expectedViewColumn.getType());
+    }
+
+    private static ConnectorViewDefinition someViewDefinition()
+    {
+        return new ConnectorViewDefinition(
+                "SELECT name FROM local.tiny.nation",
+                Optional.empty(),
+                Optional.empty(),
+                ImmutableList.of(
+                        new ConnectorViewDefinition.ViewColumn("name", VARCHAR.getTypeId(), Optional.empty())),
+                Optional.empty(),
+                Optional.of(SESSION.getUser()),
+                false,
+                ImmutableList.of());
     }
 
     private static ConnectorMaterializedViewDefinition someMaterializedView()

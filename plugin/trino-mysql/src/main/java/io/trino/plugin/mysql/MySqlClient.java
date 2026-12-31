@@ -98,7 +98,7 @@ import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
-import org.jdbi.v3.core.statement.UnableToExecuteStatementException;
+import org.jdbi.v3.core.statement.StatementException;
 
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
@@ -317,8 +317,8 @@ public class MySqlClient
                 .map("$less_than_or_equal(left: numeric_type, right: numeric_type)").to("left <= right")
                 .map("$greater_than(left: numeric_type, right: numeric_type)").to("left > right")
                 .map("$greater_than_or_equal(left: numeric_type, right: numeric_type)").to("left >= right")
-                .add(new RewriteLikeWithCaseSensitivity())
-                .add(new RewriteLikeEscapeWithCaseSensitivity())
+                .add(new RewriteLikeWithCaseSensitivity(MySqlClient::translateLikePattern, Optional.of('\\')))
+                .add(new RewriteLikeEscapeWithCaseSensitivity((pattern, _) -> pattern))
                 .build();
 
         JdbcTypeHandle bigintTypeHandle = new JdbcTypeHandle(Types.BIGINT, Optional.of("bigint"), Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
@@ -555,6 +555,12 @@ public class MySqlClient
                 quoted(columnName),
                 toWriteMapping(session, column.getType()).getDataType(),
                 column.isNullable() ? "NULL" : "NOT NULL");
+    }
+
+    private static String translateLikePattern(String pattern)
+    {
+        // MySQL reads \ as the escape character unless sql_mode has NO_BACKSLASH_ESCAPES, so it is escaped and sent with an explicit ESCAPE
+        return pattern.replace("\\", "\\\\");
     }
 
     private static String mysqlVarcharLiteral(String value)
@@ -1485,27 +1491,26 @@ public class MySqlClient
 
         Map<String, String> getColumnHistograms(JdbcTableHandle table)
         {
+            RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
             try {
-                handle.execute("SELECT 1 FROM INFORMATION_SCHEMA.COLUMN_STATISTICS WHERE 0=1");
+                return handle.createQuery(
+                                """
+                                SELECT COLUMN_NAME, HISTOGRAM FROM INFORMATION_SCHEMA.COLUMN_STATISTICS
+                                WHERE SCHEMA_NAME = :schema AND TABLE_NAME = :table_name
+                                """)
+                        .bind("schema", remoteTableName.getCatalogName().orElse(null))
+                        .bind("table_name", remoteTableName.getTableName())
+                        .map((rs, _) -> new SimpleEntry<>(rs.getString("COLUMN_NAME"), rs.getString("HISTOGRAM")))
+                        .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
             }
-            catch (UnableToExecuteStatementException e) {
-                if (e.getCause() instanceof SQLSyntaxErrorException && ((SQLSyntaxErrorException) e.getCause()).getErrorCode() == ER_UNKNOWN_TABLE) {
+            catch (StatementException e) {
+                if (e.getCause() instanceof SQLSyntaxErrorException sqlException && sqlException.getErrorCode() == ER_UNKNOWN_TABLE) {
                     // The table is available since MySQL 8
                     log.debug("INFORMATION_SCHEMA.COLUMN_STATISTICS table is not available: %s", e);
                     return ImmutableMap.of();
                 }
+                throw e;
             }
-
-            RemoteTableName remoteTableName = table.getRequiredNamedRelation().getRemoteTableName();
-            return handle.createQuery(
-                            """
-                            SELECT COLUMN_NAME, HISTOGRAM FROM INFORMATION_SCHEMA.COLUMN_STATISTICS
-                            WHERE SCHEMA_NAME = :schema AND TABLE_NAME = :table_name
-                            """)
-                    .bind("schema", remoteTableName.getCatalogName().orElse(null))
-                    .bind("table_name", remoteTableName.getTableName())
-                    .map((rs, _) -> new SimpleEntry<>(rs.getString("COLUMN_NAME"), rs.getString("HISTOGRAM")))
-                    .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue));
         }
     }
 

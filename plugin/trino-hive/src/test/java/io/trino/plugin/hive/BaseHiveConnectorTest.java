@@ -39,6 +39,7 @@ import io.trino.metastore.HiveType;
 import io.trino.metastore.PrincipalPrivileges;
 import io.trino.metastore.Storage;
 import io.trino.metastore.Table;
+import io.trino.operator.OperatorStats;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Constraint;
@@ -145,6 +146,7 @@ import static io.trino.SystemSessionProperties.TASK_MIN_WRITER_COUNT;
 import static io.trino.SystemSessionProperties.TASK_SCALE_WRITERS_ENABLED;
 import static io.trino.SystemSessionProperties.USE_TABLE_SCAN_NODE_PARTITIONING;
 import static io.trino.SystemSessionProperties.WRITER_SCALING_MIN_DATA_PROCESSED;
+import static io.trino.metastore.PrincipalPrivileges.NO_PRIVILEGES;
 import static io.trino.metastore.Table.TABLE_COMMENT;
 import static io.trino.plugin.hive.HiveColumnHandle.BUCKET_COLUMN_NAME;
 import static io.trino.plugin.hive.HiveColumnHandle.FILE_MODIFIED_TIME_COLUMN_NAME;
@@ -170,6 +172,7 @@ import static io.trino.plugin.hive.HiveTableProperties.BUCKET_COUNT_PROPERTY;
 import static io.trino.plugin.hive.HiveTableProperties.PARTITIONED_BY_PROPERTY;
 import static io.trino.plugin.hive.HiveTableProperties.STORAGE_FORMAT_PROPERTY;
 import static io.trino.plugin.hive.TestingHiveUtils.getConnectorService;
+import static io.trino.plugin.hive.TestingHiveUtils.writeFile;
 import static io.trino.plugin.hive.ViewReaderUtil.PRESTO_VIEW_FLAG;
 import static io.trino.plugin.hive.util.HiveTypeTranslator.toHiveType;
 import static io.trino.plugin.hive.util.HiveTypeUtil.getTypeDescriptor;
@@ -681,11 +684,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaOperations()
     {
-        Session session = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session session = adminSession();
 
         assertUpdate(session, "CREATE SCHEMA new_schema");
 
@@ -711,11 +710,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaAuthorizationForUser()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(admin, "CREATE SCHEMA test_schema_authorization_user");
 
@@ -759,11 +754,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(admin, "CREATE SCHEMA test_schema_authorization_role");
 
@@ -818,11 +809,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testCreateSchemaWithAuthorizationForUser()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -855,11 +842,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testCreateSchemaWithAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -910,11 +893,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testSchemaAuthorization()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -955,15 +934,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testTableAuthorization()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         assertUpdate(admin, "CREATE SCHEMA test_table_authorization");
         assertUpdate(admin, "CREATE TABLE test_table_authorization.foo (col int)");
@@ -987,15 +959,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testTableAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         assertUpdate(admin, "CREATE SCHEMA test_table_authorization_role");
         assertUpdate(admin, "CREATE TABLE test_table_authorization_role.foo (col int)");
@@ -1023,15 +988,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorization()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1056,15 +1014,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorizationSecurityDefiner()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1096,15 +1047,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorizationSecurityInvoker()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1136,15 +1080,8 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testViewAuthorizationForRole()
     {
-        Session admin = Session.builder(getSession())
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
-                .build();
-
-        Session alice = testSessionBuilder()
-                .setCatalog(getSession().getCatalog())
-                .setIdentity(Identity.forUser("alice").build())
-                .build();
+        Session admin = adminSession();
+        Session alice = userSession("alice");
 
         String schema = "test_view_authorization" + randomNameSuffix();
 
@@ -1169,15 +1106,26 @@ public abstract class BaseHiveConnectorTest
         assertUpdate(admin, "DROP SCHEMA " + schema);
     }
 
+    private Session adminSession()
+    {
+        return Session.builder(getSession())
+                .setIdentity(Identity.forUser("hive").withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin"))).build())
+                .build();
+    }
+
+    private Session userSession(String user)
+    {
+        return testSessionBuilder()
+                .setCatalog(getSession().getCatalog())
+                .setIdentity(Identity.forUser(user).build())
+                .build();
+    }
+
     @Test
     @Override
     public void testShowCreateSchema()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         Session user = testSessionBuilder()
                 .setCatalog(getSession().getCatalog())
@@ -1487,11 +1435,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testIoExplainNoFilter()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(
                 admin,
@@ -1534,11 +1478,7 @@ public abstract class BaseHiveConnectorTest
     @Test
     public void testIoExplainFilterOnAgg()
     {
-        Session admin = Session.builder(getSession())
-                .setIdentity(Identity.forUser("hive")
-                        .withConnectorRole("hive", new SelectedRole(ROLE, Optional.of("admin")))
-                        .build())
-                .build();
+        Session admin = adminSession();
 
         assertUpdate(
                 admin,
@@ -2687,7 +2627,14 @@ public abstract class BaseHiveConnectorTest
                     "AS " +
                     "SELECT * " +
                     "FROM tpch.sf1.orders";
-            assertUpdate(singleWriterWithTinyTargetFileSize(), createTargetTable, "SELECT 1500000");
+            MaterializedResultWithPlan result = getQueryRunner().executeWithPlan(singleWriterWithTinyTargetFileSize(), createTargetTable);
+            assertThat(result.result().getUpdateCount()).hasValue(1500000);
+
+            // the single writer closes a file for every page, so memory kept by closed files would grow with the file count
+            OperatorStats tableWriterStats = getQueryInfo(getQueryRunner(), result).getQueryStats().getOperatorSummaries().stream()
+                    .filter(summary -> summary.getOperatorType().equals("TableWriterOperator"))
+                    .collect(onlyElement());
+            assertThat(tableWriterStats.getPeakUserMemoryReservation()).isLessThan(DataSize.of(20, MEGABYTE));
         }
         finally {
             assertUpdate("DROP TABLE IF EXISTS " + tableName);
@@ -2699,7 +2646,6 @@ public abstract class BaseHiveConnectorTest
         return Session.builder(getSession())
                 .setSystemProperty("task_min_writer_count", "1")
                 .setSystemProperty("task_scale_writers_enabled", "false")
-                .setSystemProperty("query_max_memory_per_node", "100MB")
                 .setCatalogSessionProperty(catalog, "target_max_file_size", "1B")
                 .build();
     }
@@ -3316,11 +3262,6 @@ public abstract class BaseHiveConnectorTest
                 ", CAST('3.14' AS DECIMAL(3,2)) _decimal_short" +
                 ", CAST('12345678901234567890.0123456789' AS DECIMAL(30,10)) _decimal_long";
 
-        if (storageFormat == HiveStorageFormat.AVRO) {
-            select = select.replace(" CAST (43 AS SMALLINT) _smallint,", " 3 _smallint,");
-            select = select.replace(" CAST (44 AS TINYINT) _tinyint,", " 4 _tinyint,");
-        }
-
         assertUpdate(session, "INSERT INTO test_insert_format_table " + select, 1);
 
         assertQuery(session, "SELECT * FROM test_insert_format_table", select);
@@ -3557,12 +3498,7 @@ public abstract class BaseHiveConnectorTest
         assertUpdate(session, "DROP TABLE IF EXISTS test_insert_unicode");
         assertUpdate(session, "CREATE TABLE test_insert_unicode(test varchar) WITH (format = '" + storageFormat + "')");
 
-        // Test with U+10FFF to cover testInsertHighestUnicodeCharacter
-        assertUpdate("INSERT INTO test_insert_unicode(test) VALUES 'Hello', U&'hello\\6d4B\\8Bd5\\+10FFFFworld\\7F16\\7801' ", 2);
-        assertThat(computeActual("SELECT test FROM test_insert_unicode").getOnlyColumnAsSet())
-                .containsExactlyInAnyOrder("Hello", "hello测试􏿿world编码");
-        assertUpdate(session, "DELETE FROM test_insert_unicode");
-
+        // Test with U+10FFFF to cover testInsertHighestUnicodeCharacter
         assertUpdate(session, "INSERT INTO test_insert_unicode(test) VALUES 'Hello', U&'hello\\6d4B\\8Bd5\\+10FFFFworld\\7F16\\7801' ", 2);
         assertThat(computeActual(session, "SELECT test FROM test_insert_unicode").getOnlyColumnAsSet())
                 .containsExactlyInAnyOrder("Hello", "hello测试􏿿world编码");
@@ -4278,7 +4214,6 @@ public abstract class BaseHiveConnectorTest
             assertThat(files).isBetween(2L, workers);
         }
         finally {
-            assertUpdate("DROP TABLE IF EXISTS skewed_table");
             assertUpdate("DROP TABLE IF EXISTS scale_writers_skewed");
         }
     }
@@ -4346,7 +4281,7 @@ public abstract class BaseHiveConnectorTest
                 .build();
         String tableName = "writing_tasks_limit_%s".formatted(randomNameSuffix());
         @Language("SQL") String createTableSql = format(
-                "CREATE TABLE %s WITH (format = 'ORC' %s) AS SELECT *, mod(orderkey, 2) as part_key FROM tpch.sf3.orders LIMIT",
+                "CREATE TABLE %s WITH (format = 'ORC' %s) AS SELECT *, mod(orderkey, 2) as part_key FROM tpch.sf3.orders",
                 tableName,
                 partitioned ? ", partitioned_by = ARRAY['part_key']" : "");
         try {
@@ -4665,65 +4600,32 @@ public abstract class BaseHiveConnectorTest
     {
         String tableName = "%s.%s.%s_table_skip_header_%s".formatted(getSession().getCatalog().get(), getSession().getSchema().get(), format.toLowerCase(ENGLISH), randomNameSuffix());
 
+        for (String tableProperties : ImmutableList.of(
+                "skip_header_line_count = 1",
+                "skip_footer_line_count = 1",
+                "skip_footer_line_count = 1,\n   skip_header_line_count = 1")) {
+            @Language("SQL") String createTableSql = format(
+                    """
+                    CREATE TABLE %s (
+                       name varchar
+                    )
+                    WITH (
+                       format = '%s',
+                       %s
+                    )\
+                    """,
+                    tableName,
+                    format,
+                    tableProperties);
+
+            assertUpdate(createTableSql);
+
+            MaterializedResult actual = computeActual("SHOW CREATE TABLE " + tableName);
+            assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
+            assertUpdate("DROP TABLE " + tableName);
+        }
+
         @Language("SQL") String createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name varchar
-                )
-                WITH (
-                   format = '%s',
-                   skip_header_line_count = 1
-                )\
-                """,
-                tableName,
-                format);
-
-        assertUpdate(createTableSql);
-
-        MaterializedResult actual = computeActual("SHOW CREATE TABLE " + tableName);
-        assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name varchar
-                )
-                WITH (
-                   format = '%s',
-                   skip_footer_line_count = 1
-                )\
-                """,
-                tableName,
-                format);
-
-        assertUpdate(createTableSql);
-
-        actual = computeActual("SHOW CREATE TABLE " + tableName);
-        assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name varchar
-                )
-                WITH (
-                   format = '%s',
-                   skip_footer_line_count = 1,
-                   skip_header_line_count = 1
-                )\
-                """,
-                tableName,
-                format);
-
-        assertUpdate(createTableSql);
-
-        actual = computeActual("SHOW CREATE TABLE " + tableName);
-        assertThat(actual.getOnlyValue()).isEqualTo(createTableSql);
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
                 """
                 CREATE TABLE %s
                 WITH (
@@ -4761,6 +4663,22 @@ public abstract class BaseHiveConnectorTest
     public void testInsertTableWithHeaderAndFooterForCsv()
     {
         String tableName = "%s.%s.csv_table_skip_header_%s".formatted(getSession().getCatalog().get(), getSession().getSchema().get(), randomNameSuffix());
+        assertInsertWithHeaderOrFooterFails(
+                tableName,
+                "skip_header_line_count = 2",
+                "Inserting into Hive table with value of skip.header.line.count property greater than 1 is not supported");
+        assertInsertWithHeaderOrFooterFails(
+                tableName,
+                "skip_footer_line_count = 1",
+                "Inserting into Hive table with skip.footer.line.count property not supported");
+        assertInsertWithHeaderOrFooterFails(
+                tableName,
+                "skip_footer_line_count = 1,\n   skip_header_line_count = 1",
+                "Inserting into Hive table with skip.footer.line.count property not supported");
+    }
+
+    private void assertInsertWithHeaderOrFooterFails(String tableName, String tableProperties, String expectedErrorMessage)
+    {
         @Language("SQL") String createTableSql = format(
                 """
                 CREATE TABLE %s (
@@ -4768,54 +4686,16 @@ public abstract class BaseHiveConnectorTest
                 )
                 WITH (
                    format = 'CSV',
-                   skip_header_line_count = 2
+                   %s
                 )\
                 """,
-                tableName);
+                tableName,
+                tableProperties);
 
         assertUpdate(createTableSql);
 
         assertThatThrownBy(() -> assertUpdate("INSERT INTO " + tableName + " VALUES ('name')"))
-                .hasMessageMatching("Inserting into Hive table with value of skip.header.line.count property greater than 1 is not supported");
-
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name VARCHAR
-                )
-                WITH (
-                   format = 'CSV',
-                   skip_footer_line_count = 1
-                )\
-                """,
-                tableName);
-
-        assertUpdate(createTableSql);
-
-        assertThatThrownBy(() -> assertUpdate("INSERT INTO " + tableName + " VALUES ('name')"))
-                .hasMessageMatching("Inserting into Hive table with skip.footer.line.count property not supported");
-
-        assertUpdate("DROP TABLE " + tableName);
-
-        createTableSql = format(
-                """
-                CREATE TABLE %s (
-                   name VARCHAR
-                )
-                WITH (
-                   format = 'CSV',
-                   skip_footer_line_count = 1,
-                   skip_header_line_count = 1
-                )\
-                """,
-                tableName);
-
-        assertUpdate(createTableSql);
-
-        assertThatThrownBy(() -> assertUpdate("INSERT INTO " + tableName + " VALUES ('name')"))
-                .hasMessageMatching("Inserting into Hive table with skip.footer.line.count property not supported");
+                .hasMessageMatching(expectedErrorMessage);
 
         assertUpdate("DROP TABLE " + tableName);
     }
@@ -4878,17 +4758,10 @@ public abstract class BaseHiveConnectorTest
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_path");
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(STORAGE_FORMAT_PROPERTY, storageFormat);
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(PATH_COLUMN_NAME)) {
-                // $path should be hidden column
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                PATH_COLUMN_NAME);
         assertThat(getPartitions("test_path")).hasSize(3);
 
         MaterializedResult results = computeActual(session, format("SELECT *, \"%s\" FROM test_path", PATH_COLUMN_NAME));
@@ -4936,17 +4809,10 @@ public abstract class BaseHiveConnectorTest
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(BUCKETED_BY_PROPERTY, ImmutableList.of("col0"));
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(BUCKET_COUNT_PROPERTY, 2);
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, BUCKET_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(BUCKET_COLUMN_NAME)) {
-                // $bucket_number should be hidden column
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, BUCKET_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME),
+                BUCKET_COLUMN_NAME);
         assertThat(getBucketCount("test_bucket_hidden_column")).isEqualTo(2);
 
         MaterializedResult results = computeActual(format(
@@ -4987,16 +4853,10 @@ public abstract class BaseHiveConnectorTest
 
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_file_size");
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(FILE_SIZE_COLUMN_NAME)) {
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                FILE_SIZE_COLUMN_NAME);
         assertThat(getPartitions("test_file_size")).hasSize(3);
 
         MaterializedResult results = computeActual(format("SELECT *, \"%s\" FROM test_file_size", FILE_SIZE_COLUMN_NAME));
@@ -5047,16 +4907,10 @@ public abstract class BaseHiveConnectorTest
 
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_file_modified_time");
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(FILE_MODIFIED_TIME_COLUMN_NAME)) {
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                FILE_MODIFIED_TIME_COLUMN_NAME);
         assertThat(getPartitions("test_file_modified_time")).hasSize(3);
 
         Session sessionWithTimestampPrecision = withTimestampPrecision(getSession(), precision);
@@ -5102,16 +4956,10 @@ public abstract class BaseHiveConnectorTest
         TableMetadata tableMetadata = getTableMetadata(catalog, TPCH_SCHEMA, "test_partition_hidden_column");
         assertThat(tableMetadata.metadata().getProperties()).containsEntry(PARTITIONED_BY_PROPERTY, ImmutableList.of("col1", "col2"));
 
-        List<String> columnNames = ImmutableList.of("col0", "col1", "col2", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME);
-        List<ColumnMetadata> columnMetadatas = tableMetadata.columns();
-        assertThat(columnMetadatas).hasSize(columnNames.size());
-        for (int i = 0; i < columnMetadatas.size(); i++) {
-            ColumnMetadata columnMetadata = columnMetadatas.get(i);
-            assertThat(columnMetadata.getName()).isEqualTo(columnNames.get(i));
-            if (columnMetadata.getName().equals(PARTITION_COLUMN_NAME)) {
-                assertThat(columnMetadata.isHidden()).isTrue();
-            }
-        }
+        assertColumnsWithHidden(
+                tableMetadata,
+                ImmutableList.of("col0", "col1", "col2", PATH_COLUMN_NAME, FILE_SIZE_COLUMN_NAME, FILE_MODIFIED_TIME_COLUMN_NAME, PARTITION_COLUMN_NAME),
+                PARTITION_COLUMN_NAME);
         assertThat(getPartitions("test_partition_hidden_column")).hasSize(9);
 
         MaterializedResult results = computeActual(format("SELECT *, \"%s\" FROM test_partition_hidden_column", PARTITION_COLUMN_NAME));
@@ -5123,6 +4971,14 @@ public abstract class BaseHiveConnectorTest
         assertThat(results.getRowCount()).isEqualTo(9);
 
         assertUpdate("DROP TABLE test_partition_hidden_column");
+    }
+
+    private static void assertColumnsWithHidden(TableMetadata tableMetadata, List<String> expectedColumnNames, String hiddenColumnName)
+    {
+        assertThat(tableMetadata.columns())
+                .extracting(ColumnMetadata::getName)
+                .containsExactlyElementsOf(expectedColumnNames);
+        assertThat(tableMetadata.column(hiddenColumnName).isHidden()).isTrue();
     }
 
     @Test
@@ -5169,6 +5025,8 @@ public abstract class BaseHiveConnectorTest
                         assertEqualsIgnoreOrder(actualFromAnotherTransaction, expectedBefore);
                         MaterializedResult actualFromCurrentTransaction = computeActual(transactionSession, "SELECT * FROM tmp_delete_insert");
                         assertEqualsIgnoreOrder(actualFromCurrentTransaction, expectedAfter);
+                        // planning ANALYZE reads statistics for the listed partitions, including partition 4 dropped above
+                        assertQueryFails(transactionSession, "EXPLAIN (TYPE DISTRIBUTED) ANALYZE tmp_delete_insert WITH (partitions = ARRAY[ARRAY['4']])", "Partition .* not found");
                         rollback();
                     });
         }
@@ -5187,6 +5045,13 @@ public abstract class BaseHiveConnectorTest
                     assertEqualsIgnoreOrder(actualOutOfTransaction, expectedBefore);
                     MaterializedResult actualInTransaction = computeActual(transactionSession, "SELECT * FROM tmp_delete_insert");
                     assertEqualsIgnoreOrder(actualInTransaction, expectedAfter);
+                    assertQuery(
+                            transactionSession,
+                            "SHOW STATS FOR tmp_delete_insert",
+                            "VALUES " +
+                                    "('a', null, 4, 0, null, '101', '302'), " +
+                                    "('z', null, 3, 0, null, '1', '3'), " +
+                                    "(null, null, null, null, 6, null, null)");
                 });
 
         MaterializedResult actualAfterTransaction = computeActual(session, "SELECT * FROM tmp_delete_insert");
@@ -5594,6 +5459,72 @@ public abstract class BaseHiveConnectorTest
         assertUpdate("CREATE TABLE " + tableName + " (n BIGINT) WITH (format = 'PARQUET')");
         assertUpdate("INSERT INTO " + tableName + " VALUES 1, 1, 2, 2, 4, 4, 5, 5", 8);
         assertNoDataRead("SELECT * FROM " + tableName + " WHERE n = 3");
+    }
+
+    @Test
+    public void testParquetPredicateOnDecimalOverIntegerColumn()
+    {
+        // The connector cannot change the type of a column, so reach the same state through an external table declaring
+        // a decimal over Parquet files which physically store integers
+        String sourceTable = "test_decimal_over_integer_source_" + randomNameSuffix();
+        String decimalTable = "test_decimal_over_integer_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + sourceTable + " (c integer) WITH (format = 'PARQUET')");
+        try {
+            assertUpdate("INSERT INTO " + sourceTable + " VALUES 1, 2, 3", 3);
+            assertUpdate(format("CREATE TABLE %s (c decimal(18, 1)) WITH (format = 'PARQUET', external_location = '%s')", decimalTable, getTableLocation(sourceTable)));
+
+            assertQuery("SELECT c FROM " + decimalTable, "VALUES 1.0, 2.0, 3.0");
+            assertQuery("SELECT c FROM " + decimalTable + " WHERE c = DECIMAL '1.0'", "VALUES 1.0");
+            assertQuery("SELECT c FROM " + decimalTable + " WHERE c > DECIMAL '2.5'", "VALUES 3.0");
+
+            // the statistics still prune, in terms of the values the reader produces
+            assertNoDataRead("SELECT c FROM " + decimalTable + " WHERE c = DECIMAL '4.0'");
+            assertNoDataRead("SELECT c FROM " + decimalTable + " WHERE c = DECIMAL '0.2'");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + decimalTable);
+            assertUpdate("DROP TABLE IF EXISTS " + sourceTable);
+        }
+    }
+
+    @Test
+    public void testParquetPredicateOnDecimalOverIntegerPartition()
+    {
+        testParquetPredicateOnDecimalOverIntegerPartition("integer", "decimal(12,1)");
+        testParquetPredicateOnDecimalOverIntegerPartition("bigint", "decimal(12,1)");
+        testParquetPredicateOnDecimalOverIntegerPartition("integer", "decimal(20,1)");
+        testParquetPredicateOnDecimalOverIntegerPartition("bigint", "decimal(20,1)");
+    }
+
+    private void testParquetPredicateOnDecimalOverIntegerPartition(String partitionType, String tableType)
+    {
+        String tableName = "test_decimal_over_integer_partition_" + randomNameSuffix();
+        assertUpdate(format("CREATE TABLE %s (c %s, p integer) WITH (format = 'PARQUET', partitioned_by = ARRAY['p'])", tableName, partitionType));
+        try {
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 1), (2, 1), (3, 1)", 3);
+
+            // A partition keeps the type its column was written with when the type of the column changes in the table
+            String schema = getSession().getSchema().orElseThrow();
+            HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                    .createMetastore(Optional.of(getSession().getIdentity().toConnectorIdentity(catalog)));
+            Table table = metastore.getTable(schema, tableName).orElseThrow();
+            metastore.replaceTable(
+                    schema,
+                    tableName,
+                    Table.builder(table)
+                            .setDataColumns(ImmutableList.of(new Column("c", HiveType.valueOf(tableType), Optional.empty(), ImmutableMap.of())))
+                            .build(),
+                    NO_PRIVILEGES,
+                    ImmutableMap.of());
+
+            assertThat(getColumnType(tableName, "c")).isEqualTo(tableType);
+            assertQuery("SELECT c FROM " + tableName, "VALUES 1.0, 2.0, 3.0");
+            assertQuery("SELECT c FROM " + tableName + " WHERE c = DECIMAL '1.0'", "VALUES 1.0");
+            assertQuery("SELECT c FROM " + tableName + " WHERE c > DECIMAL '2.5'", "VALUES 3.0");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS " + tableName);
+        }
     }
 
     private QueryInfo getQueryInfo(QueryRunner queryRunner, MaterializedResultWithPlan queryResult)
@@ -6078,8 +6009,8 @@ public abstract class BaseHiveConnectorTest
                 assertUpdate("INSERT INTO " + tableName + " values (1, row(1, row(3, 'abc')))", 1);
                 assertUpdate("ALTER TABLE " + tableName + " DROP COLUMN a");
                 assertUpdate("ALTER TABLE " + tableName + " ADD COLUMN a row(c row(y varchar, x bigint), b bigint)");
-                // TODO: replace the following assertion with assertQuery once h2QueryRunner starts supporting row types
-                assertQuerySucceeds("SELECT a.c.y, a.c FROM " + tableName);
+                assertThat(query("SELECT a.c.y, a.c FROM " + tableName))
+                        .matches("VALUES (VARCHAR 'abc', CAST(ROW('abc', BIGINT '3') AS ROW(y varchar, x bigint)))");
             }
             finally {
                 assertUpdate("DROP TABLE IF EXISTS " + tableName);
@@ -6245,6 +6176,25 @@ public abstract class BaseHiveConnectorTest
 
         assertUpdate(sessionUsingColumnIndex, "DROP TABLE " + missingNestedFieldsTableName);
         assertUpdate(sessionUsingColumnIndex, "DROP TABLE " + missingNestedArrayTableName);
+    }
+
+    @Test
+    public void testParquetCollectionsWithMissingElementFields()
+    {
+        String sourceTable = "test_parquet_element_fields_" + randomNameSuffix();
+        String tableName = "test_parquet_missing_element_fields_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + sourceTable + " (id integer, an_array array(row(x integer)), a_map map(varchar, row(x integer))) WITH (format = 'PARQUET')");
+        assertUpdate("INSERT INTO " + sourceTable + " VALUES (1, array[row(1), row(2)], map(array['a', 'b'], array[row(1), row(2)])), (2, array[], map()), (3, NULL, NULL)", 3);
+        assertUpdate("CREATE TABLE " + tableName + " (id integer, an_array array(row(y integer)), a_map map(varchar, row(y integer))) " +
+                "WITH (format = 'PARQUET', external_location = '" + getTableLocation(sourceTable) + "')");
+
+        assertThat(query("SELECT id, an_array FROM " + tableName))
+                .matches("SELECT id, CAST(NULL AS array(row(y integer))) FROM (VALUES 1, 2, 3) t(id)");
+        assertThat(query("SELECT id, a_map FROM " + tableName))
+                .matches("VALUES (1, CAST(map(array['a', 'b'], array[NULL, NULL]) AS map(varchar, row(y integer)))), (2, map()), (3, NULL)");
+
+        assertUpdate("DROP TABLE " + tableName);
+        assertUpdate("DROP TABLE " + sourceTable);
     }
 
     @Test
@@ -7300,35 +7250,11 @@ public abstract class BaseHiveConnectorTest
         createPartitionedTableForAnalyzeTest(tableName);
 
         // No column stats before ANALYZE
-        assertQuery("SHOW STATS FOR " + tableName,
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 24.0, 3.0, 0.25, null, null, null),
-                    ('p_bigint', null, 2.0, 0.25, null, '7', '8'),
-                    (null, null, null, null, 16.0, null, null)
-                """);
+        assertUnanalyzedPartitionedTableStats(tableName);
 
         // No column stats after running an empty analyze
         assertUpdate(format("ANALYZE %s WITH (partitions = ARRAY[])", tableName), 0);
-        assertQuery("SHOW STATS FOR " + tableName,
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 24.0, 3.0, 0.25, null, null, null),
-                    ('p_bigint', null, 2.0, 0.25, null, '7', '8'),
-                    (null, null, null, null, 16.0, null, null)
-                """);
+        assertUnanalyzedPartitionedTableStats(tableName);
 
         // Run analyze on 3 partitions including a null partition and a duplicate partition
         assertUpdate(format("ANALYZE %s WITH (partitions = ARRAY[ARRAY['p1', '7'], ARRAY['p2', '7'], ARRAY['p2', '7'], ARRAY[NULL, NULL]])", tableName), 12);
@@ -7388,115 +7314,12 @@ public abstract class BaseHiveConnectorTest
                     ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
                     (null, null, null, null, 4.0, null, null)
                 """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
+        assertEmptyPartitionStats(tableName);
 
         // Run analyze on the whole table
         assertUpdate("ANALYZE\n" + tableName, 16);
 
-        // All partitions except empty partitions have column stats
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, 2.0, 0.5, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '0', '1'),
-                    ('c_double', null, 2.0, 0.5, null, '1.2', '2.2'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-08-08 00:00:00.000', '2012-08-08 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', 4.0, null, 0.5, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p2' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, 2.0, 0.5, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '1', '2'),
-                    ('c_double', null, 2.0, 0.5, null, '2.3', '3.3'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-09-09 00:00:00.000', '2012-09-09 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', 4.0, null, 0.5, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, 1.0, 0.0, null, null, null),
-                    ('c_bigint', null, 4.0, 0.0, null, '4', '7'),
-                    ('c_double', null, 4.0, 0.0, null, '4.7', '7.7'),
-                    ('c_timestamp', null, 4.0, 0.0, null, '1977-07-07 07:04:00.000', '1977-07-07 07:07:00.000'),
-                    ('c_varchar', 16.0, 4.0, 0.0, null, null, null),
-                    ('c_varbinary', 8.0, null, 0.0, null, null, null),
-                    ('p_varchar', 0.0, 0.0, 1.0, null, null, null),
-                    ('p_bigint', 0.0, 0.0, 1.0, null, null, null),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p3' AND p_bigint = 8)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, 2.0, 0.5, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '2', '3'),
-                    ('c_double', null, 2.0, 0.5, null, '3.4', '4.4'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-10-10 00:00:00.000', '2012-10-10 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', 4.0, null, 0.5, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
+        assertAnalyzedPartitionedTableStats(tableName);
 
         // Drop the partitioned test table
         assertUpdate("DROP TABLE " + tableName);
@@ -7509,20 +7332,7 @@ public abstract class BaseHiveConnectorTest
         createPartitionedTableForAnalyzeTest(tableName);
 
         // No column stats before ANALYZE
-        assertQuery(
-                "SHOW STATS FOR\n" + tableName,
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 24.0, 3.0, 0.25, null, null, null),
-                    ('p_bigint', null, 2.0, 0.25, null, '7', '8'),
-                    (null, null, null, null, 16.0, null, null)
-                """);
+        assertUnanalyzedPartitionedTableStats(tableName);
 
         // Run analyze on 3 partitions including a null partition and a duplicate partition,
         // restricting to just 2 columns (one duplicate)
@@ -7589,82 +7399,14 @@ public abstract class BaseHiveConnectorTest
                     ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
                     (null, null, null, null, 4.0, null, null)
                 """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
+        assertEmptyPartitionStats(tableName);
 
         // Run analyze again, this time on 2 new columns (for all partitions); the previously computed stats
         // should be preserved
         assertUpdate(
                 format("ANALYZE %s WITH (columns = ARRAY['c_bigint', 'c_double'])", tableName), 16);
 
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '0', '1'),
-                    ('c_double', null, 2.0, 0.5, null, '1.2', '2.2'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-08-08 00:00:00.000', '2012-08-08 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p2' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '1', '2'),
-                    ('c_double', null, 2.0, 0.5, null, '2.3', '3.3'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-09-09 00:00:00.000', '2012-09-09 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, 4.0, 0.0, null, '4', '7'),
-                    ('c_double', null, 4.0, 0.0, null, '4.7', '7.7'),
-                    ('c_timestamp', null, 4.0, 0.0, null, '1977-07-07 07:04:00.000', '1977-07-07 07:07:00.000'),
-                    ('c_varchar', 16.0, 4.0, 0.0, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 0.0, 0.0, 1.0, null, null, null),
-                    ('p_bigint', 0.0, 0.0, 1.0, null, null, null),
-                    (null, null, null, null, 4.0, null, null)
-                """);
+        assertColumnSubsetPartitionStats(tableName);
         assertQuery(
                 format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p3' AND p_bigint = 8)", tableName),
                 """
@@ -7679,80 +7421,12 @@ public abstract class BaseHiveConnectorTest
                     ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
                     (null, null, null, null, 4.0, null, null)
                 """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
+        assertEmptyPartitionStats(tableName);
 
         assertUpdate(
                 format("ANALYZE %s WITH (columns = ARRAY['c_timestamp'])", tableName), 16);
 
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '0', '1'),
-                    ('c_double', null, 2.0, 0.5, null, '1.2', '2.2'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-08-08 00:00:00.000', '2012-08-08 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p2' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '1', '2'),
-                    ('c_double', null, 2.0, 0.5, null, '2.3', '3.3'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-09-09 00:00:00.000', '2012-09-09 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, 4.0, 0.0, null, '4', '7'),
-                    ('c_double', null, 4.0, 0.0, null, '4.7', '7.7'),
-                    ('c_timestamp', null, 4.0, 0.0, null, '1977-07-07 07:04:00.000', '1977-07-07 07:07:00.000'),
-                    ('c_varchar', 16.0, 4.0, 0.0, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', 0.0, 0.0, 1.0, null, null, null),
-                    ('p_bigint', 0.0, 0.0, 1.0, null, null, null),
-                    (null, null, null, null, 4.0, null, null)
-                """);
+        assertColumnSubsetPartitionStats(tableName);
         assertQuery(
                 format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p3' AND p_bigint = 8)", tableName),
                 """
@@ -7767,34 +7441,7 @@ public abstract class BaseHiveConnectorTest
                     ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
                     (null, null, null, null, 4.0, null, null)
                 """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(
-                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
+        assertEmptyPartitionStats(tableName);
 
         assertUpdate("DROP TABLE " + tableName);
     }
@@ -8017,6 +7664,92 @@ public abstract class BaseHiveConnectorTest
         // Run analyze on the entire table
         assertUpdate("ANALYZE " + tableName, 16);
 
+        assertAnalyzedPartitionedTableStats(tableName);
+
+        // Drop stats for 2 partitions
+        assertUpdate(format("CALL system.drop_stats('%s', '%s', ARRAY[ARRAY['p2', '7'], ARRAY['p3', '8']])", TPCH_SCHEMA, tableName));
+
+        // Note: Even after deleting stats from metastore, stats for partitioned columns will be present since
+        // we try to estimate them based on available partition information. This will help engine use ndv, min and max
+        // in certain optimizer rules.
+
+        // Only stats for the specified partitions should be removed
+        // no change
+        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
+                """
+                SELECT * FROM VALUES
+                    ('c_boolean', null, 2.0, 0.5, null, null, null),
+                    ('c_bigint', null, 2.0, 0.5, null, '0', '1'),
+                    ('c_double', null, 2.0, 0.5, null, '1.2', '2.2'),
+                    ('c_timestamp', null, 2.0, 0.5, null, '2012-08-08 00:00:00.000', '2012-08-08 01:00:00.000'),
+                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
+                    ('c_varbinary', 4.0, null, 0.5, null, null, null),
+                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
+                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
+                    (null, null, null, null, 4.0, null, null)
+                """);
+        // [p2, 7] had stats dropped
+        assertPartitionWithoutStats(tableName, "p2", 7);
+        // no change
+        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
+                """
+                SELECT * FROM VALUES
+                    ('c_boolean', null, 1.0, 0.0, null, null, null),
+                    ('c_bigint', null, 4.0, 0.0, null, '4', '7'),
+                    ('c_double', null, 4.0, 0.0, null, '4.7', '7.7'),
+                    ('c_timestamp', null, 4.0, 0.0, null, '1977-07-07 07:04:00.000', '1977-07-07 07:07:00.000'),
+                    ('c_varchar', 16.0, 4.0, 0.0, null, null, null),
+                    ('c_varbinary', 8.0, null, 0.0, null, null, null),
+                    ('p_varchar', 0.0, 0.0, 1.0, null, null, null),
+                    ('p_bigint', 0.0, 0.0, 1.0, null, null, null),
+                    (null, null, null, null, 4.0, null, null)
+                """);
+        // [p3, 8] had stats dropped
+        assertPartitionWithoutStats(tableName, "p3", 8);
+        assertEmptyPartitionStats(tableName);
+
+        // Drop stats for the entire table
+        assertUpdate(format("CALL system.drop_stats('%s', '%s')", TPCH_SCHEMA, tableName));
+
+        assertPartitionWithoutStats(tableName, "p1", 7);
+        assertPartitionWithoutStats(tableName, "p2", 7);
+        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
+                """
+                SELECT * FROM VALUES
+                    ('c_boolean', null, null, null, null, null, null),
+                    ('c_bigint', null, null, null, null, null, null),
+                    ('c_double', null, null, null, null, null, null),
+                    ('c_timestamp', null, null, null, null, null, null),
+                    ('c_varchar', null, null, null, null, null, null),
+                    ('c_varbinary', null, null, null, null, null, null),
+                    ('p_varchar', null, 0.0, 1.0, null, null, null),
+                    ('p_bigint', null, 0.0, 1.0, null, null, null),
+                    (null, null, null, null, null, null, null)
+                """);
+        assertPartitionWithoutStats(tableName, "p3", 8);
+        assertEmptyPartitionStats(tableName);
+
+        // All table stats are gone
+        assertQuery(
+                "SHOW STATS FOR " + tableName,
+                """
+                SELECT * FROM VALUES
+                    ('c_boolean', null, null, null, null, null, null),
+                    ('c_bigint', null, null, null, null, null, null),
+                    ('c_double', null, null, null, null, null, null),
+                    ('c_timestamp', null, null, null, null, null, null),
+                    ('c_varchar', null, null, null, null, null, null),
+                    ('c_varbinary', null, null, null, null, null, null),
+                    ('p_varchar', null, 5.0, 0.16666666666666666, null, null, null),
+                    ('p_bigint', null, 3.0, 0.16666666666666666, null, '7', '9'),
+                    (null, null, null, null, null, null, null)
+                """);
+
+        assertUpdate("DROP TABLE\n" + tableName);
+    }
+
+    private void assertAnalyzedPartitionedTableStats(String tableName)
+    {
         // All partitions except empty partitions have column stats
         assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
                 """
@@ -8070,207 +7803,11 @@ public abstract class BaseHiveConnectorTest
                     ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
                     (null, null, null, null, 4.0, null, null)
                 """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
+        assertEmptyPartitionStats(tableName);
+    }
 
-        // Drop stats for 2 partitions
-        assertUpdate(format("CALL system.drop_stats('%s', '%s', ARRAY[ARRAY['p2', '7'], ARRAY['p3', '8']])", TPCH_SCHEMA, tableName));
-
-        // Note: Even after deleting stats from metastore, stats for partitioned columns will be present since
-        // we try to estimate them based on available partition information. This will help engine use ndv, min and max
-        // in certain optimizer rules.
-
-        // Only stats for the specified partitions should be removed
-        // no change
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, 2.0, 0.5, null, null, null),
-                    ('c_bigint', null, 2.0, 0.5, null, '0', '1'),
-                    ('c_double', null, 2.0, 0.5, null, '1.2', '2.2'),
-                    ('c_timestamp', null, 2.0, 0.5, null, '2012-08-08 00:00:00.000', '2012-08-08 01:00:00.000'),
-                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
-                    ('c_varbinary', 4.0, null, 0.5, null, null, null),
-                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        // [p2, 7] had stats dropped
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p2' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, null, null, null)
-                """);
-        // no change
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, 1.0, 0.0, null, null, null),
-                    ('c_bigint', null, 4.0, 0.0, null, '4', '7'),
-                    ('c_double', null, 4.0, 0.0, null, '4.7', '7.7'),
-                    ('c_timestamp', null, 4.0, 0.0, null, '1977-07-07 07:04:00.000', '1977-07-07 07:07:00.000'),
-                    ('c_varchar', 16.0, 4.0, 0.0, null, null, null),
-                    ('c_varbinary', 8.0, null, 0.0, null, null, null),
-                    ('p_varchar', 0.0, 0.0, 1.0, null, null, null),
-                    ('p_bigint', 0.0, 0.0, 1.0, null, null, null),
-                    (null, null, null, null, 4.0, null, null)
-                """);
-        // [p3, 8] had stats dropped
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p3' AND p_bigint = 8)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, 9, 9),
-                    (null, null, null, null, null, null, null)
-                """);
-
-        // Drop stats for the entire table
-        assertUpdate(format("CALL system.drop_stats('%s', '%s')", TPCH_SCHEMA, tableName));
-
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p2' AND p_bigint = 7)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 0.0, 1.0, null, null, null),
-                    ('p_bigint', null, 0.0, 1.0, null, null, null),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p3' AND p_bigint = 8)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '8', '8'),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e1' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '9', '9'),
-                    (null, null, null, null, null, null, null)
-                """);
-        assertQuery(format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'e2' AND p_bigint = 9)", tableName),
-                """
-                SELECT * FROM VALUES
-                    ('c_boolean', null, null, null, null, null, null),
-                    ('c_bigint', null, null, null, null, null, null),
-                    ('c_double', null, null, null, null, null, null),
-                    ('c_timestamp', null, null, null, null, null, null),
-                    ('c_varchar', null, null, null, null, null, null),
-                    ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 1.0, 0.0, null, null, null),
-                    ('p_bigint', null, 1.0, 0.0, null, '9', '9'),
-                    (null, null, null, null, null, null, null)
-                """);
-
-        // All table stats are gone
+    private void assertUnanalyzedPartitionedTableStats(String tableName)
+    {
         assertQuery(
                 "SHOW STATS FOR " + tableName,
                 """
@@ -8281,12 +7818,84 @@ public abstract class BaseHiveConnectorTest
                     ('c_timestamp', null, null, null, null, null, null),
                     ('c_varchar', null, null, null, null, null, null),
                     ('c_varbinary', null, null, null, null, null, null),
-                    ('p_varchar', null, 5.0, 0.16666666666666666, null, null, null),
-                    ('p_bigint', null, 3.0, 0.16666666666666666, null, '7', '9'),
-                    (null, null, null, null, null, null, null)
+                    ('p_varchar', 24.0, 3.0, 0.25, null, null, null),
+                    ('p_bigint', null, 2.0, 0.25, null, '7', '8'),
+                    (null, null, null, null, 16.0, null, null)
                 """);
+    }
 
-        assertUpdate("DROP TABLE\n" + tableName);
+    private void assertColumnSubsetPartitionStats(String tableName)
+    {
+        assertQuery(
+                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p1' AND p_bigint = 7)", tableName),
+                """
+                SELECT * FROM VALUES
+                    ('c_boolean', null, null, null, null, null, null),
+                    ('c_bigint', null, 2.0, 0.5, null, '0', '1'),
+                    ('c_double', null, 2.0, 0.5, null, '1.2', '2.2'),
+                    ('c_timestamp', null, 2.0, 0.5, null, '2012-08-08 00:00:00.000', '2012-08-08 01:00:00.000'),
+                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
+                    ('c_varbinary', null, null, null, null, null, null),
+                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
+                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
+                    (null, null, null, null, 4.0, null, null)
+                """);
+        assertQuery(
+                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = 'p2' AND p_bigint = 7)", tableName),
+                """
+                SELECT * FROM VALUES
+                    ('c_boolean', null, null, null, null, null, null),
+                    ('c_bigint', null, 2.0, 0.5, null, '1', '2'),
+                    ('c_double', null, 2.0, 0.5, null, '2.3', '3.3'),
+                    ('c_timestamp', null, 2.0, 0.5, null, '2012-09-09 00:00:00.000', '2012-09-09 01:00:00.000'),
+                    ('c_varchar', 8.0, 2.0, 0.5, null, null, null),
+                    ('c_varbinary', null, null, null, null, null, null),
+                    ('p_varchar', 8.0, 1.0, 0.0, null, null, null),
+                    ('p_bigint', null, 1.0, 0.0, null, '7', '7'),
+                    (null, null, null, null, 4.0, null, null)
+                """);
+        assertQuery(
+                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar IS NULL AND p_bigint IS NULL)", tableName),
+                """
+                SELECT * FROM VALUES
+                    ('c_boolean', null, null, null, null, null, null),
+                    ('c_bigint', null, 4.0, 0.0, null, '4', '7'),
+                    ('c_double', null, 4.0, 0.0, null, '4.7', '7.7'),
+                    ('c_timestamp', null, 4.0, 0.0, null, '1977-07-07 07:04:00.000', '1977-07-07 07:07:00.000'),
+                    ('c_varchar', 16.0, 4.0, 0.0, null, null, null),
+                    ('c_varbinary', null, null, null, null, null, null),
+                    ('p_varchar', 0.0, 0.0, 1.0, null, null, null),
+                    ('p_bigint', 0.0, 0.0, 1.0, null, null, null),
+                    (null, null, null, null, 4.0, null, null)
+                """);
+    }
+
+    private void assertEmptyPartitionStats(String tableName)
+    {
+        for (String partition : ImmutableList.of("e1", "e2")) {
+            assertPartitionWithoutStats(tableName, partition, 9);
+        }
+    }
+
+    private void assertPartitionWithoutStats(String tableName, String partitionVarchar, long partitionBigint)
+    {
+        assertQuery(
+                format("SHOW STATS FOR (SELECT * FROM %s WHERE p_varchar = '%s' AND p_bigint = %d)", tableName, partitionVarchar, partitionBigint),
+                format(
+                        """
+                        SELECT * FROM VALUES
+                            ('c_boolean', null, null, null, null, null, null),
+                            ('c_bigint', null, null, null, null, null, null),
+                            ('c_double', null, null, null, null, null, null),
+                            ('c_timestamp', null, null, null, null, null, null),
+                            ('c_varchar', null, null, null, null, null, null),
+                            ('c_varbinary', null, null, null, null, null, null),
+                            ('p_varchar', null, 1.0, 0.0, null, null, null),
+                            ('p_bigint', null, 1.0, 0.0, null, '%d', '%d'),
+                            (null, null, null, null, null, null, null)
+                        """,
+                        partitionBigint,
+                        partitionBigint));
     }
 
     @Test
@@ -8483,23 +8092,7 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_create_avro_table_with_schema_url" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
-        String schema =
-                """
-                {
-                    "namespace": "io.trino.test",
-                    "name": "camelCase",
-                    "type": "record",
-                    "fields": [
-                       { "name":"stringCol", "type":"string" },
-                       { "name":"a", "type":"int" }
-                    ]
-                }\
-                """;
-        Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        Location schemaFile = writeCamelCaseAvroSchema(fileSystem, tempDir);
 
         String createTableSql = getAvroCreateTableSql(tableName, schemaFile);
         String expectedShowCreateTable = getAvroCreateTableSql(tableName, schemaFile);
@@ -8523,23 +8116,7 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_create_avro_table_with_camelcase_schema_url_" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
-        String schema =
-                """
-                {
-                    "namespace": "io.trino.test",
-                    "name": "camelCase",
-                    "type": "record",
-                    "fields": [
-                       { "name":"stringCol", "type":"string" },
-                       { "name":"a", "type":"int" }
-                    ]
-                }\
-                """;
-        Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        Location schemaFile = writeCamelCaseAvroSchema(fileSystem, tempDir);
 
         String createTableSql = format(
                 """
@@ -8568,6 +8145,26 @@ public abstract class BaseHiveConnectorTest
         }
     }
 
+    private static Location writeCamelCaseAvroSchema(TrinoFileSystem fileSystem, Location tempDir)
+            throws IOException
+    {
+        String schema =
+                """
+                {
+                    "namespace": "io.trino.test",
+                    "name": "camelCase",
+                    "type": "record",
+                    "fields": [
+                       { "name":"stringCol", "type":"string" },
+                       { "name":"a", "type":"int" }
+                    ]
+                }\
+                """;
+        Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
+        writeFile(fileSystem, schemaFile, schema);
+        return schemaFile;
+    }
+
     @Test
     public void testCreateAvroTableWithNestedCamelCaseFieldSchema()
             throws Exception
@@ -8575,7 +8172,6 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_create_avro_table_with_nested_camelcase_schema_url_" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
         String schema =
                 """
                 {
@@ -8599,9 +8195,7 @@ public abstract class BaseHiveConnectorTest
                 }
                 """;
         Location schemaFile = tempDir.appendPath("avro_camelCamelCase_col.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        writeFile(fileSystem, schemaFile, schema);
 
         String createTableSql = format(
                 """
@@ -8642,7 +8236,6 @@ public abstract class BaseHiveConnectorTest
         String tableName = "test_alter_avro_table_with_schema_url" + randomNameSuffix();
         TrinoFileSystem fileSystem = getTrinoFileSystem();
         Location tempDir = Location.of("local:///temp_" + UUID.randomUUID());
-        fileSystem.createDirectory(tempDir);
         String schema =
                 """
                 {
@@ -8655,9 +8248,7 @@ public abstract class BaseHiveConnectorTest
                 }\
                 """;
         Location schemaFile = tempDir.appendPath("avro_single_column.avsc");
-        try (OutputStream out = fileSystem.newOutputFile(schemaFile).create()) {
-            out.write(schema.getBytes(UTF_8));
-        }
+        writeFile(fileSystem, schemaFile, schema);
 
         assertUpdate(getAvroCreateTableSql(tableName, schemaFile));
 
@@ -8813,47 +8404,29 @@ public abstract class BaseHiveConnectorTest
     public void testCreateTableWithCompressionCodec()
     {
         for (HiveCompressionCodec compressionCodec : HiveCompressionCodec.values()) {
-            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithCompressionCodec(session, hiveStorageFormat, compressionCodec));
+            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithCompressionCodec(session, hiveStorageFormat, compressionCodec, false));
         }
-    }
-
-    private void testCreateTableWithCompressionCodec(Session baseSession, HiveStorageFormat storageFormat, HiveCompressionCodec compressionCodec)
-    {
-        Session session = Session.builder(baseSession)
-                .setCatalogSessionProperty(baseSession.getCatalog().orElseThrow(), "compression_codec", compressionCodec.name())
-                .build();
-        String tableName = "test_table_with_compression_" + compressionCodec + randomNameSuffix();
-        String createTableSql = format("CREATE TABLE %s WITH (format = '%s') AS TABLE tpch.tiny.nation", tableName, storageFormat);
-        // TODO (https://github.com/trinodb/trino/issues/9142) Support LZ4 compression with native Parquet writer
-        boolean unsupported = (storageFormat == HiveStorageFormat.PARQUET || storageFormat == HiveStorageFormat.AVRO) && compressionCodec == HiveCompressionCodec.LZ4;
-        if (unsupported) {
-            assertQueryFails(session, createTableSql, "Compression codec " + compressionCodec + " not supported for " + storageFormat.humanName());
-            return;
-        }
-        assertUpdate(session, createTableSql, 25);
-        assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation");
-        assertQuery("SELECT count(*) FROM " + tableName, "VALUES 25");
-        assertUpdate("DROP TABLE " + tableName);
     }
 
     /**
-     * Like {@link #testCreateTableWithCompressionCodec}, but for table with empty buckets. Empty buckets have separate write code path.
+     * Like {@link #testCreateTableWithCompressionCodec()}, but for bucketed writes with each codec.
      */
     @Test
     public void testCreateTableWithEmptyBucketsAndCompressionCodec()
     {
         for (HiveCompressionCodec compressionCodec : HiveCompressionCodec.values()) {
-            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithEmptyBucketsAndCompressionCodec(session, hiveStorageFormat, compressionCodec));
+            testWithAllStorageFormats((session, hiveStorageFormat) -> testCreateTableWithCompressionCodec(session, hiveStorageFormat, compressionCodec, true));
         }
     }
 
-    private void testCreateTableWithEmptyBucketsAndCompressionCodec(Session baseSession, HiveStorageFormat storageFormat, HiveCompressionCodec compressionCodec)
+    private void testCreateTableWithCompressionCodec(Session baseSession, HiveStorageFormat storageFormat, HiveCompressionCodec compressionCodec, boolean bucketed)
     {
         Session session = Session.builder(baseSession)
                 .setCatalogSessionProperty(baseSession.getCatalog().orElseThrow(), "compression_codec", compressionCodec.name())
                 .build();
-        String tableName = "test_table_bucket_with_compression_" + compressionCodec + randomNameSuffix();
-        String createTableSql = format("CREATE TABLE %s WITH (format = '%s', bucketed_by = ARRAY['regionkey'], bucket_count = 7) AS TABLE tpch.tiny.nation", tableName, storageFormat);
+        String tableName = (bucketed ? "test_table_bucket_with_compression_" : "test_table_with_compression_") + compressionCodec + randomNameSuffix();
+        String bucketProperties = bucketed ? ", bucketed_by = ARRAY['regionkey'], bucket_count = 7" : "";
+        String createTableSql = format("CREATE TABLE %s WITH (format = '%s'%s) AS TABLE tpch.tiny.nation", tableName, storageFormat, bucketProperties);
         // TODO (https://github.com/trinodb/trino/issues/9142) Support LZ4 compression with native Parquet writer
         boolean unsupported = (storageFormat == HiveStorageFormat.PARQUET || storageFormat == HiveStorageFormat.AVRO) && compressionCodec == HiveCompressionCodec.LZ4;
         if (unsupported) {
@@ -9827,7 +9400,7 @@ public abstract class BaseHiveConnectorTest
     public void testExtraPropertiesWithCtas()
     {
         String tableName = "create_table_ctas_with_multiple_extra_properties_" + randomNameSuffix();
-        assertUpdate("CREATE TABLE %s (c1 integer) WITH (extra_properties = MAP(ARRAY['extra.property.one', 'extra.property.two'], ARRAY['one', 'two']))".formatted(tableName));
+        assertUpdate("CREATE TABLE %s WITH (extra_properties = MAP(ARRAY['extra.property.one', 'extra.property.two'], ARRAY['one', 'two'])) AS SELECT 1 AS c1".formatted(tableName), 1);
 
         assertQuery(
                 "SELECT \"extra.property.one\", \"extra.property.two\" FROM \"%s$properties\"".formatted(tableName),
@@ -9867,8 +9440,8 @@ public abstract class BaseHiveConnectorTest
                 "CREATE TABLE create_table_with_duplicate_extra_properties (c1 integer) WITH (extra_properties = MAP(ARRAY['extra.property', 'extra.property'], ARRAY['true', 'false']))",
                 "line 1:78: Invalid value for catalog 'hive' table property 'extra_properties': Cannot convert.*");
         assertQueryFails(
-                "CREATE TABLE create_table_select_as_with_duplicate_extra_properties (c1 integer) WITH (extra_properties = MAP(ARRAY['extra.property', 'extra.property'], ARRAY['true', 'false']))",
-                "line 1:88: Invalid value for catalog 'hive' table property 'extra_properties': Cannot convert.*");
+                "CREATE TABLE create_table_select_as_with_duplicate_extra_properties WITH (extra_properties = MAP(ARRAY['extra.property', 'extra.property'], ARRAY['true', 'false'])) AS SELECT 1 AS c1",
+                "line 1:75: Invalid value for catalog 'hive' table property 'extra_properties': Cannot convert.*");
     }
 
     @Test

@@ -6,6 +6,23 @@ communication issues or improve network utilization.
 
 Additionally, you can configure the exchange [HTTP client usage](/admin/properties-http-client).
 
+## `exchange.adaptive-compression-enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+- **Session property:** `exchange_adaptive_compression_enabled`
+
+Spend less CPU compressing exchange data that does not compress, with
+[](prop-exchange-compression-codec) set to `LZ4` or `ZSTD`. Pages are
+compressed in parts of 256 KiB. After a part fails to compress, the part at the
+same position of a growing number of following pages is sent uncompressed
+without trying, up to 60 pages. Data that always compresses is compressed as
+without this property, but data that changes from incompressible to
+compressible can be sent uncompressed for up to 60 pages after the change. The
+`exchangeSerializerSkippedBlocks` operator metric counts the parts sent without
+trying. The property only changes the writer, so nodes with different settings
+can exchange data.
+
 ## `exchange.client-threads`
 
 - **Type:** {ref}`prop-type-integer`
@@ -43,19 +60,35 @@ network utilization.
 
 The compression codec to use for [](file-compression) when exchanging data
 between nodes and the exchange storage with [](/admin/fault-tolerant-execution)
-mode.
+mode. When [](prop-exchange-packed-block-encodings-enabled) is `true`, `NONE`
+and `LZ4` compress compressible blocks individually with LZ4, and `LZ4` also
+compresses the parts of the page that the packed block encodings do not
+handle, such as columns with default encodings.
 
 ## `exchange.data-integrity-verification`
 
 - **Type:** {ref}`prop-type-string`
 - **Allowed values:** `NONE`, `ABORT`, `RETRY`
-- **Default value:** `ABORT`
+- **Default value:** `ABORT` (`NONE` when [internal TLS](internal-tls) is enabled)
 
 Configure the resulting behavior of data integrity issues. By default,
 `ABORT` causes queries to be aborted when data integrity issues are
 detected as part of the built-in verification. Setting the property to
 `NONE` disables the verification. `RETRY` causes the data exchange to be
-repeated when integrity issues are detected.
+repeated when integrity issues are detected. When [internal TLS](internal-tls)
+(`internal-communication.https.required`) is enabled, this property defaults to
+`NONE` because TLS already provides transport-level integrity verification; set
+it explicitly to `ABORT` or `RETRY` to keep application-level checksums enabled.
+Same-node pipelined exchanges that bypass HTTP also bypass this checksum
+verification.
+
+## `exchange.local-bypass-enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+
+Bypass HTTP transport for pipelined exchanges between tasks running on the
+same node, pulling serialized pages directly from the local output buffer.
 
 ## `exchange.max-buffer-size`
 
@@ -81,6 +114,26 @@ Increasing the value may improve network throughput, if there is high
 latency. Decreasing the value may improve query performance for large
 clusters as it reduces skew, due to the exchange client buffer holding
 responses for more tasks, rather than hold more data from fewer tasks.
+
+(prop-exchange-packed-block-encodings-enabled)=
+## `exchange.packed-block-encodings.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `false`
+- **Session property:** `exchange_packed_block_encodings_enabled`
+
+Serialize exchange data with packed block encodings, which bit-pack integers,
+lengths, and dictionary ids. With [](prop-exchange-compression-codec) set to
+`NONE` or `LZ4`, compressible text and numbers that do not pack, such as
+`DOUBLE` values, are compressed with LZ4 block by block. With `LZ4`, the parts of
+the page the packed block encodings do not handle, such as small blocks and
+types without a packed encoding, are also compressed with LZ4. With `ZSTD`,
+per-block LZ4 is disabled and the page is compressed with ZSTD instead. Nodes
+with different `exchange.packed-block-encodings.enabled` settings can exchange
+data as long as they use the same compression codec, because every node reads
+both the packed and the default encodings. When upgrading from a release without
+packed block encodings, enable the property only after every node runs a release
+that reads them.
 
 ## `sink.max-buffer-size`
 

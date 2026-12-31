@@ -26,6 +26,7 @@ import io.trino.metadata.SqlScalarFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.TestingSourcePage;
 import io.trino.operator.WorkProcessor;
+import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProcessorMetrics;
 import io.trino.operator.project.SelectedPositions;
@@ -43,6 +44,7 @@ import io.trino.spi.block.LongArrayBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ShortArrayBlock;
 import io.trino.spi.block.ValueBlock;
+import io.trino.spi.block.VariableWidthBlock;
 import io.trino.spi.block.VariableWidthBlockBuilder;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.DynamicFilter;
@@ -66,7 +68,10 @@ import io.trino.spi.type.Type;
 import io.trino.sql.gen.columnar.ColumnarFilter;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.gen.columnar.FilterEvaluator;
+import io.trino.sql.gen.columnar.PageBoundsFilterEvaluator;
 import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Coalesce;
 import io.trino.sql.ir.ComparisonOperator;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
@@ -83,12 +88,15 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Random;
+import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.IntFunction;
 import java.util.function.IntPredicate;
@@ -102,6 +110,7 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.block.BlockAssertions.assertBlockEquals;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.operator.project.SelectedPositions.positionsList;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
@@ -111,12 +120,16 @@ import static io.trino.spi.block.Bitmap.wordsForBits;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BOXED_NULLABLE;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
+import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
@@ -127,10 +140,15 @@ import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
 import static io.trino.sql.ir.ComparisonOperator.IDENTICAL;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
 import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.NOT_EQUAL;
 import static io.trino.sql.ir.IrExpressions.call;
 import static io.trino.sql.ir.IrExpressions.constantNull;
+import static io.trino.sql.ir.IrExpressions.mayFail;
+import static io.trino.sql.ir.IrUtils.and;
 import static io.trino.sql.ir.TestingIr.between;
 import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
+import static io.trino.sql.planner.iterative.rule.PushDownNegationsExpressionRewriter.pushDownNegations;
 import static io.trino.testing.DataProviders.cartesianProduct;
 import static io.trino.testing.DataProviders.toDataProvider;
 import static io.trino.testing.DataProviders.trueFalse;
@@ -157,6 +175,7 @@ public class TestColumnarFilters
     private static final int REAL_CHANNEL = 7;
     private static final int BOOLEAN_CHANNEL = 8;
     private static final int UNKNOWN_CHANNEL = 9;
+    private static final int DATE_CHANNEL = 10;
 
     private static final String COL_ROW_NUM = "$col_" + ROW_NUM_CHANNEL;
     private static final String COL_DOUBLE = "$col_" + DOUBLE_CHANNEL;
@@ -168,6 +187,7 @@ public class TestColumnarFilters
     private static final String COL_REAL = "$col_" + REAL_CHANNEL;
     private static final String COL_BOOLEAN = "$col_" + BOOLEAN_CHANNEL;
     private static final String COL_UNKNOWN = "$col_" + UNKNOWN_CHANNEL;
+    private static final String COL_DATE = "$col_" + DATE_CHANNEL;
 
     private static final Type ARRAY_CHANNEL_TYPE = new ArrayType(INTEGER);
     private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.<Symbol, Integer>builder()
@@ -181,6 +201,7 @@ public class TestColumnarFilters
             .put(new Symbol(REAL, COL_REAL), REAL_CHANNEL)
             .put(new Symbol(BOOLEAN, COL_BOOLEAN), BOOLEAN_CHANNEL)
             .put(new Symbol(UNKNOWN, COL_UNKNOWN), UNKNOWN_CHANNEL)
+            .put(new Symbol(DATE, COL_DATE), DATE_CHANNEL)
             .buildOrThrow();
     private static final FullConnectorSession FULL_CONNECTOR_SESSION = new FullConnectorSession(
             TestingSession.testSessionBuilder().build(),
@@ -189,6 +210,7 @@ public class TestColumnarFilters
             .scalar(NullableReturnFunction.class)
             .scalar(ConnectorSessionFunction.class)
             .scalar(InstanceFactoryFunction.class)
+            .scalar(EveryOtherCallFunction.class)
             .scalar(CustomIsDistinctFrom.class)
             .scalar(FailOnSentinelFunction.class)
             .scalar(BlockPositionLessThanFunction.class)
@@ -197,29 +219,6 @@ public class TestColumnarFilters
             .build();
     private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution(FUNCTION_BUNDLE);
     private static final ColumnarFilterCompiler COMPILER = FUNCTION_RESOLUTION.getColumnarFilterCompiler();
-
-    @Test
-    public void testIsDistinctFrom()
-    {
-        List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
-        // col IS DISTINCT FROM constant
-        Expression isDistinctFromFilter = createNotExpression(comparison(
-                ComparisonOperator.IDENTICAL,
-                new Constant(INTEGER, CONSTANT),
-                new Reference(INTEGER, COL_INT_A)));
-        // IS DISTINCT is not supported in columnar evaluation yet
-        assertThatColumnarFilterEvaluationIsNotSupported(isDistinctFromFilter);
-        verifyFilter(inputPages, isDistinctFromFilter);
-
-        // colA IS DISTINCT FROM colB
-        isDistinctFromFilter = createNotExpression(comparison(
-                ComparisonOperator.IDENTICAL,
-                new Reference(INTEGER, COL_INT_B),
-                new Reference(INTEGER, COL_INT_A)));
-        // IS DISTINCT is not supported in columnar evaluation yet
-        assertThatColumnarFilterEvaluationIsNotSupported(isDistinctFromFilter);
-        verifyFilter(inputPages, isDistinctFromFilter);
-    }
 
     @ParameterizedTest
     @MethodSource("inputProviders")
@@ -240,15 +239,14 @@ public class TestColumnarFilters
     public void testNullableReturnFunction(NullsProvider nullsProvider, boolean dictionaryEncoded)
     {
         List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
-        // custom_is_null(col, NULL)
+        // custom_is_even(col) returns true, false or null
         Expression customNullableReturnFilter = call(
-                FUNCTION_RESOLUTION.functionCallBuilder("custom_is_null")
+                FUNCTION_RESOLUTION.functionCallBuilder("custom_is_even")
                         .addArgument(VARCHAR, new Reference(VARCHAR, "symbol"))
                         .build()
                         .function(),
                 new Reference(VARCHAR, COL_STRING));
-        assertThatColumnarFilterEvaluationIsSupported(customNullableReturnFilter);
-        verifyFilter(inputPages, customNullableReturnFilter);
+        verifySupportedFilterAndNegation(inputPages, customNullableReturnFilter);
     }
 
     @ParameterizedTest
@@ -286,19 +284,13 @@ public class TestColumnarFilters
     {
         List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
         // WHERE true
-        Expression trueFilter = new Constant(BOOLEAN, true);
-        assertThatColumnarFilterEvaluationIsSupported(trueFilter);
-        verifyFilter(inputPages, trueFilter);
+        verifySupportedFilterAndNegation(inputPages, new Constant(BOOLEAN, true));
 
         // WHERE false
-        Expression falseFilter = new Constant(BOOLEAN, false);
-        assertThatColumnarFilterEvaluationIsSupported(falseFilter);
-        verifyFilter(inputPages, falseFilter);
+        verifySupportedFilterAndNegation(inputPages, new Constant(BOOLEAN, false));
 
         // WHERE NULL
-        Expression nullFilter = constantNull(BOOLEAN);
-        assertThatColumnarFilterEvaluationIsSupported(nullFilter);
-        verifyFilter(inputPages, nullFilter);
+        verifySupportedFilterAndNegation(inputPages, constantNull(BOOLEAN));
     }
 
     @ParameterizedTest
@@ -313,6 +305,23 @@ public class TestColumnarFilters
         Expression notReference = createNotExpression(reference);
         assertThatColumnarFilterEvaluationIsSupported(notReference);
         verifyFilter(inputPages, notReference);
+
+        // The negation also selects nulls
+        Expression referenceOrFalse = new Coalesce(reference, new Constant(BOOLEAN, false));
+        verifySupportedFilterAndNegation(inputPages, referenceOrFalse);
+        // The comparison is never null, and it is true for row numbers below 1000 even where the reference is null
+        Expression rowNumberBelow1000 = comparison(LESS_THAN, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 1000L));
+        verifySupportedFilterAndNegation(inputPages, Logical.or(referenceOrFalse, rowNumberBelow1000));
+
+        // Only COALESCE(reference, false) has a columnar form
+        for (Expression coalesce : ImmutableList.of(
+                new Coalesce(reference, new Constant(BOOLEAN, true)),
+                new Coalesce(reference, rowNumberBelow1000, new Constant(BOOLEAN, false)))) {
+            for (Expression filter : ImmutableList.of(coalesce, createNotExpression(coalesce))) {
+                assertThatColumnarFilterEvaluationIsNotSupported(filter);
+                verifyFilter(inputPages, filter);
+            }
+        }
 
         for (boolean value : ImmutableList.of(true, false)) {
             Expression equalConstant = comparison(EQUAL, reference, new Constant(BOOLEAN, value));
@@ -335,19 +344,6 @@ public class TestColumnarFilters
         verifyFilter(inputPages, isNotNullUnknownFilter);
     }
 
-    @Test
-    public void testNotEqual()
-    {
-        List<Page> inputPages = createInputPages(NullsProvider.RANDOM_NULLS, false);
-        Expression notEqualFilter = comparison(
-                ComparisonOperator.NOT_EQUAL,
-                new Constant(INTEGER, CONSTANT),
-                new Reference(INTEGER, COL_INT_A));
-        // NOT_EQUAL is not supported in columnar evaluation yet
-        assertThatColumnarFilterEvaluationIsNotSupported(notEqualFilter);
-        verifyFilter(inputPages, notEqualFilter);
-    }
-
     @ParameterizedTest
     @MethodSource("inputProviders")
     public void testLike(NullsProvider nullsProvider, boolean dictionaryEncoded)
@@ -357,8 +353,7 @@ public class TestColumnarFilters
                 FUNCTION_RESOLUTION.resolveFunction("$like", fromTypes(VARCHAR, LIKE_PATTERN)),
                 new Reference(VARCHAR, COL_STRING),
                 new Constant(LIKE_PATTERN, LikePattern.compile(Long.toString(CONSTANT), Optional.empty())));
-        assertThatColumnarFilterEvaluationIsSupported(likeFilter);
-        verifyFilter(inputPages, likeFilter);
+        verifySupportedFilterAndNegation(inputPages, likeFilter);
     }
 
     @ParameterizedTest
@@ -378,25 +373,28 @@ public class TestColumnarFilters
                     operator,
                     new Constant(INTEGER, CONSTANT),
                     new Reference(INTEGER, COL_INT_A));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
 
             // col OP constant
             filter = comparison(
                     operator,
                     new Reference(DOUBLE, COL_DOUBLE),
                     new Constant(DOUBLE, (double) CONSTANT));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
 
             // colA OP colB
             filter = comparison(
                     operator,
                     new Reference(INTEGER, COL_INT_C),
                     new Reference(INTEGER, COL_INT_A));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
         }
+
+        // varchar = '' and '' = varchar
+        Reference string = new Reference(VARCHAR, COL_STRING);
+        Constant emptyString = new Constant(VARCHAR, Slices.EMPTY_SLICE);
+        verifySupportedFilterAndNegation(inputPages, comparison(EQUAL, string, emptyString));
+        verifySupportedFilterAndNegation(inputPages, comparison(EQUAL, emptyString, string));
 
         // colA IS NOT DISTINCT FROM NULL — only IDENTICAL meaningfully compares against NULL
         Expression identicalNullFilter = comparison(
@@ -405,6 +403,15 @@ public class TestColumnarFilters
                 new Reference(INTEGER, COL_INT_A));
         assertThatColumnarFilterEvaluationIsNotSupported(identicalNullFilter);
         verifyFilter(inputPages, identicalNullFilter);
+
+        // Comparing arrays is NULL when it depends on a NULL element of the column or of the constant
+        for (Block array : ImmutableList.of(createIntArray(CONSTANT, CONSTANT + 1), createIntArray(CONSTANT, null))) {
+            Expression arrayFilter = comparison(
+                    EQUAL,
+                    new Reference(ARRAY_CHANNEL_TYPE, COL_ARRAY),
+                    new Constant(ARRAY_CHANNEL_TYPE, array));
+            verifySupportedFilterAndNegation(inputPages, arrayFilter);
+        }
     }
 
     @Test
@@ -420,6 +427,10 @@ public class TestColumnarFilters
         String varcharDictionaryColumn = "$col_7";
         String nullRleColumn = "$col_8";
         String slicedRleColumn = "$col_9";
+        String booleanColumn = "$col_10";
+        String booleanWithoutNullsColumn = "$col_11";
+        String varcharRleColumn = "$col_12";
+        String varcharWithoutNullsColumn = "$col_13";
         Map<Symbol, Integer> layout = ImmutableMap.<Symbol, Integer>builder()
                 .put(new Symbol(TINYINT, tinyintColumn), 0)
                 .put(new Symbol(INTEGER, flatColumn), 1)
@@ -431,6 +442,10 @@ public class TestColumnarFilters
                 .put(new Symbol(VARCHAR, varcharDictionaryColumn), 7)
                 .put(new Symbol(INTEGER, nullRleColumn), 8)
                 .put(new Symbol(INTEGER, slicedRleColumn), 9)
+                .put(new Symbol(BOOLEAN, booleanColumn), 10)
+                .put(new Symbol(BOOLEAN, booleanWithoutNullsColumn), 11)
+                .put(new Symbol(VARCHAR, varcharRleColumn), 12)
+                .put(new Symbol(VARCHAR, varcharWithoutNullsColumn), 13)
                 .buildOrThrow();
 
         int positionCount = 1000;
@@ -445,7 +460,11 @@ public class TestColumnarFilters
                 sliced(positionCount, 41, TestColumnarFilters::randomVarcharBlock),
                 slicedDictionaryBlock(positionCount, sliced(30, 7, TestColumnarFilters::randomVarcharBlock), 13),
                 RunLengthEncodedBlock.create(INTEGER, null, positionCount),
-                RunLengthEncodedBlock.create(new IntArrayBlock(2, Optional.of(new long[] {0b10}), new int[] {0, 7}).getRegion(1, 1), positionCount));
+                RunLengthEncodedBlock.create(new IntArrayBlock(2, Optional.of(new long[] {0b10}), new int[] {0, 7}).getRegion(1, 1), positionCount),
+                sliced(positionCount, 37, size -> randomBooleanBlock(size, Optional.of(validityWithNulls(size)))),
+                sliced(positionCount, 67, size -> randomBooleanBlock(size, Optional.empty())),
+                RunLengthEncodedBlock.create(new VariableWidthBlock(2, Slices.utf8Slice("x"), new int[] {0, 1, 1}, Optional.empty()).getRegion(1, 1), positionCount),
+                createStringsBlock(positionCount + 32, NullsProvider.NO_NULLS, false).getRegion(23, positionCount));
         Block tinyint = page.getBlock(0);
         Block flat = page.getBlock(1);
         Block dictionary = page.getBlock(2);
@@ -473,6 +492,11 @@ public class TestColumnarFilters
         assertSelectedPositions(
                 page,
                 layout,
+                createNotExpression(comparison(LESS_THAN, new Reference(DOUBLE, doubleColumn), new Constant(DOUBLE, 0.0))),
+                position -> !doubles.isNull(position) && !(DOUBLE.getDouble(doubles, position) < 0.0));
+        assertSelectedPositions(
+                page,
+                layout,
                 comparison(EQUAL, new Reference(VARCHAR, varcharColumn), new Constant(VARCHAR, Slices.utf8Slice("3"))),
                 position -> !varchar.isNull(position) && VARCHAR.getSlice(varchar, position).equals(Slices.utf8Slice("3")));
         assertSelectedPositions(
@@ -482,6 +506,12 @@ public class TestColumnarFilters
                 position -> !varchar.isNull(position)
                         && !varcharDictionary.isNull(position)
                         && VARCHAR.getSlice(varchar, position).equals(VARCHAR.getSlice(varcharDictionary, position)));
+        for (String column : ImmutableList.of(varcharColumn, varcharWithoutNullsColumn, varcharDictionaryColumn, varcharRleColumn)) {
+            Block block = page.getBlock(layout.get(new Symbol(VARCHAR, column)));
+            Expression isEmpty = comparison(EQUAL, new Reference(VARCHAR, column), new Constant(VARCHAR, Slices.EMPTY_SLICE));
+            assertSelectedPositions(page, layout, isEmpty, position -> !block.isNull(position) && VARCHAR.getSlice(block, position).length() == 0);
+            assertSelectedPositions(page, layout, createNotExpression(isEmpty), position -> !block.isNull(position) && VARCHAR.getSlice(block, position).length() > 0);
+        }
         assertSelectedPositions(
                 page,
                 layout,
@@ -492,6 +522,18 @@ public class TestColumnarFilters
                 layout,
                 comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn)),
                 position -> !dictionary.isNull(position) && INTEGER.getInt(rle, position) < INTEGER.getInt(dictionary, position));
+        assertSelectedPositions(
+                page,
+                layout,
+                createNotExpression(comparison(LESS_THAN, new Reference(INTEGER, rleColumn), new Reference(INTEGER, dictionaryColumn))),
+                position -> !dictionary.isNull(position) && INTEGER.getInt(rle, position) >= INTEGER.getInt(dictionary, position));
+        for (String column : ImmutableList.of(booleanColumn, booleanWithoutNullsColumn)) {
+            Reference reference = new Reference(BOOLEAN, column);
+            Block block = page.getBlock(layout.get(new Symbol(BOOLEAN, column)));
+            assertSelectedPositions(page, layout, reference, position -> !block.isNull(position) && BOOLEAN.getBoolean(block, position));
+            assertSelectedPositions(page, layout, createNotExpression(reference), position -> !block.isNull(position) && !BOOLEAN.getBoolean(block, position));
+            assertSelectedPositions(page, layout, createNotExpression(new Coalesce(reference, new Constant(BOOLEAN, false))), position -> block.isNull(position) || !BOOLEAN.getBoolean(block, position));
+        }
         ResolvedFunction customIsDistinctFrom = FUNCTION_RESOLUTION.resolveFunction("custom_is_distinct_from", fromTypes(INTEGER, INTEGER));
         assertSelectedPositions(
                 page,
@@ -507,6 +549,11 @@ public class TestColumnarFilters
                 page,
                 layout,
                 comparison(LESS_THAN, new Reference(INTEGER, nullRleColumn), new Reference(INTEGER, dictionaryColumn)),
+                _ -> false);
+        assertSelectedPositions(
+                page,
+                layout,
+                createNotExpression(comparison(LESS_THAN, new Reference(INTEGER, nullRleColumn), new Reference(INTEGER, dictionaryColumn))),
                 _ -> false);
         assertSelectedPositions(
                 page,
@@ -534,6 +581,19 @@ public class TestColumnarFilters
                         && INTEGER.getInt(flat, position) <= INTEGER.getInt(dictionary, position)
                         && INTEGER.getInt(rle, position) < INTEGER.getInt(dictionary, position)
                         && DOUBLE.getDouble(doubles, position) > 0.0);
+    }
+
+    @Test
+    public void testNonDeterministicFilterOnRunLengthEncodedBlock()
+    {
+        // A filter that is not deterministic runs for every row, even when all rows hold the same value
+        Map<Symbol, Integer> layout = ImmutableMap.of(new Symbol(INTEGER, "$col_0"), 0);
+        Page page = new Page(RunLengthEncodedBlock.create(INTEGER, 7L, 5));
+        Expression everyOtherCall = call(FUNCTION_RESOLUTION.resolveFunction("every_other_call", fromTypes(INTEGER)), new Reference(INTEGER, "$col_0"));
+        assertThat(evaluate(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, everyOtherCall, layout, COMPILER, false, false).orElseThrow(), page, positionsRange(0, 5)))
+                .containsExactly(0, 2, 4);
+        assertThat(evaluate(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, createNotExpression(everyOtherCall), layout, COMPILER, false, false).orElseThrow(), page, positionsRange(0, 5)))
+                .containsExactly(1, 3);
     }
 
     @Test
@@ -634,6 +694,22 @@ public class TestColumnarFilters
                 new Constant(INTEGER, CONSTANT + 5));
         assertThatColumnarFilterEvaluationIsSupported(betweenFilter);
         verifyFilter(inputPages, betweenFilter);
+        // NOT BETWEEN over one column is evaluated row-wise
+        assertThatColumnarFilterEvaluationIsNotSupported(createNotExpression(betweenFilter));
+        verifyFilter(inputPages, createNotExpression(betweenFilter));
+        // The optimizer turns NOT BETWEEN into an OR, and keeps the NOT for types with NaN
+        Expression outsideRange = pushDownNegations(
+                FUNCTION_RESOLUTION.getMetadata(),
+                CHAR_VARCHAR_COERCION,
+                createNotExpression(between(
+                        new Reference(DOUBLE, COL_DOUBLE),
+                        new Constant(DOUBLE, CONSTANT - 5.0),
+                        new Constant(DOUBLE, CONSTANT + 5.0))));
+        assertThat(outsideRange).isEqualTo(new Logical(Logical.Operator.OR, ImmutableList.of(
+                createNotExpression(comparison(GREATER_THAN_OR_EQUAL, new Reference(DOUBLE, COL_DOUBLE), new Constant(DOUBLE, CONSTANT - 5.0))),
+                createNotExpression(comparison(LESS_THAN_OR_EQUAL, new Reference(DOUBLE, COL_DOUBLE), new Constant(DOUBLE, CONSTANT + 5.0))))));
+        assertThatColumnarFilterEvaluationIsNotSupported(outsideRange);
+        verifyFilter(inputPages, outsideRange);
 
         // colA BETWEEN colB AND constant
         betweenFilter = between(new Reference(INTEGER, COL_INT_A),
@@ -646,8 +722,50 @@ public class TestColumnarFilters
         betweenFilter = between(new Reference(INTEGER, COL_INT_A),
                 new Reference(INTEGER, COL_INT_B),
                 new Reference(INTEGER, COL_INT_C));
-        assertThatColumnarFilterEvaluationIsSupported(betweenFilter);
-        verifyFilter(inputPages, betweenFilter);
+        verifySupportedFilterAndNegation(inputPages, betweenFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testSameColumnRange(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+
+        // constant <= col AND col < constant is one kernel over the column, not two filters
+        Expression rangeFilter = and(
+                comparison(LESS_THAN_OR_EQUAL, new Constant(INTEGER, CONSTANT - 5), new Reference(INTEGER, COL_INT_A)),
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)));
+        // a single evaluator, not a conjunction; it is also decided by page bounds
+        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
+        verifyFilter(inputPages, rangeFilter);
+
+        // greater-than forms and upper-bound-first order fuse to the same single evaluator
+        rangeFilter = and(
+                comparison(LESS_THAN_OR_EQUAL, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 250L)),
+                comparison(GREATER_THAN, new Reference(BIGINT, COL_ROW_NUM), new Constant(BIGINT, 10L)));
+        assertThat(createFilterEvaluator(rangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
+        verifyFilter(inputPages, rangeFilter);
+
+        // contradictory (low > high) and degenerate (low == high) ranges
+        Expression contradictoryRangeFilter = and(
+                comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)),
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT - 5)));
+        assertThat(createFilterEvaluator(contradictoryRangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
+        verifyFilter(inputPages, contradictoryRangeFilter);
+
+        Expression degenerateRangeFilter = and(
+                comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)),
+                comparison(LESS_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)));
+        assertThat(createFilterEvaluator(degenerateRangeFilter)).isInstanceOf(PageBoundsFilterEvaluator.class);
+        verifyFilter(inputPages, degenerateRangeFilter);
+
+        // inside a wider conjunction the pair is fused and the other terms keep their own kernels
+        Expression mixedFilter = and(
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT)),
+                comparison(LESS_THAN_OR_EQUAL, new Constant(INTEGER, CONSTANT - 5), new Reference(INTEGER, COL_INT_A)),
+                comparison(EQUAL, new Reference(INTEGER, COL_INT_C), new Constant(INTEGER, CONSTANT)),
+                comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5)));
+        verifyFilter(inputPages, mixedFilter);
     }
 
     @ParameterizedTest
@@ -677,17 +795,42 @@ public class TestColumnarFilters
         List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
         Expression range = between(
                 new Reference(INTEGER, COL_INT_A),
-                new Constant(INTEGER, CONSTANT - 5),
+                new Reference(INTEGER, COL_INT_B),
                 new Constant(INTEGER, CONSTANT + 5));
         for (Logical.Operator operator : List.of(Logical.Operator.AND, Logical.Operator.OR)) {
             Expression filter = new Logical(operator, ImmutableList.of(range, constantNull(BOOLEAN)));
-            assertThatColumnarFilterEvaluationIsSupported(filter);
-            verifyFilter(inputPages, filter);
+            verifySupportedFilterAndNegation(inputPages, filter);
+        }
+    }
 
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testNotLogical(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression first = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression second = comparison(GREATER_THAN, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT));
+        Expression third = comparison(LESS_THAN, new Reference(DOUBLE, COL_DOUBLE), new Constant(DOUBLE, (double) CONSTANT));
+        Expression and = new Logical(Logical.Operator.AND, ImmutableList.of(first, second));
+        Expression or = new Logical(Logical.Operator.OR, ImmutableList.of(first, second));
+        Expression nested = new Logical(Logical.Operator.OR, ImmutableList.of(and, createNotExpression(createNotExpression(third))));
+        for (Expression filter : ImmutableList.of(and, or, nested)) {
             Expression notFilter = createNotExpression(filter);
-            assertThatColumnarFilterEvaluationIsNotSupported(notFilter);
+            assertThatColumnarFilterEvaluationIsSupported(notFilter);
             verifyFilter(inputPages, notFilter);
         }
+
+        Expression unsupported = comparison(IDENTICAL, constantNull(INTEGER), new Reference(INTEGER, COL_INT_B));
+        Expression notPartiallySupported = createNotExpression(new Logical(Logical.Operator.AND, ImmutableList.of(first, unsupported)));
+        assertThatColumnarFilterEvaluationIsNotSupported(notPartiallySupported);
+        verifyFilter(inputPages, notPartiallySupported);
+
+        // Several terms over one column are evaluated row-wise when one of them is negated
+        Expression twoExcludedValues = Logical.and(
+                createNotExpression(comparison(EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT))),
+                createNotExpression(comparison(EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 1))));
+        assertThatColumnarFilterEvaluationIsNotSupported(twoExcludedValues);
+        verifyFilter(inputPages, twoExcludedValues);
     }
 
     @ParameterizedTest
@@ -713,6 +856,147 @@ public class TestColumnarFilters
                         call(customIsDistinctFromIntegers, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT))));
         assertThatColumnarFilterEvaluationIsSupported(andFilter);
         verifyFilter(inputPages, andFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
+    public void testLogicalWithRowWiseTerms(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        Expression columnarA = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT + 5));
+        Expression columnarC = comparison(GREATER_THAN, new Reference(INTEGER, COL_INT_C), new Constant(INTEGER, CONSTANT - 5));
+        Expression rowWiseB = createRowWiseTerm(new Reference(INTEGER, COL_INT_B), CONSTANT - 5);
+        Expression rowWiseC = createRowWiseTerm(new Reference(INTEGER, COL_INT_C), CONSTANT);
+
+        ImmutableList.Builder<Expression> filters = ImmutableList.builder();
+        for (Logical.Operator operator : Logical.Operator.values()) {
+            Expression rowWiseLast = new Logical(operator, ImmutableList.of(columnarA, rowWiseB));
+            filters.add(
+                    rowWiseLast,
+                    createNotExpression(rowWiseLast),
+                    new Logical(operator, ImmutableList.of(rowWiseB, columnarA)),
+                    new Logical(operator, ImmutableList.of(columnarA, rowWiseB, columnarC)),
+                    new Logical(operator, ImmutableList.of(columnarA, rowWiseB, rowWiseC)),
+                    new Logical(operator, ImmutableList.of(columnarA, columnarC, rowWiseC)));
+        }
+        filters.add(Logical.and(columnarA, Logical.or(columnarC, rowWiseB)));
+
+        // a <> CONSTANT AND 10 / (a - CONSTANT) > b fails if the division sees the rows removed by the first term
+        List<Type> integers = ImmutableList.of(INTEGER, INTEGER);
+        Expression difference = call(FUNCTION_RESOLUTION.resolveOperator(SUBTRACT, integers), new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression quotient = call(FUNCTION_RESOLUTION.resolveOperator(DIVIDE, integers), new Constant(INTEGER, 10L), difference);
+        filters.add(Logical.and(
+                comparison(NOT_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT)),
+                comparison(GREATER_THAN, quotient, new Reference(INTEGER, COL_INT_B))));
+
+        BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler = (expression, layout) -> FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, layout, CHAR_VARCHAR_COERCION, Optional.empty());
+        for (Expression filter : filters.build()) {
+            assertThatColumnarFilterEvaluationIsNotSupported(filter);
+            assertThat(createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, true, Optional.of(filter), LAYOUT, COMPILER, pageFilterCompiler, true)).isPresent();
+            verifyFilter(inputPages, filter);
+        }
+    }
+
+    @Test
+    public void testRowWiseTermsKeepOrder()
+    {
+        Expression guard = comparison(EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, 1L));
+        Expression alternative = comparison(EQUAL, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, 2L));
+        // CAST(date AS timestamp(6)) fails for a date millions of years out, but mayFail does not report it
+        Expression rowWise = comparison(GREATER_THAN, new Cast(new Reference(DATE, COL_DATE), TIMESTAMP_MICROS), new Constant(TIMESTAMP_MICROS, 0L));
+        assertThat(mayFail(FUNCTION_RESOLUTION.getPlannerContext(), CHAR_VARCHAR_COERCION, rowWise)).isFalse();
+
+        // The cast term drops half of these rows and selects the other half, while the guard drops none and the alternative
+        // selects none, so both an AND and an OR that reorder their terms move the cast first
+        int positionCount = 8192;
+        int[] guards = new int[positionCount];
+        Arrays.fill(guards, 1);
+        int[] dates = new int[positionCount];
+        Arrays.setAll(dates, position -> position % 2 == 0 ? 1 : -1);
+        List<Page> profiledPages = nCopies(10, createIntsAndDatesPage(guards, new int[positionCount], dates));
+
+        // guard AND cast: the guard drops the rows that fail
+        verifyFilter(
+                ImmutableList.<Page>builder()
+                        .addAll(profiledPages)
+                        .add(createIntsAndDatesPage(new int[] {1, 0, 1}, new int[] {0, 0, 0}, new int[] {1, Integer.MAX_VALUE, -1}))
+                        .build(),
+                Logical.and(guard, rowWise));
+
+        // guard AND (alternative OR cast): the guard drops one row that fails, and the alternative selects the other
+        verifyFilter(
+                ImmutableList.<Page>builder()
+                        .addAll(profiledPages)
+                        .add(createIntsAndDatesPage(new int[] {1, 0, 1}, new int[] {0, 0, 2}, new int[] {1, Integer.MAX_VALUE, Integer.MAX_VALUE}))
+                        .build(),
+                Logical.and(guard, Logical.or(alternative, rowWise)));
+    }
+
+    @Test
+    public void testRowWiseTermsCompiledTogether()
+    {
+        Expression columnar = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression otherColumnar = comparison(NOT_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT));
+        Expression columnarB = comparison(LESS_THAN, new Reference(INTEGER, COL_INT_B), new Constant(INTEGER, CONSTANT));
+        Expression first = createRowWiseTerm(new Reference(INTEGER, COL_INT_A), CONSTANT);
+        Expression second = createRowWiseTerm(new Reference(INTEGER, COL_INT_B), CONSTANT);
+        Expression twoColumns = comparison(LESS_THAN, new Coalesce(new Reference(INTEGER, COL_INT_A), new Reference(INTEGER, COL_INT_B)), new Constant(INTEGER, CONSTANT));
+        Expression otherTwoColumns = comparison(LESS_THAN, new Coalesce(new Reference(INTEGER, COL_INT_B), new Reference(INTEGER, COL_INT_C)), new Constant(INTEGER, CONSTANT));
+
+        for (Logical.Operator operator : Logical.Operator.values()) {
+            // Terms on both sides that read only the column of a row-wise term join it
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, first, otherColumnar, columnarB))))
+                    .hasValue(ImmutableList.of(new Logical(operator, ImmutableList.of(columnar, first, otherColumnar))));
+
+            // Each column keeps its own filter, which can use the dictionary of the column
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, first, second))))
+                    .hasValue(ImmutableList.of(new Logical(operator, ImmutableList.of(columnar, first)), second));
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, first, columnarB, second))))
+                    .hasValue(ImmutableList.of(new Logical(operator, ImmutableList.of(columnar, first)), new Logical(operator, ImmutableList.of(columnarB, second))));
+
+            // Terms that read several columns share a filter, which does not take in the terms that read only one of them
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(first, twoColumns, otherTwoColumns, columnarB))))
+                    .hasValue(ImmutableList.of(first, new Logical(operator, ImmutableList.of(twoColumns, otherTwoColumns))));
+
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(columnar, otherColumnar, first)))).isEmpty();
+            assertThat(compiledPageFilters(new Logical(operator, ImmutableList.of(twoColumns, otherTwoColumns)))).isEmpty();
+        }
+
+        // Both bounds of column A are one columnar filter, although a row-wise term of column B stands between them
+        List<Expression> columnarFilters = new ArrayList<>();
+        ColumnarFilterCompiler recordingCompiler = new ColumnarFilterCompiler(FUNCTION_RESOLUTION.getPlannerContext(), 0)
+        {
+            @Override
+            public Optional<Supplier<ColumnarFilter>> generateFilter(CharVarcharCoercion charVarcharCoercion, Expression filter, Map<Symbol, Integer> layout, boolean dynamicFilter)
+            {
+                Optional<Supplier<ColumnarFilter>> columnarFilter = super.generateFilter(charVarcharCoercion, filter, layout, dynamicFilter);
+                columnarFilter.ifPresent(_ -> columnarFilters.add(filter));
+                return columnarFilter;
+            }
+        };
+        Expression lowerBound = comparison(GREATER_THAN_OR_EQUAL, new Reference(INTEGER, COL_INT_A), new Constant(INTEGER, CONSTANT - 5));
+        assertThat(compiledPageFilters(and(lowerBound, second, columnar), recordingCompiler)).hasValue(ImmutableList.of(second));
+        assertThat(columnarFilters).containsExactly(and(lowerBound, columnar));
+    }
+
+    @Test
+    public void testRowWiseTermLazyColumnLoading()
+    {
+        Reference colA = new Reference(BIGINT, "$col_0");
+        Reference colB = new Reference(BIGINT, "$col_1");
+        Map<Symbol, Integer> layout = ImmutableMap.of(Symbol.from(colA), 0, Symbol.from(colB), 1);
+        Expression filter = Logical.and(comparison(EQUAL, colA, new Constant(BIGINT, CONSTANT)), createRowWiseTerm(colB, CONSTANT));
+        PageProcessor processor = FUNCTION_RESOLUTION.getExpressionCompiler()
+                .compilePageProcessor(TEST_SESSION, Optional.of(filter), ImmutableList.of(colA), layout)
+                .get();
+
+        // A row-wise AND reads its second term when the first one is NULL
+        TestingSourcePage page = new TestingSourcePage(3, createLongsBlock(1L, null, 2L), createLongsBlock(1L, 2L, 3L));
+        LocalMemoryContext context = newSimpleAggregatedMemoryContext().newLocalMemoryContext(PageProcessor.class.getSimpleName());
+        assertThat(processor.createWorkProcessor(FULL_CONNECTOR_SESSION, context, new PageProcessorMetrics(), page).iterator()).isExhausted();
+
+        assertThat(page.wasLoaded(0)).isTrue();
+        assertThat(page.wasLoaded(1)).isFalse();
     }
 
     @Test
@@ -864,6 +1148,43 @@ public class TestColumnarFilters
 
     @ParameterizedTest
     @MethodSource("inputProviders")
+    public void testNotIn(NullsProvider nullsProvider, boolean dictionaryEncoded)
+    {
+        List<Page> inputPages = createInputPages(nullsProvider, dictionaryEncoded);
+        for (In inFilter : ImmutableList.of(
+                // Uses switch case
+                new In(new Reference(INTEGER, COL_INT_A), buildConstantsList(INTEGER, 3)),
+                // Uses LongBitSetFilter
+                new In(new Reference(INTEGER, COL_INT_A), buildConstantsList(INTEGER, 100)),
+                // Uses LongOpenCustomHashSet
+                new In(new Reference(REAL, COL_REAL), buildConstantsList(REAL, 100)),
+                // NaN is not equal to itself, so it is never in the list
+                new In(new Reference(DOUBLE, COL_DOUBLE), ImmutableList.of(new Constant(DOUBLE, Double.NaN), new Constant(DOUBLE, (double) CONSTANT))),
+                new In(new Reference(VARCHAR, COL_STRING), ImmutableList.of(
+                        new Constant(VARCHAR, Slices.utf8Slice(Long.toString(CONSTANT))),
+                        new Constant(VARCHAR, Slices.utf8Slice(Long.toString(CONSTANT + 1))))))) {
+            Expression notInFilter = createNotExpression(inFilter);
+            assertThatColumnarFilterEvaluationIsSupported(notInFilter);
+            verifyFilter(inputPages, notInFilter);
+        }
+
+        // NOT IN is never true when the list contains a NULL
+        Expression notInWithNullFilter = createNotExpression(new In(
+                new Reference(INTEGER, COL_INT_A),
+                ImmutableList.of(constantNull(INTEGER), new Constant(INTEGER, CONSTANT))));
+        assertThatColumnarFilterEvaluationIsSupported(notInWithNullFilter);
+        assertThat(COMPILER.generateFilter(CHAR_VARCHAR_COERCION, notInWithNullFilter, LAYOUT)).isEmpty();
+        assertThat(processFilter(inputPages, true, false, notInWithNullFilter)).isEmpty();
+        verifyFilter(inputPages, notInWithNullFilter);
+
+        Expression notInWithNullAndReferenceFilter = createNotExpression(new In(
+                new Reference(INTEGER, COL_INT_A),
+                ImmutableList.of(constantNull(INTEGER), new Reference(INTEGER, COL_INT_B))));
+        assertThatColumnarFilterEvaluationIsNotSupported(notInWithNullAndReferenceFilter);
+    }
+
+    @ParameterizedTest
+    @MethodSource("inputProviders")
     public void testInStructuralType(NullsProvider nullsProvider)
     {
         List<Page> inputPages = createInputPages(nullsProvider, false);
@@ -963,6 +1284,33 @@ public class TestColumnarFilters
         return call(FUNCTION_RESOLUTION.resolveFunction("$not", fromTypes(BOOLEAN)), expression);
     }
 
+    // The expressions compiled to page filters for the filter, or empty when it is not evaluated columnarly
+    private static Optional<List<Expression>> compiledPageFilters(Expression filter)
+    {
+        return compiledPageFilters(filter, COMPILER);
+    }
+
+    private static Optional<List<Expression>> compiledPageFilters(Expression filter, ColumnarFilterCompiler columnarFilterCompiler)
+    {
+        List<Expression> compiled = new ArrayList<>();
+        BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler = (expression, layout) -> {
+            compiled.add(expression);
+            return FUNCTION_RESOLUTION.getPageFunctionCompiler().compileFilter(expression, layout, CHAR_VARCHAR_COERCION, Optional.empty());
+        };
+        Optional<Supplier<FilterEvaluator>> evaluator = createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, true, Optional.of(filter), LAYOUT, columnarFilterCompiler, pageFilterCompiler, true);
+        if (evaluator.isEmpty()) {
+            assertThat(compiled).isEmpty();
+        }
+        return evaluator.map(_ -> compiled);
+    }
+
+    // COALESCE(reference, defaultValue) < CONSTANT, which is not evaluated columnarly
+    private static Expression createRowWiseTerm(Reference reference, long defaultValue)
+    {
+        Type type = reference.type();
+        return comparison(LESS_THAN, new Coalesce(reference, new Constant(type, defaultValue)), new Constant(type, CONSTANT));
+    }
+
     private static List<Page> processFilter(List<Page> inputPages, boolean columnarEvaluationEnabled, boolean filterReorderingEnabled, Expression filter)
     {
         PageProcessor compiledProcessor = FUNCTION_RESOLUTION.getExpressionCompiler().compilePageProcessor(
@@ -970,6 +1318,7 @@ public class TestColumnarFilters
                         columnarEvaluationEnabled,
                         filterReorderingEnabled,
                         true,
+                        false,
                         Optional.of(filter),
                         Optional.empty(),
                         ImmutableList.of(new Reference(BIGINT, COL_ROW_NUM)),
@@ -1010,10 +1359,24 @@ public class TestColumnarFilters
                     createArraysBlock(positionsCount, nullsProvider),
                     createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded),
                     createBooleansBlock(positionsCount, nullsProvider, dictionaryEncoded),
-                    createUnknownBlock(positionsCount, dictionaryEncoded)));
+                    createUnknownBlock(positionsCount, dictionaryEncoded),
+                    createIntsBlock(positionsCount, nullsProvider, dictionaryEncoded)));
             rowCount += positionsCount;
         }
         return builder.build();
+    }
+
+    // A page with only the row number, the integer columns A and B, and the date column
+    private static Page createIntsAndDatesPage(int[] intsA, int[] intsB, int[] dates)
+    {
+        int positionsCount = intsA.length;
+        Block[] blocks = new Block[LAYOUT.size()];
+        Arrays.fill(blocks, createUnknownBlock(positionsCount, true));
+        blocks[ROW_NUM_CHANNEL] = createRowNumberBlock(0, positionsCount);
+        blocks[INT_CHANNEL_A] = new IntArrayBlock(positionsCount, Optional.empty(), intsA);
+        blocks[INT_CHANNEL_B] = new IntArrayBlock(positionsCount, Optional.empty(), intsB);
+        blocks[DATE_CHANNEL] = new IntArrayBlock(positionsCount, Optional.empty(), dates);
+        return new Page(blocks);
     }
 
     private static Block createUnknownBlock(int positionsCount, boolean rle)
@@ -1065,18 +1428,13 @@ public class TestColumnarFilters
             boolean containsNulls = nullsProvider != NullsProvider.NO_NULLS && nullsProvider != NullsProvider.NO_NULLS_WITH_MAY_HAVE_NULL;
             int dictionarySize = 2 + (containsNulls ? 1 : 0);
             Optional<long[]> dictionaryValidity = getDictionaryValidity(nullsProvider, dictionarySize);
-            Block dictionary = new BitArrayBlock(dictionarySize, dictionaryValidity, new long[] {1});
+            // The entries are true and false, then a null with its value bit set when the block contains nulls
+            Block dictionary = new BitArrayBlock(dictionarySize, dictionaryValidity, new long[] {0b101});
             return createDictionaryBlock(positionsCount, nullsProvider, dictionary);
         }
 
         Optional<long[]> validity = nullsProvider.getValidityWords(positionsCount);
-        long[] values = new long[wordsForBits(positionsCount)];
-        for (int position = 0; position < positionsCount; position++) {
-            if ((validity.isEmpty() || isSet(validity.orElseThrow(), 0, position)) && RANDOM.nextBoolean()) {
-                set(values, 0, position);
-            }
-        }
-        return new BitArrayBlock(positionsCount, validity, values);
+        return randomBooleanBlock(positionsCount, validity);
     }
 
     private static Block createDoublesBlock(int positionsCount, NullsProvider nullsProvider, boolean dictionaryEncoded)
@@ -1087,7 +1445,7 @@ public class TestColumnarFilters
             int dictionarySize = nonNullDictionarySize + (containsNulls ? 1 : 0); // last element in dictionary denotes null
             long[] dictionaryValues = new long[dictionarySize];
             for (int i = 0; i < nonNullDictionarySize; i++) {
-                dictionaryValues[i] = doubleToLongBits(CONSTANT - 100 + i);
+                dictionaryValues[i] = doubleToLongBits(i % 20 == 1 ? Double.NaN : CONSTANT - 100 + i);
             }
             Optional<long[]> dictionaryValidity = getDictionaryValidity(nullsProvider, dictionarySize);
             Block dictionary = new LongArrayBlock(dictionarySize, dictionaryValidity, dictionaryValues);
@@ -1099,7 +1457,7 @@ public class TestColumnarFilters
         long[] values = new long[positionsCount];
         for (int i = 0; i < positionsCount; i++) {
             if (validity.isEmpty() || isSet(validity.get(), 0, i)) {
-                values[i] = doubleToLongBits(RANDOM.nextDouble(CONSTANT - 100, CONSTANT + 100));
+                values[i] = doubleToLongBits(RANDOM.nextInt(20) == 0 ? Double.NaN : RANDOM.nextDouble(CONSTANT - 100, CONSTANT + 100));
             }
         }
         return new LongArrayBlock(positionsCount, validity, values);
@@ -1125,7 +1483,8 @@ public class TestColumnarFilters
             int nonNullDictionarySize = 20;
             int dictionarySize = nonNullDictionarySize + (containsNulls ? 1 : 0); // last element in dictionary denotes null
             VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, dictionarySize, dictionarySize * 10);
-            for (int i = 0; i < nonNullDictionarySize; i++) {
+            builder.writeEntry(Slices.EMPTY_SLICE);
+            for (int i = 1; i < nonNullDictionarySize; i++) {
                 builder.writeEntry(Slices.utf8Slice(Long.toString(CONSTANT - 10 + i)));
             }
             if (containsNulls) {
@@ -1140,6 +1499,9 @@ public class TestColumnarFilters
         for (int i = 0; i < positionsCount; i++) {
             if (validity.isPresent() && !isSet(validity.get(), 0, i)) {
                 builder.appendNull();
+            }
+            else if (RANDOM.nextInt(10) == 0) {
+                builder.writeEntry(Slices.EMPTY_SLICE);
             }
             else {
                 builder.writeEntry(Slices.utf8Slice(Long.toString(RANDOM.nextLong(CONSTANT - 10, CONSTANT + 10))));
@@ -1303,18 +1665,32 @@ public class TestColumnarFilters
         return new ShortArrayBlock(size, Optional.of(validityWithNulls(size)), values);
     }
 
+    private static ValueBlock randomBooleanBlock(int size, Optional<long[]> validity)
+    {
+        long[] values = new long[wordsForBits(size)];
+        for (int position = 0; position < size; position++) {
+            // Null positions have arbitrary value bits
+            if (RANDOM.nextBoolean()) {
+                set(values, 0, position);
+            }
+        }
+        return new BitArrayBlock(size, validity, values);
+    }
+
     private static ValueBlock randomVarcharBlock(int size)
     {
         VariableWidthBlockBuilder builder = new VariableWidthBlockBuilder(null, size, size);
         for (int position = 0; position < size; position++) {
             if (RANDOM.nextInt(4) == 0) {
-                builder.appendNull();
+                VARCHAR.writeSlice(builder, Slices.EMPTY_SLICE);
             }
             else {
                 VARCHAR.writeSlice(builder, Slices.utf8Slice(String.valueOf(RANDOM.nextInt(10))));
             }
         }
-        return builder.buildValueBlock();
+        // null positions can have a non-zero length
+        VariableWidthBlock values = (VariableWidthBlock) builder.buildValueBlock();
+        return new VariableWidthBlock(size, values.getRawSlice(), values.getRawOffsets(), Optional.of(validityWithNulls(size)));
     }
 
     private static Block sentinelAtNullsBlock(int size)
@@ -1386,6 +1762,14 @@ public class TestColumnarFilters
         return builder.build();
     }
 
+    private static void verifySupportedFilterAndNegation(List<Page> inputPages, Expression filter)
+    {
+        for (Expression expression : ImmutableList.of(filter, createNotExpression(filter))) {
+            assertThatColumnarFilterEvaluationIsSupported(expression);
+            verifyFilter(inputPages, expression);
+        }
+    }
+
     private static void verifyFilter(List<Page> inputPages, Expression filter)
     {
         // Tests the ColumnarFilter#filterPositionsRange implementation
@@ -1397,11 +1781,17 @@ public class TestColumnarFilters
                 .addArgument(INTEGER, new Reference(INTEGER, "right"))
                 .build()
                 .function();
+        // Several terms over one column can be evaluated row-wise, so the added term reads another column than the filter
+        Set<Symbol> symbols = extractUnique(filter);
+        String otherColumn = symbols.contains(new Symbol(INTEGER, COL_INT_A)) ? COL_INT_B : COL_INT_A;
         Expression andFilter = new Logical(
                 Logical.Operator.AND,
                 ImmutableList.of(
-                        call(customIsDistinctFrom, new Constant(INTEGER, CONSTANT + 3), new Reference(INTEGER, COL_INT_A)),
+                        call(customIsDistinctFrom, new Constant(INTEGER, CONSTANT + 3), new Reference(INTEGER, otherColumn)),
                         filter));
+        if (!symbols.isEmpty() && createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, filter, LAYOUT, COMPILER, true, false).isPresent()) {
+            assertThatColumnarFilterEvaluationIsSupported(andFilter);
+        }
         // Adding an IS DISTINCT FROM filter first creates a list of filtered positions as input to
         // the filter implementation being tested while also keeping NULLs as input
         verifyFilterInternal(inputPages, andFilter);
@@ -1436,6 +1826,11 @@ public class TestColumnarFilters
         for (int channel = 0; channel < types.size(); channel++) {
             assertBlockEquals(types.get(channel), actual.getBlock(channel), expected.getBlock(channel));
         }
+    }
+
+    private static FilterEvaluator createFilterEvaluator(Expression filter)
+    {
+        return createColumnarFilterEvaluator(CHAR_VARCHAR_COERCION, filter, LAYOUT, COMPILER, true, false).orElseThrow().get();
     }
 
     private static void assertThatColumnarFilterEvaluationIsSupported(Expression filterExpression)
@@ -1480,7 +1875,7 @@ public class TestColumnarFilters
         }
     }
 
-    @ScalarFunction("custom_is_null")
+    @ScalarFunction("custom_is_even")
     public static final class NullableReturnFunction
     {
         private NullableReturnFunction() {}
@@ -1488,9 +1883,12 @@ public class TestColumnarFilters
         @LiteralParameters("x")
         @SqlType(StandardTypes.BOOLEAN)
         @SqlNullable
-        public static Boolean customIsNullVarchar(@SqlNullable @SqlType("varchar(x)") Slice slice)
+        public static Boolean customIsEven(@SqlNullable @SqlType("varchar(x)") Slice slice)
         {
-            return slice == null ? null : false;
+            if (slice == null || slice.length() == 0) {
+                return null;
+            }
+            return slice.getByte(slice.length() - 1) % 2 == 0;
         }
     }
 
@@ -1521,6 +1919,19 @@ public class TestColumnarFilters
         public boolean isAnswerToUniverse(@SqlType(StandardTypes.INTEGER) long value)
         {
             return precomputed == value;
+        }
+    }
+
+    @ScalarFunction(value = "every_other_call", deterministic = false)
+    public static final class EveryOtherCallFunction
+    {
+        private boolean selected;
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public boolean everyOtherCall(@SqlType(StandardTypes.INTEGER) long value)
+        {
+            selected = !selected;
+            return selected;
         }
     }
 

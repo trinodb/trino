@@ -17,6 +17,7 @@ import com.google.common.collect.ImmutableMap;
 import io.airlift.units.DataSize;
 import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
+import jakarta.validation.constraints.AssertTrue;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
@@ -26,6 +27,8 @@ import java.util.concurrent.TimeUnit;
 import static io.airlift.configuration.testing.ConfigAssertions.assertFullMapping;
 import static io.airlift.configuration.testing.ConfigAssertions.assertRecordedDefaults;
 import static io.airlift.configuration.testing.ConfigAssertions.recordDefaults;
+import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
+import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.trino.util.MachineInfo.getAvailablePhysicalProcessorCount;
 import static it.unimi.dsi.fastutil.HashCommon.nextPowerOfTwo;
 import static java.lang.Math.clamp;
@@ -45,6 +48,8 @@ public class TestTaskManagerConfig
                 .setStatusRefreshMaxWait(new Duration(1, TimeUnit.SECONDS))
                 .setInfoUpdateInterval(new Duration(3, TimeUnit.SECONDS))
                 .setTaskTerminationTimeout(new Duration(1, TimeUnit.MINUTES))
+                .setV2ExecutionEnabled(false)
+                .setV2SpillMaxMergeFanIn(64)
                 .setPerOperatorCpuTimerEnabled(true)
                 .setTaskCpuTimerEnabled(true)
                 .setMaxWorkerThreads("2C")
@@ -91,6 +96,8 @@ public class TestTaskManagerConfig
                 .put("task.status-refresh-max-wait", "2s")
                 .put("task.info-update-interval", "2s")
                 .put("task.termination-timeout", "15s")
+                .put("experimental.v2-execution-enabled", "true")
+                .put("experimental.v2-spill-max-merge-fan-in", "2")
                 .put("task.per-operator-cpu-timer-enabled", "false")
                 .put("task.cpu-timer-enabled", "false")
                 .put("task.max-index-memory", "512MB")
@@ -132,6 +139,8 @@ public class TestTaskManagerConfig
                 .setStatusRefreshMaxWait(new Duration(2, TimeUnit.SECONDS))
                 .setInfoUpdateInterval(new Duration(2, TimeUnit.SECONDS))
                 .setTaskTerminationTimeout(new Duration(15, TimeUnit.SECONDS))
+                .setV2ExecutionEnabled(true)
+                .setV2SpillMaxMergeFanIn(2)
                 .setPerOperatorCpuTimerEnabled(false)
                 .setTaskCpuTimerEnabled(false)
                 .setMaxIndexMemoryUsage(DataSize.of(512, Unit.MEGABYTE))
@@ -166,5 +175,30 @@ public class TestTaskManagerConfig
                 .setInterruptStuckSplitTasksDetectionInterval(new Duration(10, TimeUnit.MINUTES));
 
         assertFullMapping(properties, expected);
+    }
+
+    @Test
+    public void testClientTimeoutValidation()
+    {
+        assertValidates(new TaskManagerConfig()
+                .setClientTimeout(new Duration(5, TimeUnit.SECONDS))
+                .setStatusRefreshMaxWait(new Duration(2, TimeUnit.SECONDS))
+                .setInfoUpdateInterval(new Duration(3, TimeUnit.SECONDS)));
+
+        assertFailsValidation(
+                new TaskManagerConfig()
+                        .setClientTimeout(new Duration(5, TimeUnit.SECONDS))
+                        .setStatusRefreshMaxWait(new Duration(3, TimeUnit.SECONDS)),
+                "clientTimeoutValid",
+                "task.client.timeout must be at least twice task.status-refresh-max-wait and greater than task.info-update-interval",
+                AssertTrue.class);
+
+        assertFailsValidation(
+                new TaskManagerConfig()
+                        .setClientTimeout(new Duration(5, TimeUnit.SECONDS))
+                        .setInfoUpdateInterval(new Duration(5, TimeUnit.SECONDS)),
+                "clientTimeoutValid",
+                "task.client.timeout must be at least twice task.status-refresh-max-wait and greater than task.info-update-interval",
+                AssertTrue.class);
     }
 }

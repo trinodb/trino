@@ -90,6 +90,41 @@ public class TestRowBlock
         assertThat(hasNullsBlock.mayHaveNull()).isTrue();
     }
 
+    @Test
+    public void testFromNotNullSuppressedFieldBlocksRejectsValueForNullRow()
+    {
+        boolean[] rowIsNull = new boolean[70];
+        rowIsNull[3] = true;
+        rowIsNull[63] = true;
+        rowIsNull[65] = true;
+        rowIsNull[69] = true;
+        long[] rowValidity = toValidityArray(rowIsNull);
+        Block neverNullField = new LongArrayBlock(70, Optional.empty(), new long[70]);
+
+        // field 0 is wrong only at the last null row, so the check must visit every null row of a word and the tail
+        // of the second word
+        boolean[] firstFieldIsNull = new boolean[70];
+        firstFieldIsNull[3] = true;
+        firstFieldIsNull[63] = true;
+        firstFieldIsNull[65] = true;
+        Block[] lastRowWrong = {new LongArrayBlock(70, Optional.of(toValidityArray(firstFieldIsNull)), new long[70]), neverNullField};
+        assertThatThrownBy(() -> fromNotNullSuppressedFieldBlocks(70, Optional.of(rowValidity), lastRowWrong))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Field value for null row must be null: field 0, position 69");
+
+        // field 0 is right everywhere, so the check must stop at the end of the rows rather than read the unset bits
+        // past them; field 1 is null only at row 3, so reporting row 63 also proves bit 63 of a full word is checked
+        boolean[] secondFieldIsNull = new boolean[70];
+        secondFieldIsNull[3] = true;
+        Block[] secondFieldWrong = {
+                new LongArrayBlock(70, Optional.of(rowValidity), new long[70]),
+                new LongArrayBlock(70, Optional.of(toValidityArray(secondFieldIsNull)), new long[70]),
+        };
+        assertThatThrownBy(() -> fromNotNullSuppressedFieldBlocks(70, Optional.of(rowValidity), secondFieldWrong))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Field value for null row must be null: field 1, position 63");
+    }
+
     private int getExpectedEstimatedDataSize(List<Object> row)
     {
         if (row == null) {

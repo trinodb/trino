@@ -37,6 +37,10 @@ public interface WindowAccumulator
 
     /**
      * Remove the specified positions from the accumulator.
+     * <p>
+     * With {@code DISTINCT}, a removed position can differ from the position that was added for the same value.
+     * An accumulator must therefore not track positions, and an aggregation that depends on the order of its
+     * input must be declared as order sensitive.
      *
      * @param startPosition the first position to remove
      * @param endPosition the last position to remove (inclusive)

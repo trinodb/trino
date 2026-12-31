@@ -48,6 +48,11 @@ public record AcidInfo(
         originalFiles = ImmutableList.copyOf(originalFiles);
     }
 
+    public boolean hasOriginalFiles()
+    {
+        return !originalFiles.isEmpty();
+    }
+
     public long retainedSizeInBytes()
     {
         return INSTANCE_SIZE
@@ -129,6 +134,14 @@ public record AcidInfo(
                     "Bucket Id to OriginalFileInfo map should have entry for requested bucket id: %s",
                     bucketId);
             return new AcidInfo(partitionLocation.toString(), deleteDeltaDirectories, bucketIdToOriginalFileInfoMap.get(bucketId), bucketId, orcAcidVersionValidated);
+        }
+
+        /// Build for original format files in a base or delta directory, e.g. added by Hive `LOAD DATA`.
+        public AcidInfo buildWithOriginalFiles(int bucketId, List<OriginalFileInfo> originalFiles)
+        {
+            checkArgument(bucketId > -1, "Invalid bucket id: %s", bucketId);
+            checkArgument(!originalFiles.isEmpty(), "originalFiles is empty");
+            return new AcidInfo(partitionLocation.toString(), deleteDeltaDirectories, originalFiles, bucketId, orcAcidVersionValidated);
         }
 
         public Optional<AcidInfo> build()

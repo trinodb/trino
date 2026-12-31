@@ -19,6 +19,7 @@ import com.google.inject.Provides;
 import com.google.inject.Scopes;
 import com.google.inject.Singleton;
 import io.airlift.configuration.AbstractConfigurationAwareModule;
+import io.airlift.log.Logger;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.azure.AzureFileSystemFactory;
@@ -35,20 +36,28 @@ import io.trino.spi.spool.SpoolingManagerContext;
 
 import java.time.Duration;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.inject.multibindings.MapBinder.newMapBinder;
+import static com.google.inject.multibindings.OptionalBinder.newOptionalBinder;
 import static io.airlift.bootstrap.ClosingBinder.closingBinder;
+import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.airlift.concurrent.Threads.threadsNamed;
 import static io.airlift.configuration.ConfigBinder.configBinder;
+import static java.util.concurrent.TimeUnit.SECONDS;
+import static org.weakref.jmx.guice.ExportBinder.newExporter;
 
 public class FileSystemSpoolingModule
         extends AbstractConfigurationAwareModule
 {
+    private static final Logger log = Logger.get(FileSystemSpoolingModule.class);
     private final boolean coordinator;
 
     private static final Duration ROLE_SESSION_DURATION_MARGIN = Duration.ofMinutes(5);
@@ -77,14 +86,32 @@ public class FileSystemSpoolingModule
             factories.addBinding("gs").to(GcsFileSystemFactory.class);
         }
         binder.bind(SpoolingManager.class).to(FileSystemSpoolingManager.class).in(Scopes.SINGLETON);
+        newOptionalBinder(binder, AsyncSegmentDeleter.class);
 
         if (coordinator) {
+            if (config.isExplicitAckEnabled()) {
+                if (!config.isPruningEnabled()) {
+                    log.warn("fs.segment.explicit-ack is enabled while fs.segment.pruning.enabled is disabled; if an acknowledgment is dropped, fails to delete, or is still queued at shutdown, its segment stays in storage until a bucket lifecycle rule removes it");
+                }
+                binder.bind(AsyncSegmentDeleter.class).asEagerSingleton();
+                newExporter(binder).export(AsyncSegmentDeleter.class).withGeneratedName();
+            }
+
             binder.bind(FileSystemSegmentPruner.class).asEagerSingleton();
             binder.bind(ScheduledExecutorService.class)
                     .annotatedWith(ForSegmentPruner.class)
                     .toInstance(Executors.newScheduledThreadPool(1, threadsNamed("segment-pruner-%d")));
+            binder.bind(ExecutorService.class)
+                    .annotatedWith(ForSegmentPrunerListing.class)
+                    .toInstance(newDaemonExecutor(config.getPruningThreads(), "segment-pruner-list-%d"));
+            binder.bind(ExecutorService.class)
+                    .annotatedWith(ForSegmentPrunerDelete.class)
+                    .toInstance(newDaemonExecutor(config.getPruningThreads(), "segment-pruner-delete-%d"));
 
-            closingBinder(binder).registerExecutor(Key.get(ScheduledExecutorService.class, ForSegmentPruner.class));
+            var closing = closingBinder(binder);
+            closing.registerExecutor(Key.get(ScheduledExecutorService.class, ForSegmentPruner.class));
+            closing.registerExecutor(Key.get(ExecutorService.class, ForSegmentPrunerListing.class));
+            closing.registerExecutor(Key.get(ExecutorService.class, ForSegmentPrunerDelete.class));
         }
 
         switch (config.getLayout()) {
@@ -107,6 +134,19 @@ public class FileSystemSpoolingModule
                 .orElseThrow(() -> new IllegalArgumentException("No factory for location: " + location));
 
         return new TracingFileSystemFactory(context.getTracer(), new SwitchingFileSystemFactory(loader));
+    }
+
+    static ExecutorService newDaemonExecutor(int threads, String nameFormat)
+    {
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(
+                threads,
+                threads,
+                60,
+                SECONDS,
+                new LinkedBlockingQueue<>(),
+                daemonThreadsNamed(nameFormat));
+        executor.allowCoreThreadTimeOut(true);
+        return executor;
     }
 
     private static void checkDirectAccessTtl(FileSystemSpoolingConfig spoolingConfig, S3FileSystemConfig s3Config)

@@ -16,6 +16,7 @@ package io.trino.spi.block;
 import io.trino.spi.type.ArrayType;
 
 import static io.airlift.slice.SizeOf.instanceSize;
+import static io.trino.spi.block.BlockUtil.buildBlockRegion;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
 
@@ -58,7 +59,7 @@ public class BufferedArrayValueBuilder
         builder.build(valueBuilder);
 
         int endSize = valueBuilder.getPositionCount();
-        return valueBuilder.build().getRegion(startSize, endSize - startSize);
+        return buildBlockRegion(valueBuilder, startSize, endSize - startSize);
     }
 
     private void resetBuilder(int entryCount)

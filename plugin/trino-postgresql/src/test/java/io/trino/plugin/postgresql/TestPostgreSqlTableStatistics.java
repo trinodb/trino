@@ -16,6 +16,7 @@ package io.trino.plugin.postgresql;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.plugin.jdbc.BaseJdbcTableStatisticsTest;
+import io.trino.sql.query.QueryAssertions;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.TestTable;
 import org.jdbi.v3.core.HandleConsumer;
@@ -26,10 +27,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Properties;
 
+import static io.trino.plugin.postgresql.TestingPostgreSqlServer.LATEST_IMAGE_NAME;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.sql.TestTable.fromColumns;
 import static io.trino.tpch.TpchTable.ORDERS;
 import static java.lang.String.format;
 import static java.util.stream.Collectors.joining;
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.junit.jupiter.api.Assumptions.abort;
 
 public class TestPostgreSqlTableStatistics
@@ -259,6 +263,75 @@ public class TestPostgreSqlTableStatistics
         }
     }
 
+    @Test
+    public void testPartitionedTableWithUnanalyzedPartitions()
+            throws Exception
+    {
+        // PostgreSQL 14+ initializes reltuples to -1 for newly created partitions that have never been analyzed
+        try (TestingPostgreSqlServer latestServer = new TestingPostgreSqlServer(LATEST_IMAGE_NAME);
+                QueryAssertions assertions = new QueryAssertions(PostgreSqlQueryRunner.builder(latestServer).build())) {
+            String parentTable = "test_stats_unanalyzed_part_" + randomNameSuffix();
+            String firstPartition = parentTable + "_1";
+            String secondPartition = parentTable + "_2";
+
+            inPostgres(latestServer, handle -> {
+                handle.execute("CREATE TABLE " + parentTable + " (id integer) PARTITION BY RANGE (id)");
+                handle.execute("CREATE TABLE " + firstPartition + " PARTITION OF " + parentTable + " FOR VALUES FROM (0) TO (100) WITH (autovacuum_enabled = false)");
+                handle.execute("CREATE TABLE " + secondPartition + " PARTITION OF " + parentTable + " FOR VALUES FROM (100) TO (200) WITH (autovacuum_enabled = false)");
+
+                assertThat(handle.createQuery(format("SELECT reltuples FROM pg_class WHERE oid = '%s'::regclass::oid", firstPartition))
+                        .mapTo(Long.class)
+                        .one())
+                        .isEqualTo(-1L);
+                assertThat(handle.createQuery(format("SELECT reltuples FROM pg_class WHERE oid = '%s'::regclass::oid", secondPartition))
+                        .mapTo(Long.class)
+                        .one())
+                        .isEqualTo(-1L);
+            });
+
+            try {
+                // All partitions unanalyzed (reltuples = -1): falls back to pg_stat_all_tables
+                assertThat(assertions.query("SHOW STATS FOR " + parentTable))
+                        .matches("VALUES " +
+                                "(CAST('id' AS varchar), CAST(0 AS double), CAST(0 AS double), CAST(1 AS double), CAST(NULL AS double), CAST(NULL AS varchar), CAST(NULL AS varchar))," +
+                                "(CAST(NULL AS varchar), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(0 AS double), CAST(NULL AS varchar), CAST(NULL AS varchar))");
+
+                // Insert rows into both unanalyzed partitions: falls back to pg_stat_all_tables.n_live_tup
+                inPostgres(latestServer, handle -> {
+                    handle.execute("INSERT INTO " + firstPartition + " SELECT generate_series(1, 10)");
+                    handle.execute("INSERT INTO " + secondPartition + " SELECT generate_series(101, 105)");
+                    handle.execute("SELECT pg_stat_force_next_flush()");
+                });
+
+                assertThat(assertions.query("SHOW STATS FOR " + parentTable))
+                        .matches("VALUES " +
+                                "(CAST('id' AS varchar), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS varchar), CAST(NULL AS varchar))," +
+                                "(CAST(NULL AS varchar), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(15 AS double), CAST(NULL AS varchar), CAST(NULL AS varchar))");
+
+                // Analyze only the first partition: the second partition's reltuples = -1 must not be subtracted from the sum
+                inPostgres(latestServer, handle -> {
+                    handle.execute("ANALYZE " + firstPartition);
+                    assertThat(handle.createQuery(format("SELECT reltuples FROM pg_class WHERE oid = '%s'::regclass::oid", firstPartition))
+                            .mapTo(Long.class)
+                            .one())
+                            .isEqualTo(10L);
+                    assertThat(handle.createQuery(format("SELECT reltuples FROM pg_class WHERE oid = '%s'::regclass::oid", secondPartition))
+                            .mapTo(Long.class)
+                            .one())
+                            .isEqualTo(-1L);
+                });
+
+                assertThat(assertions.query("SHOW STATS FOR " + parentTable))
+                        .matches("VALUES " +
+                                "(CAST('id' AS varchar), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS varchar), CAST(NULL AS varchar))," +
+                                "(CAST(NULL AS varchar), CAST(NULL AS double), CAST(NULL AS double), CAST(NULL AS double), CAST(10 AS double), CAST(NULL AS varchar), CAST(NULL AS varchar))");
+            }
+            finally {
+                inPostgres(latestServer, handle -> handle.execute("DROP TABLE " + parentTable));
+            }
+        }
+    }
+
     @Override
     @Test
     public void testView()
@@ -431,11 +504,17 @@ public class TestPostgreSqlTableStatistics
     private <E extends Exception> void inPostgres(HandleConsumer<E> callback)
             throws E
     {
+        inPostgres(postgreSqlServer, callback);
+    }
+
+    private static <E extends Exception> void inPostgres(TestingPostgreSqlServer server, HandleConsumer<E> callback)
+            throws E
+    {
         Properties properties = new Properties();
         properties.setProperty("currentSchema", "tpch");
-        properties.setProperty("user", postgreSqlServer.getUser());
-        properties.setProperty("password", postgreSqlServer.getPassword());
-        Jdbi.create(postgreSqlServer.getJdbcUrl(), properties)
+        properties.setProperty("user", server.getUser());
+        properties.setProperty("password", server.getPassword());
+        Jdbi.create(server.getJdbcUrl(), properties)
                 .useHandle(callback);
     }
 }

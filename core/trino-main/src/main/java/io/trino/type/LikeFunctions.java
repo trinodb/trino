@@ -54,7 +54,7 @@ public final class LikeFunctions
     @SqlType(StandardTypes.BOOLEAN)
     public static boolean likeVarchar(@SqlType("varchar(x)") Slice value, @SqlType(LikePatternType.NAME) LikePattern pattern)
     {
-        return pattern.getMatcher().match(value.byteArray(), value.byteArrayOffset(), value.length());
+        return pattern.matches(value.byteArray(), value.byteArrayOffset(), value.length());
     }
 
     @ScalarFunction(LIKE_FUNCTION_NAME)
@@ -65,30 +65,7 @@ public final class LikeFunctions
             @BlockIndex int position,
             @SqlType(LikePatternType.NAME) LikePattern pattern)
     {
-        Slice rawSlice = block.getRawSlice();
-        return pattern.getMatcher().match(
-                rawSlice.byteArray(),
-                rawSlice.byteArrayOffset() + block.getRawSliceOffset(position),
-                block.getSliceLength(position));
-    }
-
-    @ScalarFunction(value = LIKE_PATTERN_FUNCTION_NAME, hidden = true)
-    @SqlType(LikePatternType.NAME)
-    public static LikePattern likePattern(@SqlType("varchar") Slice pattern)
-    {
-        return LikePattern.compile(pattern.toStringUtf8(), Optional.empty(), false);
-    }
-
-    @ScalarFunction(value = LIKE_PATTERN_FUNCTION_NAME, hidden = true)
-    @SqlType(LikePatternType.NAME)
-    public static LikePattern likePattern(@SqlType("varchar") Slice pattern, @SqlType("varchar") Slice escape)
-    {
-        try {
-            return LikePattern.compile(pattern.toStringUtf8(), getEscapeCharacter(Optional.of(escape)), false);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
-        }
+        return pattern.matches(block.getRawSlice(), block.getRawSliceOffset(position), block.getSliceLength(position));
     }
 
     public static boolean isLikePattern(Slice pattern, Optional<Slice> escape)
@@ -152,7 +129,7 @@ public final class LikeFunctions
         return output.slice();
     }
 
-    private static Optional<Character> getEscapeCharacter(Optional<Slice> escape)
+    static Optional<Character> getEscapeCharacter(Optional<Slice> escape)
     {
         if (escape.isEmpty()) {
             return Optional.empty();

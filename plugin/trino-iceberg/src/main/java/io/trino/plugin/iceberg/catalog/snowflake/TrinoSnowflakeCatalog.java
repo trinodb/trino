@@ -61,6 +61,7 @@ import java.util.stream.Stream;
 import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
+import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableWithMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.quotedTableName;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
@@ -277,6 +278,13 @@ public class TrinoSnowflakeCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        // Loading a table registers its file IO with the Snowflake catalog of the transaction without synchronization
+        return false;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName schemaTableName)
     {
         TableMetadata metadata;
@@ -293,7 +301,7 @@ public class TrinoSnowflakeCatalog
                             throw new TableNotFoundException(schemaTableName);
                         }
                         // Creating a new base table is necessary to adhere to Trino's expectations for quoted table names
-                        return new BaseTable(baseTable.operations(), quotedTableName(schemaTableName)).operations().current();
+                        return buildSchemaIndexes(new BaseTable(baseTable.operations(), quotedTableName(schemaTableName)).operations().current());
                     });
         }
         catch (UncheckedExecutionException e) {

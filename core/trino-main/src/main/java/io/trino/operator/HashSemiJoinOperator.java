@@ -45,14 +45,17 @@ import static java.util.Objects.requireNonNull;
 public class HashSemiJoinOperator
         implements WorkProcessorOperator
 {
+    /// With `bloomFilter` the semi join, whose output a filter requires to be true, requests the Bloom filter of its build
+    /// keys for the partitioner of its probe side.
     public static OperatorFactory createOperatorFactory(
             int operatorId,
             PlanNodeId planNodeId,
             JoinBridgeManager<SetSupplier> setSupplierManager,
             List<? extends Type> probeTypes,
-            int probeJoinChannel)
+            int probeJoinChannel,
+            boolean bloomFilter)
     {
-        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, setSupplierManager, probeTypes, probeJoinChannel));
+        return createAdapterOperatorFactory(new Factory(operatorId, planNodeId, setSupplierManager, probeTypes, probeJoinChannel, bloomFilter));
     }
 
     private static class Factory
@@ -63,9 +66,10 @@ public class HashSemiJoinOperator
         private final JoinBridgeManager<SetSupplier> setSupplierManager;
         private final List<Type> probeTypes;
         private final int probeJoinChannel;
+        private final boolean bloomFilter;
         private boolean closed;
 
-        private Factory(int operatorId, PlanNodeId planNodeId, JoinBridgeManager<SetSupplier> setSupplierManager, List<? extends Type> probeTypes, int probeJoinChannel)
+        private Factory(int operatorId, PlanNodeId planNodeId, JoinBridgeManager<SetSupplier> setSupplierManager, List<? extends Type> probeTypes, int probeJoinChannel, boolean bloomFilter)
         {
             this.operatorId = operatorId;
             this.planNodeId = requireNonNull(planNodeId, "planNodeId is null");
@@ -73,6 +77,7 @@ public class HashSemiJoinOperator
             this.probeTypes = ImmutableList.copyOf(probeTypes);
             checkArgument(probeJoinChannel >= 0, "probeJoinChannel is negative");
             this.probeJoinChannel = probeJoinChannel;
+            this.bloomFilter = bloomFilter;
             setSupplierManager.incrementProbeFactoryCount();
         }
 
@@ -104,6 +109,15 @@ public class HashSemiJoinOperator
         }
 
         @Override
+        public List<RuntimeConstraintRequest> getInputRuntimeConstraints()
+        {
+            if (!bloomFilter) {
+                return ImmutableList.of();
+            }
+            return ImmutableList.of(RuntimeConstraintRequest.bloomFilter(planNodeId, ImmutableList.of(probeJoinChannel)));
+        }
+
+        @Override
         public void close()
         {
             checkState(!closed, "Factory is already closed");
@@ -114,7 +128,7 @@ public class HashSemiJoinOperator
         @Override
         public Factory duplicate()
         {
-            return new Factory(operatorId, planNodeId, setSupplierManager, probeTypes, probeJoinChannel);
+            return new Factory(operatorId, planNodeId, setSupplierManager, probeTypes, probeJoinChannel, bloomFilter);
         }
     }
 
@@ -184,39 +198,40 @@ public class HashSemiJoinOperator
                 channelSet = getFutureValue(channelSetFuture);
                 localMemoryContext.setBytes(0);
             }
-            // use an effectively-final local variable instead of the non-final instance field inside the loop
-            ChannelSet channelSet = requireNonNull(this.channelSet, "channelSet is null");
+            // add the new boolean column to the page
+            return ofResult(inputPage.appendColumn(probe(inputPage.getBlock(probeJoinChannel), requireNonNull(channelSet, "channelSet is null"))));
+        }
+    }
 
-            // create the block builder for the new boolean column
-            // we know the exact size required for the block
-            BlockBuilder blockBuilder = BOOLEAN.createFixedSizeBlockBuilder(inputPage.getPositionCount());
+    public static Block probe(Block keys, ChannelSet channelSet)
+    {
+        // create the block builder for the new boolean column
+        // we know the exact size required for the block
+        BlockBuilder blockBuilder = BOOLEAN.createFixedSizeBlockBuilder(keys.getPositionCount());
 
-            Block probeBlock = inputPage.getBlock(probeJoinChannel).copyRegion(0, inputPage.getPositionCount());
-            boolean probeMayHaveNull = probeBlock.mayHaveNull();
+        Block probeBlock = keys.copyRegion(0, keys.getPositionCount());
+        boolean probeMayHaveNull = probeBlock.mayHaveNull();
 
-            // update hashing strategy to use probe cursor
-            for (int position = 0; position < inputPage.getPositionCount(); position++) {
-                if (probeMayHaveNull && probeBlock.isNull(position)) {
-                    if (channelSet.isEmpty()) {
-                        BOOLEAN.writeBoolean(blockBuilder, false);
-                    }
-                    else {
-                        blockBuilder.appendNull();
-                    }
+        for (int position = 0; position < probeBlock.getPositionCount(); position++) {
+            if (probeMayHaveNull && probeBlock.isNull(position)) {
+                if (channelSet.isEmpty()) {
+                    BOOLEAN.writeBoolean(blockBuilder, false);
                 }
                 else {
-                    boolean contains = channelSet.contains(probeBlock, position);
-                    if (!contains && channelSet.containsNull()) {
-                        blockBuilder.appendNull();
-                    }
-                    else {
-                        BOOLEAN.writeBoolean(blockBuilder, contains);
-                    }
+                    blockBuilder.appendNull();
                 }
             }
-            // add the new boolean column to the page
-            return ofResult(inputPage.appendColumn(blockBuilder.build()));
+            else {
+                boolean contains = channelSet.contains(probeBlock, position);
+                if (!contains && channelSet.containsNull()) {
+                    blockBuilder.appendNull();
+                }
+                else {
+                    BOOLEAN.writeBoolean(blockBuilder, contains);
+                }
+            }
         }
+        return blockBuilder.build();
     }
 
     private static <T> ListenableFuture<Void> asVoid(ListenableFuture<T> future)

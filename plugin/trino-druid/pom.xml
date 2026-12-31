@@ -49,7 +49,6 @@
         <dependency>
             <groupId>org.apache.calcite.avatica</groupId>
             <artifactId>avatica-core</artifactId>
-            <version>1.22.0</version>
         </dependency>
 
         <dependency>

@@ -57,9 +57,11 @@ import java.util.Optional;
 
 import static com.google.common.collect.ImmutableMultiset.toImmutableMultiset;
 import static com.google.common.collect.MoreCollectors.onlyElement;
+import static io.trino.SystemSessionProperties.CONCURRENT_METADATA_ENABLED;
 import static io.trino.SystemSessionProperties.MIN_INPUT_SIZE_PER_TASK;
 import static io.trino.filesystem.tracing.FileSystemAttributes.FILE_LOCATION;
 import static io.trino.plugin.iceberg.IcebergQueryRunner.ICEBERG_CATALOG;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.AGGREGATION_PUSHDOWN_ENABLED;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.COLLECT_EXTENDED_STATISTICS_ON_WRITE;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.EXPIRE_SNAPSHOTS_MIN_RETENTION;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getFileSystemFactory;
@@ -166,13 +168,8 @@ public class TestIcebergFileOperations
                         .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
                         .map(SpanData::getName)
                         .toList();
-                if (useColumnIndex) {
-                    // Column and offset indexes share one additional range read.
-                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully", "Input.readFully");
-                }
-                else {
-                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
-                }
+                // Page indexes sit directly before the footer and are already covered by Input.readTail.
+                assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
             }
         }
     }
@@ -420,6 +417,11 @@ public class TestIcebergFileOperations
         assertUpdate("INSERT INTO test_read_part_key(key, data) VALUES ('p1', '1-abc'), ('p1', '1-def'), ('p2', '2-abc'), ('p2', '2-def')", 4);
         assertUpdate("INSERT INTO test_read_part_key(key, data) VALUES ('p1', '1-baz'), ('p2', '2-baz')", 2);
 
+        // Without aggregation pushdown, the splits of partition-only queries must not open the data files
+        Session withoutAggregationPushdown = Session.builder(getSession())
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), AGGREGATION_PUSHDOWN_ENABLED, "false")
+                .build();
+
         // Read partition and data columns
         assertFileSystemAccesses(
                 "SELECT key, max(data) FROM test_read_part_key GROUP BY key",
@@ -434,6 +436,7 @@ public class TestIcebergFileOperations
 
         // Read partition column only
         assertFileSystemAccesses(
+                withoutAggregationPushdown,
                 "SELECT key, count(*) FROM test_read_part_key GROUP BY key",
                 ALL_FILES,
                 ImmutableMultiset.<FileOperation>builder()
@@ -445,6 +448,7 @@ public class TestIcebergFileOperations
 
         // Read partition column only, one partition only
         assertFileSystemAccesses(
+                withoutAggregationPushdown,
                 "SELECT count(*) FROM test_read_part_key WHERE key = 'p1'",
                 ALL_FILES,
                 ImmutableMultiset.<FileOperation>builder()
@@ -470,6 +474,7 @@ public class TestIcebergFileOperations
 
         // Read only row count
         assertFileSystemAccesses(
+                withoutAggregationPushdown,
                 "SELECT count(*) FROM test_read_part_key",
                 ALL_FILES,
                 ImmutableMultiset.<FileOperation>builder()
@@ -497,8 +502,10 @@ public class TestIcebergFileOperations
                 "INSERT INTO test_read_whole_splittable_file SELECT 'single partition', comment FROM tpch.tiny.orders",
                 15000);
 
+        // Without aggregation pushdown, the splits of partition-only queries must not open the data files
         Session session = Session.builder(getSession())
                 .setCatalogSessionProperty(catalog, IcebergSessionProperties.SPLIT_SIZE, "1kB")
+                .setCatalogSessionProperty(catalog, AGGREGATION_PUSHDOWN_ENABLED, "false")
                 .build();
 
         // Read partition column only
@@ -526,6 +533,56 @@ public class TestIcebergFileOperations
                         .build());
 
         assertUpdate("DROP TABLE test_read_whole_splittable_file");
+    }
+
+    @Test
+    public void testAggregationPushdown()
+    {
+        assertUpdate("DROP TABLE IF EXISTS test_aggregation_pushdown");
+        assertUpdate("CREATE TABLE test_aggregation_pushdown(x bigint, part bigint) WITH (partitioning = ARRAY['part'])");
+        // A single data manifest, since a declined scan stops reading manifests as soon as it finds a delete file
+        assertUpdate("INSERT INTO test_aggregation_pushdown VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 1), (6, 2)", 6);
+
+        // Answered from the manifests, so no data file is opened
+        assertFileSystemAccesses(
+                "SELECT count(*), min(x), max(x) FROM test_aggregation_pushdown",
+                ALL_FILES,
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(MANIFEST, "InputFile.newStream"))
+                        .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.length"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))
+                        .build());
+
+        assertUpdate("DELETE FROM test_aggregation_pushdown WHERE x = 1", 1);
+
+        // Declined because of the delete file. Planning reads the manifests once, however many optimizer passes try the
+        // pushdown, and split generation reads them again.
+        assertFileSystemAccesses(
+                "SELECT count(*), min(x), max(x) FROM test_aggregation_pushdown WHERE part = 1",
+                ALL_FILES,
+                ImmutableMultiset.<FileOperation>builder()
+                        .addCopies(new FileOperation(MANIFEST, "InputFile.newStream"), 4)
+                        .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.length"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))
+                        // The data file of the partition and the position delete file
+                        .addCopies(new FileOperation(DATA, "InputFile.newInput"), 2)
+                        .build());
+
+        // Without a filter, the delete manifest in the manifest list declines the pushdown before any manifest is read
+        assertFileSystemAccesses(
+                "SELECT count(*), min(x), max(x) FROM test_aggregation_pushdown",
+                ALL_FILES,
+                ImmutableMultiset.<FileOperation>builder()
+                        .addCopies(new FileOperation(MANIFEST, "InputFile.newStream"), 2)
+                        .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.length"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))
+                        .addCopies(new FileOperation(DATA, "InputFile.newInput"), 3)
+                        .build());
+
+        assertUpdate("DROP TABLE test_aggregation_pushdown");
     }
 
     @Test
@@ -715,8 +772,21 @@ public class TestIcebergFileOperations
                         .addCopies(new FileOperation(MANIFEST, "InputFile.newStream"), 2)
                         .build());
 
-        // Different columns projected from t1 and t2 prevents reuse of statistics from IcebergMetadata#tableStatisticsCache
+        // Different columns projected from t1 and t2 are read in one pass, because the statistics of both are fetched together
         assertFileSystemAccesses("EXPLAIN SELECT t1.name FROM test_self_join t1 JOIN test_self_join t2 ON t1.name = t2.id",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.length"))
+                        .add(new FileOperation(SNAPSHOT, "InputFile.newStream"))
+                        .add(new FileOperation(MANIFEST, "InputFile.newStream"))
+                        .build());
+
+        // Without concurrent metadata, the statistics of t2 are read again for the columns t1 did not need
+        assertFileSystemAccesses(
+                Session.builder(getSession())
+                        .setSystemProperty(CONCURRENT_METADATA_ENABLED, "false")
+                        .build(),
+                "EXPLAIN SELECT t1.name FROM test_self_join t1 JOIN test_self_join t2 ON t1.name = t2.id",
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(METADATA_JSON, "InputFile.newStream"))
                         .add(new FileOperation(SNAPSHOT, "InputFile.length"))

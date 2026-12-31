@@ -87,6 +87,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.OptionalLong;
 import java.util.Properties;
 import java.util.Random;
 import java.util.concurrent.ExecutorService;
@@ -599,7 +600,6 @@ public class TestOrcPageSourceMemoryTracking
                     Optional.empty(),
                     Optional.empty(),
                     Optional.empty(),
-                    false,
                     NO_ACID_TRANSACTION,
                     columnMappings,
                     memoryContext).orElseThrow();
@@ -644,6 +644,7 @@ public class TestOrcPageSourceMemoryTracking
                     types,
                     DataSize.ofBytes(0),
                     0,
+                    OptionalLong.empty(),
                     newSimpleAggregatedMemoryContext());
             SourceOperator operator = sourceOperatorFactory.createOperator(driverContext);
             operator.addSplit(new Split(TEST_CATALOG_HANDLE, TestingSplit.createLocalSplit()));

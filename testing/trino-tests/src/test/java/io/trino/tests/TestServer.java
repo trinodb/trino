@@ -44,7 +44,6 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
 import java.net.URI;
-import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -283,16 +282,14 @@ public class TestServer
         String tableName = "memory.default.test_version_on_compiler_failed";
         try (TestingTrinoClient testingClient = new TestingTrinoClient(server, testSessionBuilder().build())) {
             testingClient.execute("DROP TABLE IF EXISTS " + tableName);
-            testingClient.execute("CREATE TABLE " + tableName + " AS SELECT '' as foo");
+            testingClient.execute("CREATE TABLE " + tableName + " AS SELECT CAST('' AS varchar) as foo");
 
             // This query is designed to cause a compile failure, and hopefully not run too long.
             // The exact query is not important, just that it causes a failure.
-            String array = IntStream.range(0, 254)
-                    .mapToObj(_ -> "foo")
-                    .collect(joining(", ", "ARRAY[", "]"));
-            String query = "SELECT " +
-                    String.join(" || ", Collections.nCopies(10, array)) +
-                    "FROM " + tableName;
+            String expression = IntStream.range(0, 9_000)
+                    .mapToObj(i -> format("WHEN foo = '%s' THEN 'x%s'", i, i))
+                    .collect(joining(" ", "CASE ", " ELSE foo END"));
+            String query = "SELECT " + expression + " FROM " + tableName;
 
             checkVersionOnError(query, "TrinoException: Failed to execute query; (?s:.*)at io.trino.sql.gen.PageFunctionCompiler.compileProjectionClass");
         }

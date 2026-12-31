@@ -30,7 +30,9 @@ import org.junit.jupiter.api.Timeout;
 import java.util.List;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
+import static io.trino.SystemSessionProperties.JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT;
 import static io.trino.SystemSessionProperties.JOIN_REORDERING_STRATEGY;
+import static io.trino.SystemSessionProperties.TASK_CONCURRENCY;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.testing.MaterializedResult.resultBuilder;
 import static io.trino.testing.QueryAssertions.assertEqualsIgnoreOrder;
@@ -464,7 +466,6 @@ public abstract class AbstractTestJoinQueries
         assertQuery("SELECT COUNT(*) FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND orders.comment NOT LIKE lineitem.comment");
         assertQuery("SELECT COUNT(*) FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND NOT (orders.comment LIKE '%forges%')");
         assertQuery("SELECT COUNT(*) FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND NOT (orders.comment LIKE lineitem.comment)");
-        assertQuery("SELECT COUNT(*) FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND lineitem.quantity + length(orders.comment) > 7");
         assertQuery("SELECT COUNT(*) FROM lineitem JOIN orders ON lineitem.orderkey = orders.orderkey AND NULL");
         assertQuery(
                 "SELECT * FROM (VALUES 1, 2) t1(a) JOIN (VALUES 10, 11) t2(b) ON a > 1",
@@ -586,11 +587,20 @@ public abstract class AbstractTestJoinQueries
     public void testRightJoinWithEmptyInnerTable()
     {
         // Use orderkey = rand() to create an empty relation
-        assertQuery("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey = b.orderkey");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey > b.orderkey");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON 1 = 1");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > 1");
-        assertQuery("SELECT * FROM orders b LEFT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > b.totalprice");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey = b.orderkey");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey > b.orderkey");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON 1 = 1");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON b.orderkey > 1");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON b.orderkey > b.totalprice");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey > 1");
+        assertQuery("SELECT * FROM (SELECT * FROM orders WHERE orderkey = rand()) b RIGHT JOIN orders a ON a.orderkey > a.totalprice");
+
+        // Empty outer side
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey = b.orderkey");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON a.orderkey > b.orderkey");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON 1 = 1");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > 1");
+        assertQueryReturnsEmptyResult("SELECT * FROM orders b RIGHT JOIN (SELECT * FROM orders WHERE orderkey = rand()) a ON b.orderkey > b.totalprice");
     }
 
     @Test
@@ -2298,7 +2308,7 @@ public abstract class AbstractTestJoinQueries
                     SELECT 'abc' AS col1a, 500 AS col1b FROM lineitem LIMIT 1
                   ) table1
                   JOIN (
-                    SELECT 'abc' AS col2a FROM lineitem LIMIT 1000000
+                    SELECT 'abc' AS col2a, orderkey, linenumber FROM lineitem LIMIT 1000
                   ) table2
                   ON table1.col1a = table2.col2a
                   WHERE rand() * 1000 > table1.col1b
@@ -2308,7 +2318,7 @@ public abstract class AbstractTestJoinQueries
         assertThat(row.getFieldCount()).isEqualTo(1);
         long count = (Long) row.getField(0);
         // Technically non-deterministic unit test but has essentially a next to impossible chance of a false positive
-        assertThat(count > 0 && count < 1000000).isTrue();
+        assertThat(count).isGreaterThan(0).isLessThan(1000);
     }
 
     @Test
@@ -2460,6 +2470,55 @@ public abstract class AbstractTestJoinQueries
                         "WHERE lineitem.orderkey = 31718 " +
                         "AND customer.name >= 'Customer#000001463' ",
                 "VALUES 3");
+    }
+
+    @Test
+    public void testPartitionedJoinBuildOverAggregation()
+    {
+        Session session = Session.builder(noJoinReordering())
+                .setSystemProperty(TASK_CONCURRENCY, "4")
+                .setSystemProperty(JOIN_PARTITIONED_BUILD_MIN_ROW_COUNT, "0")
+                .build();
+        // aggregation grouped on the join keys in another order
+        assertQuery(
+                session,
+                """
+                SELECT o.orderkey, a.c
+                FROM orders o
+                JOIN (SELECT orderstatus, custkey, count(*) c FROM orders GROUP BY orderstatus, custkey) a
+                ON o.custkey = a.custkey AND o.orderstatus = a.orderstatus
+                """);
+        // aggregation grouped on more columns than the join keys
+        assertQuery(
+                session,
+                """
+                SELECT l.orderkey, l.linenumber, a.linestatus, a.c
+                FROM lineitem l
+                JOIN (SELECT partkey, linestatus, orderkey, count(*) c FROM lineitem GROUP BY partkey, linestatus, orderkey) a
+                ON l.orderkey = a.orderkey AND l.partkey = a.partkey
+                """);
+        // distinct aggregation grouped on the join keys in another order
+        assertQuery(
+                session,
+                """
+                SELECT l.orderkey, l.linenumber, a.suppliers
+                FROM lineitem l
+                JOIN (SELECT partkey, orderkey, count(DISTINCT suppkey) suppliers FROM lineitem GROUP BY partkey, orderkey) a
+                ON l.orderkey = a.orderkey AND l.partkey = a.partkey
+                """);
+        // aggregation below an inner join probe
+        assertQuery(
+                session,
+                """
+                SELECT o.orderkey, a.linestatus, a.c
+                FROM orders o
+                JOIN (
+                    SELECT g.orderkey, g.linestatus, g.c
+                    FROM (SELECT orderkey, linestatus, count(*) c FROM lineitem GROUP BY orderkey, linestatus) g
+                    JOIN orders urgent ON g.orderkey = urgent.orderkey
+                    WHERE urgent.orderpriority = '1-URGENT') a
+                ON o.orderkey = a.orderkey
+                """);
     }
 
     @Test

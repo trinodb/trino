@@ -571,6 +571,37 @@ public class TestMathFunctions
     }
 
     @Test
+    public void testCeilDecimalMaxScale()
+    {
+        assertThat(assertions.function("ceiling", "DECIMAL '.00000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("1", createDecimalType(1)));
+
+        assertThat(assertions.function("ceiling", "DECIMAL '-.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+    }
+
+    @Test
     public void testTruncate()
     {
         // DOUBLE
@@ -1084,6 +1115,37 @@ public class TestMathFunctions
 
         assertThat(assertions.function("floor", "NUMBER '-Infinity'"))
                 .isEqualTo(number(Double.NEGATIVE_INFINITY));
+    }
+
+    @Test
+    public void testFloorDecimalMaxScale()
+    {
+        assertThat(assertions.function("floor", "DECIMAL '.00000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.00000000000000000000000000000000000001'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.49999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.50000000000000000000000000000000000000'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("0", createDecimalType(1)));
+
+        assertThat(assertions.function("floor", "DECIMAL '-.99999999999999999999999999999999999999'"))
+                .isEqualTo(decimal("-1", createDecimalType(1)));
     }
 
     @Test
@@ -2558,6 +2620,12 @@ public class TestMathFunctions
         assertThat(assertions.function("round", "DECIMAL '-123456789012345678.99'", "-30"))
                 .isEqualTo(decimal("0.00", createDecimalType(21, 2)));
 
+        assertThat(assertions.function("round", "DECIMAL '12345678901234567890'", "-39"))
+                .isEqualTo(decimal("0", createDecimalType(21)));
+
+        assertThat(assertions.function("round", "DECIMAL '123456789012345678'", "INTEGER '-2147483648'"))
+                .isEqualTo(decimal("0", createDecimalType(19)));
+
         assertThat(assertions.function("round", "DECIMAL '9999999999999999999999999999999999999.9'", "1"))
                 .isEqualTo(decimal("9999999999999999999999999999999999999.9", createDecimalType(38, 1)));
 
@@ -2737,6 +2805,28 @@ public class TestMathFunctions
 
         assertThat(assertions.function("round", "NUMBER '12345678901234567890.123456789'", "-5"))
                 .isEqualTo(number("123456789012346E+5"));
+
+        // NUMBER with decimals far outside the digits of the value
+        assertThat(assertions.function("round", "NUMBER '123.456'", "2147483647"))
+                .isEqualTo(number("123.456"));
+
+        assertThat(assertions.function("round", "NUMBER '123.456'", "INTEGER '-2147483648'"))
+                .isEqualTo(number("0"));
+
+        // NUMBER with decimals just above the leading digit
+        assertThat(assertions.function("round", "NUMBER '499'", "-3"))
+                .isEqualTo(number("0"));
+
+        assertThat(assertions.function("round", "NUMBER '500'", "-3"))
+                .isEqualTo(number("1E+3"));
+
+        assertThat(assertions.function("round", "NUMBER '99'", "-3"))
+                .isEqualTo(number("0"));
+
+        // NUMBER result out of range
+        assertTrinoExceptionThrownBy(assertions.function("round", "NUMBER '95e16384'", "-16385")::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage("NUMBER value out of range");
 
         // NUMBER with NaN and Infinity
         assertThat(assertions.function("round", "NUMBER 'NaN'", "0"))

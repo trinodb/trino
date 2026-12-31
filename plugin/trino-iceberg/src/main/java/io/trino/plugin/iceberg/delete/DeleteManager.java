@@ -48,7 +48,6 @@ import static io.airlift.concurrent.MoreFutures.addExceptionCallback;
 import static io.airlift.concurrent.MoreFutures.getDone;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergUtil.getProjectedColumns;
-import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
 import static java.util.function.Function.identity;
 
@@ -222,10 +221,7 @@ public class DeleteManager
                             .filter(i -> readColumns.get(i).isRowPositionColumn())
                             .boxed()
                             .collect(onlyElement());
-                    return PageFilter.of((page, position) -> {
-                        long filePosition = BIGINT.getLong(page.getBlock(filePositionChannel), position);
-                        return !vector.isRowDeleted(filePosition);
-                    });
+                    return vector.createPageFilter(filePositionChannel);
                 });
 
         ImmutableList.Builder<PageFilter> deleteFiltersBuilder = ImmutableList.builder();

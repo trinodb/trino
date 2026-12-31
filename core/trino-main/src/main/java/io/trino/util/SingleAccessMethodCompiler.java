@@ -13,31 +13,34 @@
  */
 package io.trino.util;
 
-import com.google.common.collect.ImmutableList;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.expression.BytecodeExpression;
-import io.trino.sql.gen.CallSiteBinder;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.TryCatch;
 
 import java.lang.invoke.MethodHandle;
 import java.lang.reflect.Method;
-import java.lang.reflect.Modifier;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.List;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.SYNTHETIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.trino.sql.gen.BytecodeUtils.invoke;
+import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.classfile.BytecodeExpressions.boundMethodHandle;
+import static io.airlift.classfile.BytecodeExpressions.newInstance;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.getSingleAbstractMethod;
+import static io.trino.util.CompilerUtils.isPublicAccessible;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static io.trino.util.CompilerUtils.returnExpression;
 import static java.lang.invoke.MethodType.methodType;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.SYNTHETIC;
+import static java.util.Objects.requireNonNull;
 
 public final class SingleAccessMethodCompiler
 {
@@ -46,39 +49,68 @@ public final class SingleAccessMethodCompiler
     // Note: this currently only handles interfaces, and has no mechanism to declare generic types.
     public static <T> T compileSingleAccessMethod(String suggestedClassName, Class<T> interfaceType, MethodHandle methodHandle)
     {
-        ClassDefinition classDefinition = new ClassDefinition(
-                a(PUBLIC, FINAL, SYNTHETIC),
-                makeClassName(suggestedClassName),
-                type(Object.class),
-                type(interfaceType));
+        requireNonNull(suggestedClassName, "suggestedClassName is null");
+        requireNonNull(interfaceType, "interfaceType is null");
+        requireNonNull(methodHandle, "methodHandle is null");
+        checkArgument(interfaceType.isInterface(), "%s is not an interface", interfaceType.getName());
+        checkArgument(isPublicAccessible(interfaceType), "%s is not public or not exported", interfaceType.getName());
 
-        classDefinition.declareDefaultConstructor(a(PUBLIC));
+        ClassDefinition classDefinition = ClassDefinition.define(makeClassDesc(suggestedClassName))
+                .access(PUBLIC, FINAL, SYNTHETIC)
+                .addInterface(interfaceType);
+
+        classDefinition.defaultConstructor().access(PUBLIC);
 
         Method method = getSingleAbstractMethod(interfaceType);
         Class<?>[] parameterTypes = method.getParameterTypes();
         MethodHandle adaptedMethodHandle = methodHandle.asType(methodType(method.getReturnType(), parameterTypes));
 
-        List<Parameter> parameters = new ArrayList<>();
+        Parameter[] parameters = new Parameter[parameterTypes.length];
         for (int i = 0; i < parameterTypes.length; i++) {
-            parameters.add(arg("arg" + i, parameterTypes[i]));
+            parameters[i] = arg("arg" + i, parameterTypes[i]);
         }
 
-        MethodDefinition methodDefinition = classDefinition.declareMethod(
-                a(PUBLIC),
-                method.getName(),
-                type(method.getReturnType()),
-                parameters);
+        MethodDefinition methodDefinition = classDefinition.method(
+                        method.getName(),
+                        method.getReturnType(),
+                        parameters)
+                .access(PUBLIC);
 
-        CallSiteBinder callSiteBinder = new CallSiteBinder();
-        BytecodeExpression invocation = invoke(
-                callSiteBinder.bind(adaptedMethodHandle),
-                method.getName(),
-                ImmutableList.<BytecodeExpression>copyOf(parameters));
-        if (method.getReturnType() != void.class) {
-            invocation = invocation.ret();
+        List<Class<? extends Throwable>> declaredCheckedExceptions = new ArrayList<>();
+        boolean declaresThrowable = false;
+        for (Class<?> exceptionType : method.getExceptionTypes()) {
+            Class<? extends Throwable> throwableType = exceptionType.asSubclass(Throwable.class);
+            methodDefinition.addException(throwableType);
+            if (throwableType == Throwable.class) {
+                declaresThrowable = true;
+            }
+            else if (!RuntimeException.class.isAssignableFrom(throwableType) && !Error.class.isAssignableFrom(throwableType)) {
+                declaredCheckedExceptions.add(throwableType);
+            }
         }
-        methodDefinition.getBody().append(invocation);
-        Class<? extends T> newClass = defineHiddenClass(classDefinition, interfaceType, interfaceType, callSiteBinder.getClassData());
+
+        BytecodeExpression invocation = boundMethodHandle(adaptedMethodHandle).invoke(parameters);
+        if (declaresThrowable) {
+            returnExpression(methodDefinition.body(), invocation);
+        }
+        else {
+            CodeBlock.Builder tryBody = blockBuilder();
+            returnExpression(tryBody, invocation);
+
+            // Reproduce MethodHandleProxies rethrow-or-wrap semantics: rethrow unchecked and declared exceptions, wrap all others
+            TryCatch.Builder tryCatch = TryCatch.builder()
+                    .tryBlock(tryBody.build())
+                    .catching(RuntimeException.class, "e", (catchBody, e) -> catchBody.throwObject(e))
+                    .catching(Error.class, "e", (catchBody, e) -> catchBody.throwObject(e));
+            for (Class<? extends Throwable> declaredException : declaredCheckedExceptions.stream().distinct().toList()) {
+                tryCatch.catching(declaredException, "e", (catchBody, e) -> catchBody.throwObject(e));
+            }
+            tryCatch.catching(Throwable.class, "e", (catchBody, e) ->
+                    catchBody.throwObject(newInstance(UndeclaredThrowableException.class, e)));
+            methodDefinition.body().append(tryCatch.build());
+        }
+
+        Class<? extends T> newClass = defineHiddenClass(classDefinition.build(), interfaceType, interfaceType);
         try {
             return newClass
                     .getDeclaredConstructor()
@@ -87,33 +119,5 @@ public final class SingleAccessMethodCompiler
         catch (ReflectiveOperationException e) {
             throw new RuntimeException(e);
         }
-    }
-
-    private static <T> Method getSingleAbstractMethod(Class<T> interfaceType)
-    {
-        List<Method> interfaceMethods = Arrays.stream(interfaceType.getMethods())
-                .filter(m -> Modifier.isAbstract(m.getModifiers()))
-                .filter(m -> Modifier.isPublic(m.getModifiers()))
-                .filter(SingleAccessMethodCompiler::notJavaObjectMethod)
-                .collect(toImmutableList());
-        if (interfaceMethods.size() != 1) {
-            throw new IllegalArgumentException(interfaceType.getSimpleName() + "  does not have a single abstract method");
-        }
-        return interfaceMethods.get(0);
-    }
-
-    private static boolean notJavaObjectMethod(Method method)
-    {
-        return !methodMatches(method, "toString", String.class) &&
-                !methodMatches(method, "hashCode", int.class) &&
-                !methodMatches(method, "equals", boolean.class, Object.class);
-    }
-
-    private static boolean methodMatches(Method method, String name, Class<?> returnType, Class<?>... parameterTypes)
-    {
-        return method.getParameterCount() == parameterTypes.length &&
-                method.getReturnType() == returnType &&
-                name.equals(method.getName()) &&
-                Arrays.equals(method.getParameterTypes(), parameterTypes);
     }
 }

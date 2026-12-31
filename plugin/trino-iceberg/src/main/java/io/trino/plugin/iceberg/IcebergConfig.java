@@ -26,6 +26,7 @@ import io.airlift.units.MinDataSize;
 import io.airlift.units.MinRatio;
 import io.airlift.units.Ratio;
 import io.trino.filesystem.Location;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.configuration.ThreadCountParser;
 import io.trino.plugin.hive.HiveCompressionOption;
 import jakarta.validation.constraints.AssertFalse;
@@ -42,6 +43,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.parquet.writer.VariantShreddingMode.PRESERVE;
 import static io.trino.plugin.iceberg.CatalogType.HIVE_METASTORE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
@@ -77,7 +79,9 @@ public class IcebergConfig
     private Duration dynamicFilteringWaitTimeout = new Duration(1, SECONDS);
     private boolean tableStatisticsEnabled = true;
     private boolean collectExtendedStatisticsOnWrite = true;
+    private NdvSketchAlgorithm ndvSketchAlgorithm = NdvSketchAlgorithm.THETA;
     private boolean projectionPushdownEnabled = true;
+    private boolean aggregationPushdownEnabled = true;
     private boolean registerTableProcedureEnabled;
     private boolean addFilesProcedureEnabled;
     private Optional<String> hiveCatalogName = Optional.empty();
@@ -113,7 +117,10 @@ public class IcebergConfig
     private boolean bucketExecutionEnabled = true;
     private ParquetFooterCacheType parquetFooterCacheType = NONE;
     private DataSize parquetFooterCacheMemoryMaxSize = DataSize.of(10, MEGABYTE);
+    private boolean parquetPrefetchEnabled;
+    private DataSize parquetPrefetchMaxSize = DataSize.of(32, MEGABYTE);
     private int domainCompactionThreshold = 1000;
+    private VariantShreddingMode parquetVariantShreddingMode = PRESERVE;
 
     public CatalogType getCatalogType()
     {
@@ -283,16 +290,43 @@ public class IcebergConfig
         return this;
     }
 
+    @NotNull
+    public NdvSketchAlgorithm getNdvSketchAlgorithm()
+    {
+        return ndvSketchAlgorithm;
+    }
+
+    @Config("iceberg.extended-statistics.ndv-sketch-algorithm")
+    @ConfigDescription("Algorithm for number of distinct values (NDV) statistics sketches")
+    public IcebergConfig setNdvSketchAlgorithm(NdvSketchAlgorithm ndvSketchAlgorithm)
+    {
+        this.ndvSketchAlgorithm = ndvSketchAlgorithm;
+        return this;
+    }
+
     public boolean isProjectionPushdownEnabled()
     {
         return projectionPushdownEnabled;
     }
 
     @Config("iceberg.projection-pushdown-enabled")
-    @ConfigDescription("Read only required fields from a row type")
+    @ConfigDescription("Read only required fields of ROW and VARIANT columns")
     public IcebergConfig setProjectionPushdownEnabled(boolean projectionPushdownEnabled)
     {
         this.projectionPushdownEnabled = projectionPushdownEnabled;
+        return this;
+    }
+
+    public boolean isAggregationPushdownEnabled()
+    {
+        return aggregationPushdownEnabled;
+    }
+
+    @Config("iceberg.aggregation-pushdown-enabled")
+    @ConfigDescription("Answer count, min, and max aggregations from table metadata when the file statistics are exact")
+    public IcebergConfig setAggregationPushdownEnabled(boolean aggregationPushdownEnabled)
+    {
+        this.aggregationPushdownEnabled = aggregationPushdownEnabled;
         return this;
     }
 
@@ -762,6 +796,34 @@ public class IcebergConfig
         return this;
     }
 
+    public boolean isParquetPrefetchEnabled()
+    {
+        return parquetPrefetchEnabled;
+    }
+
+    @Config("iceberg.parquet-prefetch.enabled")
+    @ConfigDescription("Read Parquet column data from object storage ahead of its use")
+    public IcebergConfig setParquetPrefetchEnabled(boolean parquetPrefetchEnabled)
+    {
+        this.parquetPrefetchEnabled = parquetPrefetchEnabled;
+        return this;
+    }
+
+    @NotNull
+    @MinDataSize("0B")
+    public DataSize getParquetPrefetchMaxSize()
+    {
+        return parquetPrefetchMaxSize;
+    }
+
+    @Config("iceberg.parquet-prefetch.max-size")
+    @ConfigDescription("Maximum size of the Parquet column data read ahead of its use for a file")
+    public IcebergConfig setParquetPrefetchMaxSize(DataSize parquetPrefetchMaxSize)
+    {
+        this.parquetPrefetchMaxSize = parquetPrefetchMaxSize;
+        return this;
+    }
+
     @Min(1)
     public int getDomainCompactionThreshold()
     {
@@ -773,6 +835,20 @@ public class IcebergConfig
     public IcebergConfig setDomainCompactionThreshold(int domainCompactionThreshold)
     {
         this.domainCompactionThreshold = domainCompactionThreshold;
+        return this;
+    }
+
+    @NotNull
+    public VariantShreddingMode getParquetVariantShreddingMode()
+    {
+        return parquetVariantShreddingMode;
+    }
+
+    @Config("iceberg.parquet-variant-shredding-mode")
+    @ConfigDescription("Default shredding of variant columns when writing Parquet files")
+    public IcebergConfig setParquetVariantShreddingMode(VariantShreddingMode parquetVariantShreddingMode)
+    {
+        this.parquetVariantShreddingMode = parquetVariantShreddingMode;
         return this;
     }
 }

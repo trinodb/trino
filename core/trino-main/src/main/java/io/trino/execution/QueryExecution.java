@@ -68,6 +68,12 @@ public interface QueryExecution
 
     DataSize getTotalMemoryReservation();
 
+    DataSize getPhysicalInputDataSize();
+
+    DataSize getPhysicalWrittenDataSize();
+
+    DataSize getOutputDataSize();
+
     void start();
 
     void cancelQuery();

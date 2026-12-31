@@ -15,6 +15,8 @@ package io.trino.plugin.deltalake.transactionlog.checkpoint;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Iterables;
 import com.google.common.primitives.Primitives;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.TrinoOutputStream;
@@ -28,15 +30,18 @@ import io.trino.plugin.deltalake.transactionlog.DeletionVectorEntry;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
 import io.trino.plugin.deltalake.transactionlog.ProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.RemoveFileEntry;
+import io.trino.plugin.deltalake.transactionlog.TableSnapshot.MetadataAndProtocolEntry;
 import io.trino.plugin.deltalake.transactionlog.TransactionEntry;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeJsonFileStatistics;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeParquetFileStatistics;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.block.ArrayBlockBuilder;
+import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.block.MapBlockBuilder;
 import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.block.SqlRow;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.RowType;
@@ -50,6 +55,7 @@ import tools.jackson.core.JacksonException;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -60,6 +66,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Predicates.alwaysTrue;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.MoreCollectors.onlyElement;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.convertParquetToJsonStatistics;
 import static io.trino.plugin.deltalake.transactionlog.DeltaLakeParquetStatisticsUtils.jsonValueToTrinoValue;
@@ -70,8 +77,10 @@ import static io.trino.plugin.deltalake.transactionlog.DeltaLakeSchemaSupport.se
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_CHECKPOINT_WRITE_STATS_AS_JSON_PROPERTY;
 import static io.trino.plugin.deltalake.transactionlog.MetadataEntry.DELTA_CHECKPOINT_WRITE_STATS_AS_STRUCT_PROPERTY;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.deserializePartitionValue;
+import static io.trino.spi.block.RowValueBuilder.buildRowValue;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.toMap;
 
@@ -109,7 +118,7 @@ public class CheckpointWriter
     public void write(CheckpointEntries entries, TrinoOutputFile outputFile)
             throws IOException
     {
-        try (CheckpointFileWriter writer = createWriter(entries.metadataEntry(), entries.protocolEntry(), outputFile)) {
+        try (CheckpointFileWriter writer = createWriter(entries.metadataEntry(), entries.protocolEntry(), Optional.empty(), outputFile)) {
             for (TransactionEntry transactionEntry : entries.transactionEntries()) {
                 writer.writeTransaction(transactionEntry);
             }
@@ -127,11 +136,13 @@ public class CheckpointWriter
      * Opens a checkpoint file and buffers the metadata and protocol entries. Callers stream the remaining entries through the returned writer
      * and call {@link CheckpointFileWriter#finish()} to create the file. Closing the writer before calling finish discards the file.
      * A failed finish may leave a partially written file.
+     *
+     * @param lastCheckpoint the metadata and protocol the add entries carried over from the last checkpoint were read with
      */
-    public CheckpointFileWriter createWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, TrinoOutputFile outputFile)
+    public CheckpointFileWriter createWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, Optional<MetadataAndProtocolEntry> lastCheckpoint, TrinoOutputFile outputFile)
             throws IOException
     {
-        return new CheckpointFileWriter(metadataEntry, protocolEntry, outputFile);
+        return new CheckpointFileWriter(metadataEntry, protocolEntry, lastCheckpoint, outputFile);
     }
 
     public class CheckpointFileWriter
@@ -146,13 +157,15 @@ public class CheckpointWriter
         private final RowType removeEntryType;
         private final List<DeltaLakeColumnHandle> partitionColumns;
         private final List<RowType.Field> partitionValuesParsedFieldTypes;
+        private final Map<String, Map<String, String>> statisticsFieldNames;
+        private final Map<String, Map<String, RowTypeChange>> lastCheckpointRowTypeChanges;
         private final PageBuilder pageBuilder;
         private final TrinoOutputStream outputStream;
         private final ParquetWriter parquetWriter;
         private long entryCount;
         private boolean finished;
 
-        private CheckpointFileWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, TrinoOutputFile outputFile)
+        private CheckpointFileWriter(MetadataEntry metadataEntry, ProtocolEntry protocolEntry, Optional<MetadataAndProtocolEntry> lastCheckpoint, TrinoOutputFile outputFile)
                 throws IOException
         {
             this.metadataEntry = requireNonNull(metadataEntry, "metadataEntry is null");
@@ -193,6 +206,16 @@ public class CheckpointWriter
             this.partitionValuesParsedFieldTypes = partitionColumns.stream()
                     .map(column -> RowType.field(column.basePhysicalColumnName(), column.type()))
                     .collect(toImmutableList());
+            this.statisticsFieldNames = addEntryType.getFields().stream()
+                    .filter(field -> field.getName().orElseThrow().equals("stats_parsed"))
+                    .flatMap(field -> ((RowType) field.getType()).getFields().stream())
+                    .filter(field -> field.getType() instanceof RowType)
+                    .collect(toImmutableMap(field -> field.getName().orElseThrow(), field -> getFieldNames((RowType) field.getType())));
+            this.lastCheckpointRowTypeChanges = lastCheckpoint
+                    .map(last -> getRowTypeChanges(
+                            getStatisticsType(checkpointSchemaManager.getAddEntryType(last.metadataEntry(), last.protocolEntry(), alwaysTrue(), true, true, true)),
+                            getStatisticsType(checkpointSchemaManager.getAddEntryType(metadataEntry, protocolEntry, alwaysTrue(), true, true, true))))
+                    .orElse(ImmutableMap.of());
 
             this.pageBuilder = new PageBuilder(columnTypes);
             writeMetadataEntry(pageBuilder, metadataEntryType, metadataEntry);
@@ -222,6 +245,10 @@ public class CheckpointWriter
         public void writeAddFile(AddFileEntry addFileEntry)
                 throws IOException
         {
+            // Statistics carried over from the last checkpoint hold row columns in the fields they had then
+            if (!lastCheckpointRowTypeChanges.isEmpty() && addFileEntry.getStats().orElse(null) instanceof DeltaLakeParquetFileStatistics statistics) {
+                addFileEntry = withCurrentRowTypes(addFileEntry, statistics);
+            }
             writeAddFileEntry(
                     pageBuilder,
                     addEntryType,
@@ -230,9 +257,31 @@ public class CheckpointWriter
                     protocolEntry,
                     partitionColumns,
                     partitionValuesParsedFieldTypes,
+                    statisticsFieldNames,
                     writeStatsAsJson,
                     writeStatsAsStruct);
             entryWritten();
+        }
+
+        private AddFileEntry withCurrentRowTypes(AddFileEntry addFileEntry, DeltaLakeParquetFileStatistics statistics)
+        {
+            DeltaLakeParquetFileStatistics currentStatistics = new DeltaLakeParquetFileStatistics(
+                    statistics.getNumRecords(),
+                    statistics.getMinValues().map(values -> toCurrentRowTypes(values, lastCheckpointRowTypeChanges.get("minValues"))),
+                    statistics.getMaxValues().map(values -> toCurrentRowTypes(values, lastCheckpointRowTypeChanges.get("maxValues"))),
+                    statistics.getNullCount().map(values -> toCurrentRowTypes(values, lastCheckpointRowTypeChanges.get("nullCount"))),
+                    statistics.getTightBounds());
+            return new AddFileEntry(
+                    addFileEntry.getPath(),
+                    addFileEntry.getPartitionValues(),
+                    addFileEntry.getCanonicalPartitionValues(),
+                    addFileEntry.getSize(),
+                    addFileEntry.getModificationTime(),
+                    addFileEntry.isDataChange(),
+                    Optional.empty(),
+                    Optional.of(currentStatistics),
+                    addFileEntry.getTags(),
+                    addFileEntry.getDeletionVector());
         }
 
         public void writeRemoveFile(RemoveFileEntry removeFileEntry)
@@ -359,6 +408,7 @@ public class CheckpointWriter
             ProtocolEntry protocolEntry,
             List<DeltaLakeColumnHandle> partitionColumns,
             List<RowType.Field> partitionValuesParsedFieldTypes,
+            Map<String, Map<String, String>> statisticsFieldNames,
             boolean writeStatsAsJson,
             boolean writeStatsAsStruct)
     {
@@ -392,7 +442,7 @@ public class CheckpointWriter
                     fieldId++;
                 }
 
-                writeParsedStats(fieldBuilders.get(fieldId), entryType, addFileEntry, fieldId);
+                writeParsedStats(fieldBuilders.get(fieldId), entryType, addFileEntry, statisticsFieldNames, fieldId);
                 fieldId++;
             }
             writeStringMap(fieldBuilders.get(fieldId), entryType, fieldId, "tags", addFileEntry.getTags());
@@ -464,7 +514,7 @@ public class CheckpointWriter
         });
     }
 
-    private void writeParsedStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, int fieldId)
+    private void writeParsedStats(BlockBuilder entryBlockBuilder, RowType entryType, AddFileEntry addFileEntry, Map<String, Map<String, String>> statisticsFieldNames, int fieldId)
     {
         RowType statsType = getInternalRowType(entryType, fieldId, "stats_parsed");
         if (addFileEntry.getStats().isEmpty()) {
@@ -472,33 +522,24 @@ public class CheckpointWriter
             return;
         }
         DeltaLakeFileStatistics stats = addFileEntry.getStats().get();
+        boolean isJson = !(stats instanceof DeltaLakeParquetFileStatistics);
         ((RowBlockBuilder) entryBlockBuilder).buildEntry(fieldBuilders -> {
-            if (stats instanceof DeltaLakeParquetFileStatistics) {
-                writeLong(fieldBuilders.get(0), statsType, 0, "numRecords", stats.getNumRecords().orElse(null));
-                writeMinMaxMapAsFields(fieldBuilders.get(1), statsType, 1, "minValues", stats.getMinValues(), false, false);
-                writeMinMaxMapAsFields(fieldBuilders.get(2), statsType, 2, "maxValues", stats.getMaxValues(), false, false);
-                writeNullCountAsFields(fieldBuilders.get(3), statsType, 3, "nullCount", stats.getNullCount());
-                writeBoolean(fieldBuilders.get(4), statsType, 4, "tightBounds", stats.getTightBounds().orElse(null));
-            }
-            else {
-                int internalFieldId = 0;
+            int internalFieldId = 0;
 
-                writeLong(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "numRecords", stats.getNumRecords().orElse(null));
+            writeLong(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "numRecords", stats.getNumRecords().orElse(null));
+            internalFieldId++;
+
+            // There are no minValues or maxValues fields when no column has bounds, such as in a table of only boolean columns
+            if (statisticsFieldNames.containsKey("minValues")) {
+                writeMinMaxMapAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "minValues", stats.getMinValues(), statisticsFieldNames, isJson, false);
                 internalFieldId++;
-
-                if (statsType.getFields().stream().anyMatch(field -> field.getName().orElseThrow().equals("minValues"))) {
-                    writeMinMaxMapAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "minValues", stats.getMinValues(), true, false);
-                    internalFieldId++;
-                }
-                if (statsType.getFields().stream().anyMatch(field -> field.getName().orElseThrow().equals("maxValues"))) {
-                    writeMinMaxMapAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "maxValues", stats.getMaxValues(), true, true);
-                    internalFieldId++;
-                }
-                writeNullCountAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "nullCount", stats.getNullCount());
+                writeMinMaxMapAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "maxValues", stats.getMaxValues(), statisticsFieldNames, isJson, true);
                 internalFieldId++;
-
-                writeBoolean(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "tightBounds", stats.getTightBounds().orElse(null));
             }
+            writeNullCountAsFields(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "nullCount", stats.getNullCount(), statisticsFieldNames);
+            internalFieldId++;
+
+            writeBoolean(fieldBuilders.get(internalFieldId), statsType, internalFieldId, "tightBounds", stats.getTightBounds().orElse(null));
         });
     }
 
@@ -519,16 +560,53 @@ public class CheckpointWriter
         });
     }
 
-    private void writeMinMaxMapAsFields(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values, boolean isJson, boolean upperBound)
+    private void writeMinMaxMapAsFields(
+            BlockBuilder blockBuilder,
+            RowType type,
+            int fieldId,
+            String fieldName,
+            Optional<Map<String, Object>> values,
+            Map<String, Map<String, String>> statisticsFieldNames,
+            boolean isJson,
+            boolean upperBound)
     {
         RowType.Field valuesField = validateAndGetField(type, fieldId, fieldName);
         RowType valuesFieldType = (RowType) valuesField.getType();
-        writeObjectMapAsFields(blockBuilder, type, fieldId, fieldName, preprocessMinMaxValues(valuesFieldType, values, isJson, upperBound));
+        writeObjectMapAsFields(blockBuilder, type, fieldId, fieldName, preprocessMinMaxValues(valuesFieldType, toFieldNames(statisticsFieldNames.get(fieldName), values), isJson, upperBound));
     }
 
-    private void writeNullCountAsFields(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values)
+    private void writeNullCountAsFields(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values, Map<String, Map<String, String>> statisticsFieldNames)
     {
-        writeObjectMapAsFields(blockBuilder, type, fieldId, fieldName, preprocessNullCount(values));
+        writeObjectMapAsFields(blockBuilder, type, fieldId, fieldName, preprocessNullCount(toFieldNames(statisticsFieldNames.get(fieldName), values)));
+    }
+
+    /**
+     * Keys each value by its field name, matched exactly or else ignoring case because logs can hold
+     * an upper case name in lower case, and drops keys that match no field.
+     */
+    private static Optional<Map<String, Object>> toFieldNames(Map<String, String> fieldNames, Optional<Map<String, Object>> valuesOptional)
+    {
+        return valuesOptional.map(values -> {
+            if (values.keySet().stream().allMatch(name -> name.equals(fieldNames.get(name)))) {
+                return values;
+            }
+            Map<String, Object> valuesByFieldName = new HashMap<>();
+            values.forEach((name, value) -> {
+                String fieldName = fieldNames.get(name);
+                if (name.equals(fieldName)) {
+                    valuesByFieldName.put(fieldName, value);
+                    return;
+                }
+                if (fieldName == null) {
+                    fieldName = fieldNames.get(name.toLowerCase(ENGLISH));
+                }
+                if (fieldName != null) {
+                    // An exact match wins
+                    valuesByFieldName.putIfAbsent(fieldName, value);
+                }
+            });
+            return valuesByFieldName;
+        });
     }
 
     private void writeObjectMapAsFields(BlockBuilder blockBuilder, RowType type, int fieldId, String fieldName, Optional<Map<String, Object>> values)
@@ -713,5 +791,113 @@ public class CheckpointWriter
         // anonymous row fields are not expected here
         checkArgument(field.getName().orElseThrow().equals(fieldName), "Expected %s for field %s but got %s for type %s", fieldName, fieldId, field.getName(), type);
         return field;
+    }
+
+    private static RowType getStatisticsType(RowType addEntryType)
+    {
+        return (RowType) addEntryType.getFields().stream()
+                .filter(field -> field.getName().orElseThrow().equals("stats_parsed"))
+                .collect(onlyElement())
+                .getType();
+    }
+
+    /**
+     * Finds, for each kind of statistics, the row columns whose fields differ from those in the last checkpoint.
+     */
+    private static Map<String, Map<String, RowTypeChange>> getRowTypeChanges(RowType lastCheckpointStatisticsType, RowType statisticsType)
+    {
+        Map<String, Type> lastCheckpointStatistics = getFieldTypes(lastCheckpointStatisticsType);
+        ImmutableMap.Builder<String, Map<String, RowTypeChange>> changes = ImmutableMap.builder();
+        for (Field statistics : statisticsType.getFields()) {
+            String statisticsName = statistics.getName().orElseThrow();
+            if (!(statistics.getType() instanceof RowType columnsType) || !(lastCheckpointStatistics.get(statisticsName) instanceof RowType lastCheckpointColumnsType)) {
+                continue;
+            }
+            Map<String, Type> lastCheckpointColumns = getFieldTypes(lastCheckpointColumnsType);
+            ImmutableMap.Builder<String, RowTypeChange> columnChanges = ImmutableMap.builder();
+            for (Field column : columnsType.getFields()) {
+                String columnName = column.getName().orElseThrow();
+                if (column.getType() instanceof RowType rowType && lastCheckpointColumns.get(columnName) instanceof RowType lastCheckpointRowType && !rowType.equals(lastCheckpointRowType)) {
+                    columnChanges.put(columnName, new RowTypeChange(lastCheckpointRowType, rowType));
+                }
+            }
+            Map<String, RowTypeChange> statisticsChanges = columnChanges.buildOrThrow();
+            if (!statisticsChanges.isEmpty()) {
+                changes.put(statisticsName, statisticsChanges);
+            }
+        }
+        return changes.buildOrThrow();
+    }
+
+    private static Map<String, Type> getFieldTypes(RowType type)
+    {
+        return type.getFields().stream()
+                .collect(toImmutableMap(field -> field.getName().orElseThrow(), Field::getType));
+    }
+
+    private static Map<String, Object> toCurrentRowTypes(Map<String, Object> values, @Nullable Map<String, RowTypeChange> changes)
+    {
+        if (changes == null) {
+            return values;
+        }
+        Map<String, Object> currentValues = new HashMap<>(values);
+        changes.forEach((column, change) -> {
+            if (values.get(column) instanceof SqlRow row) {
+                currentValues.put(column, toRowType(row, change.lastCheckpointType(), change.type()));
+            }
+        });
+        return currentValues;
+    }
+
+    /**
+     * Matches the fields of a row to those of the new type by name. Fields the new type does not have are left out,
+     * and fields it adds, or whose type changed, are null.
+     */
+    private static SqlRow toRowType(SqlRow row, RowType type, RowType newType)
+    {
+        int rawIndex = row.getRawIndex();
+        return buildRowValue(newType, fieldBuilders -> {
+            List<Field> newFields = newType.getFields();
+            for (int newIndex = 0; newIndex < newFields.size(); newIndex++) {
+                Field newField = newFields.get(newIndex);
+                BlockBuilder fieldBuilder = fieldBuilders.get(newIndex);
+                int index = Iterables.indexOf(type.getFields(), field -> field.getName().equals(newField.getName()));
+                if (index < 0 || row.getRawFieldBlock(index).isNull(rawIndex)) {
+                    fieldBuilder.appendNull();
+                    continue;
+                }
+                Type fieldType = type.getFields().get(index).getType();
+                Block fieldBlock = row.getRawFieldBlock(index);
+                if (fieldType.equals(newField.getType())) {
+                    fieldBuilder.append(fieldBlock.getUnderlyingValueBlock(), fieldBlock.getUnderlyingValuePosition(rawIndex));
+                }
+                else if (fieldType instanceof RowType fieldRowType && newField.getType() instanceof RowType newFieldRowType) {
+                    newFieldRowType.writeObject(fieldBuilder, toRowType(fieldRowType.getObject(fieldBlock, rawIndex), fieldRowType, newFieldRowType));
+                }
+                else {
+                    fieldBuilder.appendNull();
+                }
+            }
+        });
+    }
+
+    private record RowTypeChange(RowType lastCheckpointType, RowType type) {}
+
+    /**
+     * Maps each field name, and each field name in lower case, to the field name.
+     */
+    private static Map<String, String> getFieldNames(RowType type)
+    {
+        Map<String, String> fieldNames = new HashMap<>();
+        for (RowType.Field field : type.getFields()) {
+            // anonymous row fields are not expected here
+            String name = field.getName().orElseThrow();
+            fieldNames.put(name, name);
+        }
+        for (RowType.Field field : type.getFields()) {
+            String name = field.getName().orElseThrow();
+            fieldNames.putIfAbsent(name.toLowerCase(ENGLISH), name);
+        }
+        return ImmutableMap.copyOf(fieldNames);
     }
 }

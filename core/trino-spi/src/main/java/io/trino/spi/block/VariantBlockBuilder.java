@@ -66,21 +66,18 @@ public class VariantBlockBuilder
         this(blockBuilderStatus,
                 new VariableWidthBlockBuilder(blockBuilderStatus, expectedEntries, 64),
                 new VariableWidthBlockBuilder(blockBuilderStatus, expectedEntries, expectedBytes),
-                expectedEntries,
-                null);
+                expectedEntries);
     }
 
     private VariantBlockBuilder(
             @Nullable BlockBuilderStatus blockBuilderStatus,
             VariableWidthBlockBuilder metadataBlockBuilder,
             VariableWidthBlockBuilder valuesBlockBuilder,
-            int positionCapacity,
-            @Nullable long[] valueIsValid)
+            int positionCapacity)
     {
         this.blockBuilderStatus = blockBuilderStatus;
         this.positionCount = 0;
         this.positionCapacity = positionCapacity;
-        this.valueIsValid = valueIsValid;
         this.metadataBlockBuilder = requireNonNull(metadataBlockBuilder, "metadataBlockBuilder is null");
         this.valuesBlockBuilder = requireNonNull(valuesBlockBuilder, "valuesBlockBuilder is null");
     }
@@ -134,23 +131,18 @@ public class VariantBlockBuilder
             appendNull();
             return;
         }
+        if (variantBlock.isShredded()) {
+            writeEntry(variantBlock.getVariant(position));
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
-        int startOffset = variantBlock.getOffsetBase();
+        int rawPosition = variantBlock.getOffsetBase() + position;
 
-        appendToField(rawMetadataBlock, startOffset + position, metadataBlockBuilder);
-        appendToField(rawValuesBlock, startOffset + position, valuesBlockBuilder);
+        metadataBlockBuilder.append(rawMetadataBlock.getUnderlyingValueBlock(), rawMetadataBlock.getUnderlyingValuePosition(rawPosition));
+        valuesBlockBuilder.append(rawValuesBlock.getUnderlyingValueBlock(), rawValuesBlock.getUnderlyingValuePosition(rawPosition));
         entryAdded(false);
-    }
-
-    private static void appendToField(Block fieldBlock, int position, BlockBuilder fieldBlockBuilder)
-    {
-        switch (fieldBlock) {
-            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.append(rleBlock.getValue(), 0);
-            case DictionaryBlock dictionaryBlock -> fieldBlockBuilder.append(dictionaryBlock.getDictionary(), dictionaryBlock.getId(position));
-            case ValueBlock valueBlock -> fieldBlockBuilder.append(valueBlock, position);
-        }
     }
 
     @Override
@@ -162,13 +154,19 @@ public class VariantBlockBuilder
 
         VariantBlock variantBlock = (VariantBlock) block;
         ensureCapacity(positionCount + length);
+        if (variantBlock.isShredded()) {
+            for (int i = 0; i < length; i++) {
+                append(variantBlock, offset + i);
+            }
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
         int startOffset = variantBlock.getOffsetBase();
 
-        appendRangeToField(rawMetadataBlock, startOffset + offset, length, metadataBlockBuilder);
-        appendRangeToField(rawValuesBlock, startOffset + offset, length, valuesBlockBuilder);
+        metadataBlockBuilder.appendBlockRange(rawMetadataBlock, startOffset + offset, length);
+        valuesBlockBuilder.appendBlockRange(rawValuesBlock, startOffset + offset, length);
 
         long[] rawValueIsValid = variantBlock.getRawValueIsValid();
         if (rawValueIsValid == null || !hasUnsetBit(rawValueIsValid, startOffset + offset, length)) {
@@ -190,19 +188,6 @@ public class VariantBlockBuilder
         }
     }
 
-    private static void appendRangeToField(Block fieldBlock, int offset, int length, BlockBuilder fieldBlockBuilder)
-    {
-        switch (fieldBlock) {
-            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, length);
-            case DictionaryBlock dictionaryBlock -> {
-                int[] rawIds = dictionaryBlock.getRawIds();
-                int rawIdsOffset = dictionaryBlock.getRawIdsOffset();
-                fieldBlockBuilder.appendPositions(dictionaryBlock.getDictionary(), rawIds, rawIdsOffset + offset, length);
-            }
-            case ValueBlock valueBlock -> fieldBlockBuilder.appendRange(valueBlock, offset, length);
-        }
-    }
-
     @Override
     public void appendRepeated(ValueBlock block, int position, int count)
     {
@@ -212,13 +197,26 @@ public class VariantBlockBuilder
 
         VariantBlock variantBlock = (VariantBlock) block;
         ensureCapacity(positionCount + count);
+        if (variantBlock.isShredded()) {
+            if (variantBlock.isNull(position)) {
+                for (int i = 0; i < count; i++) {
+                    appendNull();
+                }
+                return;
+            }
+            Variant variant = variantBlock.getVariant(position);
+            for (int i = 0; i < count; i++) {
+                writeEntry(variant);
+            }
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
-        int startOffset = variantBlock.getOffsetBase();
+        int rawPosition = variantBlock.getOffsetBase() + position;
 
-        appendRepeatedToField(rawMetadataBlock, startOffset + position, count, metadataBlockBuilder);
-        appendRepeatedToField(rawValuesBlock, startOffset + position, count, valuesBlockBuilder);
+        metadataBlockBuilder.appendRepeated(rawMetadataBlock.getUnderlyingValueBlock(), rawMetadataBlock.getUnderlyingValuePosition(rawPosition), count);
+        valuesBlockBuilder.appendRepeated(rawValuesBlock.getUnderlyingValueBlock(), rawValuesBlock.getUnderlyingValuePosition(rawPosition), count);
 
         if (variantBlock.isNull(position)) {
             initializeValidityForFirstNull();
@@ -239,15 +237,6 @@ public class VariantBlockBuilder
         }
     }
 
-    private static void appendRepeatedToField(Block fieldBlock, int position, int count, BlockBuilder fieldBlockBuilder)
-    {
-        switch (fieldBlock) {
-            case RunLengthEncodedBlock rleBlock -> fieldBlockBuilder.appendRepeated(rleBlock.getValue(), 0, count);
-            case DictionaryBlock dictionaryBlock -> fieldBlockBuilder.appendRepeated(dictionaryBlock.getDictionary(), dictionaryBlock.getId(position), count);
-            case ValueBlock valueBlock -> fieldBlockBuilder.appendRepeated(valueBlock, position, count);
-        }
-    }
-
     @Override
     public void appendPositions(ValueBlock block, int[] positions, int offset, int length)
     {
@@ -257,6 +246,12 @@ public class VariantBlockBuilder
 
         VariantBlock variantBlock = (VariantBlock) block;
         ensureCapacity(positionCount + length);
+        if (variantBlock.isShredded()) {
+            for (int i = 0; i < length; i++) {
+                append(variantBlock, positions[offset + i]);
+            }
+            return;
+        }
 
         Block rawMetadataBlock = variantBlock.getRawMetadata();
         Block rawValuesBlock = variantBlock.getRawValues();
@@ -416,8 +411,7 @@ public class VariantBlockBuilder
                 blockBuilderStatus,
                 (VariableWidthBlockBuilder) metadataBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
                 (VariableWidthBlockBuilder) valuesBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
-                BlockUtil.calculateBlockResetSize(positionCount),
-                null);
+                BlockUtil.calculateBlockResetSize(positionCount));
     }
 
     @Override
@@ -427,7 +421,6 @@ public class VariantBlockBuilder
                 blockBuilderStatus,
                 (VariableWidthBlockBuilder) metadataBlockBuilder.newBlockBuilderLike(expectedEntries, blockBuilderStatus),
                 (VariableWidthBlockBuilder) valuesBlockBuilder.newBlockBuilderLike(expectedEntries, blockBuilderStatus),
-                expectedEntries,
-                null);
+                expectedEntries);
     }
 }

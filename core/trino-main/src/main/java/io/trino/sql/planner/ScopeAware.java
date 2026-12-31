@@ -24,6 +24,7 @@ import io.trino.sql.tree.Identifier;
 import io.trino.sql.tree.Node;
 import io.trino.sql.tree.SampledRelation;
 
+import java.util.IdentityHashMap;
 import java.util.Optional;
 import java.util.OptionalInt;
 
@@ -58,19 +59,21 @@ public class ScopeAware<T extends Node>
     private final T node;
     private final int hash;
 
-    private ScopeAware(Analysis analysis, Scope scope, T node)
+    private ScopeAware(Analysis analysis, Scope queryScope, T node, int hash)
     {
-        requireNonNull(scope, "scope is null");
-
-        this.queryScope = scope.getQueryBoundaryScope();
+        this.queryScope = requireNonNull(queryScope, "queryScope is null");
         this.analysis = requireNonNull(analysis, "analysis is null");
         this.node = requireNonNull(node, "node is null");
-        this.hash = treeHash(node, this::scopeAwareHash);
+        this.hash = hash;
     }
 
     public static <T extends Node> ScopeAware<T> scopeAwareKey(T node, Analysis analysis, Scope scope)
     {
-        return new ScopeAware<>(analysis, scope, node);
+        requireNonNull(analysis, "analysis is null");
+        requireNonNull(scope, "scope is null");
+        requireNonNull(node, "node is null");
+        Scope queryScope = scope.getQueryBoundaryScope();
+        return new ScopeAware<>(analysis, queryScope, node, treeHash(node, child -> scopeAwareHash(child, analysis, queryScope)));
     }
 
     public T getNode()
@@ -124,7 +127,7 @@ public class ScopeAware<T extends Node>
      * - leftField.getFieldId().equals(rightField.getFieldId()) == true
      * Both fields would seem to have different hashes but be equal to each other.
      * However, this cannot happen because we *require* that both expressions being compared be
-     * rooted in the same "query scope" (i.e., sub-scopes that are local to each other) -- see ScopeAwareKey.equals().
+     * rooted in the same "query scope" (i.e., sub-scopes that are local to each other) -- see ScopeAware.equals().
      * If both fields have the same field id, by definition they will produce the same result for hasOuterParent().
      */
     private Boolean scopeAwareComparison(Node left, Node right)
@@ -178,7 +181,7 @@ public class ScopeAware<T extends Node>
         return null;
     }
 
-    private OptionalInt scopeAwareHash(Node node)
+    private static OptionalInt scopeAwareHash(Node node, Analysis analysis, Scope queryScope)
     {
         if (node instanceof Expression expression) {
             if (analysis.isColumnReference(expression)) {
@@ -201,5 +204,63 @@ public class ScopeAware<T extends Node>
         }
 
         return OptionalInt.empty();
+    }
+
+    /**
+     * Memoizes scope-aware AST hashes by node identity for repeated lookups within the same analysis and scope.
+     * <p>
+     * Contracts:
+     * <ul>
+     *     <li>{@link #hash(Node)} must produce the same value as {@code ScopeAware.scopeAwareKey(node, analysis, scope).hashCode()},
+     *     so the child-hash fold must stay in step with {@link io.trino.sql.util.AstUtils#treeHash}.</li>
+     *     <li>Cached hashes assume the {@link Analysis} state for hashed nodes does not change while this hasher is in use.</li>
+     * </ul>
+     */
+    public static final class Hasher
+    {
+        private final Analysis analysis;
+        private final Scope queryScope;
+        private final IdentityHashMap<Node, Integer> hashes = new IdentityHashMap<>();
+
+        public Hasher(Analysis analysis, Scope scope)
+        {
+            this.analysis = requireNonNull(analysis, "analysis is null");
+            this.queryScope = requireNonNull(scope, "scope is null").getQueryBoundaryScope();
+        }
+
+        public int hash(Node node)
+        {
+            requireNonNull(node, "node is null");
+            return hashNode(node);
+        }
+
+        private int hashNode(Node node)
+        {
+            Integer cached = hashes.get(node);
+            if (cached != null) {
+                return cached;
+            }
+
+            int hash;
+            OptionalInt leafHash = scopeAwareHash(node, analysis, queryScope);
+            if (leafHash.isPresent()) {
+                hash = leafHash.orElseThrow();
+            }
+            else {
+                // Must stay in step with AstUtils.treeHash
+                hash = node.getClass().hashCode();
+                for (Node child : node.getChildren()) {
+                    hash = 31 * hash + hashNode(child);
+                }
+            }
+
+            hashes.put(node, hash);
+            return hash;
+        }
+
+        public <T extends Node> ScopeAware<T> scopeAwareKey(T node)
+        {
+            return new ScopeAware<>(analysis, queryScope, node, hash(node));
+        }
     }
 }

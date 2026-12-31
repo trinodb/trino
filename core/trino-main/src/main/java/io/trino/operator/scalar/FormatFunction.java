@@ -62,6 +62,7 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_DAY;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.spi.type.TinyintType.TINYINT;
@@ -262,7 +263,7 @@ public final class FormatFunction
 
     private static LocalTime toLocalTime(long value)
     {
-        long nanoOfDay = roundDiv(value, PICOSECONDS_PER_NANOSECOND);
+        long nanoOfDay = roundDiv(value, PICOSECONDS_PER_NANOSECOND) % NANOSECONDS_PER_DAY;
         return LocalTime.ofNanoOfDay(nanoOfDay);
     }
 

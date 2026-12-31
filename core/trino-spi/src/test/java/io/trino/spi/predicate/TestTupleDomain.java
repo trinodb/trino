@@ -35,6 +35,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -45,6 +46,8 @@ import static io.trino.spi.predicate.TupleDomain.strictUnion;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
+import static io.trino.spi.type.TestingIdType.ID;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static java.lang.String.format;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -175,6 +178,238 @@ public class TestTupleDomain
                         C, Domain.singleValue(BIGINT, 1L),
                         D, Domain.create(ValueSet.ofRanges(Range.range(DOUBLE, 5.0, true, 10.0, false)), false)));
         assertThat(TupleDomain.intersect(ImmutableList.of(tupleDomain1, tupleDomain2, tupleDomain3))).isEqualTo(expectedTupleDomain);
+    }
+
+    @Test
+    public void testIntersectListBatchedAndEdgeCases()
+    {
+        // All-equal, all(), none() combinations
+        TupleDomain<ColumnHandle> single = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 1L)));
+        assertThat(TupleDomain.intersect(List.of(single, single, single))).isSameAs(single);
+        assertThat(TupleDomain.intersect(List.of(all(), all(), all()))).isEqualTo(all());
+        assertThat(TupleDomain.intersect(List.of(all(), single, all()))).isSameAs(single);
+        assertThat(TupleDomain.intersect(List.of(single, all(), TupleDomain.none()))).isEqualTo(TupleDomain.none());
+
+        // Many BIGINT x <> i with mixed nullAllowed and single-range bounds
+        List<TupleDomain<ColumnHandle>> bigintNotEquals = new ArrayList<>();
+        for (long i = 0; i < 100; i++) {
+            Domain notEqual = Domain.create(ValueSet.ofRanges(Range.lessThan(BIGINT, i), Range.greaterThan(BIGINT, i)), i % 2 == 0);
+            bigintNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, notEqual)));
+        }
+        bigintNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(BIGINT, 10L)), true))));
+        bigintNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(BIGINT, 90L)), true))));
+        assertIntersectListMatchesSequential(bigintNotEquals);
+
+        // Many VARCHAR s <> v_i
+        List<TupleDomain<ColumnHandle>> varcharNotEquals = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            Domain notEqual = Domain.singleValue(VARCHAR, utf8Slice("val_%04d".formatted(i))).complement();
+            varcharNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, notEqual)));
+        }
+        assertIntersectListMatchesSequential(varcharNotEquals);
+
+        // Many DOUBLE d <> v_i with NaN, -0.0, 0.0, infinities, and varying nullAllowed
+        List<TupleDomain<ColumnHandle>> doubleDomains = new ArrayList<>();
+        doubleDomains.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.of(DOUBLE, -0.0).complement(), true))));
+        doubleDomains.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.of(DOUBLE, 0.0).complement(), false))));
+        doubleDomains.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.of(DOUBLE, Double.NEGATIVE_INFINITY).complement(), true))));
+        doubleDomains.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.of(DOUBLE, Double.POSITIVE_INFINITY).complement(), true))));
+        doubleDomains.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.of(DOUBLE, Double.NaN).complement(), true))));
+        for (int i = 1; i < 40; i++) {
+            doubleDomains.add(TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.of(DOUBLE, (double) i).complement(), i % 2 == 0))));
+        }
+        assertIntersectListMatchesSequential(doubleDomains);
+
+        // DOUBLE where ordered ranges become empty through batched intersection while NaN remains
+        List<TupleDomain<ColumnHandle>> doubleOnlyNaN = List.of(
+                TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(DOUBLE, List.of(1.0, 4.0, 8.0, Double.NaN)))),
+                TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(DOUBLE, List.of(2.0, 4.0, 8.0, Double.NaN)))),
+                TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(DOUBLE, List.of(3.0, 5.0, Double.NaN)))),
+                TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(DOUBLE, List.of(6.0, 7.0, Double.NaN)))));
+        assertIntersectListMatchesSequential(doubleOnlyNaN);
+        assertThat(TupleDomain.intersect(doubleOnlyNaN))
+                .isEqualTo(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(DOUBLE, Double.NaN))));
+
+        // Asymmetric discrete IN + <> through TupleDomain.intersect (covers both binary-search subtraction directions)
+        List<Object> sparseInValues = new ArrayList<>(300);
+        for (long i = 0; i < 300; i++) {
+            sparseInValues.add(i * 2);
+        }
+        List<TupleDomain<ColumnHandle>> largeInSmallNotEquals = new ArrayList<>();
+        largeInSmallNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(BIGINT, sparseInValues))));
+        largeInSmallNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 0L).complement())));
+        largeInSmallNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 100L).complement())));
+        largeInSmallNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 598L).complement())));
+        largeInSmallNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 1L).complement())));
+        assertIntersectListMatchesSequential(largeInSmallNotEquals);
+
+        List<TupleDomain<ColumnHandle>> smallInLargeNotEquals = new ArrayList<>();
+        smallInLargeNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(BIGINT, List.of(0L, 100L, 200L, 1_000L)))));
+        for (long i = 0; i < 300; i++) {
+            smallInLargeNotEquals.add(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, i).complement())));
+        }
+        assertIntersectListMatchesSequential(smallInLargeNotEquals);
+
+        // EquatableValueSet: exclusions only, and mixed inclusions + exclusions where both matter
+        List<TupleDomain<ColumnHandle>> equatableExclusions = new ArrayList<>();
+        for (long i = 0; i < 50; i++) {
+            equatableExclusions.add(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(ID, i).complement())));
+        }
+        assertIntersectListMatchesSequential(equatableExclusions);
+
+        List<TupleDomain<ColumnHandle>> equatableMixed = new ArrayList<>(equatableExclusions);
+        equatableMixed.add(TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(ID, List.of(10L, 11L, 60L, 70L, 90L)))));
+        equatableMixed.add(TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(ID, List.of(10L, 11L, 60L, 80L)))));
+        assertIntersectListMatchesSequential(equatableMixed);
+        assertThat(TupleDomain.intersect(equatableMixed))
+                .isEqualTo(TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(ID, 60L))));
+
+        // AllOrNoneValueSet through the per-column loop
+        List<TupleDomain<ColumnHandle>> allOrNoneConflict = List.of(
+                TupleDomain.withColumnDomains(Map.of(A, Domain.notNull(HYPER_LOG_LOG))),
+                TupleDomain.withColumnDomains(Map.of(A, Domain.notNull(HYPER_LOG_LOG))),
+                TupleDomain.withColumnDomains(Map.of(A, Domain.onlyNull(HYPER_LOG_LOG))));
+        assertIntersectListMatchesSequential(allOrNoneConflict);
+        assertThat(TupleDomain.intersect(allOrNoneConflict)).isEqualTo(TupleDomain.none());
+
+        // Early none rejection on 2nd occurrence before processing subsequent domains
+        List<TupleDomain<ColumnHandle>> earlyNoneConflict = List.of(
+                TupleDomain.withColumnDomains(Map.of(A, Domain.multipleValues(BIGINT, List.of(1L, 2L, 3L)))),
+                TupleDomain.withColumnDomains(Map.of(A, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 100L, true, 200L, true)), false))),
+                TupleDomain.withColumnDomains(Map.of(B, Domain.multipleValues(BIGINT, List.of(10L, 20L, 30L)))));
+        assertThat(TupleDomain.intersect(earlyNoneConflict)).isEqualTo(TupleDomain.none());
+
+        // Multi-column key ordering and merged values preserved
+        List<TupleDomain<ColumnHandle>> multiColumnDomains = List.of(
+                TupleDomain.withColumnDomains(ImmutableMap.of(
+                        C, Domain.singleValue(BIGINT, 1L).complement(),
+                        A, Domain.create(ValueSet.ofRanges(Range.greaterThan(BIGINT, 0L)), false))),
+                TupleDomain.withColumnDomains(ImmutableMap.of(
+                        B, Domain.singleValue(BIGINT, 2L).complement(),
+                        C, Domain.singleValue(BIGINT, 3L).complement())),
+                TupleDomain.withColumnDomains(ImmutableMap.of(
+                        A, Domain.create(ValueSet.ofRanges(Range.lessThan(BIGINT, 10L)), false),
+                        C, Domain.singleValue(BIGINT, 4L).complement())),
+                TupleDomain.withColumnDomains(ImmutableMap.of(
+                        C, Domain.singleValue(BIGINT, 5L).complement())));
+        TupleDomain<ColumnHandle> multiResult = TupleDomain.intersect(multiColumnDomains);
+        assertIntersectListMatchesSequential(multiColumnDomains);
+        assertThat(multiResult.getDomains().orElseThrow().keySet()).containsExactly(C, A, B);
+        assertThat(multiResult).isEqualTo(TupleDomain.withColumnDomains(ImmutableMap.of(
+                C, Domain.multipleValues(BIGINT, List.of(1L, 3L, 4L, 5L)).complement(),
+                A, Domain.create(ValueSet.ofRanges(Range.range(BIGINT, 0L, false, 10L, false)), false),
+                B, Domain.singleValue(BIGINT, 2L).complement())));
+    }
+
+    @Test
+    public void testBatchedIntersectionWithOnlyNull()
+    {
+        TupleDomain<ColumnHandle> distinctFromOne = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 1L).complement()));
+        TupleDomain<ColumnHandle> distinctFromTwo = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 2L).complement()));
+        TupleDomain<ColumnHandle> onlyNull = TupleDomain.withColumnDomains(Map.of(A, Domain.onlyNull(BIGINT)));
+        TupleDomain<ColumnHandle> threeOrNull = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 3L, true)));
+        TupleDomain<ColumnHandle> three = TupleDomain.withColumnDomains(Map.of(A, Domain.singleValue(BIGINT, 3L)));
+
+        assertThat(TupleDomain.intersect(List.of(distinctFromOne, distinctFromTwo, onlyNull, threeOrNull))).isEqualTo(onlyNull);
+        assertThat(TupleDomain.intersect(List.of(distinctFromOne, distinctFromTwo, onlyNull, three))).isEqualTo(TupleDomain.none());
+    }
+
+    @Test
+    public void testIntersectListRandomizedParity()
+    {
+        Random random = new Random(98765);
+        List<ColumnHandle> columns = List.of(A, B, C);
+        for (int iteration = 0; iteration < 200; iteration++) {
+            int count = random.nextInt(12);
+            List<TupleDomain<ColumnHandle>> tupleDomains = new ArrayList<>(count);
+            for (int i = 0; i < count; i++) {
+                int kind = random.nextInt(15);
+                if (kind == 0) {
+                    tupleDomains.add(TupleDomain.all());
+                    continue;
+                }
+                if (kind == 1) {
+                    tupleDomains.add(TupleDomain.none());
+                    continue;
+                }
+                Map<ColumnHandle, Domain> map = new LinkedHashMap<>();
+                for (ColumnHandle column : columns) {
+                    if (random.nextBoolean()) {
+                        if (column.equals(A)) {
+                            map.put(column, randomBigintDomain(random));
+                        }
+                        else if (column.equals(B)) {
+                            map.put(column, randomDoubleDomain(random));
+                        }
+                        else {
+                            map.put(column, randomEquatableDomain(random));
+                        }
+                    }
+                }
+                tupleDomains.add(TupleDomain.withColumnDomains(map));
+            }
+            assertIntersectListMatchesSequential(tupleDomains, "iteration %d: %s".formatted(iteration, tupleDomains));
+        }
+    }
+
+    private static void assertIntersectListMatchesSequential(List<TupleDomain<ColumnHandle>> tupleDomains)
+    {
+        assertIntersectListMatchesSequential(tupleDomains, tupleDomains.toString());
+    }
+
+    private static void assertIntersectListMatchesSequential(List<TupleDomain<ColumnHandle>> tupleDomains, String description)
+    {
+        TupleDomain<ColumnHandle> expected = TupleDomain.all();
+        for (TupleDomain<ColumnHandle> domain : tupleDomains) {
+            expected = expected.intersect(domain);
+        }
+        TupleDomain<ColumnHandle> actual = TupleDomain.intersect(tupleDomains);
+        assertThat(actual).as(description).isEqualTo(expected);
+        assertThat(actual.hashCode()).as(description).isEqualTo(expected.hashCode());
+    }
+
+    private static Domain randomBigintDomain(Random random)
+    {
+        boolean nullAllowed = random.nextBoolean();
+        int kind = random.nextInt(6);
+        long value = random.nextInt(10) - 5L;
+        return switch (kind) {
+            case 0 -> Domain.create(ValueSet.none(BIGINT), nullAllowed);
+            case 1 -> Domain.create(ValueSet.all(BIGINT), nullAllowed);
+            case 2 -> Domain.create(ValueSet.of(BIGINT, value).complement(), nullAllowed);
+            case 3 -> Domain.create(ValueSet.ofRanges(Range.greaterThan(BIGINT, value)), nullAllowed);
+            case 4 -> Domain.create(ValueSet.ofRanges(Range.lessThan(BIGINT, value), Range.greaterThan(BIGINT, value + 2)), nullAllowed);
+            default -> Domain.create(ValueSet.of(BIGINT, value, value + 2, value + 4), nullAllowed);
+        };
+    }
+
+    private static Domain randomDoubleDomain(Random random)
+    {
+        boolean nullAllowed = random.nextBoolean();
+        double[] values = {Double.NEGATIVE_INFINITY, -1.0, -0.0, 0.0, 1.0, 2.0, Double.POSITIVE_INFINITY, Double.NaN};
+        double value = values[random.nextInt(values.length)];
+        int kind = random.nextInt(5);
+        return switch (kind) {
+            case 0 -> Domain.create(ValueSet.none(DOUBLE), nullAllowed);
+            case 1 -> Domain.create(ValueSet.of(DOUBLE, value), nullAllowed);
+            case 2 -> Domain.create(ValueSet.of(DOUBLE, value).complement(), nullAllowed);
+            case 3 -> Domain.create(ValueSet.of(DOUBLE, value, Double.NaN), nullAllowed);
+            default -> Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(DOUBLE, -1.0)), nullAllowed);
+        };
+    }
+
+    private static Domain randomEquatableDomain(Random random)
+    {
+        boolean nullAllowed = random.nextBoolean();
+        long value = random.nextInt(6);
+        int kind = random.nextInt(5);
+        return switch (kind) {
+            case 0 -> Domain.create(ValueSet.none(ID), nullAllowed);
+            case 1 -> Domain.create(ValueSet.all(ID), nullAllowed);
+            case 2 -> Domain.create(ValueSet.of(ID, value).complement(), nullAllowed);
+            case 3 -> Domain.create(ValueSet.of(ID, value, value + 1, value + 2), nullAllowed);
+            default -> Domain.create(ValueSet.of(ID, value, value + 3).complement(), nullAllowed);
+        };
     }
 
     @Test

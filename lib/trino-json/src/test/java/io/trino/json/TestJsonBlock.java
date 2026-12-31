@@ -107,6 +107,7 @@ class TestJsonBlock
             encoding.writeBlock(null, output, block);
             JsonBlock restored = encoding.readBlock(null, output.slice().getInput());
             assertPositions(restored, block, IntStream.range(0, block.getPositionCount()).toArray());
+            assertThat(restored.mayHaveNull()).isEqualTo(IntStream.range(0, block.getPositionCount()).anyMatch(block::isNull));
         }
         JsonBlockBuilder builder = new JsonBlockBuilder(null, 1);
         builder.appendJson(Json.unchecked(utf8Slice(" { \"b\": 1, \"a\": 2 } ")));

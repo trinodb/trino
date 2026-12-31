@@ -31,6 +31,7 @@ import io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 import io.trino.sql.planner.iterative.Rule;
+import io.trino.sql.planner.optimizations.SymbolMapper;
 import io.trino.sql.planner.plan.AggregationNode;
 import io.trino.sql.planner.plan.AggregationNode.Aggregation;
 import io.trino.sql.planner.plan.Assignments;
@@ -38,6 +39,7 @@ import io.trino.sql.planner.plan.GroupIdNode;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.tree.QualifiedName;
 
+import java.util.Collection;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -46,6 +48,7 @@ import java.util.Map.Entry;
 import java.util.Optional;
 import java.util.Set;
 
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.SystemSessionProperties.distinctAggregationsStrategy;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
@@ -57,11 +60,14 @@ import static io.trino.sql.ir.ComparisonOperator.EQUAL;
 import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.AUTOMATIC;
 import static io.trino.sql.planner.OptimizerConfig.DistinctAggregationsStrategy.PRE_AGGREGATE;
+import static io.trino.sql.planner.SymbolsExtractor.extractUnique;
 import static io.trino.sql.planner.iterative.rule.DistinctAggregationStrategyChooser.createDistinctAggregationStrategyChooser;
+import static io.trino.sql.planner.optimizations.SymbolMapper.symbolMapper;
 import static io.trino.sql.planner.plan.AggregationNode.Step.SINGLE;
 import static io.trino.sql.planner.plan.AggregationNode.singleGroupingSet;
 import static io.trino.sql.planner.plan.Patterns.aggregation;
 import static java.util.Map.Entry.comparingByValue;
+import static java.util.function.Function.identity;
 
 /*
  * This optimizer rule convert query of form:
@@ -248,9 +254,15 @@ public class OptimizeMixedDistinctAggregations
         ImmutableMap.Builder<Symbol, Aggregation> innerAggregations = ImmutableMap.builder();
         // Add coalesce projection node to handle count(), count_if(), approx_distinct() functions return a non-null result without any input
         ImmutableMap.Builder<Symbol, Symbol> coalesceSymbolsBuilder = ImmutableMap.builder();
-        ImmutableSet.Builder<Symbol> nonDistinctAggregationArguments = ImmutableSet.builder();
-        // this is just to avoid duplicating columns in group 0 in case multiple non-distinct and at least one distinct aggregation use the same symbol
-        Map<Symbol, Symbol> duplicatedGroupIdInputToOutput = new HashMap<>();
+        // each non-distinct aggregation argument gets a new GroupIdNode output, so it is aggregated in grouping set 0 but never grouped by,
+        // even if a later optimizer finds the argument equal to a distinct aggregation argument (e.g. through a join condition)
+        Map<Symbol, Symbol> nonDistinctArgumentToGroupIdOutput = node.getAggregations().values().stream()
+                .filter(aggregation -> !aggregation.isDistinct())
+                .flatMap(aggregation -> extractUnique(aggregation).stream())
+                .distinct()
+                .collect(toImmutableMap(identity(), symbol -> symbolAllocator.newSymbol("gid-non-distinct", symbol.type())));
+        nonDistinctArgumentToGroupIdOutput.forEach((argument, output) -> groupIdOutputToInputColumnMapping.put(output, argument));
+        SymbolMapper nonDistinctArgumentMapper = symbolMapper(nonDistinctArgumentToGroupIdOutput);
         if (hasNonDistinctAggregation) {
             // prepare inner and outer aggregations for the non-distinct aggregation
             for (Entry<Symbol, Aggregation> entry : node.getAggregations().entrySet()) {
@@ -260,34 +272,8 @@ public class OptimizeMixedDistinctAggregations
                     // and outer aggregation that get the result from inner using arbitrary function
                     Symbol origalAggregationOutputSymbol = entry.getKey();
                     // first, let's create inner aggregation
-                    ImmutableList.Builder<Expression> mappedArguments = ImmutableList.builder();
-                    for (Expression argument : originalAggregation.getArguments()) {
-                        Symbol argumentSymbol = Symbol.from(argument);
-
-                        Symbol finalArgumentSymbol = argumentSymbol;
-                        if (originalDistinctAggregationArguments.contains(argumentSymbol)) {
-                            // argument symbol is used both in distinct and non-distinct aggregations
-                            // we need to duplicate the column in groupId node so that it is used as argument for non-distinct aggregation but not grouped by
-                            finalArgumentSymbol = duplicatedGroupIdInputToOutput.computeIfAbsent(
-                                    argumentSymbol,
-                                    symbol -> symbolAllocator.newSymbol("gid-non-distinct", symbol.type()));
-                        }
-                        groupIdOutputToInputColumnMapping.put(finalArgumentSymbol, argumentSymbol);
-
-                        mappedArguments.add(finalArgumentSymbol.toSymbolReference());
-                        nonDistinctAggregationArguments.add(finalArgumentSymbol);
-                    }
-
                     Symbol innerAggregationOutputSymbol = symbolAllocator.newSymbol("inner", origalAggregationOutputSymbol.type());
-
-                    Aggregation innerAggregation = new Aggregation(
-                            originalAggregation.getResolvedFunction(),
-                            mappedArguments.build(),
-                            false,
-                            Optional.empty(),
-                            Optional.empty(),
-                            Optional.empty());
-                    innerAggregations.put(innerAggregationOutputSymbol, innerAggregation);
+                    innerAggregations.put(innerAggregationOutputSymbol, nonDistinctArgumentMapper.map(originalAggregation));
 
                     // second, let's create outer aggregation
                     // The inner aggregation node already does non-distinct aggregations, just extract the single value per group
@@ -322,8 +308,8 @@ public class OptimizeMixedDistinctAggregations
         GroupIdNode groupIdNode = new GroupIdNode(
                 context.getIdAllocator().getNextId(),
                 node.getSource(),
-                createGroups(node.getGroupingKeys(), nonDistinctAggregationArguments.build(), hasNonDistinctAggregation, distinctAggregationArgumentToGroupIdMap),
-                groupIdOutputToInputColumnMapping.buildKeepingLast(), // we use buildKeepingLast not, buildOrThrow because aggregation inputs can use symbols from grouping keys
+                createGroups(node.getGroupingKeys(), nonDistinctArgumentToGroupIdOutput.values(), hasNonDistinctAggregation, distinctAggregationArgumentToGroupIdMap),
+                groupIdOutputToInputColumnMapping.buildKeepingLast(), // not buildOrThrow: a distinct aggregation argument can be a grouping key
                 ImmutableList.of(),
                 groupSymbol);
 
@@ -331,7 +317,7 @@ public class OptimizeMixedDistinctAggregations
         //      SELECT a1, a2,..., an, F1(b1) as f1, F2(b2) as f2,...., Fm(bm) as fm, c1,...., (ck), group
         // part in the optimized plan mentioned above.
         //
-        // The inner AggregateNode aggregates on the symbols that the original AggregationNode aggregated on.
+        // The inner AggregateNode aggregates on the GroupIdNode outputs of the symbols that the original AggregationNode aggregated on.
         // Outer aggregation node will aggregate on the output symbols of this new node
         //
         Set<Symbol> innerAggregationGropingKeys = ImmutableSet.<Symbol>builder()
@@ -386,7 +372,7 @@ public class OptimizeMixedDistinctAggregations
     // symbols present in Group_i will be set, rest will be Null
     private static List<List<Symbol>> createGroups(
             List<Symbol> groupingKeys,
-            Set<Symbol> nonDistinctAggregationArguments,
+            Collection<Symbol> nonDistinctAggregationArguments,
             boolean hasNonDistinctAggregation,
             Map<Symbol, Integer> distinctAggregationArgumentToGroupIdMap)
     {

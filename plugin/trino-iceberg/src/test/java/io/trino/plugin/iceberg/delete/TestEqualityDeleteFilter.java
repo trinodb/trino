@@ -287,7 +287,7 @@ class TestEqualityDeleteFilter
         loadDeleteFile(builder, ImmutableList.of(VARCHAR_KEY_HANDLE), DELETE_FILE_SEQUENCE_NUMBER, varcharPage("key-1"));
         PageFilter combined = PageFilter.allOf(ImmutableList.of(
                 builder.build().createPageFilter(ImmutableList.of(VARCHAR_KEY_HANDLE, VALUE_HANDLE), SPLIT_DATA_SEQUENCE_NUMBER),
-                PageFilter.of((page, position) -> BIGINT.getLong(page.getBlock(1), position) != 30L))).orElseThrow();
+                (page, positions) -> positions.filter(position -> BIGINT.getLong(page.getBlock(1), position) != 30L))).orElseThrow();
 
         SourcePage page = SourcePage.create(new Page(
                 varcharBlock("key-1", "key-2", "key-3"),
@@ -305,8 +305,8 @@ class TestEqualityDeleteFilter
         loadDeleteFile(builder, ImmutableList.of(VARCHAR_KEY_HANDLE), DELETE_FILE_SEQUENCE_NUMBER, varcharPage("key-1"));
         PageFilter combined = PageFilter.allOf(ImmutableList.of(
                 builder.build().createPageFilter(ImmutableList.of(VARCHAR_KEY_HANDLE, VALUE_HANDLE), SPLIT_DATA_SEQUENCE_NUMBER),
-                PageFilter.of((page, position) -> BIGINT.getLong(page.getBlock(1), position) != 20L),
-                PageFilter.of((page, position) -> BIGINT.getLong(page.getBlock(1), position) != 30L))).orElseThrow();
+                (page, positions) -> positions.filter(position -> BIGINT.getLong(page.getBlock(1), position) != 20L),
+                (page, positions) -> positions.filter(position -> BIGINT.getLong(page.getBlock(1), position) != 30L))).orElseThrow();
 
         SourcePage page = SourcePage.create(new Page(
                 varcharBlock("key-1", "key-2", "key-3", "key-4"),
@@ -333,7 +333,7 @@ class TestEqualityDeleteFilter
         Block dictionaryRowPos = DictionaryBlock.create(ids.length, rowPosSource.getUnderlyingValueBlock(), ids);
         SourcePage page = SourcePage.create(new Page(dictionaryKeys, dictionaryRowPos));
 
-        PageFilter positionDelete = PageFilter.of((p, position) -> BIGINT.getLong(p.getBlock(1), position) != 3L);
+        PageFilter positionDelete = (p, positions) -> positions.filter(position -> BIGINT.getLong(p.getBlock(1), position) != 3L);
 
         EqualityDeleteFilterBuilder builder = newBuilder(VARCHAR_KEY_HANDLE);
         loadDeleteFile(builder, ImmutableList.of(VARCHAR_KEY_HANDLE), DELETE_FILE_SEQUENCE_NUMBER, varcharPage("key-2"));

@@ -21,8 +21,11 @@ import io.airlift.log.Logging;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.parquet.metadata.BlockMetadata;
+import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.metadata.PrunedBlockMetadata;
 import io.trino.parquet.predicate.DictionaryDescriptor;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
+import io.trino.parquet.predicate.TupleDomainParquetPredicate.GuardedDomain;
 import io.trino.parquet.reader.TestingParquetDataSource;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
@@ -79,6 +82,7 @@ import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.parquet.ParquetEncoding.PLAIN_DICTIONARY;
 import static io.trino.parquet.ParquetTimestampUtils.JULIAN_EPOCH_OFFSET_DAYS;
 import static io.trino.parquet.ParquetTypeUtils.paddingBigInteger;
+import static io.trino.parquet.metadata.PrunedBlockMetadata.createPrunedColumnsMetadata;
 import static io.trino.parquet.predicate.TupleDomainParquetPredicate.checkInBloomFilter;
 import static io.trino.parquet.predicate.TupleDomainParquetPredicate.getDomain;
 import static io.trino.spi.predicate.Domain.all;
@@ -86,6 +90,8 @@ import static io.trino.spi.predicate.Domain.create;
 import static io.trino.spi.predicate.Domain.notNull;
 import static io.trino.spi.predicate.Domain.onlyNull;
 import static io.trino.spi.predicate.Domain.singleValue;
+import static io.trino.spi.predicate.Range.greaterThan;
+import static io.trino.spi.predicate.Range.lessThan;
 import static io.trino.spi.predicate.Range.range;
 import static io.trino.spi.predicate.TupleDomain.withColumnDomains;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -118,7 +124,9 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.temporal.ChronoField.MICRO_OF_SECOND;
 import static java.util.Arrays.asList;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
+import static org.apache.parquet.hadoop.metadata.CompressionCodecName.UNCOMPRESSED;
 import static org.apache.parquet.schema.LogicalTypeAnnotation.decimalType;
+import static org.apache.parquet.schema.LogicalTypeAnnotation.intType;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.BINARY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FIXED_LEN_BYTE_ARRAY;
 import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.FLOAT;
@@ -129,6 +137,7 @@ import static org.apache.parquet.schema.Type.Repetition.OPTIONAL;
 import static org.apache.parquet.schema.Type.Repetition.REQUIRED;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatExceptionOfType;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.joda.time.DateTimeZone.UTC;
 
 public class TestTupleDomainParquetPredicate
@@ -176,6 +185,24 @@ public class TestTupleDomainParquetPredicate
         assertThat(checkInBloomFilter(bloom, (long) floatToRawIntBits(Float.NaN), REAL)).isTrue();
         assertThat(checkInBloomFilter(bloom, 0x7F800001L, REAL)).isTrue();
         assertThat(checkInBloomFilter(bloom, 42.0, DOUBLE)).isFalse();
+    }
+
+    @Test
+    public void testZeroBloomFilterMembership()
+    {
+        for (double zero : List.of(0.0, -0.0)) {
+            BloomFilter doubleBloomFilter = new BlockSplitBloomFilter(1024);
+            assertThat(checkInBloomFilter(doubleBloomFilter, zero, DOUBLE)).isFalse();
+            doubleBloomFilter.insertHash(doubleBloomFilter.hash(zero));
+            assertThat(checkInBloomFilter(doubleBloomFilter, 0.0, DOUBLE)).isTrue();
+            assertThat(checkInBloomFilter(doubleBloomFilter, -0.0, DOUBLE)).isTrue();
+
+            BloomFilter realBloomFilter = new BlockSplitBloomFilter(1024);
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits((float) zero), REAL)).isFalse();
+            realBloomFilter.insertHash(realBloomFilter.hash((float) zero));
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits(0.0f), REAL)).isTrue();
+            assertThat(checkInBloomFilter(realBloomFilter, (long) floatToRawIntBits(-0.0f), REAL)).isTrue();
+        }
     }
 
     @Test
@@ -235,6 +262,50 @@ public class TestTupleDomainParquetPredicate
             assertThat(predicate.matches(recordingBloomFilterStore(requested, new BlockSplitBloomFilter(1024)), 256)).isTrue();
             assertThat(requested).isEmpty();
         }
+    }
+
+    @Test
+    public void testSkipBloomFilterOfWidenedColumn()
+            throws Exception
+    {
+        // The reader widens these columns, so a lookup hashes other bytes than the writer hashed for the stored value
+        BloomFilter hasher = new BlockSplitBloomFilter(1024);
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(BIGINT, 1L), hasher.hash(1));
+        for (Type type : ImmutableList.of(TINYINT, SMALLINT, INTEGER)) {
+            assertSkipsBloomFilter(Types.required(INT64).named("column"), singleValue(type, 1L), hasher.hash(1L));
+        }
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(DOUBLE, 1.0), hasher.hash(1));
+        assertSkipsBloomFilter(Types.required(INT32).named("column"), singleValue(VARCHAR, utf8Slice("1")), hasher.hash(1));
+        assertSkipsBloomFilter(Types.required(FLOAT).named("column"), singleValue(DOUBLE, 1.5), hasher.hash(1.5f));
+        assertSkipsBloomFilter(
+                Types.required(BINARY).as(decimalType(0, 10)).named("column"),
+                singleValue(BIGINT, 1L),
+                hasher.hash(Binary.fromConstantByteArray(new byte[] {1})));
+        assertSkipsBloomFilter(
+                Types.required(BINARY).as(decimalType(0, 10)).named("column"),
+                singleValue(VARCHAR, utf8Slice("1")),
+                hasher.hash(Binary.fromConstantByteArray(new byte[] {1})));
+    }
+
+    private static void assertSkipsBloomFilter(PrimitiveType parquetType, Domain domain, long storedValueHash)
+            throws IOException
+    {
+        BloomFilter bloomFilter = new BlockSplitBloomFilter(1024);
+        bloomFilter.insertHash(storedValueHash);
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"column"}, parquetType, 0, 0);
+        List<ColumnPath> requested = new ArrayList<>();
+        BloomFilterStore store = recordingBloomFilterStore(requested, bloomFilter);
+        TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
+                withColumnDomains(ImmutableMap.of(column, domain)), ImmutableList.of(column), UTC);
+        assertThat(predicate.matches(store, 256)).isTrue();
+        assertThat(requested).isEmpty();
+
+        // A skipped column must not prevent the filter of a column read as stored from pruning
+        ColumnDescriptor otherColumn = new ColumnDescriptor(new String[] {"other"}, Types.required(INT64).named("other"), 0, 0);
+        predicate = new TupleDomainParquetPredicate(
+                withColumnDomains(ImmutableMap.of(column, domain, otherColumn, singleValue(BIGINT, 42L))), ImmutableList.of(column, otherColumn), UTC);
+        assertThat(predicate.matches(store, 256)).isFalse();
+        assertThat(requested).containsExactly(ColumnPath.get(otherColumn.getPath()));
     }
 
     private static BloomFilterStore recordingBloomFilterStore(List<ColumnPath> requested, BloomFilter bloomFilter)
@@ -364,10 +435,46 @@ public class TestTupleDomainParquetPredicate
     }
 
     @Test
+    public void testUnsignedInteger()
+            throws ParquetCorruptionException
+    {
+        // A file orders the statistics of an unsigned column as unsigned, while the reader returns the stored bits as a signed value
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(INT32, intType(32, false), "UnsignedIntegerColumn");
+        assertThat(getDomain(columnDescriptor, BIGINT, 10, intColumnStats(0, 0), ID, UTC)).isEqualTo(singleValue(BIGINT, 0L));
+        assertThat(getDomain(columnDescriptor, BIGINT, 10, intColumnStats(0, 100), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(BIGINT, 0L, true, 100L, true)), false));
+        // 3000000000 and 4294967295 are read as -1294967296 and -1
+        assertThat(getDomain(columnDescriptor, BIGINT, 10, intColumnStats((int) 3000000000L, (int) 4294967295L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(BIGINT, -1294967296L, true, -1L, true)), false));
+
+        // 0 and 4294967295 straddle the sign bit, so the values between them are read on both sides of zero
+        assertThat(getDomain(columnDescriptor, BIGINT, 10, intColumnStats(0, (int) 4294967295L), ID, UTC)).isEqualTo(notNull(BIGINT));
+        assertThat(getDomain(columnDescriptor, INTEGER, 10, intColumnStats(0, (int) 4294967295L), ID, UTC)).isEqualTo(notNull(INTEGER));
+        // a coercion to a narrower decimal reads the values that overflow it as null
+        assertThat(getDomain(columnDescriptor, createDecimalType(10, 0), 10, intColumnStats(0, (int) 4294967295L), ID, UTC)).isEqualTo(Domain.all(createDecimalType(10, 0)));
+        // as do 0 and 18446744073709551615, stored as the bits of -1
+        ColumnDescriptor unsignedBigintDescriptor = createColumnDescriptor(INT64, intType(64, false), "UnsignedBigintColumn");
+        assertThat(getDomain(unsignedBigintDescriptor, BIGINT, 10, longColumnStats(0, -1), ID, UTC)).isEqualTo(notNull(BIGINT));
+        assertThat(getDomain(unsignedBigintDescriptor, createDecimalType(20, 0), 10, longColumnStats(0, -1), ID, UTC)).isEqualTo(notNull(createDecimalType(20, 0)));
+
+        // a decimal with a scale gets bounds scaled the way the reader scales its values, which keeps their signs
+        assertThat(getDomain(columnDescriptor, createDecimalType(10, 1), 10, intColumnStats(1, 2), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(createDecimalType(10, 1), 10L, true, 20L, true)), false));
+        assertThat(getDomain(columnDescriptor, createDecimalType(10, 1), 10, intColumnStats(0, (int) 4294967295L), ID, UTC)).isEqualTo(Domain.all(createDecimalType(10, 1)));
+
+        // bounds inverted in unsigned order too are corrupted
+        assertThatExceptionOfType(ParquetCorruptionException.class)
+                .isThrownBy(() -> getDomain(columnDescriptor, BIGINT, 10, intColumnStats(10, 5), ID, UTC))
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required int32 UnsignedIntegerColumn (INTEGER(32,false))\": [min: 10, max: 5, num_nulls: 0] [testFile]");
+        // as are the bounds 1 and -1 in a signed column
+        ColumnDescriptor signedDescriptor = createColumnDescriptor(INT32, intType(32, true), "SignedIntegerColumn");
+        assertThatExceptionOfType(ParquetCorruptionException.class)
+                .isThrownBy(() -> getDomain(signedDescriptor, BIGINT, 10, intColumnStats(1, -1), ID, UTC))
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required int32 SignedIntegerColumn (INTEGER(32,true))\": [min: 1, max: -1, num_nulls: 0] [testFile]");
+    }
+
+    @Test
     public void testShortDecimal()
             throws Exception
     {
-        ColumnDescriptor columnDescriptor = createColumnDescriptor(INT32, "ShortDecimalColumn");
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(INT32, decimalType(2, 5), "ShortDecimalColumn");
         Type type = createDecimalType(5, 2);
         assertThat(getDomain(columnDescriptor, type, 0, null, ID, UTC)).isEqualTo(all(type));
 
@@ -379,14 +486,14 @@ public class TestTupleDomainParquetPredicate
         // fail on corrupted statistics
         assertThatExceptionOfType(ParquetCorruptionException.class)
                 .isThrownBy(() -> getDomain(columnDescriptor, type, 10, longColumnStats(100L, 10L), ID, UTC))
-                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required int32 ShortDecimalColumn\": [min: 100, max: 10, num_nulls: 0] [testFile]");
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required int32 ShortDecimalColumn (DECIMAL(5,2))\": [min: 100, max: 10, num_nulls: 0] [testFile]");
     }
 
     @Test
     public void testShortDecimalWithInt64()
             throws Exception
     {
-        ColumnDescriptor columnDescriptor = createColumnDescriptor(INT64, "ShortDecimalColumn");
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(INT64, decimalType(2, 5), "ShortDecimalColumn");
         Type type = createDecimalType(5, 2);
         assertThat(getDomain(columnDescriptor, type, 0, null, ID, UTC)).isEqualTo(all(type));
 
@@ -398,7 +505,101 @@ public class TestTupleDomainParquetPredicate
         // fail on corrupted statistics
         assertThatExceptionOfType(ParquetCorruptionException.class)
                 .isThrownBy(() -> getDomain(columnDescriptor, type, 10, longColumnStats(100L, 10L), ID, UTC))
-                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required int64 ShortDecimalColumn\": [min: 100, max: 10, num_nulls: 0] [testFile]");
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required int64 ShortDecimalColumn (DECIMAL(5,2))\": [min: 100, max: 10, num_nulls: 0] [testFile]");
+    }
+
+    @Test
+    public void testShortDecimalOverInt32Column()
+            throws Exception
+    {
+        // Scale the bounds the same way the reader converts integers to decimals
+        Type type = createDecimalType(18, 1);
+        for (LogicalTypeAnnotation annotation : asList(null, intType(8, true), intType(16, true), intType(32, true))) {
+            ColumnDescriptor column = createColumnDescriptor(INT32, annotation, "IntegerColumn");
+            assertThat(getDomain(column, type, 10, intColumnStats(1, 3), ID, UTC))
+                    .isEqualTo(create(ValueSet.ofRanges(range(type, 10L, true, 30L, true)), false));
+            assertThat(getDomain(column, type, 10, intColumnStats(-3, -1), ID, UTC))
+                    .isEqualTo(create(ValueSet.ofRanges(range(type, -30L, true, -10L, true)), false));
+        }
+
+        ColumnDescriptor column = createColumnDescriptor(INT32, "IntegerColumn");
+
+        // scaling by one changes nothing
+        Type typeWithNoScale = createDecimalType(18, 0);
+        assertThat(getDomain(column, typeWithNoScale, 10, intColumnStats(1, 3), ID, UTC))
+                .isEqualTo(create(ValueSet.ofRanges(range(typeWithNoScale, 1L, true, 3L, true)), false));
+
+        // the largest values of the column still fit this type once scaled
+        Type typeWithRoom = createDecimalType(18, 8);
+        assertThat(getDomain(column, typeWithRoom, 10, intColumnStats(Integer.MIN_VALUE, Integer.MAX_VALUE), ID, UTC))
+                .isEqualTo(create(ValueSet.ofRanges(range(typeWithRoom, Integer.MIN_VALUE * 100_000_000L, true, Integer.MAX_VALUE * 100_000_000L, true)), false));
+
+        // fail on corrupted statistics
+        assertThatExceptionOfType(ParquetCorruptionException.class)
+                .isThrownBy(() -> getDomain(column, type, 10, intColumnStats(3, 1), ID, UTC))
+                .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required int32 IntegerColumn\": [min: 3, max: 1, num_nulls: 0] [testFile]");
+
+        ColumnIndex columnIndex = ColumnIndexBuilder.build(
+                Types.required(INT32).named("test_int32"),
+                BoundaryOrder.ASCENDING,
+                asList(false, false),
+                asList(0L, 0L),
+                toIntByteBufferList(1, 4),
+                toIntByteBufferList(2, 5));
+        assertThat(getDomain(type, 200, columnIndex, ID, column, UTC))
+                .isEqualTo(create(ValueSet.ofRanges(range(type, 10L, true, 20L, true), range(type, 40L, true, 50L, true)), false));
+
+        assertThat(getDomain(type, intDictionaryDescriptor(1, 3)))
+                .isEqualTo(create(ValueSet.of(type, 10L, 30L), true));
+    }
+
+    @Test
+    public void testShortDecimalOverInt32ColumnOverflow()
+            throws Exception
+    {
+        ColumnDescriptor column = createColumnDescriptor(INT32, "IntegerColumn");
+
+        // Ignore bounds that exceed the decimal precision after scaling
+        Type type = createDecimalType(3, 1);
+        assertThat(getDomain(column, type, 10, intColumnStats(1, 99), ID, UTC))
+                .isEqualTo(create(ValueSet.ofRanges(range(type, 10L, true, 990L, true)), false));
+        assertThat(getDomain(column, type, 10, intColumnStats(1, 100), ID, UTC)).isEqualTo(notNull(type));
+        assertThat(getDomain(column, type, 10, intColumnStats(-100, 1), ID, UTC)).isEqualTo(notNull(type));
+
+        // 18 * 10^18 and its negative wrap around a long to values this type can hold
+        Type typeWithLargestScale = createDecimalType(18, 18);
+        assertThat(getDomain(column, typeWithLargestScale, 10, intColumnStats(18, 18), ID, UTC)).isEqualTo(notNull(typeWithLargestScale));
+        assertThat(getDomain(column, typeWithLargestScale, 10, intColumnStats(-18, -18), ID, UTC)).isEqualTo(notNull(typeWithLargestScale));
+
+        Type typeWithLargeScale = createDecimalType(18, 9);
+        assertThat(getDomain(column, typeWithLargeScale, 10, intColumnStats(Integer.MIN_VALUE, Integer.MAX_VALUE), ID, UTC)).isEqualTo(notNull(typeWithLargeScale));
+    }
+
+    @Test
+    public void testDecimalOverCoercedIntegerColumn()
+            throws Exception
+    {
+        // Hive coerces these columns when a partition keeps its integer type and the table declares a decimal
+        for (LogicalTypeAnnotation annotation : asList(null, intType(64, true))) {
+            ColumnDescriptor column = createColumnDescriptor(INT64, annotation, "BigintColumn");
+
+            Type shortDecimal = createDecimalType(18, 1);
+            assertThat(getDomain(column, shortDecimal, 10, longColumnStats(1, 3), ID, UTC))
+                    .isEqualTo(create(ValueSet.ofRanges(range(shortDecimal, 10L, true, 30L, true)), false));
+            assertThat(getDomain(column, shortDecimal, 10, longColumnStats(1, Long.MAX_VALUE), ID, UTC)).isEqualTo(notNull(shortDecimal));
+            assertThat(getDomain(column, shortDecimal, 10, longColumnStats(Long.MIN_VALUE, 1), ID, UTC)).isEqualTo(notNull(shortDecimal));
+
+            Type longDecimal = createDecimalType(20, 1);
+            assertThat(getDomain(column, longDecimal, 10, longColumnStats(1, 3), ID, UTC)).isEqualTo(notNull(longDecimal));
+
+            Type longDecimalWithNoScale = createDecimalType(20, 0);
+            assertThat(getDomain(column, longDecimalWithNoScale, 10, longColumnStats(1, 3), ID, UTC))
+                    .isEqualTo(create(ValueSet.ofRanges(range(longDecimalWithNoScale, Int128.valueOf(1), true, Int128.valueOf(3), true)), false));
+        }
+
+        ColumnDescriptor column = createColumnDescriptor(INT32, "IntegerColumn");
+        Type longDecimal = createDecimalType(20, 1);
+        assertThat(getDomain(column, longDecimal, 10, intColumnStats(1, 3), ID, UTC)).isEqualTo(notNull(longDecimal));
     }
 
     @Test
@@ -455,6 +656,23 @@ public class TestTupleDomainParquetPredicate
         assertThatExceptionOfType(ParquetCorruptionException.class)
                 .isThrownBy(() -> getDomain(columnDescriptor, createDecimalType(4, 2), 10, binaryColumnStats(maximum, maximum), ID, UTC))
                 .withMessage("Malformed Parquet file. Corrupted statistics for column \"[] required fixed_len_byte_array(0) ShortDecimalColumnWithDecimalAnnotation (DECIMAL(38,2))\": [min: 0x00000000000000000000000000003039, max: 0x00000000000000000000000000003039, num_nulls: 0] [testFile]");
+    }
+
+    @Test
+    public void testShortDecimalInLongByteArray()
+            throws Exception
+    {
+        ColumnDescriptor columnDescriptor = createColumnDescriptor(FIXED_LEN_BYTE_ARRAY, decimalType(2, 5), "ShortDecimalColumn");
+
+        // the statistics have 16 bytes
+        Type type = createDecimalType(5, 2);
+        assertThat(getDomain(columnDescriptor, type, 10, binaryColumnStats(-12345L, 12345L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(type, -12345L, true, 12345L, true)), false));
+
+        Type typeWithSmallerScale = createDecimalType(5, 1);
+        assertThat(getDomain(columnDescriptor, typeWithSmallerScale, 10, binaryColumnStats(-12340L, 12340L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(typeWithSmallerScale, -1234L, true, 1234L, true)), false));
+
+        Type longType = createDecimalType(20, 3);
+        assertThat(getDomain(columnDescriptor, longType, 10, binaryColumnStats(-12345L, 12345L), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(longType, Int128.valueOf(-123450L), true, Int128.valueOf(123450L), true)), false));
     }
 
     @Test
@@ -562,6 +780,10 @@ public class TestTupleDomainParquetPredicate
 
         assertThat(getDomain(columnDescriptor, DOUBLE, 10, doubleColumnStats(3.3, NaN, true), ID, UTC)).isEqualTo(all(DOUBLE));
 
+        // 0.0 and -0.0 are equal
+        assertThat(getDomain(columnDescriptor, DOUBLE, 10, doubleColumnStats(-0.0, -0.0), ID, UTC).overlaps(singleValue(DOUBLE, 0.0))).isTrue();
+        assertThat(getDomain(DOUBLE, doubleDictionaryDescriptor(-0.0)).overlaps(singleValue(DOUBLE, 0.0))).isTrue();
+
         assertThat(getDomain(DOUBLE, doubleDictionaryDescriptor(NaN))).isEqualTo(create(ValueSet.of(DOUBLE, Double.NaN), true));
 
         assertThat(getDomain(DOUBLE, doubleDictionaryDescriptor(3.3, NaN))).isEqualTo(create(ValueSet.of(DOUBLE, 3.3, Double.NaN), true));
@@ -622,6 +844,10 @@ public class TestTupleDomainParquetPredicate
 
         assertThat(getDomain(columnDescriptor, REAL, 10, floatColumnStats(minimum, NaN, true), ID, UTC)).isEqualTo(all(REAL));
 
+        // 0.0 and -0.0 are equal
+        assertThat(getDomain(columnDescriptor, REAL, 10, floatColumnStats(-0.0f, -0.0f), ID, UTC).overlaps(singleValue(REAL, (long) floatToRawIntBits(0.0f)))).isTrue();
+        assertThat(getDomain(REAL, floatDictionaryDescriptor(-0.0f)).overlaps(singleValue(REAL, (long) floatToRawIntBits(0.0f)))).isTrue();
+
         assertThat(getDomain(REAL, floatDictionaryDescriptor(NaN))).isEqualTo(create(ValueSet.of(REAL, (long) floatToRawIntBits(Float.NaN)), true));
 
         assertThat(getDomain(REAL, floatDictionaryDescriptor(minimum, NaN))).isEqualTo(create(ValueSet.of(REAL, (long) floatToRawIntBits(minimum), (long) floatToRawIntBits(Float.NaN)), true));
@@ -668,6 +894,10 @@ public class TestTupleDomainParquetPredicate
         assertThat(getDomain(columnDescriptor, timestampType, 10, timestampColumnStats(baseTime, baseTime), ID, UTC)).isEqualTo(singleValue(timestampType, baseDomainValue));
         // INT96 binary ranges ignored when min <> max
         assertThat(getDomain(columnDescriptor, timestampType, 10, timestampColumnStats(baseTime.minusSeconds(10), baseTime), ID, UTC)).isEqualTo(create(ValueSet.all(timestampType), false));
+
+        // the conversion of the smallest microseconds overflows
+        LocalDateTime smallestTime = LocalDateTime.of(-290308, 12, 21, 19, 59, 5, 224192000);
+        assertThat(getDomain(columnDescriptor, timestampType, 10, timestampColumnStats(smallestTime, smallestTime), ID, UTC)).isEqualTo(create(ValueSet.all(timestampType), false));
     }
 
     @Test
@@ -732,6 +962,9 @@ public class TestTupleDomainParquetPredicate
         long maxValue = toEpochWithPrecision(maxTime, parquetPrecision);
         assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(minValue, minValue), ID, UTC)).isEqualTo(singleValue(timestampType, baseDomainValue));
         assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(minValue, maxValue), ID, UTC)).isEqualTo(create(ValueSet.ofRanges(range(timestampType, baseDomainValue, true, maxDomainValue, true)), false));
+
+        // the conversion of the smallest and largest values may overflow
+        assertThat(getDomain(columnDescriptor, timestampType, 10, longColumnStats(Long.MIN_VALUE, Long.MAX_VALUE), ID, UTC).contains(singleValue(timestampType, baseDomainValue))).isTrue();
     }
 
     @Test
@@ -810,7 +1043,7 @@ public class TestTupleDomainParquetPredicate
 
         Slice slice = Slices.allocate(12);
         slice.setLong(0, timeOfDayNanos);
-        slice.setInt(8, millisToJulianDay(timestamp.atZone(ZoneOffset.UTC).toInstant().toEpochMilli()));
+        slice.setInt(8, millisToJulianDay(startOfDay));
         return slice.byteArray();
     }
 
@@ -965,6 +1198,59 @@ public class TestTupleDomainParquetPredicate
     }
 
     @Test
+    public void testGuardedDomains()
+            throws ParquetCorruptionException
+    {
+        ColumnDescriptor typedValue = new ColumnDescriptor(new String[] {"typed_value"}, Types.optional(INT64).named("typed_value"), 0, 1);
+        ColumnDescriptor value = new ColumnDescriptor(new String[] {"value"}, Types.optional(BINARY).named("value"), 0, 1);
+        Statistics<?> onlyNulls = Statistics.getBuilderForReading(value.getPrimitiveType()).withNumNulls(2).build();
+        Statistics<?> oneValue = Statistics.getBuilderForReading(value.getPrimitiveType()).withNumNulls(1).build();
+        Statistics<?> noNullCount = Statistics.getBuilderForReading(value.getPrimitiveType()).build();
+
+        // The typed values are between 0 and 10, but the row group can have a match in the other column
+        GuardedDomain noTypedMatch = new GuardedDomain(typedValue, singleValue(BIGINT, 100L), ImmutableList.of(value));
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, noTypedMatch)).isTrue();
+        assertThat(excludesRowGroup(typedValue, value, oneValue, noTypedMatch)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, noNullCount, noTypedMatch)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, null, noTypedMatch)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, oneValue, new GuardedDomain(typedValue, singleValue(BIGINT, 100L), ImmutableList.of()))).isTrue();
+
+        // Several domains of a column must all match
+        GuardedDomain low = new GuardedDomain(typedValue, Domain.create(ValueSet.ofRanges(lessThan(BIGINT, 5L)), false), ImmutableList.of(value));
+        GuardedDomain high = new GuardedDomain(typedValue, Domain.create(ValueSet.ofRanges(greaterThan(BIGINT, 5L)), false), ImmutableList.of(value));
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, low)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, high)).isFalse();
+        assertThat(excludesRowGroup(typedValue, value, onlyNulls, low, high)).isTrue();
+
+        TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(TupleDomain.all(), ImmutableList.of(low), ImmutableList.of(typedValue, value), UTC);
+        assertThatThrownBy(() -> predicate.getIndexLookupCandidates(ImmutableMap.of(), ImmutableMap.of(), ID))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("Guarded domains must be checked for a row group first");
+    }
+
+    /**
+     * Returns whether the statistics of the row group exclude every row, if the typed values are between 0 and 10.
+     */
+    private static boolean excludesRowGroup(ColumnDescriptor typedValue, ColumnDescriptor value, Statistics<?> valueStatistics, GuardedDomain... guardedDomains)
+            throws ParquetCorruptionException
+    {
+        Statistics<?> typedValueStatistics = longColumnStats(0, 10);
+        PrunedBlockMetadata rowGroup = createPrunedColumnsMetadata(
+                new BlockMetadata(0, 2, ImmutableList.of(columnChunk(typedValue, typedValueStatistics), columnChunk(value, valueStatistics))),
+                ID,
+                ImmutableMap.of(ImmutableList.copyOf(typedValue.getPath()), typedValue, ImmutableList.copyOf(value.getPath()), value));
+        return new TupleDomainParquetPredicate(TupleDomain.all(), ImmutableList.copyOf(guardedDomains), ImmutableList.of(typedValue, value), UTC)
+                .forRowGroup(rowGroup)
+                .getIndexLookupCandidates(ImmutableMap.of(typedValue, 2L), ImmutableMap.of(typedValue, typedValueStatistics), ID)
+                .isEmpty();
+    }
+
+    private static ColumnChunkMetadata columnChunk(ColumnDescriptor column, Statistics<?> statistics)
+    {
+        return ColumnChunkMetadata.get(ColumnPath.get(column.getPath()), column.getPrimitiveType(), UNCOMPRESSED, null, ImmutableSet.of(), statistics, 0, 0, 2, 0, 0);
+    }
+
+    @Test
     public void testColumnIndexWithNullPages()
             throws Exception
     {
@@ -1020,6 +1306,38 @@ public class TestTupleDomainParquetPredicate
         ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, Types.optional(INT64).named("Test column"), 0, 0);
         assertThat(getDomain(BIGINT, 200, columnIndex, new ParquetDataSourceId("test"), column, UTC))
                 .isEqualTo(Domain.onlyNull(BIGINT));
+    }
+
+    @Test
+    public void testUnsignedIntegerColumnIndex()
+            throws Exception
+    {
+        PrimitiveType unsignedType = Types.required(INT32).as(intType(32, false)).named("test_uint32");
+        ColumnDescriptor column = new ColumnDescriptor(new String[] {"path"}, unsignedType, 0, 0);
+        // pages holding 1 to 2 and 3000000000 to 4294967295, which are read as -1294967296 to -1
+        ColumnIndex columnIndex = ColumnIndexBuilder.build(
+                unsignedType,
+                BoundaryOrder.ASCENDING,
+                asList(false, false),
+                asList(0L, 0L),
+                toIntByteBufferList(1, (int) 3000000000L),
+                toIntByteBufferList(2, (int) 4294967295L));
+        assertThat(getDomain(BIGINT, 200, columnIndex, ID, column, UTC))
+                .isEqualTo(Domain.create(
+                        ValueSet.ofRanges(
+                                range(BIGINT, -1294967296L, true, -1L, true),
+                                range(BIGINT, 1L, true, 2L, true)),
+                        false));
+
+        // the bounds of the second page straddle the sign bit, and the first page holds a null
+        columnIndex = ColumnIndexBuilder.build(
+                unsignedType,
+                BoundaryOrder.UNORDERED,
+                asList(false, false, false),
+                asList(1L, 0L, 0L),
+                toIntByteBufferList(1, 1, 3),
+                toIntByteBufferList(2, (int) 4294967295L, 4));
+        assertThat(getDomain(BIGINT, 200, columnIndex, ID, column, UTC)).isEqualTo(Domain.all(BIGINT));
     }
 
     private ColumnDescriptor createColumnDescriptor(PrimitiveTypeName typeName, String columnName)
@@ -1107,6 +1425,21 @@ public class TestTupleDomainParquetPredicate
                 .build();
     }
 
+    private DictionaryDescriptor intDictionaryDescriptor(int... values)
+            throws Exception
+    {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream();
+        try (LittleEndianDataOutputStream out = new LittleEndianDataOutputStream(buf)) {
+            for (int val : values) {
+                out.writeInt(val);
+            }
+        }
+        return new DictionaryDescriptor(
+                new ColumnDescriptor(new String[] {"dummy"}, new PrimitiveType(OPTIONAL, INT32, 0, "IntColumn"), 1, 1),
+                true,
+                Optional.of(new DictionaryPage(Slices.wrappedBuffer(buf.toByteArray()), values.length, PLAIN_DICTIONARY)));
+    }
+
     private DictionaryDescriptor floatDictionaryDescriptor(float... values)
             throws Exception
     {
@@ -1155,6 +1488,15 @@ public class TestTupleDomainParquetPredicate
             else {
                 buffers.add(ByteBuffer.wrap(BytesUtils.longToBytes(value)));
             }
+        }
+        return buffers;
+    }
+
+    private static List<ByteBuffer> toIntByteBufferList(int... values)
+    {
+        List<ByteBuffer> buffers = new ArrayList<>(values.length);
+        for (int value : values) {
+            buffers.add(ByteBuffer.wrap(BytesUtils.intToBytes(value)));
         }
         return buffers;
     }

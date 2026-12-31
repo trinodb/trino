@@ -13,7 +13,9 @@
  */
 package io.trino.plugin.iceberg;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import jakarta.annotation.Nullable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Snapshot;
@@ -165,17 +167,26 @@ public class TestIcebergMaterializedViewSummary
         }
     }
 
-    private static final class FakeSnapshot
+    static final class FakeSnapshot
             implements Snapshot
     {
+        @Nullable
         private final Map<String, String> summary;
+        private final List<ManifestFile> dataManifests;
 
-        FakeSnapshot(Map<String, String> summary)
+        FakeSnapshot(@Nullable Map<String, String> summary)
+        {
+            this(summary, ImmutableList.of());
+        }
+
+        FakeSnapshot(@Nullable Map<String, String> summary, List<ManifestFile> dataManifests)
         {
             this.summary = summary;
+            this.dataManifests = ImmutableList.copyOf(dataManifests);
         }
 
         @Override
+        @Nullable
         public Map<String, String> summary()
         {
             return summary;
@@ -214,7 +225,7 @@ public class TestIcebergMaterializedViewSummary
         @Override
         public List<ManifestFile> dataManifests(FileIO io)
         {
-            throw new UnsupportedOperationException();
+            return dataManifests;
         }
 
         @Override

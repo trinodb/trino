@@ -32,7 +32,6 @@ import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputInfo;
         @JsonSubTypes.Type(value = PartitionedOutputInfo.class, name = "partitionedOutput"),
         @JsonSubTypes.Type(value = TableFinishInfo.class, name = "tableFinish"),
         @JsonSubTypes.Type(value = TableWriterInfo.class, name = "tableWriter"),
-        @JsonSubTypes.Type(value = WindowInfo.class, name = "windowInfo"),
 })
 public interface OperatorInfo
 {

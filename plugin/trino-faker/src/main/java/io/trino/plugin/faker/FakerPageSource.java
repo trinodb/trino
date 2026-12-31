@@ -113,6 +113,7 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.UuidType.UUID;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.Varchars.truncateToLength;
@@ -628,7 +629,7 @@ class FakerPageSource
                 type instanceof VarbinaryType || type instanceof VarcharType || type instanceof CharType ||
                 type.getBaseName().equals(StandardTypes.IPADDRESS) ||
                 type instanceof UuidType ||
-                type instanceof RowType || type instanceof ArrayType || type instanceof MapType ||
+                isStructural(type) ||
                 type.getBaseName().equals(StandardTypes.JSON);
     }
 

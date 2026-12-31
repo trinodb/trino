@@ -24,6 +24,7 @@ import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
 import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.assertions.RowNumberSymbolMatcher;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.StandaloneQueryRunner;
@@ -36,6 +37,7 @@ import java.util.List;
 import java.util.Optional;
 
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
+import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RowType.field;
@@ -47,11 +49,13 @@ import static io.trino.sql.planner.assertions.PlanMatchPattern.aggregationFuncti
 import static io.trino.sql.planner.assertions.PlanMatchPattern.any;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.anyTree;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.expression;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.filter;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.join;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.node;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.output;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.project;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.rowNumber;
+import static io.trino.sql.planner.assertions.PlanMatchPattern.tableScan;
 import static io.trino.sql.planner.assertions.PlanMatchPattern.values;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
@@ -71,6 +75,7 @@ public class TestSubqueries
     private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution();
     private static final ResolvedFunction SUBTRACT_INTEGER = FUNCTIONS.resolveOperator(OperatorType.SUBTRACT, ImmutableList.of(INTEGER, INTEGER));
     private static final ResolvedFunction MULTIPLY_INTEGER = FUNCTIONS.resolveOperator(OperatorType.MULTIPLY, ImmutableList.of(INTEGER, INTEGER));
+    private static final ResolvedFunction LESS_THAN_OR_EQUAL_BIGINT = FUNCTIONS.resolveOperator(OperatorType.LESS_THAN_OR_EQUAL, ImmutableList.of(BIGINT, BIGINT));
 
     private static final String UNSUPPORTED_CORRELATED_SUBQUERY_ERROR_MSG = "line .*: Given correlated subquery is not supported";
 
@@ -462,6 +467,44 @@ public class TestSubqueries
     }
 
     @Test
+    public void testCorrelatedSubqueryWithLimitAroundIntegerRange()
+    {
+        for (String limit : ImmutableList.of("2147483647", "2147483648", "4294967298", "9223372036854775807")) {
+            assertThat(assertions.query(
+                    "SELECT * " +
+                            "FROM (VALUES 1, 1, 2, 7, null) outer_relation(id) " +
+                            "LEFT JOIN LATERAL " +
+                            "(SELECT nationkey % 2 FROM nation WHERE regionkey = outer_relation.id LIMIT " + limit + ") " +
+                            "ON TRUE"))
+                    .matches("VALUES " +
+                            "(1, BIGINT '0'), (1, 0), (1, 1), (1, 1), (1, 1), " +
+                            "(1, 0), (1, 0), (1, 1), (1, 1), (1, 1), " +
+                            "(2, 0), (2, 0), (2, 0), (2, 1), (2, 1), " +
+                            "(7, null), " +
+                            "(null, null)");
+        }
+    }
+
+    @Test
+    public void testLimitExceedingIntegerRangeRetainedInDecorrelatedPlan()
+    {
+        assertThat(assertions.query(
+                "SELECT region.name, n.name FROM region, LATERAL (SELECT name FROM nation WHERE nation.regionkey = region.regionkey LIMIT 4294967298) n"))
+                .matches(anyTree(
+                        node(JoinNode.class,
+                                anyTree(
+                                        filter(
+                                                new Call(LESS_THAN_OR_EQUAL_BIGINT, ImmutableList.of(new Reference(BIGINT, "row_number"), new Constant(BIGINT, 4294967298L))),
+                                                rowNumber(
+                                                        builder -> builder
+                                                                .partitionBy(ImmutableList.of("regionkey"))
+                                                                .maxRowCountPerPartition(Optional.empty()),
+                                                        anyTree(tableScan("nation", ImmutableMap.of("regionkey", "regionkey"))))
+                                                        .withAlias("row_number", new RowNumberSymbolMatcher()))),
+                                anyTree(tableScan("region")))));
+    }
+
+    @Test
     public void testNestedUncorrelatedSubqueryInCorrelatedSubquery()
     {
         // aggregation with empty grouping set
@@ -511,15 +554,13 @@ public class TestSubqueries
                                 anyTree(
                                         values("t2_b")),
                                 anyTree(
-                                        aggregation(ImmutableMap.of(), FINAL,
+                                        aggregation(ImmutableMap.of(), SINGLE,
                                                 anyTree(
-                                                        aggregation(ImmutableMap.of(), PARTIAL,
+                                                        aggregation(ImmutableMap.of(), FINAL,
                                                                 anyTree(
-                                                                        aggregation(ImmutableMap.of(), FINAL,
-                                                                                anyTree(
-                                                                                        aggregation(ImmutableMap.of(),
-                                                                                                PARTIAL,
-                                                                                                values("t_a", "t_b"))))))))))));
+                                                                        aggregation(ImmutableMap.of(),
+                                                                                PARTIAL,
+                                                                                values("t_a", "t_b"))))))))));
 
         assertions.assertQueryAndPlan(
                 "SELECT EXISTS(SELECT 1 FROM (VALUES (1, 2), (1, 2), (null, null), (3, 3)) t(a, b) WHERE t.a<t2.b GROUP BY t.a, t.b) FROM (VALUES 1, 2) t2(b)",
@@ -573,15 +614,13 @@ public class TestSubqueries
                                 anyTree(
                                         values("t2_b")),
                                 anyTree(
-                                        aggregation(ImmutableMap.of(), FINAL,
+                                        aggregation(ImmutableMap.of(), SINGLE,
                                                 anyTree(
-                                                        aggregation(ImmutableMap.of(), PARTIAL,
+                                                        aggregation(ImmutableMap.of(), FINAL,
                                                                 anyTree(
-                                                                        aggregation(ImmutableMap.of(), FINAL,
-                                                                                anyTree(
-                                                                                        aggregation(ImmutableMap.of(),
-                                                                                                PARTIAL,
-                                                                                                values("t_a", "t_b"))))))))))));
+                                                                        aggregation(ImmutableMap.of(),
+                                                                                PARTIAL,
+                                                                                values("t_a", "t_b"))))))))));
 
         assertions.assertQueryAndPlan(
                 "SELECT EXISTS(SELECT * FROM (VALUES 1, 1, 2, 3) t(a) WHERE t.a=t2.b GROUP BY t.a HAVING count(*) > 1) FROM (VALUES 1, 2) t2(b)",
@@ -1567,6 +1606,55 @@ public class TestSubqueries
                 "SELECT ROW(1) = ALL (SELECT BIGINT '1')"))
                 .describedAs("Explicit row type for value side w/ coercion on value side")
                 .matches("VALUES true");
+    }
+
+    @Test
+    public void testQuantifiedEqualAllWithNullValue()
+    {
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (VALUES 2, 3)"))
+                .describedAs("Null value, distinct elements")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (VALUES 2, 3, NULL)"))
+                .describedAs("Null value, distinct elements and a null element")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (VALUES 2, 2)"))
+                .describedAs("Null value, equal elements")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) = ALL (SELECT 2 WHERE false)"))
+                .describedAs("Null value, empty set")
+                .matches("VALUES true");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) <> ANY (VALUES 2, 3)"))
+                .describedAs("Null value, distinct elements")
+                .matches("VALUES CAST(NULL AS boolean)");
+
+        assertThat(assertions.query(
+                "SELECT CAST(NULL AS integer) <> ANY (SELECT 2 WHERE false)"))
+                .describedAs("Null value, empty set")
+                .matches("VALUES false");
+
+        assertThat(assertions.query(
+                "SELECT 1 = ALL (VALUES 1, NULL), 1 = ALL (VALUES 2, NULL), 1 = ALL (VALUES 1, 2), 1 = ALL (VALUES 1, 1)"))
+                .describedAs("Non-null value")
+                .matches("VALUES (CAST(NULL AS boolean), false, false, true)");
+
+        assertThat(assertions.query(
+                "SELECT x FROM (VALUES CAST(NULL AS integer), 1, 2) t(x) WHERE x <> ANY (VALUES 2, 3)"))
+                .describedAs("A null value does not pass the filter")
+                .matches("VALUES 1, 2");
+
+        assertThat(assertions.query(
+                "SELECT x FROM (VALUES CAST(NULL AS integer), 1, 2) t(x) WHERE NOT (x = ALL (VALUES 2, 3))"))
+                .describedAs("A null value does not pass the filter")
+                .matches("VALUES 1, 2");
     }
 
     @Test

@@ -14,11 +14,14 @@
 package io.trino.sql.gen;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.PageProjectionGroup;
+import io.trino.simd.SimdSupport;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.gen.columnar.DynamicPageFilter;
@@ -32,6 +35,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
@@ -44,12 +48,20 @@ public class ExpressionCompiler
 {
     private final PageFunctionCompiler pageFunctionCompiler;
     private final ColumnarFilterCompiler columnarFilterCompiler;
+    private final SimdSupport simdSupport;
 
     @Inject
     public ExpressionCompiler(PageFunctionCompiler pageFunctionCompiler, ColumnarFilterCompiler columnarFilterCompiler)
     {
+        this(pageFunctionCompiler, columnarFilterCompiler, SimdSupport.AUTO_DETECTED);
+    }
+
+    @VisibleForTesting
+    public ExpressionCompiler(PageFunctionCompiler pageFunctionCompiler, ColumnarFilterCompiler columnarFilterCompiler, SimdSupport simdSupport)
+    {
         this.pageFunctionCompiler = requireNonNull(pageFunctionCompiler, "pageFunctionCompiler is null");
         this.columnarFilterCompiler = requireNonNull(columnarFilterCompiler, "columnarFilterCompiler is null");
+        this.simdSupport = requireNonNull(simdSupport, "simdSupport is null");
     }
 
     public Function<DynamicFilter, PageProcessor> compilePageProcessor(
@@ -57,6 +69,7 @@ public class ExpressionCompiler
             boolean columnarFilterEvaluationEnabled,
             boolean filterReorderingEnabled,
             boolean columnarProjectionEnabled,
+            boolean vectorizedExpressionsEnabled,
             Optional<Expression> filter,
             Optional<DynamicPageFilter> dynamicPageFilter,
             List<? extends Expression> projections,
@@ -65,14 +78,30 @@ public class ExpressionCompiler
             OptionalInt initialBatchSize)
     {
         Optional<Supplier<PageFilter>> filterFunctionSupplier = Optional.empty();
-        Optional<Supplier<FilterEvaluator>> columnarFilterEvaluatorSupplier = createColumnarFilterEvaluator(charVarcharCoercion, columnarFilterEvaluationEnabled, filter, layout, columnarFilterCompiler, filterReorderingEnabled);
+        BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler = (expression, filterLayout) -> pageFunctionCompiler.compileFilter(expression, filterLayout, charVarcharCoercion, classNameSuffix);
+        Optional<Supplier<FilterEvaluator>> columnarFilterEvaluatorSupplier = createColumnarFilterEvaluator(
+                charVarcharCoercion,
+                columnarFilterEvaluationEnabled,
+                filter,
+                layout,
+                vectorizedExpressionsEnabled ? columnarFilterCompiler.withVectorizedFilters(simdSupport) : columnarFilterCompiler,
+                pageFilterCompiler,
+                filterReorderingEnabled);
         if (columnarFilterEvaluatorSupplier.isEmpty()) {
-            filterFunctionSupplier = filter.map(expression -> pageFunctionCompiler.compileFilter(expression, layout, charVarcharCoercion, classNameSuffix));
+            filterFunctionSupplier = filter.map(expression -> pageFilterCompiler.apply(expression, layout));
         }
 
         List<Supplier<PageProjection>> pageProjectionSuppliers = projections.stream()
-                .map(projection -> pageFunctionCompiler.compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled))
+                .map(projection -> pageFunctionCompiler.compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled, vectorizedExpressionsEnabled))
                 .collect(toImmutableList());
+
+        List<Supplier<PageProjectionGroup>> projectionGroupSuppliers;
+        if (columnarProjectionEnabled && vectorizedExpressionsEnabled) {
+            projectionGroupSuppliers = pageFunctionCompiler.compileProjectionGroups(projections, layout, charVarcharCoercion);
+        }
+        else {
+            projectionGroupSuppliers = ImmutableList.of();
+        }
 
         Optional<Supplier<PageFilter>> finalFilterFunctionSupplier = filterFunctionSupplier;
         return dynamicFilter -> {
@@ -85,16 +114,20 @@ public class ExpressionCompiler
             List<PageProjection> pageProjections = pageProjectionSuppliers.stream()
                     .map(Supplier::get)
                     .collect(toImmutableList());
+            List<PageProjectionGroup> projectionGroups = projectionGroupSuppliers.stream()
+                    .map(Supplier::get)
+                    .collect(toImmutableList());
+            // Dynamic filters mostly become ranges or sets of values, which have no vectorized loop yet
             Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier = dynamicPageFilter
                     .map(pageFilter -> () -> pageFilter.createDynamicPageFilterEvaluator(columnarFilterCompiler, dynamicFilter).get());
-            return new PageProcessor(filterEvaluator, dynamicFilterSupplier, pageProjections, initialBatchSize);
+            return new PageProcessor(filterEvaluator, dynamicFilterSupplier, pageProjections, projectionGroups, initialBatchSize);
         };
     }
 
     @VisibleForTesting
     public Supplier<PageProcessor> compilePageProcessor(Session session, Optional<Expression> filter, List<? extends Expression> projections, Map<Symbol, Integer> layout)
     {
-        return () -> compilePageProcessor(getCharVarcharCoercion(session), true, true, true, filter, Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty())
+        return () -> compilePageProcessor(getCharVarcharCoercion(session), true, true, true, false, filter, Optional.empty(), projections, layout, Optional.empty(), OptionalInt.empty())
                 .apply(DynamicFilter.EMPTY);
     }
 }

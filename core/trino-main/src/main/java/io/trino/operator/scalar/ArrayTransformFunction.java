@@ -15,18 +15,15 @@ package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.primitives.Primitives;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.metadata.SqlScalarFunction;
-import io.trino.spi.TrinoException;
 import io.trino.spi.block.ArrayValueBuilder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
@@ -37,52 +34,39 @@ import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.Signature;
 import io.trino.spi.type.ArrayType;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.CallSiteBinder;
 import io.trino.sql.gen.lambda.UnaryFunctionInterface;
 
 import java.lang.invoke.MethodHandle;
-import java.lang.invoke.MethodType;
 import java.util.Optional;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.equal;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.instruction.VariableInstruction.incrementVariable;
-import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.CodeBlock.block;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.DescriptorUtils.methodType;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.type.TypeTemplates.arrayType;
 import static io.trino.spi.type.TypeTemplates.functionType;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
+import static io.trino.sql.gen.ExpressionCompilerUtils.loadBoxedElement;
 import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
+import static io.trino.sql.gen.SqlTypeExpression.constantType;
 import static io.trino.type.UnknownType.UNKNOWN;
+import static io.trino.util.CompilerUtils.accessibleType;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
-import static java.lang.invoke.MethodHandles.lookup;
+import static io.trino.util.CompilerUtils.makeClassDesc;
+import static io.trino.util.Reflection.methodHandle;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 
 public final class ArrayTransformFunction
         extends SqlScalarFunction
 {
-    private static final MethodHandle CREATE_STATE;
-
-    static {
-        try {
-            CREATE_STATE = lookup().findStatic(BufferedArrayValueBuilder.class, "createBuffered", MethodType.methodType(BufferedArrayValueBuilder.class, ArrayType.class));
-        }
-        catch (ReflectiveOperationException e) {
-            throw new ExceptionInInitializerError(e);
-        }
-    }
+    private static final MethodHandle CREATE_STATE = methodHandle(BufferedArrayValueBuilder.class, "createBuffered", ArrayType.class);
 
     public static final ArrayTransformFunction ARRAY_TRANSFORM_FUNCTION = new ArrayTransformFunction();
     public static final String ARRAY_TRANSFORM_NAME = "transform";
@@ -104,7 +88,7 @@ public final class ArrayTransformFunction
     @Override
     public SpecializedSqlScalarFunction specialize(BoundSignature boundSignature, FunctionDependencies functionDependencies)
     {
-        Type inputType = ((ArrayType) boundSignature.getArgumentTypes().get(0)).getElementType();
+        Type inputType = ((ArrayType) boundSignature.getArgumentType(0)).getElementType();
         ArrayType returnType = (ArrayType) boundSignature.getReturnType();
         Type outputType = returnType.getElementType();
         return new ChoicesSpecializedSqlScalarFunction(
@@ -118,94 +102,67 @@ public final class ArrayTransformFunction
 
     private static MethodHandle generateTransform(Type inputType, Type outputType)
     {
-        CallSiteBinder binder = new CallSiteBinder();
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("ArrayTransform"),
-                type(Object.class));
-        definition.declareDefaultConstructor(a(PRIVATE));
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("ArrayTransform"))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PRIVATE);
 
-        MethodDefinition transformValue = generateTransformValueInner(definition, binder, inputType, outputType);
+        MethodDefinition transformValue = generateTransformValueInner(definition, inputType, outputType);
 
         Parameter arrayValueBuilder = arg("arrayValueBuilder", BufferedArrayValueBuilder.class);
-        Parameter block = arg("block", Block.class);
+        Parameter inputBlock = arg("block", Block.class);
         Parameter function = arg("function", UnaryFunctionInterface.class);
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "transform",
-                type(Block.class),
-                ImmutableList.of(arrayValueBuilder, block, function));
+        MethodDefinition method = definition.method("transform", Block.class, arrayValueBuilder, inputBlock, function)
+                .access(PUBLIC, STATIC);
 
-        BytecodeExpression arrayBuilder = generateMetafactory(ArrayValueBuilder.class, transformValue, ImmutableList.of(block, function));
-        BytecodeExpression entryCount = block.invoke("getPositionCount", int.class);
+        BytecodeExpression arrayBuilder = generateMetafactory(
+                definition.type(),
+                ArrayValueBuilder.class,
+                transformValue,
+                ImmutableList.of(inputBlock, function));
+        BytecodeExpression entryCount = inputBlock.invoke("getPositionCount", int.class);
+        method.body().ret(arrayValueBuilder.invoke("build", Block.class, entryCount, arrayBuilder));
 
-        method.getBody().append(arrayValueBuilder.invoke("build", Block.class, entryCount, arrayBuilder).ret());
-
-        Class<?> generatedClass = defineHiddenClass(definition, Object.class, binder.getClassData());
-        try {
-            return lookup().findStatic(generatedClass, "transform", MethodType.methodType(Block.class, BufferedArrayValueBuilder.class, Block.class, UnaryFunctionInterface.class));
-        }
-        catch (ReflectiveOperationException e) {
-            throw new TrinoException(GENERIC_INTERNAL_ERROR, e);
-        }
+        Class<?> generatedClass = defineHiddenClass(definition.build(), Object.class);
+        return methodHandle(generatedClass, "transform", BufferedArrayValueBuilder.class, Block.class, UnaryFunctionInterface.class);
     }
 
-    private static MethodDefinition generateTransformValueInner(ClassDefinition definition, CallSiteBinder binder, Type inputType, Type outputType)
+    private static MethodDefinition generateTransformValueInner(ClassDefinition definition, Type inputType, Type outputType)
     {
-        Class<?> inputJavaType = binder.getAccessibleType(Primitives.wrap(inputType.getJavaType()));
-        Class<?> outputJavaType = binder.getAccessibleType(Primitives.wrap(outputType.getJavaType()));
-
-        Parameter block = arg("block", Block.class);
+        Parameter inputBlock = arg("block", Block.class);
         Parameter function = arg("function", UnaryFunctionInterface.class);
         Parameter elementBuilder = arg("elementBuilder", BlockBuilder.class);
-        MethodDefinition method = definition.declareMethod(
-                a(PRIVATE, STATIC),
-                "transformValue",
-                type(void.class),
-                ImmutableList.of(block, function, elementBuilder));
+        MethodDefinition method = definition.method("transformValue", void.class, inputBlock, function, elementBuilder)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
 
-        BytecodeBlock body = method.getBody();
-        Scope scope = method.getScope();
+        Variable positionCount = body.declare("positionCount", inputBlock.invoke("getPositionCount", int.class));
+        Variable position = body.declare(int.class, "position");
 
-        Variable positionCount = scope.declareVariable(int.class, "positionCount");
-        Variable position = scope.declareVariable(int.class, "position");
-        Variable inputElement = scope.declareVariable(inputJavaType, "inputElement");
-        Variable outputElement = scope.declareVariable(outputJavaType, "outputElement");
+        CodeBlock.Builder loopBody = blockBuilder();
 
-        // invoke block.getPositionCount()
-        body.append(positionCount.set(block.invoke("getPositionCount", int.class)));
+        BytecodeExpression inputElement = loadBoxedElement(loopBody, inputType, inputBlock, position, "inputElement");
 
-        BytecodeNode loadInputElement;
-        if (!inputType.equals(UNKNOWN)) {
-            loadInputElement = new IfStatement()
-                    .condition(block.invoke("isNull", boolean.class, position))
-                    .ifTrue(inputElement.set(constantNull(inputJavaType)))
-                    .ifFalse(inputElement.set(constantType(binder, inputType).getValue(block, position).cast(inputJavaType)));
+        BytecodeExpression apply = function.invoke("apply", methodType(Object.class, Object.class), inputElement);
+        if (outputType.equals(UNKNOWN)) {
+            loopBody.append(apply);
+            loopBody.append(elementBuilder.invoke("appendNull", BlockBuilder.class));
         }
         else {
-            loadInputElement = new BytecodeBlock().append(inputElement.set(constantNull(inputJavaType)));
+            Class<?> outputJavaType = accessibleType(Primitives.wrap(outputType.getJavaType()));
+            Variable outputElement = loopBody.declare("outputElement", apply.cast(outputJavaType));
+            loopBody.append(IfStatement.builder()
+                    .condition(outputElement.isNull())
+                    .then(block(elementBuilder.invoke("appendNull", BlockBuilder.class)))
+                    .otherwise(block(constantType(outputType).writeValue(elementBuilder, outputElement)))
+                    .build());
         }
 
-        BytecodeNode writeOutputElement;
-        if (!outputType.equals(UNKNOWN)) {
-            writeOutputElement = new IfStatement()
-                    .condition(equal(outputElement, constantNull(outputJavaType)))
-                    .ifTrue(elementBuilder.invoke("appendNull", BlockBuilder.class).pop())
-                    .ifFalse(constantType(binder, outputType).writeValue(elementBuilder, outputElement.cast(outputJavaType)));
-        }
-        else {
-            writeOutputElement = new BytecodeBlock().append(elementBuilder.invoke("appendNull", BlockBuilder.class).pop());
-        }
-
-        body.append(new ForLoop()
+        body.append(ForLoop.builder()
                 .initialize(position.set(constantInt(0)))
-                .condition(lessThan(position, positionCount))
-                .update(incrementVariable(position, (byte) 1))
-                .body(new BytecodeBlock()
-                        .append(loadInputElement)
-                        .append(outputElement.set(function.invoke("apply", Object.class, inputElement.cast(Object.class)).cast(outputJavaType)))
-                        .append(writeOutputElement)));
-
+                .condition(position.lessThan(positionCount))
+                .update(position.increment())
+                .body(loopBody.build())
+                .build());
         body.ret();
         return method;
     }

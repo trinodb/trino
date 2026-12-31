@@ -29,13 +29,14 @@ import java.io.UncheckedIOException;
 import java.util.ArrayList;
 import java.util.List;
 
-import static com.fasterxml.jackson.core.JsonParser.Feature.AUTO_CLOSE_SOURCE;
-import static com.fasterxml.jackson.core.JsonParser.Feature.USE_FAST_BIG_NUMBER_PARSER;
-import static com.fasterxml.jackson.core.JsonParser.Feature.USE_FAST_DOUBLE_PARSER;
 import static com.fasterxml.jackson.core.JsonToken.END_ARRAY;
 import static com.fasterxml.jackson.core.JsonToken.START_ARRAY;
+import static com.fasterxml.jackson.core.StreamReadFeature.AUTO_CLOSE_SOURCE;
+import static com.fasterxml.jackson.core.StreamReadFeature.USE_FAST_BIG_NUMBER_PARSER;
+import static com.fasterxml.jackson.core.StreamReadFeature.USE_FAST_DOUBLE_PARSER;
 import static com.google.common.base.Verify.verify;
 import static io.trino.client.JsonDecodingUtils.createTypeDecoders;
+import static io.trino.client.TrinoJsonCodec.UNLIMITED_READ_CONSTRAINTS;
 import static java.util.Collections.unmodifiableList;
 import static java.util.Objects.requireNonNull;
 
@@ -153,9 +154,11 @@ public final class JsonIterators
     @SuppressModernizer // There is no JsonFactory in the client module
     static JsonFactory createJsonFactory()
     {
-        return new JsonFactory()
+        return JsonFactory.builder()
                 .enable(USE_FAST_DOUBLE_PARSER)
                 .enable(USE_FAST_BIG_NUMBER_PARSER)
-                .disable(AUTO_CLOSE_SOURCE); // We want to close source explicitly
+                .disable(AUTO_CLOSE_SOURCE) // We want to close source explicitly
+                .streamReadConstraints(UNLIMITED_READ_CONSTRAINTS)
+                .build();
     }
 }

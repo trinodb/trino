@@ -23,8 +23,10 @@ import io.trino.sql.planner.plan.AssignUniqueId;
 import io.trino.sql.planner.plan.DynamicFilterId;
 import io.trino.sql.planner.plan.DynamicFilterSourceNode;
 import io.trino.sql.planner.plan.ExchangeNode;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.PlanNode;
+import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.ProjectNode;
 import io.trino.sql.planner.plan.RemoteSourceNode;
 import io.trino.sql.planner.plan.SemiJoinNode;
@@ -34,16 +36,21 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.Set;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.REMOTE;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.GATHER;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.ExchangeNode.Type.REPLICATE;
+import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.JoinType.RIGHT;
 
 /**
  * This class must be public as it is accessed via join compiler reflection.
@@ -150,6 +157,46 @@ public final class JoinUtils
                 dynamicFilterId);
         verify(dynamicFilterSourceNodes.size() == 1, "Expected only 1 dynamic filter source node");
         return Optional.of(getOnlyElement(((DynamicFilterSourceNode) getOnlyElement(dynamicFilterSourceNodes)).getDynamicFilters().keySet()));
+    }
+
+    /// Whether the join's tasks can drop, before the probe side is shuffled to them, the probe rows that match no build row,
+    /// by a Bloom filter of each task's build keys: an inner or right join, which drops unmatched probe rows, partitioned on
+    /// equi-join keys whose probe and build types are equal, as the probe side's partitioner hashes the probe keys.
+    public static boolean isBloomFilterJoin(JoinNode node)
+    {
+        return (node.getType() == INNER || node.getType() == RIGHT) &&
+                node.getDistributionType().orElse(null) == JoinNode.DistributionType.PARTITIONED &&
+                !node.getCriteria().isEmpty() &&
+                node.getCriteria().stream().allMatch(clause -> clause.getLeft().type().equals(clause.getRight().type()));
+    }
+
+    /// The partitioned semi joins of the plan that can drop their unmatched source rows with a Bloom filter before the
+    /// source is shuffled to them: those under a filter that requires their output to be true, so that the filter drops
+    /// every row the semi join does not match.
+    public static Set<PlanNodeId> findBloomFilterSemiJoins(PlanNode plan)
+    {
+        return PlanNodeSearcher.searchFrom(plan)
+                .where(JoinUtils::isBloomFilterSemiJoinFilter)
+                .findAll().stream()
+                .map(filter -> ((FilterNode) filter).getSource().getId())
+                .collect(toImmutableSet());
+    }
+
+    /// Whether some join of the plan can drop its unmatched probe rows with Bloom filters.
+    public static boolean hasBloomFilterJoin(PlanNode plan)
+    {
+        return PlanNodeSearcher.searchFrom(plan)
+                .where(node -> (node instanceof JoinNode join && isBloomFilterJoin(join)) || isBloomFilterSemiJoinFilter(node))
+                .matches();
+    }
+
+    private static boolean isBloomFilterSemiJoinFilter(PlanNode node)
+    {
+        return node instanceof FilterNode filter &&
+                filter.getSource() instanceof SemiJoinNode semiJoin &&
+                semiJoin.getDistributionType().orElse(null) == SemiJoinNode.DistributionType.PARTITIONED &&
+                semiJoin.getSourceJoinSymbol().type().equals(semiJoin.getFilteringSourceJoinSymbol().type()) &&
+                extractConjuncts(filter.getPredicate()).contains(semiJoin.getSemiJoinOutput().toSymbolReference());
     }
 
     // Keep in sync with AddDynamicFilterSource.canAddDynamicFilterSource, which decides how far the source node can be pushed

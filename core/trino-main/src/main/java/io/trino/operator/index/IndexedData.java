@@ -15,11 +15,10 @@ package io.trino.operator.index;
 
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
-
-import java.io.Closeable;
+import io.trino.spi.UncheckedCloseable;
 
 public interface IndexedData
-        extends Closeable
+        extends UncheckedCloseable
 {
     long UNLOADED_INDEX_KEY = -2;
     long NO_MORE_POSITIONS = -1;
@@ -38,7 +37,4 @@ public interface IndexedData
     long getNextJoinPosition(long currentPosition);
 
     void appendTo(long position, PageBuilder pageBuilder, int outputChannelOffset);
-
-    @Override
-    void close();
 }

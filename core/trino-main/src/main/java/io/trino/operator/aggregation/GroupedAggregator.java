@@ -14,6 +14,7 @@
 package io.trino.operator.aggregation;
 
 import com.google.common.primitives.Ints;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.operator.AggregationMetrics;
 import io.trino.operator.UpdateMemory;
 import io.trino.spi.Page;
@@ -67,6 +68,11 @@ public class GroupedAggregator
         return accumulator.getEstimatedSize() + maskBuilder.getRetainedSizeInBytes();
     }
 
+    public void compactIfNecessary(LocalMemoryContext memoryContext)
+    {
+        accumulator.compactIfNecessary(memoryContext);
+    }
+
     public Type getType()
     {
         if (step.isOutputPartial()) {
@@ -81,11 +87,7 @@ public class GroupedAggregator
 
         if (step.isInputRaw()) {
             Page arguments = page.getColumns(inputChannels);
-            Optional<Block> maskBlock = Optional.empty();
-            if (maskChannel.isPresent()) {
-                maskBlock = Optional.of(page.getBlock(maskChannel.orElseThrow()));
-            }
-            AggregationMask mask = maskBuilder.buildAggregationMask(arguments, maskBlock);
+            AggregationMask mask = buildAggregationMask(page, arguments);
 
             if (mask.isSelectNone()) {
                 return;
@@ -99,6 +101,34 @@ public class GroupedAggregator
             accumulator.addIntermediate(groupIds, page.getBlock(inputChannels[0]));
             metrics.recordAccumulatorUpdateTimeSince(start);
         }
+    }
+
+    /**
+     * Selects the aggregation's input in the page once, and grows the states to hold
+     * {@code groupCount} groups, so that the page can be added in ranges of positions. Only an
+     * aggregation over flat states may be added in ranges: its accumulator is compiled, and so
+     * adds ranges, since a distinct or ordered aggregation never has flat states. Returns a
+     * {@link RawInput} when the step's input is raw.
+     */
+    public PageInput prepareInput(int groupCount, Page page)
+    {
+        accumulator.setGroupCount(groupCount);
+
+        if (step.isInputRaw()) {
+            Page arguments = page.getColumns(inputChannels);
+            return new RawInput(arguments, buildAggregationMask(page, arguments));
+        }
+        Block block = page.getBlock(inputChannels[0]);
+        return (groupIds, fromPosition, toPosition) -> accumulator.addIntermediate(groupIds, block, fromPosition, toPosition);
+    }
+
+    private AggregationMask buildAggregationMask(Page page, Page arguments)
+    {
+        Optional<Block> maskBlock = Optional.empty();
+        if (maskChannel.isPresent()) {
+            maskBlock = Optional.of(page.getBlock(maskChannel.orElseThrow()));
+        }
+        return maskBuilder.buildAggregationMask(arguments, maskBlock);
     }
 
     public void prepareFinal(UpdateMemory updateMemory)
@@ -116,6 +146,25 @@ public class GroupedAggregator
         }
     }
 
+    /**
+     * Evaluates {@code count} consecutive groups.
+     */
+    public void evaluate(int startGroupId, int count, BlockBuilder output)
+    {
+        GroupedAccumulator accumulator = this.accumulator;
+        int endGroupId = startGroupId + count;
+        if (step.isOutputPartial()) {
+            for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+                accumulator.evaluateIntermediate(groupId, output);
+            }
+        }
+        else {
+            for (int groupId = startGroupId; groupId < endGroupId; groupId++) {
+                accumulator.evaluateFinal(groupId, output);
+            }
+        }
+    }
+
     // todo this should return a new GroupedAggregator instead of modifying the existing object
     public void setSpillOutput()
     {
@@ -125,5 +174,55 @@ public class GroupedAggregator
     public Type getSpillType()
     {
         return intermediateType;
+    }
+
+    public interface PageInput
+    {
+        /**
+         * Adds the input at the positions from {@code fromPosition}, inclusive, to {@code toPosition},
+         * exclusive.
+         */
+        void addPositions(int[] groupIds, int fromPosition, int toPosition);
+    }
+
+    /**
+     * The raw input of an aggregation in a page, for a caller that adds it to the states itself.
+     */
+    public final class RawInput
+            implements PageInput
+    {
+        private final Page arguments;
+        private final AggregationMask mask;
+
+        private RawInput(Page arguments, AggregationMask mask)
+        {
+            this.arguments = arguments;
+            this.mask = mask;
+        }
+
+        /**
+         * Returns the aggregation's argument columns of the page.
+         */
+        public Page arguments()
+        {
+            return arguments;
+        }
+
+        /**
+         * Returns the positions to add: those the aggregation's filter selects, less the positions
+         * with a null in an argument the aggregation requires.
+         */
+        public AggregationMask mask()
+        {
+            return mask;
+        }
+
+        @Override
+        public void addPositions(int[] groupIds, int fromPosition, int toPosition)
+        {
+            if (!mask.isSelectNone()) {
+                accumulator.addInput(groupIds, arguments, mask, fromPosition, toPosition);
+            }
+        }
     }
 }

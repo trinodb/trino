@@ -15,8 +15,8 @@ package io.trino.plugin.hive;
 
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
-import io.trino.plugin.base.util.UncheckedCloseable;
 import io.trino.plugin.hive.metastore.glue.GlueHiveMetastore;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.security.Identity;
 import io.trino.spi.security.SelectedRole;
 import io.trino.testing.QueryRunner;
@@ -352,7 +352,7 @@ public abstract class BaseHiveS3AndGlueTest
             assertThat(query("CREATE TABLE \"" + schemaName + "\"." + tableName + " (col) AS VALUES 1"))
                     .failure().hasMessage("Error committing write to Parquet file")
                     .cause()
-                    .cause().hasMessageMatching("Put failed for bucket \\[\\S+] key \\[\\.\\./test_create_schema_invalid_location_\\w+/test_table_schema_invalid_location_\\w+/\\S+]: .*")
+                    .cause().hasMessageMatching("Put failed for bucket \\[\\S+] key \\[\\.\\./test_create_schema_invalid_location_\\w+/test_table_schema_invalid_location_\\w+/\\S+]")
                     // The message could be better. In AWS SDK v1 it used to be "Invalid URI".
                     .cause().hasMessageMatching("\\(Service: S3, Status Code: 400, Request ID: .*");
         }

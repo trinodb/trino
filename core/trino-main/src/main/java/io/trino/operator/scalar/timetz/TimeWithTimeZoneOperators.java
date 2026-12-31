@@ -71,7 +71,7 @@ public final class TimeWithTimeZoneOperators
     // (10-12). The result keeps at least millisecond precision and the greater of the time's and the
     // interval's fractional-seconds precisions, so a picosecond interval survives and may itself push the
     // result into the long form.
-    @ScalarOperator(ADD)
+    @ScalarOperator(value = ADD, neverFails = true)
     public static final class TimePlusIntervalDayToSecond
     {
         private TimePlusIntervalDayToSecond() {}
@@ -117,7 +117,7 @@ public final class TimeWithTimeZoneOperators
         }
     }
 
-    @ScalarOperator(ADD)
+    @ScalarOperator(value = ADD, neverFails = true)
     public static final class IntervalDayToSecondPlusTime
     {
         private IntervalDayToSecondPlusTime() {}
@@ -163,7 +163,7 @@ public final class TimeWithTimeZoneOperators
         }
     }
 
-    @ScalarOperator(SUBTRACT)
+    @ScalarOperator(value = SUBTRACT, neverFails = true)
     public static final class TimeMinusIntervalDayToSecond
     {
         private TimeMinusIntervalDayToSecond() {}
@@ -240,6 +240,7 @@ public final class TimeWithTimeZoneOperators
         return dateTimeDifference(
                 TimeWithTimeZoneOperators.class,
                 TIME_WITH_TIME_ZONE,
+                true,
                 "subtractShort",
                 "subtractShortToLong",
                 "subtractLong");

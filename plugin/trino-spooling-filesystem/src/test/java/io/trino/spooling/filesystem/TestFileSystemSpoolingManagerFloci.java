@@ -15,6 +15,7 @@ package io.trino.spooling.filesystem;
 
 import io.airlift.units.DataSize;
 import io.azam.ulidj.ULID;
+import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.encryption.EncryptionKey;
 import io.trino.filesystem.s3.S3FileSystemConfig;
 import io.trino.filesystem.s3.S3FileSystemFactory;
@@ -43,6 +44,7 @@ import static io.trino.testing.containers.Floci.FLOCI_ACCESS_KEY;
 import static io.trino.testing.containers.Floci.FLOCI_REGION;
 import static io.trino.testing.containers.Floci.FLOCI_SECRET_KEY;
 import static java.nio.charset.StandardCharsets.UTF_8;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -86,23 +88,43 @@ public class TestFileSystemSpoolingManagerFloci
     public void testAcknowledgedSegmentCantBeRetrievedAgain(boolean encryptionEnabled)
             throws Exception
     {
-        SpoolingManager manager = createSpoolingManager(encryptionEnabled);
-        SpoolingContext context = new SpoolingContext("json", QueryId.valueOf("a"), 0, 0);
-        SpooledSegmentHandle spooledSegmentHandle = manager.create(context);
-        try (OutputStream segment = manager.createOutputStream(spooledSegmentHandle)) {
-            segment.write("data".getBytes(UTF_8));
-        }
+        FileSystemSpoolingConfig spoolingConfig = createSpoolingConfig(encryptionEnabled);
+        TrinoFileSystemFactory fileSystemFactory = createS3FileSystemFactory();
+        AsyncSegmentDeleter deleter = new AsyncSegmentDeleter(spoolingConfig, fileSystemFactory);
+        deleter.start();
+        try {
+            FileSystemSpoolingManager manager = new FileSystemSpoolingManager(spoolingConfig, fileSystemFactory, new SimpleFileSystemLayout(), new TestingNode("nodeId"), Optional.of(deleter));
+            SpoolingContext context = new SpoolingContext("json", QueryId.valueOf("a"), 0, 0);
+            SpooledSegmentHandle spooledSegmentHandle = manager.create(context);
+            try (OutputStream segment = manager.createOutputStream(spooledSegmentHandle)) {
+                segment.write("data".getBytes(UTF_8));
+            }
 
-        try (InputStream output = manager.openInputStream(spooledSegmentHandle)) {
-            byte[] buffer = new byte[4];
-            assertThat(output.read(buffer)).isEqualTo(buffer.length);
-            assertThat(buffer).isEqualTo("data".getBytes(UTF_8));
-        }
+            try (InputStream output = manager.openInputStream(spooledSegmentHandle)) {
+                byte[] buffer = new byte[4];
+                assertThat(output.read(buffer)).isEqualTo(buffer.length);
+                assertThat(buffer).isEqualTo("data".getBytes(UTF_8));
+            }
 
-        manager.acknowledge(spooledSegmentHandle);
-        assertThatThrownBy(() -> manager.openInputStream(spooledSegmentHandle).read())
-                .isInstanceOf(IOException.class)
-                .hasMessage("Segment not found or expired");
+            manager.acknowledge(spooledSegmentHandle);
+            // Wait for background worker deletion before shutting down
+            long deadline = System.nanoTime() + SECONDS.toNanos(10);
+            while (System.nanoTime() < deadline) {
+                try {
+                    manager.openInputStream(spooledSegmentHandle).read();
+                }
+                catch (IOException expected) {
+                    break;
+                }
+                Thread.sleep(25);
+            }
+            assertThatThrownBy(() -> manager.openInputStream(spooledSegmentHandle).read())
+                    .isInstanceOf(IOException.class)
+                    .hasMessage("Segment not found or expired");
+        }
+        finally {
+            deleter.shutdown();
+        }
     }
 
     @ParameterizedTest
@@ -124,12 +146,22 @@ public class TestFileSystemSpoolingManagerFloci
         assertThat(handle2.encryptionKey()).isEqualTo(key);
     }
 
-    private SpoolingManager createSpoolingManager(boolean encryptionEnabled)
+    private FileSystemSpoolingManager createSpoolingManager(boolean encryptionEnabled)
+    {
+        return new FileSystemSpoolingManager(createSpoolingConfig(encryptionEnabled), createS3FileSystemFactory(), new SimpleFileSystemLayout(), new TestingNode("nodeId"), Optional.empty());
+    }
+
+    private FileSystemSpoolingConfig createSpoolingConfig(boolean encryptionEnabled)
     {
         FileSystemSpoolingConfig spoolingConfig = new FileSystemSpoolingConfig();
         spoolingConfig.setS3Enabled(true);
         spoolingConfig.setLocation("s3://%s/".formatted(BUCKET_NAME));
         spoolingConfig.setEncryptionEnabled(encryptionEnabled);
+        return spoolingConfig;
+    }
+
+    private S3FileSystemFactory createS3FileSystemFactory()
+    {
         S3FileSystemConfig filesystemConfig = new S3FileSystemConfig()
                 .setEndpoint(FLOCI.endpoint().toString())
                 .setRegion(FLOCI_REGION)
@@ -137,6 +169,6 @@ public class TestFileSystemSpoolingManagerFloci
                 .setAwsSecretKey(FLOCI_SECRET_KEY)
                 .setPathStyleAccess(true)
                 .setStreamingPartSize(DataSize.valueOf("5.5MB"));
-        return new FileSystemSpoolingManager(spoolingConfig, new S3FileSystemFactory(noop(), filesystemConfig, new S3FileSystemStats()), new SimpleFileSystemLayout(), new TestingNode("nodeId"));
+        return new S3FileSystemFactory(noop(), filesystemConfig, new S3FileSystemStats());
     }
 }

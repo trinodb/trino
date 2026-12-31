@@ -426,6 +426,9 @@ public class TestDeltaLakeConnectorTest
         assertQueryFails(
                 "CREATE TABLE " + tableName + "(a INT, part VARBINARY) WITH (partitioned_by = ARRAY['part'])",
                 "Unsupported partition column type: varbinary");
+        assertQueryFails(
+                "CREATE TABLE " + tableName + "(a INT, part VARIANT) WITH (partitioned_by = ARRAY['part'])",
+                "Unsupported partition column type: variant");
     }
 
     @Test
@@ -444,6 +447,9 @@ public class TestDeltaLakeConnectorTest
         assertQueryFails(
                 "CREATE TABLE " + tableName + " WITH (partitioned_by = ARRAY['part']) AS SELECT 1 a, X'01' part",
                 "Unsupported partition column type: varbinary");
+        assertQueryFails(
+                "CREATE TABLE " + tableName + " WITH (partitioned_by = ARRAY['part']) AS SELECT 1 a, CAST(1 AS VARIANT) part",
+                "Unsupported partition column type: variant");
     }
 
     @Test
@@ -2225,6 +2231,19 @@ public class TestDeltaLakeConnectorTest
 
             assertThat(query("SELECT * FROM " + table.getName() + " WHERE part = 10"))
                     .matches("VALUES (1, 10)");
+        }
+    }
+
+    @Test
+    void testFileColumnFiltersWithColumnMappingIdMode()
+    {
+        try (TestTable table = newTrinoTable("test_file_columns_column_mapping_id", "(x int) WITH (column_mapping_mode = 'id')")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 1", 1);
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES 2", 1);
+            String path = (String) computeScalar("SELECT \"$path\" FROM " + table.getName() + " WHERE x = 1");
+            assertThat(query("SELECT x FROM " + table.getName() + " WHERE \"$path\" = '" + path + "' AND \"$file_size\" > 0 AND \"$file_modified_time\" > TIMESTAMP '2000-01-01 00:00:00 UTC'"))
+                    .matches("VALUES 1")
+                    .isFullyPushedDown();
         }
     }
 

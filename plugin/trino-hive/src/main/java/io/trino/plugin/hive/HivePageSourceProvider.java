@@ -55,7 +55,6 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.function.Function;
-import java.util.regex.Pattern;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -88,8 +87,6 @@ public class HivePageSourceProvider
     public static final int ORIGINAL_TRANSACTION_CHANNEL = 0;
     public static final int BUCKET_CHANNEL = 1;
     public static final int ROW_ID_CHANNEL = 2;
-    // The original file path looks like this: /root/dir/nnnnnnn_m(_copy_ccc)?
-    private static final Pattern ORIGINAL_FILE_PATH_MATCHER = Pattern.compile("(?s)(?<rootDir>.*)/(?<filename>(?<bucketNumber>\\d+)_(?<rest>.*)?)$");
 
     private final TypeManager typeManager;
     private final int domainCompactionThreshold;
@@ -125,8 +122,6 @@ public class HivePageSourceProvider
                 .map(HiveColumnHandle.class::cast)
                 .collect(toList());
 
-        boolean originalFile = ORIGINAL_FILE_PATH_MATCHER.matcher(hiveSplit.getPath()).matches();
-
         List<ColumnMapping> columnMappings = ColumnMapping.buildColumnMappings(
                 hiveSplit.getPartitionName(),
                 hiveSplit.getPartitionKeys(),
@@ -161,7 +156,6 @@ public class HivePageSourceProvider
                 hiveSplit.getBucketConversion(),
                 hiveSplit.getBucketValidation(),
                 hiveSplit.getAcidInfo(),
-                originalFile,
                 hiveTable.getTransaction(),
                 columnMappings,
                 memoryContext);
@@ -192,7 +186,6 @@ public class HivePageSourceProvider
             Optional<BucketConversion> bucketConversion,
             Optional<BucketValidation> bucketValidation,
             Optional<AcidInfo> acidInfo,
-            boolean originalFile,
             AcidTransaction transaction,
             List<ColumnMapping> columnMappings,
             MemoryContext memoryContext)
@@ -207,10 +200,9 @@ public class HivePageSourceProvider
         Optional<BucketValidator> bucketValidator = createBucketValidator(path, bucketValidation, tableBucketNumber, regularAndInterimColumnMappings);
 
         CoercionContext coercionContext = new CoercionContext(getTimestampPrecision(session), extractHiveStorageFormat(schema.serializationLibraryName()));
+        List<HiveColumnHandle> desiredColumns = toColumnHandles(regularAndInterimColumnMappings, typeManager, coercionContext);
 
         for (HivePageSourceFactory pageSourceFactory : pageSourceFactories) {
-            List<HiveColumnHandle> desiredColumns = toColumnHandles(regularAndInterimColumnMappings, typeManager, coercionContext);
-
             Optional<ConnectorPageSource> pageSource = pageSourceFactory.createPageSource(
                     session,
                     path,
@@ -222,8 +214,6 @@ public class HivePageSourceProvider
                     desiredColumns,
                     effectivePredicate,
                     acidInfo,
-                    tableBucketNumber,
-                    originalFile,
                     transaction,
                     memoryContext);
 
@@ -289,9 +279,8 @@ public class HivePageSourceProvider
                         transforms.column(inputChannel);
                     }
                 }
-                case INTERIM -> {
-                    // interim columns don't show up in output
-                }
+                // interim columns don't show up in output
+                case INTERIM -> transforms.forceTransforms();
             }
         }
         return transforms.build(pageSource);

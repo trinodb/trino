@@ -15,6 +15,7 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
 import io.airlift.json.JsonMapperProvider;
@@ -25,21 +26,37 @@ import io.trino.type.TypeDeserializer;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.json.JsonMapper;
 
+import java.util.Map;
+import java.util.Set;
+
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.ARRAY;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.PRIMITIVE;
 import static io.trino.plugin.iceberg.ColumnIdentity.TypeCategory.STRUCT;
 import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
+import static io.trino.plugin.iceberg.IcebergColumnHandle.mergeBaseColumns;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.partitionColumnHandle;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.pathColumnHandle;
 import static io.trino.plugin.iceberg.IcebergMetadataColumn.FILE_PATH;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.RowType.rowType;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestIcebergColumnHandle
 {
+    // root row(inner row(leaf bigint, numbers array(bigint)), last bigint)
+    private static final ColumnIdentity LEAF = primitiveColumnIdentity(3, "leaf");
+    private static final ColumnIdentity NUMBERS = new ColumnIdentity(4, "numbers", ARRAY, ImmutableList.of(primitiveColumnIdentity(5, "element")));
+    private static final ColumnIdentity INNER = struct(2, "inner", LEAF, NUMBERS);
+    private static final ColumnIdentity LAST = primitiveColumnIdentity(6, "last");
+    private static final ColumnIdentity ROOT = struct(1, "root", INNER, LAST);
+    private static final RowType INNER_TYPE = rowType(RowType.field("leaf", BIGINT), RowType.field("numbers", new ArrayType(BIGINT)));
+    private static final RowType ROOT_TYPE = rowType(RowType.field("inner", INNER_TYPE), RowType.field("last", BIGINT));
+
     @Test
     public void testRoundTrip()
     {
@@ -71,10 +88,34 @@ public class TestIcebergColumnHandle
                 .build();
         testRoundTrip(partialColumn);
 
+        IcebergColumnHandle variantColumn = IcebergColumnHandle.optional(primitiveColumnIdentity(6, "v")).columnType(VARIANT).build()
+                .withVariantPaths(ImmutableSet.of(new VariantPath(ImmutableList.of("b")), new VariantPath(ImmutableList.of("a", "it's"))));
+        testRoundTrip(variantColumn);
+        assertThat(variantColumn).hasToString("6:v:variant{['a']['it''s'], ['b']}");
+
         IcebergPartitionColumn partitionColumn = new IcebergPartitionColumn(
                 RowType.from(ImmutableList.of(RowType.field("part_bucket", INTEGER), RowType.field("ds", DATE))),
                 ImmutableList.of(1000, 1001));
         testRoundTrip(partitionColumnHandle(partitionColumn));
+    }
+
+    @Test
+    public void testVariantPaths()
+    {
+        Set<VariantPath> paths = ImmutableSet.of(new VariantPath(ImmutableList.of("a")));
+        IcebergColumnHandle column = IcebergColumnHandle.optional(primitiveColumnIdentity(1, "v")).columnType(VARIANT).build();
+        assertThat(column.withVariantPaths(paths)).isNotEqualTo(column);
+        assertThat(column.withVariantPaths(paths).withoutVariantPaths()).isEqualTo(column);
+
+        IcebergColumnHandle numberColumn = IcebergColumnHandle.optional(primitiveColumnIdentity(1, "x")).columnType(BIGINT).build();
+        assertThatThrownBy(() -> numberColumn.withVariantPaths(paths))
+                .hasMessage("Variant paths require a top-level variant column: bigint");
+        IcebergColumnHandle nestedColumn = IcebergColumnHandle.optional(struct(1, "r", primitiveColumnIdentity(2, "v")))
+                .fieldType(rowType(RowType.field("v", VARIANT)), VARIANT)
+                .path(2)
+                .build();
+        assertThatThrownBy(() -> nestedColumn.withVariantPaths(paths))
+                .hasMessage("Variant paths require a top-level variant column: variant");
     }
 
     @Test
@@ -112,6 +153,83 @@ public class TestIcebergColumnHandle
         assertThat(partitionField.isMetadataColumn()).isTrue();
         assertThat(partitionField.isPartitionColumn()).isFalse();
         assertThat(partitionField.isPartitionField()).isTrue();
+    }
+
+    @Test
+    public void testProjectedColumnKeepsOwnBranch()
+    {
+        IcebergColumnHandle leafColumn = IcebergColumnHandle.optional(ROOT)
+                .fieldType(ROOT_TYPE, BIGINT)
+                .path(2, 3)
+                .build();
+        assertThat(leafColumn.getBaseColumnIdentity())
+                .isEqualTo(struct(1, "root", struct(2, "inner", LEAF)));
+        assertThat(leafColumn.getBaseType())
+                .isEqualTo(rowType(RowType.field("inner", rowType(RowType.field("leaf", BIGINT)))));
+        assertThat(leafColumn.getQualifiedName()).isEqualTo("root.inner.leaf");
+        assertThat(leafColumn.getColumnIdentity()).isEqualTo(LEAF);
+        testRoundTrip(leafColumn);
+
+        IcebergColumnHandle structColumn = IcebergColumnHandle.optional(ROOT)
+                .fieldType(ROOT_TYPE, INNER_TYPE)
+                .path(2)
+                .build();
+        assertThat(structColumn.getBaseColumnIdentity()).isEqualTo(struct(1, "root", INNER));
+        assertThat(structColumn.getBaseType()).isEqualTo(rowType(RowType.field("inner", INNER_TYPE)));
+        assertThat(structColumn.getColumnIdentity()).isEqualTo(INNER);
+
+        IcebergColumnHandle elementColumn = IcebergColumnHandle.optional(ROOT)
+                .fieldType(ROOT_TYPE, BIGINT)
+                .path(2, 4, 5)
+                .build();
+        assertThat(elementColumn.getBaseColumnIdentity()).isEqualTo(struct(1, "root", struct(2, "inner", NUMBERS)));
+        assertThat(elementColumn.getBaseType())
+                .isEqualTo(rowType(RowType.field("inner", rowType(RowType.field("numbers", new ArrayType(BIGINT))))));
+
+        assertThat(IcebergColumnHandle.optional(structColumn.getBaseColumnIdentity())
+                .fieldType(structColumn.getBaseType(), BIGINT)
+                .path(2, 3)
+                .build())
+                .isEqualTo(leafColumn);
+    }
+
+    @Test
+    public void testMergeBaseColumns()
+    {
+        IcebergColumnHandle rootColumn = IcebergColumnHandle.optional(ROOT).columnType(ROOT_TYPE).build();
+        IcebergColumnHandle innerColumn = IcebergColumnHandle.optional(ROOT).fieldType(ROOT_TYPE, INNER_TYPE).path(2).build();
+        IcebergColumnHandle leafColumn = IcebergColumnHandle.optional(ROOT).fieldType(ROOT_TYPE, BIGINT).path(2, 3).build();
+        IcebergColumnHandle numbersColumn = IcebergColumnHandle.optional(ROOT).fieldType(ROOT_TYPE, new ArrayType(BIGINT)).path(2, 4).build();
+        IcebergColumnHandle lastColumn = IcebergColumnHandle.optional(ROOT).fieldType(ROOT_TYPE, BIGINT).path(6).build();
+        IcebergColumnHandle otherColumn = IcebergColumnHandle.optional(primitiveColumnIdentity(7, "other")).columnType(BIGINT).build();
+
+        Map<Integer, IcebergColumnHandle> siblings = mergeBaseColumns(ImmutableList.of(otherColumn, lastColumn, numbersColumn, leafColumn));
+        assertThat(siblings.keySet()).containsExactly(7, 1);
+        assertThat(siblings.get(7)).isEqualTo(otherColumn);
+        IcebergColumnHandle mergedRoot = siblings.get(1);
+        assertThat(mergedRoot.isBaseColumn()).isTrue();
+        assertThat(mergedRoot.getColumnIdentity())
+                .isEqualTo(struct(1, "root", LAST, struct(2, "inner", NUMBERS, LEAF)));
+        assertThat(mergedRoot.getColumnIdentity().getChildren())
+                .extracting(ColumnIdentity::getId)
+                .containsExactly(6, 2);
+        assertThat(mergedRoot.getColumnIdentity().getChildByFieldId(2).getChildren())
+                .extracting(ColumnIdentity::getId)
+                .containsExactly(4, 3);
+        assertThat(mergedRoot.getType()).isEqualTo(rowType(
+                RowType.field("last", BIGINT),
+                RowType.field("inner", rowType(RowType.field("numbers", new ArrayType(BIGINT)), RowType.field("leaf", BIGINT)))));
+
+        IcebergColumnHandle mergedInner = mergeBaseColumns(ImmutableList.of(leafColumn, innerColumn)).get(1);
+        assertThat(mergedInner.getColumnIdentity()).isEqualTo(struct(1, "root", INNER));
+        assertThat(mergedInner.getType()).isEqualTo(rowType(RowType.field("inner", INNER_TYPE)));
+
+        assertThat(mergeBaseColumns(ImmutableList.of(leafColumn, lastColumn, rootColumn)).get(1)).isEqualTo(rootColumn);
+    }
+
+    private static ColumnIdentity struct(int id, String name, ColumnIdentity... children)
+    {
+        return new ColumnIdentity(id, name, STRUCT, ImmutableList.copyOf(children));
     }
 
     private void testRoundTrip(IcebergColumnHandle expected)

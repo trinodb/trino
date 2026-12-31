@@ -236,7 +236,7 @@ public final class AggregationTestUtils
 
     private static Object aggregation(TestingAggregationFunction function, int[] args, OptionalInt maskChannel, Page... pages)
     {
-        Aggregator aggregator = function.createAggregatorFactory(SINGLE, Ints.asList(args), maskChannel).createAggregator(new AggregationMetrics());
+        Aggregator aggregator = function.createAggregatorFactory(SINGLE, Ints.asList(args), maskChannel).createAggregator();
         for (Page page : pages) {
             if (page.getPositionCount() > 0) {
                 aggregator.processPage(page);
@@ -273,16 +273,16 @@ public final class AggregationTestUtils
     private static Object partialAggregation(TestingAggregationFunction function, int[] args, Page... pages)
     {
         AggregatorFactory finalAggregatorFactory = function.createAggregatorFactory(FINAL, Ints.asList(0), OptionalInt.empty());
-        Aggregator finalAggregator = finalAggregatorFactory.createAggregator(new AggregationMetrics());
+        Aggregator finalAggregator = finalAggregatorFactory.createAggregator();
 
         // Test handling of empty intermediate blocks
         AggregatorFactory partialAggregatorFactory = function.createAggregatorFactory(PARTIAL, Ints.asList(args), OptionalInt.empty());
-        Block emptyBlock = getIntermediateBlock(function.getIntermediateType(), partialAggregatorFactory.createAggregator(new AggregationMetrics()));
+        Block emptyBlock = getIntermediateBlock(function.getIntermediateType(), partialAggregatorFactory.createAggregator());
 
         finalAggregator.processPage(new Page(emptyBlock));
 
         for (Page page : pages) {
-            Aggregator partialAggregation = partialAggregatorFactory.createAggregator(new AggregationMetrics());
+            Aggregator partialAggregation = partialAggregatorFactory.createAggregator();
             if (page.getPositionCount() > 0) {
                 partialAggregation.processPage(page);
             }
@@ -339,6 +339,11 @@ public final class AggregationTestUtils
         return groupValue;
     }
 
+    public static Object groupedPartialAggregation(TestingAggregationFunction function, Page... pages)
+    {
+        return groupedPartialAggregation(Objects::equals, function, pages);
+    }
+
     private static Object groupedPartialAggregation(BiFunction<Object, Object, Boolean> isEqual, TestingAggregationFunction function, Page... pages)
     {
         // execute with args in positions: arg0, arg1, arg2
@@ -371,7 +376,9 @@ public final class AggregationTestUtils
 
         for (Page page : pages) {
             GroupedAggregator partialAggregator = partialFactory.createGroupedAggregator(new AggregationMetrics());
-            partialAggregator.processPage(0, createGroupByIdBlock(0, page.getPositionCount()), page);
+            partialAggregator.processPage(2, createGroupByIdBlock(0, page.getPositionCount()), page);
+            // A second group with the same input catches intermediate results that include values from other groups
+            partialAggregator.processPage(2, createGroupByIdBlock(1, page.getPositionCount()), page);
             Block partialBlock = getIntermediateBlock(function.getIntermediateType(), partialAggregator);
             finalAggregator.processPage(0, createGroupByIdBlock(0, partialBlock.getPositionCount()), new Page(partialBlock));
         }

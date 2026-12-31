@@ -13,7 +13,10 @@
  */
 package io.trino.spi.block;
 
+import io.trino.spi.Unstable;
+
 import static io.trino.spi.block.BlockUtil.calculateBlockResetSize;
+import static java.util.Objects.checkFromIndexSize;
 
 public interface BlockBuilder
 {
@@ -54,6 +57,25 @@ public interface BlockBuilder
      * Append the values at the specified positions.
      */
     void appendPositions(ValueBlock block, int[] positions, int offset, int length);
+
+    /**
+     * Append values from several blocks. {@code offset} and {@code length} select a range of {@code blockIndexes}
+     * and {@code positions}. Every index {@code i} in this range selects the position {@code positions[i]} of the
+     * block {@code blocks[blockIndexes[i]]}, which must not be null and must have the value block type of this
+     * builder. Blocks that are not selected may be null.
+     *
+     * @throws IndexOutOfBoundsException if the range is negative or not within {@code blockIndexes} and {@code positions}
+     */
+    @Unstable
+    default void appendPositions(ValueBlock[] blocks, int[] blockIndexes, int[] positions, int offset, int length)
+    {
+        // TODO: override this method in the byte, short, bit, 96-bit and 128-bit block builders
+        checkFromIndexSize(offset, length, blockIndexes.length);
+        checkFromIndexSize(offset, length, positions.length);
+        for (int i = 0; i < length; i++) {
+            append(blocks[blockIndexes[offset + i]], positions[offset + i]);
+        }
+    }
 
     /**
      * Append the values in the specified range of a Block, this should be used only when

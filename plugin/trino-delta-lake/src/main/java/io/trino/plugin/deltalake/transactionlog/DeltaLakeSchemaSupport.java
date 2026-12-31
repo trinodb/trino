@@ -23,7 +23,6 @@ import io.trino.plugin.deltalake.DeltaLakeColumnHandle;
 import io.trino.plugin.deltalake.DeltaLakeColumnMetadata;
 import io.trino.plugin.deltalake.DeltaLakeTable;
 import io.trino.plugin.deltalake.transactionlog.statistics.DeltaLakeFileStatistics;
-import io.trino.plugin.hive.util.HiveUtil;
 import io.trino.spi.Location;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.ColumnMetadata;
@@ -34,7 +33,6 @@ import io.trino.spi.type.RowType;
 import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
-import io.trino.spi.type.TypeDescriptor;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeNotFoundException;
 import io.trino.spi.type.VarcharType;
@@ -90,14 +88,15 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.StandardTypes.JSON;
 import static io.trino.spi.type.TimeZoneKey.UTC_KEY;
 import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
 import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MICROS;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.containsTimestampWithTimeZone;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Boolean.parseBoolean;
 import static java.lang.Math.addExact;
 import static java.lang.String.format;
@@ -174,6 +173,7 @@ public final class DeltaLakeSchemaSupport
             .put(BOOLEAN, "boolean")
             .put(VARBINARY, "binary")
             .put(DATE, "date")
+            .put(VARIANT, "variant")
             .buildOrThrow();
 
     private static final JsonMapper JSON_MAPPER = new JsonMapperProvider().get();
@@ -484,7 +484,7 @@ public final class DeltaLakeSchemaSupport
 
     private static void validateType(Optional<Type> rootType, Type type)
     {
-        if (HiveUtil.isStructuralType(type)) {
+        if (isStructural(type)) {
             validateStructuralType(Optional.of(rootType.orElse(type)), type);
         }
         else {
@@ -556,8 +556,7 @@ public final class DeltaLakeSchemaSupport
                     columns.add(mapColumn(typeManager, nodes.next(), mappingMode, partitionColumns));
                 }
                 catch (UnsupportedTypeException e) {
-                    // Write operations are denied by unsupported 'variantType' writer feature,
-                    // as well as reads of unsupported type-widened columns are skipped
+                    // Reads skip columns with unsupported type changes, and writes are denied by the unsupported 'typeWidening' writer feature
                     log.debug("Skip unsupported column type: %s", e.getMessage());
                 }
             }
@@ -855,7 +854,7 @@ public final class DeltaLakeSchemaSupport
             // For more info, see https://delta-users.slack.com/archives/GKTUWT03T/p1585760533005400
             // and https://cwiki.apache.org/confluence/display/Hive/Different+TIMESTAMP+types
             case "timestamp" -> TIMESTAMP_TZ_MICROS;
-            case "variant" -> typeManager.getType(new TypeDescriptor(JSON));
+            case "variant" -> VARIANT;
             default -> throw new TypeNotFoundException(primitiveType);
         };
     }

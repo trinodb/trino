@@ -38,7 +38,6 @@ import org.junit.jupiter.api.Test;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -84,8 +83,6 @@ final class TestAvroPageSource
                         ImmutableList.of(createBaseColumn("value", 0, HIVE_LONG, BIGINT, REGULAR, Optional.empty())),
                         TupleDomain.all(),
                         Optional.empty(),
-                        OptionalInt.empty(),
-                        false,
                         NO_ACID_TRANSACTION,
                         reportedBytes::set)
                 .orElseThrow();

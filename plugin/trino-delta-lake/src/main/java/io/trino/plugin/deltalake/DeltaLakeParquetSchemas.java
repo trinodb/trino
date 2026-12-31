@@ -26,6 +26,7 @@ import io.trino.spi.type.StandardTypes;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.TypeNotFoundException;
+import io.trino.spi.variant.Header;
 import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
@@ -189,6 +190,9 @@ public final class DeltaLakeParquetSchemas
         }
 
         String primitiveType = typeNode.asString();
+        if (primitiveType.equals(StandardTypes.VARIANT)) {
+            return buildVariantType(repetition, name, id);
+        }
         return buildPrimitiveType(primitiveType, typeManager, repetition, name, id, parent, primitiveTypesBuilder);
     }
 
@@ -286,6 +290,20 @@ public final class DeltaLakeParquetSchemas
         primitiveTypesBuilder.put(fullName, trinoType);
 
         return typeBuilder.named(name);
+    }
+
+    // https://github.com/delta-io/delta/blob/master/PROTOCOL.md#variant-data-in-parquet
+    private static GroupType buildVariantType(Repetition repetition, String name, OptionalInt id)
+    {
+        Types.GroupBuilder<GroupType> builder = Types.buildGroup(repetition)
+                .as(LogicalTypeAnnotation.variantType(Header.VERSION));
+        if (id.isPresent()) {
+            builder.id(id.orElseThrow());
+        }
+        return builder
+                .required(PrimitiveType.PrimitiveTypeName.BINARY).named("metadata")
+                .required(PrimitiveType.PrimitiveTypeName.BINARY).named("value")
+                .named(name);
     }
 
     private static org.apache.parquet.schema.Type buildContainerType(

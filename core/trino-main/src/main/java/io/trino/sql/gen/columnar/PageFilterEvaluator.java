@@ -35,6 +35,12 @@ public final class PageFilterEvaluator
     }
 
     @Override
+    public boolean hasRowWiseTerm()
+    {
+        return true;
+    }
+
+    @Override
     public SelectionResult evaluate(ConnectorSession session, SelectedPositions activePositions, SourcePage page)
     {
         if (activePositions.isEmpty()) {

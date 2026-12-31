@@ -24,6 +24,7 @@ import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
+import io.trino.spi.connector.ConcurrentConnectorMetadata;
 import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorAnalyzeMetadata;
 import io.trino.spi.connector.ConnectorInsertTableHandle;
@@ -705,6 +706,13 @@ public class TracingConnectorMetadata
         try (var _ = scopedSpan(span)) {
             delegate.cleanupQuery(session);
         }
+    }
+
+    @Override
+    public Optional<ConcurrentConnectorMetadata> getConcurrentMetadata()
+    {
+        return delegate.getConcurrentMetadata()
+                .map(metadata -> new TracingConcurrentConnectorMetadata(tracer, catalogName, metadata));
     }
 
     @Override

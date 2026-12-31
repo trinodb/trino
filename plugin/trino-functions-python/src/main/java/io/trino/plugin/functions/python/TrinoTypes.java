@@ -83,6 +83,8 @@ import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.round;
 import static io.trino.spi.type.Timestamps.roundDiv;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static java.lang.Math.floorDiv;
+import static java.lang.Math.floorMod;
 import static java.lang.Math.toIntExact;
 import static java.math.RoundingMode.HALF_DOWN;
 import static java.math.RoundingMode.HALF_UP;
@@ -227,12 +229,12 @@ final class TrinoTypes
             case TimeWithTimeZoneType timeType -> {
                 if (timeType.isShort()) {
                     long time = (long) value;
-                    output.writeLong(nanosToMicros(unpackTimeNanos(time)));
+                    output.writeLong(timeNanosToMicros(unpackTimeNanos(time)));
                     output.writeShort(unpackOffsetMinutes(time));
                 }
                 else {
                     LongTimeWithTimeZone time = (LongTimeWithTimeZone) value;
-                    output.writeLong(picosToMicros(time.getPicoseconds()));
+                    output.writeLong(timePicosToMicros(time.getPicoseconds()));
                     output.writeShort(time.getOffsetMinutes());
                 }
             }
@@ -269,7 +271,7 @@ final class TrinoTypes
             case StandardTypes.DOUBLE -> output.writeDouble((double) value);
             case StandardTypes.REAL -> output.writeInt(toIntExact((long) value));
             case StandardTypes.DATE -> output.writeInt(toIntExact((long) value));
-            case StandardTypes.TIME -> output.writeLong(picosToMicros((long) value));
+            case StandardTypes.TIME -> output.writeLong(timePicosToMicros((long) value));
             case StandardTypes.INTERVAL_YEAR_TO_MONTH -> output.writeInt(toIntExact((long) value));
             // The Python guest represents a day-time interval as a millisecond count (datetime.timedelta);
             // the engine value is microseconds, so truncate to milliseconds at the boundary.
@@ -318,16 +320,16 @@ final class TrinoTypes
                 writeVariableSlice(utf8Slice(stringValue), output);
             }
             case DateType dateType -> output.writeInt(dateType.getInt(block, position));
-            case TimeType timeType -> output.writeLong(picosToMicros(timeType.getLong(block, position)));
+            case TimeType timeType -> output.writeLong(timePicosToMicros(timeType.getLong(block, position)));
             case TimeWithTimeZoneType timeType -> {
                 if (timeType.isShort()) {
                     long time = timeType.getLong(block, position);
-                    output.writeLong(nanosToMicros(unpackTimeNanos(time)));
+                    output.writeLong(timeNanosToMicros(unpackTimeNanos(time)));
                     output.writeShort(unpackOffsetMinutes(time));
                 }
                 else {
                     LongTimeWithTimeZone time = (LongTimeWithTimeZone) timeType.getObject(block, position);
-                    output.writeLong(picosToMicros(time.getPicoseconds()));
+                    output.writeLong(timePicosToMicros(time.getPicoseconds()));
                     output.writeShort(time.getOffsetMinutes());
                 }
             }
@@ -459,8 +461,8 @@ final class TrinoTypes
                     long millis = roundDiv(micros, MICROSECONDS_PER_MILLISECOND);
                     yield packDateTimeWithZone(millis, zoneKey);
                 }
-                long millis = micros / MICROSECONDS_PER_MILLISECOND;
-                int picos = (int) (micros % MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
+                long millis = floorDiv(micros, MICROSECONDS_PER_MILLISECOND);
+                int picos = floorMod(micros, MICROSECONDS_PER_MILLISECOND) * PICOSECONDS_PER_MICROSECOND;
                 yield LongTimestampWithTimeZone.fromEpochMillisAndFraction(millis, picos, zoneKey);
             }
             default -> binaryToJavaSimple(type, input);
@@ -591,9 +593,14 @@ final class TrinoTypes
         return (precision < 6) ? round(micros, 6 - precision) : micros;
     }
 
-    private static long nanosToMicros(long nanos)
+    private static long timeNanosToMicros(long nanos)
     {
-        return roundDiv(nanos, NANOSECONDS_PER_MICROSECOND);
+        return roundDiv(nanos, NANOSECONDS_PER_MICROSECOND) % MICROSECONDS_PER_DAY;
+    }
+
+    private static long timePicosToMicros(long picos)
+    {
+        return picosToMicros(picos) % MICROSECONDS_PER_DAY;
     }
 
     private static long picosToMicros(long picos)

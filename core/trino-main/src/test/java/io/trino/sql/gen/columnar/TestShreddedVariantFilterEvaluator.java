@@ -1,0 +1,612 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.sql.gen.columnar;
+
+import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import io.airlift.slice.Slice;
+import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.TestingSourcePage;
+import io.trino.operator.project.PageFilter;
+import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.SelectedPositions;
+import io.trino.simd.SimdSupport;
+import io.trino.spi.Page;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.BlockBuilder;
+import io.trino.spi.block.RunLengthEncodedBlock;
+import io.trino.spi.block.ShreddedVariantNode;
+import io.trino.spi.block.ShreddedVariantNode.ObjectNode;
+import io.trino.spi.block.ShreddedVariantNode.PrimitiveNode;
+import io.trino.spi.block.VariantBlock;
+import io.trino.spi.block.VariantShreddingSchema;
+import io.trino.spi.block.VariantShreddingSchema.ObjectSchema;
+import io.trino.spi.block.VariantShreddingSchema.PrimitiveSchema;
+import io.trino.spi.block.VariantShreddingSchema.UntypedSchema;
+import io.trino.spi.connector.SourcePage;
+import io.trino.spi.function.ScalarFunction;
+import io.trino.spi.function.SqlType;
+import io.trino.spi.type.StandardTypes;
+import io.trino.spi.variant.Variant;
+import io.trino.sql.gen.PageFunctionCompiler;
+import io.trino.sql.gen.variant.VariantExpressionTesting.FailingSourcePage;
+import io.trino.sql.gen.variant.VariantExpressionTesting.Path;
+import io.trino.sql.gen.variant.VariantExpressionTesting.TestingColumn;
+import io.trino.sql.ir.Cast;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
+import io.trino.sql.ir.IrExpressions;
+import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.Symbol;
+import org.junit.jupiter.api.Test;
+
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.Random;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.BiFunction;
+import java.util.function.IntFunction;
+import java.util.function.Supplier;
+import java.util.stream.IntStream;
+
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.airlift.slice.Slices.utf8Slice;
+import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createStringDictionaryBlock;
+import static io.trino.block.ShreddedVariantTesting.assertNotConvertedAndConvert;
+import static io.trino.block.ShreddedVariantTesting.randomShreddingSchema;
+import static io.trino.block.ShreddedVariantTesting.shred;
+import static io.trino.operator.project.SelectedPositions.positionsRange;
+import static io.trino.spi.function.OperatorType.DIVIDE;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
+import static io.trino.spi.type.IntegerType.INTEGER;
+import static io.trino.spi.type.TypeUtils.readNativeValue;
+import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.spi.variant.Metadata.EMPTY_METADATA_SLICE;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
+import static io.trino.sql.gen.columnar.FilterEvaluator.createColumnarFilterEvaluator;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.columnsWithOneSeven;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.describeFailure;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.field;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.randomColumn;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.randomPath;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.randomSchemaMostlyObject;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.toList;
+import static io.trino.sql.gen.variant.VariantExpressionTesting.unshredded;
+import static io.trino.sql.ir.ComparisonOperator.EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.GREATER_THAN_OR_EQUAL;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
+import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
+import static io.trino.sql.ir.IrExpressions.call;
+import static io.trino.sql.ir.IrExpressions.ifExpression;
+import static io.trino.sql.ir.IrUtils.and;
+import static io.trino.sql.ir.IrUtils.or;
+import static io.trino.sql.ir.TestingIr.between;
+import static io.trino.sql.ir.TestingIr.comparison;
+import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
+import static io.trino.type.JsonType.JSON;
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+
+final class TestShreddedVariantFilterEvaluator
+{
+    private static final TestingFunctionResolution FUNCTIONS = new TestingFunctionResolution(InternalFunctionBundle.builder()
+            .scalar(IsSevenFunction.class)
+            .build());
+    private static final Reference V = new Reference(VARIANT, "v");
+    private static final Reference W = new Reference(VARIANT, "w");
+    private static final Reference N = new Reference(BIGINT, "n");
+    private static final Reference J = new Reference(JSON, "j");
+    private static final Map<Symbol, Integer> LAYOUT = ImmutableMap.of(Symbol.from(V), 0, Symbol.from(W), 1, Symbol.from(N), 2, Symbol.from(J), 3);
+
+    @Test
+    void testShreddedMatchesUnshredded()
+    {
+        Compilers compilers = new Compilers(FUNCTIONS.getColumnarFilterCompiler(1000), FUNCTIONS.getPageFunctionCompiler(1000));
+        for (int seed = 0; seed < 1000; seed++) {
+            try {
+                assertShreddedMatchesUnshredded(compilers, new Random(seed));
+            }
+            catch (Throwable e) {
+                throw new AssertionError("Failed for seed " + seed, e);
+            }
+        }
+    }
+
+    private static void assertShreddedMatchesUnshredded(Compilers compilers, Random random)
+    {
+        VariantShreddingSchema schemaV = randomSchemaMostlyObject(random);
+        VariantShreddingSchema schemaW = randomSchemaMostlyObject(random);
+        List<TestingPage> pages = new ArrayList<>();
+        for (int pageNumber = 0; pageNumber < 4; pageNumber++) {
+            int positionCount = random.nextInt(1, 150);
+            TestingColumn v = randomColumn(random, pageNumber > 0 && random.nextInt(4) == 0 ? randomShreddingSchema(random, 2) : schemaV, positionCount);
+            TestingColumn w = randomColumn(random, pageNumber > 0 && random.nextInt(4) == 0 ? randomShreddingSchema(random, 2) : schemaW, positionCount);
+            Block n = createLongsBlock(random.longs(positionCount, -5, 5).boxed().toList());
+            pages.add(new TestingPage(new Page(v.shredded(), w.shredded(), n), new Page(v.unshredded(), w.unshredded(), n)));
+        }
+        Expression filter = randomFilter(compilers.pageFunctionCompiler(), random, schemaV, schemaW, pages.getFirst().unshredded(), 2);
+
+        boolean vectorized = random.nextBoolean();
+        boolean filterReorderingEnabled = random.nextBoolean();
+        Supplier<FilterEvaluator> evaluators = compile(compilers, filter, vectorized, filterReorderingEnabled);
+        FilterEvaluator evaluator = evaluators.get();
+        FilterEvaluator expectedEvaluator = evaluators.get();
+        FilterEvaluator rowWiseEvaluator = new PageFilterEvaluator(compilers.pageFunctionCompiler().compileFilter(filter, LAYOUT, SQL_STANDARD, Optional.empty()).get());
+
+        // The evaluators keep state between pages, and each page can come from another file
+        for (TestingPage page : pages) {
+            int positionCount = page.shredded().getPositionCount();
+            int[] allPositions = IntStream.range(0, positionCount).toArray();
+            // Many filters fail for some row, so also filter only the rows that do not
+            int[] validPositions = IntStream.of(allPositions)
+                    .filter(position -> evaluate(rowWiseEvaluator, page.unshredded(), positionsRange(position, 1)).failure().isEmpty())
+                    .toArray();
+            double rate = random.nextDouble();
+            int offset = random.nextInt(positionCount);
+            for (SelectedPositions positions : ImmutableList.of(
+                    positionsRange(0, positionCount),
+                    positionsRange(offset, random.nextInt(positionCount - offset) + 1),
+                    toList(validPositions),
+                    toList(IntStream.of(validPositions).filter(_ -> random.nextDouble() < rate).toArray()),
+                    toList(IntStream.of(allPositions).filter(_ -> random.nextInt(10) == 0).toArray()))) {
+                Outcome expected = evaluate(expectedEvaluator, page.unshredded(), positions);
+                assertThat(evaluate(evaluator, page.shredded(), positions)).describedAs("%s", filter).isEqualTo(expected);
+
+                // Evaluating one term at a time can fail for another row, but not select another one
+                Outcome rowWise = evaluate(rowWiseEvaluator, page.unshredded(), positions);
+                if (rowWise.failure().isEmpty()) {
+                    assertThat(expected).isEqualTo(rowWise);
+                }
+            }
+        }
+    }
+
+    private record TestingPage(Page shredded, Page unshredded) {}
+
+    private static Expression randomFilter(PageFunctionCompiler compiler, Random random, VariantShreddingSchema schemaV, VariantShreddingSchema schemaW, Page page, int maxDepth)
+    {
+        if (maxDepth > 0 && random.nextInt(3) != 0) {
+            List<Expression> terms = IntStream.range(0, random.nextInt(2, 5))
+                    .mapToObj(_ -> randomFilter(compiler, random, schemaV, schemaW, page, maxDepth - 1))
+                    .collect(toImmutableList());
+            Logical logical = new Logical(random.nextBoolean() ? Logical.Operator.AND : Logical.Operator.OR, terms);
+            return random.nextInt(4) == 0 ? not(logical) : logical;
+        }
+
+        Path path = random.nextInt(4) == 0 ? randomPath(random, W, schemaW) : randomPath(random, V, schemaV);
+        Cast cast = new Cast(path.expression(), path.castType());
+        Expression term = switch (random.nextInt(10)) {
+            case 0 -> comparison(LESS_THAN, N, new Constant(BIGINT, (long) random.nextInt(-5, 5)));
+            case 1 -> new IsNull(path.expression());
+            case 2 -> call(FUNCTIONS.resolveFunction("variant_is_null", fromTypes(VARIANT)), path.expression());
+            case 3 -> {
+                Constant constant = randomConstant(compiler, random, path.expression(), page);
+                yield random.nextBoolean() ? comparison(EQUAL, path.expression(), constant) : comparison(EQUAL, constant, path.expression());
+            }
+            case 4 -> new In(cast, ImmutableList.of(randomConstant(compiler, random, cast, page), randomConstant(compiler, random, cast, page)));
+            case 5, 6, 7 -> {
+                if (!cast.type().isOrderable()) {
+                    yield new IsNull(cast);
+                }
+                Constant low = randomConstant(compiler, random, cast, page);
+                Constant high = randomConstant(compiler, random, cast, page);
+                yield switch (random.nextInt(4)) {
+                    case 0 -> between(cast, low, high);
+                    case 1 -> comparison(LESS_THAN, cast, high);
+                    case 2 -> and(comparison(GREATER_THAN_OR_EQUAL, cast, low), comparison(LESS_THAN, N, new Constant(BIGINT, 3L)), comparison(LESS_THAN_OR_EQUAL, cast, high));
+                    default -> and(comparison(LESS_THAN, cast, high), randomFilter(compiler, random, schemaV, schemaW, page, 0), comparison(GREATER_THAN_OR_EQUAL, cast, low));
+                };
+            }
+            default -> comparison(EQUAL, cast, randomConstant(compiler, random, cast, page));
+        };
+        return random.nextInt(4) == 0 ? not(term) : term;
+    }
+
+    /// Returns a value of the expression for some row of the page.
+    private static Constant randomConstant(PageFunctionCompiler compiler, Random random, Expression expression, Page page)
+    {
+        PageProjection projection = compiler.compileProjection(expression, LAYOUT, SQL_STANDARD, Optional.empty(), false).get();
+        for (int attempt = 0; attempt < 20; attempt++) {
+            try {
+                SourcePage input = projection.getInputChannels().getInputChannels(SourcePage.create(page));
+                Block result = projection.project(SESSION, input, positionsRange(random.nextInt(page.getPositionCount()), 1));
+                if (!result.isNull(0)) {
+                    return new Constant(expression.type(), readNativeValue(expression.type(), result, 0));
+                }
+            }
+            catch (RuntimeException _) {
+                // The expression fails for this row
+            }
+        }
+        return new Constant(expression.type(), null);
+    }
+
+    private static Expression not(Expression expression)
+    {
+        return IrExpressions.not(FUNCTIONS.getMetadata(), SQL_STANDARD, expression);
+    }
+
+    @Test
+    void testRange()
+    {
+        VariantBlock block = createFieldsBlock();
+        Page page = new Page(block, block, createLongSequenceBlock(0, 100));
+        Expression a = new Cast(field(V, "a"), BIGINT);
+        Constant low = new Constant(BIGINT, 10L);
+        Constant high = new Constant(BIGINT, 12L);
+
+        // Both bounds of a range are one filter
+        assertColumnar(between(a, low, high), page, 1, 10, 11, 12);
+        assertColumnar(and(comparison(LESS_THAN_OR_EQUAL, a, high), comparison(GREATER_THAN_OR_EQUAL, a, low)), page, 1, 10, 11, 12);
+        assertColumnar(and(comparison(LESS_THAN_OR_EQUAL, a, high), comparison(LESS_THAN, N, high), comparison(GREATER_THAN_OR_EQUAL, a, low)), page, 1, 10, 11);
+        assertNotConvertedAndConvert(block);
+    }
+
+    @Test
+    void testNarrowerInteger()
+    {
+        VariantBlock block = createFieldsBlock();
+        Page page = new Page(block, block, RunLengthEncodedBlock.create(BIGINT, 12L, 100));
+        Expression c = new Cast(field(V, "c"), BIGINT);
+        Constant low = new Constant(BIGINT, 10L);
+        Constant high = new Constant(BIGINT, 12L);
+        Constant tooLarge = new Constant(BIGINT, 1L << 40);
+
+        // The column is filtered without widening it, unless a value it is compared with may not fit
+        assertColumnar(between(c, low, high), page, 1, 10, 11, 12);
+        assertColumnar(and(comparison(GREATER_THAN_OR_EQUAL, c, low), comparison(LESS_THAN, c, high)), page, 1, 10, 11);
+        assertColumnar(new In(c, ImmutableList.of(low, high)), page, 1, 10, 12);
+        assertThat(evaluate(between(c, new Constant(BIGINT, 98L), tooLarge), page).positions()).containsExactly(98, 99);
+        assertThat(evaluate(new In(c, ImmutableList.of(low, tooLarge)), page).positions()).containsExactly(10);
+        assertThat(evaluate(new In(c, ImmutableList.of(low, new Constant(BIGINT, null))), page).positions()).containsExactly(10);
+        assertThat(evaluate(new In(c, ImmutableList.of(low, N)), page).positions()).containsExactly(10, 12);
+        assertNotConvertedAndConvert(block);
+    }
+
+    @Test
+    void testNarrowingCast()
+    {
+        // A cast of a column to a narrower type still fails
+        VariantBlock block = createFieldsBlock();
+        Expression isTen = comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 10L));
+        Expression narrowed = ifExpression(isTen, comparison(EQUAL, new Cast(N, INTEGER), new Constant(INTEGER, 10L)));
+        assertThat(evaluate(narrowed, new Page(block, block, createLongSequenceBlock(0, 100))).positions()).containsExactly(10);
+        assertThat(evaluate(narrowed, new Page(block, block, RunLengthEncodedBlock.create(BIGINT, 1L << 40, 100))).failure().orElseThrow()).startsWith("NUMERIC_VALUE_OUT_OF_RANGE");
+    }
+
+    @Test
+    void testVariantEquality()
+    {
+        VariantBlock block = createFieldsBlock();
+        Page page = new Page(block, block, createLongSequenceBlock(0, 100));
+        assertColumnar(comparison(EQUAL, field(V, "c"), new Constant(VARIANT, Variant.ofLong(10))), page, 1, 10);
+        assertColumnar(and(not(new IsNull(field(V, "c"))), comparison(EQUAL, N, new Constant(BIGINT, 10L))), page, 1, 10);
+
+        // Equal constants with different types are not interchangeable, because only an integer can be compared with the BIGINT column
+        Expression equalToInteger = comparison(EQUAL, field(V, "a"), new Constant(VARIANT, Variant.ofInt(10)));
+        Expression equalToDecimal = comparison(EQUAL, field(V, "a"), new Constant(VARIANT, Variant.ofDecimal(new BigDecimal("10.0"))));
+        assertColumnar(or(equalToInteger, equalToDecimal), page, 2, 10);
+        assertColumnar(or(equalToDecimal, equalToInteger), page, 2, 10);
+        assertNotConvertedAndConvert(block);
+
+        // A variant without a value is a Variant null, which is not equal to the constant, rather than a SQL null
+        VariantBlock integers = VariantBlock.createShredded(
+                2,
+                RunLengthEncodedBlock.create(VARBINARY, EMPTY_METADATA_SLICE, 2),
+                new PrimitiveSchema(BIGINT, true),
+                new PrimitiveNode(Optional.empty(), createLongsBlock(1L, null)),
+                Optional.empty());
+        Expression integer = new Cast(V, BIGINT);
+        Expression notOne = and(
+                not(comparison(EQUAL, V, new Constant(VARIANT, Variant.ofLong(1)))),
+                or(new IsNull(integer), comparison(LESS_THAN, integer, new Constant(BIGINT, 12L))));
+        assertThat(evaluate(notOne, new Page(integers, integers, createLongSequenceBlock(0, 2))).positions()).containsExactly(1);
+
+        // The typed column is null for a field that is a Variant null, which is not a SQL null either
+        VariantBlock nulls = VariantBlock.createShredded(
+                2,
+                RunLengthEncodedBlock.create(VARBINARY, EMPTY_METADATA_SLICE, 2),
+                objectSchema(new PrimitiveSchema(BIGINT, true)),
+                new ObjectNode(2, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {
+                        new PrimitiveNode(Optional.of(RunLengthEncodedBlock.create(VARBINARY, Variant.NULL_VALUE.data(), 2)), createLongsBlock(null, null)),
+                }),
+                Optional.empty());
+        assertThat(evaluate(not(comparison(EQUAL, field(V, "a"), new Constant(VARIANT, Variant.ofLong(1)))), new Page(nulls)).positions()).containsExactly(0, 1);
+    }
+
+    @Test
+    void testTermsKeptApart()
+    {
+        VariantBlock block = createFieldsBlock();
+        Page page = new Page(block, block, createLongSequenceBlock(0, 100));
+        Expression a = new Cast(field(V, "a"), BIGINT);
+        Expression isTen = comparison(EQUAL, N, new Constant(BIGINT, 10L));
+
+        // Row-wise terms are normally evaluated together, but that would only load the first variant for all rows
+        assertColumnar(and(comparison(EQUAL, a, N), comparison(EQUAL, new Cast(field(W, "a"), BIGINT), N), isTen), page, 2, 10);
+
+        // The fields of a non-deterministic term are not used, so it is kept apart
+        Expression random = comparison(LESS_THAN, call(FUNCTIONS.resolveFunction("random", ImmutableList.of())), new Constant(DOUBLE, 2.0));
+        assertColumnar(and(comparison(EQUAL, a, N), random, isTen), page, 1, 10);
+        assertNotConvertedAndConvert(block);
+    }
+
+    @Test
+    void testDictionary()
+    {
+        // A dictionary is filtered once for each entry
+        VariantBlock block = createFieldsBlock();
+        Expression isSeven = call(FUNCTIONS.resolveFunction("is_seven", fromTypes(VARCHAR)), new Cast(field(V, "b"), VARCHAR));
+        IsSevenFunction.CALLS.set(0);
+        assertThat(evaluate(isSeven, new Page(block)).positions()).containsExactly(7, 17, 27, 37, 47, 57, 67, 77, 87, 97);
+        assertThat(IsSevenFunction.CALLS).hasValue(10);
+        assertNotConvertedAndConvert(block);
+    }
+
+    @Test
+    void testLazyLoading()
+    {
+        // A variant is only loaded for the rows that the earlier terms select
+        VariantBlock block = createFieldsBlock();
+        TestingSourcePage page = new TestingSourcePage(100, block, block, null);
+        Expression filter = and(
+                comparison(LESS_THAN, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 0L)),
+                comparison(EQUAL, new Cast(field(W, "a"), BIGINT), new Constant(BIGINT, 10L)));
+        assertThat(compile(filter, false, true).evaluate(SESSION, positionsRange(0, 100), page).selectedPositions().isEmpty()).isTrue();
+        assertThat(page.wasLoaded(0)).isTrue();
+        assertThat(page.wasLoaded(1)).isFalse();
+        assertNotConvertedAndConvert(block);
+    }
+
+    /// Returns 100 rows where `a` and `c` are the position, as BIGINT and INTEGER, and `b` is the last digit of the position in a
+    /// dictionary.
+    private static VariantBlock createFieldsBlock()
+    {
+        ObjectSchema schema = objectSchema(new PrimitiveSchema(BIGINT, true), new PrimitiveSchema(VARCHAR, true), new PrimitiveSchema(INTEGER, true));
+        VariantBlock shredded = shred(
+                IntStream.range(0, 100)
+                        .mapToObj(position -> Variant.ofObject(ImmutableMap.of(
+                                utf8Slice("a"), Variant.ofLong(position),
+                                utf8Slice("b"), Variant.ofString("value"),
+                                utf8Slice("c"), Variant.ofInt(position))))
+                        .collect(toImmutableList()),
+                schema,
+                true);
+        ObjectNode root = (ObjectNode) shredded.getShreddedRoot();
+        return VariantBlock.createShredded(
+                100,
+                shredded.getShreddedMetadata(),
+                schema,
+                new ObjectNode(100, Optional.empty(), Optional.empty(), new ShreddedVariantNode[] {root.getFieldNode(0), new PrimitiveNode(Optional.empty(), createStringDictionaryBlock(0, 100, 10)), root.getFieldNode(2)}),
+                Optional.empty());
+    }
+
+    /// Returns a schema with the fields `a`, `b` and `c`, or fewer.
+    private static ObjectSchema objectSchema(VariantShreddingSchema... fieldSchemas)
+    {
+        List<String> names = ImmutableList.of("a", "b", "c");
+        return new ObjectSchema(
+                IntStream.range(0, fieldSchemas.length)
+                        .mapToObj(i -> new ObjectSchema.Field(utf8Slice(names.get(i)), fieldSchemas[i]))
+                        .collect(toImmutableList()),
+                true);
+    }
+
+    @Test
+    void testMixedPage()
+    {
+        ObjectSchema schema = objectSchema(new PrimitiveSchema(BIGINT, true));
+        Expression filter = comparison(
+                EQUAL,
+                call(FUNCTIONS.resolveOperator(DIVIDE, ImmutableList.of(BIGINT, BIGINT)), new Constant(BIGINT, 10L), new Cast(field(V, "a"), BIGINT)),
+                new Constant(BIGINT, 5L));
+
+        // The INTEGER values are not in the shredded column
+        assertThat(evaluate(filter, shreddedPage(schema, position -> switch (position) {
+            case 1, 4 -> Variant.ofLong(2);
+            case 2 -> Variant.ofInt(2);
+            case 3 -> Variant.ofInt(1);
+            default -> Variant.ofLong(1);
+        })).positions()).containsExactly(1, 2, 4);
+
+        // The object in row 2 can not be cast. The shredded rows are evaluated first, and fail with a division by zero in row 5.
+        Page failingPage = shreddedPage(schema, position -> switch (position) {
+            case 2 -> Variant.EMPTY_OBJECT;
+            case 5 -> Variant.ofLong(0);
+            default -> Variant.ofLong(1);
+        });
+        FilterEvaluator evaluator = compile(filter, false, true);
+        assertThat(evaluate(evaluator, failingPage, positionsRange(3, 7)).failure().orElseThrow()).startsWith("DIVISION_BY_ZERO");
+        assertThat(evaluate(evaluator, failingPage, positionsRange(0, 10)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+    }
+
+    /// Returns ten rows of objects with the field `a`.
+    private static Page shreddedPage(ObjectSchema schema, IntFunction<Variant> values)
+    {
+        return new Page(shred(
+                IntStream.range(0, 10)
+                        .mapToObj(position -> Variant.ofObject(ImmutableMap.of(utf8Slice("a"), values.apply(position))))
+                        .collect(toImmutableList()),
+                schema,
+                true));
+    }
+
+    @Test
+    void testTermsDoNotHideFailedCast()
+    {
+        // The first term is null, so evaluating one term at a time would not evaluate the second one. IrExpressions.mayFail does
+        // not report the casts to VARCHAR, which fail for an object.
+        Variant onlyB = Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.EMPTY_OBJECT));
+        VariantBlock variantObject = shred(ImmutableList.of(onlyB), objectSchema(new PrimitiveSchema(BIGINT, true), UntypedSchema.INSTANCE), true);
+        Expression variantCast = and(
+                comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 1L)),
+                comparison(EQUAL, new Cast(field(V, "b"), VARCHAR), new Constant(VARCHAR, utf8Slice("x"))));
+        assertThat(evaluate(variantCast, new Page(variantObject)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+        assertThat(evaluate(variantCast, new Page(unshredded(ImmutableList.of(onlyB)))).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+
+        Variant text = Variant.ofObject(ImmutableMap.of(utf8Slice("b"), Variant.ofString("x")));
+        BlockBuilder jsonBuilder = JSON.createBlockBuilder(null, 1);
+        JSON.writeSlice(jsonBuilder, utf8Slice("{}"));
+        Block json = jsonBuilder.build();
+        Expression jsonCast = and(
+                comparison(EQUAL, new Cast(field(V, "a"), BIGINT), N),
+                comparison(EQUAL, new Cast(J, VARCHAR), new Cast(field(V, "b"), VARCHAR)));
+        VariantBlock shreddedText = shred(ImmutableList.of(text), objectSchema(new PrimitiveSchema(BIGINT, true), new PrimitiveSchema(VARCHAR, true)), true);
+        for (Block v : ImmutableList.of(shreddedText, unshredded(ImmutableList.of(text)))) {
+            assertThat(evaluate(jsonCast, new Page(v, v, createLongsBlock(1), json)).failure().orElseThrow()).startsWith("INVALID_CAST_ARGUMENT");
+        }
+    }
+
+    @Test
+    void testGuardStaysFirst()
+    {
+        // The cast drops half of these rows and selects the other half, while the guard drops none in the AND and selects none in
+        // the OR. Terms that can be reordered would then evaluate the cast first. IrExpressions.mayFail reports the subscript of
+        // a field, but not this cast.
+        int positionCount = 8192;
+        VariantBlock profiled = shredStrings(positionCount, position -> Variant.ofString(position % 2 == 0 ? "x" : "y"));
+        VariantBlock guarded = shredStrings(10, position -> position == 2 ? Variant.EMPTY_OBJECT : Variant.ofString("x"));
+
+        Expression guard = comparison(EQUAL, N, new Constant(BIGINT, 1L));
+        Expression cast = comparison(EQUAL, new Cast(V, VARCHAR), new Constant(VARCHAR, utf8Slice("x")));
+        for (Logical.Operator operator : Logical.Operator.values()) {
+            boolean isAnd = operator == Logical.Operator.AND;
+            FilterEvaluator evaluator = compile(new Logical(operator, ImmutableList.of(guard, cast)), false, true);
+            Page profiledPage = new Page(profiled, profiled, RunLengthEncodedBlock.create(BIGINT, isAnd ? 1L : 0L, positionCount));
+            for (int i = 0; i < 10; i++) {
+                assertThat(evaluate(evaluator, profiledPage, positionsRange(0, positionCount)).positions()).hasSize(positionCount / 2);
+            }
+
+            // The guard keeps the object from being cast
+            Block guardValues = createLongsBlock(IntStream.range(0, 10).mapToObj(position -> (position == 2) == isAnd ? 0L : 1L).toList());
+            assertThat(evaluate(evaluator, new Page(guarded, guarded, guardValues), positionsRange(0, 10)).positions()).hasSize(isAnd ? 9 : 10);
+        }
+    }
+
+    private static VariantBlock shredStrings(int positionCount, IntFunction<Variant> values)
+    {
+        return shred(IntStream.range(0, positionCount).mapToObj(values).collect(toImmutableList()), new PrimitiveSchema(VARCHAR, true), true);
+    }
+
+    @Test
+    void testLoadFailure()
+    {
+        // Only the row with 7 needs the other column
+        Expression filter = new IsNull(ifExpression(comparison(EQUAL, new Cast(field(V, "a"), BIGINT), new Constant(BIGINT, 7L)), N));
+        for (Block v : columnsWithOneSeven()) {
+            FilterEvaluator evaluator = compile(filter, false, true);
+            FailingSourcePage page = new FailingSourcePage(2, 10, v, null, createLongSequenceBlock(0, 10));
+            assertThatThrownBy(() -> evaluator.evaluate(SESSION, positionsRange(0, 10), page))
+                    .hasMessage("Failed to load column");
+            // The original filter is not evaluated after the failure
+            assertThat(page.loads()).isEqualTo(1);
+        }
+    }
+
+    /// @param columnarFilterCount the number of filters that are created for the shredded columns of the page
+    private static void assertColumnar(Expression filter, Page page, int columnarFilterCount, Integer... selectedPositions)
+    {
+        List<Expression> rowWiseFilters = new ArrayList<>();
+        ColumnarFilterCompiler compiler = FUNCTIONS.getColumnarFilterCompiler(100);
+        FilterEvaluator evaluator = createColumnarFilterEvaluator(
+                SQL_STANDARD,
+                true,
+                Optional.of(filter),
+                LAYOUT,
+                compiler,
+                (expression, layout) -> {
+                    rowWiseFilters.add(expression);
+                    return FUNCTIONS.getPageFunctionCompiler().compileFilter(expression, layout, SQL_STANDARD, Optional.empty());
+                },
+                true).orElseThrow().get();
+        // The filter as written is always compiled, for the rows that are not shredded
+        rowWiseFilters.clear();
+        long compiled = compiler.getFilterCache().getRequestCount();
+        assertThat(evaluate(evaluator, page, positionsRange(0, page.getPositionCount())).positions()).containsExactly(selectedPositions);
+        assertThat(compiler.getFilterCache().getRequestCount()).isEqualTo(compiled + columnarFilterCount);
+        assertThat(rowWiseFilters).isEmpty();
+    }
+
+    @ScalarFunction("is_seven")
+    public static final class IsSevenFunction
+    {
+        private static final AtomicInteger CALLS = new AtomicInteger();
+
+        private IsSevenFunction() {}
+
+        @SqlType(StandardTypes.BOOLEAN)
+        public static boolean isSeven(@SqlType(StandardTypes.VARCHAR) Slice value)
+        {
+            CALLS.incrementAndGet();
+            return value.toStringUtf8().equals("7");
+        }
+    }
+
+    private record Compilers(ColumnarFilterCompiler columnarFilterCompiler, PageFunctionCompiler pageFunctionCompiler) {}
+
+    private static FilterEvaluator compile(Expression filter, boolean vectorized, boolean filterReorderingEnabled)
+    {
+        return compile(new Compilers(FUNCTIONS.getColumnarFilterCompiler(), FUNCTIONS.getPageFunctionCompiler()), filter, vectorized, filterReorderingEnabled).get();
+    }
+
+    private static Supplier<FilterEvaluator> compile(Compilers compilers, Expression filter, boolean vectorized, boolean filterReorderingEnabled)
+    {
+        ColumnarFilterCompiler compiler = compilers.columnarFilterCompiler();
+        BiFunction<Expression, Map<Symbol, Integer>, Supplier<PageFilter>> pageFilterCompiler = (expression, layout) -> compilers.pageFunctionCompiler().compileFilter(expression, layout, SQL_STANDARD, Optional.empty());
+        return createColumnarFilterEvaluator(
+                SQL_STANDARD,
+                true,
+                Optional.of(filter),
+                LAYOUT,
+                vectorized ? compiler.withVectorizedFilters(SimdSupport.ALL) : compiler,
+                pageFilterCompiler,
+                filterReorderingEnabled)
+                .orElseGet(() -> {
+                    Supplier<PageFilter> pageFilter = pageFilterCompiler.apply(filter, LAYOUT);
+                    return () -> new PageFilterEvaluator(pageFilter.get());
+                });
+    }
+
+    private static Outcome evaluate(Expression filter, Page page)
+    {
+        return evaluate(compile(filter, false, true), page, positionsRange(0, page.getPositionCount()));
+    }
+
+    /// The selected positions of an evaluation, or the error it failed with.
+    private record Outcome(List<Integer> positions, Optional<String> failure) {}
+
+    private static Outcome evaluate(FilterEvaluator evaluator, Page page, SelectedPositions activePositions)
+    {
+        try {
+            SelectedPositions selected = evaluator.evaluate(SESSION, activePositions, SourcePage.create(page)).selectedPositions();
+            return new Outcome(IntStream.range(0, selected.size()).map(selected::position).boxed().collect(toImmutableList()), Optional.empty());
+        }
+        catch (RuntimeException e) {
+            return new Outcome(ImmutableList.of(), Optional.of(describeFailure(e)));
+        }
+    }
+}

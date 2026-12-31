@@ -65,9 +65,10 @@ public class TestingDirectExchangeBuffer
     }
 
     @Override
-    public synchronized void addTask(TaskId taskId)
+    public synchronized boolean addTask(TaskId taskId)
     {
         checkState(allTasks.add(taskId), "task is already present: %s", taskId);
+        return false;
     }
 
     public synchronized Set<TaskId> getAllTasks()
@@ -146,6 +147,9 @@ public class TestingDirectExchangeBuffer
     {
         return false;
     }
+
+    @Override
+    public void throwIfFailed() {}
 
     public synchronized void setFinished(boolean finished)
     {

@@ -13,39 +13,70 @@
  */
 package io.trino.type;
 
+import io.airlift.regulator.TrinoLikePattern;
+import io.airlift.slice.Slice;
 import io.trino.likematcher.LikeMatcher;
+import jakarta.annotation.Nullable;
 
 import java.util.Objects;
 import java.util.Optional;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
+import static com.google.common.base.Preconditions.checkArgument;
+import static io.airlift.slice.Slices.utf8Slice;
+import static io.airlift.slice.Slices.wrappedBuffer;
+import static io.trino.type.LikeLibrary.REGULATOR;
+import static io.trino.type.LikeLibrary.TRINO;
 import static java.util.Objects.requireNonNull;
 
 /**
  * LikePattern can be a part of the cache key in projection/filter compiled class caches in ExpressionCompiler.
- * Equality for this class is dependent on the pattern and escape alone, as the matcher is expected to be derived from those.
+ * Equality depends on the pattern, escape and library, which determine the matcher.
  */
 public class LikePattern
 {
     private final String pattern;
     private final Optional<Character> escape;
-    private final LikeMatcher matcher;
+    @Nullable
+    private final LikeMatcher likeMatcher;
+    // Readers can safely use either the original matcher or its generated equivalent.
+    @Nullable
+    private TrinoLikePattern regulatorMatcher;
+    private boolean bytecodeRequested;
 
     public static LikePattern compile(String pattern, Optional<Character> escape)
     {
-        return new LikePattern(pattern, escape, LikeMatcher.compile(pattern, escape));
+        return compile(pattern, escape, true);
     }
 
     public static LikePattern compile(String pattern, Optional<Character> escape, boolean optimize)
     {
-        return new LikePattern(pattern, escape, LikeMatcher.compile(pattern, escape, optimize));
+        return new LikePattern(pattern, escape, LikeMatcher.compile(pattern, escape, optimize), null);
     }
 
-    private LikePattern(String pattern, Optional<Character> escape, LikeMatcher matcher)
+    public static LikePattern compile(String pattern, Optional<Character> escape, LikeLibrary library)
+    {
+        return switch (library) {
+            case TRINO -> compile(pattern, escape);
+            case REGULATOR -> new LikePattern(pattern, escape, null, compileRegulatorPattern(pattern, escape, false));
+        };
+    }
+
+    private static TrinoLikePattern compileRegulatorPattern(String pattern, Optional<Character> escape, boolean generateBytecode)
+    {
+        TrinoLikePattern.Options options = TrinoLikePattern.Options.defaults()
+                .setGenerateBytecode(generateBytecode);
+        escape.ifPresent(options::setEscape);
+        return TrinoLikePattern.compile(utf8Slice(pattern), options);
+    }
+
+    private LikePattern(String pattern, Optional<Character> escape, @Nullable LikeMatcher likeMatcher, @Nullable TrinoLikePattern regulatorMatcher)
     {
         this.pattern = requireNonNull(pattern, "pattern is null");
         this.escape = requireNonNull(escape, "escape is null");
-        this.matcher = requireNonNull(matcher, "likeMatcher is null");
+        checkArgument((likeMatcher != null) != (regulatorMatcher != null), "Exactly one matcher must be set");
+        this.likeMatcher = likeMatcher;
+        this.regulatorMatcher = regulatorMatcher;
     }
 
     public String getPattern()
@@ -58,9 +89,38 @@ public class LikePattern
         return escape;
     }
 
-    public LikeMatcher getMatcher()
+    public LikeLibrary getLibrary()
     {
-        return matcher;
+        return likeMatcher != null ? TRINO : REGULATOR;
+    }
+
+    boolean matches(byte[] value, int offset, int length)
+    {
+        if (likeMatcher != null) {
+            return likeMatcher.match(value, offset, length);
+        }
+        return regulatorMatcher.matches(wrappedBuffer(value, offset, length));
+    }
+
+    boolean matches(Slice value, int offset, int length)
+    {
+        if (likeMatcher != null) {
+            return likeMatcher.match(value.byteArray(), value.byteArrayOffset() + offset, length);
+        }
+        return regulatorMatcher.matches(value.slice(offset, length));
+    }
+
+    public synchronized TrinoLikePattern regulatorMatcherWithGeneratedBytecode()
+    {
+        if (regulatorMatcher == null) {
+            throw new IllegalStateException("LIKE pattern does not use Regulator");
+        }
+
+        if (!bytecodeRequested) {
+            regulatorMatcher = compileRegulatorPattern(pattern, escape, true);
+            bytecodeRequested = true;
+        }
+        return regulatorMatcher;
     }
 
     @Override
@@ -73,13 +133,13 @@ public class LikePattern
             return false;
         }
         LikePattern that = (LikePattern) o;
-        return Objects.equals(pattern, that.pattern) && Objects.equals(escape, that.escape);
+        return Objects.equals(pattern, that.pattern) && Objects.equals(escape, that.escape) && getLibrary() == that.getLibrary();
     }
 
     @Override
     public int hashCode()
     {
-        return Objects.hash(pattern, escape);
+        return Objects.hash(pattern, escape, getLibrary());
     }
 
     @Override
@@ -88,6 +148,7 @@ public class LikePattern
         return toStringHelper(this)
                 .add("pattern", pattern)
                 .add("escape", escape)
+                .add("library", getLibrary())
                 .toString();
     }
 }

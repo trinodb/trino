@@ -14,15 +14,18 @@
 package io.trino.metadata;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.ListMultimap;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.Streams;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
+import io.trino.FeaturesConfig;
 import io.trino.Session;
 import io.trino.connector.CatalogHandle;
 import io.trino.connector.system.GlobalSystemConnector;
@@ -43,6 +46,7 @@ import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
+import io.trino.spi.connector.ConcurrentConnectorMetadata;
 import io.trino.spi.connector.ConnectorAnalyzeMetadata;
 import io.trino.spi.connector.ConnectorCapabilities;
 import io.trino.spi.connector.ConnectorInsertTableHandle;
@@ -142,6 +146,8 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Semaphore;
+import java.util.function.Supplier;
 import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -154,6 +160,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Streams.stream;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
+import static io.trino.SystemSessionProperties.getConcurrentMetadataMaxConcurrency;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
 import static io.trino.metadata.CatalogMetadata.SecurityManagement.CONNECTOR;
 import static io.trino.metadata.CatalogMetadata.SecurityManagement.SYSTEM;
@@ -180,6 +187,7 @@ import static io.trino.spi.StandardErrorCode.TABLE_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.TABLE_REDIRECTION_ERROR;
 import static io.trino.spi.StandardErrorCode.UNSUPPORTED_TABLE_TYPE;
 import static io.trino.spi.connector.MaterializedViewFreshness.Freshness.STALE;
+import static io.trino.util.Executors.runConcurrently;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
@@ -202,6 +210,7 @@ public final class MetadataManager
     private final TableFunctionRegistry tableFunctionRegistry;
     private final TypeManager typeManager;
     private final CatalogManager catalogManager;
+    private final Semaphore concurrentMetadataPermits;
 
     private final ConcurrentMap<QueryId, QueryCatalogs> catalogsByQueryId = new ConcurrentHashMap<>();
 
@@ -214,7 +223,8 @@ public final class MetadataManager
             LanguageFunctionManager languageFunctionManager,
             TableFunctionRegistry tableFunctionRegistry,
             TypeManager typeManager,
-            CatalogManager catalogManager)
+            CatalogManager catalogManager,
+            FeaturesConfig featuresConfig)
     {
         this.accessControl = requireNonNull(accessControl, "accessControl is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
@@ -226,6 +236,7 @@ public final class MetadataManager
         this.transactionManager = requireNonNull(transactionManager, "transactionManager is null");
         this.languageFunctionManager = requireNonNull(languageFunctionManager, "languageFunctionManager is null");
         this.tableFunctionRegistry = requireNonNull(tableFunctionRegistry, "tableFunctionRegistry is null");
+        this.concurrentMetadataPermits = new Semaphore(featuresConfig.getConcurrentMetadataMaxTotalConcurrency());
     }
 
     @Override
@@ -297,12 +308,19 @@ public final class MetadataManager
 
             ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
 
-            ConnectorTableHandle tableHandle = metadata.getTableHandle(
+            Supplier<Optional<ConnectorTableHandle>> loader = () -> Optional.ofNullable(metadata.getTableHandle(
                     connectorSession,
                     table.asSchemaTableName(),
                     startTableVersion,
-                    endTableVersion);
-            return Optional.ofNullable(tableHandle)
+                    endTableVersion));
+            Optional<ConnectorTableHandle> tableHandle;
+            if (startTableVersion.isEmpty() && endTableVersion.isEmpty()) {
+                tableHandle = prefetchedMetadata(session).getTableHandle(session, catalogHandle, table.asSchemaTableName(), loader);
+            }
+            else {
+                tableHandle = loader.get();
+            }
+            return tableHandle
                     .map(connectorTableHandle -> new TableHandle(
                             catalogHandle,
                             connectorTableHandle,
@@ -540,7 +558,11 @@ public final class MetadataManager
         CatalogHandle catalogHandle = tableHandle.catalogHandle();
         CatalogMetadata catalogMetadata = getCatalogMetadata(session, catalogHandle);
         ConnectorMetadata metadata = catalogMetadata.getMetadataFor(session, catalogHandle);
-        ConnectorTableSchema tableSchema = metadata.getTableSchema(session.toConnectorSession(catalogHandle), tableHandle.connectorHandle());
+        ConnectorTableSchema tableSchema = prefetchedMetadata(session).getTableSchema(
+                session,
+                catalogHandle,
+                tableHandle.connectorHandle(),
+                () -> metadata.getTableSchema(session.toConnectorSession(catalogHandle), tableHandle.connectorHandle()));
 
         return new TableSchema(catalogMetadata.getCatalogName(), tableSchema);
     }
@@ -567,11 +589,142 @@ public final class MetadataManager
     }
 
     @Override
+    public void prefetchRelations(Session session, Collection<QualifiedObjectName> relations)
+    {
+        Set<QualifiedObjectName> candidates = relations.stream()
+                .filter(relation -> !cannotExist(relation))
+                .collect(toImmutableSet());
+        if (candidates.size() < 2) {
+            // a single lookup gains nothing from running concurrently
+            return;
+        }
+        Map<CatalogHandle, Optional<ConcurrentConnectorMetadata>> concurrentMetadata = new HashMap<>();
+        List<Runnable> tasks = new ArrayList<>();
+        for (QualifiedObjectName relation : candidates) {
+            try {
+                // Registering a catalog with the query and telling a table from a system table both call connectors,
+                // so they run here rather than concurrently with the lookups
+                Optional<CatalogMetadata> catalog = getOptionalCatalogMetadata(session, relation.catalogName());
+                if (catalog.isEmpty()) {
+                    continue;
+                }
+                // The catalog lookup has checked that the query's transaction is still active, so getting the query's
+                // prefetched metadata only after it does not register a query that has already been cleaned up
+                PrefetchedMetadata prefetchedMetadata = prefetchedMetadata(session);
+                CatalogMetadata catalogMetadata = catalog.get();
+                CatalogHandle catalogHandle = catalogMetadata.getCatalogHandle();
+                Optional<ConcurrentConnectorMetadata> metadata = concurrentMetadata.computeIfAbsent(catalogHandle, _ -> catalogMetadata.getMetadata(session).getConcurrentMetadata());
+                if (metadata.isEmpty() ||
+                        prefetchedMetadata.isRequested(session, catalogHandle, relation.asSchemaTableName()) ||
+                        !catalogHandle.equals(catalogMetadata.getCatalogHandle(session, relation, Optional.empty(), Optional.empty()))) {
+                    continue;
+                }
+                tasks.add(limitTotalConcurrency(() -> prefetchRelation(prefetchedMetadata, session, catalogHandle, metadata.get(), relation)));
+            }
+            catch (RuntimeException e) {
+                // The analysis repeats the call that failed and reports the failure where it occurs
+                log.debug(e, "Failed to prepare prefetching metadata of %s", relation);
+            }
+        }
+        if (tasks.size() > 1) {
+            runConcurrently(tasks, getConcurrentMetadataMaxConcurrency(session));
+        }
+    }
+
+    private static void prefetchRelation(PrefetchedMetadata prefetchedMetadata, Session session, CatalogHandle catalogHandle, ConcurrentConnectorMetadata metadata, QualifiedObjectName relation)
+    {
+        try {
+            prefetchedMetadata.prefetchRelation(session, catalogHandle, metadata, relation.asSchemaTableName());
+        }
+        catch (RuntimeException e) {
+            // The analysis repeats the call that failed and reports the failure where it occurs
+            log.debug(e, "Failed to prefetch metadata of %s", relation);
+        }
+    }
+
+    @Override
+    public Map<TableHandle, TableStatistics> fetchTableStatisticsConcurrently(Session session, Collection<TableHandle> tableHandles)
+    {
+        Map<CatalogHandle, Optional<ConcurrentConnectorMetadata>> concurrentMetadata = new HashMap<>();
+        ListMultimap<CatalogHandle, TableHandle> tablesByCatalog = ArrayListMultimap.create();
+        for (TableHandle tableHandle : ImmutableSet.copyOf(tableHandles)) {
+            CatalogHandle catalogHandle = tableHandle.catalogHandle();
+            boolean concurrent = concurrentMetadata.computeIfAbsent(catalogHandle, _ -> {
+                CatalogMetadata catalogMetadata = getCatalogMetadata(session, catalogHandle);
+                if (!catalogHandle.equals(catalogMetadata.getCatalogHandle())) {
+                    // information schema and system tables
+                    return Optional.empty();
+                }
+                return catalogMetadata.getMetadata(session).getConcurrentMetadata();
+            }).isPresent();
+            if (concurrent) {
+                tablesByCatalog.put(catalogHandle, tableHandle);
+            }
+        }
+        if (tablesByCatalog.size() < 2) {
+            return ImmutableMap.of();
+        }
+
+        Map<TableHandle, TableStatistics> statistics = new ConcurrentHashMap<>();
+        List<Runnable> tasks = new ArrayList<>();
+        for (Map.Entry<CatalogHandle, Collection<TableHandle>> entry : tablesByCatalog.asMap().entrySet()) {
+            ConcurrentConnectorMetadata metadata = concurrentMetadata.get(entry.getKey()).orElseThrow();
+            ConnectorSession connectorSession = session.toConnectorSession(entry.getKey());
+            try {
+                metadata.prepareTableStatistics(connectorSession, entry.getValue().stream()
+                        .map(TableHandle::connectorHandle)
+                        .collect(toImmutableList()));
+            }
+            catch (RuntimeException e) {
+                // The optimizer fetches the statistics one table at a time
+                log.debug(e, "Failed to prepare fetching statistics of %s", entry.getValue());
+                continue;
+            }
+            for (TableHandle tableHandle : entry.getValue()) {
+                tasks.add(limitTotalConcurrency(() -> {
+                    try {
+                        TableStatistics tableStatistics = metadata.getTableStatistics(connectorSession, tableHandle.connectorHandle());
+                        if (tableStatistics != null) {
+                            statistics.put(tableHandle, tableStatistics);
+                        }
+                    }
+                    catch (RuntimeException e) {
+                        // The optimizer repeats the call that failed if it needs the statistics, and reports the failure then
+                        log.debug(e, "Failed to fetch statistics of %s", tableHandle);
+                    }
+                }));
+            }
+        }
+        runConcurrently(tasks, getConcurrentMetadataMaxConcurrency(session));
+        return ImmutableMap.copyOf(statistics);
+    }
+
+    private Runnable limitTotalConcurrency(Runnable task)
+    {
+        return () -> {
+            // Past the limit across all queries, the lookup is skipped, and the query makes it later on its own thread
+            if (!concurrentMetadataPermits.tryAcquire()) {
+                return;
+            }
+            try {
+                task.run();
+            }
+            finally {
+                concurrentMetadataPermits.release();
+            }
+        };
+    }
+
+    @Override
     public Map<String, ColumnHandle> getColumnHandles(Session session, TableHandle tableHandle)
     {
         CatalogHandle catalogHandle = tableHandle.catalogHandle();
         ConnectorMetadata metadata = getMetadata(session, catalogHandle);
-        Map<String, ColumnHandle> handles = metadata.getColumnHandles(session.toConnectorSession(catalogHandle), tableHandle.connectorHandle());
+        Map<String, ColumnHandle> handles = prefetchedMetadata(session).getColumnHandles(
+                session,
+                catalogHandle,
+                tableHandle.connectorHandle(),
+                () -> metadata.getColumnHandles(session.toConnectorSession(catalogHandle), tableHandle.connectorHandle()));
 
         Map<String, String> originalNames = new HashMap<>();
         ImmutableMap.Builder<String, ColumnHandle> map = ImmutableMap.builder();
@@ -1676,7 +1829,7 @@ public final class MetadataManager
             ConnectorMetadata metadata = catalogMetadata.getMetadataFor(session, catalogHandle);
 
             ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
-            return metadata.getView(connectorSession, viewName.asSchemaTableName());
+            return prefetchedMetadata(session).getView(session, catalogHandle, viewName.asSchemaTableName(), () -> metadata.getView(connectorSession, viewName.asSchemaTableName()));
         }
         return Optional.empty();
     }
@@ -1900,7 +2053,7 @@ public final class MetadataManager
             ConnectorMetadata metadata = catalogMetadata.getMetadataFor(session, catalogHandle);
 
             ConnectorSession connectorSession = session.toConnectorSession(catalogHandle);
-            return metadata.getMaterializedView(connectorSession, viewName.asSchemaTableName());
+            return prefetchedMetadata(session).getMaterializedView(session, catalogHandle, viewName.asSchemaTableName(), () -> metadata.getMaterializedView(connectorSession, viewName.asSchemaTableName()));
         }
         return Optional.empty();
     }
@@ -2026,7 +2179,9 @@ public final class MetadataManager
             CatalogHandle catalogHandle = catalogMetadata.getCatalogHandle(session, tableName, toConnectorVersion(startVersion), toConnectorVersion(endVersion));
             ConnectorMetadata metadata = catalogMetadata.getMetadataFor(session, catalogHandle);
 
-            Optional<QualifiedObjectName> redirectedTableName = metadata.redirectTable(session.toConnectorSession(catalogHandle), tableName.asSchemaTableName())
+            SchemaTableName schemaTableName = tableName.asSchemaTableName();
+            Optional<QualifiedObjectName> redirectedTableName = prefetchedMetadata(session)
+                    .redirectTable(session, catalogHandle, schemaTableName, () -> metadata.redirectTable(session.toConnectorSession(catalogHandle), schemaTableName))
                     .map(name -> convertFromSchemaTableName(name.getCatalogName()).apply(name.getSchemaTableName()));
 
             if (redirectedTableName.isEmpty()) {
@@ -2996,8 +3151,17 @@ public final class MetadataManager
 
     private void registerCatalogForQuery(Session session, CatalogMetadata catalogMetadata)
     {
-        catalogsByQueryId.computeIfAbsent(session.getQueryId(), _ -> new QueryCatalogs(session))
-                .registerCatalog(catalogMetadata);
+        getQueryCatalogs(session).registerCatalog(catalogMetadata);
+    }
+
+    private PrefetchedMetadata prefetchedMetadata(Session session)
+    {
+        return getQueryCatalogs(session).getPrefetchedMetadata();
+    }
+
+    private QueryCatalogs getQueryCatalogs(Session session)
+    {
+        return catalogsByQueryId.computeIfAbsent(session.getQueryId(), _ -> new QueryCatalogs(session));
     }
 
     @VisibleForTesting
@@ -3013,10 +3177,16 @@ public final class MetadataManager
         private final Map<CatalogHandle, CatalogMetadata> catalogs = new HashMap<>();
         @GuardedBy("this")
         private boolean finished;
+        private final PrefetchedMetadata prefetchedMetadata = new PrefetchedMetadata();
 
         public QueryCatalogs(Session session)
         {
             this.session = requireNonNull(session, "session is null");
+        }
+
+        public PrefetchedMetadata getPrefetchedMetadata()
+        {
+            return prefetchedMetadata;
         }
 
         private synchronized void registerCatalog(CatalogMetadata catalogMetadata)
@@ -3024,7 +3194,14 @@ public final class MetadataManager
             checkState(!finished, "Query is already finished");
             if (catalogs.putIfAbsent(catalogMetadata.getCatalogHandle(), catalogMetadata) == null) {
                 ConnectorSession connectorSession = session.toConnectorSession(catalogMetadata.getCatalogHandle());
-                catalogMetadata.getMetadata(session).beginQuery(connectorSession);
+                try {
+                    catalogMetadata.getMetadata(session).beginQuery(connectorSession);
+                }
+                catch (RuntimeException e) {
+                    // the query has not begun in the catalog, so cleaning up the query must not end it there
+                    catalogs.remove(catalogMetadata.getCatalogHandle());
+                    throw e;
+                }
             }
         }
 

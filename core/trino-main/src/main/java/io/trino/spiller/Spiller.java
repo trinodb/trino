@@ -16,13 +16,13 @@ package io.trino.spiller;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.util.Iterator;
 import java.util.List;
 
 public interface Spiller
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Initiate spilling of pages stream. Returns completed future once spilling has finished.

@@ -13,7 +13,6 @@
  */
 package io.trino.operator;
 
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.slice.Slice;
@@ -23,6 +22,7 @@ import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.metadata.Split;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.exchange.ExchangeId;
@@ -32,8 +32,6 @@ import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.util.Ciphers;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
@@ -135,8 +133,8 @@ public class MergeOperator
     private final SettableFuture<Void> blockedOnSplits = SettableFuture.create();
 
     private final List<WorkProcessor<Page>> pageProducers = new ArrayList<>();
-    private final Closer closer = Closer.create();
-    private final LocalMemoryContext memoryContext;
+    private final UncheckedCloser closer = UncheckedCloser.create();
+    private final LocalMemoryContext deserializerMemoryContext;
 
     private WorkProcessor<Page> mergedPages;
     private boolean closed;
@@ -160,9 +158,9 @@ public class MergeOperator
         this.outputTypes = requireNonNull(outputTypes, "outputTypes is null");
         this.limit = requireNonNull(limit, "limit is null");
 
-        memoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
-        memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
-        closer.register(memoryContext::close);
+        deserializerMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName());
+        deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
+        closer.register(deserializerMemoryContext::close);
     }
 
     @Override
@@ -179,11 +177,15 @@ public class MergeOperator
         checkState(!blockedOnSplits.isDone(), "noMoreSplits has been called already");
 
         TaskContext taskContext = operatorContext.getDriverContext().getPipelineContext().getTaskContext();
+        // Each client sets its context to its own buffer size, so each client needs a separate context.
+        // The context is registered before the client so the client closes first.
+        LocalMemoryContext clientMemoryContext = operatorContext.newLocalUserMemoryContext(MergeOperator.class.getSimpleName() + "-DirectExchangeClient");
+        closer.register(clientMemoryContext::close);
         DirectExchangeClient client = closer.register(directExchangeClientSupplier.get(
                 taskContext.getTaskId().queryId(),
                 new ExchangeId(format("direct-exchange-merge-%s-%s", taskContext.getTaskId().stageId().id(), sourceId)),
                 taskContext.getSession().getQuerySpan(),
-                operatorContext.localUserMemoryContext(),
+                clientMemoryContext,
                 taskContext::sourceTaskFailed,
                 RetryPolicy.NONE));
         RemoteSplit remoteSplit = (RemoteSplit) split.getConnectorSplit();
@@ -195,7 +197,7 @@ public class MergeOperator
         pageProducers.add(client.pages()
                 .map(serializedPage -> {
                     Page page = deserializer.deserialize(serializedPage);
-                    memoryContext.setBytes(deserializer.getRetainedSizeInBytes());
+                    deserializerMemoryContext.setBytes(deserializer.getRetainedSizeInBytes());
                     operatorContext.recordNetworkInput(serializedPage.length(), page.getPositionCount());
                     return page;
                 }));
@@ -279,12 +281,7 @@ public class MergeOperator
     @Override
     public void close()
     {
-        try {
-            closer.close();
-            closed = true;
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
-        }
+        closer.close();
+        closed = true;
     }
 }

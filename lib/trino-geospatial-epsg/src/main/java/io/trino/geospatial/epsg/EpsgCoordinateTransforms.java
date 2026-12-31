@@ -23,6 +23,8 @@ import org.apache.sis.referencing.crs.AbstractCRS;
 import org.apache.sis.referencing.cs.AxesConvention;
 import org.apache.sis.referencing.operation.CoordinateOperationFinder;
 import org.apache.sis.referencing.operation.DefaultCoordinateOperationFactory;
+import org.apache.sis.referencing.operation.matrix.Matrices;
+import org.apache.sis.referencing.operation.transform.MathTransforms;
 import org.opengis.referencing.crs.CoordinateReferenceSystem;
 import org.opengis.referencing.operation.CoordinateOperation;
 import org.opengis.referencing.operation.MathTransform;
@@ -31,6 +33,7 @@ import org.opengis.util.FactoryException;
 import java.util.concurrent.ExecutionException;
 
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
+import static org.apache.sis.referencing.cs.CoordinateSystems.getAxisDirections;
 
 public final class EpsgCoordinateTransforms
 {
@@ -58,10 +61,10 @@ public final class EpsgCoordinateTransforms
         }
     }
 
-    public static CoordinateReferenceSystem crs(int srid)
+    private static CoordinateReferenceSystem crs(int srid)
             throws FactoryException
     {
-        CoordinateReferenceSystem crs = displayOriented(AUTHORITY_FACTORY.createCoordinateReferenceSystem(Integer.toString(srid)));
+        CoordinateReferenceSystem crs = AUTHORITY_FACTORY.createCoordinateReferenceSystem(Integer.toString(srid));
         int dimension = CRS.getDimensionOrZero(crs);
         if (dimension != 2) {
             throw new FactoryException("ST_Transform only supports two-dimensional CRS. SRID %s has dimension %s".formatted(srid, dimension));
@@ -72,11 +75,18 @@ public final class EpsgCoordinateTransforms
     private static MathTransform loadTransform(TransformKey key)
     {
         try {
+            // Find the operation for the axes as EPSG defines them, and change the axis order separately.
+            // For other axes, Apache SIS rebuilds the first and last steps of the operation to add the axis
+            // change, which fails when one of them is an inverted step without parameters, such as the datum
+            // transformation WGS 84 to RGF93 v1 for EPSG:4326 to EPSG:2154.
             CoordinateReferenceSystem source = crs(key.sourceSrid());
             CoordinateReferenceSystem target = crs(key.targetSrid());
             CoordinateOperation operation = new CoordinateOperationFinder(AUTHORITY_FACTORY, DefaultCoordinateOperationFactory.provider(), null)
                     .createOperation(source, target);
-            return operation.getMathTransform();
+            return MathTransforms.concatenate(
+                    changeAxes(displayOriented(source), source),
+                    operation.getMathTransform(),
+                    changeAxes(target, displayOriented(target)));
         }
         catch (FactoryException e) {
             throw new EpsgException(e.getMessage(), e);
@@ -86,6 +96,14 @@ public final class EpsgCoordinateTransforms
     private static CoordinateReferenceSystem displayOriented(CoordinateReferenceSystem crs)
     {
         return AbstractCRS.castOrCopy(crs).forConvention(AxesConvention.DISPLAY_ORIENTED);
+    }
+
+    private static MathTransform changeAxes(CoordinateReferenceSystem from, CoordinateReferenceSystem to)
+    {
+        // DISPLAY_ORIENTED changes only the order and direction of the axes, not their units
+        return MathTransforms.linear(Matrices.createTransform(
+                getAxisDirections(from.getCoordinateSystem()),
+                getAxisDirections(to.getCoordinateSystem())));
     }
 
     private static EpsgException transformLoadException(Throwable cause)

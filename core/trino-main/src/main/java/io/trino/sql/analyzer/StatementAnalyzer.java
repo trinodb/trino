@@ -322,6 +322,7 @@ import static com.google.common.collect.Iterables.getLast;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getMaxGroupingSets;
+import static io.trino.SystemSessionProperties.isConcurrentMetadataEnabled;
 import static io.trino.metadata.FunctionResolver.toPath;
 import static io.trino.metadata.GlobalFunctionCatalog.isBuiltinFunctionName;
 import static io.trino.metadata.MetadataUtil.createQualifiedObjectName;
@@ -430,6 +431,7 @@ import static io.trino.sql.analyzer.Scope.BasisType.TABLE;
 import static io.trino.sql.analyzer.ScopeReferenceExtractor.getReferencesToScope;
 import static io.trino.sql.analyzer.ScopeReferenceExtractor.hasReferencesToScope;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
+import static io.trino.sql.analyzer.TableNamesExtractor.extractTableNames;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.analyzer.TypeDescriptorTranslator.toTypeDescriptor;
 import static io.trino.sql.tree.BooleanLiteral.TRUE_LITERAL;
@@ -517,6 +519,17 @@ class StatementAnalyzer
     public Scope analyze(Node node)
     {
         return analyze(node, Optional.empty(), true);
+    }
+
+    /**
+     * Looks up the tables the node reads concurrently, so that the analysis of the node, which
+     * looks them up one at a time, finds them already looked up.
+     */
+    public void prefetchTables(Node node)
+    {
+        if (isConcurrentMetadataEnabled(session)) {
+            metadata.prefetchRelations(session, extractTableNames(session, node));
+        }
     }
 
     public Scope analyze(Node node, Scope outerQueryScope)
@@ -5569,6 +5582,7 @@ class StatementAnalyzer
                 StatementAnalyzer analyzer = statementAnalyzerFactory
                         .withSpecializedAccessControl(viewAccessControl)
                         .createStatementAnalyzer(analysis, viewSession, warningCollector, CorrelationSupport.ALLOWED);
+                analyzer.prefetchTables(query);
                 Scope queryScope = analyzer.analyze(query);
                 return queryScope.getRelationType().withAlias(name.objectName(), null);
             }

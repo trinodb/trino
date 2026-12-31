@@ -348,28 +348,31 @@ public class SemiTransactionalHiveMetastore
         }
         TableSource tableSource = getTableSource(databaseName, tableName);
         Map<List<String>, Action<PartitionAndMore>> partitionActionsOfTable = partitionActions.computeIfAbsent(table.get().getSchemaTableName(), _ -> new HashMap<>());
-        ImmutableSet.Builder<String> partitionNamesToQuery = ImmutableSet.builder();
+        ImmutableSet.Builder<String> partitionNamesToQueryBuilder = ImmutableSet.builder();
         ImmutableMap.Builder<String, PartitionStatistics> resultBuilder = ImmutableMap.builder();
         for (String partitionName : partitionNames) {
             List<String> partitionValues = toPartitionValues(partitionName);
             Action<PartitionAndMore> partitionAction = partitionActionsOfTable.get(partitionValues);
             if (partitionAction == null) {
                 switch (tableSource) {
-                    case PRE_EXISTING_TABLE -> partitionNamesToQuery.add(partitionName);
-                    case CREATED_IN_THIS_TRANSACTION -> resultBuilder.put(partitionName, PartitionStatistics.empty());
+                    case PRE_EXISTING_TABLE -> partitionNamesToQueryBuilder.add(partitionName);
+                    case CREATED_IN_THIS_TRANSACTION -> throw new PartitionNotFoundException(table.get().getSchemaTableName(), partitionValues);
                 }
             }
             else {
-                resultBuilder.put(partitionName, partitionAction.data().statistics());
+                resultBuilder.put(partitionName, switch (partitionAction.type()) {
+                    case ADD, ALTER, INSERT_EXISTING, MERGE -> partitionAction.data().statistics();
+                    case DROP, DROP_PRESERVE_DATA -> throw new PartitionNotFoundException(table.get().getSchemaTableName(), partitionValues);
+                });
             }
         }
 
-        Set<String> missingPartitions = partitionNamesToQuery.build();
-        if (missingPartitions.isEmpty()) {
+        Set<String> partitionNamesToQuery = partitionNamesToQueryBuilder.build();
+        if (partitionNamesToQuery.isEmpty()) {
             return resultBuilder.buildOrThrow();
         }
 
-        Map<String, Partition> existingPartitions = getExistingPartitions(databaseName, tableName, partitionNames);
+        Map<String, Partition> existingPartitions = getExistingPartitions(databaseName, tableName, partitionNamesToQuery);
         if (delegate.useSparkTableStatistics()) {
             Map<String, Partition> unprocessedPartitions = new HashMap<>();
             existingPartitions.forEach((partitionName, partition) -> {
@@ -2765,7 +2768,7 @@ public class SemiTransactionalHiveMetastore
         @Override
         public T data()
         {
-            checkState(type != ActionType.DROP);
+            checkState(type != ActionType.DROP && type != ActionType.DROP_PRESERVE_DATA, "%s action has no data", type);
             return data;
         }
     }

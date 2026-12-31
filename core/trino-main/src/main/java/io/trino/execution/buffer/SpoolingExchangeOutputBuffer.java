@@ -49,6 +49,7 @@ public class SpoolingExchangeOutputBuffer
     private volatile ExchangeSink exchangeSink;
     private Optional<Metrics> finalSinkMetrics;
     private final Lazy<LocalMemoryContext> memoryContextSupplier;
+    private final Object memoryUsageLock = new Object();
 
     private final AtomicLong peakMemoryUsage = new AtomicLong();
     private final LongAdder totalPagesAdded = new LongAdder();
@@ -97,6 +98,27 @@ public class SpoolingExchangeOutputBuffer
                 Optional.empty(),
                 outputStats.getFinalSnapshot(),
                 getMetrics());
+    }
+
+    @Override
+    public OutputBufferInfo getSummarizedInfo()
+    {
+        BufferState state = stateMachine.getState();
+        LocalMemoryContext memoryContext = getMemoryContextOrNull();
+        long totalPages = totalPagesAdded.sum();
+        return new OutputBufferInfo(
+                "EXTERNAL",
+                state,
+                false,
+                state.canAddPages(),
+                memoryContext == null ? 0 : memoryContext.getBytes(),
+                totalPages,
+                totalRowsAdded.sum(),
+                totalPages,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
     }
 
     @Override
@@ -159,6 +181,12 @@ public class SpoolingExchangeOutputBuffer
     }
 
     @Override
+    public ListenableFuture<BufferResult> readAhead(PipelinedOutputBuffers.OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        throw new UnsupportedOperationException();
+    }
+
+    @Override
     public void acknowledge(PipelinedOutputBuffers.OutputBufferId bufferId, long token)
     {
         throw new UnsupportedOperationException();
@@ -198,7 +226,11 @@ public class SpoolingExchangeOutputBuffer
         }
 
         ExchangeSink sink = exchangeSink;
-        checkState(sink != null, "exchangeSink is null");
+        if (sink == null) {
+            // abort or finish might have released the sink in the meantime
+            checkState(!stateMachine.getState().canAddPages(), "exchangeSink is null");
+            return;
+        }
         long dataSizeInBytes = 0;
         long addedPositions = 0;
         for (Slice page : pages) {
@@ -210,7 +242,7 @@ public class SpoolingExchangeOutputBuffer
         totalRowsAdded.add(addedPositions);
         outputStats.updateRowCount(addedPositions);
         outputStats.updatePartitionDataSize(partition, dataSizeInBytes);
-        updateMemoryUsage(sink.getMemoryUsage());
+        updateMemoryUsage(sink);
     }
 
     @Override
@@ -285,33 +317,31 @@ public class SpoolingExchangeOutputBuffer
         return stateMachine.getFailureCause();
     }
 
-    private void updateMemoryUsage(long bytes)
+    private void updateMemoryUsage(ExchangeSink sink)
     {
-        LocalMemoryContext context = getMemoryContextOrNull();
-        if (context != null) {
-            context.setBytes(bytes);
-        }
-        updatePeakMemoryUsage(bytes);
-    }
-
-    private void updatePeakMemoryUsage(long bytes)
-    {
-        while (true) {
-            long currentValue = peakMemoryUsage.get();
-            if (currentValue >= bytes) {
+        // Drivers enqueue concurrently, so the usage is read and charged under one lock;
+        // otherwise a delayed enqueue could overwrite a newer charge with a stale usage.
+        synchronized (memoryUsageLock) {
+            // a finished or aborted buffer releases the sink before it closes the memory context
+            if (exchangeSink == null) {
                 return;
             }
-            if (peakMemoryUsage.compareAndSet(currentValue, bytes)) {
-                return;
+            long bytes = sink.getMemoryUsage();
+            LocalMemoryContext context = getMemoryContextOrNull();
+            if (context != null) {
+                context.setBytes(bytes);
             }
+            peakMemoryUsage.accumulateAndGet(bytes, Math::max);
         }
     }
 
     private void forceFreeMemory()
     {
-        LocalMemoryContext context = getMemoryContextOrNull();
-        if (context != null) {
-            context.close();
+        synchronized (memoryUsageLock) {
+            LocalMemoryContext context = getMemoryContextOrNull();
+            if (context != null) {
+                context.close();
+            }
         }
     }
 

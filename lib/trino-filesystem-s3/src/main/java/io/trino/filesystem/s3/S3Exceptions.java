@@ -14,20 +14,32 @@
 package io.trino.filesystem.s3;
 
 import io.trino.filesystem.TrinoFileSystemException;
+import software.amazon.awssdk.awscore.exception.AwsServiceException;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.core.exception.SdkServiceException;
 
 import java.io.IOException;
+import java.util.Set;
 
 final class S3Exceptions
 {
+    // Mirrors AwsErrorCode.RETRYABLE_ERROR_CODES (internal to the AWS SDK) plus NoSuchUpload,
+    // which S3 returns when retrying a CompleteMultipartUpload that already succeeded.
+    private static final Set<String> RETRYABLE_ERROR_CODES = Set.of(
+            "RequestTimeout",
+            "RequestTimeoutException",
+            "PriorRequestNotComplete",
+            "InternalError",
+            "NoSuchUpload");
+
     private S3Exceptions() {}
 
     /**
      * Translates an AWS SDK exception into an {@link IOException}, classifying it at throw time:
      * fatal errors (for example a {@code 403 Forbidden}) become a {@link TrinoFileSystemException}
-     * so that callers stop retrying, while transient errors (throttling, {@code 5xx}, client side IO
-     * errors) surface as a plain {@link IOException} so that callers may retry.
+     * so that callers stop retrying, while transient errors (throttling, {@code 5xx}, retryable
+     * error codes, client side IO errors) surface as a plain {@link IOException} so that callers
+     * may retry.
      */
     static IOException handleS3Exception(SdkException exception, String message)
     {
@@ -42,10 +54,19 @@ final class S3Exceptions
         if (exception instanceof SdkServiceException serviceException) {
             return !serviceException.isThrottlingException()
                     && !serviceException.isClockSkewException()
+                    && !isRetryableErrorCode(serviceException)
                     && isUnrecoverableStatusCode(serviceException.statusCode());
         }
         // Client-side errors (IO errors, connection resets, ...) are transient and worth retrying.
         return false;
+    }
+
+    private static boolean isRetryableErrorCode(SdkServiceException exception)
+    {
+        return exception instanceof AwsServiceException awsServiceException
+                && awsServiceException.awsErrorDetails() != null
+                && awsServiceException.awsErrorDetails().errorCode() != null
+                && RETRYABLE_ERROR_CODES.contains(awsServiceException.awsErrorDetails().errorCode());
     }
 
     private static boolean isUnrecoverableStatusCode(int statusCode)

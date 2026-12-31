@@ -157,7 +157,7 @@ public class ResourceSecurityDynamicFeature
             }
 
             try {
-                Identity identity = sessionContextFactory.extractAuthorizedIdentity(authenticatedIdentity(request), request.getHeaders());
+                Identity identity = sessionContextFactory.extractAuthorizedIdentity(request);
                 if (read) {
                     accessControl.checkCanReadSystemInformation(identity);
                 }

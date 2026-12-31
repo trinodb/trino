@@ -132,6 +132,12 @@ public class TestExchangeEncryptionKey
         }
 
         @Override
+        public OutputBufferInfo getSummarizedInfo()
+        {
+            return getInfo().summarize();
+        }
+
+        @Override
         public BufferState getState()
         {
             throw new UnsupportedOperationException();
@@ -157,6 +163,12 @@ public class TestExchangeEncryptionKey
 
         @Override
         public ListenableFuture<BufferResult> get(OutputBufferId bufferId, long token, DataSize maxSize)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public ListenableFuture<BufferResult> readAhead(OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
         {
             throw new UnsupportedOperationException();
         }

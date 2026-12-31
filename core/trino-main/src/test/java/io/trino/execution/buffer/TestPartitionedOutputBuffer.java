@@ -56,6 +56,8 @@ import static io.trino.execution.buffer.BufferTestUtils.getBufferResult;
 import static io.trino.execution.buffer.BufferTestUtils.getFuture;
 import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
+import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_BLOCKED_TIME_METRIC_NAME;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.PARTITIONED;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
@@ -418,6 +420,9 @@ public class TestPartitionedOutputBuffer
         // writer should not be blocked
         assertFutureIsDone(future);
         assertQueueState(buffer, SECOND, 1, 0);
+
+        // the blocked time metrics are reported with the buffer info
+        assertThat(buffer.getInfo().metrics().orElseThrow().getMetrics()).containsOnlyKeys(BUFFER_FULL_TIME_METRIC_NAME, MEMORY_BLOCKED_TIME_METRIC_NAME);
     }
 
     @Test
@@ -831,6 +836,32 @@ public class TestPartitionedOutputBuffer
         // adding a page after forceFreeMemory() should be NOOP
         addPage(buffer, createPage(1));
         assertThat(memoryManager.getBufferedBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testSummarizedInfoParity()
+    {
+        PartitionedOutputBuffer buffer = createPartitionedBuffer(
+                PipelinedOutputBuffers.createInitial(PARTITIONED)
+                        .withBuffer(FIRST, 0)
+                        .withBuffer(SECOND, 1)
+                        .withBuffer(THIRD, 2)
+                        .withNoMoreBufferIds(),
+                sizeOfPages(20));
+
+        addPage(buffer, createPage(0), 0);
+        addPage(buffer, createPage(1), 0);
+        addPage(buffer, createPage(2), 1);
+        addPage(buffer, createPage(3), 2);
+        // read and acknowledge one page from FIRST, and destroy THIRD
+        BufferResult result = getBufferResult(buffer, FIRST, 0, sizeOfPages(1), MAX_WAIT);
+        acknowledgeBufferResult(buffer, FIRST, result.nextToken());
+        buffer.destroy(THIRD);
+
+        OutputBufferInfo expected = buffer.getInfo().summarize();
+        OutputBufferInfo actual = buffer.getSummarizedInfo();
+        assertThat(actual).isEqualTo(expected);
+        assertThat(actual.totalBufferedPages()).isEqualTo(2);
     }
 
     private PartitionedOutputBuffer createPartitionedBuffer(PipelinedOutputBuffers buffers, DataSize dataSize)

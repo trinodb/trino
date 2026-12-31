@@ -26,6 +26,7 @@ import io.trino.metastore.HiveType;
 import io.trino.metastore.Table;
 import io.trino.plugin.hive.util.HiveBucketing.BucketingVersion;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.sql.TestTable;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -351,6 +352,35 @@ public class TestHiveConnectorTest
         }
         finally {
             metastore.dropTable(schema, tableName, false);
+        }
+    }
+
+    @Test
+    public void testReadPartitionWithFewerBucketsThanTable()
+    {
+        HiveMetastore metastore = getConnectorService(getDistributedQueryRunner(), HiveMetastoreFactory.class)
+                .createMetastore(Optional.empty());
+        String schema = getSession().getSchema().orElseThrow();
+
+        try (TestTable table = newTrinoTable(
+                "test_fewer_partition_buckets",
+                "(v bigint, k bigint, p varchar) WITH (partitioned_by = ARRAY['p'], bucketed_by = ARRAY['k'], bucket_count = 2)")) {
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES (10, 1, 'a'), (20, 2, 'a'), (30, 3, 'a'), (40, 4, 'a')", 4);
+
+            Table metastoreTable = metastore.getTable(schema, table.getName()).orElseThrow();
+            HiveBucketProperty bucketProperty = metastoreTable.getStorage().getBucketProperty().orElseThrow();
+            metastore.replaceTable(
+                    schema,
+                    table.getName(),
+                    Table.builder(metastoreTable)
+                            .withStorage(storage -> storage.setBucketProperty(Optional.of(
+                                    new HiveBucketProperty(bucketProperty.bucketedBy(), 4, bucketProperty.sortedBy()))))
+                            .build(),
+                    NO_PRIVILEGES,
+                    Map.of());
+
+            assertQuery("SELECT count(*) FROM " + table.getName(), "VALUES 4");
+            assertQuery("SELECT v FROM " + table.getName(), "VALUES 10, 20, 30, 40");
         }
     }
 

@@ -14,8 +14,8 @@
 package io.trino.simd;
 
 /**
- * A single block-encoding operation that can be vectorized when the underlying
- * hardware advertises native support for it.
+ * A single vector operation that is worth using when the underlying hardware
+ * advertises native support for it.
  */
 public enum SimdCapability
 {
@@ -27,4 +27,9 @@ public enum SimdCapability
     EXPAND_INT,
     COMPRESS_LONG,
     EXPAND_LONG,
+    /**
+     * Moves the positions that a filter selects to the front of an int vector.
+     * On AVX2, {@link #COMPRESS_INT} stays off, because the block encodings have not been measured there.
+     */
+    COMPRESS_POSITIONS,
 }

@@ -27,9 +27,6 @@ import java.util.List;
 import java.util.Map;
 
 import static io.airlift.testing.Closeables.closeAllSuppress;
-import static io.trino.plugin.oracle.TestingOracleServer.TEST_PASS;
-import static io.trino.plugin.oracle.TestingOracleServer.TEST_SCHEMA;
-import static io.trino.plugin.oracle.TestingOracleServer.TEST_USER;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.testing.QueryAssertions.copyTpchTables;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -41,11 +38,11 @@ public final class OracleQueryRunner
 
     public static Builder builder(TestingOracleServer server)
     {
-        return new Builder()
+        return new Builder(server.getSchema())
                 .addConnectorProperties(ImmutableMap.<String, String>builder()
                         .put("connection-url", server.getJdbcUrl())
-                        .put("connection-user", TEST_USER)
-                        .put("connection-password", TEST_PASS)
+                        .put("connection-user", server.getUser())
+                        .put("connection-password", server.getPassword())
                         .buildOrThrow());
     }
 
@@ -55,11 +52,11 @@ public final class OracleQueryRunner
         private final Map<String, String> connectorProperties = new HashMap<>();
         private List<TpchTable<?>> initialTables = ImmutableList.of();
 
-        private Builder()
+        private Builder(String schema)
         {
             super(testSessionBuilder()
                     .setCatalog("oracle")
-                    .setSchema(TEST_SCHEMA)
+                    .setSchema(schema)
                     .build());
         }
 
@@ -106,9 +103,6 @@ public final class OracleQueryRunner
         TestingOracleServer server = new TestingOracleServer();
         QueryRunner queryRunner = builder(server)
                 .addCoordinatorProperty("http-server.http.port", "8080")
-                .addConnectorProperties(ImmutableMap.<String, String>builder()
-                        .put("oracle.connection-pool.enabled", "false")
-                        .buildOrThrow())
                 .setInitialTables(TpchTable.getTables())
                 .build();
 

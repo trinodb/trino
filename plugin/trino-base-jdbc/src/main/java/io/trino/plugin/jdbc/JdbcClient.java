@@ -65,6 +65,11 @@ public interface JdbcClient
 
     List<SchemaTableName> getTableNames(ConnectorSession session, Optional<String> schema);
 
+    /**
+     * May return multiple handles with the same {@link SchemaTableName}, which callers must detect.
+     */
+    List<JdbcTableHandle> getAllTableHandles(ConnectorSession session, Optional<String> schema);
+
     Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName schemaTableName);
 
     JdbcTableHandle getTableHandle(ConnectorSession session, PreparedQuery preparedQuery);

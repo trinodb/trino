@@ -74,6 +74,11 @@ public class SliceColumnReader
         return currentReader.readBlock();
     }
 
+    public long coveredBytes(Block block)
+    {
+        return currentReader == dictionaryReader ? dictionaryReader.coveredBytes(block) : 0;
+    }
+
     @Override
     public void prepareNextRead(int batchSize)
     {

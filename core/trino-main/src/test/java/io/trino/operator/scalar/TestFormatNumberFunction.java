@@ -221,4 +221,63 @@ public class TestFormatNumberFunction
         assertThat(assertions.function("format_number", "CAST(NULL AS DECIMAL)"))
                 .isNull(VARCHAR);
     }
+
+    @Test
+    public void testFormatDoubleTruncatesFraction()
+    {
+        assertThat(assertions.function("format_number", "999.9E0"))
+                .isEqualTo("999");
+        assertThat(assertions.function("format_number", "-999.9E0"))
+                .isEqualTo("-999");
+        assertThat(assertions.function("format_number", "-0.9E0"))
+                .isEqualTo("0");
+        assertThat(assertions.function("format_number", "-0E0"))
+                .isEqualTo("0");
+    }
+
+    @Test
+    public void testFormatDoubleBeyondBigintRange()
+    {
+        assertThat(assertions.function("format_number", "9.2233E18"))
+                .hasType(VARCHAR)
+                .isEqualTo("9223Q");
+        assertThat(assertions.function("format_number", "-9.2233E18"))
+                .isEqualTo("-9223Q");
+        assertThat(assertions.function("format_number", "9.2236E18"))
+                .hasType(VARCHAR)
+                .isEqualTo("9224Q");
+        assertThat(assertions.function("format_number", "-9.2236E18"))
+                .isEqualTo("-9224Q");
+
+        assertThat(assertions.function("format_number", "1.234567E20"))
+                .isEqualTo("123457Q");
+        assertThat(assertions.function("format_number", "-1.234567E20"))
+                .isEqualTo("-123457Q");
+        assertThat(assertions.function("format_number", "1.2E300"))
+                .isEqualTo("12" + "0".repeat(284) + "Q");
+        assertThat(assertions.function("format_number", "-2.5E300"))
+                .isEqualTo("-25" + "0".repeat(284) + "Q");
+
+        assertThat(assertions.expression("format_number(1.234567E20)"))
+                .hasType(VARCHAR)
+                .isEqualTo("123457Q");
+    }
+
+    @Test
+    public void testFormatNonFiniteDouble()
+    {
+        assertThat(assertions.function("format_number", "nan()"))
+                .hasType(VARCHAR)
+                .isEqualTo("NaN");
+        assertThat(assertions.function("format_number", "infinity()"))
+                .hasType(VARCHAR)
+                .isEqualTo("Infinity");
+        assertThat(assertions.function("format_number", "-infinity()"))
+                .hasType(VARCHAR)
+                .isEqualTo("-Infinity");
+
+        assertThat(assertions.expression("format_number(-infinity())"))
+                .hasType(VARCHAR)
+                .isEqualTo("-Infinity");
+    }
 }

@@ -16,7 +16,6 @@ package io.trino.operator;
 import com.google.common.collect.ImmutableList;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
-import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockBuilder;
 import io.trino.spi.statistics.ComputedStatistics;
 import io.trino.spi.type.Type;
@@ -25,10 +24,10 @@ import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
 
 import java.util.Collection;
 import java.util.List;
-import java.util.Objects;
 
 import static com.google.common.base.Preconditions.checkState;
-import static io.trino.spi.statistics.TableStatisticType.ROW_COUNT;
+import static io.trino.operator.ComputedStatisticsPages.getRowCount;
+import static io.trino.operator.ComputedStatisticsPages.readComputedStatistics;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static java.util.Objects.requireNonNull;
 
@@ -117,7 +116,7 @@ public class StatisticsWriterOperator
         checkState(state == State.RUNNING, "Operator is %s", state);
 
         for (int position = 0; position < page.getPositionCount(); position++) {
-            computedStatisticsBuilder.add(getComputedStatistics(page, position));
+            computedStatisticsBuilder.add(readComputedStatistics(descriptor, page, position));
         }
     }
 
@@ -159,35 +158,6 @@ public class StatisticsWriterOperator
     public boolean isFinished()
     {
         return state == State.FINISHED;
-    }
-
-    private ComputedStatistics getComputedStatistics(Page page, int position)
-    {
-        ImmutableList.Builder<String> groupingColumns = ImmutableList.builder();
-        ImmutableList.Builder<Block> groupingValues = ImmutableList.builder();
-        descriptor.getGrouping().forEach((column, channel) -> {
-            groupingColumns.add(column);
-            groupingValues.add(page.getBlock(channel).getSingleValueBlock(position));
-        });
-
-        ComputedStatistics.Builder statistics = ComputedStatistics.builder(groupingColumns.build(), groupingValues.build());
-
-        descriptor.getTableStatistics().forEach((type, channel) ->
-                statistics.addTableStatistic(type, page.getBlock(channel).getSingleValueBlock(position)));
-
-        descriptor.getColumnStatistics().forEach((metadata, channel) -> statistics.addColumnStatistic(metadata, page.getBlock(channel).getSingleValueBlock(position)));
-
-        return statistics.build();
-    }
-
-    private static long getRowCount(Collection<ComputedStatistics> computedStatistics)
-    {
-        return computedStatistics.stream()
-                .map(statistics -> statistics.getTableStatistics().get(ROW_COUNT))
-                .filter(Objects::nonNull)
-                .mapToLong(block -> BIGINT.getLong(block, 0))
-                .reduce(Long::sum)
-                .orElse(0L);
     }
 
     public interface StatisticsWriter

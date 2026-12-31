@@ -14,6 +14,7 @@
 package io.trino.client;
 
 import com.fasterxml.jackson.core.JsonParser;
+import com.fasterxml.jackson.core.StreamReadConstraints;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.io.CountingInputStream;
@@ -82,6 +83,19 @@ class TestResultRowsDecoder
         try (ResultRowsDecoder decoder = new ResultRowsDecoder()) {
             assertThat(eagerlyMaterialize(decoder.toRows(fromSegments(inlined("[[2137], [1337]]".getBytes(UTF_8), DataAttributes.builder().set(DataAttribute.ROWS_COUNT, 2L).build())))))
                     .containsExactly(ImmutableList.of(2137), ImmutableList.of(1337));
+        }
+    }
+
+    @Test
+    public void testInlineJsonLongVarcharMaterialization()
+            throws Exception
+    {
+        String value = "a".repeat(StreamReadConstraints.DEFAULT_MAX_STRING_LEN + 1);
+        List<Column> columns = ImmutableList.of(new Column("value", "varchar", new ClientTypeSignature("varchar", ImmutableList.of())));
+        QueryData data = fromSegments(inlined(("[[\"" + value + "\"]]").getBytes(UTF_8), DataAttributes.builder().set(DataAttribute.ROWS_COUNT, 1L).build())).getData();
+        try (ResultRowsDecoder decoder = new ResultRowsDecoder()) {
+            assertThat(eagerlyMaterialize(decoder.toRows(columns, data)))
+                    .containsExactly(ImmutableList.of(value));
         }
     }
 

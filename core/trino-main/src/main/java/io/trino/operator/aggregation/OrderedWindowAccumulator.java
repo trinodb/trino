@@ -98,6 +98,10 @@ public class OrderedWindowAccumulator
     @Override
     public void addInput(WindowIndex index, int startPosition, int endPosition)
     {
+        if (startPosition > endPosition) {
+            // nothing is added, so the sorted and replayed delegate is still valid
+            return;
+        }
         if (pagesIndexSorted) {
             pagesIndexSorted = false;
             // operate on delegate as of start

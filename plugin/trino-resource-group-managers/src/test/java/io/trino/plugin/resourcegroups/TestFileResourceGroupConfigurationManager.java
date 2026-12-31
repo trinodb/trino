@@ -26,7 +26,11 @@ import io.trino.spi.session.ResourceEstimates;
 import org.junit.jupiter.api.Test;
 
 import java.time.Duration;
+import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.regex.Pattern;
 
 import static com.google.common.io.Resources.getResource;
@@ -329,6 +333,165 @@ public class TestFileResourceGroupConfigurationManager
         assertThat(global.getSoftMemoryLimitBytes()).isEqualTo(DataSize.of(3, MEGABYTE).toBytes());
         assertThat(global.getMaxQueuedQueries()).isEqualTo(99);
         assertThat(global.getHardConcurrencyLimit()).isEqualTo(42);
+    }
+
+    @Test
+    public void testMemoryPoolChangeListenerSkipsUnchangedMaxBytes()
+    {
+        ResourceGroupSpec userSpec = fractionalGroupSpec("${USER}", "10%", Optional.empty());
+        ResourceGroupSpec rootSpec = fractionalGroupSpec("global", "100%", Optional.of(ImmutableList.of(userSpec)));
+        ManagerSpec managerSpec = managerSpec(rootSpec, ImmutableList.of());
+
+        AtomicReference<Consumer<MemoryPoolInfo>> listenerReference = new AtomicReference<>();
+        FileResourceGroupConfigurationManager manager = new FileResourceGroupConfigurationManager(
+                listenerReference::set,
+                managerSpec);
+        Consumer<MemoryPoolInfo> listener = listenerReference.get();
+        assertThat(listener).isNotNull();
+
+        // Initial pool size update (uneven size to also verify rounding consistency with configureGroup)
+        listener.accept(memoryPoolInfo(1_000_005, 0));
+
+        ResourceGroupId aliceId = new ResourceGroupId(new ResourceGroupId("global"), "alice");
+        CountingResourceGroup alice = new CountingResourceGroup(aliceId);
+        manager.configure(alice, new SelectionContext<>(aliceId, new ResourceGroupIdTemplate("global.${USER}")));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(100_001);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(1);
+
+        // Unchanged maxBytes skips regardless of whether reservedBytes is zero or non-zero
+        listener.accept(memoryPoolInfo(1_000_005, 0));
+        listener.accept(memoryPoolInfo(1_000_005, 500_000));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(100_001);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(1);
+
+        // Dynamically added fractional group still initializes with the current memory pool size
+        ResourceGroupId bobId = new ResourceGroupId(new ResourceGroupId("global"), "bob");
+        CountingResourceGroup bob = new CountingResourceGroup(bobId);
+        manager.configure(bob, new SelectionContext<>(bobId, new ResourceGroupIdTemplate("global.${USER}")));
+        assertThat(bob.getSoftMemoryLimitBytes()).isEqualTo(100_001);
+        assertThat(bob.getSoftMemoryLimitUpdates()).isEqualTo(1);
+
+        // Unchanged maxBytes still skips both groups
+        listener.accept(memoryPoolInfo(1_000_005, 250_000));
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(1);
+        assertThat(bob.getSoftMemoryLimitUpdates()).isEqualTo(1);
+
+        // Changed maxBytes updates all fractional groups even when reservedBytes is unchanged and non-zero
+        listener.accept(memoryPoolInfo(2_500_005, 250_000));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(250_001);
+        assertThat(bob.getSoftMemoryLimitBytes()).isEqualTo(250_001);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(2);
+        assertThat(bob.getSoftMemoryLimitUpdates()).isEqualTo(2);
+
+        // Subsequent unchanged maxBytes with zero reservedBytes skips again
+        listener.accept(memoryPoolInfo(2_500_005, 0));
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(2);
+        assertThat(bob.getSoftMemoryLimitUpdates()).isEqualTo(2);
+
+        // Shrinking to 0 updates all fractional groups
+        listener.accept(memoryPoolInfo(0, 0));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(0);
+        assertThat(bob.getSoftMemoryLimitBytes()).isEqualTo(0);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(3);
+        assertThat(bob.getSoftMemoryLimitUpdates()).isEqualTo(3);
+    }
+
+    @Test
+    public void testMemoryPoolChangeListenerReappliesAfterConcurrentFractionChange()
+    {
+        ResourceGroupSpec initialUserSpec = fractionalGroupSpec("${USER}", "50%", Optional.empty());
+        ResourceGroupSpec updatedUserSpec = fractionalGroupSpec("${USER}", "30%", Optional.empty());
+        ResourceGroupSpec rootSpec = fractionalGroupSpec("global", "100%", Optional.of(ImmutableList.of(initialUserSpec)));
+        ManagerSpec managerSpec = managerSpec(rootSpec, ImmutableList.of());
+
+        AtomicReference<Consumer<MemoryPoolInfo>> listenerReference = new AtomicReference<>();
+        FileResourceGroupConfigurationManager manager = new FileResourceGroupConfigurationManager(
+                listenerReference::set,
+                managerSpec);
+        Consumer<MemoryPoolInfo> listener = listenerReference.get();
+        assertThat(listener).isNotNull();
+
+        listener.accept(memoryPoolInfo(1_000_000, 0));
+
+        AtomicBoolean reconfigureOnNextUpdate = new AtomicBoolean();
+        ResourceGroupId aliceId = new ResourceGroupId(new ResourceGroupId("global"), "alice");
+        CountingResourceGroup alice = new CountingResourceGroup(aliceId)
+        {
+            @Override
+            public void setSoftMemoryLimitBytes(long limit)
+            {
+                if (reconfigureOnNextUpdate.compareAndSet(true, false)) {
+                    manager.configureGroup(this, updatedUserSpec);
+                }
+                super.setSoftMemoryLimitBytes(limit);
+            }
+        };
+        manager.configure(alice, new SelectionContext<>(aliceId, new ResourceGroupIdTemplate("global.${USER}")));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(500_000);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(1);
+
+        // Simulate a reload changing alice from 50% to 30% after the listener computed 50% for the resized pool
+        // but before it applied the limit, so the listener overwrites the new 30% limit with the stale 50% limit
+        reconfigureOnNextUpdate.set(true);
+        listener.accept(memoryPoolInfo(2_000_000, 0));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(1_000_000);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(3);
+
+        // The next listener event with unchanged maxBytes must reapply limits and repair alice to 30%
+        listener.accept(memoryPoolInfo(2_000_000, 0));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(600_000);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(4);
+
+        // Once repaired, subsequent events with unchanged maxBytes are skipped again
+        listener.accept(memoryPoolInfo(2_000_000, 100_000));
+        assertThat(alice.getSoftMemoryLimitBytes()).isEqualTo(600_000);
+        assertThat(alice.getSoftMemoryLimitUpdates()).isEqualTo(4);
+    }
+
+    private static ResourceGroupSpec fractionalGroupSpec(String name, String softMemoryLimit, Optional<List<ResourceGroupSpec>> subGroups)
+    {
+        return new ResourceGroupSpec(
+                new ResourceGroupNameTemplate(name),
+                Optional.of(softMemoryLimit),
+                10,
+                Optional.empty(),
+                Optional.of(10),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                subGroups,
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty(),
+                Optional.empty());
+    }
+
+    private static MemoryPoolInfo memoryPoolInfo(long maxBytes, long reservedBytes)
+    {
+        return new MemoryPoolInfo(maxBytes, reservedBytes, 0, ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of(), ImmutableMap.of());
+    }
+
+    private static class CountingResourceGroup
+            extends TestingResourceGroup
+    {
+        private int softMemoryLimitUpdates;
+
+        private CountingResourceGroup(ResourceGroupId id)
+        {
+            super(id);
+        }
+
+        @Override
+        public void setSoftMemoryLimitBytes(long limit)
+        {
+            softMemoryLimitUpdates++;
+            super.setSoftMemoryLimitBytes(limit);
+        }
+
+        public int getSoftMemoryLimitUpdates()
+        {
+            return softMemoryLimitUpdates;
+        }
     }
 
     private static void assertMatch(FileResourceGroupConfigurationManager manager, SelectionCriteria criteria, String expectedResourceGroup)

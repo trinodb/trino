@@ -92,7 +92,7 @@ public class AggregationOperator
         this.userMemoryContext = operatorContext.localUserMemoryContext();
 
         aggregates = aggregatorFactories.stream()
-                .map(factory -> factory.createAggregator(aggregationMetrics))
+                .map(AggregatorFactory::createAggregator)
                 .collect(toImmutableList());
     }
 
@@ -135,9 +135,11 @@ public class AggregationOperator
         checkState(needsInput(), "Operator is already finishing");
         requireNonNull(page, "page is null");
 
+        long start = System.nanoTime();
         for (Aggregator aggregate : aggregates) {
             aggregate.processPage(page);
         }
+        aggregationMetrics.recordAccumulatorUpdateTimeSince(start);
         updateMemoryUsage();
     }
 

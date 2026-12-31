@@ -193,6 +193,24 @@ final class TestExtractCommonConjunctFromCase
                 .isEqualTo(Optional.empty());
     }
 
+    @Test
+    void extractsCommonConjunctsInFirstBranchOrderAcrossMultipleBranches()
+    {
+        assertThat(optimize(new Case(
+                ImmutableList.of(
+                        new WhenClause(CONDITION, new Logical(AND, ImmutableList.of(SHARED, OTHER, THIRD, NON_DETERMINISTIC))),
+                        new WhenClause(CONDITION2, new Logical(AND, ImmutableList.of(THIRD, SHARED, NON_DETERMINISTIC)))),
+                new Logical(AND, ImmutableList.of(THIRD, NON_DETERMINISTIC, SHARED)))))
+                .isEqualTo(Optional.of(new Logical(AND, ImmutableList.of(
+                        SHARED,
+                        THIRD,
+                        new Case(
+                                ImmutableList.of(
+                                        new WhenClause(CONDITION, new Logical(AND, ImmutableList.of(OTHER, NON_DETERMINISTIC))),
+                                        new WhenClause(CONDITION2, NON_DETERMINISTIC)),
+                                NON_DETERMINISTIC)))));
+    }
+
     private Optional<Expression> optimize(Expression expression)
     {
         return new ExtractCommonConjunctFromCase(PLANNER_CONTEXT).apply(expression, testSession(), emptySymbolAllocator(), ImmutableMap.of());

@@ -264,6 +264,14 @@ public class TestQueryPlanDeterminism
 
     @Test
     @Override
+    public void testTableSampleBernoulli()
+    {
+        // Superclass runs the identical query 100 times for statistical sampling checks; plan determinism only needs to be verified once
+        determinismChecker.checkPlanIsDeterministic("SELECT orderkey FROM orders TABLESAMPLE BERNOULLI (50)");
+    }
+
+    @Test
+    @Override
     public void testLargeIn()
     {
         // testLargeIn is expensive

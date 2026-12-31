@@ -63,6 +63,12 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
  */
 public interface TrinoCatalog
 {
+    /**
+     * Whether the catalog may be read from several threads at once, by the read-only methods of
+     * {@link io.trino.spi.connector.ConcurrentConnectorMetadata}.
+     */
+    boolean supportsConcurrentMetadata();
+
     boolean namespaceExists(ConnectorSession session, String namespace);
 
     List<String> listNamespaces(ConnectorSession session);

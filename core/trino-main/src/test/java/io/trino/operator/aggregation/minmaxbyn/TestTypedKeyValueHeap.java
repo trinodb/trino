@@ -23,9 +23,11 @@ import io.trino.spi.type.TypeOperators;
 import org.junit.jupiter.api.Test;
 
 import java.lang.invoke.MethodHandle;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
+import java.util.PriorityQueue;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
@@ -74,52 +76,29 @@ public class TestTypedKeyValueHeap
 
     private static void test(List<Integer> testData)
     {
-        test(BIGINT,
-                BIGINT,
-                testData.stream()
-                        .map(Long::valueOf)
-                        .map(value -> new Entry<>(value, value))
-                        .toList(),
-                Comparator.naturalOrder(),
-                OUTPUT_SIZE);
+        List<Long> bigintData = testData.stream()
+                .map(Long::valueOf)
+                .toList();
+        List<Slice> varcharData = testData.stream()
+                .map(String::valueOf)
+                .map(Slices::utf8Slice)
+                .toList();
 
-        test(BIGINT,
-                VARCHAR,
-                testData.stream()
-                        .map(Long::valueOf)
-                        .map(value -> new Entry<>(value, utf8Slice(value.toString())))
-                        .toList(),
-                Comparator.naturalOrder(),
-                OUTPUT_SIZE);
+        ValueBlock bigintBlock = toBlock(BIGINT, bigintData);
+        ValueBlock varcharBlock = toBlock(VARCHAR, varcharData);
 
-        test(VARCHAR,
-                BIGINT,
-                testData.stream()
-                        .map(Long::valueOf)
-                        .map(value -> new Entry<>(utf8Slice(value.toString()), value))
-                        .toList(),
-                Comparator.naturalOrder(),
-                OUTPUT_SIZE);
-
-        test(VARCHAR,
-                VARCHAR,
-                testData.stream()
-                        .map(String::valueOf)
-                        .map(Slices::utf8Slice)
-                        .map(value -> new Entry<>(value, value))
-                        .toList(),
-                Comparator.naturalOrder(),
-                OUTPUT_SIZE);
+        test(BIGINT, BIGINT, bigintData, bigintData, bigintBlock, bigintBlock, Comparator.naturalOrder(), OUTPUT_SIZE);
+        test(BIGINT, VARCHAR, bigintData, varcharData, bigintBlock, varcharBlock, Comparator.naturalOrder(), OUTPUT_SIZE);
+        test(VARCHAR, BIGINT, varcharData, bigintData, varcharBlock, bigintBlock, Comparator.naturalOrder(), OUTPUT_SIZE);
+        test(VARCHAR, VARCHAR, varcharData, varcharData, varcharBlock, varcharBlock, Comparator.naturalOrder(), OUTPUT_SIZE);
     }
 
     @Test
     public void testEmptyVariableWidth()
     {
-        test(VARCHAR,
-                VARCHAR,
-                Collections.nCopies(INPUT_SIZE, new Entry<>(EMPTY_SLICE, EMPTY_SLICE)),
-                Comparator.naturalOrder(),
-                OUTPUT_SIZE);
+        List<Slice> emptyData = Collections.nCopies(INPUT_SIZE, EMPTY_SLICE);
+        ValueBlock emptyBlock = toBlock(VARCHAR, emptyData);
+        test(VARCHAR, VARCHAR, emptyData, emptyData, emptyBlock, emptyBlock, Comparator.naturalOrder(), OUTPUT_SIZE);
     }
 
     @Test
@@ -151,11 +130,37 @@ public class TestTypedKeyValueHeap
 
     private static <K, V> void test(Type keyType, Type valueType, List<Entry<K, V>> testData, Comparator<K> comparator, int capacity)
     {
-        test(keyType, valueType, true, testData, comparator, capacity);
-        test(keyType, valueType, false, testData, comparator, capacity);
+        List<K> keys = testData.stream().map(Entry::key).toList();
+        List<V> values = testData.stream().map(Entry::value).toList();
+        ValueBlock inputKeys = toBlock(keyType, keys);
+        ValueBlock inputValues = toBlock(valueType, values);
+        test(keyType, valueType, keys, values, inputKeys, inputValues, comparator, capacity);
     }
 
-    private static <K, V> void test(Type keyType, Type valueType, boolean min, List<Entry<K, V>> testData, Comparator<K> comparator, int capacity)
+    private static <K, V> void test(
+            Type keyType,
+            Type valueType,
+            List<K> keys,
+            List<V> values,
+            ValueBlock inputKeys,
+            ValueBlock inputValues,
+            Comparator<K> comparator,
+            int capacity)
+    {
+        test(keyType, valueType, true, keys, values, inputKeys, inputValues, comparator, capacity);
+        test(keyType, valueType, false, keys, values, inputKeys, inputValues, comparator, capacity);
+    }
+
+    private static <K, V> void test(
+            Type keyType,
+            Type valueType,
+            boolean min,
+            List<K> keys,
+            List<V> values,
+            ValueBlock inputKeys,
+            ValueBlock inputValues,
+            Comparator<K> comparator,
+            int capacity)
     {
         MethodHandle keyReadFlat = TYPE_OPERATORS.getReadValueOperator(keyType, simpleConvention(BLOCK_BUILDER, FLAT));
         MethodHandle keyWriteFlat = TYPE_OPERATORS.getReadValueOperator(keyType, simpleConvention(FLAT_RETURN, VALUE_BLOCK_POSITION_NOT_NULL));
@@ -173,13 +178,7 @@ public class TestTypedKeyValueHeap
             comparator = comparator.reversed();
         }
 
-        ValueBlock expected = toBlock(valueType, testData.stream()
-                .sorted(comparing(Entry::key, comparator))
-                .map(Entry::value)
-                .limit(capacity)
-                .toList());
-        ValueBlock inputKeys = toBlock(keyType, testData.stream().map(Entry::key).toList());
-        ValueBlock inputValues = toBlock(valueType, testData.stream().map(Entry::value).toList());
+        ValueBlock expected = toBlock(valueType, topKValues(keys, values, comparator, capacity));
 
         // verify basic build
         TypedKeyValueHeap heap = new TypedKeyValueHeap(min, keyReadFlat, keyWriteFlat, valueReadFlat, valueWriteFlat, comparisonFlatFlat, comparisonFlatBlock, keyType, valueType, capacity);
@@ -228,9 +227,31 @@ public class TestTypedKeyValueHeap
         assertBlockEquals(valueType, actual, expected);
     }
 
+    private static <K, V> List<V> topKValues(List<K> keys, List<V> values, Comparator<K> comparator, int capacity)
+    {
+        Comparator<Integer> heapOrder = (left, right) -> comparator.compare(keys.get(right), keys.get(left));
+        PriorityQueue<Integer> heap = new PriorityQueue<>(capacity + 1, heapOrder);
+        for (int i = 0; i < keys.size(); i++) {
+            if (heap.size() < capacity) {
+                heap.add(i);
+            }
+            else if (comparator.compare(keys.get(i), keys.get(heap.peek())) < 0) {
+                heap.poll();
+                heap.add(i);
+            }
+        }
+        List<Integer> topIndices = new ArrayList<>(heap);
+        topIndices.sort(comparing(keys::get, comparator));
+        List<V> result = new ArrayList<>(topIndices.size());
+        for (int index : topIndices) {
+            result.add(values.get(index));
+        }
+        return result;
+    }
+
     private static <T> ValueBlock toBlock(Type type, List<T> inputStream)
     {
-        BlockBuilder blockBuilder = type.createBlockBuilder(null, INPUT_SIZE);
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, inputStream.size());
         inputStream.forEach(value -> writeNativeValue(type, blockBuilder, value));
         return blockBuilder.buildValueBlock();
     }

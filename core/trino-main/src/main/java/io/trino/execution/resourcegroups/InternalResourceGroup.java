@@ -33,6 +33,8 @@ import org.weakref.jmx.Nested;
 
 import java.time.Duration;
 import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -124,8 +126,12 @@ public class InternalResourceGroup
     // That is, they must return true when internalStartNext() is called on them
     @GuardedBy("root")
     private Queue<InternalResourceGroup> eligibleSubGroups = new FifoQueue<>();
-    // Sub groups whose memory usage may be out of date. Most likely because they have a running query.
+    // Sub groups with running queries, directly or in descendants
     private final Set<InternalResourceGroup> dirtySubGroups = ConcurrentHashMap.newKeySet();
+    // Sub groups with non-zero CPU or physical input data usage (directly or in descendants)
+    // that require periodic quota regeneration.
+    @GuardedBy("root")
+    private final Set<InternalResourceGroup> subGroupsWithQuotaUsage = new HashSet<>();
     @GuardedBy("root")
     private UpdateablePriorityQueue<ManagedQueryExecution> queuedQueries = new FifoQueue<>();
     private final Map<ManagedQueryExecution, StagedResourceUsage> runningQueries = new ConcurrentHashMap<>();
@@ -870,8 +876,11 @@ public class InternalResourceGroup
                     InternalResourceGroup parent = group.parent.orElse(null);
                     if (parent != null) {
                         parent.descendantRunningQueries--;
-                        if (parent.descendantRunningQueries == 0) {
+                        if (group.getRunningQueries() == 0) {
                             parent.dirtySubGroups.remove(group);
+                        }
+                        if (group.hasQuotaUsage()) {
+                            parent.subGroupsWithQuotaUsage.add(group);
                         }
                     }
                     group = parent;
@@ -921,6 +930,10 @@ public class InternalResourceGroup
                 groupUsageDelta = groupUsageDelta.add(subGroupUsageDelta);
                 cachedResourceUsage = cachedResourceUsage.add(subGroupUsageDelta);
 
+                if (subGroup.hasQuotaUsage()) {
+                    subGroupsWithQuotaUsage.add(subGroup);
+                }
+
                 if (!subGroupUsageDelta.equals(ZERO)) {
                     subGroup.updateEligibility();
                 }
@@ -937,19 +950,37 @@ public class InternalResourceGroup
             long oldCpuUsageMillis = cachedResourceUsage.cpuUsageMillis();
             long oldDataScanBytes = cachedResourceUsage.physicalInputDataUsageBytes();
 
-            long newCpuUsageMillis = computeNewUsage(oldCpuUsageMillis, elapsedSeconds, cpuQuotaGenerationMillisPerSecond);
-            long newDataScanBytes = computeNewUsage(oldDataScanBytes, elapsedSeconds, physicalDataScanQuotaGenerationBytesPerSecond);
-            cachedResourceUsage = new ResourceUsage(newCpuUsageMillis, cachedResourceUsage.memoryUsageBytes(), newDataScanBytes);
+            if (oldCpuUsageMillis != 0 || oldDataScanBytes != 0) {
+                long newCpuUsageMillis = computeNewUsage(oldCpuUsageMillis, elapsedSeconds, cpuQuotaGenerationMillisPerSecond);
+                long newDataScanBytes = computeNewUsage(oldDataScanBytes, elapsedSeconds, physicalDataScanQuotaGenerationBytesPerSecond);
+                cachedResourceUsage = new ResourceUsage(newCpuUsageMillis, cachedResourceUsage.memoryUsageBytes(), newDataScanBytes);
 
-            if ((newCpuUsageMillis < hardCpuLimitMillis && oldCpuUsageMillis >= hardCpuLimitMillis) ||
-                    (newCpuUsageMillis < softCpuLimitMillis && oldCpuUsageMillis >= softCpuLimitMillis) ||
-                    (newDataScanBytes < hardPhysicalDataScanLimitBytes && oldDataScanBytes >= hardPhysicalDataScanLimitBytes)) {
-                updateEligibility();
+                if ((newCpuUsageMillis < hardCpuLimitMillis && oldCpuUsageMillis >= hardCpuLimitMillis) ||
+                        (newCpuUsageMillis < softCpuLimitMillis && oldCpuUsageMillis >= softCpuLimitMillis) ||
+                        (newDataScanBytes < hardPhysicalDataScanLimitBytes && oldDataScanBytes >= hardPhysicalDataScanLimitBytes)) {
+                    updateEligibility();
+                }
             }
 
-            for (InternalResourceGroup group : subGroups.values()) {
-                group.internalGenerateQuotas(elapsedSeconds);
+            if (!subGroupsWithQuotaUsage.isEmpty()) {
+                for (Iterator<InternalResourceGroup> iterator = subGroupsWithQuotaUsage.iterator(); iterator.hasNext(); ) {
+                    InternalResourceGroup group = iterator.next();
+                    group.internalGenerateQuotas(elapsedSeconds);
+                    if (!group.hasQuotaUsage()) {
+                        iterator.remove();
+                    }
+                }
             }
+        }
+    }
+
+    private boolean hasQuotaUsage()
+    {
+        checkState(Thread.holdsLock(root), "Must hold lock");
+        synchronized (root) {
+            return cachedResourceUsage.cpuUsageMillis() != 0 ||
+                    cachedResourceUsage.physicalInputDataUsageBytes() != 0 ||
+                    !subGroupsWithQuotaUsage.isEmpty();
         }
     }
 
@@ -1108,6 +1139,20 @@ public class InternalResourceGroup
     {
         synchronized (root) {
             return cachedResourceUsage;
+        }
+    }
+
+    @VisibleForTesting
+    int getDirtySubGroupsCount()
+    {
+        return dirtySubGroups.size();
+    }
+
+    @VisibleForTesting
+    int getSubGroupsWithQuotaUsageCount()
+    {
+        synchronized (root) {
+            return subGroupsWithQuotaUsage.size();
         }
     }
 

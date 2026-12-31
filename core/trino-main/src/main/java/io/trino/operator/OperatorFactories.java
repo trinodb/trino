@@ -47,6 +47,23 @@ public final class OperatorFactories
             Optional<List<Integer>> probeOutputChannelsOptional,
             NullSafeHashCompiler hashCompiler)
     {
+        return join(joinType, finishOnEmptyBuild, operatorId, planNodeId, lookupSourceFactory, hasFilter, probeTypes, probeJoinChannel, probeOutputChannelsOptional, hashCompiler, false);
+    }
+
+    /// With `bloomFilter` the join requests the Bloom filter of its build keys for the partitioner of its probe side.
+    public static OperatorFactory join(
+            JoinOperatorType joinType,
+            boolean finishOnEmptyBuild,
+            int operatorId,
+            PlanNodeId planNodeId,
+            JoinBridgeManager<? extends PartitionedLookupSourceFactory> lookupSourceFactory,
+            boolean hasFilter,
+            List<Type> probeTypes,
+            List<Integer> probeJoinChannel,
+            Optional<List<Integer>> probeOutputChannelsOptional,
+            NullSafeHashCompiler hashCompiler,
+            boolean bloomFilter)
+    {
         List<Integer> probeOutputChannels = probeOutputChannelsOptional.orElseGet(() -> rangeList(probeTypes.size()));
         List<Type> probeOutputChannelTypes = probeOutputChannels.stream()
                 .map(probeTypes::get)
@@ -65,7 +82,8 @@ public final class OperatorFactories
                 lookupSourceFactory.getBuildOutputTypes(),
                 joinType,
                 finishOnEmptyBuild,
-                new JoinProbe.JoinProbeFactory(probeOutputChannels, probeJoinChannel, hasFilter, hashGenerator)));
+                new JoinProbe.JoinProbeFactory(probeOutputChannels, probeJoinChannel, hasFilter, hashGenerator),
+                bloomFilter ? Optional.of(RuntimeConstraintRequest.bloomFilter(planNodeId, probeJoinChannel)) : Optional.empty()));
     }
 
     public static OperatorFactory spillingJoin(

@@ -221,6 +221,16 @@ this table:
 
 No other types are supported.
 
+SingleStore allows `DATE` and `DATETIME` values with a zero month or a zero
+day, such as `0000-00-00` or `2020-05-00`. Trino does not support these values,
+so the connector returns them as `NULL`.
+
+SingleStore still stores them as dates, not as `NULL`. Filters and
+`ORDER BY ... LIMIT` clauses that Trino sends to SingleStore work on the stored
+date. For example, `WHERE column IS NULL` does not match `0000-00-00`, but
+`SELECT column` returns `NULL` for it. Functions that Trino runs itself, such
+as `count(column)`, see `NULL`.
+
 ### Trino to Singlestore type mapping
 
 The connector maps Trino types to the corresponding Singlestore types following

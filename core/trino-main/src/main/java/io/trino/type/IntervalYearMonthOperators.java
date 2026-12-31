@@ -190,7 +190,12 @@ public final class IntervalYearMonthOperators
         if (Double.isNaN(right)) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot multiply by double NaN");
         }
-        return normalizeMonths((long) (left * right), endField);
+        try {
+            return fromScaledMonths(left * right, endField);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("interval year to month multiplication overflow: %s * %s", left, right), e);
+        }
     }
 
     @UsedByGeneratedCode
@@ -210,7 +215,12 @@ public final class IntervalYearMonthOperators
         if (Double.isNaN(left)) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Cannot multiply by double NaN");
         }
-        return normalizeMonths((long) (left * right), endField);
+        try {
+            return fromScaledMonths(left * right, endField);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("interval year to month multiplication overflow: %s * %s", left, right), e);
+        }
     }
 
     @UsedByGeneratedCode
@@ -219,15 +229,27 @@ public final class IntervalYearMonthOperators
         if (Double.isNaN(right) || right == 0) {
             throw new TrinoException(INVALID_FUNCTION_ARGUMENT, format("Cannot divide by double %s", right));
         }
-        return normalizeMonths((long) (left / right), endField);
+        try {
+            return fromScaledMonths(left / right, endField);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("interval year to month division overflow: %s / %s", left, right), e);
+        }
     }
 
-    private static long normalizeMonths(long months, IntervalField endField)
+    private static long fromScaledMonths(double scaledMonths, IntervalField endField)
     {
-        if (endField == YEAR) {
-            return months / 12 * 12;
+        // The cast truncates toward zero and saturates, so an infinite value fails the range check.
+        // NaN is rejected first, because the cast would turn it into zero. Partial years are dropped
+        // before the range check, so a YEAR result just over the month limit still fits.
+        if (Double.isNaN(scaledMonths)) {
+            throw new ArithmeticException("Not a number");
         }
-        return months;
+        long months = (long) scaledMonths;
+        if (endField == YEAR) {
+            months = months / 12 * 12;
+        }
+        return toIntExact(months);
     }
 
     @UsedByGeneratedCode

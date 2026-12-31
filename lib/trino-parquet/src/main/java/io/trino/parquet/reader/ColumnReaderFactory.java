@@ -16,6 +16,7 @@ package io.trino.parquet.reader;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.PresenceField;
 import io.trino.parquet.PrimitiveField;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.decoders.ValueDecoders;
@@ -34,7 +35,7 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
-import jdk.incubator.vector.VectorShape;
+import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DateLogicalTypeAnnotation;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
@@ -50,12 +51,12 @@ import java.util.Optional;
 
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.reader.decoders.ValueDecoder.createLevelsDecoder;
+import static io.trino.parquet.reader.decoders.VectorizedDecodingSupport.isVectorizedDecodingSupported;
 import static io.trino.parquet.reader.flat.BinaryColumnAdapter.BINARY_ADAPTER;
 import static io.trino.parquet.reader.flat.BitColumnAdapter.BIT_ADAPTER;
 import static io.trino.parquet.reader.flat.ByteColumnAdapter.BYTE_ADAPTER;
 import static io.trino.parquet.reader.flat.DictionaryDecoder.getDictionaryDecoder;
 import static io.trino.parquet.reader.flat.Fixed12ColumnAdapter.FIXED12_ADAPTER;
-import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.Int128ColumnAdapter.INT128_ADAPTER;
 import static io.trino.parquet.reader.flat.IntColumnAdapter.INT_ADAPTER;
 import static io.trino.parquet.reader.flat.JsonColumnAdapter.JSON_ADAPTER;
@@ -88,8 +89,6 @@ import static org.apache.parquet.schema.PrimitiveType.PrimitiveTypeName.INT96;
 
 public final class ColumnReaderFactory
 {
-    private static final int PREFERRED_BIT_WIDTH = VectorShape.preferredShape().vectorBitSize();
-
     private final DateTimeZone timeZone;
     private final boolean vectorizedDecodingEnabled;
 
@@ -97,6 +96,15 @@ public final class ColumnReaderFactory
     {
         this.timeZone = requireNonNull(timeZone, "dateTimeZone is null");
         this.vectorizedDecodingEnabled = readerOptions.isVectorizedDecodingEnabled() && isVectorizedDecodingSupported();
+    }
+
+    LevelsReader createLevelsReader(PresenceField field, AggregatedMemoryContext aggregatedMemoryContext)
+    {
+        LocalMemoryContext memoryContext = aggregatedMemoryContext.newLocalMemoryContext(LevelsReader.class.getSimpleName());
+        return new LevelsOnlyColumnReader(
+                field,
+                maxLevel -> createLevelsDecoder(maxLevel, vectorizedDecodingEnabled),
+                memoryContext);
     }
 
     public ColumnReader create(PrimitiveField field, AggregatedMemoryContext aggregatedMemoryContext)
@@ -301,11 +309,10 @@ public final class ColumnReaderFactory
                 decodersProvider.create(PLAIN),
                 isNonNull,
                 vectorizedDecodingEnabled);
-        if (isFlatColumn(field)) {
+        if (isFlatColumn(field.getDescriptor())) {
             return new FlatColumnReader<>(
                     field,
                     decodersProvider,
-                    maxDefinitionLevel -> getFlatDefinitionLevelDecoder(maxDefinitionLevel, vectorizedDecodingEnabled),
                     dictionaryDecoderProvider,
                     columnAdapter,
                     memoryContext);
@@ -319,9 +326,9 @@ public final class ColumnReaderFactory
                 memoryContext);
     }
 
-    static boolean isFlatColumn(PrimitiveField field)
+    static boolean isFlatColumn(ColumnDescriptor descriptor)
     {
-        return field.getDescriptor().getPath().length == 1 && field.getRepetitionLevel() == 0;
+        return descriptor.getPath().length == 1 && descriptor.getMaxRepetitionLevel() == 0;
     }
 
     private static boolean isLogicalUuid(LogicalTypeAnnotation annotation)
@@ -372,12 +379,5 @@ public final class ColumnReaderFactory
     private static TrinoException unsupportedException(Type type, PrimitiveField field)
     {
         return new TrinoException(NOT_SUPPORTED, format("Unsupported Trino column type (%s) for Parquet column (%s)", type, field.getDescriptor()));
-    }
-
-    private static boolean isVectorizedDecodingSupported()
-    {
-        // Performance gains with vectorized decoding are validated only when the hardware platform provides at least 256 bit width registers
-        // Graviton 2 machines return false here, whereas x86 and Graviton 3 machines return true
-        return PREFERRED_BIT_WIDTH >= 256;
     }
 }

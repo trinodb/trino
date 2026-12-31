@@ -7,8 +7,7 @@
 Apache Iceberg is an open table format for huge analytic datasets.
 The Iceberg connector allows querying data stored in files written in Iceberg
 format, as defined in the [Iceberg Table Spec](https://iceberg.apache.org/spec/).
-The connector supports Apache Iceberg table spec versions 1 and 2.
-Support for format version 3 is experimental.
+The connector supports Apache Iceberg table spec versions 1, 2, and 3.
 
 The table state is maintained in metadata files. All changes to table
 state create a new metadata file and replace the old metadata with an atomic
@@ -156,8 +155,30 @@ implementation is used:
     equivalent catalog session property is
     `collect_extended_statistics_on_write`.
   - `true`
+* - `iceberg.extended-statistics.ndv-sketch-algorithm`
+  - Sketch algorithm for number of distinct values (NDV) statistics: `THETA`
+    or `HLL` (HyperLogLog). `HLL` sketches are cheaper to update, which can
+    reduce the cost of collecting statistics on write, but `HLL` uses a
+    Trino-specific statistics format, so other engines get no NDV from these
+    statistics and cannot update them. Only use it when Trino is the only
+    engine using the table. The setting applies to tables without extended
+    statistics. Tables with existing extended statistics keep the algorithm
+    they already use. `CREATE OR REPLACE TABLE` uses the configured algorithm.
+    To switch an existing table, set the property, run
+    {ref}`drop_extended_stats <drop-extended-stats>`, and then run `ANALYZE`.
+    Running `ANALYZE` from an older Trino version on a table with `HLL`
+    statistics adds `THETA` statistics, and the next write that collects
+    statistics keeps only `THETA`.
+  - `THETA`
 * - `iceberg.projection-pushdown-enabled`
-  - Enable [projection pushdown](/optimizer/pushdown)
+  - Enable [projection pushdown](/optimizer/pushdown). This also controls
+    whether queries read
+    [only the used fields of `VARIANT` columns](iceberg-shredded-variant). The
+    equivalent catalog session property is `projection_pushdown_enabled`.
+  - `true`
+* - `iceberg.aggregation-pushdown-enabled`
+  - Enable [aggregation pushdown](iceberg-aggregation-pushdown). The equivalent
+    catalog session property is `aggregation_pushdown_enabled`.
   - `true`
 * - `iceberg.hive-catalog-name`
   - Catalog to redirect to when a Hive table is referenced.
@@ -216,6 +237,20 @@ implementation is used:
 * - `iceberg.parquet-footer-cache.memory.max-size`
   - Maximum size of the in-memory Parquet footer cache.
   - `10MB`
+* - `iceberg.parquet-prefetch.enabled`
+  - Read Parquet column data ahead of its use, so that reading from object
+    storage overlaps with processing. Only data that the query is expected to
+    need is read ahead. Files on HDFS or local file systems, and files smaller
+    than `parquet.small-file-threshold`, are not read ahead. The equivalent
+    catalog session property is `parquet_prefetch_enabled`.
+  - `false`
+* - `iceberg.parquet-prefetch.max-size`
+  - Maximum size of the column data that is read ahead and not used yet, for
+    each data file or delete file being read. The data counts towards the memory
+    usage of the query. Use at least twice the value of
+    `parquet.max-buffer-size`, which is `8MB` by default, as larger reads are
+    not done ahead.
+  - `32MB`
 * - `iceberg.object-store-layout.enabled`
   - Set to `true` to enable Iceberg's [object store file layout](https://iceberg.apache.org/docs/latest/aws/#object-store-file-layout). 
     Enabling the object store file layout appends a deterministic hash directly 
@@ -245,9 +280,9 @@ implementation is used:
      The `${USER}` placeholder can be used to use a different
      location for each user. When this property is not configured, the target 
      storage will be used for staging while writing to sorted tables which can
-     be inefficient when writing to object stores like S3. When 
-     `fs.hadoop.enabled` is not enabled, using this feature requires setup of 
-     [local file system](/object-storage/file-system-local)
+     be inefficient when writing to object stores like S3. Temporary files
+     staged on local disk share that disk's budget with spilling and the file
+     system cache.
   -  
 * - `iceberg.allowed-extra-properties`
   -  List of extra properties that are allowed to be set on Iceberg tables.
@@ -260,8 +295,8 @@ implementation is used:
   -  Number of threads to use for reading manifests during planning.
   -  Double the number of processors on the coordinator node.
 * - `iceberg.metadata.parallelism`
-  - Number of threads used for retrieving metadata. Currently, only table loading 
-    is parallelized.
+  - Number of threads used for retrieving metadata when loading tables, views,
+    materialized views, and relation comments.
   - `8`
 * - `iceberg.file-delete-threads`
   - Number of threads to use for deleting files when running the `expire_snapshots`
@@ -284,6 +319,47 @@ implementation is used:
     predicates. If necessary, adjust the threshold to ensure a balance between
     performance and predicate pushdown.
   - `1000`
+* - `iceberg.parquet-variant-shredding-mode`
+  - How `VARIANT` columns are stored in Parquet files. Shredding stores common
+    fields of the variants in their own columns, so that queries can read and
+    filter them without reading the complete variants. Possible values are:
+    - `DISABLED`: Do not shred variants.
+    - `PRESERVE`: Keep the shredding of variants that are read from a shredded
+      file and written without changes to the data layout, for example when
+      copying or optimizing an unpartitioned table. Do not shred other variants.
+      Partitioned or sorted writes, joins, aggregations, `UPDATE`, `MERGE`, and
+      very selective filters lose the shredding.
+      Each file uses the shredding of its first shredded input, which must be
+      within about the first 4096 rows or 4 MB of the file. Otherwise, the
+      variants of the file are not shredded.
+    - `AUTO`: Choose the shredded fields for each file from the first rows that
+      are written to it.
+
+    `AUTO` is recommended if all engines that read the tables support shredded
+    variants, because queries on fields of the variants are much faster:
+
+    - If you do not use Spark, set the property to `AUTO`.
+    - If you use Spark, upgrade it to Iceberg 1.12.1 or later first, then turn on
+      shredding in both engines. Set this property to `AUTO` in Trino, and
+      `spark.sql.iceberg.shred-variants` to `true` in Spark. With Iceberg 1.12.0,
+      Spark queries that do not select the `VARIANT` column
+      [fail on shredded files](https://github.com/apache/iceberg/issues/18430).
+
+    Some readers cannot read shredded variants at all, including older versions
+    of Trino. If such readers use the tables, do not use `AUTO`. Set the property
+    to `DISABLED` if tables can already have shredded files. If such readers use
+    only some of the tables, set the `parquet_variant_shredding_mode` table
+    property to `DISABLED` for these tables. This does not stop a session that
+    sets the mode to `AUTO`, because the session property overrides the table
+    property.
+
+    The mode for a table is the first of these that is set:
+
+    1. The `parquet_variant_shredding_mode` catalog session property, which is
+       not set by default.
+    2. The `parquet_variant_shredding_mode` table property.
+    3. This configuration property.
+  - `PRESERVE`
 * - `iceberg.encryption.kms-type`
   - Key Management Service type for
     [Iceberg table encryption](https://iceberg.apache.org/docs/latest/encryption/).
@@ -415,12 +491,20 @@ the following table:
   - `ARRAY(e)`
 * - `MAP(k,v)`
   - `MAP(k,v)`
+* - `GEOMETRY`
+  - `GEOMETRY`
+* - `GEOGRAPHY`
+  - `SPHERICALGEOGRAPHY`
 * - `UNKNOWN`
   - `UNKNOWN`
 :::
 
-`TIMESTAMP_NS`, `TIMESTAMPTZ_NS` and `UNKNOWN` are supported only for Iceberg format
-version `3` tables.
+`TIMESTAMP_NS`, `TIMESTAMPTZ_NS`, `VARIANT`, `GEOMETRY`, `GEOGRAPHY` and `UNKNOWN`
+are supported only for Iceberg format version `3` tables.
+
+`GEOMETRY` columns must use the `OGC:CRS84` coordinate reference system or a
+positive EPSG code. `GEOGRAPHY` columns must use WGS84, as `OGC:CRS84` or
+`EPSG:4326`, and the `spherical` edge algorithm.
 
 No other types are supported.
 
@@ -467,6 +551,10 @@ the following table:
   - `BINARY`
 * - `VARIANT`
   - `VARIANT`
+* - `GEOMETRY`
+  - `GEOMETRY`
+* - `SPHERICALGEOGRAPHY`
+  - `GEOGRAPHY`
 * - `ROW(...)`
   - `STRUCT(...)`
 * - `ARRAY(e)`
@@ -476,9 +564,9 @@ the following table:
 :::
 
 :::{note}
-Iceberg `VARIANT` is supported only for tables using Iceberg format version `3`
-or higher. To create a table with `VARIANT` columns, set
-`format_version = 3` in the `WITH` clause. The default is `2`.
+Iceberg `VARIANT`, `GEOMETRY` and `GEOGRAPHY` are supported only for tables using
+Iceberg format version `3` or higher. To create a table with columns of these
+types, set `format_version = 3` in the `WITH` clause. The default is `2`.
 :::
 
 No other types are supported.
@@ -1155,6 +1243,7 @@ The following table properties can be updated after a table is created:
 - `delete_after_commit_enabled`
 - `max_previous_versions`
 - `max_inferred_metrics_column_defaults`
+- `parquet_variant_shredding_mode`
 - `object_store_layout_enabled`
 - `data_location`
 
@@ -1211,12 +1300,12 @@ connector using a {doc}`WITH </sql/create-table-as>` clause.
   - Optionally specifies the file system location URI for the table.
 * - `format_version`
   - Optionally specifies the format version of the Iceberg specification to use
-    for new tables; `1`, `2`, or `3`. Defaults to `2`. Version `2` is required
-    for row level deletes. Version `3` support is experimental. Row-level
-    updates and deletes on version `3` tables use deletion vectors. The
-    `add_files` and `add_files_from_table` procedures are not supported on
-    version `3` tables, and writing to encrypted tables is not supported.
-    Version `3` is required for tables containing `VARIANT` columns.
+    for new tables; `1`, `2`, or `3`. Defaults to `2`. Version `2` or later is
+    required for row level deletes. Row-level updates and deletes on version `3`
+    tables use deletion vectors. The `add_files` and `add_files_from_table`
+    procedures are not supported on version `3` tables, and writing to encrypted
+    tables or to tables with `UNKNOWN` columns is not supported. Version `3` is
+    required for tables containing `VARIANT` columns.
     Version `3` tables cannot have columns named `_row_id`,
     `_last_updated_sequence_number`, `$row_id`, or
     `$last_updated_sequence_number`, so a table with such a column cannot be
@@ -1266,6 +1355,18 @@ connector using a {doc}`WITH </sql/create-table-as>` clause.
     written by this table.
     Defaults to the value of the `parquet.writer.row-group-size` Parquet
     writer configuration property.
+* - `parquet_variant_shredding_mode`
+  - Whether `VARIANT` columns are shredded in Parquet files written to this
+    table. Set to `AUTO` to shred the fields that are common in the data, or to
+    `DISABLED` to never shred. `PRESERVE` is not allowed for a table. Stored as
+    the Iceberg table property `write.parquet.shred-variants`, which other
+    engines also use. `AUTO` therefore turns on shredding in Spark as well. See
+    `iceberg.parquet-variant-shredding-mode` for when to use it.
+    The `parquet_variant_shredding_mode` catalog session property overrides the
+    table property in sessions that set it. When neither is set, the
+    `iceberg.parquet-variant-shredding-mode` catalog configuration property
+    applies. To remove the table property, use `ALTER TABLE` to set it to
+    `DEFAULT`.
 * - `gc_enabled`
   - Allows garbage collection operations such as expiring snapshots and
     removing orphan files. Defaults to `true`. See Iceberg's
@@ -2505,6 +2606,61 @@ ORDER BY _change_ordinal ASC;
 The connector includes a number of performance improvements, detailed in the
 following sections.
 
+(iceberg-aggregation-pushdown)=
+### Aggregation pushdown
+
+The connector answers `count(*)`, `count(column)`, `min(column)`, and
+`max(column)` at planning time from the file metrics in the table manifests.
+The aggregation can be global or grouped by identity partition columns, and the
+query can filter on partition columns when the filter selects whole partitions.
+Every aggregate in the query must qualify. To check whether a query is answered
+this way, look at its `EXPLAIN` plan as described in
+{ref}`aggregation pushdown <aggregation-pushdown>`.
+
+The results are only as exact as the metrics the writers of the data files
+recorded. Planning reads every manifest that matches the query, unless an
+unfiltered query is declined from the manifest list alone, and a declined
+pushdown is evaluated only once per query. Set
+`iceberg.aggregation-pushdown-enabled` or the `aggregation_pushdown_enabled`
+catalog session property to `false` when a writer of the table may record
+inexact metrics, or when reading the matching manifests during planning costs
+more than the pushdown saves, such as for tables with many manifests whose
+queries are usually declined.
+
+The connector skips aggregation pushdown in the following cases:
+
+- `count(column)`, `min`, or `max` is computed on a column that is not a
+  top-level primitive column, such as a `row`, `array`, or `map` column, or a
+  field of a `row` column.
+- `min` or `max` is computed on a `varchar`, `varbinary`, or `uuid` column,
+  whose statistics may be truncated.
+- `min` or `max` is computed on a column, and a matching file that holds
+  non-null values of the column is not a Parquet file.
+- `min` or `max` is computed on a `real` or `double` column, and a matching
+  file that holds non-null values of the column does not record a zero NaN
+  count, or the lower bound for `min` or the upper bound for `max` is zero.
+  Files written by Trino record no NaN counts, so `min` and `max` on these
+  columns are not pushed down for files Trino wrote.
+- `min` or `max` is computed on a column whose type was widened from `integer`
+  to `bigint` or from `real` to `double` after some of the files were written.
+  Widening the precision of a `decimal` column does not prevent the pushdown.
+- The query uses `count(DISTINCT column)` or an aggregate with a `FILTER`
+  clause.
+- The query groups by a `real` or `double` column, or by a column that is not
+  an identity partition column in the partition spec of every matching file.
+- The query uses `GROUPING SETS`, `CUBE`, or `ROLLUP`.
+- The query filters on a column in a way that does not select whole
+  partitions, or filters on a hidden column such as `$path`.
+- A grouping column or aggregate argument has a non-null initial default
+  value.
+- Any matching data file has delete files, or the query has no filter and the
+  table has delete files.
+- A matching file lacks a statistic the answer needs, such as the null count of
+  the column.
+- The table has a name mapping, as tables migrated from Hive do.
+- The aggregation produces more than 1,000 groups, or a result too large to
+  answer from the metadata.
+
 (iceberg-table-statistics)=
 ### Table statistics
 
@@ -2538,6 +2694,50 @@ This query collects statistics for columns `col_1` and `col_2`.
 Note that if statistics were previously collected for all columns, they must be
 dropped using the {ref}`drop_extended_stats <drop-extended-stats>` command
 before re-analyzing.
+
+(iceberg-shredded-variant)=
+### Shredded `VARIANT` columns
+
+Queries can read some fields of a `VARIANT` column without reading the others,
+and skip data that cannot match a filter on a field. This applies to Parquet
+files in which the column is shredded, which means that some of its fields are
+stored in separate typed columns. Trino writes such files depending on the
+`iceberg.parquet-variant-shredding-mode` configuration property, and reads
+shredded files from any writer.
+
+A query reads only the fields that it uses if all uses of the column are
+subscripts with constant names, such as `v['a']['b']`. Any other use reads the
+whole column, for example selecting `v`, `CAST(v AS JSON)`, `v IS NULL`, `v[1]`,
+or `v[name]` where `name` is a column. The whole column is also read in the
+following cases:
+
+- The fields are used after a join, a window function, or a `LIMIT` without
+  `ORDER BY`.
+- The `VARIANT` is nested in another column.
+- An `UPDATE` or `MERGE` statement changes the table.
+
+To read whole columns in all queries, set the
+`iceberg.projection-pushdown-enabled` configuration property or the
+`projection_pushdown_enabled` catalog session property to `false`.
+
+A filter skips row groups and pages if it compares a field with constants, such
+as `CAST(v['a'] AS BIGINT) = 5`:
+
+- The field must have a cast with `CAST` or `TRY_CAST`.
+- The comparison must be `=`, `<`, `<=`, `>`, `>=`, `BETWEEN`, or `IN`. Several
+  comparisons can be combined with `AND`, but not with `OR`.
+- The type of the cast must be the type of the shredded field in the file, or a
+  wider integer type.
+- A row group is always read if a value of the field, or of an object around it,
+  is not completely in the typed columns. This is the case for a value of
+  another type, a variant `null`, and an object with a field that is not
+  shredded. It is also read if the file has no null counts for these values.
+
+The output of `EXPLAIN` shows the fields that are read next to the column. Next
+to the table, it shows the filtered fields with the types of their casts. To
+ignore the statistics in Parquet files, set the `parquet.ignore-statistics`
+configuration property or the `parquet_ignore_statistics` catalog session
+property to `true`.
 
 (iceberg-table-redirection)=
 ### Table redirection

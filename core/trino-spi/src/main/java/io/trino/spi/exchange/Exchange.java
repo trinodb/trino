@@ -14,14 +14,14 @@
 package io.trino.spi.exchange;
 
 import com.google.errorprone.annotations.ThreadSafe;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.metrics.Metrics;
 
-import java.io.Closeable;
 import java.util.concurrent.CompletableFuture;
 
 @ThreadSafe
 public interface Exchange
-        extends Closeable
+        extends UncheckedCloseable
 {
     enum SourceHandlesDeliveryMode
     {
@@ -115,9 +115,6 @@ public interface Exchange
      * Support for this method is optional and best-effort.
      */
     default void setSourceHandlesDeliveryMode(SourceHandlesDeliveryMode sourceHandlesDeliveryMode) {}
-
-    @Override
-    void close();
 
     /**
      * Returns a snapshot of the current exchange metrics.

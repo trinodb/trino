@@ -19,21 +19,15 @@ import com.google.common.io.Resources;
 import com.google.common.net.InetAddresses;
 import com.google.inject.Key;
 import com.nimbusds.oauth2.sdk.GrantType;
-import io.airlift.http.server.HttpConfig;
-import io.airlift.http.server.HttpServerConfig;
-import io.airlift.http.server.HttpServerInfo;
-import io.airlift.http.server.testing.TestingHttpServer;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpHandler;
+import com.sun.net.httpserver.HttpServer;
 import io.airlift.log.Level;
 import io.airlift.log.Logging;
-import io.airlift.node.NodeConfig;
-import io.airlift.node.NodeInfo;
 import io.trino.plugin.base.util.AutoCloseableCloser;
 import io.trino.server.testing.TestingTrinoServer;
 import io.trino.server.ui.OAuth2WebUiAuthenticationFilter;
 import io.trino.server.ui.WebUiModule;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
 import jakarta.ws.rs.core.HttpHeaders;
 import okhttp3.Credentials;
 import okhttp3.FormBody;
@@ -57,17 +51,18 @@ import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.time.Duration;
 import java.util.List;
-import java.util.Optional;
 
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.client.OkHttpUtil.setupInsecureSsl;
 import static io.trino.server.security.oauth2.TokenEndpointAuthMethod.CLIENT_SECRET_BASIC;
-import static jakarta.servlet.http.HttpServletResponse.SC_NOT_FOUND;
-import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 import static jakarta.ws.rs.core.MediaType.APPLICATION_JSON;
+import static java.net.HttpURLConnection.HTTP_MOVED_TEMP;
+import static java.net.HttpURLConnection.HTTP_NOT_FOUND;
+import static java.net.HttpURLConnection.HTTP_OK;
 import static java.util.Objects.requireNonNull;
 
 public class TestingHydraIdentityProvider
@@ -126,10 +121,11 @@ public class TestingHydraIdentityProvider
     {
         databaseContainer.start();
         migrationContainer.start();
-        TestingHttpServer loginAndConsentServer = createTestingLoginAndConsentServer();
-        closer.register(loginAndConsentServer::stop);
+        InetAddress localHost = InetAddress.getLocalHost();
+        HttpServer loginAndConsentServer = createTestingLoginAndConsentServer(localHost);
+        closer.register(() -> loginAndConsentServer.stop(0));
         loginAndConsentServer.start();
-        URI loginAndConsentBaseUrl = loginAndConsentServer.getBaseUrl();
+        URI loginAndConsentBaseUrl = URI.create("http://" + InetAddresses.toUriString(localHost) + ":" + loginAndConsentServer.getAddress().getPort());
 
         hydraContainer = createHydraContainer()
                 .withNetworkAliases("hydra")
@@ -207,7 +203,7 @@ public class TestingHydraIdentityProvider
                                         .build())
                                 .build())
                 .execute()) {
-            checkState(response.code() == SC_OK);
+            checkState(response.code() == HTTP_OK);
             requireNonNull(response.body());
             return mapper.readTree(response.body().byteStream())
                     .get("access_token")
@@ -232,23 +228,20 @@ public class TestingHydraIdentityProvider
         closer.close();
     }
 
-    private TestingHttpServer createTestingLoginAndConsentServer()
+    private HttpServer createTestingLoginAndConsentServer(InetAddress localHost)
             throws IOException
     {
-        NodeInfo nodeInfo = new NodeInfo(new NodeConfig()
-                .setEnvironment("test")
-                .setNodeInternalAddress(InetAddresses.toAddrString(InetAddress.getLocalHost())));
-        HttpServerConfig config = new HttpServerConfig();
-        HttpServerInfo httpServerInfo = new HttpServerInfo(config, Optional.of(new HttpConfig().setHttpPort(0)), Optional.empty(), nodeInfo);
-        return new TestingHttpServer("testing-login-and-consent-server", httpServerInfo, nodeInfo, config, new AcceptAllLoginsAndConsentsServlet());
+        HttpServer server = HttpServer.create(new InetSocketAddress(localHost, 0), 0);
+        server.createContext("/", new AcceptAllLoginsAndConsentsHandler());
+        return server;
     }
 
-    private class AcceptAllLoginsAndConsentsServlet
-            extends HttpServlet
+    private class AcceptAllLoginsAndConsentsHandler
+            implements HttpHandler
     {
         private final OkHttpClient httpClient;
 
-        public AcceptAllLoginsAndConsentsServlet()
+        public AcceptAllLoginsAndConsentsHandler()
         {
             OkHttpClient.Builder httpClientBuilder = new OkHttpClient.Builder();
             setupInsecureSsl(httpClientBuilder);
@@ -256,37 +249,45 @@ public class TestingHydraIdentityProvider
         }
 
         @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
+        public void handle(HttpExchange exchange)
                 throws IOException
         {
-            if (request.getPathInfo().equals("/login")) {
-                acceptLogin(request, response);
-                return;
+            try (exchange) {
+                String path = exchange.getRequestURI().getPath();
+                if (path.equals("/login")) {
+                    acceptLogin(exchange);
+                    return;
+                }
+                if (path.contains("/consent")) {
+                    acceptConsent(exchange);
+                    return;
+                }
+                exchange.sendResponseHeaders(HTTP_NOT_FOUND, -1);
             }
-            if (request.getPathInfo().contains("/consent")) {
-                acceptConsent(request, response);
-                return;
-            }
-            response.setStatus(SC_NOT_FOUND);
         }
 
-        private void acceptLogin(HttpServletRequest request, HttpServletResponse response)
+        private void acceptLogin(HttpExchange exchange)
                 throws IOException
         {
-            String loginChallenge = request.getParameter("login_challenge");
+            String loginChallenge = queryParameter(exchange, "login_challenge");
             try (Response loginAcceptResponse = acceptLogin(loginChallenge)) {
-                sendRedirect(loginAcceptResponse, response);
+                sendRedirect(loginAcceptResponse, exchange);
             }
         }
 
-        private void acceptConsent(HttpServletRequest request, HttpServletResponse response)
+        private void acceptConsent(HttpExchange exchange)
                 throws IOException
         {
-            String consentChallenge = request.getParameter("consent_challenge");
+            String consentChallenge = queryParameter(exchange, "consent_challenge");
             JsonNode consentRequest = getConsentRequest(consentChallenge);
             try (Response acceptConsentResponse = acceptConsent(consentChallenge, consentRequest)) {
-                sendRedirect(acceptConsentResponse, response);
+                sendRedirect(acceptConsentResponse, exchange);
             }
+        }
+
+        private static String queryParameter(HttpExchange exchange, String name)
+        {
+            return HttpUrl.get("http://localhost" + exchange.getRequestURI()).queryParameter(name);
         }
 
         private Response acceptLogin(String loginChallenge)
@@ -343,14 +344,15 @@ public class TestingHydraIdentityProvider
             return requestedAudience;
         }
 
-        private void sendRedirect(Response redirectResponse, HttpServletResponse response)
+        private void sendRedirect(Response redirectResponse, HttpExchange exchange)
                 throws IOException
         {
             requireNonNull(redirectResponse.body());
-            response.sendRedirect(
-                    toHostUrl(mapper.readTree(redirectResponse.body().byteStream())
-                            .get("redirect_to")
-                            .stringValue()));
+            String redirectLocation = toHostUrl(mapper.readTree(redirectResponse.body().byteStream())
+                    .get("redirect_to")
+                    .stringValue());
+            exchange.getResponseHeaders().set(HttpHeaders.LOCATION, redirectLocation);
+            exchange.sendResponseHeaders(HTTP_MOVED_TEMP, -1);
         }
 
         private String toHostUrl(String url)

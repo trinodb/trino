@@ -43,24 +43,34 @@ import io.trino.type.UnknownType;
 import org.junit.jupiter.api.Test;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
 
 import static io.trino.operator.scalar.CharacterStringCasts.varcharToCharCast;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.CharType.createCharType;
+import static io.trino.spi.type.DateType.DATE;
 import static io.trino.spi.type.DecimalType.createDecimalType;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.HyperLogLogType.HYPER_LOG_LOG;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.SmallintType.SMALLINT;
+import static io.trino.spi.type.TimestampType.TIMESTAMP_MICROS;
+import static io.trino.spi.type.TimestampType.createTimestampType;
+import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_MILLIS;
+import static io.trino.spi.type.TimestampWithTimeZoneType.createTimestampWithTimeZoneType;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.testing.TestingSession.testSessionBuilder;
 import static io.trino.testing.TransactionBuilder.transaction;
+import static io.trino.type.DateTimes.longTimestamp;
 import static java.lang.Double.NEGATIVE_INFINITY;
 import static java.lang.Double.POSITIVE_INFINITY;
 import static java.lang.Long.MAX_VALUE;
+import static java.lang.Long.MIN_VALUE;
 
 public class TestScalarStatsCalculator
 {
@@ -106,6 +116,12 @@ public class TestScalarStatsCalculator
                 .distinctValuesCount(1.0)
                 .lowValue(7.5)
                 .highValue(7.5)
+                .nullsFraction(0.0);
+
+        assertCalculate(new Constant(DOUBLE, Double.NaN))
+                .distinctValuesCount(1.0)
+                .lowValueUnknown()
+                .highValueUnknown()
                 .nullsFraction(0.0);
 
         assertCalculate(new Constant(createDecimalType(3, 1), Decimals.valueOfShort(new BigDecimal("75.5"))))
@@ -201,7 +217,7 @@ public class TestScalarStatsCalculator
     public void testCastDoubleToBigint()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(1.6)
                         .setHighValue(17.3)
@@ -211,7 +227,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(BIGINT, "a"), BIGINT),
+                new Cast(new Reference(DOUBLE, "a"), BIGINT),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(17.0)
@@ -224,7 +240,7 @@ public class TestScalarStatsCalculator
     public void testCastDoubleToShortRange()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(1.6)
                         .setHighValue(3.3)
@@ -234,7 +250,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(BIGINT, "a"), BIGINT),
+                new Cast(new Reference(DOUBLE, "a"), BIGINT),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(3.0)
@@ -247,7 +263,7 @@ public class TestScalarStatsCalculator
     public void testCastDoubleToShortRangeUnknownDistinctValuesCount()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(1.6)
                         .setHighValue(3.3)
@@ -256,7 +272,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(BIGINT, "a"), BIGINT),
+                new Cast(new Reference(DOUBLE, "a"), BIGINT),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(3.0)
@@ -269,7 +285,7 @@ public class TestScalarStatsCalculator
     public void testCastBigintToDouble()
     {
         PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
-                .addSymbolStatistics(new Symbol(DOUBLE, "a"), SymbolStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(BIGINT, "a"), SymbolStatsEstimate.builder()
                         .setNullsFraction(0.3)
                         .setLowValue(2.0)
                         .setHighValue(10.0)
@@ -279,7 +295,7 @@ public class TestScalarStatsCalculator
                 .build();
 
         assertCalculate(
-                new Cast(new Reference(DOUBLE, "a"), DOUBLE),
+                new Cast(new Reference(BIGINT, "a"), DOUBLE),
                 inputStatistics)
                 .lowValue(2.0)
                 .highValue(10.0)
@@ -299,6 +315,101 @@ public class TestScalarStatsCalculator
                 .distinctValuesCountUnknown()
                 .nullsFractionUnknown()
                 .dataSizeUnknown();
+    }
+
+    @Test
+    public void testCastKeepsRangeForSameStatsRepresentation()
+    {
+        assertCastFromRange(new Cast(new Reference(INTEGER, "a"), DOUBLE), 10, 100)
+                .lowValue(10)
+                .highValue(100)
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(BOOLEAN, "a"), INTEGER), 0, 1)
+                .lowValue(0)
+                .highValue(1);
+
+        // epoch micros of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampType(3), "a"), createTimestampType(6)), 1_546_300_800_000_000L, 1_577_836_800_000_000L)
+                .lowValue(1_546_300_800_000_000L)
+                .highValue(1_577_836_800_000_000L);
+
+        // epoch millis of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampWithTimeZoneType(3), "a"), createTimestampWithTimeZoneType(6)), 1_546_300_800_000L, 1_577_836_800_000L)
+                .lowValue(1_546_300_800_000L)
+                .highValue(1_577_836_800_000L);
+
+        // epoch micros of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampType(6), "a"), createTimestampType(3)), 1_546_300_800_000_000L, 1_577_836_800_000_000L)
+                .lowValue(1_546_300_800_000_000L)
+                .highValue(1_577_836_800_000_000L);
+
+        // epoch millis of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(createTimestampWithTimeZoneType(6), "a"), createTimestampWithTimeZoneType(3)), 1_546_300_800_000L, 1_577_836_800_000L)
+                .lowValue(1_546_300_800_000L)
+                .highValue(1_577_836_800_000L);
+
+        // REINTERPRET keeps the range even where a converting cast does not
+        assertCastFromRange(new Cast(new Reference(DATE, "a"), DATE, REINTERPRET), 17_897, 18_262)
+                .lowValue(17_897)
+                .highValue(18_262);
+    }
+
+    @Test
+    public void testCastDropsRangeForDifferentStatsRepresentation()
+    {
+        // epoch days of 2019-01-01 and 2020-01-01
+        assertCastFromRange(new Cast(new Reference(DATE, "a"), createTimestampType(6)), 17_897, 18_262)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(createTimestampWithTimeZoneType(3), "a"), createTimestampType(3)), 1_546_300_800_000L, 1_577_836_800_000L)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(DATE, "a"), VarcharType.VARCHAR), 17_897, 18_262)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+
+        assertCastFromRange(new Cast(new Reference(INTEGER, "a"), BOOLEAN), 5, 10)
+                .unknownRange()
+                .distinctValuesCount(20)
+                .nullsFraction(0.3)
+                .averageRowSize(2.0);
+    }
+
+    @Test
+    public void testCastKeepsEmptyRangeForDifferentStatsRepresentation()
+    {
+        assertCalculate(
+                new Cast(new Reference(DATE, "a"), createTimestampType(6)),
+                PlanNodeStatsEstimate.builder()
+                        .addSymbolStatistics(new Symbol(DATE, "a"), SymbolStatsEstimate.zero())
+                        .build())
+                .empty();
+    }
+
+    private SymbolStatsAssertion assertCastFromRange(Cast cast, double lowValue, double highValue)
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(cast.expression().type(), "a"), SymbolStatsEstimate.builder()
+                        .setNullsFraction(0.3)
+                        .setLowValue(lowValue)
+                        .setHighValue(highValue)
+                        .setDistinctValuesCount(20)
+                        .setAverageRowSize(2.0)
+                        .build())
+                .build();
+
+        return assertCalculate(cast, inputStatistics);
     }
 
     private SymbolStatsAssertion assertCalculate(Expression scalarExpression)
@@ -364,6 +475,17 @@ public class TestScalarStatsCalculator
                 .highValue(50.0)
                 .nullsFraction(0.28)
                 .averageRowSize(2.0);
+
+        // a corner such as -Inf + Inf or 0 * Inf is NaN
+        assertCalculate(new Call(ADD_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(NEGATIVE_INFINITY, 5, 3, POSITIVE_INFINITY))
+                .lowValue(NEGATIVE_INFINITY)
+                .highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(MULTIPLY_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(0, 10, 5, POSITIVE_INFINITY))
+                .lowValue(0)
+                .highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(MULTIPLY_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(0, 0, NEGATIVE_INFINITY, POSITIVE_INFINITY))
+                .lowValue(NEGATIVE_INFINITY)
+                .highValue(POSITIVE_INFINITY);
     }
 
     @Test
@@ -422,6 +544,15 @@ public class TestScalarStatsCalculator
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(3, 11, -5, -4)).lowValue(-2.75).highValue(-0.6);
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(3, 11, -5, 4)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
         assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(3, 11, 4, 5)).lowValue(0.6).highValue(2.75);
+
+        // divisor range starting at +0.0
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, 0, 5)).lowValue(0.2).highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(0, 10, 0, 5)).lowValue(0).highValue(POSITIVE_INFINITY); // 0 / 0 corner
+
+        // divisor range ending at zero, starting at -0.0, or only zero
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, -5, 0)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, -0.0, 5)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
+        assertCalculate(new Call(DIVIDE_BIGINT, ImmutableList.of(new Reference(BIGINT, "x"), new Reference(BIGINT, "y"))), xyStats(1, 10, 0, 0)).lowValue(NEGATIVE_INFINITY).highValue(POSITIVE_INFINITY);
     }
 
     @Test
@@ -505,8 +636,18 @@ public class TestScalarStatsCalculator
                         .setNullsFraction(0.2)
                         .setAverageRowSize(2.0)
                         .build())
+                .addSymbolStatistics(new Symbol(INTEGER, "all_null"), SymbolStatsEstimate.builder()
+                        .setNullsFraction(1)
+                        .build())
                 .setOutputRowCount(10)
                 .build();
+
+        assertCalculate(new Coalesce(new Reference(INTEGER, "x"), new Reference(INTEGER, "all_null")), relationStats)
+                .distinctValuesCount(4)
+                .lowValue(-1)
+                .highValue(10)
+                .nullsFraction(0.1)
+                .averageRowSize(2.0);
 
         assertCalculate(new Coalesce(new Reference(INTEGER, "x"), new Reference(INTEGER, "y")), relationStats)
                 .distinctValuesCount(5)
@@ -637,5 +778,231 @@ public class TestScalarStatsCalculator
                 .lowValue(2)
                 .highValue(8)
                 .nullsFraction(0);
+    }
+
+    @Test
+    public void testDateTruncUnitsOfDate()
+    {
+        Reference value = new Reference(DATE, "d");
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), SymbolStatsEstimate.builder()
+                        .setLowValue(LocalDate.of(2019, 11, 20).toEpochDay())
+                        .setHighValue(LocalDate.of(2020, 2, 3).toEpochDay())
+                        .setDistinctValuesCount(300)
+                        .setNullsFraction(0.1)
+                        .build())
+                .setOutputRowCount(1000)
+                .build();
+
+        assertDateTrunc("day", value, inputStatistics, LocalDate.of(2019, 11, 20).toEpochDay(), LocalDate.of(2020, 2, 3).toEpochDay(), 76);
+        // 2019-11-20 is a Wednesday and 2020-02-03 a Monday
+        assertDateTrunc("week", value, inputStatistics, LocalDate.of(2019, 11, 18).toEpochDay(), LocalDate.of(2020, 2, 3).toEpochDay(), 12);
+        assertDateTrunc("month", value, inputStatistics, LocalDate.of(2019, 11, 1).toEpochDay(), LocalDate.of(2020, 2, 1).toEpochDay(), 4);
+        assertDateTrunc("quarter", value, inputStatistics, LocalDate.of(2019, 10, 1).toEpochDay(), LocalDate.of(2020, 1, 1).toEpochDay(), 2);
+        assertDateTrunc("YEAR", value, inputStatistics, LocalDate.of(2019, 1, 1).toEpochDay(), LocalDate.of(2020, 1, 1).toEpochDay(), 2);
+    }
+
+    @Test
+    public void testDateTruncUnitsOfTimestamp()
+    {
+        Reference value = new Reference(TIMESTAMP_MICROS, "t");
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(TIMESTAMP_MICROS, "t"), SymbolStatsEstimate.builder()
+                        .setLowValue(epochMicros(LocalDateTime.of(2019, 11, 20, 10, 15, 30, 123_456_000)))
+                        .setHighValue(epochMicros(LocalDateTime.of(2020, 2, 3, 14, 45, 50, 987_654_000)))
+                        .setDistinctValuesCount(1_000_000)
+                        .setNullsFraction(0.195)
+                        .build())
+                .setOutputRowCount(2_000_000)
+                .build();
+
+        assertDateTrunc("hour", value, inputStatistics, epochMicros(LocalDateTime.of(2019, 11, 20, 10, 0)), epochMicros(LocalDateTime.of(2020, 2, 3, 14, 0)), 1805);
+        assertDateTrunc("day", value, inputStatistics, epochMicros(LocalDateTime.of(2019, 11, 20, 0, 0)), epochMicros(LocalDateTime.of(2020, 2, 3, 0, 0)), 76);
+        // 2019-11-20 is a Wednesday and 2020-02-03 a Monday
+        assertDateTrunc("week", value, inputStatistics, epochMicros(LocalDateTime.of(2019, 11, 18, 0, 0)), epochMicros(LocalDateTime.of(2020, 2, 3, 0, 0)), 12);
+        assertDateTrunc("month", value, inputStatistics, epochMicros(LocalDateTime.of(2019, 11, 1, 0, 0)), epochMicros(LocalDateTime.of(2020, 2, 1, 0, 0)), 4);
+        assertDateTrunc("quarter", value, inputStatistics, epochMicros(LocalDateTime.of(2019, 10, 1, 0, 0)), epochMicros(LocalDateTime.of(2020, 1, 1, 0, 0)), 2);
+        assertDateTrunc("year", value, inputStatistics, epochMicros(LocalDateTime.of(2019, 1, 1, 0, 0)), epochMicros(LocalDateTime.of(2020, 1, 1, 0, 0)), 2);
+    }
+
+    @Test
+    public void testDateTruncNdvCappedByValueNdv()
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), SymbolStatsEstimate.builder()
+                        .setLowValue(LocalDate.of(2013, 1, 1).toEpochDay())
+                        .setHighValue(LocalDate.of(2050, 12, 31).toEpochDay())
+                        .setDistinctValuesCount(5)
+                        .setNullsFraction(0)
+                        .build())
+                .setOutputRowCount(1000)
+                .build();
+
+        assertCalculate(dateTrunc("year", new Reference(DATE, "d")), inputStatistics)
+                .lowValue(LocalDate.of(2013, 1, 1).toEpochDay())
+                .highValue(LocalDate.of(2050, 1, 1).toEpochDay())
+                .distinctValuesCount(5)
+                .nullsFraction(0);
+    }
+
+    @Test
+    public void testDateTruncUnknownValueDistinctValuesCount()
+    {
+        SymbolStatsEstimate valueStatistics = SymbolStatsEstimate.builder()
+                .setLowValue(LocalDate.of(2013, 1, 15).toEpochDay())
+                .setHighValue(LocalDate.of(2013, 12, 20).toEpochDay())
+                .setNullsFraction(0)
+                .build();
+        Expression expression = dateTrunc("month", new Reference(DATE, "d"));
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), valueStatistics)
+                .setOutputRowCount(1000)
+                .build())
+                .distinctValuesCount(12);
+
+        assertCalculate(expression, PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), valueStatistics)
+                .setOutputRowCount(5)
+                .build())
+                .distinctValuesCount(5);
+    }
+
+    @Test
+    public void testDateTruncOfTimestampOutsideTimestampRange()
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(TIMESTAMP_MICROS, "t"), SymbolStatsEstimate.builder()
+                        .setLowValue(MIN_VALUE)
+                        .setHighValue(0)
+                        .setDistinctValuesCount(10)
+                        .setNullsFraction(0.1)
+                        .build())
+                .setOutputRowCount(1000)
+                .build();
+
+        assertCalculate(dateTrunc("year", new Reference(TIMESTAMP_MICROS, "t")), inputStatistics)
+                .lowValueUnknown()
+                .highValueUnknown()
+                .distinctValuesCount(10)
+                .nullsFraction(0.1);
+    }
+
+    @Test
+    public void testDateTruncOfDateOutsideDateRange()
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), SymbolStatsEstimate.builder()
+                        .setLowValue(-1e15)
+                        .setHighValue(0)
+                        .setDistinctValuesCount(10)
+                        .setNullsFraction(0.1)
+                        .build())
+                .setOutputRowCount(1000)
+                .build();
+
+        assertCalculate(dateTrunc("year", new Reference(DATE, "d")), inputStatistics)
+                .lowValueUnknown()
+                .highValueUnknown()
+                .distinctValuesCount(10)
+                .nullsFraction(0.1);
+    }
+
+    @Test
+    public void testDateTruncOfUnknownRange()
+    {
+        assertCalculate(dateTrunc("year", new Reference(TIMESTAMP_MICROS, "t")), PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(TIMESTAMP_MICROS, "t"), SymbolStatsEstimate.builder()
+                        .setLowValue(epochMicros(LocalDateTime.of(2019, 1, 1, 0, 0)))
+                        .setDistinctValuesCount(10)
+                        .setNullsFraction(0.1)
+                        .build())
+                .setOutputRowCount(1000)
+                .build())
+                .lowValueUnknown()
+                .highValueUnknown()
+                .distinctValuesCount(10)
+                .nullsFraction(0.1);
+    }
+
+    @Test
+    public void testDateTruncOfAllNullValues()
+    {
+        assertCalculate(dateTrunc("month", new Reference(DATE, "d")), PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), SymbolStatsEstimate.zero())
+                .setOutputRowCount(1000)
+                .build())
+                .empty();
+    }
+
+    @Test
+    public void testDateTruncOfUnsupportedArguments()
+    {
+        PlanNodeStatsEstimate inputStatistics = PlanNodeStatsEstimate.builder()
+                .addSymbolStatistics(new Symbol(DATE, "d"), SymbolStatsEstimate.builder()
+                        .setLowValue(LocalDate.of(2013, 1, 15).toEpochDay())
+                        .setHighValue(LocalDate.of(2013, 12, 20).toEpochDay())
+                        .setDistinctValuesCount(300)
+                        .setNullsFraction(0.1)
+                        .build())
+                .addSymbolStatistics(new Symbol(TIMESTAMP_MICROS, "t"), SymbolStatsEstimate.builder()
+                        .setLowValue(0)
+                        .setHighValue(1_000_000_000)
+                        .setDistinctValuesCount(300)
+                        .setNullsFraction(0.1)
+                        .build())
+                .addSymbolStatistics(new Symbol(TIMESTAMP_TZ_MILLIS, "tz"), SymbolStatsEstimate.builder()
+                        .setLowValue(0)
+                        .setHighValue(1_000_000_000)
+                        .setDistinctValuesCount(300)
+                        .setNullsFraction(0.1)
+                        .build())
+                .setOutputRowCount(1000)
+                .build();
+
+        assertCalculate(dateTrunc(new Reference(createVarcharType(5), "unit"), new Reference(DATE, "d")), inputStatistics)
+                .isEqualTo(SymbolStatsEstimate.unknown());
+        assertCalculate(dateTrunc("hour", new Reference(DATE, "d")), inputStatistics)
+                .isEqualTo(SymbolStatsEstimate.unknown());
+        assertCalculate(dateTrunc("month", new Reference(TIMESTAMP_TZ_MILLIS, "tz")), inputStatistics)
+                .isEqualTo(SymbolStatsEstimate.unknown());
+        assertCalculate(dateTrunc("foo", new Reference(TIMESTAMP_MICROS, "t")), inputStatistics)
+                .isEqualTo(SymbolStatsEstimate.unknown());
+        // unit is null: the call folds to a null constant
+        assertCalculate(dateTrunc(new Constant(createVarcharType(5), null), new Reference(DATE, "d")), inputStatistics)
+                .distinctValuesCount(0)
+                .nullsFraction(1);
+        // value is a constant: the call folds to a constant, here with an unknown row count
+        assertCalculate(dateTrunc("month", new Constant(DATE, LocalDate.of(2013, 5, 17).toEpochDay())))
+                .distinctValuesCount(1)
+                .nullsFraction(0);
+    }
+
+    private void assertDateTrunc(String unit, Reference value, PlanNodeStatsEstimate inputStatistics, double expectedLowValue, double expectedHighValue, double expectedDistinctValuesCount)
+    {
+        assertCalculate(dateTrunc(unit, value), inputStatistics)
+                .lowValue(expectedLowValue)
+                .highValue(expectedHighValue)
+                .distinctValuesCount(expectedDistinctValuesCount)
+                .nullsFraction(inputStatistics.getSymbolStatistics(new Symbol(value.type(), value.name())).getNullsFraction());
+    }
+
+    private Call dateTrunc(String unit, Expression value)
+    {
+        return dateTrunc(new Constant(createVarcharType(unit.length()), Slices.utf8Slice(unit)), value);
+    }
+
+    private Call dateTrunc(Expression unit, Expression value)
+    {
+        return functionResolution
+                .functionCallBuilder("date_trunc")
+                .addArgument(unit.type(), unit)
+                .addArgument(value.type(), value)
+                .build();
+    }
+
+    private static long epochMicros(LocalDateTime dateTime)
+    {
+        return longTimestamp(dateTime).getEpochMicros();
     }
 }

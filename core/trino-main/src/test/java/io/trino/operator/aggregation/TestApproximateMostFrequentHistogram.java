@@ -16,14 +16,56 @@ package io.trino.operator.aggregation;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.spi.block.Block;
+import io.trino.sql.analyzer.TypeDescriptorProvider;
+import io.trino.sql.query.QueryAssertions;
+import org.junit.jupiter.api.AfterAll;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestInstance;
+import org.junit.jupiter.api.parallel.Execution;
 
+import java.util.List;
 import java.util.Map;
 
+import static io.trino.block.BlockAssertions.createLongsBlock;
+import static io.trino.block.BlockAssertions.createRepeatedValuesBlock;
+import static io.trino.block.BlockAssertions.createStringsBlock;
+import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
+import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregationFails;
+import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.VarcharType.VARCHAR;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
+import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
+@TestInstance(PER_CLASS)
+@Execution(CONCURRENT)
 public class TestApproximateMostFrequentHistogram
 {
+    private static final TestingFunctionResolution FUNCTION_RESOLUTION = new TestingFunctionResolution();
+    private static final List<TypeDescriptorProvider> BIGINT_PARAMETERS = fromTypes(BIGINT, BIGINT, BIGINT);
+    private static final List<TypeDescriptorProvider> VARCHAR_PARAMETERS = fromTypes(BIGINT, VARCHAR, BIGINT);
+    private static final long VALID_WHEN_TRUNCATED_TO_INTEGER = (1L << Integer.SIZE) + 3;
+
+    private QueryAssertions assertions;
+
+    @BeforeAll
+    public void init()
+    {
+        assertions = new QueryAssertions();
+    }
+
+    @AfterAll
+    public void teardown()
+    {
+        assertions.close();
+        assertions = null;
+    }
+
     @Test
     public void testLongHistogram()
     {
@@ -186,5 +228,77 @@ public class TestApproximateMostFrequentHistogram
 
         assertThat(buckets).hasSize(3);
         assertThat(buckets).isEqualTo(ImmutableMap.of(Slices.utf8Slice("A"), 4L, Slices.utf8Slice("B"), 4L, Slices.utf8Slice("C"), 4L));
+    }
+
+    @Test
+    public void testTooLargeBuckets()
+    {
+        for (long buckets : new long[] {Integer.MAX_VALUE + 1L, VALID_WHEN_TRUNCATED_TO_INTEGER, Long.MAX_VALUE}) {
+            assertInvalidArguments(buckets, 10, "approx_most_frequent bucket count must be less than or equal to 2147483647; found " + buckets);
+        }
+    }
+
+    @Test
+    public void testTooSmallCapacity()
+    {
+        for (long capacity : new long[] {0, -1, Long.MIN_VALUE}) {
+            assertInvalidArguments(3, capacity, "approx_most_frequent capacity must be greater than zero");
+        }
+    }
+
+    @Test
+    public void testTooLargeCapacity()
+    {
+        for (long capacity : new long[] {Integer.MAX_VALUE + 1L, VALID_WHEN_TRUNCATED_TO_INTEGER, Long.MAX_VALUE}) {
+            assertInvalidArguments(3, capacity, "approx_most_frequent capacity must be less than or equal to 2147483647; found " + capacity);
+        }
+    }
+
+    @Test
+    public void testSmallestCapacity()
+    {
+        assertAggregation(FUNCTION_RESOLUTION, "approx_most_frequent", BIGINT_PARAMETERS, ImmutableMap.of(7L, 2L), createRepeatedValuesBlock(3, 2), createLongsBlock(7, 7), createRepeatedValuesBlock(1, 2));
+        assertAggregation(FUNCTION_RESOLUTION, "approx_most_frequent", VARCHAR_PARAMETERS, ImmutableMap.of("g", 2L), createRepeatedValuesBlock(3, 2), createStringsBlock("g", "g"), createRepeatedValuesBlock(1, 2));
+    }
+
+    @Test
+    public void testLargestBuckets()
+    {
+        assertMostFrequent(Integer.MAX_VALUE, 10, ImmutableMap.of(1L, 3L, 2L, 2L, 3L, 1L), ImmutableMap.of("a", 3L, "b", 2L, "c", 1L));
+    }
+
+    @Test
+    public void testLargestCapacity()
+    {
+        assertMostFrequent(2, Integer.MAX_VALUE, ImmutableMap.of(1L, 3L, 2L, 2L), ImmutableMap.of("a", 3L, "b", 2L));
+    }
+
+    @Test
+    public void testExtremeArgumentsInQuery()
+    {
+        assertThat(assertions.query("SELECT approx_most_frequent(2147483647, x, 2147483647) FROM (VALUES BIGINT '1', 1, 2) t(x)"))
+                .matches("SELECT MAP(ARRAY[BIGINT '1', 2], ARRAY[BIGINT '2', 1])");
+        assertThat(assertions.query("SELECT approx_most_frequent(3, x, 2147483648) FROM (VALUES BIGINT '1', 1, 2) t(x)"))
+                .failure()
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage("approx_most_frequent capacity must be less than or equal to 2147483647; found 2147483648");
+    }
+
+    private static void assertInvalidArguments(long buckets, long capacity, String expectedMessage)
+    {
+        assertAggregationFails(FUNCTION_RESOLUTION, "approx_most_frequent", BIGINT_PARAMETERS, createLongsBlock(buckets), createLongsBlock(1), createLongsBlock(capacity))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(expectedMessage);
+        assertAggregationFails(FUNCTION_RESOLUTION, "approx_most_frequent", VARCHAR_PARAMETERS, createLongsBlock(buckets), createStringsBlock("a"), createLongsBlock(capacity))
+                .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
+                .hasMessage(expectedMessage);
+    }
+
+    private static void assertMostFrequent(long buckets, long capacity, Map<Long, Long> expectedBigint, Map<String, Long> expectedVarchar)
+    {
+        Block bucketsBlock = createRepeatedValuesBlock(buckets, 6);
+        Block capacityBlock = createRepeatedValuesBlock(capacity, 6);
+        assertAggregation(FUNCTION_RESOLUTION, "approx_most_frequent", BIGINT_PARAMETERS, expectedBigint, bucketsBlock, createLongsBlock(1, 1, 1, 2, 2, 3), capacityBlock);
+        assertAggregation(FUNCTION_RESOLUTION, "approx_most_frequent", VARCHAR_PARAMETERS, expectedVarchar, bucketsBlock, createStringsBlock("a", "a", "a", "b", "b", "c"), capacityBlock);
     }
 }

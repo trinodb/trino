@@ -16,6 +16,8 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
+import com.google.common.collect.Streams;
+import io.airlift.concurrent.MoreFutures;
 import io.trino.Session;
 import io.trino.filesystem.FileEntry;
 import io.trino.filesystem.FileIterator;
@@ -66,13 +68,15 @@ import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.data.GenericRecord;
+import org.apache.iceberg.data.IcebergGenerics;
 import org.apache.iceberg.data.Record;
 import org.apache.iceberg.data.parquet.InternalWriter;
 import org.apache.iceberg.deletes.PositionDelete;
 import org.apache.iceberg.deletes.PositionDeleteWriter;
 import org.apache.iceberg.encryption.EncryptedOutputFile;
 import org.apache.iceberg.encryption.EncryptionKeyMetadata;
-import org.apache.iceberg.formats.FileWriterBuilder;
+import org.apache.iceberg.expressions.Expressions;
+import org.apache.iceberg.io.CloseableIterable;
 import org.apache.iceberg.io.FileAppender;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.OutputFile;
@@ -94,6 +98,9 @@ import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -115,6 +122,7 @@ import static io.trino.plugin.iceberg.IcebergTestUtils.getParquetFileMetadata;
 import static io.trino.plugin.iceberg.IcebergTestUtils.getTrinoCatalog;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTable;
 import static io.trino.plugin.iceberg.util.EqualityDeleteUtils.writeEqualityDeleteForTableWithSchema;
+import static io.trino.spi.StandardErrorCode.CONSTRAINT_VIOLATION;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.testing.MaterializedResult.resultBuilder;
@@ -129,6 +137,8 @@ import static java.lang.String.format;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.util.Locale.ENGLISH;
+import static java.util.concurrent.Executors.newFixedThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.joining;
 import static org.apache.iceberg.FileContent.EQUALITY_DELETES;
 import static org.apache.iceberg.FileContent.POSITION_DELETES;
@@ -295,18 +305,7 @@ public class TestIcebergV2
 
             String dataFilePath = (String) computeActual("SELECT file_path FROM \"" + tableName + "$files\" LIMIT 1").getOnlyValue();
 
-            FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
-
-            EncryptedOutputFile encryptedFile = encryptedOutput(fileIo.newOutputFile("local:///delete_file_" + UUID.randomUUID()), EncryptionKeyMetadata.EMPTY);
-            FileWriterBuilder<PositionDeleteWriter<Object>, ?> writerBuilder = positionDeleteWriteBuilder(FileFormat.PARQUET, encryptedFile);
-            PositionDeleteWriter<Object> writer = writerBuilder.spec(PartitionSpec.unpartitioned()).build();
-            PositionDelete<Object> record = PositionDelete.create().set(dataFilePath, 0L);
-
-            try (Closeable ignored = writer) {
-                writer.write(record);
-            }
-
-            icebergTable.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+            writePositionDeletes(icebergTable, PARQUET, dataFilePath, 0L);
             assertQuery("SELECT count(*) FROM " + tableName, "VALUES 24");
         }
     }
@@ -327,18 +326,7 @@ public class TestIcebergV2
 
                 String dataFilePath = (String) computeScalar("SELECT file_path FROM \"" + tableName + "$files\"");
 
-                FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
-                EncryptedOutputFile encryptedFile = encryptedOutput(
-                        fileIo.newOutputFile("local:///delete_file_" + UUID.randomUUID() + "." + deleteFormat.name().toLowerCase(ENGLISH)),
-                        EncryptionKeyMetadata.EMPTY);
-                FileWriterBuilder<PositionDeleteWriter<Object>, ?> writerBuilder = positionDeleteWriteBuilder(deleteFormat, encryptedFile);
-                PositionDeleteWriter<Object> writer = writerBuilder.spec(PartitionSpec.unpartitioned()).build();
-                try (Closeable ignored = writer) {
-                    writer.write(PositionDelete.create().set(dataFilePath, 0L));
-                    writer.write(PositionDelete.create().set(dataFilePath, 2L));
-                }
-
-                icebergTable.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
+                writePositionDeletes(icebergTable, deleteFormat, dataFilePath, 0L, 2L);
                 assertThat(query("SELECT id, name FROM " + tableName))
                         .matches("VALUES (2, VARCHAR 'b'), (4, VARCHAR 'd')");
             }
@@ -499,12 +487,12 @@ public class TestIcebergV2
             String hiveTableName = "test_hive_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
             String icebergTableName = "test_iceberg_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
             try {
-                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
-                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 2)", 1);
+                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, b integer, nested ROW(x integer, y integer), m MAP(varchar, ROW(z integer))) WITH (format = '" + formatName + "')");
+                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 2, ROW(10, 20), MAP(ARRAY['k1', 'k2'], ARRAY[ROW(30), ROW(40)]))", 1);
 
                 TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
 
-                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, b integer) WITH (format = '" + formatName + "')");
+                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, b integer, nested ROW(x integer, y integer), m MAP(varchar, ROW(z integer))) WITH (format = '" + formatName + "')");
                 Table icebergTable = loadTable(icebergTableName);
                 icebergTable.newAppend()
                         .appendFile(DataFiles.builder(icebergTable.spec())
@@ -515,15 +503,232 @@ public class TestIcebergV2
                                 .build())
                         .commit();
                 icebergTable.updateProperties()
-                        .set(DEFAULT_NAME_MAPPING, "[{\"field-id\": 1, \"names\": [\"a\"]}, {\"field-id\": 2, \"names\": [\"c\"]}]")
+                        .set(DEFAULT_NAME_MAPPING,
+                                """
+                                [
+                                  {"field-id": 1, "names": ["a"]},
+                                  {"field-id": 2, "names": ["c"]},
+                                  {"field-id": 3, "names": ["nested"], "fields": [
+                                    {"field-id": 5, "names": ["x"]}]},
+                                  {"field-id": 4, "names": ["m"], "fields": [
+                                    {"field-id": 7, "names": ["key"]}]}
+                                ]""")
                         .commit();
 
-                assertQuery("SELECT a, b FROM " + icebergTableName, "VALUES (1, CAST(NULL AS integer))");
+                // The file fields b, nested.y, and m.value have no ID because the mapping does not list them, so they read as missing.
+                // Parquet reads a struct with no fields in the file as NULL, like testMapValueSchemaChange.
+                // TODO https://github.com/trinodb/trino/issues/15822 Read a non-null struct with no fields in the file as ROW(NULL) instead of NULL, as ORC and Avro do
+                String expectedMap = fileFormat == PARQUET ? "MAP(ARRAY['k1', 'k2'], ARRAY[NULL, NULL])" : "MAP(ARRAY['k1', 'k2'], ARRAY[ROW(NULL), ROW(NULL)])";
+                assertThat(query("SELECT a, b, nested, m FROM " + icebergTableName))
+                        .matches("SELECT 1, CAST(NULL AS integer), CAST(ROW(10, NULL) AS ROW(x integer, y integer)), CAST(" + expectedMap + " AS MAP(varchar, ROW(z integer)))");
             }
             finally {
                 assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
                 assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
             }
+        }
+    }
+
+    @Test
+    public void testMigratedV3DataWithPartialNameMapping()
+            throws Exception
+    {
+        for (FileFormat fileFormat : List.of(PARQUET, ORC, AVRO)) {
+            String formatName = fileFormat.name();
+            String hiveTableName = "test_hive_v3_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            String icebergTableName = "test_iceberg_v3_partial_mapping_" + formatName.toLowerCase(ENGLISH) + "_" + randomNameSuffix();
+            try {
+                assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, m MAP(varchar, ROW(z integer)), l ARRAY(ROW(z integer))) WITH (format = '" + formatName + "')");
+                assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, MAP(ARRAY['k1', 'k2'], ARRAY[ROW(30), ROW(40)]), ARRAY[ROW(50), ROW(60)])", 1);
+
+                TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+                assertUpdate("CREATE TABLE " + icebergTableName + " (a integer, m MAP(varchar, ROW(z integer)), l ARRAY(ROW(z integer))) WITH (format = '" + formatName + "', format_version = 3)");
+                Table icebergTable = loadTable(icebergTableName);
+                icebergTable.newAppend()
+                        .appendFile(DataFiles.builder(icebergTable.spec())
+                                .withPath(dataFile.path())
+                                .withFileSizeInBytes(dataFile.fileSize())
+                                .withRecordCount(1)
+                                .withFormat(fileFormat)
+                                .build())
+                        .commit();
+                icebergTable.updateSchema()
+                        .addColumn("m.value", "w", Types.IntegerType.get(), Expressions.lit(5))
+                        .addColumn("l.element", "w", Types.IntegerType.get(), Expressions.lit(7))
+                        .commit();
+                int aId = icebergTable.schema().findField("a").fieldId();
+                int mId = icebergTable.schema().findField("m").fieldId();
+                int mKeyId = icebergTable.schema().findField("m.key").fieldId();
+                int lId = icebergTable.schema().findField("l").fieldId();
+                icebergTable.updateProperties()
+                        .set(DEFAULT_NAME_MAPPING,
+                                """
+                                [
+                                  {"field-id": %d, "names": ["a"]},
+                                  {"field-id": %d, "names": ["m"], "fields": [
+                                    {"field-id": %d, "names": ["key"]}]},
+                                  {"field-id": %d, "names": ["l"]}
+                                ]""".formatted(aId, mId, mKeyId, lId))
+                        .commit();
+
+                // m.value and l.element have no field ID in the name mapping, so IcebergInitialDefaultPlan stops before
+                // descending into them: Parquet reads map values as NULL (preserving cardinality) and the unmapped list
+                // as NULL; ORC reads ROW(NULL, NULL) for both. Avro resolves defaults in Iceberg's own reader and returns
+                // ROW(NULL, 5) / ROW(NULL, 7).
+                String expectedMap = switch (fileFormat) {
+                    case PARQUET -> "MAP(ARRAY['k1', 'k2'], ARRAY[NULL, NULL])";
+                    case ORC -> "MAP(ARRAY['k1', 'k2'], ARRAY[ROW(NULL, NULL), ROW(NULL, NULL)])";
+                    case AVRO -> "MAP(ARRAY['k1', 'k2'], ARRAY[ROW(NULL, 5), ROW(NULL, 5)])";
+                    default -> throw new IllegalStateException("Unexpected format: " + fileFormat);
+                };
+                String expectedList = switch (fileFormat) {
+                    case PARQUET -> "NULL";
+                    case ORC -> "ARRAY[ROW(NULL, NULL), ROW(NULL, NULL)]";
+                    case AVRO -> "ARRAY[ROW(NULL, 7), ROW(NULL, 7)]";
+                    default -> throw new IllegalStateException("Unexpected format: " + fileFormat);
+                };
+                String expectedListCardinality = fileFormat == PARQUET ? "CAST(NULL AS bigint)" : "BIGINT '2'";
+                assertThat(query("SELECT a, m, cardinality(m), l, cardinality(l) FROM " + icebergTableName))
+                        .matches("SELECT 1, CAST(" + expectedMap + " AS MAP(varchar, ROW(z integer, w integer))), BIGINT '2', CAST(" + expectedList + " AS ARRAY(ROW(z integer, w integer))), " + expectedListCardinality);
+            }
+            finally {
+                assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+                assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
+            }
+        }
+    }
+
+    @Test
+    public void testMigratedParquetMapKeyWithPartialNameMappingAndDefault()
+    {
+        String hiveTableName = "test_hive_parquet_map_key_mapping_" + randomNameSuffix();
+        String icebergTableName = "test_iceberg_parquet_map_key_mapping_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (s ROW(id integer, m MAP(ROW(k integer), ROW(z integer)))) WITH (format = 'PARQUET')");
+            assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " SELECT ROW(1, MAP(ARRAY[ROW(1), ROW(2)], ARRAY[ROW(10), ROW(20)]))", 1);
+
+            TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+            assertUpdate("CREATE TABLE " + icebergTableName + " (s ROW(id integer, m MAP(ROW(k integer), ROW(z integer)))) WITH (format = 'PARQUET', format_version = 3)");
+            Table icebergTable = loadTable(icebergTableName);
+            icebergTable.newAppend()
+                    .appendFile(DataFiles.builder(icebergTable.spec())
+                            .withPath(dataFile.path())
+                            .withFileSizeInBytes(dataFile.fileSize())
+                            .withRecordCount(1)
+                            .withFormat(PARQUET)
+                            .build())
+                    .commit();
+            icebergTable.updateSchema()
+                    .addColumn("s.m.value", "y", Types.IntegerType.get(), Expressions.lit(5))
+                    .commit();
+            int sId = icebergTable.schema().findField("s").fieldId();
+            int idFieldId = icebergTable.schema().findField("s.id").fieldId();
+            int mId = icebergTable.schema().findField("s.m").fieldId();
+            int mKeyId = icebergTable.schema().findField("s.m.key").fieldId();
+            int mValueId = icebergTable.schema().findField("s.m.value").fieldId();
+            int mValueZId = icebergTable.schema().findField("s.m.value.z").fieldId();
+            icebergTable.updateProperties()
+                    .set(DEFAULT_NAME_MAPPING,
+                            """
+                            [
+                              {"field-id": %d, "names": ["s"], "fields": [
+                                {"field-id": %d, "names": ["id"]},
+                                {"field-id": %d, "names": ["m"], "fields": [
+                                  {"field-id": %d, "names": ["key"]},
+                                  {"field-id": %d, "names": ["value"], "fields": [
+                                    {"field-id": %d, "names": ["z"]}]}]}]}
+                            ]""".formatted(sId, idFieldId, mId, mKeyId, mValueId, mValueZId))
+                    .commit();
+
+            // key.k has no field ID in the name mapping, so Parquet drops the map and both queries must return NULL instead of failing.
+            assertThat(query("SELECT s.m FROM " + icebergTableName))
+                    .matches("SELECT CAST(NULL AS MAP(ROW(k integer), ROW(z integer, y integer)))");
+            assertThat(query("SELECT s.id, s.m FROM " + icebergTableName))
+                    .matches("SELECT 1, CAST(NULL AS MAP(ROW(k integer), ROW(z integer, y integer)))");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+            assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
+        }
+    }
+
+    @Test
+    public void testMigratedOrcMapKeyWithPartialNameMapping()
+    {
+        String hiveTableName = "test_hive_map_key_mapping_" + randomNameSuffix();
+        String icebergTableName = "test_iceberg_map_key_mapping_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (s ROW(id integer, m MAP(ROW(k integer), varchar))) WITH (format = 'ORC')");
+            assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " SELECT ROW(1, MAP(ARRAY[ROW(1), ROW(2)], ARRAY['x', 'y']))", 1);
+
+            TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+            assertUpdate("CREATE TABLE " + icebergTableName + " (s ROW(id integer, m MAP(ROW(k integer), varchar))) WITH (format = 'ORC')");
+            Table icebergTable = loadTable(icebergTableName);
+            icebergTable.newAppend()
+                    .appendFile(DataFiles.builder(icebergTable.spec())
+                            .withPath(dataFile.path())
+                            .withFileSizeInBytes(dataFile.fileSize())
+                            .withRecordCount(1)
+                            .withFormat(ORC)
+                            .build())
+                    .commit();
+            icebergTable.updateProperties()
+                    .set(DEFAULT_NAME_MAPPING,
+                            """
+                            [
+                              {"field-id": 1, "names": ["s"], "fields": [
+                                {"field-id": 2, "names": ["id"]},
+                                {"field-id": 3, "names": ["m"], "fields": [
+                                  {"field-id": 4, "names": ["key"]},
+                                  {"field-id": 5, "names": ["value"]}]}]}
+                            ]""")
+                    .commit();
+
+            // The map key field s.m.key.k has no ID because the mapping does not list it, and a map key cannot be read as missing
+            assertQuery("SELECT s.id FROM " + icebergTableName, "VALUES 1");
+            assertQueryFails("SELECT s.m FROM " + icebergTableName, "Map key of column s in file .* has fields without an Iceberg field ID.*");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+            assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
+        }
+    }
+
+    @Test
+    public void testPositionDeleteOnMigratedAvroFileWithPosColumn()
+            throws Exception
+    {
+        // The file has a column named _pos, the name Iceberg gives the row position, and the reader matches the fields of a file without field IDs by name
+        String hiveTableName = "test_hive_avro_pos_column_" + randomNameSuffix();
+        String icebergTableName = "test_iceberg_avro_pos_column_" + randomNameSuffix();
+        try {
+            assertUpdate("CREATE TABLE hive.tpch." + hiveTableName + " (a integer, _pos bigint) WITH (format = 'AVRO')");
+            assertUpdate("INSERT INTO hive.tpch." + hiveTableName + " VALUES (1, 100), (2, 101), (3, 102)", 3);
+            TableDataFile dataFile = getOnlyTableDataFile(hiveTableName);
+
+            assertUpdate("CREATE TABLE " + icebergTableName + " (a integer) WITH (format = 'AVRO')");
+            Table icebergTable = loadTable(icebergTableName);
+            assertThat(icebergTable.properties()).doesNotContainKey(DEFAULT_NAME_MAPPING);
+            icebergTable.newAppend()
+                    .appendFile(DataFiles.builder(icebergTable.spec())
+                            .withPath(dataFile.path())
+                            .withFileSizeInBytes(dataFile.fileSize())
+                            .withRecordCount(3)
+                            .withFormat(AVRO)
+                            .build())
+                    .commit();
+
+            writePositionDeletes(icebergTable, PARQUET, dataFile.path(), 1L);
+
+            // Without field IDs or a name mapping the data columns read as NULL, so only the row count shows which rows remain
+            assertQuery("SELECT count(*) FROM " + icebergTableName, "VALUES 2");
+        }
+        finally {
+            assertUpdate("DROP TABLE IF EXISTS hive.tpch." + hiveTableName);
+            assertUpdate("DROP TABLE IF EXISTS " + icebergTableName);
         }
     }
 
@@ -553,6 +758,23 @@ public class TestIcebergV2
             assertUpdate(singleWriterSession, "ALTER TABLE " + tableName + " EXECUTE OPTIMIZE");
             assertThat(getActiveFiles(tableName)).hasSize(1);
             assertQuery("SELECT id, upper_col FROM " + tableName, "VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma')");
+        }
+    }
+
+    @Test
+    public void testColumnNamesDifferingOnlyInCaseInPreviousSchema()
+    {
+        try (TestTable table = newTrinoTable("test_case_colliding_previous_schema_", "(id integer, col integer)")) {
+            String tableName = table.getName();
+            loadTable(tableName).updateSchema()
+                    .addColumn("COL", Types.IntegerType.get())
+                    .commit();
+            loadTable(tableName).updateSchema()
+                    .deleteColumn("COL")
+                    .commit();
+
+            assertUpdate("INSERT INTO " + tableName + " VALUES (1, 2)", 1);
+            assertQuery("SELECT * FROM " + tableName, "VALUES (1, 2)");
         }
     }
 
@@ -602,6 +824,7 @@ public class TestIcebergV2
             assertThat(icebergTable.currentSnapshot().summary()).containsEntry("total-equality-deletes", "0");
             List<String> initialActiveFiles = getActiveFiles(tableName);
             writeEqualityDeleteToNationTable(icebergTable, Optional.of(icebergTable.spec()), Optional.of(new PartitionData(new Long[] {1L})));
+            assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
             assertUpdate("ALTER TABLE " + tableName + " EXECUTE OPTIMIZE WHERE regionkey != 1");
             assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
             // nationkey is before the equality delete column in the table schema, comment is after
@@ -939,6 +1162,53 @@ public class TestIcebergV2
     }
 
     @Test
+    public void testEqualityDeleteWithSiblingNestedFields()
+            throws Exception
+    {
+        for (FileFormat deleteFileFormat : ImmutableList.of(PARQUET, ORC, AVRO)) {
+            try (TestTable table = newTrinoTable("test_equality_delete_sibling_nested_fields_", "(id BIGINT, root ROW(nested_a BIGINT, nested_b BIGINT, nested_other BIGINT))")) {
+                String tableName = table.getName();
+                assertUpdate(
+                        "INSERT INTO " + tableName + " VALUES " +
+                                "(1, ROW(10, 100, 1000)), " +
+                                "(2, ROW(10, 200, 2000)), " +
+                                "(3, ROW(20, 100, 3000)), " +
+                                "(4, ROW(20, 200, 4000))",
+                        4);
+                Table icebergTable = loadTable(tableName);
+
+                List<String> deleteFileColumns = ImmutableList.of("root.nested_a", "root.nested_b");
+                Schema deleteRowSchema = icebergTable.schema().select(deleteFileColumns);
+                List<Integer> equalityFieldIds = deleteFileColumns.stream()
+                        .map(name -> deleteRowSchema.findField(name).fieldId())
+                        .collect(toImmutableList());
+                Record nestedStruct = GenericRecord.create((Types.StructType) deleteRowSchema.findField("root").type());
+                nestedStruct.setField("nested_a", 10L);
+                nestedStruct.setField("nested_b", 100L);
+                writeEqualityDeleteForTableWithSchema(
+                        icebergTable,
+                        fileSystemFactory,
+                        deleteFileFormat,
+                        Optional.empty(),
+                        Optional.empty(),
+                        deleteRowSchema,
+                        equalityFieldIds,
+                        ImmutableMap.of("root", nestedStruct));
+
+                // Rows that match only one of the two fields stay
+                assertThat(query("SELECT id FROM " + tableName))
+                        .matches("VALUES BIGINT '2', BIGINT '3', BIGINT '4'");
+                assertThat(query("SELECT root.nested_other FROM " + tableName))
+                        .matches("VALUES BIGINT '2000', BIGINT '3000', BIGINT '4000'");
+                assertThat(query("SELECT root.nested_b, id FROM " + tableName))
+                        .matches("VALUES (BIGINT '200', BIGINT '2'), (BIGINT '100', BIGINT '3'), (BIGINT '200', BIGINT '4')");
+                assertThat(query("SELECT root.nested_other, root.nested_a FROM " + tableName + " WHERE root.nested_b = 100"))
+                        .matches("VALUES (BIGINT '3000', BIGINT '20')");
+            }
+        }
+    }
+
+    @Test
     public void testEqualityDeletesWithDistinctNestedKeys()
             throws Exception
     {
@@ -1116,34 +1386,6 @@ public class TestIcebergV2
             assertThat(loadTable(tableName).currentSnapshot().summary()).containsEntry("total-equality-deletes", "0");
             List<String> updatedFiles = getActiveFiles(tableName);
             assertThat(updatedFiles).doesNotContain(initialActiveFiles.toArray(new String[0]));
-        }
-    }
-
-    @Test
-    public void testOptimizingPartitionsOfV2TableWithGlobalEqualityDeleteFile()
-            throws Exception
-    {
-        try (TestTable table = newTrinoTable("test_optimize_partitioned_table_with_global_equality_delete_file_", "(LIKE nation) WITH (partitioning = ARRAY['regionkey'])")) {
-            String tableName = table.getName();
-            // Create multiple files per partition
-            for (int nationKey = 0; nationKey < 25; nationKey++) {
-                assertUpdate("INSERT INTO " + tableName + " SELECT * FROM tpch.tiny.nation WHERE nationkey = " + nationKey, 1);
-            }
-            Table icebergTable = loadTable(tableName);
-            assertThat(icebergTable.currentSnapshot().summary()).containsEntry("total-equality-deletes", "0");
-            writeEqualityDeleteToNationTable(icebergTable, Optional.of(icebergTable.spec()), Optional.of(new PartitionData(new Long[] {1L})));
-            List<String> initialActiveFiles = getActiveFiles(tableName);
-            assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
-            assertUpdate("ALTER TABLE " + tableName + " EXECUTE OPTIMIZE WHERE regionkey != 1");
-            assertQuery("SELECT * FROM " + tableName, "SELECT * FROM nation WHERE regionkey != 1");
-            // nationkey is before the equality delete column in the table schema, comment is after
-            assertQuery("SELECT nationkey, comment FROM " + tableName, "SELECT nationkey, comment FROM nation WHERE regionkey != 1");
-            assertThat(loadTable(tableName).currentSnapshot().summary()).containsEntry("total-equality-deletes", "1");
-            List<String> updatedFiles = getActiveFiles(tableName);
-            assertThat(updatedFiles)
-                    .doesNotContain(initialActiveFiles.stream()
-                            .filter(path -> !path.contains("regionkey=1"))
-                            .toArray(String[]::new));
         }
     }
 
@@ -1491,6 +1733,48 @@ public class TestIcebergV2
         assertThat(initialSnapshotId).isEqualTo(parentSnapshotId);
         assertThat(query("SELECT * FROM " + tableName)).returnsEmptyResult();
         assertThat(this.loadTable(tableName).newScan().planFiles()).hasSize(1);
+    }
+
+    @Test
+    public void testDeleteFromAvroFileWithMultipleSplits()
+            throws Exception
+    {
+        // A column renamed to _pos, the name Iceberg gives the row position, has that name in the table but not in the file
+        try (TestTable table = newTrinoTable("test_delete_avro_multiple_splits_", "WITH (format = 'AVRO') AS SELECT *, custkey AS custkey_copy FROM tpch.tiny.orders WITH NO DATA")) {
+            String tableName = table.getName();
+            Session singleWriterSession = Session.builder(getSession())
+                    .setSystemProperty("task_min_writer_count", "1")
+                    .build();
+            assertUpdate(singleWriterSession, "INSERT INTO " + tableName + " SELECT *, custkey FROM tpch.tiny.orders", "SELECT count(*) FROM orders");
+            assertUpdate("ALTER TABLE " + tableName + " RENAME COLUMN custkey_copy TO _pos");
+
+            MaterializedRow dataFile = getOnlyElement(computeActual("SELECT file_path, file_size_in_bytes FROM \"" + tableName + "$files\"").getMaterializedRows());
+            String dataFilePath = (String) dataFile.getField(0);
+            Session smallSplitSession = Session.builder(getSession())
+                    .setCatalogSessionProperty(ICEBERG_CATALOG, "max_split_size", "100kB")
+                    .build();
+            // At least five splits read the file
+            assertThat((long) dataFile.getField(1)).isGreaterThan(4 * 100 * 1024);
+
+            // Another engine deletes rows by their position in the file, which Iceberg's own reader gives
+            Table icebergTable = loadTable(tableName);
+            List<Long> orderKeysByPosition;
+            try (CloseableIterable<Record> records = IcebergGenerics.read(icebergTable).select("orderkey").build()) {
+                orderKeysByPosition = Streams.stream(records)
+                        .map(record -> (Long) record.getField("orderkey"))
+                        .collect(toImmutableList());
+            }
+            int middlePosition = orderKeysByPosition.size() / 2;
+            int lastPosition = orderKeysByPosition.size() - 1;
+
+            writePositionDeletes(icebergTable, PARQUET, dataFilePath, middlePosition, lastPosition);
+
+            String remainingOrders = "orderkey NOT IN (%s, %s)".formatted(orderKeysByPosition.get(middlePosition), orderKeysByPosition.get(lastPosition));
+            assertQuery(smallSplitSession, "SELECT * FROM " + tableName, "SELECT *, custkey FROM orders WHERE " + remainingOrders);
+
+            assertUpdate(smallSplitSession, "DELETE FROM " + tableName + " WHERE custkey <= 100", "SELECT count(*) FROM orders WHERE custkey <= 100 AND " + remainingOrders);
+            assertQuery(smallSplitSession, "SELECT * FROM " + tableName, "SELECT *, custkey FROM orders WHERE custkey > 100 AND " + remainingOrders);
+        }
     }
 
     @Test
@@ -2219,16 +2503,18 @@ public class TestIcebergV2
     @Test
     void testMapValueSchemaChange()
     {
-        testMapValueSchemaChange("PARQUET", "map(array[1], array[NULL])");
-        testMapValueSchemaChange("ORC", "map(array[1], array[row(NULL)])");
-        testMapValueSchemaChange("AVRO", "map(array[1], array[row(NULL)])");
+        testMapValueSchemaChange("PARQUET", "map(array[1, 2], array[NULL, NULL])");
+        testMapValueSchemaChange("ORC", "map(array[1, 2], array[row(NULL), row(NULL)])");
+        testMapValueSchemaChange("AVRO", "map(array[1, 2], array[row(NULL), row(NULL)])");
     }
 
     private void testMapValueSchemaChange(String format, String expectedValue)
     {
         try (TestTable table = newTrinoTable(
                 "test_map_value_schema_change",
-                "WITH (format = '" + format + "') AS SELECT CAST(map(array[1], array[row(2)]) AS map(integer, row(field integer))) col")) {
+                "WITH (format = '" + format + "') AS SELECT CAST(map(array[1, 2], array[row(2), row(3)]) AS map(integer, row(field integer))) col")) {
+            // An empty map in its own data file is read as a batch with no map entries
+            assertUpdate("INSERT INTO " + table.getName() + " VALUES map()", 1);
             Table icebergTable = loadTable(table.getName());
             icebergTable.updateSchema()
                     .addColumn("col.value", "new_field", Types.IntegerType.get())
@@ -2236,7 +2522,7 @@ public class TestIcebergV2
                     .commit();
             assertThat(query("SELECT * FROM " + table.getName()))
                     .as("Format: %s", format)
-                    .matches("SELECT CAST(" + expectedValue + " AS map(integer, row(new_field integer)))");
+                    .matches("VALUES CAST(" + expectedValue + " AS map(integer, row(new_field integer))), map()");
         }
     }
 
@@ -2412,6 +2698,284 @@ public class TestIcebergV2
         catalog.dropTable(SESSION, schemaTableName);
     }
 
+    @Test // regression test for https://github.com/trinodb/trino/issues/32496
+    void testFixedType()
+    {
+        testFixedType("PARQUET", 8);
+        testFixedType("ORC", 8);
+        // Avro data files have no null counts, so all rows are counted
+        testFixedType("AVRO", 12);
+    }
+
+    private void testFixedType(String fileFormat, double expectedDataSize)
+    {
+        String table = "test_fixed_type" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        new Schema(
+                                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                                Types.NestedField.optional(2, "fixed_value", Types.FixedType.ofLength(4))),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of(TableProperties.DEFAULT_FILE_FORMAT, fileFormat))
+                .commitTransaction();
+
+        assertUpdate("INSERT INTO " + table + " VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)", 3);
+
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'00000002'"))
+                .matches("VALUES 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'00000003'"))
+                .returnsEmptyResult();
+        assertThat(query("SELECT a.id FROM " + table + " a JOIN " + table + " b ON a.fixed_value = b.fixed_value"))
+                .matches("VALUES 1, 2");
+        assertFixedTypeFilterWithOtherLength(table);
+
+        // the data size is the total size of the values that are not null
+        assertThat(computeActual("SHOW STATS FOR " + table).getMaterializedRows())
+                .filteredOn(row -> "fixed_value".equals(row.getField(0)))
+                .extracting(row -> row.getField(1))
+                .containsExactly(expectedDataSize);
+
+        // a column added after the last write is only in the current schema, not in the schema of the snapshot
+        loadTable(table).updateSchema()
+                .addColumn("added", Types.FixedType.ofLength(2))
+                .commit();
+        assertThat(query("EXPLAIN SELECT id FROM " + table + " WHERE added > X'01'")).succeeds();
+        assertThat(query("SELECT id FROM " + table + " WHERE added > X'01'"))
+                .returnsEmptyResult();
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    @Test
+    void testFixedTypeIdentityPartitioning()
+    {
+        String table = "test_fixed_type_identity_partitioning" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "fixed_value", Types.FixedType.ofLength(4)));
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        schema,
+                        PartitionSpec.builderFor(schema).identity("fixed_value").build(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of())
+                .commitTransaction();
+
+        assertUpdate("INSERT INTO " + table + " VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)", 3);
+
+        assertThat(query("SELECT * FROM " + table))
+                .matches("VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'00000002'"))
+                .matches("VALUES 2");
+        assertFixedTypeFilterWithOtherLength(table);
+        assertThat(query("SELECT id, \"$partition\".fixed_value FROM " + table))
+                .matches("VALUES (1, X'00000001'), (2, X'00000002'), (3, NULL)");
+        assertThat(query("SELECT partition.fixed_value FROM \"" + table + "$partitions\""))
+                .matches("VALUES X'00000001', X'00000002', NULL");
+        assertThat(query("SELECT partition.fixed_value FROM \"" + table + "$files\""))
+                .matches("VALUES X'00000001', X'00000002', NULL");
+        assertThat(query("SELECT data_file.partition.fixed_value FROM \"" + table + "$entries\""))
+                .matches("VALUES X'00000001', X'00000002', NULL");
+        assertThat(query("SELECT lower_bounds.\"2\", upper_bounds.\"2\" FROM \"" + table + "$files\""))
+                .matches("VALUES (X'00000001', X'00000001'), (X'00000002', X'00000002'), (NULL, NULL)");
+        assertThat(query("SHOW STATS FOR (SELECT * FROM " + table + " WHERE fixed_value > X'0000')"))
+                .skippingTypesCheck()
+                .matches(
+                        """
+                        VALUES
+                        ('id', NULL, 2e0, 0e0, NULL, '1', '2'),
+                        ('fixed_value', 8e0, 2e0, 0e0, NULL, NULL, NULL),
+                        (NULL, NULL, NULL, NULL, 2e0, NULL, NULL)
+                        """);
+        Session metadataQueries = Session.builder(getSession())
+                .setSystemProperty("optimize_metadata_queries", "true")
+                .build();
+        assertThat(query(metadataQueries, "SELECT DISTINCT fixed_value FROM " + table + " WHERE fixed_value > X'0000'"))
+                .matches("VALUES X'00000001', X'00000002'");
+        // the build side has more than 200 values, so the dynamic filter is a span with a high bound shorter than the column
+        Session dynamicFilterSpans = Session.builder(getSession())
+                .setSystemProperty("join_reordering_strategy", "NONE")
+                .setSystemProperty("join_distribution_type", "BROADCAST")
+                .setCatalogSessionProperty(getSession().getCatalog().orElseThrow(), "dynamic_filtering_wait_timeout", "10s")
+                .build();
+        assertThat(query(dynamicFilterSpans, "SELECT a.id FROM " + table + " a JOIN (SELECT to_big_endian_32(CAST(x AS integer)) v FROM UNNEST(sequence(1, 300)) t(x) UNION ALL SELECT X'01') b ON a.fixed_value = b.v"))
+                .matches("VALUES 1, 2");
+
+        assertUpdate("DELETE FROM " + table + " WHERE fixed_value > X'0000000100'", 1);
+        assertThat(query("SELECT id FROM " + table))
+                .matches("VALUES 1, 3");
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    @Test
+    void testFixedTypeConcurrentUpdate()
+    {
+        String table = "test_fixed_type_concurrent_update" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+        Schema schema = new Schema(
+                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "fixed_value", Types.FixedType.ofLength(4)));
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        schema,
+                        PartitionSpec.builderFor(schema).identity("id").build(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of())
+                .commitTransaction();
+        assertUpdate("INSERT INTO " + table + " VALUES (1, X'00000001'), (2, X'00000002'), (3, X'00000003')", 3);
+
+        int threads = 3;
+        CyclicBarrier barrier = new CyclicBarrier(threads);
+        ExecutorService executor = newFixedThreadPool(threads);
+        try {
+            // Iceberg binds the conflict detection filter when another commit lands first
+            List<Future<MaterializedResult>> updates = IntStream.rangeClosed(1, threads)
+                    .mapToObj(id -> executor.submit(() -> {
+                        barrier.await(10, SECONDS);
+                        return getQueryRunner().execute("UPDATE " + table + " SET fixed_value = X'000000FF' WHERE id = " + id + " AND fixed_value > X'0000'");
+                    }))
+                    .collect(toImmutableList());
+            updates.forEach(MoreFutures::getFutureValue);
+            assertThat(query("SELECT id, fixed_value FROM " + table))
+                    .matches("VALUES (1, X'000000FF'), (2, X'000000FF'), (3, X'000000FF')");
+        }
+        finally {
+            executor.shutdownNow();
+            catalog.dropTable(SESSION, schemaTableName);
+        }
+    }
+
+    @Test
+    void testFixedTypeNestedField()
+    {
+        String table = "test_fixed_type_nested_field" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        new Schema(
+                                Types.NestedField.optional(1, "id", Types.IntegerType.get()),
+                                Types.NestedField.optional(2, "row_value", Types.StructType.of(
+                                        Types.NestedField.optional(3, "fixed_value", Types.FixedType.ofLength(4))))),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of())
+                .commitTransaction();
+
+        assertUpdate("INSERT INTO " + table + " VALUES (1, ROW(X'00000001')), (2, ROW(X'00000002'))", 2);
+        assertThat(query("SELECT id FROM " + table + " WHERE row_value.fixed_value IN (X'01', X'00000002')"))
+                .matches("VALUES 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE row_value.fixed_value > X'00'"))
+                .matches("VALUES 1, 2");
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
+    private void assertFixedTypeFilterWithOtherLength(String table)
+    {
+        // Trino reads a fixed column as varbinary, so a filter can have a value with a different length than the column
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value = X'01'"))
+                .returnsEmptyResult();
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value <> X'01'"))
+                .matches("VALUES 1, 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value IN (X'01', X'00000002')"))
+                .matches("VALUES 2");
+        // a shorter value is before each value that starts with it
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value > X'0000'"))
+                .matches("VALUES 1, 2");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value <= X'000000'"))
+                .returnsEmptyResult();
+        // a longer value is after the value that it starts with
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value < X'0000000100'"))
+                .matches("VALUES 1");
+        assertThat(query("SELECT id FROM " + table + " WHERE fixed_value >= X'0000000100'"))
+                .matches("VALUES 2");
+    }
+
+    @Test
+    void testFixedTypeWriteOtherLength()
+    {
+        testFixedTypeWriteOtherLength("PARQUET");
+        testFixedTypeWriteOtherLength("ORC");
+        testFixedTypeWriteOtherLength("AVRO");
+    }
+
+    private void testFixedTypeWriteOtherLength(String fileFormat)
+    {
+        String table = "test_fixed_type_write_other_length" + randomNameSuffix();
+        SchemaTableName schemaTableName = new SchemaTableName("tpch", table);
+
+        // Trino cannot create a fixed column
+        catalog.newCreateTableTransaction(
+                        SESSION,
+                        schemaTableName,
+                        new Schema(
+                                Types.NestedField.optional(1, "fixed_value", Types.FixedType.ofLength(4)),
+                                Types.NestedField.optional(2, "row_value", Types.StructType.of(
+                                        Types.NestedField.optional(3, "fixed_value", Types.FixedType.ofLength(4)))),
+                                Types.NestedField.optional(4, "array_value", Types.ListType.ofOptional(5, Types.FixedType.ofLength(4))),
+                                Types.NestedField.optional(6, "map_value", Types.MapType.ofOptional(7, 8, Types.FixedType.ofLength(4), Types.FixedType.ofLength(4)))),
+                        PartitionSpec.unpartitioned(),
+                        SortOrder.unsorted(),
+                        Optional.ofNullable(catalog.defaultTableLocation(SESSION, schemaTableName)),
+                        ImmutableMap.of(TableProperties.DEFAULT_FILE_FORMAT, fileFormat))
+                .commitTransaction();
+
+        String validRow = "X'00000001', CAST(ROW(X'00000001') AS ROW(fixed_value VARBINARY)), ARRAY[X'00000001', NULL], MAP(ARRAY[X'00000001'], ARRAY[X'00000001'])";
+        assertUpdate("INSERT INTO " + table + " VALUES (" + validRow + "), (NULL, NULL, NULL, NULL)", 2);
+
+        assertThat(query("INSERT INTO " + table + " (fixed_value) VALUES X'01'"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: fixed_value");
+        assertThat(query("INSERT INTO " + table + " (fixed_value) VALUES X'0000000001'"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 5 not allowed for fixed[4] column: fixed_value");
+        assertThat(query("UPDATE " + table + " SET fixed_value = X'01' WHERE fixed_value IS NOT NULL"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: fixed_value");
+        assertThat(query("INSERT INTO " + table + " (row_value) SELECT CAST(ROW(X'01') AS ROW(fixed_value VARBINARY))"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: row_value.fixed_value");
+        assertThat(query("INSERT INTO " + table + " (array_value) VALUES ARRAY[X'00000001', X'01']"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: array_value.element");
+        assertThat(query("INSERT INTO " + table + " (map_value) VALUES MAP(ARRAY[X'01'], ARRAY[X'00000001'])"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: map_value.key");
+        assertThat(query("INSERT INTO " + table + " (map_value) VALUES MAP(ARRAY[X'00000001'], ARRAY[X'01'])"))
+                .failure()
+                .hasErrorCode(CONSTRAINT_VIOLATION)
+                .hasMessage("Value of length 1 not allowed for fixed[4] column: map_value.value");
+
+        assertThat(query("SELECT * FROM " + table))
+                .matches("VALUES (" + validRow + "), (NULL, NULL, NULL, NULL)");
+
+        catalog.dropTable(SESSION, schemaTableName);
+    }
+
     private void testHighlyNestedFieldPartitioningWithTimestampTransform(String partitioning, String partitionDirectoryRegex, Set<String> expectedPartitionDirectories)
     {
         String tableName = "test_highly_nested_field_partitioning_with_timestamp_transform_" + randomNameSuffix();
@@ -2495,6 +3059,20 @@ public class TestIcebergV2
             throws Exception
     {
         writeEqualityDeleteForTableWithSchema(icebergTable, fileSystemFactory, partitionSpec, partitionData, deleteRowSchema, equalityDeleteFieldIds, overwriteValues);
+    }
+
+    private void writePositionDeletes(Table icebergTable, FileFormat deleteFormat, String dataFilePath, long... positions)
+            throws IOException
+    {
+        FileIO fileIo = FILE_IO_FACTORY.create(fileSystemFactory.create(SESSION));
+        EncryptedOutputFile encryptedFile = encryptedOutput(fileIo.newOutputFile(deleteFormat.addExtension("local:///delete_file_" + UUID.randomUUID())), EncryptionKeyMetadata.EMPTY);
+        PositionDeleteWriter<Object> writer = positionDeleteWriteBuilder(deleteFormat, encryptedFile).spec(PartitionSpec.unpartitioned()).build();
+        try (Closeable ignored = writer) {
+            for (long position : positions) {
+                writer.write(PositionDelete.create().set(dataFilePath, position));
+            }
+        }
+        icebergTable.newRowDelta().addDeletes(writer.toDeleteFile()).commit();
     }
 
     private Table updateTableToV2(String tableName)

@@ -177,6 +177,107 @@ public class TestWindowFrameExclusion
                 "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) " +
                 "FROM (VALUES (CAST(null AS integer), 1), (2, 2), (3, 3)) t(a, b)"))
                 .matches("VALUES 2, 3, 2");
+
+        // EXCLUDE GROUP over full frame with IGNORE NULLS and RESPECT NULLS
+        assertThat(assertions.query(
+                """
+                SELECT k,
+                  first_value(v) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                  first_value(v) RESPECT NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP)
+                FROM (VALUES
+                  (1, CAST(null AS integer)),
+                  (1, CAST(null AS integer)),
+                  (2, 10),
+                  (2, 10),
+                  (3, 20)) t(k, v)"""))
+                .matches(
+                        """
+                        VALUES
+                          (1, 10, 10),
+                          (1, 10, 10),
+                          (2, 20, CAST(null AS integer)),
+                          (2, 20, CAST(null AS integer)),
+                          (3, 10, CAST(null AS integer))""");
+
+        // EXCLUDE GROUP and EXCLUDE TIES with nulls and distinct values among tied peers,
+        // so EXCLUDE TIES distinguishes each row's kept value from its excluded peers
+        assertThat(assertions.query(
+                """
+                SELECT k, v,
+                  first_value(v) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                  first_value(v) RESPECT NULLS OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                  first_value(v) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES),
+                  first_value(v) RESPECT NULLS OVER (ORDER BY k RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+                FROM (VALUES
+                  (1, CAST(null AS integer)),
+                  (1, 10),
+                  (1, 11),
+                  (2, CAST(null AS integer)),
+                  (2, CAST(null AS integer)),
+                  (3, 30)) t(k, v)"""))
+                .matches(
+                        """
+                        VALUES
+                          (1, CAST(null AS integer), 30, CAST(null AS integer), 30, CAST(null AS integer)),
+                          (1, 10, 30, CAST(null AS integer), 10, 10),
+                          (1, 11, 30, CAST(null AS integer), 11, 11),
+                          (2, CAST(null AS integer), 30, 30, 30, CAST(null AS integer)),
+                          (2, CAST(null AS integer), 30, 30, 30, CAST(null AS integer)),
+                          (3, 30, CAST(null AS integer), CAST(null AS integer), 30, 30)""");
+
+        // last_value with IGNORE NULLS and EXCLUDE CURRENT ROW, EXCLUDE GROUP, EXCLUDE TIES
+        assertThat(assertions.query("SELECT last_value(v) IGNORE NULLS OVER(ORDER BY k " +
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) " +
+                "FROM (VALUES (1, 10), (2, 20), (3, CAST(null AS integer))) t(k, v)"))
+                .matches("VALUES 20, 10, 20");
+
+        assertThat(assertions.query(
+                """
+                SELECT k, v,
+                    last_value(v) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                    last_value(v) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+                FROM (VALUES
+                    (1, 10),
+                    (2, CAST(null AS integer)),
+                    (2, 20),
+                    (3, CAST(null AS integer))
+                ) t(k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, 10, 20, 20),
+                            (2, CAST(null AS integer), 10, 10),
+                            (2, 20, 10, 20),
+                            (3, CAST(null AS integer), 20, 20)
+                        """);
+
+        // nth_value with IGNORE NULLS and EXCLUDE CURRENT ROW, EXCLUDE GROUP, EXCLUDE TIES
+        assertThat(assertions.query("SELECT nth_value(v, 2) IGNORE NULLS OVER(ORDER BY k " +
+                "ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW) " +
+                "FROM (VALUES (1, CAST(null AS integer)), (2, 10), (3, 20), (4, 30)) t(k, v)"))
+                .matches("VALUES 20, 30, 30, 20");
+
+        assertThat(assertions.query(
+                """
+                SELECT k, v,
+                    nth_value(v, 2) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE GROUP),
+                    nth_value(v, 2) IGNORE NULLS OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE TIES)
+                FROM (VALUES
+                    (1, 10),
+                    (2, CAST(null AS integer)),
+                    (2, 20),
+                    (3, 30)
+                ) t(k, v)
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, 10, 30, 20),
+                            (2, CAST(null AS integer), 30, 30),
+                            (2, 20, 30, 20),
+                            (3, 30, 20, 20)
+                        """);
     }
 
     @Test
@@ -199,7 +300,7 @@ public class TestWindowFrameExclusion
                 "FROM (VALUES 1, 2, 3) t(a)"))
                 .matches("VALUES BIGINT '0', BIGINT '0', BIGINT '0'");
 
-        // value functions take a separate hole-scan path; a fully excluded frame must yield null
+        // a fully excluded frame must yield null for value functions
         assertThat(assertions.query("SELECT first_value(a) OVER(ORDER BY a " +
                 "ROWS BETWEEN CURRENT ROW AND CURRENT ROW EXCLUDE CURRENT ROW) " +
                 "FROM (VALUES 1, 2, 3) t(a)"))
@@ -281,6 +382,37 @@ public class TestWindowFrameExclusion
                 .matches("VALUES " +
                         "ARRAY[2], ARRAY[1], " +
                         "ARRAY[6], ARRAY[6], ARRAY[5, 5]");
+
+        // task_concurrency=1 forces partitions A, B, and C through one driver, reusing the same FirstValueFunction.
+        // Partition A caches a post-exclusion suffix [2, 3] with a non-null at position 3, so B's second row
+        // (suffix [2, 2]) returns null instead of 200 if postExclusionCache is not reset; C catches a stale primaryCache.
+        assertThat(assertions.query(singleDriver,
+                """
+                SELECT p, k,
+                  first_value(v) IGNORE NULLS OVER (PARTITION BY p ORDER BY k
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING EXCLUDE CURRENT ROW)
+                FROM (VALUES
+                  ('A', 1, CAST(null AS integer)),
+                  ('A', 2, 10),
+                  ('A', 3, CAST(null AS integer)),
+                  ('A', 4, 20),
+                  ('B', 1, CAST(null AS integer)),
+                  ('B', 2, 100),
+                  ('B', 3, 200),
+                  ('C', 1, 300),
+                  ('C', 2, 400)) t(p, k, v)"""))
+                .matches(
+                        """
+                        VALUES
+                          ('A', 1, 10),
+                          ('A', 2, 20),
+                          ('A', 3, 10),
+                          ('A', 4, 10),
+                          ('B', 1, 100),
+                          ('B', 2, 200),
+                          ('B', 3, 100),
+                          ('C', 1, 400),
+                          ('C', 2, 300)""");
     }
 
     @Test

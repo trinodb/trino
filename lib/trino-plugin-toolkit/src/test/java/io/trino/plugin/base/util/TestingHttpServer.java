@@ -13,74 +13,63 @@
  */
 package io.trino.plugin.base.util;
 
-import com.google.common.io.ByteSource;
-import com.google.inject.Injector;
-import io.airlift.bootstrap.Bootstrap;
-import io.airlift.bootstrap.LifeCycleManager;
-import io.airlift.http.server.HttpServerInfo;
-import io.airlift.http.server.testing.TestingHttpServerModule;
-import io.airlift.node.testing.TestingNodeModule;
-import jakarta.servlet.Servlet;
-import jakarta.servlet.http.HttpServlet;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
+import com.sun.net.httpserver.HttpServer;
 
 import java.io.Closeable;
 import java.io.IOException;
+import java.io.OutputStream;
+import java.io.UncheckedIOException;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-import static java.util.Objects.requireNonNull;
+import static java.net.HttpURLConnection.HTTP_INTERNAL_ERROR;
+import static java.net.HttpURLConnection.HTTP_OK;
 
 public class TestingHttpServer
         implements Closeable
 {
-    private final LifeCycleManager lifeCycleManager;
+    private final HttpServer server;
     private final URI baseUri;
 
-    public TestingHttpServer(String name)
+    public TestingHttpServer()
     {
-        requireNonNull(name, "name is null");
-        Bootstrap app = new Bootstrap(
-                new TestingNodeModule(),
-                new TestingHttpServerModule(name),
-                binder -> {
-                    binder.bind(Servlet.class).toInstance(new TestingHttpServlet());
-                });
-
-        Injector injector = app
-                .doNotInitializeLogging()
-                .disableSystemProperties()
-                .quiet()
-                .initialize();
-
-        lifeCycleManager = injector.getInstance(LifeCycleManager.class);
-        HttpServerInfo httpServerInfo = injector.getInstance(HttpServerInfo.class);
-        baseUri = httpServerInfo.getHttpUri();
+        try {
+            server = HttpServer.create(new InetSocketAddress(InetAddress.ofLiteral("127.0.0.1"), 0), 0);
+        }
+        catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        server.createContext("/", exchange -> {
+            try (exchange) {
+                byte[] responseAsBytes;
+                try {
+                    responseAsBytes = Files.readAllBytes(Path.of(exchange.getRequestURI().getPath()));
+                }
+                catch (Exception _) {
+                    exchange.sendResponseHeaders(HTTP_INTERNAL_ERROR, -1);
+                    return;
+                }
+                exchange.sendResponseHeaders(HTTP_OK, responseAsBytes.length);
+                try (OutputStream output = exchange.getResponseBody()) {
+                    output.write(responseAsBytes);
+                }
+            }
+        });
+        server.start();
+        baseUri = URI.create("http://127.0.0.1:" + server.getAddress().getPort());
     }
 
     @Override
     public void close()
-            throws IOException
     {
-        lifeCycleManager.stop();
+        server.stop(0);
     }
 
     public URI resource(String path)
     {
         return baseUri.resolve(path);
-    }
-
-    private static class TestingHttpServlet
-            extends HttpServlet
-    {
-        @Override
-        protected void doGet(HttpServletRequest request, HttpServletResponse response)
-                throws IOException
-        {
-            byte[] responseAsBytes = Files.readAllBytes(Path.of(request.getPathInfo()));
-            ByteSource.wrap(responseAsBytes).copyTo(response.getOutputStream());
-        }
     }
 }

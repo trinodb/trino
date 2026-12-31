@@ -20,15 +20,18 @@ import io.airlift.units.DataSize;
 import io.trino.filesystem.ForwardingTrinoFileSystem;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.TrinoOutputFile;
 import io.trino.filesystem.TrinoOutputStream;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.writer.ParquetWriterOptions;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.deltalake.DefaultDeltaLakeFileSystemFactory;
 import io.trino.plugin.deltalake.DeltaLakeConfig;
 import io.trino.plugin.deltalake.DeltaLakeFileSystemFactory;
+import io.trino.plugin.deltalake.DeltaLakeSessionProperties;
 import io.trino.plugin.deltalake.NoOpTableCredentialsProvider;
 import io.trino.plugin.deltalake.transactionlog.AddFileEntry;
 import io.trino.plugin.deltalake.transactionlog.MetadataEntry;
@@ -38,7 +41,13 @@ import io.trino.plugin.deltalake.transactionlog.TransactionLogAccess;
 import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReader;
 import io.trino.plugin.deltalake.transactionlog.reader.FileSystemTransactionLogReaderFactory;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
+import io.trino.plugin.hive.parquet.ParquetWriterConfig;
+import io.trino.plugin.hive.parquet.TrinoParquetDataSource;
+import io.trino.spi.NodeVersion;
+import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SchemaTableName;
+import io.trino.testing.TestingConnectorSession;
+import org.apache.parquet.column.Encoding;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -58,11 +67,12 @@ import static io.airlift.json.JsonCodec.jsonCodec;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.plugin.deltalake.DeltaLakeConfig.DEFAULT_TRANSACTION_LOG_MAX_CACHED_SIZE;
+import static io.trino.plugin.deltalake.DeltaTestingConnectorSession.SESSION;
 import static io.trino.plugin.deltalake.transactionlog.TransactionLogParser.readLastCheckpoint;
-import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Objects.requireNonNull;
 import static java.util.stream.Collectors.joining;
+import static org.apache.parquet.column.Encoding.DELTA_LENGTH_BYTE_ARRAY;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
@@ -121,9 +131,13 @@ public class TestCheckpointWriterManager
                 .withMaxBufferSize(DataSize.of(4, KILOBYTE))
                 .build();
         TableSnapshot snapshot = loadSnapshot(tableLocation, fileSystemFactory, parquetReaderOptions);
-        CheckpointWriterManager checkpointWriterManager = checkpointWriterManager(fileSystemFactory, stats, smallRowGroups);
+        CheckpointWriterManager checkpointWriterManager = checkpointWriterManager(fileSystemFactory, stats, new ParquetWriterConfig());
+        ConnectorSession smallRowGroupsSession = TestingConnectorSession.builder()
+                .setPropertyMetadata(new DeltaLakeSessionProperties(new DeltaLakeConfig(), new ParquetReaderConfig(), new ParquetWriterConfig()).getSessionProperties())
+                .setPropertyValues(ImmutableMap.of("parquet_writer_row_group_size", "256kB"))
+                .build();
 
-        checkpointWriterManager.writeCheckpoint(SESSION, snapshot, Optional.empty());
+        checkpointWriterManager.writeCheckpoint(smallRowGroupsSession, snapshot, Optional.empty());
 
         assertThat(bytesReadBeforeFirstWrite[0]).isPresent();
         assertThat(bytesReadBeforeFirstWrite[0].orElseThrow()).isLessThan(previousCheckpointLength / 2.0);
@@ -140,7 +154,7 @@ public class TestCheckpointWriterManager
         Location transactionLogDirectory = Location.of(tableLocation).appendPath("_delta_log");
         DeltaLakeFileSystemFactory fileSystemFactory = writeTableRemovingCheckpointOnWrite(tableDirectory, TrinoOutputFile::create);
         TableSnapshot snapshot = loadSnapshot(tableLocation, fileSystemFactory, ParquetReaderOptions.builder().build());
-        CheckpointWriterManager checkpointWriterManager = checkpointWriterManager(fileSystemFactory, new FileFormatDataSourceStats(), ParquetWriterOptions.builder().build());
+        CheckpointWriterManager checkpointWriterManager = checkpointWriterManager(fileSystemFactory, new FileFormatDataSourceStats(), new ParquetWriterConfig());
 
         assertThatThrownBy(() -> checkpointWriterManager.writeCheckpoint(SESSION, snapshot, Optional.empty()))
                 .hasMessageContaining("mentions a non-existent checkpoint file");
@@ -163,13 +177,54 @@ public class TestCheckpointWriterManager
         LastCheckpoint otherWriterLastCheckpoint = new LastCheckpoint(1, 3, Optional.empty(), Optional.empty());
         fileSystem.newOutputFile(transactionLogDirectory.appendPath("_last_checkpoint"))
                 .createOrOverwrite(jsonCodec(LastCheckpoint.class).toJsonBytes(otherWriterLastCheckpoint));
-        CheckpointWriterManager checkpointWriterManager = checkpointWriterManager(fileSystemFactory, new FileFormatDataSourceStats(), ParquetWriterOptions.builder().build());
+        CheckpointWriterManager checkpointWriterManager = checkpointWriterManager(fileSystemFactory, new FileFormatDataSourceStats(), new ParquetWriterConfig());
 
         assertThatThrownBy(() -> checkpointWriterManager.writeCheckpoint(SESSION, snapshot, Optional.empty()))
                 .hasMessageContaining("mentions a non-existent checkpoint file");
 
         assertThat(tableDirectory.resolve("_delta_log/00000000000000000001.checkpoint.parquet")).hasBinaryContent(otherWriterCheckpoint);
         assertThat(readLastCheckpoint(fileSystem, tableLocation)).contains(otherWriterLastCheckpoint);
+    }
+
+    @Test
+    public void testDeltaLengthByteArrayEncodingConfig(@TempDir Path enabledTableDirectory, @TempDir Path disabledTableDirectory)
+            throws Exception
+    {
+        assertThat(writeCheckpointAndReadEncodings(enabledTableDirectory, new ParquetWriterConfig().setDeltaLengthByteArrayEncodingEnabled(true)))
+                .contains(DELTA_LENGTH_BYTE_ARRAY);
+        assertThat(writeCheckpointAndReadEncodings(disabledTableDirectory, new ParquetWriterConfig().setDeltaLengthByteArrayEncodingEnabled(false)))
+                .doesNotContain(DELTA_LENGTH_BYTE_ARRAY);
+    }
+
+    // Writes the checkpoint for version 1 and returns the encodings of its column chunks
+    private Set<Encoding> writeCheckpointAndReadEncodings(Path tableDirectory, ParquetWriterConfig parquetWriterConfig)
+            throws IOException
+    {
+        String tableLocation = tableDirectory.toUri().toString();
+        Location transactionLogDirectory = Location.of(tableLocation).appendPath("_delta_log");
+        // Distinct paths gain nothing from a dictionary, so the path column uses the fallback encoding
+        Set<AddFileEntry> previousCheckpointAdds = IntStream.range(0, 100)
+                .mapToObj(index -> addFileEntry(sha256().hashInt(index) + ".parquet"))
+                .collect(toImmutableSet());
+        new CheckpointWriter(TESTING_TYPE_MANAGER, checkpointSchemaManager, "test", ParquetWriterOptions.builder().build()).write(
+                new CheckpointEntries(METADATA_ENTRY, PROTOCOL_ENTRY, ImmutableSet.of(), previousCheckpointAdds, ImmutableSet.of()),
+                fileSystem.newOutputFile(transactionLogDirectory.appendPath("00000000000000000000.checkpoint.parquet")));
+        fileSystem.newOutputFile(transactionLogDirectory.appendPath("_last_checkpoint"))
+                .createOrOverwrite(jsonCodec(LastCheckpoint.class).toJsonBytes(new LastCheckpoint(0, previousCheckpointAdds.size() + 2, Optional.empty(), Optional.empty())));
+        Files.writeString(tableDirectory.resolve("_delta_log/00000000000000000001.json"), TAIL_ADD_JSON);
+
+        DeltaLakeFileSystemFactory fileSystemFactory = new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider());
+        FileFormatDataSourceStats stats = new FileFormatDataSourceStats();
+        CheckpointWriterManager checkpointWriterManager = checkpointWriterManager(fileSystemFactory, stats, parquetWriterConfig);
+        checkpointWriterManager.writeCheckpoint(SESSION, loadSnapshot(tableLocation, fileSystemFactory, ParquetReaderOptions.builder().build()), Optional.empty());
+
+        TrinoInputFile checkpointFile = fileSystem.newInputFile(transactionLogDirectory.appendPath("00000000000000000001.checkpoint.parquet"));
+        try (TrinoParquetDataSource dataSource = new TrinoParquetDataSource(checkpointFile, ParquetReaderOptions.defaultOptions(), stats)) {
+            return MetadataReader.readFooter(dataSource, Optional.empty()).getBlocks().stream()
+                    .flatMap(block -> block.columns().stream())
+                    .flatMap(column -> column.getEncodings().stream())
+                    .collect(toImmutableSet());
+        }
     }
 
     /**
@@ -209,7 +264,7 @@ public class TestCheckpointWriterManager
                 Optional.empty());
     }
 
-    private CheckpointWriterManager checkpointWriterManager(DeltaLakeFileSystemFactory fileSystemFactory, FileFormatDataSourceStats stats, ParquetWriterOptions parquetWriterOptions)
+    private CheckpointWriterManager checkpointWriterManager(DeltaLakeFileSystemFactory fileSystemFactory, FileFormatDataSourceStats stats, ParquetWriterConfig parquetWriterConfig)
     {
         TransactionLogAccess transactionLogAccess = new TransactionLogAccess(
                 TESTING_TYPE_MANAGER,
@@ -224,11 +279,12 @@ public class TestCheckpointWriterManager
                 TESTING_TYPE_MANAGER,
                 checkpointSchemaManager,
                 fileSystemFactory,
-                _ -> new CheckpointWriter(TESTING_TYPE_MANAGER, checkpointSchemaManager, "test", parquetWriterOptions),
+                new NodeVersion("test"),
                 transactionLogAccess,
                 stats,
                 jsonCodec(LastCheckpoint.class),
                 new DeltaLakeConfig(),
+                parquetWriterConfig,
                 newDirectExecutorService());
     }
 

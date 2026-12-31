@@ -349,7 +349,7 @@ public class TestHashSemiJoinOperator
                 10,
                 new JoinCompiler(typeOperators),
                 typeOperators);
-        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(2, new PlanNodeId("test"), setSupplierManager, ImmutableList.of(BIGINT), 0);
+        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(2, new PlanNodeId("test"), setSupplierManager, ImmutableList.of(BIGINT), 0, false);
 
         OperatorContext valuesOperatorContext = buildDriverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
         Operator buildOperator = new ValuesOperator(valuesOperatorContext, ImmutableList.of(new Page(createLongSequenceBlock(0, 1000))));
@@ -424,7 +424,7 @@ public class TestHashSemiJoinOperator
                 10,
                 new JoinCompiler(typeOperators),
                 typeOperators);
-        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(2, new PlanNodeId("test"), setSupplierManager, probeTypes, 0);
+        OperatorFactory joinOperatorFactory = HashSemiJoinOperator.createOperatorFactory(2, new PlanNodeId("test"), setSupplierManager, probeTypes, 0, false);
 
         OperatorContext operatorContext = driverContext.addOperatorContext(0, new PlanNodeId("test"), ValuesOperator.class.getSimpleName());
         Operator buildOperator = new ValuesOperator(operatorContext, buildPages.build());

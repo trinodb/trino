@@ -118,8 +118,6 @@ public final class JsonResponse<T>
             if (isJson(responseBody.contentType())) {
                 MaterializingInputStream stream = new MaterializingInputStream(responseBody.byteStream(), MATERIALIZED_BUFFER_SIZE);
                 try {
-                    // Parse from input stream, response is either of unknown size or too large to materialize.
-                    // 8K of the response body will be available if parsing fails.
                     T value = codec.fromJson(stream);
                     return new JsonResponse<>(response.code(), response.headers(), stream.getHeadString(responseBody.contentType().charset()), value, null);
                 }

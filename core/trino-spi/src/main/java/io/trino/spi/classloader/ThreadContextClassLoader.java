@@ -13,10 +13,10 @@
  */
 package io.trino.spi.classloader;
 
-import java.io.Closeable;
+import io.trino.spi.UncheckedCloseable;
 
 public class ThreadContextClassLoader
-        implements Closeable
+        implements UncheckedCloseable
 {
     private final ClassLoader originalThreadContextClassLoader;
 

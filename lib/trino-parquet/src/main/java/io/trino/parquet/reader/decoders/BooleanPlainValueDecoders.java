@@ -15,7 +15,6 @@ package io.trino.parquet.reader.decoders;
 
 import io.trino.parquet.reader.SimpleSliceInputStream;
 import io.trino.parquet.reader.flat.BitBuffer;
-import io.trino.parquet.reader.flat.BitPackingUtils;
 
 import static io.trino.parquet.reader.flat.BitPackingUtils.unpack;
 import static io.trino.spi.block.Bitmap.clearBits;
@@ -26,19 +25,19 @@ public class BooleanPlainValueDecoders
 {
     private BooleanPlainValueDecoders() {}
 
-    public static ValueDecoder<BitBuffer> createBooleanPlainValueDecoder(boolean vectorizedDecodingEnabled)
+    public static ValueDecoder<BitBuffer> createBooleanPlainValueDecoder()
     {
         return new BooleanPlainValueDecoder();
     }
 
-    private abstract static class AbstractBooleanPlainValueDecoder
+    private static final class BooleanPlainValueDecoder
             implements ValueDecoder<BitBuffer>
     {
-        protected SimpleSliceInputStream input;
-        // Number of unread bits in the current byte
-        protected int alreadyReadBits;
+        private SimpleSliceInputStream input;
+        // Number of bits already read from partiallyReadByte
+        private int alreadyReadBits;
         // Partly read byte
-        protected byte partiallyReadByte;
+        private byte partiallyReadByte;
 
         @Override
         public void init(SimpleSliceInputStream input)
@@ -64,11 +63,7 @@ public class BooleanPlainValueDecoders
                 partiallyReadByte = input.readByte();
             }
         }
-    }
 
-    private static final class BooleanPlainValueDecoder
-            extends AbstractBooleanPlainValueDecoder
-    {
         @Override
         public void read(BitBuffer values, int offset, int length)
         {
@@ -88,7 +83,7 @@ public class BooleanPlainValueDecoders
 
             // Read full bytes
             while (length >= Long.SIZE) {
-                BitPackingUtils.unpack(rawValues, offset, input.readLong());
+                unpack(rawValues, offset, input.readLong());
                 offset += Long.SIZE;
                 length -= Long.SIZE;
             }
@@ -96,7 +91,7 @@ public class BooleanPlainValueDecoders
             int bytesToRead = length / Byte.SIZE;
             while (bytesToRead > 0) {
                 byte packedByte = input.readByte();
-                BitPackingUtils.unpack(rawValues, offset, packedByte);
+                unpack(rawValues, offset, packedByte);
                 bytesToRead--;
                 offset += Byte.SIZE;
             }

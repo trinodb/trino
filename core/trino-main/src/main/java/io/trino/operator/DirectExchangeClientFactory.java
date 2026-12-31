@@ -13,7 +13,9 @@
  */
 package io.trino.operator;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.inject.Inject;
+import com.google.inject.Provider;
 import io.airlift.concurrent.ThreadPoolExecutorMBean;
 import io.airlift.http.client.HttpClient;
 import io.airlift.http.client.HttpClientConfig;
@@ -25,6 +27,7 @@ import io.trino.FeaturesConfig;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.ExchangeMetricsCollector;
+import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TaskFailureListener;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.spi.QueryId;
@@ -61,8 +64,32 @@ public class DirectExchangeClientFactory
     private final ExecutorService pageBufferClientCallbackExecutor;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
     private final Optional<ExchangeMetricsCollector> exchangeMetricsCollector;
+    private final Optional<Provider<SqlTaskManager>> localTaskManagerProvider;
 
     @Inject
+    public DirectExchangeClientFactory(
+            NodeInfo nodeInfo,
+            FeaturesConfig featuresConfig,
+            DirectExchangeClientConfig config,
+            @ForExchange HttpClient httpClient,
+            @ForExchange HttpClientConfig httpClientConfig,
+            @ForExchange ScheduledExecutorService scheduler,
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            Optional<ExchangeMetricsCollector> exchangeMetricsCollector,
+            Provider<SqlTaskManager> localTaskManagerProvider)
+    {
+        this(nodeInfo,
+                featuresConfig,
+                config,
+                httpClient,
+                httpClientConfig,
+                scheduler,
+                exchangeManagerRegistry,
+                exchangeMetricsCollector,
+                Optional.of(requireNonNull(localTaskManagerProvider, "localTaskManagerProvider is null")));
+    }
+
+    @VisibleForTesting
     public DirectExchangeClientFactory(
             NodeInfo nodeInfo,
             FeaturesConfig featuresConfig,
@@ -74,63 +101,64 @@ public class DirectExchangeClientFactory
             Optional<ExchangeMetricsCollector> exchangeMetricsCollector)
     {
         this(nodeInfo,
-                featuresConfig.getExchangeDataIntegrityVerification(),
-                config.getMaxBufferSize(),
-                config.getDeduplicationBufferSize(),
-                config.getMaxResponseSize(),
-                httpClientConfig.getMaxResponseContentLength(),
-                config.getConcurrentRequestMultiplier(),
-                config.getMaxErrorDuration(),
-                config.isAcknowledgePages(),
-                config.getPageBufferClientMaxCallbackThreads(),
+                featuresConfig,
+                config,
                 httpClient,
+                httpClientConfig,
                 scheduler,
                 exchangeManagerRegistry,
-                exchangeMetricsCollector);
+                exchangeMetricsCollector,
+                Optional.empty());
     }
 
-    public DirectExchangeClientFactory(
+    private DirectExchangeClientFactory(
             NodeInfo nodeInfo,
-            DataIntegrityVerification dataIntegrityVerification,
-            DataSize maxBufferedBytes,
-            DataSize deduplicationBufferSize,
-            DataSize maxResponseSize,
-            DataSize maxResponseContentLength,
-            int concurrentRequestMultiplier,
-            Duration maxErrorDuration,
-            boolean acknowledgePages,
-            int pageBufferClientMaxCallbackThreads,
+            FeaturesConfig featuresConfig,
+            DirectExchangeClientConfig config,
             HttpClient httpClient,
+            HttpClientConfig httpClientConfig,
             ScheduledExecutorService scheduler,
             ExchangeManagerRegistry exchangeManagerRegistry,
-            Optional<ExchangeMetricsCollector> exchangeMetricsCollector)
+            Optional<ExchangeMetricsCollector> exchangeMetricsCollector,
+            Optional<Provider<SqlTaskManager>> localTaskManagerProvider)
     {
         this.nodeInfo = requireNonNull(nodeInfo, "nodeInfo is null");
-        this.dataIntegrityVerification = requireNonNull(dataIntegrityVerification, "dataIntegrityVerification is null");
-        this.maxBufferedBytes = requireNonNull(maxBufferedBytes, "maxBufferedBytes is null");
-        this.deduplicationBufferSize = requireNonNull(deduplicationBufferSize, "deduplicationBufferSize is null");
-        this.concurrentRequestMultiplier = concurrentRequestMultiplier;
-        this.maxErrorDuration = requireNonNull(maxErrorDuration, "maxErrorDuration is null");
-        this.acknowledgePages = acknowledgePages;
+        requireNonNull(featuresConfig, "featuresConfig is null");
+        requireNonNull(config, "config is null");
+        requireNonNull(httpClientConfig, "httpClientConfig is null");
+        this.dataIntegrityVerification = requireNonNull(featuresConfig.getExchangeDataIntegrityVerification(), "dataIntegrityVerification is null");
+        this.maxBufferedBytes = requireNonNull(config.getMaxBufferSize(), "maxBufferSize is null");
+        this.deduplicationBufferSize = requireNonNull(config.getDeduplicationBufferSize(), "deduplicationBufferSize is null");
+        this.concurrentRequestMultiplier = config.getConcurrentRequestMultiplier();
+        this.maxErrorDuration = requireNonNull(config.getMaxErrorDuration(), "maxErrorDuration is null");
+        this.acknowledgePages = config.isAcknowledgePages();
         this.httpClient = requireNonNull(httpClient, "httpClient is null");
 
         // Use only 0.75 of the maxResponseSize to leave room for additional bytes from the encoding
         // TODO figure out a better way to compute the size of data that will be transferred over the network
-        requireNonNull(maxResponseSize, "maxResponseSize is null");
-        this.maxResponseContentLength = requireNonNull(maxResponseContentLength, "maxResponseContentLength is null");
+        DataSize maxResponseSize = requireNonNull(config.getMaxResponseSize(), "maxResponseSize is null");
+        this.maxResponseContentLength = requireNonNull(httpClientConfig.getMaxResponseContentLength(), "maxResponseContentLength is null");
         long maxResponseSizeBytes = (long) (Math.min(maxResponseContentLength.toBytes(), maxResponseSize.toBytes()) * 0.75);
         this.maxResponseSize = DataSize.ofBytes(maxResponseSizeBytes);
 
         this.scheduler = requireNonNull(scheduler, "scheduler is null");
 
-        this.pageBufferClientCallbackExecutor = newFixedThreadPool(pageBufferClientMaxCallbackThreads, daemonThreadsNamed("page-buffer-client-callback-%s"));
+        this.pageBufferClientCallbackExecutor = newFixedThreadPool(config.getPageBufferClientMaxCallbackThreads(), daemonThreadsNamed("page-buffer-client-callback-%s"));
         this.executorMBean = new ThreadPoolExecutorMBean((ThreadPoolExecutor) pageBufferClientCallbackExecutor);
 
         checkArgument(maxBufferedBytes.toBytes() > 0, "maxBufferSize must be at least 1 byte: %s", maxBufferedBytes);
-        checkArgument(maxResponseSize.toBytes() > 0, "maxResponseSize must be at least 1 byte: %s", maxResponseSize);
+        checkArgument(this.maxResponseSize.toBytes() > 0, "maxResponseSize must be at least 1 byte: %s", this.maxResponseSize);
         checkArgument(concurrentRequestMultiplier > 0, "concurrentRequestMultiplier must be at least 1: %s", concurrentRequestMultiplier);
         this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
         this.exchangeMetricsCollector = requireNonNull(exchangeMetricsCollector, "exchangeMetricsCollector is null");
+        requireNonNull(localTaskManagerProvider, "localTaskManagerProvider is null");
+        // Provider breaks the SqlTaskManager -> LocalExecutionPlanner -> DirectExchangeClientSupplier DI cycle.
+        if (config.isLocalBypassEnabled()) {
+            this.localTaskManagerProvider = localTaskManagerProvider;
+        }
+        else {
+            this.localTaskManagerProvider = Optional.empty();
+        }
     }
 
     @PreDestroy
@@ -170,6 +198,8 @@ public class DirectExchangeClientFactory
             case NONE -> new StreamingDirectExchangeBuffer(scheduler, maxBufferedBytes);
         };
 
+        Optional<SqlTaskManager> localTaskManager = localTaskManagerProvider.map(Provider::get);
+
         return new DirectExchangeClient(
                 nodeInfo.getExternalAddress(),
                 dataIntegrityVerification,
@@ -183,6 +213,8 @@ public class DirectExchangeClientFactory
                 scheduler,
                 memoryContext,
                 pageBufferClientCallbackExecutor,
-                taskFailureListener);
+                taskFailureListener,
+                nodeInfo.getInstanceId(),
+                localTaskManager);
     }
 }

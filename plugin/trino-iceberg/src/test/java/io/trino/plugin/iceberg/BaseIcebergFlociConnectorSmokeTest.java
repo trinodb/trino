@@ -16,7 +16,7 @@ package io.trino.plugin.iceberg;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.trino.Session;
-import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
+import io.trino.blob.cache.local.TestingLocalBlobCachePlugin;
 import io.trino.metastore.Column;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveType;
@@ -111,12 +111,12 @@ public abstract class BaseIcebergFlociConnectorSmokeTest
 
     protected String getBlobCacheType()
     {
-        return "alluxio";
+        return "local";
     }
 
     protected Plugin getBlobCachePlugin()
     {
-        return new AlluxioBlobCachePlugin();
+        return new TestingLocalBlobCachePlugin();
     }
 
     protected Optional<Map<String, String>> getBlobCacheProperties()

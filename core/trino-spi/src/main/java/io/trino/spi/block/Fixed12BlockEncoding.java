@@ -51,7 +51,7 @@ public class Fixed12BlockEncoding
         long[] valueIsValid = fixed12Block.getRawValueIsValid();
         int[] rawValues = fixed12Block.getRawValues();
 
-        encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
 
         if (valueIsValid == null) {
             sliceOutput.writeInts(rawValues, rawOffset * 3, positionCount * 3);

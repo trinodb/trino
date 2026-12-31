@@ -152,6 +152,22 @@ public class LikeMatcher
                 matcher);
     }
 
+    /**
+     * Returns the UTF-8 bytes of the literal when the pattern matches exactly the values that contain it,
+     * like {@code %literal%}.
+     */
+    public static Optional<byte[]> containedLiteral(String pattern, Optional<Character> escape)
+    {
+        List<Pattern> parsed = parse(pattern, escape);
+        if (parsed.size() == 3
+                && parsed.get(0) instanceof Pattern.ZeroOrMore
+                && parsed.get(1) instanceof Literal literal
+                && parsed.get(2) instanceof Pattern.ZeroOrMore) {
+            return Optional.of(literal.value().getBytes(UTF_8));
+        }
+        return Optional.empty();
+    }
+
     public boolean match(byte[] input)
     {
         return match(input, 0, input.length);

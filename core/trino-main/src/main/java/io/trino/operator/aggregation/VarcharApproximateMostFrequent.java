@@ -28,10 +28,9 @@ import io.trino.spi.function.SqlType;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.VarcharType;
 
-import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
+import static io.trino.operator.aggregation.ApproximateMostFrequentHistogram.checkArguments;
 import static io.trino.spi.type.StandardTypes.BIGINT;
 import static io.trino.spi.type.StandardTypes.VARCHAR;
-import static io.trino.util.Failures.checkCondition;
 import static java.lang.Math.toIntExact;
 
 /**
@@ -68,7 +67,7 @@ public final class VarcharApproximateMostFrequent
     {
         ApproximateMostFrequentHistogram<Slice> histogram = state.get();
         if (histogram == null) {
-            checkCondition(buckets >= 2, INVALID_FUNCTION_ARGUMENT, "approx_most_frequent bucket count must be greater than one");
+            checkArguments(buckets, capacity);
             histogram = new ApproximateMostFrequentHistogram<>(
                     toIntExact(buckets),
                     toIntExact(capacity),

@@ -1913,6 +1913,28 @@ public class TestTime
     }
 
     @Test
+    public void testTimePlusMinusIntervalDayToSecondNeverFails()
+    {
+        assertThat(assertions.expression("time + delta")
+                .binding("time", "TIME '00:00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '19:59:05.224192'");
+
+        assertThat(assertions.expression("delta + time")
+                .binding("time", "TIME '00:00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '19:59:05.224192'");
+
+        assertThat(assertions.expression("time - delta")
+                .binding("time", "TIME '00:00:00'")
+                .binding("delta", "INTERVAL '1' SECOND * (-9223372036854) - INTERVAL '0.775808' SECOND"))
+                .neverFails()
+                .matches("TIME '04:00:54.775808'");
+    }
+
+    @Test
     public void testDateTrunc()
     {
         assertThat(assertions.expression("date_trunc('millisecond', TIME '12:34:56')")).matches("TIME '12:34:56'");

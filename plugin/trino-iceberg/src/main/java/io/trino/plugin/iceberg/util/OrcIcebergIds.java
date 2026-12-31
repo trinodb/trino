@@ -27,7 +27,9 @@ import java.util.Map;
 import java.util.Optional;
 
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.plugin.iceberg.IcebergUtil.convertToLowercase;
 import static io.trino.plugin.iceberg.util.OrcTypeConverter.ORC_ICEBERG_ID_KEY;
+import static java.util.Locale.ENGLISH;
 
 public final class OrcIcebergIds
 {
@@ -38,8 +40,10 @@ public final class OrcIcebergIds
         List<OrcColumn> fileColumns = reader.getRootColumn().getNestedColumns();
 
         if (nameMapping.isPresent() && !hasIds(reader.getRootColumn())) {
+            // Match names case-insensitively, as the Parquet reader does, because a mapping built from the metastore has lowercase names
+            NameMapping lowercaseNameMapping = convertToLowercase(nameMapping.get());
             fileColumns = fileColumns.stream()
-                    .map(orcColumn -> setMissingFieldIds(orcColumn, nameMapping.get(), ImmutableList.of(orcColumn.getColumnName())))
+                    .map(orcColumn -> setMissingFieldIds(orcColumn, lowercaseNameMapping, ImmutableList.of(orcColumn.getColumnName().toLowerCase(ENGLISH))))
                     .collect(toImmutableList());
         }
 
@@ -88,7 +92,7 @@ public final class OrcIcebergIds
         if (column.getColumnType().getOrcTypeKind() == OrcTypeKind.LIST) {
             return "element";
         }
-        return nestedColumn.getColumnName();
+        return nestedColumn.getColumnName().toLowerCase(ENGLISH);
     }
 
     private static Map<Integer, OrcColumn> mapIdsToOrcFileColumns(List<OrcColumn> columns)

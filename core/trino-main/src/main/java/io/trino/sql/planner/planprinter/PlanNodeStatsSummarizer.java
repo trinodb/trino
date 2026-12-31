@@ -22,7 +22,7 @@ import io.trino.execution.TaskInfo;
 import io.trino.operator.OperatorStats;
 import io.trino.operator.PipelineStats;
 import io.trino.operator.TaskStats;
-import io.trino.operator.WindowInfo;
+import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.plan.PlanNodeId;
 
 import java.util.ArrayList;
@@ -90,7 +90,7 @@ public final class PlanNodeStatsSummarizer
         Map<PlanNodeId, Long> planNodeBlockedMillis = new HashMap<>();
 
         Map<PlanNodeId, Map<String, BasicOperatorStats>> basicOperatorStats = new HashMap<>();
-        Map<PlanNodeId, WindowOperatorStats> windowNodeStats = new HashMap<>();
+        Map<PlanNodeId, Metrics> planNodeOutputOperatorMetrics = new HashMap<>();
 
         for (PipelineStats pipelineStats : taskStats.pipelines()) {
             // Due to eventual consistently collected stats, these could be empty
@@ -100,7 +100,15 @@ public final class PlanNodeStatsSummarizer
 
             Set<PlanNodeId> processedNodes = new HashSet<>();
             PlanNodeId inputPlanNode = pipelineStats.getOperatorSummaries().iterator().next().getPlanNodeId();
-            PlanNodeId outputPlanNode = getLast(pipelineStats.getOperatorSummaries()).getPlanNodeId();
+            OperatorStats lastOperator = getLast(pipelineStats.getOperatorSummaries());
+            PlanNodeId outputPlanNode = lastOperator.getPlanNodeId();
+
+            // The last operator of an output pipeline is the stage output operator, and it carries the fragment root's
+            // plan node id. Its metrics, including those it reports once for its pipeline, are kept apart from those of
+            // the operators implementing that plan node.
+            if (pipelineStats.isOutputPipeline()) {
+                planNodeOutputOperatorMetrics.merge(outputPlanNode, lastOperator.getMetrics().mergeWith(lastOperator.getPipelineMetrics()), Metrics::mergeWith);
+            }
 
             // Gather input statistics
             for (OperatorStats operatorStats : pipelineStats.getOperatorSummaries()) {
@@ -130,6 +138,7 @@ public final class PlanNodeStatsSummarizer
                     continue;
                 }
 
+                boolean isOutputOperator = pipelineStats.isOutputPipeline() && operatorStats.getOperatorId() == lastOperator.getOperatorId();
                 basicOperatorStats.merge(
                         planNodeId,
                         ImmutableMap.of(
@@ -137,7 +146,8 @@ public final class PlanNodeStatsSummarizer
                                         operatorStats.getTotalDrivers(),
                                         operatorStats.getInputPositions(),
                                         operatorStats.getSumSquaredInputPositions(),
-                                        operatorStats.getMetrics(),
+                                        // The output operator keeps its entry for drivers and input positions, while its metrics print as output metrics
+                                        isOutputOperator ? Metrics.EMPTY : operatorStats.getMetrics(),
                                         operatorStats.getConnectorMetrics())),
                         (map1, map2) -> mergeMaps(map1, map2, BasicOperatorStats::merge));
 
@@ -163,16 +173,6 @@ public final class PlanNodeStatsSummarizer
                 planNodeOutputBytes.merge(planNodeId, operatorStats.getOutputDataSize().toBytes(), Long::sum);
                 processedNodes.add(planNodeId);
             }
-
-            // Gather auxiliary statistics
-            for (OperatorStats operatorStats : pipelineStats.getOperatorSummaries()) {
-                PlanNodeId planNodeId = operatorStats.getPlanNodeId();
-
-                // The only statistics we have for Window Functions are very low level, thus displayed only in VERBOSE mode
-                if (operatorStats.getInfo() instanceof WindowInfo windowInfo) {
-                    windowNodeStats.merge(planNodeId, WindowOperatorStats.create(windowInfo), WindowOperatorStats::mergeWith);
-                }
-            }
         }
 
         List<PlanNodeStats> stats = new ArrayList<>();
@@ -181,45 +181,26 @@ public final class PlanNodeStatsSummarizer
                 continue;
             }
 
-            PlanNodeStats nodeStats;
-
             // It's possible there will be no output stats because all the pipelines that we observed were non-output.
             // For example in a query like SELECT * FROM a JOIN b ON c = d LIMIT 1
             // It's possible to observe stats after the build starts, but before the probe does
             // and therefore only have scheduled time, but no output stats
             long outputPositions = planNodeOutputPositions.getOrDefault(planNodeId, 0L);
 
-            if (windowNodeStats.containsKey(planNodeId)) {
-                nodeStats = new WindowPlanNodeStats(
-                        planNodeId,
-                        new Duration(planNodeScheduledMillis.get(planNodeId), MILLISECONDS),
-                        new Duration(planNodeCpuMillis.get(planNodeId), MILLISECONDS),
-                        new Duration(planNodeBlockedMillis.get(planNodeId), MILLISECONDS),
-                        planNodeInputPositions.get(planNodeId),
-                        succinctBytes(planNodeInputBytes.get(planNodeId)),
-                        outputPositions,
-                        succinctBytes(planNodeOutputBytes.getOrDefault(planNodeId, 0L)),
-                        succinctBytes(planNodeSpilledDataSize.get(planNodeId)),
-                        basicOperatorStats.get(planNodeId),
-                        windowNodeStats.get(planNodeId));
-            }
-            else {
-                nodeStats = new PlanNodeStats(
-                        planNodeId,
-                        new Duration(planNodeScheduledMillis.get(planNodeId), MILLISECONDS),
-                        new Duration(planNodeCpuMillis.get(planNodeId), MILLISECONDS),
-                        new Duration(planNodeBlockedMillis.get(planNodeId), MILLISECONDS),
-                        planNodeInputPositions.get(planNodeId),
-                        succinctBytes(planNodeInputBytes.get(planNodeId)),
-                        succinctBytes(planNodePhysicalInputDataSize.getOrDefault(planNodeId, 0L)),
-                        new Duration(planNodePhysicalInputReadNanos.getOrDefault(planNodeId, 0.0), NANOSECONDS),
-                        outputPositions,
-                        succinctBytes(planNodeOutputBytes.getOrDefault(planNodeId, 0L)),
-                        succinctBytes(planNodeSpilledDataSize.get(planNodeId)),
-                        basicOperatorStats.get(planNodeId));
-            }
-
-            stats.add(nodeStats);
+            stats.add(new PlanNodeStats(
+                    planNodeId,
+                    new Duration(planNodeScheduledMillis.get(planNodeId), MILLISECONDS),
+                    new Duration(planNodeCpuMillis.get(planNodeId), MILLISECONDS),
+                    new Duration(planNodeBlockedMillis.get(planNodeId), MILLISECONDS),
+                    planNodeInputPositions.get(planNodeId),
+                    succinctBytes(planNodeInputBytes.get(planNodeId)),
+                    succinctBytes(planNodePhysicalInputDataSize.getOrDefault(planNodeId, 0L)),
+                    new Duration(planNodePhysicalInputReadNanos.getOrDefault(planNodeId, 0.0), NANOSECONDS),
+                    outputPositions,
+                    succinctBytes(planNodeOutputBytes.getOrDefault(planNodeId, 0L)),
+                    succinctBytes(planNodeSpilledDataSize.get(planNodeId)),
+                    basicOperatorStats.get(planNodeId),
+                    planNodeOutputOperatorMetrics.getOrDefault(planNodeId, Metrics.EMPTY)));
         }
         return stats;
     }

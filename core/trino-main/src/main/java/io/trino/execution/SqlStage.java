@@ -33,10 +33,10 @@ import io.trino.node.InternalNodeManager;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.metrics.Metrics;
 import io.trino.sql.planner.ConnectorTableCredentialsVisitor;
+import io.trino.sql.planner.LocalExchangePartitionRewriter;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.PlanFragment;
 import io.trino.sql.planner.plan.DynamicFilterId;
-import io.trino.sql.planner.plan.ExchangeNode;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.sql.planner.plan.SimplePlanRewriter;
@@ -50,7 +50,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Function;
 import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
@@ -255,6 +254,33 @@ public final class SqlStage
         return new Duration(millis, TimeUnit.MILLISECONDS);
     }
 
+    public long getPhysicalInputDataSize()
+    {
+        long bytes = 0;
+        for (RemoteTask task : tasks.values()) {
+            bytes += task.getTaskInfo().stats().physicalInputDataSize().toBytes();
+        }
+        return bytes;
+    }
+
+    public long getPhysicalWrittenDataSize()
+    {
+        long bytes = 0;
+        for (RemoteTask task : tasks.values()) {
+            bytes += task.getTaskInfo().stats().physicalWrittenDataSize().toBytes();
+        }
+        return bytes;
+    }
+
+    public long getOutputDataSize()
+    {
+        long bytes = 0;
+        for (RemoteTask task : tasks.values()) {
+            bytes += task.getTaskInfo().stats().outputDataSize().toBytes();
+        }
+        return bytes;
+    }
+
     public BasicStageStats getBasicStageStats()
     {
         return stateMachine.getBasicStageStats(this::getAllTaskInfo);
@@ -289,6 +315,24 @@ public final class SqlStage
             Optional<DataSize> estimatedMemory,
             boolean speculative)
     {
+        return createTask(node, partition, attempt, OptionalInt.empty(), bucketToPartition, skewedBucketCount, outputBuffers, splits, noMoreSplits, estimatedMemory, speculative);
+    }
+
+    /// Creates a task whose fragment carries `partitionCount`, the number of partitions of the stage's input exchanges,
+    /// when it is present.
+    public synchronized Optional<RemoteTask> createTask(
+            InternalNode node,
+            int partition,
+            int attempt,
+            OptionalInt partitionCount,
+            Optional<int[]> bucketToPartition,
+            OptionalInt skewedBucketCount,
+            OutputBuffers outputBuffers,
+            Multimap<PlanNodeId, Split> splits,
+            Set<PlanNodeId> noMoreSplits,
+            Optional<DataSize> estimatedMemory,
+            boolean speculative)
+    {
         if (stateMachine.getState().isDone()) {
             return Optional.empty();
         }
@@ -304,6 +348,9 @@ public final class SqlStage
         // set partitioning information on coordinator side
         PlanFragment fragment = stateMachine.getFragment();
         fragment = fragment.withOutputPartitioning(bucketToPartition, skewedBucketCount);
+        if (partitionCount.isPresent()) {
+            fragment = fragment.withPartitionCount(partitionCount);
+        }
         PlanNode newRoot = fragment.getRoot();
         LocalExchangePartitionRewriter rewriter = new LocalExchangePartitionRewriter(handle -> bucketCountProvider.getBucketCount(session, handle));
         newRoot = SimplePlanRewriter.rewriteWith(rewriter, newRoot);
@@ -432,29 +479,5 @@ public final class SqlStage
     public interface LocalExchangeBucketCountProvider
     {
         OptionalInt getBucketCount(Session session, PartitioningHandle partitioning);
-    }
-
-    private static final class LocalExchangePartitionRewriter
-            extends SimplePlanRewriter<Void>
-    {
-        private final Function<PartitioningHandle, OptionalInt> bucketCountProvider;
-
-        public LocalExchangePartitionRewriter(Function<PartitioningHandle, OptionalInt> bucketCountProvider)
-        {
-            this.bucketCountProvider = requireNonNull(bucketCountProvider, "bucketCountProvider is null");
-        }
-
-        @Override
-        public PlanNode visitExchange(ExchangeNode node, RewriteContext<Void> context)
-        {
-            return new ExchangeNode(
-                    node.getId(),
-                    node.getType(),
-                    node.getScope(),
-                    node.getPartitioningScheme().withBucketCount(bucketCountProvider.apply(node.getPartitioningScheme().getPartitioning().getHandle())),
-                    node.getSources(),
-                    node.getInputs(),
-                    node.getOrderingScheme());
-        }
     }
 }

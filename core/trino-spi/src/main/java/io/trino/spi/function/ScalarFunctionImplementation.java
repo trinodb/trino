@@ -39,6 +39,11 @@ public class ScalarFunctionImplementation
         return methodHandle;
     }
 
+    /**
+     * Optional factory for creating an instance passed as the first argument to {@link #getMethodHandle()}.
+     * Trino may reuse an instance across multiple calls of a query and close instances that implement
+     * {@link AutoCloseable} when they are no longer needed.
+     */
     public Optional<MethodHandle> getInstanceFactory()
     {
         return instanceFactory;
@@ -69,6 +74,11 @@ public class ScalarFunctionImplementation
             return this;
         }
 
+        /**
+         * Sets the factory for creating an instance passed as the first argument to the method handle.
+         * Trino may reuse an instance across multiple calls of a query and close instances that implement
+         * {@link AutoCloseable} when they are no longer needed.
+         */
         @CanIgnoreReturnValue
         public Builder instanceFactory(MethodHandle instanceFactory)
         {

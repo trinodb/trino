@@ -18,12 +18,14 @@ import io.airlift.slice.DynamicSliceOutput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.FeaturesConfig;
+import io.trino.FeaturesConfig.DataIntegrityVerification;
 import org.junit.jupiter.api.Test;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.List;
 
+import static io.trino.execution.buffer.PagesSerdeUtil.NO_CHECKSUM;
 import static io.trino.execution.buffer.PagesSerdeUtil.calculateChecksum;
 import static io.trino.server.PagesInputStreamFactory.SERIALIZED_PAGES_MAGIC;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -38,12 +40,32 @@ public class TestPagesInputStreamFactory
                 Slices.utf8Slice("first page"),
                 Slices.wrappedBuffer(new byte[] {1, 2, 3, 4}));
 
+        assertWritePages(new FeaturesConfig(), pages, calculateChecksum(pages));
+    }
+
+    @Test
+    public void testWritePagesWithoutDataIntegrityVerification()
+            throws IOException
+    {
+        List<Slice> pages = ImmutableList.of(
+                Slices.utf8Slice("first page"),
+                Slices.wrappedBuffer(new byte[] {1, 2, 3, 4}));
+
+        assertWritePages(
+                new FeaturesConfig().setExchangeDataIntegrityVerification(DataIntegrityVerification.NONE),
+                pages,
+                NO_CHECKSUM);
+    }
+
+    private static void assertWritePages(FeaturesConfig featuresConfig, List<Slice> pages, long expectedChecksum)
+            throws IOException
+    {
         TestingOutputStream stream = new TestingOutputStream();
-        new PagesInputStreamFactory(new FeaturesConfig()).write(stream, pages);
+        new PagesInputStreamFactory(featuresConfig).write(stream, pages);
 
         DynamicSliceOutput expected = new DynamicSliceOutput(64);
         expected.writeInt(SERIALIZED_PAGES_MAGIC);
-        expected.writeLong(calculateChecksum(pages));
+        expected.writeLong(expectedChecksum);
         expected.writeInt(pages.size());
         pages.forEach(expected::writeBytes);
 

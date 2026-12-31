@@ -30,6 +30,7 @@ import io.trino.spi.connector.ConnectorMaterializedViewDefinition;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorNodePartitioningProvider;
 import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.connector.ConnectorSplit;
 import io.trino.spi.connector.ConnectorSplitSource;
 import io.trino.spi.connector.ConnectorTableCredentials;
 import io.trino.spi.connector.ConnectorTableExecuteHandle;
@@ -133,7 +134,7 @@ public class MockConnectorFactory
     private final BiFunction<ConnectorSession, SchemaTablePrefix, List<GrantInfo>> listTablePrivileges;
     private final Collection<FunctionMetadata> functions;
     private final Collection<String> branches;
-    private final Function<SchemaTableName, List<List<?>>> data;
+    private final BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data;
     private final Function<SchemaTableName, Metrics> metrics;
     private final Function<SchemaTableName, Metrics> splitSourceMetrics;
     private final Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources;
@@ -159,6 +160,7 @@ public class MockConnectorFactory
     private final WriterScalingOptions writerScalingOptions;
     private final Supplier<Set<ConnectorCapabilities>> capabilities;
     private final boolean allowSplittingReadIntoMultipleSubQueries;
+    private final boolean concurrentMetadata;
     private final boolean singleStatementWritesOnly;
     private final Supplier<ConnectorTransactionHandle> beginTransaction;
     private final Consumer<ConnectorTransactionHandle> commit;
@@ -201,7 +203,7 @@ public class MockConnectorFactory
             BiFunction<ConnectorSession, SchemaTablePrefix, List<GrantInfo>> listTablePrivileges,
             Collection<FunctionMetadata> functions,
             Collection<String> branches,
-            Function<SchemaTableName, List<List<?>>> data,
+            BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data,
             Function<SchemaTableName, Metrics> metrics,
             Function<SchemaTableName, Metrics> splitSourceMetrics,
             Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources,
@@ -224,6 +226,7 @@ public class MockConnectorFactory
             WriterScalingOptions writerScalingOptions,
             Supplier<Set<ConnectorCapabilities>> capabilities,
             boolean allowSplittingReadIntoMultipleSubQueries,
+            boolean concurrentMetadata,
             boolean singleStatementWritesOnly,
             Supplier<ConnectorTransactionHandle> beginTransaction,
             Consumer<ConnectorTransactionHandle> commit,
@@ -288,6 +291,7 @@ public class MockConnectorFactory
         this.writerScalingOptions = requireNonNull(writerScalingOptions, "writerScalingOptions is null");
         this.capabilities = requireNonNull(capabilities, "capabilities is null");
         this.allowSplittingReadIntoMultipleSubQueries = allowSplittingReadIntoMultipleSubQueries;
+        this.concurrentMetadata = concurrentMetadata;
         this.singleStatementWritesOnly = singleStatementWritesOnly;
         this.beginTransaction = requireNonNull(beginTransaction, "beginTransaction is null");
         this.commit = requireNonNull(commit, "commit is null");
@@ -362,6 +366,7 @@ public class MockConnectorFactory
                 writerScalingOptions,
                 capabilities,
                 allowSplittingReadIntoMultipleSubQueries,
+                concurrentMetadata,
                 singleStatementWritesOnly,
                 beginTransaction,
                 commit,
@@ -509,7 +514,7 @@ public class MockConnectorFactory
         private ApplyTableFunction applyTableFunction = (_, _) -> Optional.empty();
         private ApplyTableScanRedirect applyTableScanRedirect = (_, _) -> Optional.empty();
         private BiFunction<ConnectorSession, SchemaTableName, Optional<CatalogSchemaTableName>> redirectTable = (_, _) -> Optional.empty();
-        private Function<SchemaTableName, List<List<?>>> data = _ -> ImmutableList.of();
+        private BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data = (_, _) -> ImmutableList.of();
         private Function<SchemaTableName, Metrics> metrics = _ -> EMPTY;
         private Function<SchemaTableName, Metrics> splitSourceMetrics = _ -> EMPTY;
         private Function<SchemaTableName, Optional<ConnectorSplitSource>> splitSources = _ -> Optional.empty();
@@ -538,6 +543,7 @@ public class MockConnectorFactory
         private WriterScalingOptions writerScalingOptions = WriterScalingOptions.DISABLED;
         private Supplier<Set<ConnectorCapabilities>> capabilities = ImmutableSet::of;
         private boolean allowSplittingReadIntoMultipleSubQueries;
+        private boolean concurrentMetadata;
 
         private boolean singleStatementWritesOnly = true;
         private Supplier<ConnectorTransactionHandle> beginTransaction = () -> MockConnectorTransactionHandle.INSTANCE;
@@ -776,6 +782,12 @@ public class MockConnectorFactory
 
         public Builder withData(Function<SchemaTableName, List<List<?>>> data)
         {
+            requireNonNull(data, "data is null");
+            return withData((tableName, _) -> data.apply(tableName));
+        }
+
+        public Builder withData(BiFunction<SchemaTableName, ConnectorSplit, List<List<?>>> data)
+        {
             this.data = requireNonNull(data, "data is null");
             return this;
         }
@@ -929,6 +941,12 @@ public class MockConnectorFactory
             return this;
         }
 
+        public Builder withConcurrentMetadata()
+        {
+            this.concurrentMetadata = true;
+            return this;
+        }
+
         public Builder withSingleStatementWritesOnly(boolean singleStatementWritesOnly)
         {
             this.singleStatementWritesOnly = singleStatementWritesOnly;
@@ -1024,6 +1042,7 @@ public class MockConnectorFactory
                     writerScalingOptions,
                     capabilities,
                     allowSplittingReadIntoMultipleSubQueries,
+                    concurrentMetadata,
                     singleStatementWritesOnly,
                     beginTransaction,
                     commit,

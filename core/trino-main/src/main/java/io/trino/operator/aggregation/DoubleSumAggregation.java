@@ -44,17 +44,11 @@ public final class DoubleSumAggregation
     @CombineFunction
     public static void combine(@AggregationState NullableDoubleState state, @AggregationState NullableDoubleState otherState)
     {
-        if (state.isNull()) {
-            if (otherState.isNull()) {
-                return;
-            }
-            state.set(otherState);
-            return;
-        }
-
-        if (!otherState.isNull()) {
-            state.setValue(state.getValue() + otherState.getValue());
-        }
+        // otherState is never null here: a null partial state is written as null and skipped, and a window
+        // function uses the accumulator below, which does not combine states. The value of an empty state
+        // starts at zero, so adding to it needs no check either.
+        state.setNull(false);
+        state.setValue(state.getValue() + otherState.getValue());
     }
 
     @SqlNullable
@@ -116,7 +110,8 @@ public final class DoubleSumAggregation
                     count--;
                 }
             }
-            return true;
+            // Removing one value at a time can overflow, even if the sum of the remaining values is finite
+            return Double.isFinite(sum);
         }
 
         @Override

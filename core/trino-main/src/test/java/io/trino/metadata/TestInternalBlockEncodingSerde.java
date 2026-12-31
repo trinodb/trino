@@ -13,8 +13,13 @@
  */
 package io.trino.metadata;
 
+import com.google.common.collect.HashMultiset;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Multiset;
 import io.airlift.slice.DynamicSliceOutput;
+import io.airlift.slice.Slice;
+import io.airlift.slice.SliceInput;
 import io.airlift.slice.Slices;
 import io.trino.json.Json;
 import io.trino.json.JsonBlock;
@@ -29,13 +34,19 @@ import io.trino.spi.block.VariableWidthBlockEncoding;
 import io.trino.spi.type.Type;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.metadata.InternalBlockEncodingSerde.TESTING_BLOCK_ENCODING_SERDE;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
+import static java.util.Objects.requireNonNull;
+import static java.util.function.Function.identity;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestInternalBlockEncodingSerde
 {
@@ -55,6 +66,64 @@ public class TestInternalBlockEncodingSerde
         Block copy = blockEncodingSerde.readBlock(sliceOutput.slice().getInput());
         assertThat(VARCHAR.getSlice(copy, 0).toStringUtf8()).isEqualTo("hello");
         assertThat(VARCHAR.getSlice(copy, 1).toStringUtf8()).isEqualTo("world");
+    }
+
+    @Test
+    public void testEncodingNames()
+    {
+        // names of at most 16 bytes are looked up once and then matched, and longer names are looked up for every block
+        List<String> names = ImmutableList.of("", "ABC", "ABC\0", "ÄB", "ÄBC", "ABCÄÄ", "ABCDEFGH", "ABCDEFGHÄB", "ABCDEFGHIJKL", "ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOQ", "ABCDEFGHIJKLMNOPQ");
+        List<String> readNames = new ArrayList<>();
+        Map<String, BlockEncoding> encodings = names.stream()
+                .collect(toImmutableMap(identity(), name -> new RecordingBlockEncoding(name, readNames)));
+
+        BlockBuilder blockBuilder = VARCHAR.createBlockBuilder(null, 1);
+        VARCHAR.writeSlice(blockBuilder, Slices.utf8Slice("hello"));
+        Block block = blockBuilder.build();
+        DynamicSliceOutput sliceOutput = new DynamicSliceOutput(256);
+        for (String name : names) {
+            BlockEncoding encoding = encodings.get(name);
+            new InternalBlockEncodingSerde(encodings::get, _ -> encoding, TESTING_TYPE_MANAGER::getType).writeBlock(sliceOutput, block);
+        }
+        Slice payload = sliceOutput.slice();
+
+        Multiset<String> lookups = HashMultiset.create();
+        BlockEncodingSerde reader = new InternalBlockEncodingSerde(
+                name -> {
+                    lookups.add(name);
+                    return encodings.get(name);
+                },
+                _ -> {
+                    throw new UnsupportedOperationException();
+                },
+                TESTING_TYPE_MANAGER::getType);
+        for (int pass = 0; pass < 2; pass++) {
+            SliceInput input = payload.getInput();
+            for (int i = 0; i < names.size(); i++) {
+                assertThat(VARCHAR.getSlice(reader.readBlock(input), 0).toStringUtf8()).isEqualTo("hello");
+            }
+            assertThat(input.isReadable()).isFalse();
+        }
+
+        assertThat(readNames).isEqualTo(ImmutableList.<String>builder().addAll(names).addAll(names).build());
+        for (String name : names) {
+            int expectedLookups = Slices.utf8Slice(name).length() <= 16 ? 1 : 2;
+            assertThat(lookups.count(name))
+                    .describedAs("lookups of %s", name)
+                    .isEqualTo(expectedLookups);
+        }
+    }
+
+    @Test
+    public void testUnknownBlockEncoding()
+    {
+        DynamicSliceOutput sliceOutput = new DynamicSliceOutput(64);
+        Slice name = Slices.utf8Slice("UNKNOWN");
+        sliceOutput.writeInt(name.length());
+        sliceOutput.writeBytes(name);
+        assertThatThrownBy(() -> TESTING_BLOCK_ENCODING_SERDE.readBlock(sliceOutput.slice().getInput()))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessage("Unknown block encoding: UNKNOWN");
     }
 
     @Test
@@ -83,5 +152,32 @@ public class TestInternalBlockEncodingSerde
         blockEncodingSerde.writeType(sliceOutput, BOOLEAN);
         Type actualType = blockEncodingSerde.readType(sliceOutput.slice().getInput());
         assertThat(actualType).isEqualTo(BOOLEAN);
+    }
+
+    private static class RecordingBlockEncoding
+            extends VariableWidthBlockEncoding
+    {
+        private final String name;
+        private final List<String> readNames;
+
+        public RecordingBlockEncoding(String name, List<String> readNames)
+        {
+            this.name = requireNonNull(name, "name is null");
+            this.readNames = requireNonNull(readNames, "readNames is null");
+        }
+
+        @Override
+        public String getName()
+        {
+            return name;
+        }
+
+        @Override
+        public Block readBlock(BlockEncodingSerde blockEncodingSerde, SliceInput sliceInput)
+        {
+            Block block = super.readBlock(blockEncodingSerde, sliceInput);
+            readNames.add(name);
+            return block;
+        }
     }
 }

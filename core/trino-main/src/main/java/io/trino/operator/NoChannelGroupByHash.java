@@ -16,6 +16,8 @@ package io.trino.operator;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 
+import java.util.Arrays;
+
 import static io.airlift.slice.SizeOf.instanceSize;
 
 public class NoChannelGroupByHash
@@ -51,7 +53,7 @@ public class NoChannelGroupByHash
     }
 
     @Override
-    public void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    public int appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder)
     {
         throw new UnsupportedOperationException("NoChannelGroupByHash does not support appendValuesTo");
     }
@@ -78,9 +80,25 @@ public class NoChannelGroupByHash
     }
 
     @Override
+    public int[] getExistingGroupIds(Page page)
+    {
+        int[] groupIds = new int[page.getPositionCount()];
+        if (groupCount == 0) {
+            Arrays.fill(groupIds, -1);
+        }
+        return groupIds;
+    }
+
+    @Override
     public long getRawHash(int groupId)
     {
         throw new UnsupportedOperationException("NoChannelGroupByHash does not support getHashCollisions");
+    }
+
+    @Override
+    public long getMaxGrowthSizeInBytes(int newGroups)
+    {
+        return 0;
     }
 
     @Override

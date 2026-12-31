@@ -27,6 +27,7 @@ import java.util.Random;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.trino.parquet.ParquetEncoding.BYTE_STREAM_SPLIT;
 import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
@@ -43,26 +44,27 @@ import static org.assertj.core.api.Assertions.assertThat;
 public final class TestIntValueDecoders
         extends AbstractValueDecodersTest
 {
-    private static final List<ParquetEncoding> ENCODINGS = ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED);
+    private static final List<ParquetEncoding> ENCODINGS = ImmutableList.of(PLAIN, RLE_DICTIONARY, DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT);
 
     @Override
     protected Object[][] tests()
     {
         return concat(
                 testArgs(
-                        createIntegerTestType(),
+                        createIntegerTestType(false),
                         ENCODINGS,
                         generateInputDataProviders()),
                 testArgs(
                         createBigIntegerTestType(),
                         ENCODINGS,
-                        generateInputDataProviders()));
+                        generateInputDataProviders()),
+                vectorizedDeltaTestArgs(createIntegerTestType(true), vectorizedInputDataProviders()));
     }
 
-    private static TestType<int[]> createIntegerTestType()
+    private static TestType<int[]> createIntegerTestType(boolean vectorizedDecodingEnabled)
     {
         PrimitiveField field = createField(INT32, OptionalInt.empty(), INTEGER);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, vectorizedDecodingEnabled);
         return new TestType<>(
                 field,
                 valueDecoders::getIntDecoder,
@@ -74,7 +76,7 @@ public final class TestIntValueDecoders
     private TestType<long[]> createBigIntegerTestType()
     {
         PrimitiveField field = createField(INT32, OptionalInt.empty(), BIGINT);
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return new TestType<>(
                 field,
                 valueDecoders::getInt32ToLongDecoder,
@@ -88,6 +90,16 @@ public final class TestIntValueDecoders
         return Stream.concat(
                         Arrays.stream(IntInputProvider.values()),
                         IntStream.range(1, 33)
+                                .mapToObj(TestIntValueDecoders::createRandomInputDataProvider))
+                .toArray(InputDataProvider[]::new);
+    }
+
+    private static InputDataProvider[] vectorizedInputDataProviders()
+    {
+        // Random values of 19 and 20 bits have deltas of 20 and 21 bits, which the widest vector unpacker and the scalar fallback decode
+        return Stream.concat(
+                        Arrays.stream(IntInputProvider.values()),
+                        IntStream.of(1, 8, 19, 20, 32)
                                 .mapToObj(TestIntValueDecoders::createRandomInputDataProvider))
                 .toArray(InputDataProvider[]::new);
     }
@@ -147,6 +159,20 @@ public final class TestIntValueDecoders
                 int[] values = new int[dataSize];
                 for (int i = 0; i < dataSize; i++) {
                     values[i] = constants[random.nextInt(constants.length)];
+                }
+                return writeInts(valuesWriter, values);
+            }
+        },
+        // Every 32 values the deltas change width, so with 32-value miniblocks a block's miniblocks have bit widths 0, 5, 25 and 12, and 25 is past the widest vector unpacker
+        INT_VARYING_DELTA_WIDTHS {
+            @Override
+            public DataBuffer write(ValuesWriter valuesWriter, int dataSize)
+            {
+                Random random = new Random(dataSize);
+                int[] deltaBitWidths = {0, 5, 25, 12};
+                int[] values = new int[dataSize];
+                for (int i = 1; i < dataSize; i++) {
+                    values[i] = values[i - 1] + random.nextInt(1 << deltaBitWidths[(i - 1) / 32 % deltaBitWidths.length]);
                 }
                 return writeInts(valuesWriter, values);
             }

@@ -35,7 +35,6 @@ public class DirectExchangeClientStatus
     private final int spilledPages;
     private final long spilledBytes;
     private final boolean noMoreLocations;
-    private final List<PageBufferClientStatus> pageBufferClientStatuses;
     private final TDigestHistogram requestDuration;
 
     @JsonCreator
@@ -48,7 +47,6 @@ public class DirectExchangeClientStatus
             @JsonProperty("spilledPages") int spilledPages,
             @JsonProperty("spilledBytes") long spilledBytes,
             @JsonProperty("noMoreLocations") boolean noMoreLocations,
-            @JsonProperty("pageBufferClientStatuses") List<PageBufferClientStatus> pageBufferClientStatuses,
             @JsonProperty("requestDuration") TDigestHistogram requestDuration)
     {
         this.bufferedBytes = bufferedBytes;
@@ -59,7 +57,6 @@ public class DirectExchangeClientStatus
         this.spilledPages = spilledPages;
         this.spilledBytes = spilledBytes;
         this.noMoreLocations = noMoreLocations;
-        this.pageBufferClientStatuses = ImmutableList.copyOf(requireNonNull(pageBufferClientStatuses, "pageBufferClientStatuses is null"));
         this.requestDuration = requireNonNull(requestDuration, "requestsDuration is null");
     }
 
@@ -112,12 +109,6 @@ public class DirectExchangeClientStatus
     }
 
     @JsonProperty
-    public List<PageBufferClientStatus> getPageBufferClientStatuses()
-    {
-        return pageBufferClientStatuses;
-    }
-
-    @JsonProperty
     public TDigestHistogram getRequestDuration()
     {
         return requestDuration;
@@ -141,7 +132,6 @@ public class DirectExchangeClientStatus
                 .add("spilledPages", spilledPages)
                 .add("spilledBytes", spilledBytes)
                 .add("noMoreLocations", noMoreLocations)
-                .add("pageBufferClientStatuses", pageBufferClientStatuses)
                 .add("requestDuration", requestDuration)
                 .toString();
     }
@@ -149,17 +139,7 @@ public class DirectExchangeClientStatus
     @Override
     public DirectExchangeClientStatus mergeWith(DirectExchangeClientStatus other)
     {
-        return new DirectExchangeClientStatus(
-                (bufferedBytes + other.bufferedBytes) / 2, // this is correct as long as all clients have the same buffer size (capacity)
-                Math.max(maxBufferedBytes, other.maxBufferedBytes),
-                mergeAvgs(averageBytesPerRequest, successfulRequestsCount, other.averageBytesPerRequest, other.successfulRequestsCount),
-                successfulRequestsCount + other.successfulRequestsCount,
-                bufferedPages + other.bufferedPages,
-                spilledPages + other.spilledPages,
-                spilledBytes + other.spilledBytes,
-                noMoreLocations && other.noMoreLocations, // if at least one has some locations, mergee has some too
-                ImmutableList.of(), // pageBufferClientStatuses may be long, so we don't want to combine the lists
-                requestDuration.mergeWith(other.requestDuration)); // this is correct as long as all clients have the same shape of histogram
+        return mergeWith(ImmutableList.of(other));
     }
 
     @Override
@@ -179,7 +159,7 @@ public class DirectExchangeClientStatus
         boolean noMoreLocations = this.noMoreLocations;
         ImmutableList.Builder<TDigestHistogram> requestDurations = ImmutableList.builderWithExpectedSize(others.size());
         for (DirectExchangeClientStatus other : others) {
-            bufferedBytes = (bufferedBytes + other.bufferedBytes) / 2; // this is correct as long as all clients have the same buffer size (capacity)
+            bufferedBytes += other.bufferedBytes;
             maxBufferedBytes = Math.max(maxBufferedBytes, other.maxBufferedBytes);
             averageBytesPerRequest = mergeAvgs(averageBytesPerRequest, successfulRequestsCount, other.averageBytesPerRequest, other.successfulRequestsCount);
             successfulRequestsCount = successfulRequestsCount + other.successfulRequestsCount;
@@ -191,7 +171,7 @@ public class DirectExchangeClientStatus
         }
 
         return new DirectExchangeClientStatus(
-                bufferedBytes,
+                bufferedBytes / (others.size() + 1), // this is correct as long as all clients have the same buffer size (capacity)
                 maxBufferedBytes,
                 averageBytesPerRequest,
                 successfulRequestsCount,
@@ -199,8 +179,7 @@ public class DirectExchangeClientStatus
                 spilledPages,
                 spilledBytes,
                 noMoreLocations,
-                ImmutableList.of(), // pageBufferClientStatuses may be long, so we don't want to combine the lists
-                TDigestHistogram.merge(requestDurations.build()).orElseThrow()); // this is correct as long as all clients have the same shape of histogram
+                requestDuration.mergeWith(requestDurations.build())); // this is correct as long as all clients have the same shape of histogram
     }
 
     private static long mergeAvgs(long value1, long count1, long value2, long count2)

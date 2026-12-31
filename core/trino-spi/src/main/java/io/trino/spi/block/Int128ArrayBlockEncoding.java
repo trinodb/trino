@@ -51,7 +51,7 @@ public class Int128ArrayBlockEncoding
         long[] valueIsValid = int128ArrayBlock.getRawValueIsValid();
         long[] rawValues = int128ArrayBlock.getRawValues();
 
-        encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, rawOffset, positionCount);
 
         if (valueIsValid == null) {
             sliceOutput.writeLongs(rawValues, rawOffset * 2, positionCount * 2);

@@ -21,10 +21,14 @@ import com.google.common.collect.Lists;
 import io.airlift.slice.Slice;
 import io.trino.json.Json;
 import io.trino.metadata.InternalFunctionBundle;
+import io.trino.metadata.ResolvedFunction;
 import io.trino.metadata.TestingFunctionResolution;
 import io.trino.operator.scalar.CombineHashFunction;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RowBlockBuilder;
+import io.trino.spi.block.SqlRow;
+import io.trino.spi.connector.ConnectorSession;
+import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.function.LiteralParameters;
 import io.trino.spi.function.ScalarFunction;
 import io.trino.spi.function.SqlType;
@@ -45,6 +49,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.lang.invoke.MethodHandle;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -57,6 +62,7 @@ import java.util.stream.LongStream;
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.block.BlockAssertions.createArrayBigintBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
+import static io.trino.block.BlockAssertions.createLongsBlock;
 import static io.trino.spi.StandardErrorCode.INVALID_CAST_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.TYPE_MISMATCH;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
@@ -86,14 +92,18 @@ import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.sql.gen.ColumnarProjectionAssertions.region;
 import static io.trino.testing.DateTimeTestingUtils.sqlTimestampOf;
+import static io.trino.testing.TestingConnectorSession.SESSION;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.JsonType.JSON;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.MoreMaps.asMap;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static java.lang.String.format;
+import static java.lang.invoke.MethodType.methodType;
 import static java.util.Arrays.asList;
+import static java.util.Collections.nCopies;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -1392,5 +1402,57 @@ public class TestRowOperators
                 invalid,
                 INVALID_CAST_ARGUMENT,
                 new Input("input", varcharBigintRow, failingRowBuilder.build()));
+    }
+
+    @Test
+    public void testRowToRowCastNullAndUnknownFields()
+    {
+        assertThat(assertions.expression("CAST(a AS ROW(BIGINT))")
+                .binding("a", "CAST(NULL AS ROW(INTEGER))"))
+                .isNull(RowType.anonymous(ImmutableList.of(BIGINT)));
+
+        assertThat(assertions.expression("CAST(a AS ROW(VARCHAR, DOUBLE))")
+                .binding("a", "ROW(NULL, BIGINT '42')"))
+                .hasType(RowType.anonymous(ImmutableList.of(VARCHAR, DOUBLE)))
+                .isEqualTo(Arrays.asList(null, 42.0));
+    }
+
+    @Test
+    public void testRowToRowCastFailureOrder()
+    {
+        assertThatThrownBy(() -> assertions.expression("CAST(a AS ROW(BIGINT, BIGINT))")
+                .binding("a", "ROW('first', 'second')")
+                .evaluate())
+                .hasMessageContaining("first")
+                .hasMessageNotContaining("second");
+
+        assertThatThrownBy(() -> assertions.expression("CAST(a AS ROW(BIGINT, BIGINT))")
+                .binding("a", "ROW(CAST(NULL AS VARCHAR), 'second')")
+                .evaluate())
+                .hasMessageContaining("second");
+    }
+
+    @Test
+    public void testWideRowToRowCast()
+            throws Throwable
+    {
+        int fieldCount = 512;
+        TestingFunctionResolution functions = new TestingFunctionResolution();
+        InvocationConvention invocationConvention = new InvocationConvention(ImmutableList.of(NEVER_NULL), FAIL_ON_NULL, true, false);
+        ResolvedFunction resolvedFunction = functions.getCoercion(
+                RowType.anonymous(nCopies(fieldCount, BIGINT)),
+                RowType.anonymous(nCopies(fieldCount, DOUBLE)));
+        MethodHandle wideCast = functions.getPlannerContext().getFunctionManager()
+                .getScalarFunctionImplementation(resolvedFunction, invocationConvention)
+                .getMethodHandle()
+                .asType(methodType(SqlRow.class, ConnectorSession.class, SqlRow.class));
+        Block[] fieldBlocks = new Block[fieldCount];
+        for (int field = 0; field < fieldCount; field++) {
+            fieldBlocks[field] = createLongsBlock(7L + field);
+        }
+        SqlRow wideOutput = (SqlRow) wideCast.invokeExact((ConnectorSession) SESSION, new SqlRow(0, fieldBlocks));
+        assertThat(wideOutput.getFieldCount()).isEqualTo(fieldCount);
+        assertThat(DOUBLE.getDouble(wideOutput.getRawFieldBlock(0), wideOutput.getRawIndex())).isEqualTo(7.0);
+        assertThat(DOUBLE.getDouble(wideOutput.getRawFieldBlock(fieldCount - 1), wideOutput.getRawIndex())).isEqualTo(7.0 + fieldCount - 1);
     }
 }

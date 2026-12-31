@@ -22,7 +22,7 @@ import java.util.Optional;
 import static io.airlift.slice.SizeOf.sizeOf;
 
 public class Fixed12ColumnAdapter
-        implements ColumnAdapter<int[]>
+        extends FixedWidthColumnAdapter<int[]>
 {
     public static final Fixed12ColumnAdapter FIXED12_ADAPTER = new Fixed12ColumnAdapter();
 
@@ -45,7 +45,7 @@ public class Fixed12ColumnAdapter
     }
 
     @Override
-    public void copyValue(int[] source, int sourceIndex, int[] destination, int destinationIndex)
+    protected void copyValue(int[] source, int sourceIndex, int[] destination, int destinationIndex)
     {
         destination[destinationIndex * 3] = source[sourceIndex * 3];
         destination[(destinationIndex * 3) + 1] = source[(sourceIndex * 3) + 1];
@@ -53,20 +53,59 @@ public class Fixed12ColumnAdapter
     }
 
     @Override
-    public void copyValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, int length)
+    protected void copyValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex * 3, destination, destinationIndex * 3, length * 3);
     }
 
     @Override
-    public void decodeDictionaryIds(int[] values, int offset, int length, int[] ids, int[] dictionary)
+    protected void copyScatteredValues(int[] source, int sourceIndex, int[] destination, int destinationIndex, long validBits, int length)
+    {
+        checkValidityWord(validBits, length);
+        int validCount = Long.bitCount(validBits);
+        if (validCount * 2 <= length) {
+            for (int i = 0; i < validCount; i++) {
+                int sourceOffset = (sourceIndex + i) * 3;
+                int destinationOffset = (destinationIndex + Long.numberOfTrailingZeros(validBits)) * 3;
+                destination[destinationOffset] = source[sourceOffset];
+                destination[destinationOffset + 1] = source[sourceOffset + 1];
+                destination[destinationOffset + 2] = source[sourceOffset + 2];
+                validBits &= validBits - 1;
+            }
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            destination[(destinationIndex + i) * 3] = source[sourceIndex * 3];
+            destination[((destinationIndex + i) * 3) + 1] = source[(sourceIndex * 3) + 1];
+            destination[((destinationIndex + i) * 3) + 2] = source[(sourceIndex * 3) + 2];
+            sourceIndex += (int) (validBits & 1);
+            validBits >>>= 1;
+        }
+    }
+
+    @Override
+    public void decodeDictionaryIds(int[] values, int offset, int length, int[] ids, int idsOffset, int[] dictionary)
     {
         for (int i = 0; i < length; i++) {
-            int id = 3 * ids[i];
+            int dictionaryIndex = 3 * ids[idsOffset + i];
             int destinationIndex = 3 * (offset + i);
-            values[destinationIndex] = dictionary[id];
-            values[destinationIndex + 1] = dictionary[id + 1];
-            values[destinationIndex + 2] = dictionary[id + 2];
+            values[destinationIndex] = dictionary[dictionaryIndex];
+            values[destinationIndex + 1] = dictionary[dictionaryIndex + 1];
+            values[destinationIndex + 2] = dictionary[dictionaryIndex + 2];
+        }
+    }
+
+    @Override
+    protected void decodeScatteredDictionaryIds(int[] values, int offset, long validBits, int[] ids, int idsOffset, int[] dictionary)
+    {
+        int count = Long.bitCount(validBits);
+        for (int i = 0; i < count; i++) {
+            int dictionaryIndex = 3 * ids[idsOffset + i];
+            int destinationIndex = 3 * (offset + Long.numberOfTrailingZeros(validBits));
+            values[destinationIndex] = dictionary[dictionaryIndex];
+            values[destinationIndex + 1] = dictionary[dictionaryIndex + 1];
+            values[destinationIndex + 2] = dictionary[dictionaryIndex + 2];
+            validBits &= validBits - 1;
         }
     }
 

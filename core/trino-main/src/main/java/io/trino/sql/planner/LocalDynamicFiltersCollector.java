@@ -20,12 +20,10 @@ import com.google.common.util.concurrent.ListenableFuture;
 import com.google.common.util.concurrent.SettableFuture;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.Session;
-import io.trino.metadata.FunctionPreimages;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
-import io.trino.spi.type.Type;
 import io.trino.sql.DynamicFilters.Descriptor;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.planner.plan.DynamicFilterId;
@@ -38,14 +36,12 @@ import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static io.airlift.concurrent.MoreFutures.addSuccessCallback;
 import static io.airlift.concurrent.MoreFutures.unmodifiableFuture;
-import static io.trino.SystemSessionProperties.isFunctionPreimagesEnabled;
 import static io.trino.sql.DynamicFilters.extractSourceSymbols;
-import static io.trino.sql.planner.DomainCoercer.applySaturatedCasts;
+import static io.trino.sql.DynamicFilters.translateSummaryToTupleDomain;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -100,10 +96,6 @@ public class LocalDynamicFiltersCollector
         // Iterate over dynamic filters that are collected (correspond to one of the futures), and required for filtering (correspond to one of the descriptors).
         // It is possible that some dynamic filters are collected in a different stage - and will not available here.
         // It is also possible that not all local dynamic filters are needed for this specific table scan.
-        FunctionPreimages preimages = new FunctionPreimages(
-                plannerContext.getMetadata(),
-                plannerContext.getFunctionManager(),
-                plannerContext.getTypeManager());
         List<ListenableFuture<TupleDomain<ColumnHandle>>> predicateFutures = descriptorMap.keySet().stream()
                 .filter(futures.keySet()::contains)
                 .map(filterId -> {
@@ -111,31 +103,14 @@ public class LocalDynamicFiltersCollector
                     return Futures.transform(
                             requireNonNull(futures.get(filterId), () -> format("Missing dynamic filter %s", filterId)),
                             // Construct a probe-side predicate by duplicating the resulting domain over the corresponding columns.
-                            domain -> TupleDomain.withColumnDomains(
-                                    descriptorMap.get(filterId).stream()
-                                            .collect(toImmutableMap(
-                                                    descriptor -> {
-                                                        Symbol probeSymbol = Symbol.from(descriptor.getInput());
-                                                        return requireNonNull(columnsMap.get(probeSymbol), () -> format("Missing probe column for %s", probeSymbol));
-                                                    },
-                                                    descriptor -> {
-                                                        Symbol symbol = Symbol.from(descriptor.getInput());
-                                                        Type targetType = symbol.type();
-                                                        Domain updatedDomain = descriptor.applyComparison(domain);
-                                                        if (!updatedDomain.getType().equals(targetType)) {
-                                                            if (isFunctionPreimagesEnabled(session)) {
-                                                                return preimages.castPreimage(session, updatedDomain, targetType);
-                                                            }
-                                                            return applySaturatedCasts(
-                                                                    plannerContext.getMetadata(),
-                                                                    plannerContext.getFunctionManager(),
-                                                                    plannerContext.getTypeOperators(),
-                                                                    session,
-                                                                    updatedDomain,
-                                                                    targetType);
-                                                        }
-                                                        return updatedDomain;
-                                                    }))),
+                            domain -> translateSummaryToTupleDomain(
+                                    session,
+                                    plannerContext.getMetadata(),
+                                    plannerContext.getFunctionManager(),
+                                    plannerContext.getTypeManager(),
+                                    descriptorMap.get(filterId),
+                                    domain,
+                                    columnsMap),
                             directExecutor());
                 })
                 .collect(toImmutableList());

@@ -14,7 +14,10 @@
 package io.trino.execution.buffer;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
 import com.google.common.util.concurrent.ListenableFuture;
+import io.airlift.slice.Slice;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.execution.StageId;
@@ -35,9 +38,13 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Future;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.execution.buffer.BufferResult.emptyResults;
 import static io.trino.execution.buffer.BufferState.ABORTED;
@@ -57,11 +64,16 @@ import static io.trino.execution.buffer.BufferTestUtils.createPage;
 import static io.trino.execution.buffer.BufferTestUtils.getFuture;
 import static io.trino.execution.buffer.BufferTestUtils.serializePage;
 import static io.trino.execution.buffer.BufferTestUtils.sizeOfPages;
+import static io.trino.execution.buffer.OutputBufferInfo.BUFFER_FULL_TIME_METRIC_NAME;
+import static io.trino.execution.buffer.OutputBufferInfo.MEMORY_BLOCKED_TIME_METRIC_NAME;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BROADCAST_PARTITION_ID;
 import static io.trino.execution.buffer.PipelinedOutputBuffers.BufferType.ARBITRARY;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.testing.assertions.Assert.assertEqualsIgnoreOrder;
+import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.toList;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -77,6 +89,7 @@ public class TestArbitraryOutputBuffer
     private static final List<Type> TYPES = ImmutableList.of(BIGINT);
     private static final OutputBufferId FIRST = new OutputBufferId(0);
     private static final OutputBufferId SECOND = new OutputBufferId(1);
+    private static final long READER = 0;
 
     private ScheduledExecutorService stateNotificationExecutor;
 
@@ -105,6 +118,30 @@ public class TestArbitraryOutputBuffer
         assertThatThrownBy(() -> createArbitraryBuffer(PipelinedOutputBuffers.createInitial(ARBITRARY), DataSize.ofBytes(0)))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessage("maxBufferSize must be at least 1");
+    }
+
+    @Test
+    public void testSummarizedInfoParity()
+    {
+        PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(ARBITRARY)
+                .withBuffer(FIRST, BROADCAST_PARTITION_ID)
+                .withBuffer(SECOND, BROADCAST_PARTITION_ID);
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(outputBuffers, sizeOfPages(10));
+
+        addPage(buffer, createPage(0));
+        addPage(buffer, createPage(1));
+        addPage(buffer, createPage(2));
+
+        // Read one page into FIRST's client buffer without acknowledging yet so both master and client buffers hold pages
+        BufferResult result = getBufferResult(buffer, FIRST, 0, sizeOfPages(1), MAX_WAIT);
+        OutputBufferInfo withAssignedPage = buffer.getSummarizedInfo();
+        assertThat(withAssignedPage).isEqualTo(buffer.getInfo().summarize());
+        assertThat(withAssignedPage.totalBufferedPages()).isEqualTo(3);
+
+        acknowledgeBufferResult(buffer, FIRST, result.nextToken());
+        OutputBufferInfo afterAcknowledge = buffer.getSummarizedInfo();
+        assertThat(afterAcknowledge).isEqualTo(buffer.getInfo().summarize());
+        assertThat(afterAcknowledge.totalBufferedPages()).isEqualTo(2);
     }
 
     @Test
@@ -299,6 +336,9 @@ public class TestArbitraryOutputBuffer
 
         // third page is blocked
         enqueuePage(buffer, createPage(3));
+
+        // the blocked time metrics are reported with the buffer info
+        assertThat(buffer.getInfo().metrics().orElseThrow().getMetrics()).containsOnlyKeys(BUFFER_FULL_TIME_METRIC_NAME, MEMORY_BLOCKED_TIME_METRIC_NAME);
     }
 
     @Test
@@ -476,6 +516,90 @@ public class TestArbitraryOutputBuffer
                     .describedAs("Invalid second read completion order at index: " + i)
                     .isTrue();
         }
+    }
+
+    @Test
+    public void testConsumerWithoutCreditClaimsOnePage()
+    {
+        OutputBufferId slow = new OutputBufferId(0);
+        List<OutputBufferId> fast = ImmutableList.of(new OutputBufferId(1), new OutputBufferId(2), new OutputBufferId(3));
+        PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(ARBITRARY).withBuffer(slow, 0);
+        for (int i = 0; i < fast.size(); i++) {
+            outputBuffers = outputBuffers.withBuffer(fast.get(i), i + 1);
+        }
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(outputBuffers.withNoMoreBufferIds(), sizeOfPages(10));
+
+        // a consumer without credit reads one byte, which claims a single page; the others read as much as their credit allows
+        long credit = sizeOfPages(3).toBytes();
+        ListenableFuture<BufferResult> slowRead = buffer.readAhead(slow, READER, 0, 1);
+        Map<OutputBufferId, ListenableFuture<BufferResult>> fastReads = new HashMap<>();
+        for (OutputBufferId id : fast) {
+            fastReads.put(id, buffer.readAhead(id, READER, 0, credit));
+        }
+
+        // the consumers with credit receive every other page, acknowledging each and reading on
+        int fastPages = 0;
+        for (int i = 0; i < 30; i++) {
+            addPage(buffer, createPage(i));
+            boolean progress = true;
+            while (progress) {
+                progress = false;
+                for (OutputBufferId id : fast) {
+                    if (fastReads.get(id).isDone()) {
+                        BufferResult result = getFuture(fastReads.get(id), NO_WAIT);
+                        fastPages += result.serializedPages().size();
+                        buffer.acknowledge(id, result.nextToken());
+                        fastReads.put(id, buffer.readAhead(id, READER, result.nextToken(), credit));
+                        progress = true;
+                    }
+                }
+            }
+        }
+
+        assertThat(getFuture(slowRead, NO_WAIT).serializedPages()).hasSize(1);
+        assertThat(fastPages).isEqualTo(29);
+        assertQueueState(buffer, 0, slow, 1, 0);
+    }
+
+    @Test
+    public void testReadAheadLoadsPagesPastUnacknowledgedPages()
+    {
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(
+                PipelinedOutputBuffers.createInitial(ARBITRARY).withBuffer(FIRST, 0).withNoMoreBufferIds(),
+                sizeOfPages(10));
+        long credit = sizeOfPages(10).toBytes();
+
+        addPage(buffer, createPage(0));
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(FIRST, READER, 0, credit), NO_WAIT), bufferResult(0, createPage(0)));
+
+        // a read past the page not acknowledged yet takes the next page from the shared queue
+        ListenableFuture<BufferResult> read = buffer.readAhead(FIRST, READER, 1, credit);
+        assertThat(read.isDone()).isFalse();
+        addPage(buffer, createPage(1));
+        assertBufferResultEquals(TYPES, getFuture(read, NO_WAIT), bufferResult(1, createPage(1)));
+        assertQueueState(buffer, 0, FIRST, 2, 0);
+    }
+
+    @Test
+    public void testAnsweredReadAheadClaimsNoMorePages()
+    {
+        ArbitraryOutputBuffer buffer = createArbitraryBuffer(
+                PipelinedOutputBuffers.createInitial(ARBITRARY).withBuffer(FIRST, 0).withBuffer(SECOND, 1).withNoMoreBufferIds(),
+                sizeOfPages(10));
+        long credit = sizeOfPages(10).toBytes();
+
+        // the first consumer's read takes the next page, which the consumer acknowledges before it reads again
+        ListenableFuture<BufferResult> read = buffer.readAhead(FIRST, READER, 0, credit);
+        addPage(buffer, createPage(0));
+        assertBufferResultEquals(TYPES, getFuture(read, NO_WAIT), bufferResult(0, createPage(0)));
+        buffer.acknowledge(FIRST, 1);
+
+        // the answered read claims none of the pages that arrive next, so the other consumer gets them
+        for (int i = 1; i < 4; i++) {
+            addPage(buffer, createPage(i));
+        }
+        assertQueueState(buffer, 3, FIRST, 0, 1);
+        assertBufferResultEquals(TYPES, getFuture(buffer.readAhead(SECOND, READER, 0, credit), NO_WAIT), bufferResult(0, createPage(1), createPage(2), createPage(3)));
     }
 
     @Test
@@ -977,6 +1101,125 @@ public class TestArbitraryOutputBuffer
 
         // verify second buffer has no results
         assertBufferResultEquals(TYPES, getBufferResult(buffer, SECOND, 0, sizeOfPages(1), NO_WAIT), emptyResults(TASK_INSTANCE_ID, 0, true));
+    }
+
+    @Test
+    public void testFirstReadRacesDeclarationAndEnqueue()
+            throws Exception
+    {
+        PipelinedOutputBuffers undeclared = PipelinedOutputBuffers.createInitial(ARBITRARY);
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-concurrent-%s"));
+        try {
+            for (int iteration = 0; iteration < 20_000; iteration++) {
+                ArbitraryOutputBuffer buffer = createArbitraryBuffer(undeclared, sizeOfPages(10));
+                CyclicBarrier start = new CyclicBarrier(3);
+                Future<?> producer = executor.submit(() -> {
+                    start.await();
+                    addPage(buffer, createPage(0));
+                    return null;
+                });
+                Future<?> declarer = executor.submit(() -> {
+                    start.await();
+                    buffer.setOutputBuffers(undeclared.withBuffer(FIRST, BROADCAST_PARTITION_ID));
+                    return null;
+                });
+                start.await();
+                ListenableFuture<BufferResult> read = buffer.get(FIRST, 0, sizeOfPages(1));
+                producer.get(10, SECONDS);
+                declarer.get(10, SECONDS);
+                // the read is complete once the page is enqueued, without another request
+                assertThat(read.isDone()).isTrue();
+            }
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testConcurrentEnqueueWhileAddingBuffers()
+            throws Exception
+    {
+        List<Slice> pages = IntStream.range(0, 120)
+                .mapToObj(i -> serializePage(createPage(i)))
+                .collect(toImmutableList());
+        List<List<Slice>> producerPages = Lists.partition(pages, 60);
+        List<OutputBufferId> bufferIds = IntStream.range(0, 32)
+                .mapToObj(OutputBufferId::new)
+                .collect(toImmutableList());
+        ExecutorService executor = newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-concurrent-%s"));
+        try {
+            for (int iteration = 0; iteration < 20; iteration++) {
+                ArbitraryOutputBuffer buffer = createArbitraryBuffer(PipelinedOutputBuffers.createInitial(ARBITRARY), sizeOfPages(pages.size()));
+                CyclicBarrier start = new CyclicBarrier(producerPages.size() + 1 + bufferIds.size());
+
+                List<Future<?>> producers = new ArrayList<>();
+                for (List<Slice> partition : producerPages) {
+                    producers.add(executor.submit(() -> {
+                        start.await();
+                        for (Slice page : partition) {
+                            buffer.enqueue(ImmutableList.of(page));
+                        }
+                        return null;
+                    }));
+                }
+                Future<?> declarer = executor.submit(() -> {
+                    start.await();
+                    PipelinedOutputBuffers outputBuffers = PipelinedOutputBuffers.createInitial(ARBITRARY);
+                    for (List<OutputBufferId> wave : Lists.partition(bufferIds, 8)) {
+                        ImmutableMap.Builder<OutputBufferId, Integer> waveMap = ImmutableMap.builderWithExpectedSize(wave.size());
+                        for (OutputBufferId bufferId : wave) {
+                            waveMap.put(bufferId, BROADCAST_PARTITION_ID);
+                        }
+                        outputBuffers = outputBuffers.withBuffers(waveMap.buildOrThrow());
+                        buffer.setOutputBuffers(outputBuffers);
+                    }
+                    buffer.setOutputBuffers(outputBuffers.withNoMoreBufferIds());
+                    return null;
+                });
+                List<Future<List<Slice>>> consumers = new ArrayList<>();
+                for (OutputBufferId bufferId : bufferIds) {
+                    consumers.add(executor.submit(() -> {
+                        start.await();
+                        return readAllPages(buffer, bufferId);
+                    }));
+                }
+
+                for (Future<?> producer : producers) {
+                    producer.get(10, SECONDS);
+                }
+                buffer.setNoMorePages();
+                declarer.get(10, SECONDS);
+
+                List<Slice> received = new ArrayList<>();
+                for (Future<List<Slice>> consumer : consumers) {
+                    received.addAll(consumer.get(30, SECONDS));
+                }
+                assertEqualsIgnoreOrder(received, pages);
+                assertThat(buffer.getMemoryManager().getBufferedBytes()).isZero();
+
+                bufferIds.forEach(buffer::destroy);
+                assertThat(buffer.getState()).isEqualTo(FINISHED);
+            }
+        }
+        finally {
+            executor.shutdownNow();
+        }
+    }
+
+    private static List<Slice> readAllPages(ArbitraryOutputBuffer buffer, OutputBufferId bufferId)
+    {
+        ImmutableList.Builder<Slice> pages = ImmutableList.builder();
+        long token = 0;
+        while (true) {
+            BufferResult result = getBufferResult(buffer, bufferId, token, sizeOfPages(3), new Duration(10, SECONDS));
+            if (result.bufferComplete()) {
+                return pages.build();
+            }
+            pages.addAll(result.serializedPages());
+            token = result.nextToken();
+            buffer.acknowledge(bufferId, token);
+        }
     }
 
     @Test

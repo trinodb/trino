@@ -116,6 +116,14 @@ public final class SimpleSliceInputStream
         offset += n;
     }
 
+    /**
+     * Returns the number of bytes left to read.
+     */
+    public int available()
+    {
+        return slice.length() - offset;
+    }
+
     public Slice asSlice()
     {
         return slice.slice(offset, slice.length() - offset);

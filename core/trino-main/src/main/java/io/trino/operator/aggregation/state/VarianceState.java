@@ -16,6 +16,7 @@ package io.trino.operator.aggregation.state;
 import io.trino.spi.function.AccumulatorState;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.operator.aggregation.state.Means.mergeMeans;
 
 public interface VarianceState
         extends AccumulatorState
@@ -50,11 +51,18 @@ public interface VarianceState
         if (count == 0) {
             return;
         }
+        if (getCount() == 0) {
+            // copy, because the square of a large mean can overflow
+            setCount(count);
+            setMean(mean);
+            setM2(m2);
+            return;
+        }
+
         long newCount = count + getCount();
-        double newMean = ((count * mean) + (getCount() * getMean())) / (double) newCount;
         double delta = mean - getMean();
         setM2(getM2() + m2 + delta * delta * count * getCount() / (double) newCount);
+        setMean(mergeMeans(getMean(), getCount(), mean, count));
         setCount(newCount);
-        setMean(newMean);
     }
 }

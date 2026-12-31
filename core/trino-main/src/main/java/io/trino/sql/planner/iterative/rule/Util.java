@@ -16,8 +16,12 @@ package io.trino.sql.planner.iterative.rule;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Sets;
+import io.trino.spi.block.SqlRow;
 import io.trino.spi.function.BoundSignature;
 import io.trino.spi.function.CatalogSchemaFunctionName;
+import io.trino.spi.type.RowType;
+import io.trino.spi.type.Type;
+import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.planner.PlanNodeIdAllocator;
 import io.trino.sql.planner.Symbol;
@@ -37,6 +41,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
+import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.RANK;
 import static io.trino.sql.planner.plan.TopNRankingNode.RankingType.ROW_NUMBER;
 
@@ -142,5 +147,15 @@ final class Util
             return Optional.of(RANK);
         }
         return Optional.empty();
+    }
+
+    public static List<Constant> fieldConstants(RowType type, SqlRow row)
+    {
+        ImmutableList.Builder<Constant> fields = ImmutableList.builder();
+        for (int field = 0; field < type.getFields().size(); field++) {
+            Type fieldType = type.getFields().get(field).getType();
+            fields.add(new Constant(fieldType, readNativeValue(fieldType, row.getRawFieldBlock(field), row.getRawIndex())));
+        }
+        return fields.build();
     }
 }

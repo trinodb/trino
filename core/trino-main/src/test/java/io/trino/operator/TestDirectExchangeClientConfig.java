@@ -40,7 +40,8 @@ public class TestDirectExchangeClientConfig
                 .setPageBufferClientMaxCallbackThreads("25")
                 .setClientThreads("25")
                 .setAcknowledgePages(true)
-                .setDeduplicationBufferSize(DataSize.of(32, Unit.MEGABYTE)));
+                .setDeduplicationBufferSize(DataSize.of(32, Unit.MEGABYTE))
+                .setLocalBypassEnabled(true));
     }
 
     @Test
@@ -55,6 +56,7 @@ public class TestDirectExchangeClientConfig
                 .put("exchange.page-buffer-client.max-callback-threads", "16")
                 .put("exchange.acknowledge-pages", "false")
                 .put("exchange.deduplication-buffer-size", "2MB")
+                .put("exchange.local-bypass-enabled", "false")
                 .buildOrThrow();
 
         DirectExchangeClientConfig expected = new DirectExchangeClientConfig()
@@ -65,7 +67,8 @@ public class TestDirectExchangeClientConfig
                 .setClientThreads("2")
                 .setPageBufferClientMaxCallbackThreads("16")
                 .setAcknowledgePages(false)
-                .setDeduplicationBufferSize(DataSize.of(2, Unit.MEGABYTE));
+                .setDeduplicationBufferSize(DataSize.of(2, Unit.MEGABYTE))
+                .setLocalBypassEnabled(false);
 
         assertFullMapping(properties, expected);
     }

@@ -20,6 +20,7 @@ import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.filesystem.hdfs.HdfsFileSystemFactory;
 import io.trino.filesystem.local.LocalInputFile;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.cache.ParquetFooterCache;
 import io.trino.plugin.base.metrics.FileFormatDataSourceStats;
 import io.trino.plugin.hive.orc.OrcReaderConfig;
@@ -165,7 +166,8 @@ public class BenchmarkPositionDeleteReader
                 ENCRYPTION_MANAGER_FACTORY,
                 MemoryContext.NO_LIMIT,
                 new IcebergConfig().getDomainCompactionThreshold(),
-                directExecutor());
+                directExecutor(),
+                new ParquetPrefetchLimiter(directExecutor()));
         TrinoFileSystem fileSystem = FILE_SYSTEM_FACTORY.create(SESSION);
         deleteReads = (delete, columns, tupleDomain) -> pageSourceProvider.openDeleteFile(
                 SESSION,

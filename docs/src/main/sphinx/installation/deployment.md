@@ -27,6 +27,19 @@
   trino hard nproc 128000
   ```
 
+Linux 6.17 and newer give each process its own small futex hash table, which
+tracks waiting threads. The small table reduces throughput when many queries run
+concurrently. At startup, Trino switches to the larger table of the host. The
+switch does not need any configuration. On these kernels, the server log confirms
+it with a message such as the following:
+
+```text
+Parked threads use the futex hash table of the host instead of 128 slots for this process
+```
+
+If the message is missing on such a kernel, verify that the security profile of
+the container or service allows the `prctl` system call.
+
 (requirements-java)=
 ### Java runtime environment
 
@@ -161,6 +174,35 @@ Large memory allocation beyond 32GB is recommended for production clusters.
 Because an `OutOfMemoryError` typically leaves the JVM in an
 inconsistent state, we write a heap dump, for debugging, and forcibly
 terminate the process when this occurs.
+
+(jvm-huge-pages)=
+#### Huge pages
+
+On Linux, add the following option to `etc/jvm.config`:
+
+```text
+-XX:+UseTransparentHugePages
+```
+
+The option uses transparent huge pages for the JVM heap, which reduces the CPU
+time of queries with large joins and aggregations. It requires the operating
+system to allow transparent huge pages, with a value of `madvise` or `always` in
+`/sys/kernel/mm/transparent_hugepage/enabled`. With the value `never`, the JVM
+logs a warning and starts without huge pages. The Trino Docker image already
+includes the option.
+
+When no huge page is free, the value in
+`/sys/kernel/mm/transparent_hugepage/defrag` decides what happens. With the
+default value `madvise`, the kernel first reclaims and compacts memory, so the
+first use of heap memory is slower on a host with fragmented memory. With the
+value `defer`, the heap uses small pages at first, and background threads free
+memory for huge pages and replace the small pages later.
+
+Do not add the option in the following cases:
+
+- On macOS, where the JVM does not know the option and does not start.
+- On an ARM kernel with 64 KiB memory pages, where a huge page is 512 MiB, unless
+  the server has much more memory than that.
 
 (tmp-directory)=
 #### Temporary directory

@@ -30,6 +30,7 @@ import io.trino.parquet.ParquetEncoding;
 import io.trino.parquet.ParquetTypeUtils;
 import io.trino.parquet.crypto.ColumnDecryptionContext;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
+import io.trino.parquet.reader.PageReader.IndexedPage;
 import jakarta.annotation.Nullable;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.EncodingStats;
@@ -720,16 +721,17 @@ public class TestPageReader
     }
 
     @Test
-    void testNextPageValueCountOfFlatColumn()
+    void testNextIndexedPagesOfFlatColumn()
     {
         OffsetIndexBuilder offsetIndex = OffsetIndexBuilder.getBuilder();
         offsetIndex.add(4, 100, 0);
         offsetIndex.add(104, 100, 10);
-        assertThat(createPageReader(2, 10, offsetIndex::build, 20).getNextPageValueCountOfFlatColumn()).hasValue(10);
+        // the pages do not come from a column chunk, so only the next page is given, as the index of a page is known only from its header
+        assertThat(createPageReader(2, 10, offsetIndex::build, 20).getNextIndexedPagesOfFlatColumn(8)).containsExactly(new IndexedPage(0, 10, 100));
 
         // the pages have fewer values than the offset index claims
         PageReader pageReader = createPageReader(2, 8, offsetIndex::build, 20);
-        assertThatThrownBy(pageReader::getNextPageValueCountOfFlatColumn)
+        assertThatThrownBy(() -> pageReader.getNextIndexedPagesOfFlatColumn(8))
                 .isInstanceOf(ParquetDecodingException.class)
                 .hasMessageContaining("has 10 rows in data page 0, but the page has 8 values");
     }

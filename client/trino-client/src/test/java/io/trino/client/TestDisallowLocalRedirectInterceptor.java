@@ -55,7 +55,7 @@ public class TestDisallowLocalRedirectInterceptor
         assertThat(redirector.intercept(chainWithRedirectLocation("https://www.example.com")))
                 .isNotNull();
 
-        assertThat(redirector.intercept(chainWithRedirectLocation("https://api.github.com")))
+        assertThat(redirector.intercept(chainWithRedirectLocation("https://203.0.113.1")))
                 .isNotNull();
 
         // Invalid URI

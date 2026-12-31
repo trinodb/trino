@@ -1145,8 +1145,8 @@ public final class SortedRangeSet
     private static SortedRangeSet binarySearchDiscreteIntersect(SortedRangeSet points, SortedRangeSet ranges)
     {
         BlockBuilder builder = null;
-        int expectedValues = 0;
         boolean multipleChunks = false;
+        int keptPrefix = 0;
         int from = 0;
         int pointCount = points.getRangeCount();
         for (int rangeIndex = 0; rangeIndex < ranges.getRangeCount(); rangeIndex++) {
@@ -1181,12 +1181,16 @@ public final class SortedRangeSet
             if (start == end) {
                 continue;
             }
-            if (start == 0 && end == pointCount) {
-                return points;
+            if (builder == null && start == keptPrefix) {
+                keptPrefix = end;
+                continue;
             }
             if (builder == null) {
-                expectedValues = end - start;
-                builder = points.type.createBlockBuilder(null, expectedValues);
+                builder = points.type.createBlockBuilder(null, keptPrefix + (end - start));
+                if (keptPrefix > 0) {
+                    copyDiscreteValues(points, 0, builder, keptPrefix);
+                    multipleChunks = true;
+                }
             }
             else {
                 multipleChunks = true;
@@ -1194,7 +1198,15 @@ public final class SortedRangeSet
             copyDiscreteValues(points, start, builder, end - start);
         }
         if (builder == null) {
-            return none(points.type);
+            if (keptPrefix == 0) {
+                return none(points.type);
+            }
+            if (keptPrefix == pointCount) {
+                return points;
+            }
+            builder = points.type.createBlockBuilder(null, keptPrefix);
+            copyDiscreteValues(points, 0, builder, keptPrefix);
+            return new SortedRangeSet(points.type, builder.build());
         }
         Block values = builder.build();
         // When multiple chunks grow the builder past the initial chunk size, drop excess backing capacity.
@@ -1484,10 +1496,562 @@ public final class SortedRangeSet
     public ValueSet subtract(ValueSet other)
     {
         if (typeHasNaN(type) || other instanceof FloatingPointValueSet) {
-            // The complement of a proper subset excludes NaN even when this set includes it
+            // NaN membership is subtracted separately from the ordered values
             return FloatingPointValueSet.fromRanges(this).subtract(other);
         }
-        return intersect(other.complement());
+        return subtractRanges(checkCompatibility(other));
+    }
+
+    /// Subtracts the ranges of `other` from this set without interpreting NaN membership.
+    SortedRangeSet subtractRanges(SortedRangeSet other)
+    {
+        SortedRangeSet that = checkCompatibility(other);
+
+        if (this.isNone() || that.isNone()) {
+            return this;
+        }
+        if (this == that || that.isAll()) {
+            return none(type);
+        }
+        if (this.isAll()) {
+            return that.complement();
+        }
+
+        int thisRangeCount = this.getRangeCount();
+        int thatRangeCount = that.getRangeCount();
+
+        if (this.getRangeView(thisRangeCount - 1).isFullyBefore(that.getRangeView(0))
+                || that.getRangeView(thatRangeCount - 1).isFullyBefore(this.getRangeView(0))) {
+            return this;
+        }
+
+        if (discreteSetMarker == DISCRETE) {
+            if (that.discreteSetMarker == DISCRETE) {
+                // Binary search is better than linear search for sets with large size difference
+                if (max(thisRangeCount, thatRangeCount) * 0.02 < min(thisRangeCount, thatRangeCount)) {
+                    return linearDiscreteSetSubtract(that);
+                }
+                return binarySearchDiscreteSetSubtract(that);
+            }
+            return intersect(that.complement());
+        }
+
+        return rangeSetSubtract(that);
+    }
+
+    // visible for testing
+    SortedRangeSet linearDiscreteSetSubtract(SortedRangeSet that)
+    {
+        int thisRangeCount = this.getRangeCount();
+        int thatRangeCount = that.getRangeCount();
+
+        if (inclusive == null && that.inclusive == null && values instanceof ValueBlock leftBlock && that.values instanceof ValueBlock rightBlock) {
+            if (isDirectLongComparisonValidType(type) || type instanceof DoubleType) {
+                return linearDiscreteLongSetSubtract(this, type instanceof DoubleType, leftBlock, thisRangeCount, rightBlock, thatRangeCount);
+            }
+        }
+
+        int thisIndex = 0;
+        int thatIndex = 0;
+        int runStart = 0;
+        BlockBuilder blockBuilder = null;
+
+        while (thisIndex < thisRangeCount && thatIndex < thatRangeCount) {
+            int compare = compareValues(
+                    comparisonOperator,
+                    values,
+                    boundPosition(2 * thisIndex),
+                    that.values,
+                    that.boundPosition(2 * thatIndex));
+            if (compare == 0) {
+                if (blockBuilder == null) {
+                    blockBuilder = type.createBlockBuilder(null, thisRangeCount);
+                }
+                copyDiscreteValues(this, runStart, blockBuilder, thisIndex - runStart);
+                thisIndex++;
+                thatIndex++;
+                runStart = thisIndex;
+            }
+            else if (compare < 0) {
+                thisIndex++;
+            }
+            else {
+                thatIndex++;
+            }
+        }
+
+        return finishDiscreteSubtract(this, blockBuilder, runStart, thisRangeCount);
+    }
+
+    private static SortedRangeSet linearDiscreteLongSetSubtract(
+            SortedRangeSet original,
+            boolean doubleType,
+            ValueBlock leftBlock,
+            int leftCount,
+            ValueBlock rightBlock,
+            int rightCount)
+    {
+        Type type = original.type;
+        int leftIndex = 0;
+        int rightIndex = 0;
+        int runStart = 0;
+        BlockBuilder blockBuilder = null;
+
+        while (leftIndex < leftCount && rightIndex < rightCount) {
+            long leftValue = readSortableLongKey(type, doubleType, leftBlock, leftIndex);
+            long rightValue = readSortableLongKey(type, doubleType, rightBlock, rightIndex);
+            if (leftValue == rightValue) {
+                if (blockBuilder == null) {
+                    blockBuilder = type.createBlockBuilder(null, leftCount);
+                }
+                appendValueBlockRange(leftBlock, runStart, blockBuilder, leftIndex - runStart);
+                leftIndex++;
+                rightIndex++;
+                runStart = leftIndex;
+            }
+            else if (leftValue < rightValue) {
+                leftIndex++;
+            }
+            else {
+                rightIndex++;
+            }
+        }
+
+        return finishDiscreteSubtract(original, blockBuilder, runStart, leftCount);
+    }
+
+    // visible for testing
+    SortedRangeSet binarySearchDiscreteSetSubtract(SortedRangeSet that)
+    {
+        int thisRangeCount = this.getRangeCount();
+        int thatRangeCount = that.getRangeCount();
+        boolean probeThat = thisRangeCount < thatRangeCount;
+        SortedRangeSet testRangeSet = probeThat ? this : that;
+        SortedRangeSet probeRangeSet = probeThat ? that : this;
+        int testCount = testRangeSet.getRangeCount();
+        int probeCount = probeRangeSet.getRangeCount();
+
+        int from = 0;
+        int runStart = 0;
+        BlockBuilder blockBuilder = null;
+
+        for (int testIndex = 0; testIndex < testCount; testIndex++) {
+            int testPosition = testRangeSet.boundPosition(2 * testIndex);
+            int low = from;
+            int high = probeCount - 1;
+            int found = -1;
+            while (low <= high) {
+                int mid = (low + high) >>> 1;
+                int compare = compareValues(
+                        comparisonOperator,
+                        probeRangeSet.values,
+                        probeRangeSet.boundPosition(2 * mid),
+                        testRangeSet.values,
+                        testPosition);
+                if (compare < 0) {
+                    low = mid + 1;
+                }
+                else if (compare > 0) {
+                    high = mid - 1;
+                }
+                else {
+                    found = mid;
+                    break;
+                }
+            }
+            if (found >= 0) {
+                int excludedThisIndex = probeThat ? testIndex : found;
+                if (blockBuilder == null) {
+                    blockBuilder = type.createBlockBuilder(null, thisRangeCount);
+                }
+                copyDiscreteValues(this, runStart, blockBuilder, excludedThisIndex - runStart);
+                runStart = excludedThisIndex + 1;
+                from = found + 1;
+            }
+            else {
+                from = low;
+            }
+            if (from >= probeCount) {
+                break;
+            }
+        }
+
+        return finishDiscreteSubtract(this, blockBuilder, runStart, thisRangeCount);
+    }
+
+    private static SortedRangeSet finishDiscreteSubtract(SortedRangeSet source, BlockBuilder blockBuilder, int runStart, int sourceCount)
+    {
+        if (blockBuilder == null) {
+            return source;
+        }
+        copyDiscreteValues(source, runStart, blockBuilder, sourceCount - runStart);
+        if (blockBuilder.getPositionCount() == 0) {
+            return none(source.type);
+        }
+        return buildDiscreteSet(source.type, blockBuilder, sourceCount);
+    }
+
+    // Requires this to use pair storage (inclusive != null); copyBlock does not support compact discrete sets.
+    // visible for testing
+    SortedRangeSet rangeSetSubtract(SortedRangeSet that)
+    {
+        checkState(inclusive != null, "rangeSetSubtract requires pair storage");
+        int thisRangeCount = this.getRangeCount();
+        int thatRangeCount = that.getRangeCount();
+        // Gallop past runs of non-overlapping ranges when one side is much larger than the other
+        boolean gallopThis = thisRangeCount > 64 && thatRangeCount < thisRangeCount * 0.02;
+        boolean gallopThat = thatRangeCount > 64 && thisRangeCount < thatRangeCount * 0.02;
+
+        boolean[] resultInclusive = null;
+        BlockBuilder blockBuilder = null;
+        int resultRangeIndex = 0;
+        int uncopiedThisStart = 0;
+
+        int thisIndex = 0;
+        int thatIndex = 0;
+        while (thisIndex < thisRangeCount && thatIndex < thatRangeCount) {
+            RangeView thisCurrent = this.getRangeView(thisIndex);
+            RangeView thatCurrent = that.getRangeView(thatIndex);
+            if (thatCurrent.isFullyBefore(thisCurrent)) {
+                thatIndex = gallopThat ? findFirstNotBefore(that, thatIndex + 1, thatRangeCount, thisCurrent) : thatIndex + 1;
+                continue;
+            }
+            if (thisCurrent.isFullyBefore(thatCurrent)) {
+                thisIndex = gallopThis ? findFirstNotBefore(this, thisIndex + 1, thisRangeCount, thatCurrent) : thisIndex + 1;
+                continue;
+            }
+
+            if (blockBuilder == null) {
+                // Each overlapping range in that can split at most one range in this, so thisRangeCount + overlappingThatCount bounds the output
+                int overlappingThatCount = gallopThat
+                        ? findFirstAfter(that, thatIndex, thatRangeCount, this.getRangeView(thisRangeCount - 1)) - thatIndex
+                        : thatRangeCount - thatIndex;
+                int maxResultRanges = addExact(thisRangeCount, overlappingThatCount);
+                resultInclusive = new boolean[addExact(maxResultRanges, maxResultRanges)];
+                blockBuilder = type.createBlockBuilder(null, resultInclusive.length);
+            }
+
+            int untouchedCount = thisIndex - uncopiedThisStart;
+            if (untouchedCount > 0) {
+                copyBlock(this, uncopiedThisStart * 2, blockBuilder, resultInclusive, resultRangeIndex * 2, untouchedCount);
+                resultRangeIndex += untouchedCount;
+            }
+
+            RangeView current = thisCurrent;
+            while (true) {
+                if (current.compareLowBound(thatCurrent) < 0) {
+                    writeRangeBounds(
+                            blockBuilder,
+                            resultInclusive,
+                            resultRangeIndex,
+                            current.lowInclusive,
+                            current.lowValueBlock,
+                            current.lowValuePosition,
+                            !thatCurrent.lowInclusive,
+                            thatCurrent.lowValueBlock,
+                            thatCurrent.lowValuePosition);
+                    resultRangeIndex++;
+                }
+
+                int highCompare = current.compareHighBound(thatCurrent);
+                if (highCompare > 0) {
+                    current = new RangeView(
+                            type,
+                            comparisonOperator,
+                            rangeComparisonOperator,
+                            !thatCurrent.highInclusive,
+                            thatCurrent.highValueBlock,
+                            thatCurrent.highValuePosition,
+                            current.highInclusive,
+                            current.highValueBlock,
+                            current.highValuePosition);
+                    thatIndex++;
+                    if (thatIndex >= thatRangeCount) {
+                        break;
+                    }
+                    thatCurrent = that.getRangeView(thatIndex);
+                    if (current.isFullyBefore(thatCurrent)) {
+                        break;
+                    }
+                }
+                else {
+                    if (highCompare == 0) {
+                        thatIndex++;
+                    }
+                    current = null;
+                    break;
+                }
+            }
+            if (current != null) {
+                writeRange(blockBuilder, resultInclusive, resultRangeIndex, current);
+                resultRangeIndex++;
+            }
+
+            thisIndex++;
+            uncopiedThisStart = thisIndex;
+        }
+
+        if (blockBuilder == null) {
+            return this;
+        }
+
+        int remaining = thisRangeCount - uncopiedThisStart;
+        if (remaining > 0) {
+            copyBlock(this, uncopiedThisStart * 2, blockBuilder, resultInclusive, resultRangeIndex * 2, remaining);
+            resultRangeIndex += remaining;
+        }
+
+        if (resultRangeIndex == 0) {
+            return none(type);
+        }
+
+        return buildCompactedResult(blockBuilder, resultInclusive, UNKNOWN);
+    }
+
+    private static int findFirstAfter(SortedRangeSet sortedRangeSet, int fromIndex, int toIndex, RangeView target)
+    {
+        if (target.isHighUnbounded() || !target.isFullyBefore(sortedRangeSet.getRangeView(toIndex - 1))) {
+            return toIndex;
+        }
+        int low = fromIndex;
+        int high = toIndex - 1;
+        while (low < high) {
+            int mid = (low + high) >>> 1;
+            if (target.isFullyBefore(sortedRangeSet.getRangeView(mid))) {
+                high = mid;
+            }
+            else {
+                low = mid + 1;
+            }
+        }
+        return low;
+    }
+
+    private static void writeRangeBounds(
+            BlockBuilder blockBuilder,
+            boolean[] inclusive,
+            int rangeIndex,
+            boolean lowInclusive,
+            Block lowValueBlock,
+            int lowValuePosition,
+            boolean highInclusive,
+            Block highValueBlock,
+            int highValuePosition)
+    {
+        inclusive[2 * rangeIndex] = lowInclusive;
+        inclusive[2 * rangeIndex + 1] = highInclusive;
+        blockBuilder.append(lowValueBlock.getUnderlyingValueBlock(), lowValueBlock.getUnderlyingValuePosition(lowValuePosition));
+        blockBuilder.append(highValueBlock.getUnderlyingValueBlock(), highValueBlock.getUnderlyingValuePosition(highValuePosition));
+    }
+
+    /// Intersects one or more non-empty, non-all range sets of the same type without interpreting NaN membership.
+    static SortedRangeSet intersectRanges(List<SortedRangeSet> rangeSets)
+    {
+        checkArgument(!rangeSets.isEmpty(), "rangeSets is empty");
+        if (rangeSets.size() == 1) {
+            return rangeSets.getFirst();
+        }
+        if (rangeSets.size() == 2) {
+            return rangeSets.get(0).intersect(rangeSets.get(1));
+        }
+
+        SortedRangeSet first = rangeSets.getFirst();
+        Type type = first.type;
+
+        // Fold single-range bounds into one span, collect single-point exclusions (`x <> v`)
+        // to subtract in one pass, and batch the remaining multi-range sets.
+        RangeView singleRangeBound = null;
+        SortedRangeSet singleRangeSource = null;
+        BlockBuilder excludedPointsBuilder = null;
+        List<SortedRangeSet> otherSets = null;
+
+        for (int i = 0; i < rangeSets.size(); i++) {
+            SortedRangeSet rangeSet = first.checkCompatibility(rangeSets.get(i));
+            int rangeCount = rangeSet.getRangeCount();
+            if (rangeCount == 1) {
+                RangeView range = rangeSet.getRangeView(0);
+                if (singleRangeBound == null) {
+                    singleRangeBound = range;
+                    singleRangeSource = rangeSet;
+                }
+                else if (!range.contains(singleRangeBound)) {
+                    if (singleRangeBound.contains(range)) {
+                        singleRangeBound = range;
+                        singleRangeSource = rangeSet;
+                    }
+                    else {
+                        Optional<RangeView> intersected = singleRangeBound.tryIntersect(range);
+                        if (intersected.isEmpty()) {
+                            return none(type);
+                        }
+                        singleRangeBound = intersected.get();
+                        singleRangeSource = null;
+                    }
+                }
+                continue;
+            }
+            if (rangeSet.isSinglePointGap()) {
+                if (!rangeSet.values.isNull(0) || !rangeSet.values.isNull(3)) {
+                    RangeView span = new RangeView(
+                            type,
+                            first.comparisonOperator,
+                            first.rangeComparisonOperator,
+                            rangeSet.inclusive[0],
+                            rangeSet.values,
+                            0,
+                            rangeSet.inclusive[3],
+                            rangeSet.values,
+                            3);
+                    if (singleRangeBound == null) {
+                        singleRangeBound = span;
+                        singleRangeSource = null;
+                    }
+                    else if (!span.contains(singleRangeBound)) {
+                        Optional<RangeView> intersected = singleRangeBound.tryIntersect(span);
+                        if (intersected.isEmpty()) {
+                            return none(type);
+                        }
+                        singleRangeBound = intersected.get();
+                        singleRangeSource = null;
+                    }
+                }
+                if (excludedPointsBuilder == null) {
+                    excludedPointsBuilder = type.createBlockBuilder(null, rangeSets.size() - i);
+                }
+                excludedPointsBuilder.append(rangeSet.values.getUnderlyingValueBlock(), rangeSet.values.getUnderlyingValuePosition(1));
+                continue;
+            }
+            if (otherSets == null) {
+                otherSets = new ArrayList<>();
+            }
+            otherSets.add(rangeSet);
+        }
+
+        SortedRangeSet result = null;
+        if (singleRangeBound != null) {
+            if (singleRangeSource != null) {
+                result = singleRangeSource;
+            }
+            else {
+                boolean[] boundInclusive = new boolean[2];
+                BlockBuilder boundBuilder = type.createBlockBuilder(null, 2);
+                writeRange(boundBuilder, boundInclusive, 0, singleRangeBound);
+                result = new SortedRangeSet(type, boundInclusive, boundBuilder.build(), UNKNOWN);
+            }
+        }
+
+        if (otherSets != null) {
+            result = intersectMultiRangeSets(otherSets, result);
+            if (result.isNone()) {
+                return result;
+            }
+        }
+
+        if (excludedPointsBuilder != null) {
+            SortedRangeSet excludedPoints = copyOfUnorderedValues(type, excludedPointsBuilder.build());
+            if (result == null) {
+                return excludedPoints.complement();
+            }
+            return result.subtractRanges(excludedPoints);
+        }
+
+        return requireNonNull(result, "result is null");
+    }
+
+    // Matches a two-range set with an open hole at a single value, e.g. (-inf, v) U (v, +inf) or [a, v) U (v, b]
+    private boolean isSinglePointGap()
+    {
+        return inclusive != null
+                && inclusive.length == 4
+                && !inclusive[1]
+                && !inclusive[2]
+                && compareValues(comparisonOperator, values, 1, values, 2) == 0;
+    }
+
+    private static SortedRangeSet intersectMultiRangeSets(List<SortedRangeSet> rangeSets, SortedRangeSet singleRangeBound)
+    {
+        int smallestDiscreteIndex = -1;
+        int smallestDiscreteCount = Integer.MAX_VALUE;
+        for (int i = 0; i < rangeSets.size(); i++) {
+            SortedRangeSet set = rangeSets.get(i);
+            if (set.discreteSetMarker == DISCRETE && set.getRangeCount() < smallestDiscreteCount) {
+                smallestDiscreteIndex = i;
+                smallestDiscreteCount = set.getRangeCount();
+            }
+        }
+
+        if (smallestDiscreteIndex >= 0) {
+            SortedRangeSet result = rangeSets.get(smallestDiscreteIndex);
+            if (singleRangeBound != null) {
+                result = result.intersect(singleRangeBound);
+                if (result.isNone()) {
+                    return result;
+                }
+            }
+            List<SortedRangeSet> nonDiscreteSets = null;
+            long totalNonDiscreteRanges = 0;
+            for (int i = 0; i < rangeSets.size(); i++) {
+                if (i == smallestDiscreteIndex) {
+                    continue;
+                }
+                SortedRangeSet set = rangeSets.get(i);
+                if (set.discreteSetMarker == DISCRETE) {
+                    result = result.intersect(set);
+                    if (result.isNone()) {
+                        return result;
+                    }
+                }
+                else {
+                    if (nonDiscreteSets == null) {
+                        nonDiscreteSets = new ArrayList<>();
+                    }
+                    nonDiscreteSets.add(set);
+                    totalNonDiscreteRanges += set.getRangeCount();
+                }
+            }
+            if (nonDiscreteSets != null) {
+                // When a large discrete set is combined with several small non-discrete sets (e.g. NOT BETWEENs),
+                // reduce the non-discrete sets first so the discrete set is only intersected once.
+                if (nonDiscreteSets.size() > 1 && result.getRangeCount() > totalNonDiscreteRanges) {
+                    SortedRangeSet reduced = intersectBalancedTree(nonDiscreteSets);
+                    if (reduced.isNone()) {
+                        return reduced;
+                    }
+                    return result.intersect(reduced);
+                }
+                for (SortedRangeSet set : nonDiscreteSets) {
+                    result = result.intersect(set);
+                    if (result.isNone()) {
+                        return result;
+                    }
+                }
+            }
+            return result;
+        }
+
+        SortedRangeSet result = intersectBalancedTree(rangeSets);
+        return singleRangeBound == null || result.isNone() ? result : result.intersect(singleRangeBound);
+    }
+
+    private static SortedRangeSet intersectBalancedTree(List<SortedRangeSet> rangeSets)
+    {
+        // Intersect non-discrete sets pairwise bottom-up in a balanced binary tree to avoid O(N^2) growth
+        List<SortedRangeSet> toIntersect = rangeSets;
+        while (toIntersect.size() > 1) {
+            List<SortedRangeSet> intersected = new ArrayList<>((toIntersect.size() + 1) / 2);
+            for (int i = 0; i < toIntersect.size() - 1; i += 2) {
+                SortedRangeSet merged = toIntersect.get(i).intersect(toIntersect.get(i + 1));
+                if (merged.isNone()) {
+                    return merged;
+                }
+                intersected.add(merged);
+            }
+            if (toIntersect.size() % 2 != 0) {
+                intersected.add(toIntersect.getLast());
+            }
+            toIntersect = intersected;
+        }
+        return toIntersect.getFirst();
     }
 
     public SortedRangeSet union(SortedRangeSet other)

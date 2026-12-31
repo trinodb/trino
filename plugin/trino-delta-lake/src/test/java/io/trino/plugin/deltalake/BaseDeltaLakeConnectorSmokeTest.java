@@ -22,7 +22,7 @@ import io.airlift.concurrent.MoreFutures;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
 import io.trino.Session;
-import io.trino.blob.cache.alluxio.AlluxioBlobCachePlugin;
+import io.trino.blob.cache.local.TestingLocalBlobCachePlugin;
 import io.trino.execution.QueryManager;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -272,12 +272,12 @@ public abstract class BaseDeltaLakeConnectorSmokeTest
 
     protected String getBlobCacheType()
     {
-        return "alluxio";
+        return "local";
     }
 
     protected Plugin getBlobCachePlugin()
     {
-        return new AlluxioBlobCachePlugin();
+        return new TestingLocalBlobCachePlugin();
     }
 
     protected Optional<Map<String, String>> getBlobCacheProperties()

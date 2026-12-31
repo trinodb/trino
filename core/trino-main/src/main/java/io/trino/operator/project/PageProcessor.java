@@ -14,6 +14,7 @@
 package io.trino.operator.project;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.array.ReferenceCountMap;
 import io.trino.memory.context.LocalMemoryContext;
@@ -43,13 +44,17 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.base.Verify.verifyNotNull;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.operator.WorkProcessor.ProcessState.finished;
 import static io.trino.operator.WorkProcessor.ProcessState.ofResult;
+import static io.trino.operator.project.DictionaryAwarePageProjection.makeDictionaryAware;
 import static io.trino.operator.project.SelectedPositions.positionsRange;
 import static io.trino.spi.block.DictionaryId.randomDictionaryId;
+import static java.lang.Math.max;
 import static java.util.Objects.requireNonNull;
+import static java.util.function.Function.identity;
 
 @NotThreadSafe
 public class PageProcessor
@@ -62,26 +67,36 @@ public class PageProcessor
     private final Optional<FilterEvaluator> filterEvaluator;
     private final Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier;
     private final List<PageProjection> projections;
+    // keyed by the first projection of the group
+    private final Map<Integer, PageProjectionGroup> projectionGroups;
     // identity projections return a subset of the input page and cannot expand output size
     private final boolean identityProjections;
 
     private FilterEvaluator dynamicFilterEvaluator;
     private int projectBatchSize;
+    // Every element is its own index. Grows to the largest page
+    private int[] identityPositions = new int[0];
 
     public PageProcessor(Optional<FilterEvaluator> filterEvaluator, Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier, List<? extends PageProjection> projections, OptionalInt initialBatchSize)
+    {
+        this(filterEvaluator, dynamicFilterSupplier, projections, ImmutableList.of(), initialBatchSize);
+    }
+
+    public PageProcessor(
+            Optional<FilterEvaluator> filterEvaluator,
+            Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier,
+            List<? extends PageProjection> projections,
+            List<PageProjectionGroup> projectionGroups,
+            OptionalInt initialBatchSize)
     {
         this.filterEvaluator = requireNonNull(filterEvaluator, "filterEvaluator is null");
         this.dynamicFilterSupplier = requireNonNull(dynamicFilterSupplier, "dynamicFilterSupplier is null");
         this.identityProjections = !projections.isEmpty() && projections.stream().allMatch(InputPageProjection.class::isInstance);
         this.projections = projections.stream()
-                .map(projection -> {
-                    // input projections preserve the encoding of their input on their own
-                    if (projection.getInputChannels().size() == 1 && projection.isDeterministic() && !(projection instanceof InputPageProjection)) {
-                        return new DictionaryAwarePageProjection(projection, dictionarySourceIdFunction);
-                    }
-                    return projection;
-                })
+                .map(projection -> makeDictionaryAware(projection, dictionarySourceIdFunction))
                 .collect(toImmutableList());
+        this.projectionGroups = projectionGroups.stream()
+                .collect(toImmutableMap(group -> group.getProjectionIndexes().getFirst(), identity()));
         if (identityProjections) {
             this.projectBatchSize = MAX_BATCH_SIZE;
         }
@@ -141,31 +156,23 @@ public class PageProcessor
             return WorkProcessor.of(new Page(selectedPositions.size()));
         }
 
-        if (!isAllPositions(selectedPositions, page.getPositionCount())) {
-            int[] positions;
-            int positionsOffset;
-            if (selectedPositions.isList()) {
-                positions = selectedPositions.getPositions();
-                positionsOffset = selectedPositions.getOffset();
-            }
-            else {
-                positions = new int[selectedPositions.size()];
-                positionsOffset = 0;
-                for (int index = 0; index < positions.length; index++) {
-                    positions[index] = selectedPositions.getOffset() + index;
-                }
-            }
-            if (page.trySelectPositions(positions, positionsOffset, selectedPositions.size())) {
-                selectedPositions = positionsRange(0, selectedPositions.size());
-            }
+        // Also done when all positions remain, as it tells the page that the columns not loaded by the filters are needed
+        int[] positions = selectedPositions.isList() ? selectedPositions.getPositions() : identityPositions(page.getPositionCount());
+        if (page.trySelectPositions(positions, selectedPositions.getOffset(), selectedPositions.size())) {
+            selectedPositions = positionsRange(0, selectedPositions.size());
         }
 
         return WorkProcessor.create(new ProjectSelectedPositions(session, memoryContext, metrics, page, selectedPositions));
     }
 
-    private static boolean isAllPositions(SelectedPositions selectedPositions, int positionCount)
+    private int[] identityPositions(int positionCount)
     {
-        return !selectedPositions.isList() && selectedPositions.getOffset() == 0 && selectedPositions.size() == positionCount;
+        if (identityPositions.length < positionCount) {
+            // Doubled, as the first pages of a scan have a growing number of positions
+            identityPositions = new int[max(positionCount, identityPositions.length * 2)];
+            Arrays.setAll(identityPositions, index -> index);
+        }
+        return identityPositions;
     }
 
     private class ProjectSelectedPositions
@@ -331,12 +338,16 @@ public class PageProcessor
                     blocks[i] = previouslyComputedResults[i].getRegion(0, batchSize);
                 }
                 else {
-                    SourcePage inputChannelsSourcePage = projection.getInputChannels().getInputChannels(page);
-                    long projectionStartNanos = System.nanoTime();
-                    Block result = projection.project(session, inputChannelsSourcePage, positionsBatch);
-                    metrics.recordProjectionTime(System.nanoTime() - projectionStartNanos);
+                    PageProjectionGroup group = projectionGroups.get(i);
+                    // the results of the other projections in the group are used when their turn comes
+                    if (group == null || !projectGroup(group, positionsBatch)) {
+                        SourcePage inputChannelsSourcePage = projection.getInputChannels().getInputChannels(page);
+                        long projectionStartNanos = System.nanoTime();
+                        Block result = projection.project(session, inputChannelsSourcePage, positionsBatch);
+                        metrics.recordProjectionTime(System.nanoTime() - projectionStartNanos);
 
-                    previouslyComputedResults[i] = result;
+                        previouslyComputedResults[i] = result;
+                    }
                     blocks[i] = previouslyComputedResults[i];
                 }
 
@@ -345,6 +356,26 @@ public class PageProcessor
                 }
             }
             return ProcessBatchResult.processBatchSuccess(new Page(positionsBatch.size(), blocks));
+        }
+
+        /// Returns false if the projections of the group must be evaluated one at a time.
+        private boolean projectGroup(PageProjectionGroup group, SelectedPositions positionsBatch)
+        {
+            SourcePage inputChannelsSourcePage = group.getInputChannels().getInputChannels(page);
+            long projectionStartNanos = System.nanoTime();
+            Optional<List<Block>> results = group.project(inputChannelsSourcePage, positionsBatch);
+            metrics.recordProjectionTime(System.nanoTime() - projectionStartNanos);
+            if (results.isEmpty()) {
+                return false;
+            }
+
+            List<Block> blocks = results.orElseThrow();
+            List<Integer> projectionIndexes = group.getProjectionIndexes();
+            verify(blocks.size() == projectionIndexes.size(), "Projection group returned %s blocks for %s projections", blocks.size(), projectionIndexes.size());
+            for (int i = 0; i < projectionIndexes.size(); i++) {
+                previouslyComputedResults[projectionIndexes.get(i)] = blocks.get(i);
+            }
+            return true;
         }
     }
 

@@ -14,12 +14,11 @@
 package io.trino.spi.connector;
 
 import io.airlift.slice.Slice;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 
-import java.io.Closeable;
-
 public interface RecordCursor
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * Gets the number of input bytes processed by this record cursor so far.
@@ -56,7 +55,4 @@ public interface RecordCursor
         // TODO: implement this method in subclasses and remove this default implementation
         return 0;
     }
-
-    @Override
-    void close();
 }

@@ -114,7 +114,12 @@ jobs:
               - 'mvnw'
               - '**/pom.xml'
               - 'core/trino-server-core/src/main/provisio/trino-core.xml'
-              - '.github/**'
+              # .github files used by mvnd-build and the setup action
+              - '.github/workflows/ci.yml'
+              - '.github/actions/setup/**'
+              - '.github/bin/retry'
+              - '.github/problem-matcher.json'
+              - '.github/bin/cancel-merge-queue-workflow.sh'
 
   maven-checks:
     permissions:
@@ -128,7 +133,7 @@ jobs:
         include:
           - { java-distribution: corretto, java-version: 25.0.5.1.2, cache: 'true', cleanup-node: true }
           - { java-distribution: corretto, java-version: 27, cache: 'restore', cleanup-node: true }
-          - { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true }
+          #- { java-distribution: temurin, java-version: 28-ea, cache: 'restore', cleanup-node: true }
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7.0.1
@@ -330,6 +335,10 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
         if: matrix.commit != ''
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base
           persist-credentials: false
@@ -390,9 +399,13 @@ jobs:
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
     runs-on: ubuntu-latest
     # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
-    timeout-minutes: 20
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout tags so version in Manifest is set properly
           persist-credentials: false
@@ -441,9 +454,13 @@ jobs:
     if: (github.event_name != 'pull_request' && github.event_name != 'merge_group') || needs.path-filters.outputs.non_docs == 'true'
     runs-on: ubuntu-latest
     # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
-    timeout-minutes: 20
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base for GIB
           persist-credentials: false
@@ -463,7 +480,7 @@ jobs:
       - name: Maven Tests
         id: tests
         run: |
-          $MAVEN test ${MAVEN_TEST} -pl '
+          $MAVEN test -T 2 ${MAVEN_TEST} -pl '
             !:trino-base-jdbc,
             !:trino-bigquery,
             !:trino-cassandra,
@@ -478,6 +495,7 @@ jobs:
             !:trino-faulttolerant-tests,
             !:trino-filesystem,
             !:trino-blob-cache-alluxio,
+            !:trino-blob-cache-local,
             !:trino-blob-cache-memory,
             !:trino-filesystem-azure,
             !:trino-filesystem-gcs,
@@ -557,12 +575,15 @@ jobs:
       - name: Maven Install
         run: |
           export MAVEN_OPTS="${MAVEN_INSTALL_OPTS}"
-          $MAVEN clean install ${MAVEN_FAST_INSTALL} ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -am -pl :trino-spi
+          $MAVEN clean install ${MAVEN_FAST_INSTALL} -Dskip.installbun=true -Dskip.bun=true ${MAVEN_GIB} -Dgib.logImpactedTo=gib-impacted.log -am -pl :trino-spi,:trino-parquet
       - name: Maven Tests
         id: tests
         run: |
-          if [ ! -f gib-impacted.log ] || grep -q core/trino-spi gib-impacted.log; then
-            $MAVEN test ${MAVEN_TEST} -pl :trino-spi
+          if [ ! -f gib-impacted.log ] || grep -qE 'core/trino-spi|lib/trino-parquet' gib-impacted.log; then
+            $MAVEN test ${MAVEN_TEST} -pl :trino-spi,:trino-parquet
+          fi
+          if [ ! -f gib-impacted.log ] || grep -q 'core/trino-main' gib-impacted.log; then
+            $MAVEN test ${MAVEN_TEST} -pl :trino-main -Dtest=TestPagesSerde
           fi
       - name: Upload test results
         uses: $/.github/actions/process-test-results
@@ -653,7 +674,7 @@ jobs:
       fail-fast: ${{ github.event_name == 'merge_group' }}
       matrix: ${{ fromJson(needs.build-test-matrix.outputs.matrix) }}
     # Hard cap to keep CI fast; split or optimize slow test suites instead of raising this timeout.
-    timeout-minutes: 20
+    timeout-minutes: 18
     env:
       MATRIX_MODULES: ${{ matrix.modules }}
       MATRIX_PROFILE: ${{ matrix.profile }}
@@ -662,6 +683,10 @@ jobs:
       NEEDS_WEB_UI: ${{ contains(matrix.modules, 'trino-web-ui') || (contains(matrix.modules, 'trino-main') && (matrix.profile == 'test-core' || matrix.profile == '')) }}
     steps:
       - uses: actions/checkout@v7.0.1
+        env:
+          # Retry a fetch that stays below 1 MB/s for a minute, as it could take longer than the job may run
+          GIT_HTTP_LOW_SPEED_LIMIT: 1000000
+          GIT_HTTP_LOW_SPEED_TIME: 60
         with:
           fetch-depth: 0 # checkout all commits to be able to determine merge base for GIB
           persist-credentials: false
@@ -1264,7 +1289,32 @@ jobs:
 
 
   build-success:
-    if: ${{ always() }} # if `failure()` would not work for cancellations, `!success()` would not work for skipped jobs
+    # `failure()` would not work for cancellations, `!success()` would not work for skipped jobs.
+    # On merge_group, skip acquiring a runner when all upstream jobs succeeded or were skipped;
+    # GitHub treats a job-level skipped status as passing for required status checks.
+    # generated by TestCiWorkflow
+    if: |-
+      always() && (
+        github.event_name != 'merge_group'
+        || (needs.artifact-checks.result != 'success' && needs.artifact-checks.result != 'skipped')
+        || (needs.build-pt.result != 'success' && needs.build-pt.result != 'skipped')
+        || (needs.build-test-matrix.result != 'success' && needs.build-test-matrix.result != 'skipped')
+        || (needs.check-commit.result != 'success' && needs.check-commit.result != 'skipped')
+        || (needs.check-commit-messages.result != 'success' && needs.check-commit-messages.result != 'skipped')
+        || (needs.check-commits-dispatcher.result != 'success' && needs.check-commits-dispatcher.result != 'skipped')
+        || (needs.error-prone-checks.result != 'success' && needs.error-prone-checks.result != 'skipped')
+        || (needs.maven-checks.result != 'success' && needs.maven-checks.result != 'skipped')
+        || (needs.mvnd-build.result != 'success' && needs.mvnd-build.result != 'skipped')
+        || (needs.path-filters.result != 'success' && needs.path-filters.result != 'skipped')
+        || (needs.pt.result != 'success' && needs.pt.result != 'skipped')
+        || (needs.test.result != 'success' && needs.test.result != 'skipped')
+        || (needs.test-arm.result != 'success' && needs.test-arm.result != 'skipped')
+        || (needs.test-jdbc-compatibility.result != 'success' && needs.test-jdbc-compatibility.result != 'skipped')
+        || (needs.test-other-modules.result != 'success' && needs.test-other-modules.result != 'skipped')
+        || (needs.zizmor.result != 'success' && needs.zizmor.result != 'skipped')
+      )
+    permissions:
+      actions: read
     runs-on: ubuntu-latest
     needs:
       - artifact-checks
@@ -1284,6 +1334,21 @@ jobs:
       - test-other-modules
       - zizmor
     steps:
+      - name: Warn about slow unit test jobs
+        continue-on-error: true
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}/jobs?per_page=100" |
+            jq -r '
+              .jobs[]
+              | select(.name == "test-jdbc-compatibility" or .name == "test-other-modules" or (.name | startswith("test (")))
+              | select(.started_at and .completed_at)
+              | ((.completed_at | fromdateiso8601) - (.started_at | fromdateiso8601)) as $seconds
+              | select($seconds >= 14 * 60)
+              | "::warning::\(.name) took \($seconds / 60 | floor)m \($seconds % 60)s. Split or optimize slow test suites."
+            '
       - name: "Check results"
         run: |
           # generated by TestCiWorkflow

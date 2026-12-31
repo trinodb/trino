@@ -398,6 +398,27 @@ public class TestListagg
     }
 
     @Test
+    void testGroupingWithPartialAggregation()
+    {
+        // Use an unordered function call so the planner can split listagg into partial and final aggregations
+        assertThat(assertions.query(
+                """
+                SELECT id, array_sort(split("listagg"(value, ',', true, '...', false), ','))
+                FROM (
+                     VALUES (1, 'a'), (2, 'b'), (1, 'c'), (2, 'd'), (1, 'e'), (3, NULL)
+                ) t(id, value)
+                GROUP BY id
+                """))
+                .matches(
+                        """
+                        VALUES
+                            (1, ARRAY[VARCHAR 'a', 'c', 'e']),
+                            (2, ARRAY[VARCHAR 'b', 'd']),
+                            (3, NULL)
+                        """);
+    }
+
+    @Test
     void testListaggWindow()
     {
         assertThat(assertions.query(

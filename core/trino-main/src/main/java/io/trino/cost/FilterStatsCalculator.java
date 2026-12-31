@@ -13,10 +13,9 @@
  */
 package io.trino.cost;
 
-import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
-import com.google.common.collect.ListMultimap;
+import com.google.common.collect.ImmutableSet;
 import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.spi.type.Type;
@@ -40,14 +39,16 @@ import io.trino.sql.planner.SymbolAllocator;
 import io.trino.util.DisjointSet;
 import jakarta.annotation.Nullable;
 
+import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalDouble;
 import java.util.Set;
-import java.util.stream.IntStream;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.SystemSessionProperties.getFilterConjunctionIndependenceFactor;
@@ -63,7 +64,6 @@ import static io.trino.spi.statistics.StatsUtil.toStatsRepresentation;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.sql.DynamicFilters.isDynamicFilter;
 import static io.trino.sql.ir.ComparisonOperator.EQUAL;
-import static io.trino.sql.ir.IrExpressions.comparison;
 import static io.trino.sql.ir.IrExpressions.isConstantNull;
 import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrExpressions.not;
@@ -304,26 +304,70 @@ public class FilterStatsCalculator
         @Override
         protected PlanNodeStatsEstimate visitIn(In node, Void context)
         {
-            List<PlanNodeStatsEstimate> equalityEstimates = node.valueList().stream()
-                    // A constant item left by the optimizer never equals a constant value
-                    .filter(inValue -> !(inValue instanceof Constant && node.value() instanceof Constant))
-                    .map(inValue -> process(comparison(plannerContext.getMetadata(), getCharVarcharCoercion(session), EQUAL, node.value(), inValue)))
-                    .collect(toImmutableList());
-
-            if (equalityEstimates.stream().anyMatch(PlanNodeStatsEstimate::isOutputRowCountUnknown)) {
-                return PlanNodeStatsEstimate.unknown();
-            }
-
-            PlanNodeStatsEstimate inEstimate = equalityEstimates.stream()
-                    .reduce(PlanNodeStatsEstimateMath::addStatsAndSumDistinctValues)
-                    .orElse(PlanNodeStatsEstimate.unknown());
-
-            if (inEstimate.isOutputRowCountUnknown()) {
-                return PlanNodeStatsEstimate.unknown();
-            }
-
             SymbolStatsEstimate valueStats = getExpressionStats(node.value());
             if (valueStats.isUnknown()) {
+                return PlanNodeStatsEstimate.unknown();
+            }
+
+            Optional<Symbol> valueSymbol = node.value() instanceof Reference reference
+                    ? Optional.of(Symbol.from(reference))
+                    : Optional.empty();
+            Set<Symbol> valueSymbols = extractUnique(node.value());
+            FilterExpressionStatsCalculatingVisitor narrowedValueVisitor =
+                    new FilterExpressionStatsCalculatingVisitor(narrowInput(valueSymbols), session);
+
+            PlanNodeStatsEstimate inEstimate = null;
+            for (Expression inValue : node.valueList()) {
+                // A constant item left by the optimizer never equals a constant value
+                if (inValue instanceof Constant && node.value() instanceof Constant) {
+                    continue;
+                }
+
+                FilterExpressionStatsCalculatingVisitor equalityVisitor;
+                if (inValue instanceof Constant) {
+                    equalityVisitor = narrowedValueVisitor;
+                }
+                else {
+                    Set<Symbol> inValueSymbols = extractUnique(inValue);
+                    if (inValueSymbols.isEmpty() || valueSymbols.containsAll(inValueSymbols)) {
+                        equalityVisitor = narrowedValueVisitor;
+                    }
+                    else {
+                        ImmutableSet<Symbol> equalitySymbols = ImmutableSet.<Symbol>builderWithExpectedSize(valueSymbols.size() + inValueSymbols.size())
+                                .addAll(valueSymbols)
+                                .addAll(inValueSymbols)
+                                .build();
+                        equalityVisitor = new FilterExpressionStatsCalculatingVisitor(narrowInput(equalitySymbols), session);
+                    }
+                }
+
+                PlanNodeStatsEstimate equalityEstimate = normalizer.normalize(equalityVisitor.estimateComparison(EQUAL, node.value(), inValue));
+                if (equalityEstimate.isOutputRowCountUnknown()) {
+                    return PlanNodeStatsEstimate.unknown();
+                }
+
+                // Only outputRowCount and valueSymbol stats are read from inEstimate; keep only valueSymbol
+                // when folding across items so the reduction stays O(K) even if valueList references symbols.
+                if (valueSymbol.isPresent()) {
+                    Symbol symbol = valueSymbol.get();
+                    Map<Symbol, SymbolStatsEstimate> equalitySymbolStats = equalityEstimate.getSymbolStatistics();
+                    if (equalitySymbolStats.size() > 1 || (equalitySymbolStats.size() == 1 && !equalitySymbolStats.containsKey(symbol))) {
+                        SymbolStatsEstimate symbolStats = equalitySymbolStats.get(symbol);
+                        equalityEstimate = new PlanNodeStatsEstimate(
+                                equalityEstimate.getOutputRowCount(),
+                                symbolStats != null ? ImmutableMap.of(symbol, symbolStats) : ImmutableMap.of());
+                    }
+                }
+                else if (!equalityEstimate.getSymbolStatistics().isEmpty()) {
+                    equalityEstimate = new PlanNodeStatsEstimate(equalityEstimate.getOutputRowCount(), ImmutableMap.of());
+                }
+
+                inEstimate = inEstimate == null
+                        ? equalityEstimate
+                        : addStatsAndSumDistinctValues(inEstimate, equalityEstimate);
+            }
+
+            if (inEstimate == null || inEstimate.isOutputRowCountUnknown()) {
                 return PlanNodeStatsEstimate.unknown();
             }
 
@@ -332,13 +376,32 @@ public class FilterStatsCalculator
             PlanNodeStatsEstimate.Builder result = PlanNodeStatsEstimate.buildFrom(input);
             result.setOutputRowCount(min(inEstimate.getOutputRowCount(), notNullValuesBeforeIn));
 
-            if (node.value() instanceof Reference reference) {
-                Symbol valueSymbol = Symbol.from(reference);
-                SymbolStatsEstimate newSymbolStats = inEstimate.getSymbolStatistics(valueSymbol)
+            if (valueSymbol.isPresent()) {
+                Symbol symbol = valueSymbol.get();
+                SymbolStatsEstimate newSymbolStats = inEstimate.getSymbolStatistics(symbol)
                         .mapDistinctValuesCount(newDistinctValuesCount -> min(newDistinctValuesCount, valueStats.getDistinctValuesCount()));
-                result.addSymbolStatistics(valueSymbol, newSymbolStats);
+                result.addSymbolStatistics(symbol, newSymbolStats);
             }
             return result.build();
+        }
+
+        private PlanNodeStatsEstimate narrowInput(Set<Symbol> symbols)
+        {
+            if (symbols.isEmpty()) {
+                return new PlanNodeStatsEstimate(input.getOutputRowCount(), ImmutableMap.of());
+            }
+            Map<Symbol, SymbolStatsEstimate> inputSymbolStats = input.getSymbolStatistics();
+            if (inputSymbolStats.isEmpty()) {
+                return input;
+            }
+            ImmutableMap.Builder<Symbol, SymbolStatsEstimate> narrowed = ImmutableMap.builderWithExpectedSize(symbols.size());
+            for (Symbol symbol : symbols) {
+                SymbolStatsEstimate symbolStats = inputSymbolStats.get(symbol);
+                if (symbolStats != null) {
+                    narrowed.put(symbol, symbolStats);
+                }
+            }
+            return new PlanNodeStatsEstimate(input.getOutputRowCount(), narrowed.buildOrThrow());
         }
 
         @SuppressWarnings("ArgumentSelectionDefectChecker")
@@ -429,45 +492,47 @@ public class FilterStatsCalculator
             return ImmutableList.of(terms);
         }
 
-        ListMultimap<Expression, Symbol> expressionUniqueSymbols = ArrayListMultimap.create();
-        terms.forEach(expression -> expressionUniqueSymbols.putAll(expression, extractUnique(expression)));
+        List<Set<Symbol>> termSymbols = new ArrayList<>(terms.size());
         // Partition symbols into disjoint sets such that the symbols belonging to different disjoint sets
         // do not appear together in any expression.
         DisjointSet<Symbol> symbolsPartitioner = new DisjointSet<>();
         for (Expression term : terms) {
-            List<Symbol> expressionSymbols = expressionUniqueSymbols.get(term);
+            Set<Symbol> expressionSymbols = extractUnique(term);
+            termSymbols.add(expressionSymbols);
             if (expressionSymbols.isEmpty()) {
                 continue;
             }
-            // Ensure that symbol is added to DisjointSet when there is only one symbol in the list
-            symbolsPartitioner.find(expressionSymbols.get(0));
-            for (int i = 1; i < expressionSymbols.size(); i++) {
-                symbolsPartitioner.findAndUnion(expressionSymbols.get(0), expressionSymbols.get(i));
+            Iterator<Symbol> iterator = expressionSymbols.iterator();
+            Symbol first = iterator.next();
+            // Ensure that symbol is added to DisjointSet when there is only one symbol in the set
+            symbolsPartitioner.find(first);
+            while (iterator.hasNext()) {
+                symbolsPartitioner.findAndUnion(first, iterator.next());
             }
         }
 
-        // Use disjoint sets of symbols to partition the given list of expressions
-        List<Set<Symbol>> symbolPartitions = ImmutableList.copyOf(symbolsPartitioner.getEquivalentClasses());
-        checkState(symbolPartitions.size() <= terms.size(), "symbolPartitions size exceeds number of expressions");
-        ListMultimap<Integer, Expression> expressionPartitions = ArrayListMultimap.create();
-        for (Expression term : terms) {
-            List<Symbol> expressionSymbols = expressionUniqueSymbols.get(term);
-            int expressionPartitionId;
+        // Group terms by the root of their symbols' set, in order of first appearance.
+        // Terms with no symbols form one group placed last, because the combined estimate depends on group order.
+        Map<Symbol, List<Expression>> expressionsByGroup = new LinkedHashMap<>();
+        List<Expression> symbollessTerms = new ArrayList<>();
+        for (int i = 0; i < terms.size(); i++) {
+            Expression term = terms.get(i);
+            Set<Symbol> expressionSymbols = termSymbols.get(i);
             if (expressionSymbols.isEmpty()) {
-                expressionPartitionId = symbolPartitions.size(); // For expressions with no symbols
+                symbollessTerms.add(term);
             }
             else {
-                Symbol symbol = expressionSymbols.get(0); // Lookup any symbol to find the partition id
-                expressionPartitionId = IntStream.range(0, symbolPartitions.size())
-                        .filter(partition -> symbolPartitions.get(partition).contains(symbol))
-                        .findFirst()
-                        .orElseThrow();
+                Symbol groupKey = symbolsPartitioner.find(expressionSymbols.iterator().next());
+                expressionsByGroup.computeIfAbsent(groupKey, _ -> new ArrayList<>()).add(term);
             }
-            expressionPartitions.put(expressionPartitionId, term);
         }
 
-        return expressionPartitions.keySet().stream()
-                .map(expressionPartitions::get)
-                .collect(toImmutableList());
+        ImmutableList.Builder<List<Expression>> groups = ImmutableList.builderWithExpectedSize(
+                expressionsByGroup.size() + (symbollessTerms.isEmpty() ? 0 : 1));
+        groups.addAll(expressionsByGroup.values());
+        if (!symbollessTerms.isEmpty()) {
+            groups.add(symbollessTerms);
+        }
+        return groups.build();
     }
 }

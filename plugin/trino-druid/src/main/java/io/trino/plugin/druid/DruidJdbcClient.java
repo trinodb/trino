@@ -81,7 +81,6 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.ResolverStyle;
 import java.util.ArrayList;
-import java.util.Calendar;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
@@ -89,7 +88,6 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
-import java.util.TimeZone;
 import java.util.function.BiFunction;
 import java.util.function.Consumer;
 
@@ -162,9 +160,6 @@ public class DruidJdbcClient
     private final ConnectorExpressionRewriter<ParameterizedExpression> connectorExpressionRewriter;
     private final AggregateFunctionRewriter<JdbcExpression, ?> aggregateFunctionRewriter;
 
-    // TODO We could also re-evaluate this logic by using a new Calendar for each row if necessary
-    private static final Calendar UTC_CALENDAR = Calendar.getInstance(TimeZone.getTimeZone(UTC));
-
     private static final DateTimeFormatter LOCAL_DATE_TIME = new DateTimeFormatterBuilder()
             .parseCaseInsensitive()
             .append(ISO_LOCAL_DATE)
@@ -209,6 +204,12 @@ public class DruidJdbcClient
     public Collection<String> listSchemas(Connection connection)
     {
         return ImmutableSet.of(DRUID_SCHEMA);
+    }
+
+    @Override
+    protected boolean filterRemoteSchema(String schemaName)
+    {
+        return DRUID_SCHEMA.equals(schemaName);
     }
 
     // Overridden to filter out tables that don't match schemaTableName
@@ -332,8 +333,9 @@ public class DruidJdbcClient
         return ColumnMapping.longMapping(
                 timestampType,
                 (resultSet, columnIndex) -> {
-                    // Druid's ResultSet depends on JDBC Connection TimeZone, so we pass the Calendar to get the result at UTC.
-                    Instant instant = Instant.ofEpochMilli(resultSet.getTimestamp(columnIndex, UTC_CALENDAR).getTime());
+                    // Avatica returns Druid timestamps as epoch millis. Reading them through getTimestamp(Calendar) would
+                    // round-trip through the JVM default time zone, which shifts values that fall into a DST gap.
+                    Instant instant = Instant.ofEpochMilli(resultSet.getLong(columnIndex));
                     LocalDateTime timestamp = LocalDateTime.ofInstant(instant, UTC);
                     return toTrinoTimestamp(timestampType, timestamp);
                 },

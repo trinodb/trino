@@ -29,7 +29,6 @@ import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.Optional;
 
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.spi.StandardErrorCode.FUNCTION_IMPLEMENTATION_ERROR;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingSession.testSessionBuilder;
@@ -108,7 +107,7 @@ public class TestCreateAndAlterTableColumnTypeCoercion
     @AfterAll
     public final void destroyQueryRunner()
     {
-        closeAllRuntimeException(queryRunner);
+        queryRunner.close();
         queryRunner = null;
     }
 }

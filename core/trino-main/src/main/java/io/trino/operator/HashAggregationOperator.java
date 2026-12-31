@@ -19,15 +19,14 @@ import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.memory.context.CoarseGrainLocalMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.operator.aggregation.Aggregator;
 import io.trino.operator.aggregation.AggregatorFactory;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.builder.HashAggregationBuilder;
 import io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder;
 import io.trino.operator.aggregation.builder.SpillableHashAggregationBuilder;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.aggregation.partial.SkipAggregationBuilder;
 import io.trino.spi.Page;
-import io.trino.spi.PageBuilder;
 import io.trino.spi.type.Type;
 import io.trino.spiller.SpillerFactory;
 import io.trino.sql.planner.plan.AggregationNode.Step;
@@ -42,8 +41,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
 import static io.trino.memory.context.CoarseGrainLocalMemoryContext.DEFAULT_GRANULARITY;
-import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.toTypes;
-import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.operator.aggregation.builder.InMemoryHashAggregationBuilder.buildGlobalAggregationOutput;
 import static java.util.Objects.requireNonNull;
 
 public class HashAggregationOperator
@@ -66,11 +64,13 @@ public class HashAggregationOperator
 
         private final int expectedGroups;
         private final Optional<DataSize> maxPartialMemory;
+        private final OptionalInt groupLimit;
         private final boolean spillEnabled;
         private final DataSize memoryLimitForMerge;
         private final DataSize memoryLimitForMergeWithMemory;
         private final SpillerFactory spillerFactory;
         private final FlatHashStrategyCompiler hashStrategyCompiler;
+        private final FusedAggregationCompiler fusedAggregationCompiler;
         private final Optional<PartialAggregationController> partialAggregationController;
         private final long memorySyncThreshold;
 
@@ -89,6 +89,7 @@ public class HashAggregationOperator
                 int expectedGroups,
                 Optional<DataSize> maxPartialMemory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
+                FusedAggregationCompiler fusedAggregationCompiler,
                 Optional<PartialAggregationController> partialAggregationController)
         {
             this(operatorId,
@@ -102,6 +103,7 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    OptionalInt.empty(),
                     false,
                     DataSize.of(0, MEGABYTE),
                     DataSize.of(0, MEGABYTE),
@@ -109,10 +111,15 @@ public class HashAggregationOperator
                         throw new UnsupportedOperationException();
                     },
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController,
                     DEFAULT_GRANULARITY);
         }
 
+        /**
+         * Once {@code groupLimit} groups exist, rows of any other group may be skipped, so the output may be only
+         * some of the groups. This is only valid for a single or final aggregation whose output is limited to that many rows.
+         */
         public HashAggregationOperatorFactory(
                 int operatorId,
                 PlanNodeId planNodeId,
@@ -125,10 +132,12 @@ public class HashAggregationOperator
                 OptionalInt groupIdChannel,
                 int expectedGroups,
                 Optional<DataSize> maxPartialMemory,
+                OptionalInt groupLimit,
                 boolean spillEnabled,
                 DataSize unspillMemoryLimit,
                 SpillerFactory spillerFactory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
+                FusedAggregationCompiler fusedAggregationCompiler,
                 Optional<PartialAggregationController> partialAggregationController)
         {
             this(operatorId,
@@ -142,11 +151,13 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    groupLimit,
                     spillEnabled,
                     unspillMemoryLimit,
                     DataSize.succinctBytes((long) (unspillMemoryLimit.toBytes() * MERGE_WITH_MEMORY_RATIO)),
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController,
                     DEFAULT_GRANULARITY);
         }
@@ -164,11 +175,13 @@ public class HashAggregationOperator
                 OptionalInt groupIdChannel,
                 int expectedGroups,
                 Optional<DataSize> maxPartialMemory,
+                OptionalInt groupLimit,
                 boolean spillEnabled,
                 DataSize memoryLimitForMerge,
                 DataSize memoryLimitForMergeWithMemory,
                 SpillerFactory spillerFactory,
                 FlatHashStrategyCompiler hashStrategyCompiler,
+                FusedAggregationCompiler fusedAggregationCompiler,
                 Optional<PartialAggregationController> partialAggregationController,
                 long memorySyncThreshold)
         {
@@ -183,11 +196,14 @@ public class HashAggregationOperator
             this.aggregatorFactories = ImmutableList.copyOf(aggregatorFactories);
             this.expectedGroups = expectedGroups;
             this.maxPartialMemory = requireNonNull(maxPartialMemory, "maxPartialMemory is null");
+            this.groupLimit = requireNonNull(groupLimit, "groupLimit is null");
+            checkArgument(groupLimit.isEmpty() || !step.isOutputPartial(), "group limit is only valid for a single or final aggregation");
             this.spillEnabled = spillEnabled;
             this.memoryLimitForMerge = requireNonNull(memoryLimitForMerge, "memoryLimitForMerge is null");
             this.memoryLimitForMergeWithMemory = requireNonNull(memoryLimitForMergeWithMemory, "memoryLimitForMergeWithMemory is null");
             this.spillerFactory = requireNonNull(spillerFactory, "spillerFactory is null");
             this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
+            this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
             this.partialAggregationController = requireNonNull(partialAggregationController, "partialAggregationController is null");
             this.memorySyncThreshold = memorySyncThreshold;
         }
@@ -209,11 +225,13 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    groupLimit,
                     spillEnabled,
                     memoryLimitForMerge,
                     memoryLimitForMergeWithMemory,
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController,
                     memorySyncThreshold);
         }
@@ -239,11 +257,13 @@ public class HashAggregationOperator
                     groupIdChannel,
                     expectedGroups,
                     maxPartialMemory,
+                    groupLimit,
                     spillEnabled,
                     memoryLimitForMerge,
                     memoryLimitForMergeWithMemory,
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     partialAggregationController.map(PartialAggregationController::duplicate),
                     memorySyncThreshold);
         }
@@ -260,11 +280,13 @@ public class HashAggregationOperator
     private final OptionalInt groupIdChannel;
     private final int expectedGroups;
     private final Optional<DataSize> maxPartialMemory;
+    private final OptionalInt groupLimit;
     private final boolean spillEnabled;
     private final DataSize memoryLimitForMerge;
     private final DataSize memoryLimitForMergeWithMemory;
     private final SpillerFactory spillerFactory;
     private final FlatHashStrategyCompiler flatHashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final long memorySyncThreshold;
     private final AggregationMetrics aggregationMetrics = new AggregationMetrics();
 
@@ -292,11 +314,13 @@ public class HashAggregationOperator
             OptionalInt groupIdChannel,
             int expectedGroups,
             Optional<DataSize> maxPartialMemory,
+            OptionalInt groupLimit,
             boolean spillEnabled,
             DataSize memoryLimitForMerge,
             DataSize memoryLimitForMergeWithMemory,
             SpillerFactory spillerFactory,
             FlatHashStrategyCompiler flatHashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             Optional<PartialAggregationController> partialAggregationController,
             long memorySyncThreshold)
     {
@@ -316,11 +340,13 @@ public class HashAggregationOperator
         this.produceDefaultOutput = produceDefaultOutput;
         this.expectedGroups = expectedGroups;
         this.maxPartialMemory = requireNonNull(maxPartialMemory, "maxPartialMemory is null");
+        this.groupLimit = requireNonNull(groupLimit, "groupLimit is null");
         this.spillEnabled = spillEnabled;
         this.memoryLimitForMerge = requireNonNull(memoryLimitForMerge, "memoryLimitForMerge is null");
         this.memoryLimitForMergeWithMemory = requireNonNull(memoryLimitForMergeWithMemory, "memoryLimitForMergeWithMemory is null");
         this.spillerFactory = requireNonNull(spillerFactory, "spillerFactory is null");
         this.flatHashStrategyCompiler = requireNonNull(flatHashStrategyCompiler, "hashStrategyCompiler is null");
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.memorySyncThreshold = memorySyncThreshold;
 
         this.memoryContext = new CoarseGrainLocalMemoryContext(operatorContext.localUserMemoryContext(), memorySyncThreshold);
@@ -411,7 +437,9 @@ public class HashAggregationOperator
                         false, // spillable
                         operatorContext,
                         maxPartialMemory,
+                        groupLimit,
                         flatHashStrategyCompiler,
+                        fusedAggregationCompiler,
                         () -> {
                             memoryContext.setBytes(((InMemoryHashAggregationBuilder) aggregationBuilder).getSizeInMemory());
                             if (step.isOutputPartial() && maxPartialMemory.isPresent()) {
@@ -423,6 +451,7 @@ public class HashAggregationOperator
                         aggregationMetrics);
             }
             else {
+                // the group limit is not applied, since later rows of an already spilled group would be skipped, leaving it incomplete
                 aggregationBuilder = new SpillableHashAggregationBuilder(
                         aggregatorFactories,
                         step,
@@ -434,6 +463,7 @@ public class HashAggregationOperator
                         memoryLimitForMergeWithMemory,
                         spillerFactory,
                         flatHashStrategyCompiler,
+                        fusedAggregationCompiler,
                         aggregationMetrics,
                         memorySyncThreshold);
             }
@@ -493,7 +523,10 @@ public class HashAggregationOperator
                 if (totalInputRowsProcessed == 0 && produceDefaultOutput) {
                     // global aggregations always generate an output row with the default aggregation output (e.g. 0 for COUNT, NULL for SUM)
                     finished = true;
-                    return getGlobalAggregationOutput();
+                    if (globalAggregationGroupIds.isEmpty()) {
+                        return null;
+                    }
+                    return buildGlobalAggregationOutput(groupByTypes, globalAggregationGroupIds, groupIdChannel, aggregatorFactories, aggregationMetrics);
                 }
 
                 if (aggregationBuilder == null) {
@@ -559,39 +592,5 @@ public class HashAggregationOperator
             aggregationBuilder = null;
         }
         memoryContext.setBytes(0);
-    }
-
-    private Page getGlobalAggregationOutput()
-    {
-        // global aggregation output page will only be constructed once,
-        // so a new PageBuilder is constructed (instead of using PageBuilder.reset)
-        PageBuilder output = new PageBuilder(globalAggregationGroupIds.size(), toTypes(groupByTypes, aggregatorFactories));
-
-        for (int groupId : globalAggregationGroupIds) {
-            output.declarePosition();
-            int channel = 0;
-
-            while (channel < groupByTypes.size()) {
-                if (channel == groupIdChannel.orElseThrow()) {
-                    BIGINT.writeLong(output.getBlockBuilder(channel), groupId);
-                }
-                else {
-                    output.getBlockBuilder(channel).appendNull();
-                }
-                channel++;
-            }
-
-            for (AggregatorFactory aggregatorFactory : aggregatorFactories) {
-                Aggregator aggregator = aggregatorFactory.createAggregator(aggregationMetrics);
-                aggregator.prepareFinal(UpdateMemory.NOOP);
-                aggregator.evaluate(output.getBlockBuilder(channel));
-                channel++;
-            }
-        }
-
-        if (output.isEmpty()) {
-            return null;
-        }
-        return output.build();
     }
 }

@@ -15,6 +15,7 @@ package io.trino.execution;
 
 import io.trino.node.InternalNode;
 import io.trino.spi.QueryId;
+import io.trino.sql.planner.runtimeconstraint.RuntimeConstraintId;
 
 import java.net.URI;
 
@@ -27,4 +28,7 @@ public interface LocationFactory
     URI createTaskLocation(InternalNode node, TaskId taskId);
 
     URI createMemoryInfoLocation(InternalNode node);
+
+    /// The location on this node of the binary payload of a FINAL runtime constraint snapshot.
+    URI createLocalRuntimeConstraintPayloadLocation(QueryId queryId, RuntimeConstraintId constraintId, long version);
 }

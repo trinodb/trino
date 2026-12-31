@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.metadata.ResolvedFunction;
 import io.trino.spi.TrinoException;
@@ -31,6 +32,7 @@ import io.trino.sql.planner.SymbolAllocator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.sql.DynamicFilters.isDynamicFilter;
@@ -48,6 +50,12 @@ public class EvaluateCall
     public EvaluateCall(PlannerContext context)
     {
         evaluator = context.getExpressionEvaluator();
+    }
+
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Call.class);
     }
 
     @Override

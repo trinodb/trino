@@ -31,8 +31,10 @@ import io.trino.spi.Page;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.CatalogVersion;
 import io.trino.spi.exchange.ExchangeId;
+import io.trino.spi.metrics.Metrics;
 import io.trino.spi.type.Type;
 import io.trino.split.RemoteSplit;
+import io.trino.sql.planner.plan.PlanFragmentId;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.util.Ciphers;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
@@ -40,6 +42,7 @@ import it.unimi.dsi.fastutil.ints.IntSet;
 
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Consumer;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
@@ -63,12 +66,15 @@ public class ExchangeOperator
         private final RetryPolicy retryPolicy;
         private final ExchangeManagerRegistry exchangeManagerRegistry;
         private final List<Type> types;
+        private final List<PlanFragmentId> sourceFragmentIds;
         private ExchangeDataSource exchangeDataSource;
         private boolean closed;
 
         private final NoMoreSplitsTracker noMoreSplitsTracker = new NoMoreSplitsTracker();
         private int nextOperatorInstanceId;
 
+        /// `sourceFragmentIds` are the fragments producing the exchange's rows, to whose tasks it sends the runtime
+        /// constraint requests on them.
         public ExchangeOperatorFactory(
                 int operatorId,
                 PlanNodeId sourceId,
@@ -76,7 +82,8 @@ public class ExchangeOperator
                 PagesSerdeFactory serdeFactory,
                 RetryPolicy retryPolicy,
                 ExchangeManagerRegistry exchangeManagerRegistry,
-                List<Type> types)
+                List<Type> types,
+                List<PlanFragmentId> sourceFragmentIds)
         {
             this.operatorId = operatorId;
             this.sourceId = requireNonNull(sourceId, "sourceId is null");
@@ -85,6 +92,7 @@ public class ExchangeOperator
             this.retryPolicy = requireNonNull(retryPolicy, "retryPolicy is null");
             this.exchangeManagerRegistry = requireNonNull(exchangeManagerRegistry, "exchangeManagerRegistry is null");
             this.types = ImmutableList.copyOf(requireNonNull(types, "types is null"));
+            this.sourceFragmentIds = ImmutableList.copyOf(requireNonNull(sourceFragmentIds, "sourceFragmentIds is null"));
         }
 
         @Override
@@ -104,7 +112,7 @@ public class ExchangeOperator
                 // Postponing this decision until scheduling allows to dynamically change the exchange type as part of an adaptive query re-planning.
                 // LazyExchangeDataSource allows to choose an exchange source implementation based on the information received from a split.
                 TaskId taskId = taskContext.getTaskId();
-                exchangeDataSource = new LazyExchangeDataSource(
+                ExchangeDataSource dataSource = new LazyExchangeDataSource(
                         taskId.queryId(),
                         new ExchangeId(format("direct-exchange-%s-%s", taskId.stageId().id(), sourceId)),
                         taskContext.getSession().getQuerySpan(),
@@ -114,6 +122,10 @@ public class ExchangeOperator
                         retryPolicy,
                         exchangeManagerRegistry,
                         () -> taskContext.remoteSourceAbandoned(sourceId));
+                // all instances of this operator in the pipeline share the data source, so its info and metrics are reported once for the pipeline
+                operatorContext.setPipelineOperatorInfoSupplier(dataSource::getInfo);
+                operatorContext.setPipelineOperatorMetricsSupplier(() -> dataSource.getMetrics().orElse(Metrics.EMPTY));
+                exchangeDataSource = dataSource;
             }
             int operatorInstanceId = nextOperatorInstanceId;
             nextOperatorInstanceId++;
@@ -133,6 +145,16 @@ public class ExchangeOperator
                         () -> "ExchangeOperator(%s); taskId=%s; operatorId=%s".formatted(sourceId, operatorContext.getDriverContext().getTaskId(), operatorContext.getOperatorId()));
             }
             return exchangeOperator;
+        }
+
+        @Override
+        public void propagateRuntimeConstraint(RuntimeConstraintRequest request, Consumer<RuntimeConstraintRequest> input, RuntimeConstraintWiringContext context)
+        {
+            if (sourceFragmentIds.isEmpty() || !request.channelsMatch(channel -> channel < types.size())) {
+                context.stop(this, request);
+                return;
+            }
+            context.bindRemoteSource(sourceFragmentIds, request);
         }
 
         @Override
@@ -174,8 +196,6 @@ public class ExchangeOperator
         this.noMoreSplitsTracker = requireNonNull(noMoreSplitsTracker, "noMoreSplitsTracker is null");
         this.operatorInstanceId = operatorInstanceId;
         this.deserializerMemoryContext = operatorContext.newLocalUserMemoryContext(ExchangeOperator.class.getSimpleName());
-
-        operatorContext.setInfoSupplier(exchangeDataSource::getInfo);
     }
 
     @Override
@@ -274,14 +294,8 @@ public class ExchangeOperator
     @Override
     public void close()
     {
-        updateExchangeDataSourceMetrics();
         deserializerMemoryContext.close();
         exchangeDataSource.close();
-    }
-
-    private void updateExchangeDataSourceMetrics()
-    {
-        exchangeDataSource.getMetrics().ifPresent(operatorContext::setPipelineOperatorMetrics);
     }
 
     @ThreadSafe

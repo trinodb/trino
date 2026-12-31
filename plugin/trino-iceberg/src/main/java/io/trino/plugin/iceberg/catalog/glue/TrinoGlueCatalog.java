@@ -138,6 +138,7 @@ import static io.trino.plugin.iceberg.IcebergUtil.COLUMN_TRINO_NOT_NULL_PROPERTY
 import static io.trino.plugin.iceberg.IcebergUtil.COLUMN_TRINO_TYPE_ID_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergUtil.TRINO_TABLE_COMMENT_CACHE_PREVENTED;
 import static io.trino.plugin.iceberg.IcebergUtil.TRINO_TABLE_METADATA_INFO_VALID_FOR;
+import static io.trino.plugin.iceberg.IcebergUtil.buildSchemaIndexes;
 import static io.trino.plugin.iceberg.IcebergUtil.getColumnMetadatas;
 import static io.trino.plugin.iceberg.IcebergUtil.getIcebergTableWithMetadata;
 import static io.trino.plugin.iceberg.IcebergUtil.getPartitionColumn;
@@ -587,6 +588,12 @@ public class TrinoGlueCatalog
     }
 
     @Override
+    public boolean supportsConcurrentMetadata()
+    {
+        return true;
+    }
+
+    @Override
     public BaseTable loadTable(ConnectorSession session, SchemaTableName table)
     {
         if (viewCache.asMap().containsKey(table) || materializedViewCache.asMap().containsKey(table)) {
@@ -606,7 +613,7 @@ public class TrinoGlueCatalog
                                 table.getTableName(),
                                 Optional.empty(),
                                 Optional.empty());
-                        return new BaseTable(operations, quotedTableName(table), TRINO_METRICS_REPORTER).operations().current();
+                        return buildSchemaIndexes(new BaseTable(operations, quotedTableName(table), TRINO_METRICS_REPORTER).operations().current());
                     });
         }
         catch (UncheckedExecutionException e) {
@@ -882,7 +889,7 @@ public class TrinoGlueCatalog
             try {
                 // Cache the TableMetadata while we have the Table retrieved anyway
                 // Note: this is racy from cache invalidation perspective, but it should not matter here
-                uncheckedCacheGet(tableMetadataCache, schemaTableName, () -> TableMetadataParser.read(fileIoFactory.create(fileSystemFactory.create(session), isUseFileSizeFromMetadata(session)), metadataLocation));
+                uncheckedCacheGet(tableMetadataCache, schemaTableName, () -> buildSchemaIndexes(TableMetadataParser.read(fileIoFactory.create(fileSystemFactory.create(session), isUseFileSizeFromMetadata(session)), metadataLocation)));
             }
             catch (RuntimeException e) {
                 LOG.warn(e, "Failed to cache table metadata from table at %s", metadataLocation);
@@ -1444,7 +1451,7 @@ public class TrinoGlueCatalog
         requireNonNull(storageMetadataLocation, "storageMetadataLocation is null");
         return uncheckedCacheGet(tableMetadataCache, storageTableName, () -> {
             TrinoFileSystem fileSystem = fileSystemFactory.create(session);
-            return TableMetadataParser.read(fileIoFactory.create(fileSystem, isUseFileSizeFromMetadata(session)), storageMetadataLocation);
+            return buildSchemaIndexes(TableMetadataParser.read(fileIoFactory.create(fileSystem, isUseFileSizeFromMetadata(session)), storageMetadataLocation));
         });
     }
 

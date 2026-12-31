@@ -25,9 +25,15 @@ import org.junit.jupiter.api.Test;
 
 import java.util.List;
 
+import static io.trino.operator.aggregation.AggregationTestUtils.assertAggregation;
 import static io.trino.spi.StandardErrorCode.NUMERIC_VALUE_OUT_OF_RANGE;
+import static io.trino.spi.type.IntervalField.DAY;
+import static io.trino.spi.type.IntervalField.SECOND;
+import static io.trino.spi.type.TypeUtils.writeNativeValue;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.IntervalDayTimeType.INTERVAL_DAY_TIME;
+import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestIntervalDayToSecondSumAggregation
@@ -70,6 +76,24 @@ public class TestIntervalDayToSecondSumAggregation
     }
 
     @Test
+    public void testPicosecondPrecision()
+    {
+        // each half of the rows becomes a partial sum, and the picoseconds carry only when the two are combined
+        assertPicosecondSum(new SqlIntervalDayTime(4, 300_000, 12), null, new LongInterval(1, 600_000), new LongInterval(2, 700_000), null);
+        assertPicosecondSum(null, null, null);
+    }
+
+    private void assertPicosecondSum(SqlIntervalDayTime expected, LongInterval... values)
+    {
+        Type type = createIntervalDayTimeType(DAY, SECOND, 9, 12);
+        BlockBuilder blockBuilder = type.createBlockBuilder(null, values.length);
+        for (LongInterval value : values) {
+            writeNativeValue(type, blockBuilder, value);
+        }
+        assertAggregation(functionResolution, getFunctionName(), fromTypes(type), expected, blockBuilder.build());
+    }
+
+    @Test
     public void testFractionalCarryAtStorageBoundary()
     {
         LongInterval large = new LongInterval(Long.MIN_VALUE, 500_000);
@@ -87,7 +111,7 @@ public class TestIntervalDayToSecondSumAggregation
             LongIntervalState secondPartial = StateCompiler.generateStateFactory(LongIntervalState.class).createSingleState();
             IntervalDayToSecondSumAggregation.sumLong(firstPartial, first);
             IntervalDayToSecondSumAggregation.sumLong(secondPartial, second);
-            IntervalDayToSecondSumAggregation.combine(firstPartial, secondPartial);
+            IntervalDayToSecondSumAggregation.combine(12, firstPartial, secondPartial);
             assertThat(firstPartial.getMicros()).isEqualTo(Long.MIN_VALUE);
             assertThat(firstPartial.getPicosOfMicro()).isZero();
         }
@@ -107,7 +131,7 @@ public class TestIntervalDayToSecondSumAggregation
             LongIntervalState secondPartial = StateCompiler.generateStateFactory(LongIntervalState.class).createSingleState();
             IntervalDayToSecondSumAggregation.sumLong(firstPartial, value);
             IntervalDayToSecondSumAggregation.sumLong(secondPartial, increment);
-            assertTrinoExceptionThrownBy(() -> IntervalDayToSecondSumAggregation.combine(firstPartial, secondPartial))
+            assertTrinoExceptionThrownBy(() -> IntervalDayToSecondSumAggregation.combine(12, firstPartial, secondPartial))
                     .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
         }
     }

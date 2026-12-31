@@ -26,6 +26,8 @@ import io.trino.spi.memory.MemoryPoolInfo;
 import jakarta.annotation.Nullable;
 import org.weakref.jmx.Managed;
 
+import java.lang.ref.ReferenceQueue;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -33,6 +35,7 @@ import java.util.Map;
 import java.util.Map.Entry;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
@@ -72,22 +75,30 @@ public class MemoryPool
 
     private final List<MemoryPoolListener> listeners = new CopyOnWriteArrayList<>();
 
+    // Pull-only tag providers registered by V2 query budgets; never touched on reserve/tryReserve/free.
+    private final Map<QueryId, CopyOnWriteArrayList<TagProviderRef>> tagProviders = new ConcurrentHashMap<>();
+    private final ReferenceQueue<Supplier<Map<String, Long>>> tagProviderQueue = new ReferenceQueue<>();
+
     public MemoryPool(DataSize size)
     {
         requireNonNull(size, "size is null");
         maxBytes = size.toBytes();
     }
 
-    public synchronized MemoryPoolInfo getInfo()
+    public MemoryPoolInfo getInfo()
+    {
+        Map<QueryId, Map<String, Long>> providerSnapshots = snapshotAllTagProviders();
+        return getInfo(providerSnapshots);
+    }
+
+    private synchronized MemoryPoolInfo getInfo(Map<QueryId, Map<String, Long>> providerSnapshots)
     {
         Map<QueryId, List<MemoryAllocation>> memoryAllocations = new HashMap<>();
-        for (Entry<QueryId, Map<String, Long>> entry : taggedMemoryAllocations.entrySet()) {
-            List<MemoryAllocation> allocations = new ArrayList<>();
-            if (entry.getValue() != null) {
-                entry.getValue().forEach((tag, allocation) -> allocations.add(new MemoryAllocation(tag, allocation)));
-            }
-            memoryAllocations.put(entry.getKey(), allocations);
-        }
+        mergeAllTagsLocked(providerSnapshots).forEach((queryId, tags) -> {
+            List<MemoryAllocation> allocations = new ArrayList<>(tags.size());
+            tags.forEach((tag, allocation) -> allocations.add(new MemoryAllocation(tag, allocation)));
+            memoryAllocations.put(queryId, allocations);
+        });
 
         Map<String, Long> stringKeyedTaskMemoryReservations = taskMemoryReservations.entrySet().stream()
                 .collect(toImmutableMap(
@@ -109,6 +120,24 @@ public class MemoryPool
                 stringKeyedTaskRevocableMemoryReservations);
     }
 
+    /**
+     * Adds a provider of memory tags for {@code queryId}, merged into the query's tagged allocations
+     * on demand. The pool references the provider weakly and drops it once it is no longer reachable,
+     * so the caller keeps it alive for as long as its tags should be reported.
+     */
+    public void registerTagProvider(QueryId queryId, Supplier<Map<String, Long>> provider)
+    {
+        requireNonNull(queryId, "queryId is null");
+        requireNonNull(provider, "provider is null");
+        drainClearedTagProviders();
+        TagProviderRef ref = new TagProviderRef(queryId, provider, tagProviderQueue);
+        tagProviders.compute(queryId, (_, existing) -> {
+            CopyOnWriteArrayList<TagProviderRef> list = existing == null ? new CopyOnWriteArrayList<>() : existing;
+            list.add(ref);
+            return list;
+        });
+    }
+
     public void addListener(MemoryPoolListener listener)
     {
         listeners.add(requireNonNull(listener, "listener cannot be null"));
@@ -124,13 +153,29 @@ public class MemoryPool
      */
     public ListenableFuture<Void> reserve(TaskId taskId, String allocationTag, long bytes)
     {
+        return reserveInternal(taskId, allocationTag, bytes, true);
+    }
+
+    /**
+     * Reserves the given number of bytes without updating per-tag maps.
+     */
+    public ListenableFuture<Void> reserve(TaskId taskId, long bytes)
+    {
+        requireNonNull(taskId, "taskId is null");
+        return reserveInternal(taskId, null, bytes, false);
+    }
+
+    private ListenableFuture<Void> reserveInternal(TaskId taskId, @Nullable String allocationTag, long bytes, boolean tagged)
+    {
         checkArgument(bytes >= 0, "'%s' is negative", bytes);
         ListenableFuture<Void> result;
         synchronized (this) {
             if (bytes != 0) {
                 QueryId queryId = taskId.queryId();
                 queryMemoryReservations.merge(queryId, bytes, Long::sum);
-                updateTaggedMemoryAllocations(queryId, allocationTag, bytes);
+                if (tagged) {
+                    updateTaggedMemoryAllocations(queryId, allocationTag, bytes);
+                }
                 taskMemoryReservations.merge(taskId, bytes, Long::sum);
                 reservedBytes += bytes;
             }
@@ -186,6 +231,20 @@ public class MemoryPool
      */
     public boolean tryReserve(TaskId taskId, String allocationTag, long bytes)
     {
+        return tryReserveInternal(taskId, allocationTag, bytes, true);
+    }
+
+    /**
+     * Try to reserve the given number of bytes without updating per-tag maps.
+     */
+    public boolean tryReserve(TaskId taskId, long bytes)
+    {
+        requireNonNull(taskId, "taskId is null");
+        return tryReserveInternal(taskId, null, bytes, false);
+    }
+
+    private boolean tryReserveInternal(TaskId taskId, @Nullable String allocationTag, long bytes, boolean tagged)
+    {
         checkArgument(bytes >= 0, "'%s' is negative", bytes);
         synchronized (this) {
             if (getFreeBytes() - bytes < 0) {
@@ -194,7 +253,9 @@ public class MemoryPool
             if (bytes != 0) {
                 QueryId queryId = taskId.queryId();
                 queryMemoryReservations.merge(queryId, bytes, Long::sum);
-                updateTaggedMemoryAllocations(queryId, allocationTag, bytes);
+                if (tagged) {
+                    updateTaggedMemoryAllocations(queryId, allocationTag, bytes);
+                }
                 taskMemoryReservations.merge(taskId, bytes, Long::sum);
                 reservedBytes += bytes;
             }
@@ -205,6 +266,18 @@ public class MemoryPool
     }
 
     public synchronized void free(TaskId taskId, String allocationTag, long bytes)
+    {
+        freeInternal(taskId, allocationTag, bytes, true);
+    }
+
+    public synchronized void free(TaskId taskId, long bytes)
+    {
+        requireNonNull(taskId, "taskId is null");
+        freeInternal(taskId, null, bytes, false);
+    }
+
+    @GuardedBy("this")
+    private void freeInternal(TaskId taskId, @Nullable String allocationTag, long bytes, boolean tagged)
     {
         checkArgument(bytes >= 0, "'%s' is negative", bytes);
         checkArgument(reservedBytes >= bytes, "tried to free more memory than is reserved");
@@ -219,7 +292,7 @@ public class MemoryPool
         if (queryReservation == 0) {
             taggedMemoryAllocations.remove(queryId);
         }
-        else {
+        else if (tagged) {
             updateTaggedMemoryAllocations(queryId, allocationTag, -bytes);
         }
 
@@ -275,7 +348,7 @@ public class MemoryPool
         return reservedRevocableBytes;
     }
 
-    long getQueryMemoryReservation(QueryId queryId)
+    public long getQueryMemoryReservation(QueryId queryId)
     {
         return queryMemoryReservations.getOrDefault(queryId, 0L);
     }
@@ -343,17 +416,154 @@ public class MemoryPool
         return ImmutableMap.copyOf(queryMemoryReservations);
     }
 
-    public synchronized Map<String, Long> getTaggedMemoryAllocations(QueryId queryId)
+    public Map<String, Long> getTaggedMemoryAllocations(QueryId queryId)
     {
         requireNonNull(queryId, "queryId is null");
-        return ImmutableMap.copyOf(taggedMemoryAllocations.getOrDefault(queryId, ImmutableMap.of()));
+        Map<String, Long> providerTags = snapshotTagProviders(queryId);
+        synchronized (this) {
+            Map<String, Long> raw = taggedMemoryAllocations.get(queryId);
+            if (providerTags.isEmpty()) {
+                return raw == null ? ImmutableMap.of() : ImmutableMap.copyOf(raw);
+            }
+            if (raw == null || raw.isEmpty()) {
+                return ImmutableMap.copyOf(providerTags);
+            }
+            return ImmutableMap.copyOf(mergeTags(raw, providerTags));
+        }
     }
 
     @VisibleForTesting
-    public synchronized Map<QueryId, Map<String, Long>> getTaggedMemoryAllocations()
+    public Map<QueryId, Map<String, Long>> getTaggedMemoryAllocations()
     {
-        return taggedMemoryAllocations.entrySet().stream()
-                .collect(toImmutableMap(Entry::getKey, entry -> ImmutableMap.copyOf(entry.getValue())));
+        Map<QueryId, Map<String, Long>> providerSnapshots = snapshotAllTagProviders();
+        synchronized (this) {
+            return mergeAllTagsLocked(providerSnapshots).entrySet().stream()
+                    .collect(toImmutableMap(Entry::getKey, entry -> ImmutableMap.copyOf(entry.getValue())));
+        }
+    }
+
+    @GuardedBy("this")
+    private Map<QueryId, Map<String, Long>> mergeAllTagsLocked(Map<QueryId, Map<String, Long>> providerSnapshots)
+    {
+        if (providerSnapshots.isEmpty()) {
+            return taggedMemoryAllocations;
+        }
+        Map<QueryId, Map<String, Long>> merged = new HashMap<>();
+        for (Entry<QueryId, Map<String, Long>> entry : taggedMemoryAllocations.entrySet()) {
+            Map<String, Long> combined = mergeTags(entry.getValue(), providerSnapshots.get(entry.getKey()));
+            if (!combined.isEmpty()) {
+                merged.put(entry.getKey(), combined);
+            }
+        }
+        for (Entry<QueryId, Map<String, Long>> entry : providerSnapshots.entrySet()) {
+            if (!merged.containsKey(entry.getKey())) {
+                merged.put(entry.getKey(), entry.getValue());
+            }
+        }
+        return merged;
+    }
+
+    private void drainClearedTagProviders()
+    {
+        TagProviderRef cleared;
+        while ((cleared = (TagProviderRef) tagProviderQueue.poll()) != null) {
+            removeTagProviderRef(cleared);
+        }
+    }
+
+    private void removeTagProviderRef(TagProviderRef ref)
+    {
+        tagProviders.computeIfPresent(ref.queryId, (_, list) -> {
+            list.remove(ref);
+            return list.isEmpty() ? null : list;
+        });
+    }
+
+    private Map<String, Long> snapshotTagProviders(QueryId queryId)
+    {
+        if (tagProviders.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        drainClearedTagProviders();
+        return snapshotRefs(tagProviders.get(queryId));
+    }
+
+    private Map<QueryId, Map<String, Long>> snapshotAllTagProviders()
+    {
+        if (tagProviders.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        drainClearedTagProviders();
+        Map<QueryId, Map<String, Long>> all = null;
+        for (Entry<QueryId, CopyOnWriteArrayList<TagProviderRef>> entry : tagProviders.entrySet()) {
+            Map<String, Long> snapshot = snapshotRefs(entry.getValue());
+            if (!snapshot.isEmpty()) {
+                if (all == null) {
+                    all = new HashMap<>();
+                }
+                all.put(entry.getKey(), snapshot);
+            }
+        }
+        return all == null ? ImmutableMap.of() : all;
+    }
+
+    private Map<String, Long> snapshotRefs(@Nullable CopyOnWriteArrayList<TagProviderRef> refs)
+    {
+        if (refs == null || refs.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        Map<String, Long> totals = null;
+        for (TagProviderRef ref : refs) {
+            Supplier<Map<String, Long>> provider = ref.get();
+            if (provider == null) {
+                removeTagProviderRef(ref);
+                continue;
+            }
+            Map<String, Long> snapshot = provider.get();
+            if (snapshot.isEmpty()) {
+                continue;
+            }
+            if (totals == null) {
+                totals = new HashMap<>(snapshot.size());
+            }
+            for (Entry<String, Long> entry : snapshot.entrySet()) {
+                long value = entry.getValue();
+                if (value != 0) {
+                    totals.merge(entry.getKey(), value, Long::sum);
+                }
+            }
+        }
+        return totals == null ? ImmutableMap.of() : totals;
+    }
+
+    private static Map<String, Long> mergeTags(@Nullable Map<String, Long> base, @Nullable Map<String, Long> extra)
+    {
+        if (extra == null || extra.isEmpty()) {
+            return base == null ? ImmutableMap.of() : base;
+        }
+        if (base == null || base.isEmpty()) {
+            return extra;
+        }
+        Map<String, Long> merged = new HashMap<>(base);
+        for (Entry<String, Long> entry : extra.entrySet()) {
+            merged.compute(entry.getKey(), (_, oldValue) -> {
+                long sum = requireNonNullElse(oldValue, 0L) + entry.getValue();
+                return sum == 0 ? null : sum;
+            });
+        }
+        return merged;
+    }
+
+    private static final class TagProviderRef
+            extends WeakReference<Supplier<Map<String, Long>>>
+    {
+        private final QueryId queryId;
+
+        private TagProviderRef(QueryId queryId, Supplier<Map<String, Long>> referent, ReferenceQueue<Supplier<Map<String, Long>>> queue)
+        {
+            super(referent, queue);
+            this.queryId = queryId;
+        }
     }
 
     @VisibleForTesting

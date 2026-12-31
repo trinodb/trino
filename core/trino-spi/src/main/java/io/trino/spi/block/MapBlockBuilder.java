@@ -24,9 +24,13 @@ import java.util.Optional;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.block.Bitmap.clear;
+import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
+import static io.trino.spi.block.BlockUtil.buildBlockRegion;
 import static io.trino.spi.block.BlockUtil.calculateNewArraySize;
+import static io.trino.spi.block.BlockUtil.checkValidRegion;
+import static io.trino.spi.block.BlockUtil.compactOffsets;
 import static io.trino.spi.block.MapBlock.createMapBlockInternal;
 import static io.trino.spi.block.MapHashTables.HASH_MULTIPLIER;
 import static java.lang.String.format;
@@ -61,8 +65,7 @@ public class MapBlockBuilder
                 blockBuilderStatus,
                 mapType.getKeyType().createBlockBuilder(blockBuilderStatus, expectedEntries),
                 mapType.getValueType().createBlockBuilder(blockBuilderStatus, expectedEntries),
-                new int[expectedEntries + 1],
-                null);
+                new int[expectedEntries + 1]);
     }
 
     private MapBlockBuilder(
@@ -70,8 +73,7 @@ public class MapBlockBuilder
             @Nullable BlockBuilderStatus blockBuilderStatus,
             BlockBuilder keyBlockBuilder,
             BlockBuilder valueBlockBuilder,
-            int[] offsets,
-            @Nullable long[] valueIsValid)
+            int[] offsets)
     {
         this.mapType = requireNonNull(mapType, "mapType is null");
 
@@ -79,7 +81,6 @@ public class MapBlockBuilder
 
         this.positionCount = 0;
         this.offsets = requireNonNull(offsets, "offsets is null");
-        this.valueIsValid = valueIsValid;
         this.keyBlockBuilder = requireNonNull(keyBlockBuilder, "keyBlockBuilder is null");
         this.valueBlockBuilder = requireNonNull(valueBlockBuilder, "valueBlockBuilder is null");
     }
@@ -249,26 +250,7 @@ public class MapBlockBuilder
     @Override
     public Block build()
     {
-        if (positionCount > 1 && hasNullValue) {
-            if (!hasNonNullValue) {
-                Block emptyKeyBlock = mapType.getKeyType().createBlockBuilder(null, 0).build();
-                Block emptyValueBlock = mapType.getValueType().createBlockBuilder(null, 0).build();
-                int[] emptyOffsets = {0, 0};
-                long[] valueIsValid = {0};
-                return RunLengthEncodedBlock.create(
-                        createMapBlockInternal(
-                                mapType,
-                                0,
-                                1,
-                                Optional.of(valueIsValid),
-                                emptyOffsets,
-                                emptyKeyBlock,
-                                emptyValueBlock,
-                                MapHashTables.create(hashBuildMode, mapType, 0, emptyKeyBlock, emptyOffsets, valueIsValid)),
-                        positionCount);
-            }
-        }
-        return buildValueBlock();
+        return buildRegion(0, positionCount);
     }
 
     @Override
@@ -280,13 +262,41 @@ public class MapBlockBuilder
 
         Block keyBlock = keyBlockBuilder.build();
         Block valueBlock = valueBlockBuilder.build();
-        MapHashTables hashTables = MapHashTables.create(hashBuildMode, mapType, positionCount, keyBlock, offsets, valueIsValid);
+        return buildMapBlock(positionCount, hasNullValue ? valueIsValid : null, offsets, keyBlock, valueBlock);
+    }
 
+    Block buildRegion(int startPosition, int length)
+    {
+        if (currentEntryOpened) {
+            throw new IllegalStateException("Current entry must be closed before the block can be built");
+        }
+        checkValidRegion(positionCount, startPosition, length);
+        if (length > 1 && !hasNonNullValue) {
+            return nullRle(length);
+        }
+        if (startPosition == 0 && length == positionCount) {
+            return buildValueBlock();
+        }
+
+        int entriesStart = offsets[startPosition];
+        int entriesEnd = offsets[startPosition + length];
+        int entryCount = entriesEnd - entriesStart;
+
+        Block keyBlock = buildBlockRegion(keyBlockBuilder, entriesStart, entryCount);
+        Block valueBlock = buildBlockRegion(valueBlockBuilder, entriesStart, entryCount);
+        int[] regionOffsets = compactOffsets(offsets, startPosition, length);
+        long[] regionValueIsValid = compactBitmap(valueIsValid, startPosition, length);
+        return buildMapBlock(length, regionValueIsValid, regionOffsets, keyBlock, valueBlock);
+    }
+
+    private MapBlock buildMapBlock(int length, @Nullable long[] valueIsValid, int[] offsets, Block keyBlock, Block valueBlock)
+    {
+        MapHashTables hashTables = MapHashTables.create(hashBuildMode, mapType, length, keyBlock, offsets, valueIsValid);
         return createMapBlockInternal(
                 mapType,
                 0,
-                positionCount,
-                hasNullValue ? Optional.of(valueIsValid) : Optional.empty(),
+                length,
+                Optional.ofNullable(valueIsValid),
                 offsets,
                 keyBlock,
                 valueBlock,
@@ -309,8 +319,7 @@ public class MapBlockBuilder
                 blockBuilderStatus,
                 keyBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
                 valueBlockBuilder.newBlockBuilderLike(blockBuilderStatus),
-                new int[expectedEntries + 1],
-                null);
+                new int[expectedEntries + 1]);
     }
 
     private boolean initializeValidityForFirstNull()
@@ -321,5 +330,24 @@ public class MapBlockBuilder
         valueIsValid = Bitmap.allocateWords(offsets.length - 1, false);
         setBits(valueIsValid, 0, 0, positionCount);
         return true;
+    }
+
+    private Block nullRle(int length)
+    {
+        Block emptyKeyBlock = mapType.getKeyType().createBlockBuilder(null, 0).build();
+        Block emptyValueBlock = mapType.getValueType().createBlockBuilder(null, 0).build();
+        int[] emptyOffsets = {0, 0};
+        long[] valueIsValid = {0};
+        return RunLengthEncodedBlock.create(
+                createMapBlockInternal(
+                        mapType,
+                        0,
+                        1,
+                        Optional.of(valueIsValid),
+                        emptyOffsets,
+                        emptyKeyBlock,
+                        emptyValueBlock,
+                        MapHashTables.create(hashBuildMode, mapType, 0, emptyKeyBlock, emptyOffsets, valueIsValid)),
+                length);
     }
 }

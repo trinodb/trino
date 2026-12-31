@@ -58,6 +58,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.plugin.deltalake.DeltaLakeAnalyzeProperties.AnalyzeMode.FULL_REFRESH;
+import static io.trino.plugin.deltalake.DeltaLakeColumnType.PARTITION_KEY;
 import static io.trino.plugin.deltalake.DeltaLakeMetadata.createStatisticsPredicate;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getDynamicFilteringWaitTimeout;
 import static io.trino.plugin.deltalake.DeltaLakeSessionProperties.getMaxSplitSize;
@@ -244,8 +245,9 @@ public class DeltaLakeSplitManager
                     ImmutableMap.Builder<String, NullableValue> deserializedValues = ImmutableMap.builder();
                     for (String argument : prepared.getArguments()) {
                         DeltaLakeColumnHandle column = (DeltaLakeColumnHandle) assignments.get(argument);
-                        Optional<String> partitionValue = partitionValues.get(column.baseColumnName());
-                        if (column.isBaseColumn() && partitionValue != null) {
+                        // Partition values are keyed by physical name, which can differ from the column name with column mapping
+                        Optional<String> partitionValue = partitionValues.get(column.basePhysicalColumnName());
+                        if (column.columnType() == PARTITION_KEY && partitionValue != null) {
                             NullableValue deserializedValue = new NullableValue(column.baseType(), deserializePartitionValue(column, partitionValue));
                             deserializedValues.put(argument, deserializedValue);
                         }

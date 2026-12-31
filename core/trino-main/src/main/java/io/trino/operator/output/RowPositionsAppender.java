@@ -18,7 +18,6 @@ import io.trino.spi.block.RowBlock;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.block.ValueBlock;
 import io.trino.spi.type.RowType;
-import it.unimi.dsi.fastutil.ints.IntArrayList;
 import jakarta.annotation.Nullable;
 
 import java.util.Arrays;
@@ -81,14 +80,14 @@ public final class RowPositionsAppender
     }
 
     @Override
-    public void append(IntArrayList positions, ValueBlock block)
+    public void append(int[] positions, int offset, int length, ValueBlock block)
     {
         checkArgument(block instanceof RowBlock, "Block must be instance of %s", RowBlock.class);
 
-        if (positions.isEmpty()) {
+        if (length == 0) {
             return;
         }
-        ensureCapacity(positions.size());
+        ensureCapacity(length);
         RowBlock sourceRowBlock = (RowBlock) block;
         int startOffset = sourceRowBlock.getOffsetBase();
 
@@ -96,37 +95,35 @@ public final class RowPositionsAppender
 
         if (startOffset == 0) {
             for (int i = 0; i < fieldAppenders.length; i++) {
-                fieldAppenders[i].append(positions, rawFieldBlocks[i]);
+                fieldAppenders[i].append(positions, offset, length, rawFieldBlocks[i]);
             }
         }
         else {
-            int[] adjustedPositions = new int[positions.size()];
-            for (int i = 0; i < positions.size(); i++) {
-                adjustedPositions[i] = startOffset + positions.getInt(i);
+            int[] adjustedPositions = new int[length];
+            for (int i = 0; i < length; i++) {
+                adjustedPositions[i] = startOffset + positions[offset + i];
             }
-            IntArrayList adjustedPositionsList = IntArrayList.wrap(adjustedPositions);
 
             for (int i = 0; i < fieldAppenders.length; i++) {
-                fieldAppenders[i].append(adjustedPositionsList, rawFieldBlocks[i]);
+                fieldAppenders[i].append(adjustedPositions, 0, length, rawFieldBlocks[i]);
             }
         }
 
         long[] rawValueIsValid = sourceRowBlock.getRawValueIsValid();
-        int[] rawPositions = positions.elements();
-        if (rawValueIsValid == null || !hasUnsetBit(rawValueIsValid, startOffset, rawPositions, 0, positions.size())) {
+        if (rawValueIsValid == null || !hasUnsetBit(rawValueIsValid, startOffset, positions, offset, length)) {
             if (valueIsValid != null) {
-                setBits(valueIsValid, 0, positionCount, positions.size());
+                setBits(valueIsValid, 0, positionCount, length);
             }
             hasNonNullRow = true;
         }
         else {
             initializeValidityForFirstNull();
-            copyBits(rawValueIsValid, startOffset, rawPositions, 0, valueIsValid, positionCount, positions.size());
+            copyBits(rawValueIsValid, startOffset, positions, offset, valueIsValid, positionCount, length);
             hasNullRow = true;
-            hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset, rawPositions, 0, positions.size());
+            hasNonNullRow |= hasSetBit(rawValueIsValid, startOffset, positions, offset, length);
         }
 
-        positionCount += positions.size();
+        positionCount += length;
         resetSize();
     }
 
@@ -282,6 +279,79 @@ public final class RowPositionsAppender
 
         sizeInBytes = size;
         return sizeInBytes;
+    }
+
+    /**
+     * True when appending positions from {@code source} flattens a dictionary buffered by a field appender.
+     */
+    boolean appendFlattensDictionary(Block source)
+    {
+        for (int i = 0; i < fieldAppenders.length; i++) {
+            if (fieldAppenders[i].appendFlattensDictionary(fieldSource(source, i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Returns the size of this appender once the field dictionaries that appending positions from {@code source} flattens
+     * are flattened, stopping once the size reaches {@code maxSizeInBytes}.
+     */
+    long computeFlattenedSizeInBytes(Block source, long maxSizeInBytes)
+    {
+        long size = (Integer.BYTES + Byte.BYTES) * (long) positionCount;
+        for (int i = 0; i < fieldAppenders.length && size < maxSizeInBytes; i++) {
+            size += fieldAppenders[i].computeFlattenedSizeInBytes(fieldSource(source, i), maxSizeInBytes - size);
+        }
+        return size;
+    }
+
+    /**
+     * Flattens the field dictionaries that appending positions from {@code source} would flatten.
+     */
+    void flattenStaleDictionaries(Block source)
+    {
+        for (int i = 0; i < fieldAppenders.length; i++) {
+            fieldAppenders[i].flattenStaleDictionaries(fieldSource(source, i));
+        }
+        resetSize();
+    }
+
+    /**
+     * True when a field appender buffers a dictionary with repeated ids.
+     */
+    boolean shouldForceFlushBeforeRelease()
+    {
+        for (UnnestingPositionsAppender field : fieldAppenders) {
+            if (field.shouldForceFlushBeforeRelease()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Flattens the dictionaries buffered by the field appenders.
+     */
+    void flattenPendingDictionary()
+    {
+        for (UnnestingPositionsAppender field : fieldAppenders) {
+            field.flattenPendingDictionary();
+        }
+        resetSize();
+    }
+
+    /**
+     * Returns the block whose positions a field appender receives when positions from {@code source} are appended. An RLE
+     * source is treated as flattening every field dictionary, as appending it through {@link #appendRle} does.
+     */
+    private static Block fieldSource(Block source, int field)
+    {
+        if (source instanceof RunLengthEncodedBlock) {
+            return source;
+        }
+        return ((RowBlock) source.getUnderlyingValueBlock()).getRawFieldBlocks()[field];
     }
 
     @Override

@@ -31,10 +31,12 @@ import java.time.Instant;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ThreadLocalRandom;
 
+import static io.trino.spooling.filesystem.FileSystemSpoolingModule.newDaemonExecutor;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.time.temporal.ChronoUnit.MILLIS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -53,16 +55,14 @@ abstract class AbstractFileSystemSegmentPrunerTest
     public void shouldPruneExpiredSegments()
     {
         MemoryFileSystem fileSystem = new MemoryFileSystem();
-        try (ScheduledExecutorService executorService = Executors.newSingleThreadScheduledExecutor()) {
-            FileSystemSegmentPruner pruner = new FileSystemSegmentPruner(SPOOLING_CONFIG, _ -> fileSystem, layout(), executorService);
-
+        try (PrunerFixture fixture = PrunerFixture.create(SPOOLING_CONFIG, fileSystem, layout())) {
             Instant now = Instant.now();
             QueryId queryId = randomQueryId("prune_expired");
 
             writeDataSegment(fileSystem, queryId, now.minusSeconds(1));
             Location nonExpiredSegment = writeDataSegment(fileSystem, queryId, now.plusSeconds(1));
 
-            pruner.pruneExpiredBefore(now.truncatedTo(MILLIS));
+            fixture.pruner().pruneExpiredBefore(now.truncatedTo(MILLIS));
 
             List<Location> files = listFiles(fileSystem, queryId);
             assertThat(files)
@@ -75,9 +75,7 @@ abstract class AbstractFileSystemSegmentPrunerTest
     public void shouldPruneExpiredSegmentsOnceAndClear()
     {
         MemoryFileSystem fileSystem = new MemoryFileSystem();
-        try (ScheduledExecutorService executorService = Executors.newSingleThreadScheduledExecutor()) {
-            FileSystemSegmentPruner pruner = new FileSystemSegmentPruner(SPOOLING_CONFIG, _ -> fileSystem, layout(), executorService);
-
+        try (PrunerFixture fixture = PrunerFixture.create(SPOOLING_CONFIG, fileSystem, layout())) {
             Instant now = Instant.now();
             QueryId queryId = randomQueryId("prune_expired");
 
@@ -87,7 +85,7 @@ abstract class AbstractFileSystemSegmentPrunerTest
 
             Location nonExpiredSegment = writeDataSegment(fileSystem, queryId, now.plusSeconds(1));
 
-            assertThat(pruner.pruneExpiredBefore(now.truncatedTo(MILLIS)))
+            assertThat(fixture.pruner().pruneExpiredBefore(now.truncatedTo(MILLIS)))
                     .isEqualTo(3);
 
             List<Location> files = listFiles(fileSystem, queryId);
@@ -101,9 +99,7 @@ abstract class AbstractFileSystemSegmentPrunerTest
     public void shouldNotPruneLiveSegments()
     {
         MemoryFileSystem fileSystem = new MemoryFileSystem();
-        try (ScheduledExecutorService executorService = Executors.newSingleThreadScheduledExecutor()) {
-            FileSystemSegmentPruner pruner = new FileSystemSegmentPruner(SPOOLING_CONFIG, _ -> fileSystem, layout(), executorService);
-
+        try (PrunerFixture fixture = PrunerFixture.create(SPOOLING_CONFIG, fileSystem, layout())) {
             Instant now = Instant.now();
 
             QueryId queryId = randomQueryId("prune_live");
@@ -111,7 +107,7 @@ abstract class AbstractFileSystemSegmentPrunerTest
             writeDataSegment(fileSystem, queryId, now.plusSeconds(1));
             writeDataSegment(fileSystem, queryId, now.plusSeconds(2));
 
-            pruner.pruneExpiredBefore(now.truncatedTo(MILLIS));
+            fixture.pruner().pruneExpiredBefore(now.truncatedTo(MILLIS));
 
             List<Location> files = listFiles(fileSystem, queryId);
             assertThat(files)
@@ -124,9 +120,7 @@ abstract class AbstractFileSystemSegmentPrunerTest
     {
         TrinoFileSystem memoryFileSystem = new MemoryFileSystem();
 
-        try (ScheduledExecutorService executorService = Executors.newSingleThreadScheduledExecutor()) {
-            FileSystemSegmentPruner pruner = new FileSystemSegmentPruner(SPOOLING_CONFIG, _ -> memoryFileSystem, layout(), executorService);
-
+        try (PrunerFixture fixture = PrunerFixture.create(SPOOLING_CONFIG, memoryFileSystem, layout())) {
             Instant now = Instant.now();
 
             QueryId queryId = randomQueryId("prune_now");
@@ -134,12 +128,60 @@ abstract class AbstractFileSystemSegmentPrunerTest
             Location firstSegment = writeDataSegment(memoryFileSystem, queryId, now);
             Location secondSegment = writeDataSegment(memoryFileSystem, queryId, now);
 
-            pruner.pruneExpiredBefore(now.truncatedTo(MILLIS));
+            fixture.pruner().pruneExpiredBefore(now.truncatedTo(MILLIS));
 
             List<Location> files = listFiles(memoryFileSystem, queryId);
             assertThat(files)
                     .hasSize(2)
                     .containsOnly(firstSegment, secondSegment);
+        }
+    }
+
+    static final class PrunerFixture
+            implements AutoCloseable
+    {
+        private final ScheduledExecutorService scheduler;
+        private final ExecutorService listingExecutor;
+        private final ExecutorService deleteExecutor;
+        private final FileSystemSegmentPruner pruner;
+
+        private PrunerFixture(
+                ScheduledExecutorService scheduler,
+                ExecutorService listingExecutor,
+                ExecutorService deleteExecutor,
+                FileSystemSegmentPruner pruner)
+        {
+            this.scheduler = scheduler;
+            this.listingExecutor = listingExecutor;
+            this.deleteExecutor = deleteExecutor;
+            this.pruner = pruner;
+        }
+
+        static PrunerFixture create(FileSystemSpoolingConfig config, TrinoFileSystem fileSystem, FileSystemLayout layout)
+        {
+            ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor();
+            ExecutorService listingExecutor = newDaemonExecutor(config.getPruningThreads(), "test-list-%d");
+            ExecutorService deleteExecutor = newDaemonExecutor(config.getPruningThreads(), "test-delete-%d");
+            FileSystemSegmentPruner pruner = new FileSystemSegmentPruner(config, _ -> fileSystem, layout, scheduler, listingExecutor, deleteExecutor);
+            return new PrunerFixture(scheduler, listingExecutor, deleteExecutor, pruner);
+        }
+
+        FileSystemSegmentPruner pruner()
+        {
+            return pruner;
+        }
+
+        @Override
+        public void close()
+        {
+            try {
+                pruner.shutdown();
+            }
+            finally {
+                scheduler.close();
+                listingExecutor.close();
+                deleteExecutor.close();
+            }
         }
     }
 

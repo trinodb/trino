@@ -21,6 +21,7 @@ import io.trino.plugin.jdbc.DriverConnectionFactory;
 import io.trino.plugin.jdbc.RetryingConnectionFactory;
 import io.trino.plugin.jdbc.credential.StaticCredentialProvider;
 import io.trino.plugin.jdbc.jmx.StatisticsAwareConnectionFactory;
+import io.trino.testing.containers.junit.ReportLeakedContainers;
 import oracle.jdbc.OracleDriver;
 import org.testcontainers.containers.wait.strategy.Wait;
 import org.testcontainers.oracle.OracleContainer;
@@ -33,13 +34,19 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.sql.SQLRecoverableException;
 import java.sql.Statement;
 import java.time.Duration;
 import java.time.temporal.ChronoUnit;
+import java.util.Queue;
+import java.util.concurrent.ArrayBlockingQueue;
 
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.testing.TestingConnectorSession.SESSION;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.containers.TestContainers.startOrReuse;
 import static java.lang.String.format;
+import static java.util.Objects.requireNonNull;
 
 public class TestingOracleServer
         implements AutoCloseable
@@ -61,16 +68,91 @@ public class TestingOracleServer
     public static final String TEST_SCHEMA = TEST_USER; // schema and user is the same thing in Oracle
     public static final String TEST_PASS = "trino_test_password";
 
-    private OracleContainer container;
+    private static final int MAX_POOLED_CONNECTIONS = 8;
 
-    private Closeable cleanup = () -> {};
+    private static final Object SHARED_CONTAINER_LOCK = new Object();
+    private static OracleContainer sharedContainer;
+    private static Closeable sharedContainerCleanup = () -> {};
+    private static boolean sharedContainerClosed;
+
+    private final OracleContainer container;
+    private final String user;
+    private final String password;
+    private final ConnectionFactory defaultConnectionFactory;
+    private final Queue<Connection> pooledConnections = new ArrayBlockingQueue<>(MAX_POOLED_CONNECTIONS);
+    private final Closeable cleanup;
+    private volatile boolean closed;
 
     public TestingOracleServer()
     {
-        Failsafe.with(CONTAINER_RETRY_POLICY).run(this::createContainer);
+        StartedContainer started = Failsafe.with(CONTAINER_RETRY_POLICY).get(TestingOracleServer::createContainer);
+        this.container = started.container();
+        this.cleanup = started.cleanup();
+        this.user = TEST_USER;
+        this.password = TEST_PASS;
+        this.defaultConnectionFactory = getConnectionFactory(container.getJdbcUrl(), user, password);
     }
 
-    private void createContainer()
+    private TestingOracleServer(OracleContainer container, String user, String password)
+    {
+        this.container = requireNonNull(container, "container is null");
+        this.cleanup = () -> {};
+        this.user = requireNonNull(user, "user is null");
+        this.password = requireNonNull(password, "password is null");
+        this.defaultConnectionFactory = getConnectionFactory(container.getJdbcUrl(), user, password);
+    }
+
+    public static TestingOracleServer createShared()
+    {
+        OracleContainer container = getSharedContainer();
+        String user = TEST_USER + "_" + randomNameSuffix();
+        TestingOracleServer server = new TestingOracleServer(container, user, TEST_PASS);
+        try (Connection connection = getConnectionFactory(container.getJdbcUrl(), "system", container.getPassword()).openConnection(SESSION);
+                Statement statement = connection.createStatement()) {
+            statement.execute(format("CREATE USER %s IDENTIFIED BY %s DEFAULT TABLESPACE %s", user, TEST_PASS, TEST_TABLESPACE));
+            statement.execute(format("GRANT UNLIMITED TABLESPACE TO %s", user));
+            statement.execute(format("GRANT CREATE SESSION TO %s", user));
+            statement.execute(format("GRANT ALL PRIVILEGES TO %s", user));
+        }
+        catch (SQLException e) {
+            throw new RuntimeException(e);
+        }
+        return server;
+    }
+
+    private static OracleContainer getSharedContainer()
+    {
+        synchronized (SHARED_CONTAINER_LOCK) {
+            if (sharedContainer == null) {
+                checkState(!sharedContainerClosed, "Shared Oracle container already closed");
+                StartedContainer started = Failsafe.with(CONTAINER_RETRY_POLICY).get(TestingOracleServer::createContainer);
+                sharedContainer = started.container();
+                sharedContainerCleanup = started.cleanup();
+                Runtime.getRuntime().addShutdownHook(new Thread(TestingOracleServer::disposeSharedContainer));
+                ReportLeakedContainers.ignoreContainerId(sharedContainer.getContainerId());
+            }
+            return sharedContainer;
+        }
+    }
+
+    private static void disposeSharedContainer()
+    {
+        synchronized (SHARED_CONTAINER_LOCK) {
+            sharedContainerClosed = true;
+            if (sharedContainer != null) {
+                try {
+                    sharedContainerCleanup.close();
+                }
+                catch (IOException e) {
+                    log.warn(e, "Failed to stop shared Oracle container");
+                }
+                sharedContainer = null;
+                sharedContainerCleanup = () -> {};
+            }
+        }
+    }
+
+    private static StartedContainer createContainer()
     {
         OracleContainer container = new OracleContainer("gvenzl/oracle-free:23.9-slim")
                 .withCopyFileToContainer(MountableFile.forClasspathResource("init.sql"), "/container-entrypoint-initdb.d/01-init.sql")
@@ -81,8 +163,8 @@ public class TestingOracleServer
                 .waitingFor(Wait.forLogMessage(".*DATABASE IS READY TO USE!.*\\s", 1).withStartupTimeout(Duration.ofMinutes(2)))
                 .withStartupTimeoutSeconds(180);
         try {
-            this.cleanup = startOrReuse(container);
-            this.container = container;
+            Closeable cleanup = startOrReuse(container);
+            return new StartedContainer(container, cleanup);
         }
         catch (Throwable e) {
             try (container) {
@@ -91,7 +173,7 @@ public class TestingOracleServer
         }
     }
 
-    private Path createConfigureScript()
+    private static Path createConfigureScript()
     {
         try {
             Path tempFile = Files.createTempFile("init-", ".sql");
@@ -117,9 +199,42 @@ public class TestingOracleServer
         return container.getJdbcUrl();
     }
 
+    public String getUser()
+    {
+        return user;
+    }
+
+    public String getPassword()
+    {
+        return password;
+    }
+
+    public String getSchema()
+    {
+        return user;
+    }
+
     public void execute(String sql)
     {
-        execute(sql, TEST_USER, TEST_PASS);
+        Connection connection = pooledConnections.poll();
+        boolean fromPool = connection != null;
+        try {
+            if (connection == null) {
+                connection = defaultConnectionFactory.openConnection(SESSION);
+            }
+            try (Statement statement = connection.createStatement()) {
+                statement.execute(sql);
+            }
+            returnConnection(connection);
+        }
+        catch (SQLException e) {
+            closeQuietly(connection);
+            if (fromPool && e instanceof SQLRecoverableException) {
+                execute(sql, user, password);
+                return;
+            }
+            throw new RuntimeException(e);
+        }
     }
 
     public void execute(String sql, String user, String password)
@@ -133,7 +248,37 @@ public class TestingOracleServer
         }
     }
 
-    private ConnectionFactory getConnectionFactory(String connectionUrl, String username, String password)
+    private void returnConnection(Connection connection)
+    {
+        if (closed || !pooledConnections.offer(connection)) {
+            closeQuietly(connection);
+            return;
+        }
+        if (closed) {
+            drainPooledConnections();
+        }
+    }
+
+    private void drainPooledConnections()
+    {
+        Connection connection;
+        while ((connection = pooledConnections.poll()) != null) {
+            closeQuietly(connection);
+        }
+    }
+
+    private static void closeQuietly(Connection connection)
+    {
+        if (connection != null) {
+            try {
+                connection.close();
+            }
+            catch (SQLException ignored) {
+            }
+        }
+    }
+
+    private static ConnectionFactory getConnectionFactory(String connectionUrl, String username, String password)
     {
         StatisticsAwareConnectionFactory connectionFactory = new StatisticsAwareConnectionFactory(
                 DriverConnectionFactory.builder(new OracleDriver(), connectionUrl, StaticCredentialProvider.of(username, password)).build());
@@ -143,6 +288,8 @@ public class TestingOracleServer
     @Override
     public void close()
     {
+        closed = true;
+        drainPooledConnections();
         try {
             cleanup.close();
         }
@@ -150,4 +297,6 @@ public class TestingOracleServer
             throw new UncheckedIOException(ioe);
         }
     }
+
+    private record StartedContainer(OracleContainer container, Closeable cleanup) {}
 }

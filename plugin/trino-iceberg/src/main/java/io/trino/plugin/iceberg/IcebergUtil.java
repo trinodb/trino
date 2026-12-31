@@ -28,6 +28,7 @@ import io.trino.filesystem.FileIterator;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInputFile;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveCompressionOption;
 import io.trino.plugin.iceberg.PartitionTransforms.ColumnTransform;
@@ -87,12 +88,13 @@ import org.apache.iceberg.exceptions.AlreadyExistsException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.mapping.MappedField;
+import org.apache.iceberg.mapping.MappedFields;
+import org.apache.iceberg.mapping.NameMapping;
 import org.apache.iceberg.types.Type.PrimitiveType;
 import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.types.Types.StructType;
-import org.apache.parquet.column.ColumnDescriptor;
-import org.apache.parquet.schema.LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 
 import java.io.IOException;
@@ -103,10 +105,8 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.time.Instant;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Base64;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
@@ -141,6 +141,7 @@ import static io.trino.plugin.iceberg.ColumnIdentity.createColumnIdentity;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.fileModifiedTimeColumnHandle;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.fileModifiedTimeColumnMetadata;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.lastUpdatedSequenceNumberColumnMetadata;
+import static io.trino.plugin.iceberg.IcebergColumnHandle.mergeBaseColumns;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.partitionColumnMetadata;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.pathColumnHandle;
 import static io.trino.plugin.iceberg.IcebergColumnHandle.pathColumnMetadata;
@@ -166,6 +167,7 @@ import static io.trino.plugin.iceberg.IcebergTableProperties.OBJECT_STORE_LAYOUT
 import static io.trino.plugin.iceberg.IcebergTableProperties.ORC_BLOOM_FILTER_COLUMNS_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.ORC_BLOOM_FILTER_FPP_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY;
+import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_VARIANT_SHREDDING_MODE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_WRITER_ROW_GROUP_SIZE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARTITIONING_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PROTECTED_ICEBERG_NATIVE_PROPERTIES;
@@ -188,6 +190,7 @@ import static io.trino.plugin.iceberg.TrinoMetricsReporter.TRINO_METRICS_REPORTE
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergType;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
+import static io.trino.plugin.iceberg.util.ParquetUtil.findVariantPath;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getAllPartitionFields;
 import static io.trino.plugin.iceberg.util.SystemTableUtil.getPartitionColumnType;
 import static io.trino.plugin.iceberg.util.Timestamps.timestampFromNanos;
@@ -247,6 +250,7 @@ import static org.apache.iceberg.TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENA
 import static org.apache.iceberg.TableProperties.PARQUET_COMPRESSION;
 import static org.apache.iceberg.TableProperties.PARQUET_DICT_ENCODING_ENABLED_COLUMN_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.WRITE_DATA_LOCATION;
 import static org.apache.iceberg.TableProperties.WRITE_LOCATION_PROVIDER_IMPL;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
@@ -321,6 +325,49 @@ public final class IcebergUtil
                 Optional.empty());
         operations.initializeFromMetadata(tableMetadata);
         return new BaseTable(operations, quotedTableName(table), TRINO_METRICS_REPORTER);
+    }
+
+    /**
+     * Builds the field indexes that Iceberg schemas and struct types otherwise build lazily, without
+     * synchronization, on first use. Call this before the metadata is shared with other threads, so
+     * that threads reading it concurrently only ever read the indexes. The case-insensitive indexes
+     * are left out, since building them fails for names that differ only in case, and concurrent
+     * metadata lookups do not use them.
+     */
+    public static TableMetadata buildSchemaIndexes(TableMetadata metadata)
+    {
+        for (Schema schema : metadata.schemas()) {
+            // Looking up any id or name builds the index for that kind of lookup
+            schema.findField(0);
+            schema.findField("_");
+            schema.idToName();
+            schema.accessorForField(0);
+            schema.identifierFieldIds();
+            buildStructIndexes(schema.asStruct());
+        }
+        for (PartitionSpec spec : metadata.specs()) {
+            buildStructIndexes(spec.partitionType());
+        }
+        return metadata;
+    }
+
+    private static void buildStructIndexes(org.apache.iceberg.types.Type type)
+    {
+        if (type.isStructType()) {
+            StructType struct = type.asStructType();
+            struct.field(0);
+            struct.field("_");
+            for (NestedField field : struct.fields()) {
+                buildStructIndexes(field.type());
+            }
+        }
+        else if (type.isListType()) {
+            buildStructIndexes(type.asListType().elementType());
+        }
+        else if (type.isMapType()) {
+            buildStructIndexes(type.asMapType().keyType());
+            buildStructIndexes(type.asMapType().valueType());
+        }
     }
 
     public static List<IcebergColumnHandle> getPartitionColumns(Table table, TypeManager typeManager)
@@ -438,6 +485,9 @@ public final class IcebergUtil
             properties.put(PARQUET_WRITER_ROW_GROUP_SIZE, DataSize.succinctBytes(Long.parseLong(icebergTable.properties().get(PARQUET_ROW_GROUP_SIZE_BYTES))));
         }
 
+        getParquetVariantShreddingMode(icebergTable.properties())
+                .ifPresent(mode -> properties.put(PARQUET_VARIANT_SHREDDING_MODE, mode));
+
         // iceberg ORC format bloom filter properties
         Optional<String> orcBloomFilterColumns = getOrcBloomFilterColumns(icebergTable.properties());
         if (orcBloomFilterColumns.isPresent()) {
@@ -485,6 +535,13 @@ public final class IcebergUtil
                 .collect(toImmutableSet());
     }
 
+    /// Returns empty if the table does not decide whether variants are shredded.
+    public static Optional<VariantShreddingMode> getParquetVariantShreddingMode(Map<String, String> properties)
+    {
+        return Optional.ofNullable(properties.get(PARQUET_SHRED_VARIANTS))
+                .map(value -> parseBoolean(value) ? VariantShreddingMode.AUTO : VariantShreddingMode.DISABLED);
+    }
+
     public static Set<String> getParquetDictionaryDisabledColumnNames(Map<String, String> properties)
     {
         return properties.entrySet().stream()
@@ -498,26 +555,18 @@ public final class IcebergUtil
         if (columnNames.isEmpty()) {
             return ImmutableSet.of();
         }
-        // The property names Iceberg columns, so match primitive columns by field id as Iceberg does;
-        // VARIANT leaves have no field id and resolve through their parent group's id.
+        // The property names Iceberg columns, so match primitive columns by field id as Iceberg does.
+        // The columns of a VARIANT have no field id. They are named by their group, because they depend on how it is shredded.
         return messageType.getColumns().stream()
-                .filter(column -> isParquetDictionaryDisabled(schema, messageType, column, columnNames))
-                .map(column -> String.join(".", column.getPath()))
+                .map(column -> findVariantPath(messageType, column.getPath()).orElse(column.getPath()))
+                .filter(path -> isParquetDictionaryDisabled(schema, messageType.getType(path), columnNames))
+                .map(path -> String.join(".", path))
                 .collect(toImmutableSet());
     }
 
-    private static boolean isParquetDictionaryDisabled(Schema schema, MessageType messageType, ColumnDescriptor column, Set<String> columnNames)
+    private static boolean isParquetDictionaryDisabled(Schema schema, org.apache.parquet.schema.Type column, Set<String> columnNames)
     {
-        if (column.getPrimitiveType().getId() != null) {
-            return columnNames.contains(schema.findColumnName(column.getPrimitiveType().getId().intValue()));
-        }
-
-        String[] path = column.getPath();
-        org.apache.parquet.schema.Type parentType = messageType.getType(Arrays.copyOf(path, path.length - 1));
-        if (!(parentType.getLogicalTypeAnnotation() instanceof VariantLogicalTypeAnnotation)) {
-            return false;
-        }
-        return columnNames.contains(schema.findColumnName(parentType.getId().intValue()));
+        return column.getId() != null && columnNames.contains(schema.findColumnName(column.getId().intValue()));
     }
 
     public static Optional<String> getOrcBloomFilterFpp(Map<String, String> properties)
@@ -595,18 +644,13 @@ public final class IcebergUtil
 
     public static StructType structTypeFromHandles(List<IcebergColumnHandle> columns)
     {
-        // Deduplicate by base column ID to handle nested field projections where multiple
+        // Merge by base column ID to handle nested field projections where multiple
         // nested fields from the same base struct appear (e.g., root.a, root.b both reference base column "root")
-        Map<Integer, IcebergColumnHandle> columnsByBaseId = new LinkedHashMap<>();
-        for (IcebergColumnHandle column : columns) {
-            columnsByBaseId.putIfAbsent(column.getBaseColumnIdentity().getId(), column);
-        }
-
-        List<NestedField> icebergColumns = columnsByBaseId.values().stream()
-                .map(column -> NestedField.optional(
-                        column.getBaseColumnIdentity().getId(),
-                        column.getBaseColumnIdentity().getName(),
-                        toIcebergType(column.getBaseType(), column.getBaseColumnIdentity())))
+        List<NestedField> icebergColumns = mergeBaseColumns(columns).values().stream()
+                .map(baseColumn -> NestedField.optional(
+                        baseColumn.getId(),
+                        baseColumn.getName(),
+                        toIcebergType(baseColumn.getType(), baseColumn.getColumnIdentity())))
                 .collect(toImmutableList());
         return StructType.of(icebergColumns);
     }
@@ -1191,6 +1235,8 @@ public final class IcebergUtil
                 .ifPresent(value -> propertiesBuilder.put(WRITE_TARGET_FILE_SIZE_BYTES, Long.toString(value.toBytes())));
         IcebergTableProperties.getParquetWriterRowGroupSize(tableMetadata.getProperties())
                 .ifPresent(value -> propertiesBuilder.put(PARQUET_ROW_GROUP_SIZE_BYTES, Long.toString(value.toBytes())));
+        IcebergTableProperties.getParquetVariantShreddingMode(tableMetadata.getProperties())
+                .ifPresent(mode -> propertiesBuilder.put(PARQUET_SHRED_VARIANTS, Boolean.toString(mode == VariantShreddingMode.AUTO)));
 
         if (tableMetadata.getComment().isPresent()) {
             propertiesBuilder.put(TABLE_COMMENT, tableMetadata.getComment().get());
@@ -1453,7 +1499,7 @@ public final class IcebergUtil
                 FileEntry fileEntry = fileIterator.next();
                 Location fileLocation = fileEntry.location();
                 String fileName = fileLocation.fileName();
-                if (fileName.endsWith(METADATA_FILE_EXTENSION)) {
+                if (fileName.endsWith(METADATA_FILE_EXTENSION) || fileName.endsWith(METADATA_FILE_EXTENSION + ".gz")) {
                     int versionNumber = parseVersion(fileName);
                     if (versionNumber > latestMetadataVersion) {
                         latestMetadataVersion = versionNumber;
@@ -1557,10 +1603,22 @@ public final class IcebergUtil
             return ImmutableList.of();
         }
         try {
-            return snapshot.dataManifests(icebergTable.io());
+            return loadDataManifests(snapshot, icebergTable.io());
         }
         catch (NotFoundException | UncheckedIOException e) {
             throw new TrinoException(ICEBERG_INVALID_METADATA, "Error accessing manifest file for table %s".formatted(icebergTable.name()), e);
+        }
+    }
+
+    /**
+     * Snapshots cache their manifest lists in fields written without synchronization, and a snapshot is
+     * shared by every table loaded from the same cached metadata, so concurrent readers must load the
+     * manifest list under the snapshot's lock.
+     */
+    public static List<ManifestFile> loadDataManifests(Snapshot snapshot, FileIO fileIo)
+    {
+        synchronized (snapshot) {
+            return snapshot.dataManifests(fileIo);
         }
     }
 
@@ -1581,5 +1639,33 @@ public final class IcebergUtil
         catch (NotFoundException | UncheckedIOException | IllegalArgumentException | IllegalStateException e) {
             throw new TrinoException(ICEBERG_INVALID_METADATA, "Error accessing manifest file for table %s".formatted(icebergTable.name()), e);
         }
+    }
+
+    /**
+     * Create a new NameMapping with the same names but converted to lowercase.
+     *
+     * @param nameMapping The original NameMapping, potentially containing non-lowercase characters
+     */
+    public static NameMapping convertToLowercase(NameMapping nameMapping)
+    {
+        return NameMapping.of(convertToLowercase(nameMapping.asMappedFields().fields()));
+    }
+
+    private static MappedFields convertToLowercase(MappedFields mappedFields)
+    {
+        if (mappedFields == null) {
+            return null;
+        }
+        return MappedFields.of(convertToLowercase(mappedFields.fields()));
+    }
+
+    private static List<MappedField> convertToLowercase(List<MappedField> fields)
+    {
+        return fields.stream()
+                .map(mappedField -> {
+                    Set<String> lowercaseNames = mappedField.names().stream().map(name -> name.toLowerCase(ENGLISH)).collect(toImmutableSet());
+                    return MappedField.of(mappedField.id(), lowercaseNames, convertToLowercase(mappedField.nestedMapping()));
+                })
+                .collect(toImmutableList());
     }
 }

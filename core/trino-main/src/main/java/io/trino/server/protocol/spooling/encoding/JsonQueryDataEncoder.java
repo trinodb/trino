@@ -24,6 +24,7 @@ import io.trino.server.protocol.spooling.QueryDataEncodingConfig;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
 import tools.jackson.core.JsonGenerator;
+import tools.jackson.core.exc.JacksonIOException;
 import tools.jackson.databind.json.JsonMapper;
 
 import java.io.IOException;
@@ -36,6 +37,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.client.spooling.DataAttribute.SEGMENT_SIZE;
 import static io.trino.server.protocol.JsonEncodingUtils.createTypeEncoders;
 import static io.trino.server.protocol.JsonEncodingUtils.writePagesToJsonGenerator;
+import static io.trino.spi.StandardErrorCode.SERIALIZATION_ERROR;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
@@ -71,8 +73,17 @@ public class JsonQueryDataEncoder
                     .set(SEGMENT_SIZE, toIntExact(wrapper.getCount()))
                     .build();
         }
+        catch (TrinoException e) {
+            if (e.getErrorCode().equals(SERIALIZATION_ERROR.toErrorCode()) && e.getCause() instanceof JacksonIOException jacksonIoException) {
+                throw jacksonIoException.getCause();
+            }
+            throw e;
+        }
+        catch (JacksonIOException e) {
+            throw e.getCause();
+        }
         catch (Exception e) {
-            throwIfInstanceOf(e, TrinoException.class);
+            throwIfInstanceOf(e, IOException.class);
             throw new IOException("Could not serialize to JSON", e);
         }
     }

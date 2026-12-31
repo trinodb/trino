@@ -996,7 +996,7 @@ public class TrinoConnection
         return authorizationUser.get();
     }
 
-    private void checkOpen()
+    void checkOpen()
             throws SQLException
     {
         if (isClosed()) {

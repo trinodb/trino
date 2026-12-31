@@ -16,7 +16,6 @@ package io.trino.testing;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
-import com.google.common.io.Closer;
 import io.airlift.configuration.secrets.SecretsResolver;
 import io.airlift.json.JsonCodec;
 import io.airlift.json.JsonCodecFactory;
@@ -66,6 +65,7 @@ import io.trino.cost.StatsCalculator;
 import io.trino.cost.StatsCalculatorModule.StatsRulesProvider;
 import io.trino.cost.StatsNormalizer;
 import io.trino.cost.TaskCountEstimator;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.eventlistener.EventListenerConfig;
 import io.trino.eventlistener.EventListenerManager;
 import io.trino.exchange.ExchangeManagerConfig;
@@ -125,12 +125,15 @@ import io.trino.operator.Driver;
 import io.trino.operator.DriverContext;
 import io.trino.operator.DriverFactory;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
+import io.trino.operator.FlatSortPageSorter;
 import io.trino.operator.GroupByHashPageIndexerFactory;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.OutputFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
 import io.trino.operator.TaskContext;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexManager;
 import io.trino.operator.scalar.json.JsonExistsFunction;
@@ -138,6 +141,7 @@ import io.trino.operator.scalar.json.JsonQueryFunction;
 import io.trino.operator.scalar.json.JsonValueFunction;
 import io.trino.operator.table.ExcludeColumnsFunction;
 import io.trino.plugin.base.security.AllowAllSystemAccessControl;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.security.AllowAllAccessControl;
 import io.trino.security.GroupProviderManager;
 import io.trino.server.PluginManager;
@@ -156,6 +160,7 @@ import io.trino.spi.NodeVersion;
 import io.trino.spi.PageIndexerFactory;
 import io.trino.spi.PageSorter;
 import io.trino.spi.Plugin;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.block.Block;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.Connector;
@@ -233,9 +238,6 @@ import io.trino.util.FinalizerService;
 import org.intellij.lang.annotations.Language;
 import tools.jackson.databind.json.JsonMapper;
 
-import java.io.Closeable;
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -290,7 +292,7 @@ import static java.util.concurrent.Executors.newCachedThreadPool;
 import static java.util.concurrent.Executors.newScheduledThreadPool;
 
 public class PlanTester
-        implements Closeable
+        implements UncheckedCloseable
 {
     public static final BlockEncodingManager TESTING_BLOCK_ENCODING_MANAGER = new BlockEncodingManager(new BlockEncodingSimdSupport(true));
 
@@ -341,6 +343,7 @@ public class PlanTester
     private final CoordinatorDynamicCatalogManager catalogManager;
     private final PluginManager pluginManager;
     private final ExchangeManagerRegistry exchangeManagerRegistry;
+    private final LocalDiskSpaceManager diskSpaceManager;
     private final CacheManagerRegistry cacheManagerRegistry;
     private final TaskManagerConfig taskManagerConfig;
     private final OptimizerConfig optimizerConfig;
@@ -374,13 +377,17 @@ public class PlanTester
         this.hashCompiler = new NullSafeHashCompiler(typeOperators);
         this.sqlParser = new SqlParser();
         InternalNodeManager nodeManager = TestingInternalNodeManager.createDefault();
-        PageSorter pageSorter = new PagesIndexPageSorter(new PagesIndex.TestingFactory(false));
+        PageSorter pageSorter = new FlatSortPageSorter(
+                new PagesIndexPageSorter(new PagesIndex.TestingFactory(false)),
+                new FlatSortCodecCompiler(typeOperators),
+                new FeaturesConfig());
         NodeSchedulerConfig nodeSchedulerConfig = new NodeSchedulerConfig().setIncludeCoordinator(true);
         this.optimizerConfig = new OptimizerConfig();
         LazyCatalogFactory catalogFactory = new LazyCatalogFactory();
         this.catalogFactory = catalogFactory;
         SecretsResolver secretsResolver = new SecretsResolver(ImmutableMap.of());
-        this.cacheManagerRegistry = new CacheManagerRegistry(noop(), noopTracer(), secretsResolver, new CacheManagerConfig());
+        this.diskSpaceManager = new LocalDiskSpaceManager();
+        this.cacheManagerRegistry = new CacheManagerRegistry(noop(), noopTracer(), diskSpaceManager, secretsResolver, new CacheManagerConfig());
         this.catalogManager = new CoordinatorDynamicCatalogManager(new InMemoryCatalogStore(), catalogFactory, cacheManagerRegistry, directExecutor());
         this.transactionManager = InMemoryTransactionManager.create(
                 new TransactionManagerConfig().setIdleTimeout(new Duration(1, TimeUnit.DAYS)),
@@ -413,7 +420,8 @@ public class PlanTester
                 languageFunctionManager,
                 tableFunctionRegistry,
                 typeManager,
-                catalogManager);
+                catalogManager,
+                new FeaturesConfig());
         JsonMapper mapper = new JsonMapperProvider()
                 .withJsonDeserializers(ImmutableMap.of(
                         Type.class, new TypeDeserializer(typeManager),
@@ -455,7 +463,8 @@ public class PlanTester
                 optimizerConfig,
                 secretsResolver,
                 evaluator,
-                cacheManagerRegistry));
+                cacheManagerRegistry,
+                diskSpaceManager));
         this.splitManager = new SplitManager(createSplitManagerProvider(catalogManager), tracer, new QueryManagerConfig());
         this.pageSourceManager = new PageSourceManager(createPageSourceProviderFactory(catalogManager));
         this.pageSinkManager = new PageSinkManager(createPageSinkProvider(catalogManager));
@@ -616,6 +625,7 @@ public class PlanTester
         scheduledExecutor.shutdownNow();
         catalogManager.stop();
         cacheManagerRegistry.shutdown();
+        diskSpaceManager.destroy();
         finalizerService.destroy();
     }
 
@@ -758,7 +768,7 @@ public class PlanTester
         accessControl.checkCanExecuteQuery(defaultSession.getIdentity(), defaultSession.getQueryId());
 
         return inTransaction(defaultSession, session -> {
-            try (Closer closer = Closer.create()) {
+            try (UncheckedCloser closer = UncheckedCloser.create()) {
                 Plan plan = planFactory.apply(session);
                 List<Driver> drivers = createDrivers(session, plan, output.outputFactory());
                 drivers.forEach(closer::register);
@@ -776,9 +786,6 @@ public class PlanTester
                 }
 
                 return output.result(((OutputNode) plan.getRoot()).getColumnNames());
-            }
-            catch (IOException e) {
-                throw new UncheckedIOException(e);
             }
         });
     }
@@ -827,7 +834,9 @@ public class PlanTester
                 new PagesIndex.TestingFactory(false),
                 joinCompiler,
                 hashStrategyCompiler,
+                new FusedAggregationCompiler(),
                 new OrderingCompiler(plannerContext.getTypeOperators()),
+                new FlatSortCodecCompiler(plannerContext.getTypeOperators()),
                 new DynamicFilterConfig(),
                 blockTypeOperators,
                 typeOperators,

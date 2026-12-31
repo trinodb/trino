@@ -14,6 +14,7 @@
 package io.trino.operator.project;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.primitives.Ints;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.memory.context.AggregatedMemoryContext;
@@ -28,10 +29,7 @@ import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.SourcePage;
 import io.trino.sql.gen.columnar.PageFilterEvaluator;
 import org.assertj.core.data.Offset;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.TestInstance;
-import org.junit.jupiter.api.parallel.Execution;
 
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -39,10 +37,9 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalInt;
-import java.util.concurrent.ScheduledExecutorService;
+import java.util.stream.IntStream;
 
 import static com.google.common.collect.Iterables.getOnlyElement;
-import static io.airlift.concurrent.Threads.daemonThreadsNamed;
 import static io.trino.block.BlockAssertions.createLongDictionaryBlock;
 import static io.trino.block.BlockAssertions.createLongSequenceBlock;
 import static io.trino.block.BlockAssertions.createLongsBlock;
@@ -60,23 +57,10 @@ import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.testing.TestingConnectorSession.SESSION;
 import static java.lang.String.join;
 import static java.util.Collections.nCopies;
-import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
-import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
-@TestInstance(PER_CLASS)
-@Execution(CONCURRENT)
 public class TestPageProcessor
 {
-    private final ScheduledExecutorService executor = newSingleThreadScheduledExecutor(daemonThreadsNamed(getClass().getSimpleName() + "-%s"));
-
-    @AfterAll
-    public void tearDown()
-    {
-        executor.shutdownNow();
-    }
-
     @Test
     public void testProjectNoColumns()
     {
@@ -296,13 +280,26 @@ public class TestPageProcessor
                 ImmutableList.of(new InputPageProjection(0)),
                 OptionalInt.of(MAX_BATCH_SIZE));
 
-        SourcePage inputPage = SourcePage.create(createLongSequenceBlock(0, 100));
+        for (int positionCount : new int[] {1, 100}) {
+            List<Integer> offeredPositions = new ArrayList<>();
+            SourcePage inputPage = new TestingSourcePage(positionCount, createLongSequenceBlock(0, positionCount))
+            {
+                @Override
+                public boolean trySelectPositions(int[] positions, int offset, int size)
+                {
+                    offeredPositions.addAll(Ints.asList(positions).subList(offset, offset + size));
+                    return false;
+                }
+            };
 
-        Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, inputPage);
+            Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, inputPage);
 
-        List<Optional<Page>> outputPages = ImmutableList.copyOf(output);
-        Page outputPage = getOnlyElement(outputPages).orElseThrow();
-        assertPageEquals(ImmutableList.of(BIGINT), outputPage, new Page(createLongSequenceBlock(0, 100)));
+            List<Optional<Page>> outputPages = ImmutableList.copyOf(output);
+            Page outputPage = getOnlyElement(outputPages).orElseThrow();
+            assertPageEquals(ImmutableList.of(BIGINT), outputPage, new Page(createLongSequenceBlock(0, positionCount)));
+            // the page has to know that its remaining columns are needed
+            assertThat(offeredPositions).containsExactlyElementsOf(IntStream.range(0, positionCount).boxed().toList());
+        }
     }
 
     @Test
@@ -331,7 +328,6 @@ public class TestPageProcessor
         Iterator<Optional<Page>> output = pageProcessor.process(SESSION, memoryContext, inputPage);
         assertThat(memoryContext.getBytes()).isEqualTo(0);
 
-        // output should be one page containing no columns (only a count)
         List<Optional<Page>> outputPages = ImmutableList.copyOf(output);
         assertThat(outputPages).isEmpty();
     }
@@ -481,6 +477,58 @@ public class TestPageProcessor
         // the page processor saves the results when the page size is exceeded, so the first projection
         // will be invoked less times
         assertThat(firstProjection.getInvocationCount() < secondProjection.getInvocationCount()).isTrue();
+    }
+
+    @Test
+    public void testProjectionGroup()
+    {
+        int rows = (int) (MAX_BATCH_SIZE * 2.5);
+        Slice[] slices = new Slice[rows + 2];
+        for (int position = 0; position < slices.length; position++) {
+            slices[position] = Slices.allocate(4096);
+            slices[position].setInt(0, position);
+        }
+        // every row of every column is different
+        Block values = createSlicesBlock(slices);
+        Page inputPage = new Page(values.getRegion(0, rows), values.getRegion(1, rows), values.getRegion(2, rows));
+
+        for (boolean groupFails : new boolean[] {false, true}) {
+            // the second projection is not in the group
+            List<InvocationCountPageProjection> projections = ImmutableList.of(
+                    new InvocationCountPageProjection(new InputPageProjection(0)),
+                    new InvocationCountPageProjection(new InputPageProjection(1)),
+                    new InvocationCountPageProjection(new InputPageProjection(2)));
+            TestingProjectionGroup group = new TestingProjectionGroup(groupFails);
+            PageProcessor pageProcessor = new PageProcessor(
+                    Optional.empty(),
+                    Optional.empty(),
+                    projections,
+                    ImmutableList.of(group),
+                    OptionalInt.of(MAX_BATCH_SIZE));
+
+            // the first projection fills the page, so batches are retried with fewer positions
+            Iterator<Optional<Page>> output = processAndAssertRetainedPageSize(pageProcessor, SourcePage.create(inputPage));
+            int pageCount = 0;
+            int positionCount = 0;
+            while (output.hasNext()) {
+                Page page = output.next().orElseThrow();
+                assertPageEquals(ImmutableList.of(VARCHAR, VARCHAR, VARCHAR), page, inputPage.getRegion(positionCount, page.getPositionCount()));
+                pageCount++;
+                positionCount += page.getPositionCount();
+            }
+            assertThat(positionCount).isEqualTo(rows);
+
+            // the results of the group are kept for the smaller batches
+            assertThat(group.getInvocationCount()).isLessThan(pageCount);
+            if (groupFails) {
+                assertThat(projections.get(0).getInvocationCount()).isEqualTo(group.getInvocationCount());
+                assertThat(projections.get(2).getInvocationCount()).isEqualTo(pageCount);
+            }
+            else {
+                assertThat(projections.get(0).getInvocationCount()).isZero();
+                assertThat(projections.get(2).getInvocationCount()).isZero();
+            }
+        }
     }
 
     @Test
@@ -681,6 +729,48 @@ public class TestPageProcessor
         public void setInvocationCount(int invocationCount)
         {
             this.invocationCount = invocationCount;
+        }
+    }
+
+    /// Projects the first and third channels to the first and third outputs.
+    private static class TestingProjectionGroup
+            implements PageProjectionGroup
+    {
+        private final boolean fails;
+        private int invocationCount;
+
+        private TestingProjectionGroup(boolean fails)
+        {
+            this.fails = fails;
+        }
+
+        @Override
+        public List<Integer> getProjectionIndexes()
+        {
+            return ImmutableList.of(0, 2);
+        }
+
+        @Override
+        public InputChannels getInputChannels()
+        {
+            return new InputChannels(0, 2);
+        }
+
+        @Override
+        public Optional<List<Block>> project(SourcePage page, SelectedPositions selectedPositions)
+        {
+            invocationCount++;
+            if (fails) {
+                return Optional.empty();
+            }
+            return Optional.of(ImmutableList.of(
+                    page.getBlock(0).getRegion(selectedPositions.getOffset(), selectedPositions.size()),
+                    page.getBlock(1).getRegion(selectedPositions.getOffset(), selectedPositions.size())));
+        }
+
+        public int getInvocationCount()
+        {
+            return invocationCount;
         }
     }
 

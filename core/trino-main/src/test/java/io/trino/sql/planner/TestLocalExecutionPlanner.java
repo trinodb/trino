@@ -16,14 +16,30 @@ package io.trino.sql.planner;
 import com.google.common.base.Joiner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.Session;
+import io.trino.connector.CatalogHandle;
+import io.trino.execution.QueryInfo;
 import io.trino.memory.MemoryPool;
+import io.trino.metadata.ResolvedFunction;
+import io.trino.metadata.TestingFunctionResolution;
+import io.trino.operator.HashAggregationOperator;
+import io.trino.operator.OperatorStats;
+import io.trino.operator.RuntimeConstraintRequest;
 import io.trino.operator.TaskContext;
 import io.trino.plugin.tpch.TpchPlugin;
 import io.trino.spi.connector.ConnectorPageSourceProvider;
+import io.trino.spi.function.FunctionId;
+import io.trino.spi.function.Signature;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
+import io.trino.sql.planner.plan.FrameBoundType;
+import io.trino.sql.planner.plan.FrameExclusion;
 import io.trino.sql.planner.plan.JoinNode;
 import io.trino.sql.planner.plan.TableScanNode;
+import io.trino.sql.planner.plan.WindowNode;
+import io.trino.sql.planner.plan.WindowNode.Frame;
+import io.trino.testing.NullOutputOperator.NullOutputFactory;
 import io.trino.testing.QueryRunner;
+import io.trino.testing.QueryRunner.MaterializedResultWithPlan;
 import io.trino.testing.StandaloneQueryRunner;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -33,21 +49,34 @@ import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.util.Optional;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static io.airlift.testing.Closeables.closeAllRuntimeException;
 import static io.trino.SessionTestUtils.TEST_SESSION;
+import static io.trino.SystemSessionProperties.ENABLE_BLOOM_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.ENABLE_DYNAMIC_FILTERING;
+import static io.trino.SystemSessionProperties.RETRY_POLICY;
 import static io.trino.execution.TaskTestUtils.createTestingPlanner;
 import static io.trino.spi.StandardErrorCode.INVALID_FUNCTION_ARGUMENT;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
+import static io.trino.spi.connector.SortOrder.ASC_NULLS_LAST;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.planner.LocalExecutionPlanner.shouldUseMinMaxWindowFunction;
 import static io.trino.sql.planner.SchedulingOrderVisitor.scheduleOrder;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_FOLLOWING;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
+import static io.trino.sql.planner.plan.FrameExclusion.NO_OTHERS;
 import static io.trino.sql.planner.plan.JoinNode.DistributionType.PARTITIONED;
 import static io.trino.sql.planner.plan.JoinType.INNER;
+import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.testing.TestingHandles.TEST_CATALOG_HANDLE;
 import static io.trino.testing.TestingTaskContext.createTaskContext;
+import static io.trino.testing.assertions.Assert.assertEventually;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static java.util.Collections.nCopies;
 import static java.util.concurrent.Executors.newSingleThreadScheduledExecutor;
@@ -68,13 +97,70 @@ public class TestLocalExecutionPlanner
         runner = new StandaloneQueryRunner(TEST_SESSION);
         runner.installPlugin(new TpchPlugin());
         runner.createCatalog("tpch", "tpch", ImmutableMap.of());
+        runner.createCatalog("tpch_small_pages", "tpch", ImmutableMap.of(
+                "tpch.splits-per-node", "1",
+                "tpch.max-rows-per-page", "100"));
     }
 
     @AfterAll
     public void cleanup()
     {
-        closeAllRuntimeException(runner);
+        runner.close();
         runner = null;
+    }
+
+    @Test
+    public void testShouldUseMinMaxWindowFunction()
+    {
+        // query results rarely show a wrong choice, as the aggregation returns the same values, only slower
+        TestingFunctionResolution functionResolution = new TestingFunctionResolution();
+        ResolvedFunction min = functionResolution.resolveFunction("min", fromTypes(BIGINT));
+        ResolvedFunction max = functionResolution.resolveFunction("max", fromTypes(BIGINT));
+        Frame sliding = frameToPartitionEnd(CURRENT_ROW, NO_OTHERS);
+
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, sliding))).isTrue();
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(max, sliding))).isTrue();
+
+        // when the frame start does not move, the aggregation is only slower if rows are excluded
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, frameToPartitionEnd(UNBOUNDED_PRECEDING, NO_OTHERS)))).isFalse();
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(min, frameToPartitionEnd(UNBOUNDED_PRECEDING, FrameExclusion.CURRENT_ROW)))).isTrue();
+
+        Symbol symbol = new Symbol(BIGINT, "symbol");
+        OrderingScheme orderingScheme = new OrderingScheme(ImmutableList.of(symbol), ImmutableMap.of(symbol, ASC_NULLS_LAST));
+        assertThat(shouldUseMinMaxWindowFunction(new WindowNode.Function(min, ImmutableList.of(), Optional.empty(), sliding, false, true))).isFalse();
+        assertThat(shouldUseMinMaxWindowFunction(new WindowNode.Function(min, ImmutableList.of(), Optional.of(orderingScheme), sliding, false, false))).isFalse();
+
+        // plugins can add overloads to the system catalog, and a function in another catalog can have the same id
+        FunctionId overloadId = FunctionId.toFunctionId("min", Signature.builder()
+                .returnType(BIGINT)
+                .argumentType(BIGINT)
+                .build());
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(withIdentity(min, min.catalogHandle(), overloadId), sliding))).isFalse();
+        assertThat(shouldUseMinMaxWindowFunction(windowFunction(withIdentity(min, TEST_CATALOG_HANDLE, min.functionId()), sliding))).isFalse();
+    }
+
+    private static Frame frameToPartitionEnd(FrameBoundType startType, FrameExclusion exclusion)
+    {
+        return new Frame(ROWS, startType, Optional.empty(), Optional.empty(), UNBOUNDED_FOLLOWING, Optional.empty(), Optional.empty(), exclusion);
+    }
+
+    private static WindowNode.Function windowFunction(ResolvedFunction function, Frame frame)
+    {
+        return new WindowNode.Function(function, ImmutableList.of(), Optional.empty(), frame, false, false);
+    }
+
+    private static ResolvedFunction withIdentity(ResolvedFunction function, CatalogHandle catalogHandle, FunctionId functionId)
+    {
+        return new ResolvedFunction(
+                function.signature(),
+                catalogHandle,
+                functionId,
+                function.functionKind(),
+                function.deterministic(),
+                function.neverFails(),
+                function.functionNullability(),
+                function.typeDependencies(),
+                function.functionDependencies());
     }
 
     @ParameterizedTest
@@ -114,6 +200,112 @@ public class TestLocalExecutionPlanner
     }
 
     @Test
+    public void testRuntimeConstraintsWiredOnlyWithBloomFilters()
+    {
+        var builder = new PlanBuilder(new PlanNodeIdAllocator(), PLANNER_CONTEXT, TEST_SESSION);
+        Symbol probeKey = builder.symbol("probe", BIGINT);
+        Symbol buildKey = builder.symbol("build", BIGINT);
+        JoinNode join = builder.join(INNER, PARTITIONED, builder.tableScan(ImmutableList.of(probeKey), false), builder.tableScan(ImmutableList.of(buildKey), false), new JoinNode.EquiJoinClause(probeKey, buildKey));
+        Session bloomSession = Session.builder(TEST_SESSION)
+                .setSystemProperty(ENABLE_BLOOM_DYNAMIC_FILTERING, "true")
+                .build();
+        Session dynamicFilteringDisabledSession = Session.builder(bloomSession)
+                .setSystemProperty(ENABLE_DYNAMIC_FILTERING, "false")
+                .build();
+        Session queryRetrySession = Session.builder(bloomSession)
+                .setSystemProperty(RETRY_POLICY, "QUERY")
+                .build();
+        Session taskRetrySession = Session.builder(bloomSession)
+                .setSystemProperty(RETRY_POLICY, "TASK")
+                .build();
+
+        try (ScheduledExecutorService executor = newSingleThreadScheduledExecutor()) {
+            // without Bloom filters or dynamic filtering, or with retries, no operator is wired and the task holds no
+            // runtime constraint state
+            for (Session session : ImmutableList.of(TEST_SESSION, dynamicFilteringDisabledSession, queryRetrySession, taskRetrySession)) {
+                TaskContext taskContext = createTaskContext(executor, executor, session);
+                createTestingPlanner().plan(taskContext, join, join.getOutputSymbols(), scheduleOrder(join), new NullOutputFactory());
+                assertThat(taskContext.getRuntimeConstraintManagerIfCreated()).isEmpty();
+            }
+
+            // with them, the output is wired while the task is planned, and rejects a request that none of its operators consumes
+            TaskContext taskContext = createTaskContext(executor, executor, bloomSession);
+            createTestingPlanner().plan(taskContext, join, join.getOutputSymbols(), scheduleOrder(join), new NullOutputFactory());
+            RuntimeConstraintRequest request = RuntimeConstraintRequest.bloomFilter(join.getId(), ImmutableList.of(0));
+            taskContext.addRuntimeConstraintWiringRequests(ImmutableList.of(request));
+            assertThat(taskContext.getRuntimeConstraintWiringReport().rejectedOutputRequests()).containsExactly(request);
+        }
+    }
+
+    @Test
+    public void testLimitOverFilterStopsScan()
+    {
+        assertScansPartOfTable("SELECT partkey FROM tpch_small_pages.tiny.lineitem WHERE partkey % 500 = 7 LIMIT 2");
+    }
+
+    @Test
+    public void testLimitOverProjectStopsScan()
+    {
+        assertScansPartOfTable("SELECT orderkey FROM tpch_small_pages.tiny.lineitem WHERE partkey % 500 = 7 LIMIT 2");
+    }
+
+    private void assertScansPartOfTable(String sql)
+    {
+        MaterializedResultWithPlan query = runner.executeWithPlan(TEST_SESSION, sql);
+        assertThat(query.result().getRowCount()).isEqualTo(2);
+        assertEventually(() -> assertThat(runner.getCoordinator().getFullQueryInfo(query.queryId()).isFinalQueryInfo()).isTrue());
+
+        QueryInfo queryInfo = runner.getCoordinator().getFullQueryInfo(query.queryId());
+        // tiny.lineitem has 60,175 rows in a single split.
+        assertThat(queryInfo.getQueryStats().getPhysicalInputPositions()).isPositive().isLessThan(60_175);
+    }
+
+    @Test
+    public void testLimitOverAggregationStopsAddingGroups()
+    {
+        assertAggregatesFewGroups("SELECT orderkey, partkey, count(*) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey LIMIT 5");
+    }
+
+    @Test
+    public void testLimitOverProjectedAggregationStopsAddingGroups()
+    {
+        assertAggregatesFewGroups("SELECT count(*) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey LIMIT 5");
+    }
+
+    @Test
+    public void testLimitAfterHaving()
+    {
+        // HAVING rejects the groups of the lowest order keys, which are read first, so the aggregation must not stop adding groups
+        assertThat(runner.execute(TEST_SESSION, "SELECT orderkey, partkey, min(orderkey) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey HAVING min(orderkey) >= 40000 LIMIT 5").getRowCount())
+                .isEqualTo(5);
+    }
+
+    @Test
+    public void testLargeLimitOverAggregation()
+    {
+        // a limit above the largest group count is not applied to the aggregation
+        String sql = "SELECT orderkey, partkey, count(*) FROM tpch_small_pages.tiny.lineitem GROUP BY orderkey, partkey";
+        assertThat(runner.execute(TEST_SESSION, sql + " LIMIT 2147483648").getRowCount())
+                .isEqualTo(runner.execute(TEST_SESSION, sql).getRowCount());
+    }
+
+    private void assertAggregatesFewGroups(String sql)
+    {
+        MaterializedResultWithPlan query = runner.executeWithPlan(TEST_SESSION, sql);
+        assertThat(query.result().getRowCount()).isEqualTo(5);
+        assertEventually(() -> assertThat(runner.getCoordinator().getFullQueryInfo(query.queryId()).isFinalQueryInfo()).isTrue());
+
+        QueryInfo queryInfo = runner.getCoordinator().getFullQueryInfo(query.queryId());
+        long aggregationOutputPositions = queryInfo.getQueryStats().getOperatorSummaries().stream()
+                .filter(stats -> stats.getOperatorType().equals(HashAggregationOperator.class.getSimpleName()))
+                .mapToLong(OperatorStats::getOutputPositions)
+                .sum();
+        // tiny.lineitem has about 60,000 groups of order and part in 100-row pages, and the page that reaches the limit is the last to add groups.
+        // Grouping by the table partitioning key keeps the aggregation in the scan's stage, and grouping by part as well keeps it from streaming.
+        assertThat(aggregationOutputPositions).isPositive().isLessThan(1_000);
+    }
+
+    @Test
     public void testProjectionCompilerFailure()
     {
         String inner = "(" + Joiner.on(" + ").join(nCopies(100, "rand()")) + ")";
@@ -127,15 +319,13 @@ public class TestLocalExecutionPlanner
     @Test
     public void testFilterCompilerFailure()
     {
-        // Filter Query
-        String filterQueryInner = "FROM (SELECT rand() as c1, rand() as c2, rand() as c3)";
-        String filterQueryWhere = "WHERE c1 = rand() OR " + Joiner.on(" AND ").join(nCopies(1000, "c1 = rand()"))
-                + " OR " + Joiner.on(" AND ").join(nCopies(1000, " c2 = rand()"))
-                + " OR " + Joiner.on(" AND ").join(nCopies(1000, " c3 = rand()"));
+        // Filter expression deep/wide enough to exceed JVM/compiler limits even with method splitting
+        String inner = "(" + Joiner.on(" + ").join(nCopies(100, "rand()")) + ")";
+        String outer = "c1 + " + Joiner.on(" + ").join(nCopies(100, inner));
 
-        assertTrinoExceptionThrownBy(() -> runner.execute("SELECT * " + filterQueryInner + filterQueryWhere))
+        assertTrinoExceptionThrownBy(() -> runner.execute("SELECT * FROM (SELECT rand() AS c1) WHERE c1 = " + outer))
                 .hasErrorCode(QUERY_EXCEEDED_COMPILER_LIMIT)
-                .hasMessage("Query exceeded maximum filters. Please reduce the number of filters referenced and re-run the query.");
+                .hasMessage("The filter expression is too large or complex");
     }
 
     @Test
@@ -144,5 +334,22 @@ public class TestLocalExecutionPlanner
         assertTrinoExceptionThrownBy(() -> runner.execute("SELECT concat(name) FROM nation"))
                 .hasErrorCode(INVALID_FUNCTION_ARGUMENT)
                 .hasMessageStartingWith("There must be two or more concatenation arguments");
+    }
+
+    @Test
+    public void testAggregationWindowFunctionSpecializationFailure()
+    {
+        assertTrinoExceptionThrownBy(() -> runner.execute("SELECT make_set_digest(1.0e0) OVER ()"))
+                .hasMessageStartingWith("Unsupported type parameters");
+        assertTrinoExceptionThrownBy(() -> runner.execute(
+                """
+                SELECT * FROM (VALUES 1.0e0) t(x)
+                MATCH_RECOGNIZE (
+                    MEASURES make_set_digest(x) AS m
+                    PATTERN (A)
+                    DEFINE A AS true
+                )
+                """))
+                .hasMessageStartingWith("Unsupported type parameters");
     }
 }

@@ -13,7 +13,6 @@
  */
 package io.trino.operator.join.nonspilling;
 
-import com.google.common.io.Closer;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.operator.NullSafeHashCompiler;
@@ -21,13 +20,12 @@ import io.trino.operator.exchange.LocalPartitionGenerator;
 import io.trino.operator.join.LookupSource;
 import io.trino.operator.join.OuterPositionIterator;
 import io.trino.operator.join.TrackingLookupSourceSupplier;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
 import io.trino.spi.type.Type;
 import jakarta.annotation.Nullable;
 
-import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
@@ -231,14 +229,11 @@ public class PartitionedLookupSource
             return;
         }
 
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             if (outerPositionTracker != null) {
                 closer.register(outerPositionTracker::commit);
             }
             Arrays.stream(lookupSources).forEach(closer::register);
-        }
-        catch (IOException e) {
-            throw new UncheckedIOException(e);
         }
 
         closed = true;

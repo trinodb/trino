@@ -13,15 +13,15 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
-import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Logical;
 import io.trino.sql.ir.optimizer.IrOptimizerRule;
+import io.trino.sql.planner.DeterminismEvaluator;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
 
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -29,9 +29,8 @@ import java.util.Set;
 
 import static io.trino.sql.ir.Booleans.FALSE;
 import static io.trino.sql.ir.Booleans.TRUE;
+import static io.trino.sql.ir.IrUtils.removeRedundantTerms;
 import static io.trino.sql.ir.Logical.Operator.AND;
-import static io.trino.sql.ir.Logical.Operator.OR;
-import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 
 /**
  * Remove duplicated and redundant terms in logical expressions. E.g.,
@@ -45,34 +44,24 @@ public class RemoveRedundantLogicalTerms
         implements IrOptimizerRule
 {
     @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Logical.class);
+    }
+
+    @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {
         if (!(expression instanceof Logical(Logical.Operator operator, List<Expression> expressions))) {
             return Optional.empty();
         }
 
-        ImmutableList.Builder<Expression> terms = ImmutableList.builder();
-
-        boolean removed = false;
-        Set<Expression> seen = new HashSet<>();
-        for (Expression term : expressions) {
-            if ((operator == AND && term.equals(TRUE)) || (operator == OR && term.equals(FALSE)) || seen.contains(term)) {
-                removed = true;
-            }
-            else {
-                terms.add(term);
-
-                if (isDeterministic(term)) {
-                    seen.add(term);
-                }
-            }
-        }
-
-        if (!removed) {
+        Expression redundant = operator == AND ? TRUE : FALSE;
+        List<Expression> newTerms = removeRedundantTerms(expressions, redundant, DeterminismEvaluator::isDeterministic);
+        if (newTerms == expressions) {
             return Optional.empty();
         }
 
-        List<Expression> newTerms = terms.build();
         if (newTerms.size() == 1) {
             return Optional.of(newTerms.getFirst());
         }

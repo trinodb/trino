@@ -18,15 +18,12 @@ import io.trino.Session;
 import io.trino.annotation.NotThreadSafe;
 import io.trino.spi.Page;
 import io.trino.spi.PageBuilder;
-import io.trino.spi.type.ArrayType;
-import io.trino.spi.type.MapType;
-import io.trino.spi.type.RowType;
 import io.trino.spi.type.Type;
 
 import java.util.List;
 
 import static io.trino.SystemSessionProperties.isDictionaryAggregationEnabled;
-import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.TypeUtils.isStructural;
 
 @NotThreadSafe
 public interface GroupByHash
@@ -60,19 +57,15 @@ public interface GroupByHash
             return true;
         }
 
-        int variableWidthTypes = 0;
         for (Type type : types) {
             // The presence of any container types should trigger hash value caching since computing the hash and
             // checking valueIdentical is so much more expensive for these values
-            if (type instanceof MapType || type instanceof ArrayType || type instanceof RowType) {
+            if (isStructural(type)) {
                 return true;
             }
-            // Cache hash values when more than 2 or more variable width types are present
+            // Without the cached hash, every rehash reads the variable width data of every group to compute it again
             if (type.isFlatVariableWidth()) {
-                variableWidthTypes++;
-                if (variableWidthTypes >= 2) {
-                    return true;
-                }
+                return true;
             }
         }
         // All remaining scenarios will use re-compute the hash on-demand during rehashing
@@ -87,8 +80,8 @@ public interface GroupByHash
             FlatHashStrategyCompiler hashStrategyCompiler,
             UpdateMemory updateMemory)
     {
-        if (types.size() == 1 && types.get(0).equals(BIGINT)) {
-            return new BigintGroupByHash(expectedSize, updateMemory);
+        if (types.size() == 1 && LongGroupByHash.isSupportedType(types.get(0))) {
+            return new LongGroupByHash(types.get(0), expectedSize, dictionaryAggregationEnabled, updateMemory);
         }
         return new FlatGroupByHash(
                 types,
@@ -102,18 +95,34 @@ public interface GroupByHash
     long getEstimatedSize();
 
     /**
+     * Returns the most memory that adding {@code newGroups} groups takes in addition to {@link #getEstimatedSize()}. While the
+     * table grows, this is for both the old and the new arrays. What depends on the values of the keys is not included: variable
+     * width data, and the slots for keys in a small range, which are at most 128 KiB.
+     */
+    long getMaxGrowthSizeInBytes(int newGroups);
+
+    /**
      * Returns the part of {@link #getEstimatedSize()} held for the current input dictionary,
-     * which a partial aggregation flush does not free.
+     * which would soon be rebuilt after a partial aggregation flush.
      */
     long getDictionaryLookBackSizeInBytes();
 
     int getGroupCount();
 
-    void appendValuesTo(int groupId, PageBuilder pageBuilder);
+    default void appendValuesTo(int groupId, PageBuilder pageBuilder)
+    {
+        appendValuesTo(groupId, 1, pageBuilder);
+    }
 
     /**
-     * Signals that no more entries will be inserted, and that only calls to {@link GroupByHash#appendValuesTo(int, PageBuilder)}
-     * with sequential groupId values will be observed after this point, allowing the implementation to potentially
+     * Appends the values of up to {@code count} consecutive groups, and returns the number of groups appended. If any value varies in
+     * size, this stops after the group that fills the page, so at least one group is appended. Otherwise it appends all groups.
+     */
+    int appendValuesTo(int startGroupId, int count, PageBuilder pageBuilder);
+
+    /**
+     * Signals that no more entries will be inserted, and that only calls to {@link GroupByHash#appendValuesTo(int, int, PageBuilder)}
+     * or its form for one group, with sequential groupId values, will be observed after this point, allowing the implementation to potentially
      * release memory associated with structures required for inserts or associated with values that have already been
      * output.
      */
@@ -131,6 +140,11 @@ public interface GroupByHash
      * Only one work may be in progress, so take its result before starting another page.
      */
     Work<int[]> getGroupIds(Page page);
+
+    /**
+     * Returns the group id of each row, or -1 for a row whose group does not exist. No groups are added.
+     */
+    int[] getExistingGroupIds(Page page);
 
     long getRawHash(int groupId);
 

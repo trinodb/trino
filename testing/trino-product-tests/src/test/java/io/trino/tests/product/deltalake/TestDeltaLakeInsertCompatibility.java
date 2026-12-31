@@ -284,4 +284,35 @@ class TestDeltaLakeInsertCompatibility
             env.executeSparkUpdate("DROP TABLE IF EXISTS default." + tableName);
         }
     }
+
+    @Test
+    void testVariantCompatibility(DeltaLakeOssEnvironment env)
+    {
+        String tableName = "test_dl_variant_" + randomNameSuffix();
+        String sparkTableName = "default." + tableName;
+        String trinoTableName = "delta.default." + tableName;
+
+        env.executeTrinoUpdate(format(
+                "CREATE TABLE %s (id INTEGER, v VARIANT) WITH (location = 's3://%s/databricks-compatibility-test-%s')",
+                trinoTableName,
+                env.getBucketName(),
+                tableName));
+        try {
+            env.executeTrinoUpdate("INSERT INTO " + trinoTableName + " VALUES (1, CAST(JSON '{\"a\":1}' AS VARIANT)), (2, CAST(JSON 'null' AS VARIANT)), (3, NULL)");
+            env.executeSparkUpdate("INSERT INTO " + sparkTableName + " VALUES (4, parse_json('{\"a\":4}')), (5, parse_json('null')), (6, NULL)");
+
+            List<Row> expectedRows = ImmutableList.of(
+                    row(1, "{\"a\":1}", false),
+                    row(2, "null", false),
+                    row(3, null, true),
+                    row(4, "{\"a\":4}", false),
+                    row(5, "null", false),
+                    row(6, null, true));
+            assertThat(env.executeSpark("SELECT id, to_json(v), v IS NULL FROM " + sparkTableName)).containsOnly(expectedRows);
+            assertThat(env.executeTrino("SELECT id, json_format(CAST(v AS JSON)), v IS NULL FROM " + trinoTableName)).containsOnly(expectedRows);
+        }
+        finally {
+            env.executeSparkUpdate("DROP TABLE IF EXISTS " + sparkTableName);
+        }
+    }
 }

@@ -39,6 +39,7 @@ public class DeltaLakeCommitSummary
     private final Optional<ProtocolEntry> protocol;
     private final boolean containsRemoveFileWithoutPartitionValues;
     private final Set<Map<String, Optional<String>>> removedFilesCanonicalPartitionValues;
+    private final Set<String> removedFilesPaths;
     private final Set<Map<String, Optional<String>>> addedFilesCanonicalPartitionValues;
     private final Optional<Boolean> isBlindAppend;
 
@@ -50,6 +51,7 @@ public class DeltaLakeCommitSummary
         Optional<CommitInfoEntry> optionalCommitInfo = Optional.empty();
         ImmutableSet.Builder<Map<String, Optional<String>>> addedFilesCanonicalPartitionValuesBuilder = ImmutableSet.builder();
         ImmutableSet.Builder<Map<String, Optional<String>>> removedFilesCanonicalPartitionValuesBuilder = ImmutableSet.builder();
+        ImmutableSet.Builder<String> removedFilesPathsBuilder = ImmutableSet.builder();
         boolean containsRemoveFileWithoutPartitionValues = false;
 
         try (Stream<DeltaLakeTransactionLogEntry> logEntryStream = transactionLogEntries.getEntries(fileSystem)) {
@@ -68,6 +70,7 @@ public class DeltaLakeCommitSummary
                     addedFilesCanonicalPartitionValuesBuilder.add(transactionLogEntry.getAdd().getCanonicalPartitionValues());
                 }
                 else if (transactionLogEntry.getRemove() != null) {
+                    removedFilesPathsBuilder.add(transactionLogEntry.getRemove().path());
                     Map<String, String> partitionValues = transactionLogEntry.getRemove().partitionValues();
                     if (partitionValues == null) {
                         containsRemoveFileWithoutPartitionValues = true;
@@ -84,6 +87,7 @@ public class DeltaLakeCommitSummary
         protocol = optionalProtocol;
         addedFilesCanonicalPartitionValues = addedFilesCanonicalPartitionValuesBuilder.build();
         removedFilesCanonicalPartitionValues = removedFilesCanonicalPartitionValuesBuilder.build();
+        removedFilesPaths = removedFilesPathsBuilder.build();
         this.containsRemoveFileWithoutPartitionValues = containsRemoveFileWithoutPartitionValues;
         isBlindAppend = optionalCommitInfo.flatMap(CommitInfoEntry::isBlindAppend);
     }
@@ -111,6 +115,14 @@ public class DeltaLakeCommitSummary
     public Set<Map<String, Optional<String>>> getRemovedFilesCanonicalPartitionValues()
     {
         return removedFilesCanonicalPartitionValues;
+    }
+
+    /**
+     * Paths of the removed files as written in the transaction log: relative to the table location (or absolute) RFC 2396 URIs.
+     */
+    public Set<String> getRemovedFilesPaths()
+    {
+        return removedFilesPaths;
     }
 
     public Set<Map<String, Optional<String>>> getAddedFilesCanonicalPartitionValues()

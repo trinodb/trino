@@ -76,8 +76,10 @@ import static io.trino.type.DateTimes.scaleEpochMillisToMicros;
 import static io.trino.util.DateTimeZoneIndex.getChronology;
 import static io.trino.util.DateTimeZoneIndex.packDateTimeWithZone;
 import static java.lang.Math.abs;
+import static java.lang.Math.addExact;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.floorMod;
+import static java.lang.Math.multiplyExact;
 import static java.lang.String.format;
 import static java.nio.charset.StandardCharsets.US_ASCII;
 import static java.util.concurrent.TimeUnit.DAYS;
@@ -158,9 +160,16 @@ public final class DateTimeFunctions
     @SqlType("timestamp(3) with time zone")
     public static long fromUnixTime(@SqlType(StandardTypes.DOUBLE) double unixTime, @SqlType(StandardTypes.BIGINT) long hoursOffset, @SqlType(StandardTypes.BIGINT) long minutesOffset)
     {
-        TimeZoneKey timeZoneKey;
+        long offsetMinutes;
         try {
-            timeZoneKey = getTimeZoneKeyForOffset((hoursOffset * 60) + minutesOffset);
+            offsetMinutes = addExact(multiplyExact(hoursOffset, 60), minutesOffset);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, "Invalid offset: %s hours %s minutes".formatted(hoursOffset, minutesOffset), e);
+        }
+
+        try {
+            TimeZoneKey timeZoneKey = getTimeZoneKeyForOffset(offsetMinutes);
             return packDateTimeWithZone(unixTimeToEpochMillis(unixTime), timeZoneKey);
         }
         catch (IllegalArgumentException e) {
@@ -216,18 +225,18 @@ public final class DateTimeFunctions
             // TODO (https://github.com/trinodb/trino/issues/5781)
             Int128 decimal = rescale(unixTimeNanos, -scale);
             BigInteger unixTimeNanosInt = decimal.toBigInteger();
-            long epochSeconds = unixTimeNanosInt.divide(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValue();
             long nanosOfSecond = unixTimeNanosInt.remainder(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValue();
             long picosOfSecond = nanosOfSecond * PICOSECONDS_PER_NANOSECOND;
-            // simulate floorDiv and floorMod as BigInteger does not support those
-            if (picosOfSecond < 0) {
-                epochSeconds -= 1;
-                picosOfSecond += PICOSECONDS_PER_SECOND;
-            }
             try {
+                long epochSeconds = unixTimeNanosInt.divide(BigInteger.valueOf(NANOSECONDS_PER_SECOND)).longValueExact();
+                // simulate floorDiv and floorMod as BigInteger does not support those
+                if (picosOfSecond < 0) {
+                    epochSeconds -= 1;
+                    picosOfSecond += PICOSECONDS_PER_SECOND;
+                }
                 return DateTimes.longTimestampWithTimeZone(epochSeconds, picosOfSecond, session.getTimeZoneKey().getZoneId());
             }
-            catch (ArithmeticException e) {
+            catch (ArithmeticException | IllegalArgumentException e) {
                 throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
             }
         }
@@ -738,7 +747,7 @@ public final class DateTimeFunctions
     public static long parseDuration(@SqlType("varchar(x)") Slice duration)
     {
         try {
-            return Math.multiplyExact(Duration.valueOf(duration.toStringUtf8()).toMillis(), 1000);
+            return multiplyExact(Duration.valueOf(duration.toStringUtf8()).toMillis(), 1000);
         }
         catch (ArithmeticException e) {
             throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "Duration exceeds interval range: " + duration.toStringUtf8(), e);

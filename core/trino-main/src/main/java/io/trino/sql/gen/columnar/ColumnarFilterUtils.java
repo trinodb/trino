@@ -26,6 +26,12 @@ public final class ColumnarFilterUtils
         return isSet(validity, rawBitOffset, position);
     }
 
+    // Returns 0 or 1 instead of a boolean, so that callers can combine bits without a branch
+    static int bit(long[] words, int index)
+    {
+        return (int) (words[index >>> 6] >>> index) & 1;
+    }
+
     public static int filterSetBitsRange(long[] validity, int rawBitOffset, int offset, int size, int[] outputPositions)
     {
         int outputCount = 0;
@@ -52,7 +58,7 @@ public final class ColumnarFilterUtils
         return outputCount;
     }
 
-    static int filterUnsetBitsRange(long[] validity, int rawBitOffset, int offset, int size, int[] outputPositions)
+    public static int filterUnsetBitsRange(long[] validity, int rawBitOffset, int offset, int size, int[] outputPositions)
     {
         int outputCount = 0;
         int end = offset + size;

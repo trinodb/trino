@@ -16,6 +16,7 @@ package io.trino.operator.aggregation.state;
 import io.trino.spi.function.AccumulatorState;
 
 import static com.google.common.base.Preconditions.checkArgument;
+import static io.trino.operator.aggregation.state.Means.mergeMeans;
 
 public interface CentralMomentsState
         extends AccumulatorState
@@ -67,6 +68,15 @@ public interface CentralMomentsState
         if (nb == 0) {
             return;
         }
+        if (na == 0) {
+            // copy, because the square of a large mean can overflow
+            setCount(nb);
+            setM1(otherState.getM1());
+            setM2(otherState.getM2());
+            setM3(otherState.getM3());
+            setM4(otherState.getM4());
+            return;
+        }
 
         double m1a = getM1();
         double m2a = getM2();
@@ -81,7 +91,7 @@ public interface CentralMomentsState
         double delta4 = delta2 * delta2;
 
         setCount((long) n);
-        setM1((na * m1a + nb * m1b) / n);
+        setM1(mergeMeans(m1a, na, m1b, nb));
         setM2(m2a + m2b + delta2 * na * nb / n);
         setM3(m3a + m3b
                 + delta3 * na * nb * (na - nb) / (n * n)

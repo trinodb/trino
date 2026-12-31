@@ -60,8 +60,8 @@ public final class DictionaryBlock
     private volatile long sizeInBytes = -1;
     private volatile int uniqueIds = -1;
     // SEQUENTIAL_IDS_UNCHECKED means the ids have not been inspected. The computed states are valid
-    // independently from uniqueIds because some construction paths know only one fact. countUniqueIds
-    // publishes uniqueIds before the computed sequential state.
+    // independently from uniqueIds because some construction paths know only one fact. countUniqueIds and compact
+    // publish uniqueIds before the computed sequential state.
     private volatile byte sequentialIdsState = SEQUENTIAL_IDS_UNCHECKED;
     private final DictionaryId dictionarySourceId;
     private final boolean mayHaveNull;
@@ -479,7 +479,7 @@ public final class DictionaryBlock
         return new DictionaryBlock(0, positionCount, newDictionary.getUnderlyingValueBlock(), newIds, false, SEQUENTIAL_IDS_UNCHECKED, randomDictionaryId());
     }
 
-    boolean isSequentialIds()
+    private boolean isSequentialIds()
     {
         byte sequentialIdsState = this.sequentialIdsState;
         if (sequentialIdsState == SEQUENTIAL_IDS_UNCHECKED) {
@@ -488,15 +488,6 @@ public final class DictionaryBlock
         }
 
         return sequentialIdsState == SEQUENTIAL_IDS;
-    }
-
-    int getUniqueIds()
-    {
-        if (uniqueIds == -1) {
-            countUniqueIds();
-        }
-
-        return uniqueIds;
     }
 
     public int getId(int position)
@@ -523,43 +514,96 @@ public final class DictionaryBlock
         return uniqueIds == dictionary.getPositionCount();
     }
 
+    /**
+     * Returns this block, or its dictionary when the ids are the identity, if every dictionary entry is referenced;
+     * otherwise returns a block over only the referenced entries.
+     */
     public Block compact()
     {
-        if (isCompact()) {
+        int dictionarySize = dictionary.getPositionCount();
+        if (uniqueIds == dictionarySize) {
             if (isSequentialIds()) {
                 return dictionary;
             }
             return this;
         }
 
-        // determine which dictionary entries are referenced and build a reindex for them
-        int dictionarySize = dictionary.getPositionCount();
-        IntArrayList dictionaryPositionsToCopy = new IntArrayList(min(dictionarySize, positionCount));
-        int[] remapIndex = new int[dictionarySize];
-        Arrays.fill(remapIndex, -1);
-
-        int newIndex = 0;
-        for (int i = 0; i < positionCount; i++) {
-            int dictionaryIndex = getId(i);
-            if (remapIndex[dictionaryIndex] == -1) {
-                dictionaryPositionsToCopy.add(dictionaryIndex);
-                remapIndex[dictionaryIndex] = newIndex;
-                newIndex++;
+        // starting at index 0, while no id is more than one past the largest id before it, each id is its own new index, so
+        // the referenced entries are a prefix of the dictionary and the ids need no remapping
+        int referencedEntryCount = 0;
+        int position = 0;
+        for (; position < positionCount && referencedEntryCount < dictionarySize; position++) {
+            int dictionaryIndex = ids[idsOffset + position];
+            if (dictionaryIndex > referencedEntryCount || dictionaryIndex < 0) {
+                break;
             }
+            referencedEntryCount += dictionaryIndex == referencedEntryCount ? 1 : 0;
         }
 
-        // entire dictionary is referenced
-        if (dictionaryPositionsToCopy.size() == dictionarySize) {
+        if (referencedEntryCount == dictionarySize) {
+            // entire dictionary is referenced, which takes at least dictionarySize positions, and every id after those
+            // repeats an entry, so the ids are sequential only when they are exactly the identity
+            boolean sequentialIds = positionCount == dictionarySize;
+            // publish uniqueIds before the sequential state, as countUniqueIds does
+            this.uniqueIds = dictionarySize;
+            this.sequentialIdsState = sequentialIds ? SEQUENTIAL_IDS : NON_SEQUENTIAL_IDS;
+            if (sequentialIds) {
+                return dictionary;
+            }
             return this;
         }
 
+        int[] dictionaryPositionsToCopy;
+        int[] newIds = null;
+        if (position == positionCount) {
+            // the ids reference only the first referencedEntryCount entries, and they are sequential only if each was a new entry
+            this.uniqueIds = referencedEntryCount;
+            this.sequentialIdsState = referencedEntryCount == positionCount ? SEQUENTIAL_IDS : NON_SEQUENTIAL_IDS;
+            dictionaryPositionsToCopy = new int[referencedEntryCount];
+            for (int i = 0; i < referencedEntryCount; i++) {
+                dictionaryPositionsToCopy[i] = i;
+            }
+        }
+        else {
+            // in one pass over all ids from position 0, determine which dictionary entries are referenced, build a reindex
+            // for them, and remap the ids
+            dictionaryPositionsToCopy = new int[min(dictionarySize, positionCount)];
+            // each entry holds its new index plus one, so zero means unreferenced
+            int[] remapIndex = new int[dictionarySize];
+            newIds = new int[positionCount];
+            referencedEntryCount = 0;
+            for (int i = 0; i < positionCount; i++) {
+                int dictionaryIndex = ids[idsOffset + i];
+                int newIdPlusOne = remapIndex[dictionaryIndex];
+                if (newIdPlusOne == 0) {
+                    dictionaryPositionsToCopy[referencedEntryCount] = dictionaryIndex;
+                    referencedEntryCount++;
+                    if (referencedEntryCount == dictionarySize) {
+                        // not sequential: the only increasing ids that reference every entry are the identity, which the prefix loop handles
+                        this.uniqueIds = dictionarySize;
+                        this.sequentialIdsState = NON_SEQUENTIAL_IDS;
+                        return this;
+                    }
+                    newIdPlusOne = referencedEntryCount;
+                    remapIndex[dictionaryIndex] = newIdPlusOne;
+                }
+                newIds[i] = newIdPlusOne - 1;
+            }
+            this.uniqueIds = referencedEntryCount;
+        }
+
         try {
-            ValueBlock compactDictionary = dictionary.copyPositions(dictionaryPositionsToCopy.elements(), 0, dictionaryPositionsToCopy.size());
-            if (dictionaryPositionsToCopy.size() == positionCount) {
+            // copy positions even for a prefix, because copying a region of a row, array or map block leaves its nested
+            // dictionary blocks in a different form than copying positions does, which would change the serialized block
+            ValueBlock compactDictionary = dictionary.copyPositions(dictionaryPositionsToCopy, 0, referencedEntryCount);
+            if (referencedEntryCount == positionCount) {
                 return compactDictionary;
             }
+            if (newIds == null) {
+                // the referenced entries are a prefix of the dictionary, so the ids are unchanged
+                newIds = compactArray(ids, idsOffset, positionCount);
+            }
 
-            int[] newIds = getNewIds(positionCount, this, remapIndex);
             return createInternal(
                     0,
                     positionCount,

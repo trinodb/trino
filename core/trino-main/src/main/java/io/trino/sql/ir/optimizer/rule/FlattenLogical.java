@@ -13,7 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
-import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.ir.Expression;
 import io.trino.sql.ir.Logical;
@@ -24,42 +24,38 @@ import io.trino.sql.planner.SymbolAllocator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+
+import static io.trino.sql.ir.IrUtils.extractPredicates;
 
 /**
  * Flatten nested logical terms. E.g,
  * <ul>
  *     <li>{@code And(And(a, b), And(c, d), ...) -> And(a, b, c, d, ...)}
- *     <li>{@code Or(Or(a, b), Or(c, d), ...) -> Orr(a, b, c, d, ...)}
+ *     <li>{@code Or(Or(a, b), Or(c, d), ...) -> Or(a, b, c, d, ...)}
  * </ul>
  */
 public class FlattenLogical
         implements IrOptimizerRule
 {
     @Override
-    public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
+    public Set<Class<? extends Expression>> expressionTypes()
     {
-        if (!(expression instanceof Logical(Logical.Operator operator, List<Expression> terms))) {
-            return Optional.empty();
-        }
-
-        if (terms.stream().noneMatch(e -> e instanceof Logical inner && inner.operator() == operator)) {
-            return Optional.empty();
-        }
-
-        ImmutableList.Builder<Expression> builder = ImmutableList.builder();
-        flatten(operator, terms, builder);
-        return Optional.of(new Logical(operator, builder.build()));
+        return ImmutableSet.of(Logical.class);
     }
 
-    private void flatten(Logical.Operator operator, List<Expression> terms, ImmutableList.Builder<Expression> accumulator)
+    @Override
+    public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {
-        for (Expression term : terms) {
-            if (term instanceof Logical logical && logical.operator() == operator) {
-                flatten(operator, logical.terms(), accumulator);
-            }
-            else {
-                accumulator.add(term);
-            }
+        if (!(expression instanceof Logical logical)) {
+            return Optional.empty();
         }
+
+        List<Expression> flattened = extractPredicates(logical);
+        if (flattened == logical.terms()) {
+            return Optional.empty();
+        }
+
+        return Optional.of(new Logical(logical.operator(), flattened));
     }
 }

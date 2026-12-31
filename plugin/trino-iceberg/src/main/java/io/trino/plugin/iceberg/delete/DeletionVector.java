@@ -16,6 +16,9 @@ package io.trino.plugin.iceberg.delete;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
 import io.trino.spi.TrinoException;
+import io.trino.spi.block.Block;
+import io.trino.spi.block.LongArrayBlock;
+import io.trino.spi.connector.SourcePage;
 import org.roaringbitmap.IntConsumer;
 import org.roaringbitmap.RoaringBitmap;
 
@@ -31,6 +34,7 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOfObjectArray;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_BAD_DATA;
 import static io.trino.plugin.iceberg.IcebergErrorCode.ICEBERG_DELETION_VECTOR_TOO_LARGE;
+import static io.trino.spi.type.BigintType.BIGINT;
 
 public final class DeletionVector
 {
@@ -59,6 +63,24 @@ public final class DeletionVector
         return deletedRow != null && deletedRow.contains(low(filePos));
     }
 
+    /**
+     * Creates a filter that removes the deleted rows of a page, reading the file position of each row from the given channel.
+     */
+    public PageFilter createPageFilter(int filePositionChannel)
+    {
+        return new DeletionVectorPageFilter(this, filePositionChannel);
+    }
+
+    /**
+     * Returns true if the file positions [first, last] share a bitmap that contains all of them.
+     * The caller must have found a deleted row in [first, last], so the bitmap of a shared key exists.
+     */
+    private boolean isEveryRowDeleted(long first, long last)
+    {
+        int key = key(first);
+        return key == key(last) && deletedRows[key].contains(Integer.toUnsignedLong(low(first)), Integer.toUnsignedLong(low(last)) + 1);
+    }
+
     public void forEachDeletedRow(LongConsumer consumer)
     {
         for (int key = 0; key < deletedRows.length; key++) {
@@ -71,7 +93,7 @@ public final class DeletionVector
 
     private static IntConsumer intToLongAdapter(int keyHigh, LongConsumer consumer)
     {
-        return keyLow -> consumer.accept((((long) keyHigh) << 32) | (keyLow & 0xFFFFFFFFL));
+        return keyLow -> consumer.accept(filePosition(keyHigh, keyLow));
     }
 
     public Slice serialize()
@@ -182,6 +204,115 @@ public final class DeletionVector
     private static int low(long pos)
     {
         return (int) pos;
+    }
+
+    private static long filePosition(int key, int low)
+    {
+        return (((long) key) << 32) | Integer.toUnsignedLong(low);
+    }
+
+    /**
+     * Removes the deleted rows of a page. When no row in the span of the file positions is deleted, the positions are
+     * returned unchanged, and when every row in a span within one bitmap is deleted, no positions are returned;
+     * otherwise each row is checked.
+     */
+    private static final class DeletionVectorPageFilter
+            implements PageFilter
+    {
+        private final DeletionVector deletionVector;
+        private final int filePositionChannel;
+
+        DeletionVectorPageFilter(DeletionVector deletionVector, int filePositionChannel)
+        {
+            this.deletionVector = deletionVector;
+            this.filePositionChannel = filePositionChannel;
+        }
+
+        @Override
+        public Positions filterPositions(SourcePage page, Positions positions)
+        {
+            if (positions.isEmpty()) {
+                return positions;
+            }
+            Block block = page.getBlock(filePositionChannel);
+            if (!(block instanceof LongArrayBlock longArrayBlock)) {
+                return positions.filter(position -> !deletionVector.isRowDeleted(BIGINT.getLong(block, position)));
+            }
+            long[] filePositions = longArrayBlock.getRawValues();
+            int offset = longArrayBlock.getRawValuesOffset();
+
+            long first = filePositions[offset + positions.position(0)];
+            long last = first;
+            for (int i = 1; i < positions.size(); i++) {
+                long filePosition = filePositions[offset + positions.position(i)];
+                if (filePosition <= last) {
+                    return positions.filter(position -> !deletionVector.isRowDeleted(filePositions[offset + position]));
+                }
+                last = filePosition;
+            }
+
+            DeletedRowCursor cursor = new DeletedRowCursor(deletionVector.deletedRows, first);
+            if (cursor.exhausted || cursor.nextDeletedRow > last) {
+                return positions;
+            }
+            if (deletionVector.isEveryRowDeleted(first, last)) {
+                return Positions.empty();
+            }
+            // the positions are tested in order, so the cursor only moves forward
+            return positions.filter(position -> !cursor.isRowDeleted(filePositions[offset + position]));
+        }
+    }
+
+    /**
+     * Walks the deleted rows forward from a file position, for checking rows in ascending file position order.
+     */
+    private static final class DeletedRowCursor
+    {
+        private final RoaringBitmap[] deletedRows;
+        // the first deleted row at or after the furthest file position checked, while one remains
+        private long nextDeletedRow;
+        private boolean exhausted;
+
+        DeletedRowCursor(RoaringBitmap[] deletedRows, long start)
+        {
+            this.deletedRows = deletedRows;
+            advanceTo(start);
+        }
+
+        /**
+         * Returns true if the row is deleted. Each file position must be greater than the one checked before it,
+         * and at or after the start.
+         */
+        boolean isRowDeleted(long filePosition)
+        {
+            if (filePosition < nextDeletedRow) {
+                return false;
+            }
+            if (filePosition > nextDeletedRow) {
+                advanceTo(filePosition);
+            }
+            return !exhausted && filePosition == nextDeletedRow;
+        }
+
+        private void advanceTo(long filePosition)
+        {
+            int low = low(filePosition);
+            for (int key = key(filePosition); key < deletedRows.length; key++) {
+                RoaringBitmap bitmap = deletedRows[key];
+                if (bitmap != null) {
+                    // an unsigned low value, or -1 when no row at or after low is deleted in the key
+                    long nextLow = bitmap.nextValue(low);
+                    if (nextLow >= 0) {
+                        nextDeletedRow = filePosition(key, (int) nextLow);
+                        return;
+                    }
+                }
+                low = 0;
+            }
+            // no row at or after this file position is deleted
+            exhausted = true;
+            nextDeletedRow = Long.MAX_VALUE;
+        }
     }
 
     public static Builder builder()

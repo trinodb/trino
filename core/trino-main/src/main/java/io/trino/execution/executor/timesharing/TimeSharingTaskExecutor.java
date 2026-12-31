@@ -774,7 +774,7 @@ public class TimeSharingTaskExecutor
 
                     String threadId = split.getTaskHandle().getTaskId() + "-" + split.getSplitId();
                     try (SetThreadName _ = new SetThreadName(threadId)) {
-                        RunningSplitInfo splitInfo = new RunningSplitInfo(ticker.read(), threadId, Thread.currentThread(), split.getTaskHandle().getTaskId(), split::getInfo);
+                        RunningSplitInfo splitInfo = new RunningSplitInfo(ticker.read(), threadId, Thread.currentThread(), split.getTaskHandle().getTaskId(), split::getInfo, split::reinterruptSplit);
                         runningSplitInfos.add(splitInfo);
                         runningSplits.add(split);
 
@@ -1150,11 +1150,12 @@ public class TimeSharingTaskExecutor
         return count;
     }
 
+    @Override
     public String getMaxActiveSplitsInfo()
     {
         // Sample output:
         //
-        // 2 splits have been continuously active for more than 600.00ms seconds
+        // 2 splits have been continuously active for more than 600.00ms
         //
         // "20180907_054754_00000_88xi4.1.0-2" tid=99
         // at java.util.Formatter$FormatSpecifier.<init>(Formatter.java:2708)
@@ -1169,10 +1170,10 @@ public class TimeSharingTaskExecutor
         // at ... (more line of stacktrace)
         StringBuilder stackTrace = new StringBuilder();
         int maxActiveSplitCount = 0;
-        String message = "%s splits have been continuously active for more than %s seconds\n";
+        String message = "%s splits have been continuously active for more than %s\n";
         for (RunningSplitInfo splitInfo : runningSplitInfos) {
             Duration duration = Duration.succinctNanos(ticker.read() - splitInfo.getStartTime());
-            if (duration.compareTo(stuckSplitsWarningThreshold) >= 0) {
+            if (duration.compareTo(stuckSplitsWarningThreshold) > 0) {
                 maxActiveSplitCount++;
                 stackTrace.append("\n");
                 stackTrace.append(format("\"%s\" tid=%s", splitInfo.getThreadId(), splitInfo.getThread().threadId())).append("\n");

@@ -13,8 +13,10 @@
  */
 package io.trino.parquet.reader.decoders;
 
+import com.google.common.annotations.VisibleForTesting;
 import io.airlift.slice.Slice;
 import io.trino.parquet.reader.SimpleSliceInputStream;
+import jdk.incubator.vector.VectorShape;
 
 import java.util.Arrays;
 
@@ -22,7 +24,9 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.parquet.ParquetReaderUtils.readFixedWidthInt;
 import static io.trino.parquet.ParquetReaderUtils.readUleb128Int;
 import static io.trino.parquet.reader.decoders.IntBitUnpackers.getIntBitUnpacker;
+import static io.trino.parquet.reader.decoders.Vector128IntBitUnpackers.getVector128IntBitUnpacker;
 import static io.trino.parquet.reader.decoders.VectorIntBitUnpackers.getVectorIntBitUnpacker;
+import static io.trino.parquet.reader.decoders.VectorizedDecodingSupport.isVectorizedDecodingSupported;
 import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 import static org.apache.parquet.bytes.BytesUtils.getWidthFromMaxInt;
@@ -40,6 +44,7 @@ public final class RleBitPackingHybridDecoder
 {
     // Bit-packed values comes in batches of 8 according to specs
     private static final int EXTRACT_BATCH_SIZE = 8;
+    private static final int PREFERRED_BIT_WIDTH = VectorShape.preferredShape().vectorBitSize();
 
     private final int bitWidth;
     private final int byteWidth;
@@ -63,7 +68,7 @@ public final class RleBitPackingHybridDecoder
         checkArgument(bitWidth >= 0 && bitWidth <= 32, "bit width need to be between 0 and 32");
         this.bitWidth = bitWidth;
         this.byteWidth = byteWidth(bitWidth);
-        this.unpacker = vectorizedDecodingEnabled ? getVectorIntBitUnpacker(bitWidth) : getIntBitUnpacker(bitWidth);
+        this.unpacker = createUnpacker(bitWidth, vectorizedDecodingEnabled && isVectorizedDecodingSupported(), PREFERRED_BIT_WIDTH);
     }
 
     @Override
@@ -188,6 +193,19 @@ public final class RleBitPackingHybridDecoder
         SimpleSliceInputStream input = new SimpleSliceInputStream(levels);
         int header = readUleb128Int(input);
         return (header & 1) == 0 && (header >>> 1) >= valueCount && readFixedWidthInt(input, byteWidth) == value;
+    }
+
+    @VisibleForTesting
+    static IntBitUnpacker createUnpacker(int bitWidth, boolean vectorized, int preferredBitWidth)
+    {
+        if (!vectorized) {
+            return getIntBitUnpacker(bitWidth);
+        }
+        // The 256-bit unpackers run as plain Java on 128-bit hardware, far slower than scalar
+        if (preferredBitWidth < 256) {
+            return getVector128IntBitUnpacker(bitWidth);
+        }
+        return getVectorIntBitUnpacker(bitWidth);
     }
 
     private static int byteWidth(int bitWidth)

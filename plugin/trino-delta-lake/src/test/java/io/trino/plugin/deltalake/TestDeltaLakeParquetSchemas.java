@@ -376,6 +376,60 @@ public class TestDeltaLakeParquetSchemas
                 jsonSchema, DeltaLakeSchemaSupport.ColumnMappingMode.ID, ImmutableList.of(), expectedMessageType, expectedPrimitiveTypes);
     }
 
+    @Test
+    public void testVariantFieldColumnMappingId()
+    {
+        @Language("JSON")
+        String jsonSchema =
+                """
+                {
+                    "type": "struct",
+                    "fields": [
+                        {
+                            "name": "a_variant",
+                            "type": "variant",
+                            "nullable": true,
+                            "metadata": {
+                                "delta.columnMapping.id": 1,
+                                "delta.columnMapping.physicalName": "col-a"
+                            }
+                        },
+                        {
+                            "name": "a_variant_array",
+                            "type": {
+                                "type": "array",
+                                "elementType": "variant",
+                                "containsNull": true
+                            },
+                            "nullable": true,
+                            "metadata": {
+                                "delta.columnMapping.id": 2,
+                                "delta.columnMapping.physicalName": "col-b"
+                            }
+                        }
+                    ]
+                }
+                """;
+        org.apache.parquet.schema.Type expectedMessageType = Types.buildMessage()
+                .addField(Types.buildGroup(OPTIONAL)
+                        .as(LogicalTypeAnnotation.variantType((byte) 1))
+                        .required(PrimitiveType.PrimitiveTypeName.BINARY).named("metadata")
+                        .required(PrimitiveType.PrimitiveTypeName.BINARY).named("value")
+                        .id(1)
+                        .named("col-a"))
+                .addField(Types.optionalList()
+                        .element(Types.buildGroup(OPTIONAL)
+                                .as(LogicalTypeAnnotation.variantType((byte) 1))
+                                .required(PrimitiveType.PrimitiveTypeName.BINARY).named("metadata")
+                                .required(PrimitiveType.PrimitiveTypeName.BINARY).named("value")
+                                .named("element"))
+                        .id(2)
+                        .named("col-b"))
+                .named("trino_schema");
+
+        assertParquetSchemaMappingCreationAccuracy(jsonSchema, DeltaLakeSchemaSupport.ColumnMappingMode.ID, ImmutableList.of(), expectedMessageType, ImmutableMap.of());
+    }
+
     private void assertParquetSchemaMappingCreationAccuracy(
             @Language("JSON") String jsonSchema,
             DeltaLakeSchemaSupport.ColumnMappingMode columnMappingMode,

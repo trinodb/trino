@@ -14,17 +14,16 @@
 package io.trino.plugin.oracle;
 
 import com.google.common.collect.ImmutableMap;
-import io.airlift.testing.Closeables;
+import io.trino.testing.DistributedQueryRunner;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
-import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
 import java.util.List;
 
-import static io.trino.plugin.oracle.TestingOracleServer.TEST_SCHEMA;
+import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
 import static java.util.stream.Collectors.joining;
 import static java.util.stream.IntStream.range;
@@ -41,22 +40,52 @@ public class TestOracleConnectorTest
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        oracleServer = new TestingOracleServer();
-        return OracleQueryRunner.builder(oracleServer)
+        oracleServer = closeAfterClass(TestingOracleServer.createShared());
+        DistributedQueryRunner queryRunner = OracleQueryRunner.builder(oracleServer)
                 .addConnectorProperties(ImmutableMap.<String, String>builder()
-                        .put("oracle.connection-pool.enabled", "false")
                         .put("oracle.remarks-reporting.enabled", "true")
                         .buildOrThrow())
                 .setInitialTables(REQUIRED_TPCH_TABLES)
                 .build();
+        queryRunner.createCatalog(
+                "oracle_unpooled",
+                "oracle",
+                ImmutableMap.<String, String>builder()
+                        .put("connection-url", oracleServer.getJdbcUrl())
+                        .put("connection-user", oracleServer.getUser())
+                        .put("connection-password", oracleServer.getPassword())
+                        .put("oracle.connection-pool.enabled", "false")
+                        .buildOrThrow());
+        return queryRunner;
     }
 
-    @AfterAll
-    public final void destroy()
-            throws Exception
+    @Override
+    protected String getUser()
     {
-        Closeables.closeAll(oracleServer);
-        oracleServer = null;
+        return oracleServer.getUser();
+    }
+
+    @Test
+    public void testUnpooledConnection()
+    {
+        assertThat(query("SELECT count(*) FROM oracle_unpooled." + oracleServer.getSchema() + ".nation"))
+                .matches("VALUES BIGINT '25'");
+    }
+
+    @Test
+    public void testCommentColumnWithoutRemarksReporting()
+    {
+        String tableName = "oracle_unpooled." + oracleServer.getSchema() + ".test_comment_column_" + randomNameSuffix();
+        assertUpdate("CREATE TABLE " + tableName + "(a integer)");
+        try {
+            assertUpdate("COMMENT ON COLUMN " + tableName + ".a IS 'new comment'");
+            // without remarksReporting (default) Oracle does not return comments set
+            assertThat((String) computeActual("SHOW CREATE TABLE " + tableName).getOnlyValue())
+                    .doesNotContain("COMMENT 'new comment'");
+        }
+        finally {
+            assertUpdate("DROP TABLE " + tableName);
+        }
     }
 
     @Test
@@ -89,7 +118,7 @@ public class TestOracleConnectorTest
         String longInClauses = range(0, 10)
                 .mapToObj(value -> getLongInClause(value * 1_000, 1_000))
                 .collect(joining(" OR "));
-        onRemoteDatabase().execute(format("SELECT count(*) FROM %s.orders WHERE %s", TEST_SCHEMA, longInClauses));
+        onRemoteDatabase().execute(format("SELECT count(*) FROM %s.orders WHERE %s", oracleServer.getSchema(), longInClauses));
     }
 
     private String getLongInClause(int start, int length)

@@ -19,6 +19,7 @@ import com.google.errorprone.annotations.concurrent.GuardedBy;
 import com.google.inject.Inject;
 import io.trino.cache.NonKeyEvictableCache;
 import io.trino.spi.block.Block;
+import io.trino.spi.block.ValueBlock;
 import io.trino.spi.connector.SortOrder;
 import io.trino.spi.function.InvocationConvention;
 import io.trino.spi.type.Type;
@@ -35,9 +36,11 @@ import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCacheWithWeakInvalidateAll;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
+import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.VALUE_BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
+import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_FIRST;
 import static io.trino.spi.function.OperatorType.COMPARISON_UNORDERED_LAST;
 import static io.trino.type.TypeUtils.NULL_HASH_CODE;
 import static io.trino.util.SingleAccessMethodCompiler.compileSingleAccessMethod;
@@ -51,6 +54,7 @@ public final class BlockTypeOperators
     private static final InvocationConvention XX_HASH_64_CONVENTION = simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL);
     private static final InvocationConvention IDENTICAL_CONVENTION = simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION);
     private static final InvocationConvention COMPARISON_CONVENTION = simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION);
+    private static final InvocationConvention VALUE_BLOCK_COMPARISON_CONVENTION = simpleConvention(FAIL_ON_NULL, VALUE_BLOCK_POSITION_NOT_NULL, VALUE_BLOCK_POSITION_NOT_NULL);
     private static final InvocationConvention ORDERING_CONVENTION = simpleConvention(FAIL_ON_NULL, BLOCK_POSITION, BLOCK_POSITION);
 
     private final NonKeyEvictableCache<GeneratedBlockOperatorKey<?>, GeneratedBlockOperator<?>> generatedBlockOperatorCache;
@@ -137,6 +141,22 @@ public final class BlockTypeOperators
     public interface BlockPositionComparison
     {
         long compare(Block left, int leftPosition, Block right, int rightPosition);
+    }
+
+    public ValueBlockPositionComparison getValueBlockComparisonUnorderedLastOperator(Type type)
+    {
+        return getBlockOperator(type, ValueBlockPositionComparison.class, () -> typeOperators.getComparisonUnorderedLastOperator(type, VALUE_BLOCK_COMPARISON_CONVENTION), Optional.of(COMPARISON_UNORDERED_LAST));
+    }
+
+    public ValueBlockPositionComparison getValueBlockComparisonUnorderedFirstOperator(Type type)
+    {
+        return getBlockOperator(type, ValueBlockPositionComparison.class, () -> typeOperators.getComparisonUnorderedFirstOperator(type, VALUE_BLOCK_COMPARISON_CONVENTION), Optional.of(COMPARISON_UNORDERED_FIRST));
+    }
+
+    /// Compares two positions that must not be null.
+    public interface ValueBlockPositionComparison
+    {
+        long compare(ValueBlock left, int leftPosition, ValueBlock right, int rightPosition);
     }
 
     public BlockPositionOrdering generateBlockPositionOrdering(Type type, SortOrder sortOrder)

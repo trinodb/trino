@@ -13,6 +13,7 @@
  */
 package io.trino.type;
 
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.SqlNumber;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
@@ -1945,6 +1946,49 @@ public class TestDecimalCasts
                 .binding("a", "'bar'").evaluate())
                 .hasMessage("Cannot cast VARCHAR 'bar' to DECIMAL(38, 0). Value is not a number.")
                 .hasErrorCode(INVALID_CAST_ARGUMENT);
+    }
+
+    @Test
+    public void testVarcharWithExtremeExponentToDecimalCasts()
+    {
+        for (int precision : new int[] {10, 38}) {
+            DecimalType type = createDecimalType(precision, 2);
+            for (String value : new String[] {"1e-2147483647", "-1e-2000000000", "0e2147483647", "0e-2000000000", "4e-3", "12345678901234567890123456789012345678901e-2147483647"}) {
+                assertThat(assertions.expression("cast(a as %s)".formatted(type))
+                        .binding("a", "'%s'".formatted(value)))
+                        .isEqualTo(decimal("0".repeat(precision - 2) + ".00", type));
+            }
+            for (String value : new String[] {"5e-3", "12345e-6"}) {
+                assertThat(assertions.expression("cast(a as %s)".formatted(type))
+                        .binding("a", "'%s'".formatted(value)))
+                        .isEqualTo(decimal("0".repeat(precision - 2) + ".01", type));
+            }
+            assertThat(assertions.expression("cast(a as %s)".formatted(type))
+                    .binding("a", "'-5e-3'"))
+                    .isEqualTo(decimal("-" + "0".repeat(precision - 2) + ".01", type));
+
+            for (String value : new String[] {"1e2147483647", "-1e2147483647", "1e2000000000", "1e600000000"}) {
+                assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as %s)".formatted(type))
+                        .binding("a", "'%s'".formatted(value)).evaluate())
+                        .hasMessage("Cannot cast VARCHAR '%s' to DECIMAL(%s, 2). Value too large.".formatted(value, precision))
+                        .hasErrorCode(INVALID_CAST_ARGUMENT);
+            }
+        }
+
+        for (String value : new String[] {"1e37", "0.00001e42"}) {
+            assertThat(assertions.expression("cast(a as DECIMAL(38,0))")
+                    .binding("a", "'%s'".formatted(value)))
+                    .isEqualTo(decimal("1" + "0".repeat(37), createDecimalType(38)));
+        }
+        assertThat(assertions.expression("cast(a as DECIMAL(38,0))")
+                .binding("a", "'1234e34'"))
+                .isEqualTo(decimal("1234" + "0".repeat(34), createDecimalType(38)));
+        for (String value : new String[] {"1e38", "0.0001e42", "1234e35"}) {
+            assertTrinoExceptionThrownBy(() -> assertions.expression("cast(a as DECIMAL(38,0))")
+                    .binding("a", "'%s'".formatted(value)).evaluate())
+                    .hasMessage("Cannot cast VARCHAR '%s' to DECIMAL(38, 0). Value too large.".formatted(value))
+                    .hasErrorCode(INVALID_CAST_ARGUMENT);
+        }
     }
 
     @Test

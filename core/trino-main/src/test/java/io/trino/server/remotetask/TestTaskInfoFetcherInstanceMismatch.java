@@ -13,55 +13,38 @@
  */
 package io.trino.server.remotetask;
 
+import com.google.common.base.Ticker;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.ImmutableSet;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.json.JsonCodec;
-import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
-import io.trino.execution.DynamicFilterConfig;
-import io.trino.execution.DynamicFiltersCollector.VersionedDynamicFilterDomains;
-import io.trino.execution.StageId;
-import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskState;
 import io.trino.execution.TaskStatus;
-import io.trino.execution.buffer.BufferState;
-import io.trino.execution.buffer.OutputBufferInfo;
-import io.trino.execution.buffer.OutputBufferStatus;
 import io.trino.operator.RetryPolicy;
-import io.trino.operator.TaskStats;
-import io.trino.server.DynamicFilterService;
 import io.trino.spi.TrinoException;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 
-import java.net.URI;
-import java.time.Instant;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
-import java.util.function.Consumer;
 
 import static io.airlift.tracing.Tracing.noopTracer;
 import static io.trino.execution.TaskState.FAILED;
 import static io.trino.execution.TaskState.PLANNED;
 import static io.trino.execution.TaskState.RUNNING;
 import static io.trino.execution.TaskStatus.STARTING_VERSION;
-import static io.trino.metadata.TestingMetadataManager.createTestingMetadataManager;
+import static io.trino.server.remotetask.TestTaskInfoFetcher.TASK_ID;
+import static io.trino.server.remotetask.TestTaskInfoFetcher.createStatusFetcher;
+import static io.trino.server.remotetask.TestTaskInfoFetcher.createTaskInfo;
 import static io.trino.spi.StandardErrorCode.REMOTE_TASK_MISMATCH;
-import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
-import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
 public class TestTaskInfoFetcherInstanceMismatch
 {
-    private static final TaskId TASK_ID = new TaskId(new StageId("test", 1), 0, 0);
-    private static final URI TASK_URI = URI.create("http://fake.invalid/task/node/test.1.0.0");
-
     @Test
     @Timeout(10)
     public void testInstanceMismatchFinalizesTaskInfo()
@@ -73,7 +56,7 @@ public class TestTaskInfoFetcherInstanceMismatch
             TaskInfo initialTaskInfo = createTaskInfo(originalInstanceId, STARTING_VERSION, RUNNING);
 
             ContinuousTaskStatusFetcher statusFetcher = createStatusFetcher(
-                    initialTaskInfo.taskStatus(), executor);
+                    initialTaskInfo.taskStatus(), _ -> {}, executor, executor);
             TaskInfoFetcher fetcher = createFetcher(initialTaskInfo, statusFetcher, executor);
 
             // Simulate coordinator force-failing the status (as failLocallyImmediately does)
@@ -109,7 +92,7 @@ public class TestTaskInfoFetcherInstanceMismatch
             TaskInfo initialTaskInfo = createTaskInfo(originalInstanceId, highVersion, RUNNING);
 
             ContinuousTaskStatusFetcher statusFetcher = createStatusFetcher(
-                    initialTaskInfo.taskStatus(), executor);
+                    initialTaskInfo.taskStatus(), _ -> {}, executor, executor);
             TaskInfoFetcher fetcher = createFetcher(initialTaskInfo, statusFetcher, executor);
 
             // Force status to FAILED
@@ -144,7 +127,7 @@ public class TestTaskInfoFetcherInstanceMismatch
             TaskInfo initialTaskInfo = createTaskInfo(originalInstanceId, STARTING_VERSION, RUNNING);
 
             ContinuousTaskStatusFetcher statusFetcher = createStatusFetcher(
-                    initialTaskInfo.taskStatus(), executor);
+                    initialTaskInfo.taskStatus(), _ -> {}, executor, executor);
             TaskInfoFetcher fetcher = createFetcher(initialTaskInfo, statusFetcher, executor);
 
             CompletableFuture<TaskInfo> finalTaskInfoFuture = new CompletableFuture<>();
@@ -171,7 +154,7 @@ public class TestTaskInfoFetcherInstanceMismatch
             TaskInfo initialTaskInfo = createTaskInfo(0, STARTING_VERSION, PLANNED);
 
             CompletableFuture<Throwable> failure = new CompletableFuture<>();
-            ContinuousTaskStatusFetcher statusFetcher = createStatusFetcher(initialTaskInfo.taskStatus(), failure::complete, executor);
+            ContinuousTaskStatusFetcher statusFetcher = createStatusFetcher(initialTaskInfo.taskStatus(), failure::complete, executor, executor);
             TaskInfoFetcher fetcher = createFetcher(initialTaskInfo, statusFetcher, executor);
 
             fetcher.updateTaskInfo(createTaskInfo(42L, STARTING_VERSION + 1, RUNNING));
@@ -186,102 +169,6 @@ public class TestTaskInfoFetcherInstanceMismatch
         finally {
             executor.shutdownNow();
         }
-    }
-
-    private static TaskInfo createTaskInfo(long taskInstanceId, long version, TaskState state)
-    {
-        TaskStatus status = new TaskStatus(
-                TASK_ID,
-                taskInstanceId,
-                version,
-                state,
-                TASK_URI,
-                "node-id",
-                false,
-                ImmutableList.of(),
-                0,
-                0,
-                OutputBufferStatus.initial(),
-                DataSize.ofBytes(0),
-                DataSize.ofBytes(0),
-                DataSize.ofBytes(0),
-                OptionalInt.empty(),
-                DataSize.ofBytes(0),
-                DataSize.ofBytes(0),
-                DataSize.ofBytes(0),
-                0,
-                new Duration(0, MILLISECONDS),
-                0,
-                0,
-                0,
-                ImmutableSet.of());
-
-        return new TaskInfo(
-                status,
-                Instant.now(),
-                new OutputBufferInfo(
-                        "UNINITIALIZED",
-                        BufferState.OPEN,
-                        true,
-                        true,
-                        0,
-                        0,
-                        0,
-                        0,
-                        Optional.empty(),
-                        Optional.empty(),
-                        Optional.empty(),
-                        Optional.empty()),
-                ImmutableSet.of(),
-                new TaskStats(Instant.now(), null),
-                Optional.empty(),
-                false);
-    }
-
-    private static ContinuousTaskStatusFetcher createStatusFetcher(
-            TaskStatus initialStatus,
-            ScheduledExecutorService executor)
-    {
-        return createStatusFetcher(initialStatus, _ -> {}, executor);
-    }
-
-    private static ContinuousTaskStatusFetcher createStatusFetcher(
-            TaskStatus initialStatus,
-            Consumer<Throwable> onFail,
-            ScheduledExecutorService executor)
-    {
-        DynamicFiltersFetcher dynamicFiltersFetcher = new DynamicFiltersFetcher(
-                _ -> {},
-                TASK_ID,
-                TASK_URI,
-                new RemoteTaskNodeInstance(TASK_ID, "node-instance"),
-                new Duration(10, SECONDS),
-                JsonCodec.jsonCodec(VersionedDynamicFilterDomains.class),
-                executor,
-                new TestingHttpClient(_ -> { throw new UnsupportedOperationException(); }),
-                () -> noopTracer().spanBuilder("test"),
-                new Duration(10, SECONDS),
-                executor,
-                new RemoteTaskStats(),
-                new DynamicFilterService(
-                        createTestingMetadataManager(),
-                        PLANNER_CONTEXT.getFunctionManager(),
-                        PLANNER_CONTEXT.getTypeManager(),
-                        new DynamicFilterConfig()));
-
-        return new ContinuousTaskStatusFetcher(
-                onFail,
-                initialStatus,
-                new RemoteTaskNodeInstance(TASK_ID, "node-instance"),
-                new Duration(10, SECONDS),
-                JsonCodec.jsonCodec(TaskStatus.class),
-                dynamicFiltersFetcher,
-                executor,
-                new TestingHttpClient(_ -> { throw new UnsupportedOperationException(); }),
-                () -> noopTracer().spanBuilder("test"),
-                new Duration(10, SECONDS),
-                executor,
-                new RemoteTaskStats());
     }
 
     private static TaskInfoFetcher createFetcher(
@@ -305,6 +192,7 @@ public class TestTaskInfoFetcherInstanceMismatch
                 executor,
                 new RemoteTaskStats(),
                 Optional.empty(),
-                RetryPolicy.NONE);
+                RetryPolicy.NONE,
+                Ticker.systemTicker());
     }
 }

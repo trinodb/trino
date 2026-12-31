@@ -25,8 +25,6 @@ import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET;
-import static io.trino.execution.buffer.PagesSerdeUtil.SERIALIZED_PAGE_HEADER_SIZE;
 import static io.trino.server.PagesInputStreamFactory.SERIALIZED_PAGES_MAGIC;
 import static java.lang.String.format;
 
@@ -39,11 +37,10 @@ public class SerializedPagesDecoder
     private static final int CHECKSUM_OFFSET = Integer.BYTES;
     private static final int PAGES_COUNT_OFFSET = CHECKSUM_OFFSET + Long.BYTES;
     private static final int RESPONSE_HEADER_SIZE = PAGES_COUNT_OFFSET + Integer.BYTES;
-    private static final int MAX_ARRAY_SIZE = Integer.MAX_VALUE - 8;
 
     private final long maxResponseContentLength;
     private final byte[] responseHeader = new byte[RESPONSE_HEADER_SIZE];
-    private final byte[] pageHeader = new byte[SERIALIZED_PAGE_HEADER_SIZE];
+    private final SerializedPageAssembler pageAssembler = new SerializedPageAssembler();
     private final ImmutableList.Builder<Slice> pages = ImmutableList.builder();
 
     private boolean responseHeaderRead;
@@ -51,8 +48,6 @@ public class SerializedPagesDecoder
     private int pagesCount;
     private long responseContentLength;
     private int headerPosition;
-    private byte[] page;
-    private int pagePosition;
 
     public SerializedPagesDecoder(long maxResponseContentLength)
     {
@@ -67,38 +62,24 @@ public class SerializedPagesDecoder
     {
         while (content.hasRemaining()) {
             if (!responseHeaderRead) {
-                if (fillHeader(responseHeader, content)) {
+                if (fillResponseHeader(content)) {
                     readResponseHeader();
                 }
                 continue;
             }
-            if (page == null) {
-                if (!fillHeader(pageHeader, content)) {
-                    return;
-                }
-                int compressedSize = Slices.wrappedBuffer(pageHeader).getInt(SERIALIZED_PAGE_COMPRESSED_SIZE_OFFSET);
-                checkState(compressedSize >= 0 && compressedSize <= MAX_ARRAY_SIZE - SERIALIZED_PAGE_HEADER_SIZE, "Invalid serialized page size: %s", compressedSize);
-                addResponseContentLength(SERIALIZED_PAGE_HEADER_SIZE + compressedSize);
-                page = new byte[SERIALIZED_PAGE_HEADER_SIZE + compressedSize];
-                System.arraycopy(pageHeader, 0, page, 0, SERIALIZED_PAGE_HEADER_SIZE);
-                pagePosition = SERIALIZED_PAGE_HEADER_SIZE;
-            }
-            int count = Math.min(content.remaining(), page.length - pagePosition);
-            content.get(page, pagePosition, count);
-            pagePosition += count;
-            if (pagePosition == page.length) {
-                pages.add(Slices.wrappedBuffer(page));
-                page = null;
+            Slice page = pageAssembler.read(content, this::addResponseContentLength);
+            if (page != null) {
+                pages.add(page);
             }
         }
     }
 
-    private boolean fillHeader(byte[] header, ByteBuffer content)
+    private boolean fillResponseHeader(ByteBuffer content)
     {
-        int count = Math.min(content.remaining(), header.length - headerPosition);
-        content.get(header, headerPosition, count);
+        int count = Math.min(content.remaining(), responseHeader.length - headerPosition);
+        content.get(responseHeader, headerPosition, count);
         headerPosition += count;
-        if (headerPosition < header.length) {
+        if (headerPosition < responseHeader.length) {
             return false;
         }
         headerPosition = 0;
@@ -131,7 +112,7 @@ public class SerializedPagesDecoder
      */
     public List<Slice> finish()
     {
-        if (!responseHeaderRead || headerPosition > 0 || page != null) {
+        if (!responseHeaderRead || pageAssembler.hasPartialPage()) {
             throw new UncheckedIOException(new EOFException("Serialized pages response ended in the middle of a header or page"));
         }
         return pages.build();

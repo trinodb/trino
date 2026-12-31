@@ -34,6 +34,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.function.Function;
 
+import static com.google.common.base.Preconditions.checkState;
 import static io.trino.execution.buffer.PageSplitterUtil.splitAndSerializePage;
 import static java.util.Objects.requireNonNull;
 
@@ -118,6 +119,9 @@ public class TaskOutputOperator
     public void finish()
     {
         updateMetrics();
+        // drop the serializer to release its retained page buffer
+        serializer = null;
+        operatorContext.localUserMemoryContext().setBytes(0);
         finished = true;
     }
 
@@ -150,6 +154,7 @@ public class TaskOutputOperator
     public void addInput(Page page)
     {
         requireNonNull(page, "page is null");
+        checkState(!finished, "Operator is already finished");
         if (page.getPositionCount() == 0) {
             return;
         }

@@ -109,7 +109,6 @@ import static io.trino.util.JsonUtil.ObjectKeyProvider.createObjectKeyProvider;
 import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
-import static java.math.RoundingMode.HALF_UP;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class JsonUtil
@@ -591,7 +590,12 @@ public final class JsonUtil
             case NumberType _ -> numberAsJavaDecimal((TrinoNumber) value.getObjectValue());
             default -> throw cannotCast(value, format("DECIMAL(%s,%s)", precision, scale));
         };
-        result = result.setScale(scale, HALF_UP);
+        try {
+            result = DecimalCasts.roundToScale(result, scale);
+        }
+        catch (ArithmeticException e) {
+            throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast input json to DECIMAL(%s,%s)", precision, scale), e);
+        }
         if (result.precision() > precision) {
             throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, format("Cannot cast input json to DECIMAL(%s,%s)", precision, scale));
         }

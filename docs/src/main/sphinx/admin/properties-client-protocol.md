@@ -126,7 +126,7 @@ first row.
 ### `protocol.spooling.inlining.max-rows`
 
 - **Type:** [](prop-type-integer)
-- **Default value:** `1000`
+- **Default value:** `50000`
 - **Minimum value:** `1`
 - **Maximum value:** `1000000`
 - **Session property:** `spooling_inlining_max_rows`
@@ -136,12 +136,14 @@ Maximum number of rows to inline per worker.
 ### `protocol.spooling.inlining.max-size`
 
 - **Type:** [](prop-type-data-size)
-- **Default value:** `128kB`
+- **Default value:** `3MB`
 - **Minimum value:** `1kB`
-- **Maximum value:** `1MB`
+- **Maximum value:** `3MB`
 - **Session property:** `spooling_inlining_max_size`
 
-Maximum size of rows to inline per worker.
+Maximum size of rows to inline per worker. Sessions inherit the configured
+value, while explicitly setting `spooling_inlining_max_size` is limited to
+`1MB`.
 
 (prop-spooling-file-system)=
 ## Spooling file system properties
@@ -263,8 +265,34 @@ key (SSE-C).
 - **Type:** [](prop-type-boolean)
 - **Default value:** `true`
 
-Activate pruning of segments on client acknowledgment of a successful read of
-each segment.
+Activate asynchronous batched deletion of segments on client acknowledgment of
+a successful read of each segment.
+
+### `fs.segment.explicit-ack.max-pending`
+
+- **Type:** [](prop-type-integer)
+- **Minimum value:** `1`
+- **Maximum value:** `1000000`
+- **Default value:** `65536`
+
+Maximum number of acknowledged segments buffered for asynchronous deletion.
+Acknowledgments received when the buffer is full, batches that fail to delete,
+and entries still queued at shutdown are dropped and only cleaned up by
+periodic TTL pruning when `fs.segment.pruning.enabled` is enabled. When
+pruning is disabled, those segments remain in storage until a bucket lifecycle
+rule removes them.
+
+### `fs.segment.explicit-ack.threads`
+
+- **Type:** [](prop-type-integer)
+- **Minimum value:** `1`
+- **Maximum value:** `1024`
+- **Default value:** `4`
+
+Number of background threads used to delete acknowledged segment batches. On
+Azure, each worker deletes its batch one file at a time and stops at the first
+failure, so increasing this value directly affects maximum acknowledgment
+deletion throughput there.
 
 ### `fs.segment.pruning.enabled`
 
@@ -283,9 +311,21 @@ Interval to prune expired segments.
 ### `fs.segment.pruning.batch-size`
 
 - **Type:** [](prop-type-integer)
-- **Default value:** `250`
+- **Minimum value:** `1`
+- **Default value:** `1000`
 
 Number of expired segments to prune as a single batch operation.
+
+### `fs.segment.pruning.threads`
+
+- **Type:** [](prop-type-integer)
+- **Minimum value:** `1`
+- **Maximum value:** `1024`
+- **Default value:** `8`
+
+Number of threads used for each of the pruner's listing and delete pools, so
+the pruner can use up to twice this many threads. Listing runs in parallel only
+when using the `PARTITIONED` layout.
 
 (prop-protocol-shared)=
 ## Shared protocol properties

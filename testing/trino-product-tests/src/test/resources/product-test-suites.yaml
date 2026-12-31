@@ -15,6 +15,7 @@ smoke-only:
   - ai-functions
   - bigquery
   - blackhole
+  - blob-cache-local
   - datasketches
   - druid
   - duckdb
@@ -96,3 +97,6 @@ secret-suites:
 disabled-suites:
   # TODO https://github.com/trinodb/trino/pull/26519 Re-enable once the connector supports key-pair authentication
   - SuiteSnowflake
+  # TODO https://github.com/trinodb/trino/issues/33271 Optimize and re-enable
+  - SuiteDeltaLakeDatabricks154
+  - SuiteDeltaLakeDatabricks18

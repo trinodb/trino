@@ -392,6 +392,35 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastStringWithExtremeExponentToDecimal()
+    {
+        for (int precision : new int[] {10, 38}) {
+            String type = "DECIMAL(%s,2)".formatted(precision);
+            for (String value : new String[] {"1e-2147483647", "-1e-2000000000", "0e2147483647", "0e-2000000000", "4e-3", "12345678901234567890123456789012345678901e-2147483647"}) {
+                assertCastFromVariant(Variant.ofString(value), type, new SqlDecimal(BigInteger.ZERO, precision, 2));
+            }
+            assertCastFromVariant(Variant.ofString("5e-3"), type, new SqlDecimal(BigInteger.ONE, precision, 2));
+            assertCastFromVariant(Variant.ofString("12345e-6"), type, new SqlDecimal(BigInteger.ONE, precision, 2));
+            assertCastFromVariant(Variant.ofString("-5e-3"), type, new SqlDecimal(BigInteger.ONE.negate(), precision, 2));
+
+            for (String value : new String[] {"1e2147483647", "-1e2147483647", "1e2000000000", "1e600000000"}) {
+                assertCastFromVariantThrows(Variant.ofString(value), type)
+                        .hasErrorCode(INVALID_CAST_ARGUMENT)
+                        .hasMessage("Cannot cast input variant to " + type);
+            }
+        }
+
+        assertCastFromVariant(Variant.ofString("1e37"), "DECIMAL(38,0)", new SqlDecimal(BigInteger.TEN.pow(37), 38, 0));
+        assertCastFromVariant(Variant.ofString("0.00001e42"), "DECIMAL(38,0)", new SqlDecimal(BigInteger.TEN.pow(37), 38, 0));
+        assertCastFromVariant(Variant.ofString("1234e34"), "DECIMAL(38,0)", new SqlDecimal(new BigInteger("1234" + "0".repeat(34)), 38, 0));
+        for (String value : new String[] {"1e38", "0.0001e42", "1234e35"}) {
+            assertCastFromVariantThrows(Variant.ofString(value), "DECIMAL(38,0)")
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage("Cannot cast input variant to DECIMAL(38,0)");
+        }
+    }
+
+    @Test
     void testCastWithVarchar()
     {
         for (String value : new String[] {"", "hello", "a somewhat longer string 123", "特殊字符", "emoji 😊", "x".repeat(1000)}) {
@@ -678,6 +707,50 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastDateAtTimestampBound()
+    {
+        for (int precision : List.of(0, 3, 6, 7, 9, 12)) {
+            String type = "TIMESTAMP(%s)".formatted(precision);
+
+            for (String date : List.of("DATE '294247-01-10'", "DATE '-290308-12-22'")) {
+                String expected = "CAST(%s AS %s)".formatted(date, type);
+                assertThat(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(date, type)))
+                        .matches(expected);
+                assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS %s)".formatted(type))
+                        .binding("a", date))
+                        .matches(expected);
+            }
+
+            assertCastDateToTimestampOutOfRange("DATE '294247-01-11'", 106751992, type);
+            assertCastDateToTimestampOutOfRange("DATE '-290308-12-21'", -106751992, type);
+        }
+    }
+
+    private void assertCastDateToTimestampOutOfRange(String date, long epochDay, String type)
+    {
+        String message = "Date cannot be represented as timestamp: " + epochDay;
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS %s)".formatted(type))
+                .binding("a", date)::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage(message);
+
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(date, type))::evaluate)
+                .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                .hasMessage(message);
+
+        for (String expression : List.of(
+                "CAST(CAST(a AS VARIANT) AS %s)",
+                "CAST(CAST(ARRAY[a] AS VARIANT) AS ARRAY(%s))",
+                "CAST(CAST(MAP(ARRAY['k'], ARRAY[a]) AS VARIANT) AS MAP(VARCHAR, %s))",
+                "CAST(CAST(CAST(ROW(a) AS ROW(x DATE)) AS VARIANT) AS ROW(x %s))")) {
+            assertTrinoExceptionThrownBy(assertions.expression(expression.formatted(type))
+                    .binding("a", date)::evaluate)
+                    .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                    .hasMessage(message);
+        }
+    }
+
+    @Test
     void testCastWithTimestampNanosBoundariesAndFallback()
     {
         // In-range values
@@ -868,6 +941,131 @@ class TestVariantOperators
     }
 
     @Test
+    void testCastDateAtTimestampWithTimeZoneBound()
+    {
+        for (int precision : List.of(0, 3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastThroughVariant("DATE '73326-09-11'", type, "TIMESTAMP '73326-09-11 00:00:00 UTC'");
+            assertCastThroughVariant("DATE '-69387-04-23'", type, "TIMESTAMP '-69387-04-23 00:00:00 UTC'");
+
+            assertCastThroughVariantFails("DATE '73326-09-12'", "DATE", type, "Date cannot be represented as timestamp with time zone: 26062498");
+            assertCastThroughVariantFails("DATE '-69387-04-22'", "DATE", type, "Date cannot be represented as timestamp with time zone: -26062498");
+        }
+    }
+
+    @Test
+    void testCastTimestampAtTimestampWithTimeZoneBound()
+    {
+        for (int precision : List.of(0, 3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastThroughVariant("TIMESTAMP '73326-09-11 20:14:45'", type, "TIMESTAMP '73326-09-11 20:14:45 UTC'");
+            assertCastThroughVariant("TIMESTAMP '-69387-04-22 03:45:15'", type, "TIMESTAMP '-69387-04-22 03:45:15 UTC'");
+
+            assertCastThroughVariantFails("TIMESTAMP '73326-09-11 20:14:46'", "TIMESTAMP(0)", type, "Out of range for timestamp with time zone: 2251799813686000");
+            assertCastThroughVariantFails("TIMESTAMP '-69387-04-22 03:45:14'", "TIMESTAMP(0)", type, "Out of range for timestamp with time zone: -2251799813686000");
+            assertCastThroughVariantFails("TIMESTAMP '200000-01-01 00:00:00'", "TIMESTAMP(0)", type, "Out of range for timestamp with time zone: 6249223180800000");
+        }
+
+        for (int precision : List.of(3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+            assertCastThroughVariant("TIMESTAMP '73326-09-11 20:14:45.247'", type, "TIMESTAMP '73326-09-11 20:14:45.247 UTC'");
+            assertCastThroughVariant("TIMESTAMP '-69387-04-22 03:45:14.752'", type, "TIMESTAMP '-69387-04-22 03:45:14.752 UTC'");
+        }
+
+        for (int precision : List.of(6, 9, 12)) {
+            assertCastThroughVariant("TIMESTAMP '73326-09-11 20:14:45.247999'", "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision), "TIMESTAMP '73326-09-11 20:14:45.247999 UTC'");
+        }
+
+        assertCastThroughVariantFails("TIMESTAMP '73326-09-11 20:14:45.5'", "TIMESTAMP(1)", "TIMESTAMP(0) WITH TIME ZONE", "Out of range for timestamp with time zone: 2251799813686000");
+        for (int precision : List.of(3, 4)) {
+            assertCastThroughVariantFails("TIMESTAMP '73326-09-11 20:14:45.247999'", "TIMESTAMP(6)", "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision), "Out of range for timestamp with time zone: 2251799813685248");
+        }
+    }
+
+    @Test
+    void testCastStringAtTimestampWithTimeZoneBound()
+    {
+        for (int precision : List.of(3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastThroughVariant("VARCHAR '73326-09-11 20:14:45.247 UTC'", type, "TIMESTAMP '73326-09-11 20:14:45.247 UTC'");
+            assertCastThroughVariant("VARCHAR '-69387-04-22 03:45:14.752'", type, "TIMESTAMP '-69387-04-22 03:45:14.752 UTC'");
+        }
+
+        for (int precision : List.of(0, 3, 4, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s) WITH TIME ZONE".formatted(precision);
+
+            assertCastStringThroughVariantFails("73326-09-11 20:14:46 UTC", type);
+            assertCastStringThroughVariantFails("-69387-04-22 03:45:14 UTC", type);
+            assertCastStringThroughVariantFails("80000-01-01 00:00:00", type);
+            assertCastStringThroughVariantFails("99999999999-01-01", type);
+            assertCastStringThroughVariantFails("2020-01-01 00:00:00." + "1".repeat(50), type);
+        }
+    }
+
+    @Test
+    void testCastStringWithUnparsableNumberToTimestamp()
+    {
+        for (int precision : List.of(0, 3, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s)".formatted(precision);
+
+            assertCastStringThroughVariantFails("99999999999-01-01", type);
+            assertCastStringThroughVariantFails("-99999999999-01-01 00:00:00", type);
+            assertCastStringThroughVariantFails("2020-01-01 00:00:00." + "1".repeat(50), type);
+        }
+    }
+
+    @Test
+    void testCastStringWithSurroundingWhitespaceToTimestamp()
+    {
+        for (int precision : List.of(0, 3, 6, 9, 12)) {
+            String type = "TIMESTAMP(%s)".formatted(precision);
+            assertCastThroughVariant("VARCHAR ' 2020-01-02 03:04:05 '", type, "TIMESTAMP '2020-01-02 03:04:05'");
+            assertCastThroughVariant("VARCHAR ' 2020-01-02 03:04:05 UTC '", type + " WITH TIME ZONE", "TIMESTAMP '2020-01-02 03:04:05 UTC'");
+        }
+    }
+
+    private void assertCastThroughVariant(String value, String type, String expected)
+    {
+        String expectedValue = "CAST(%s AS %s)".formatted(expected, type);
+        assertThat(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(value, type)))
+                .matches(expectedValue);
+        assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS %s)".formatted(type))
+                .binding("a", value))
+                .matches(expectedValue);
+    }
+
+    private void assertCastStringThroughVariantFails(String value, String type)
+    {
+        String message = "Value cannot be cast to timestamp: " + value;
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(a AS %s)".formatted(type))
+                .binding("a", "VARCHAR '%s'".formatted(value))::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage(message);
+        assertCastThroughVariantFails("VARCHAR '%s'".formatted(value), "VARCHAR", type, message);
+    }
+
+    private void assertCastThroughVariantFails(String value, String valueType, String type, String message)
+    {
+        assertTrinoExceptionThrownBy(assertions.expression("CAST(CAST(%s AS VARIANT) AS %s)".formatted(value, type))::evaluate)
+                .hasErrorCode(INVALID_CAST_ARGUMENT)
+                .hasMessage(message);
+
+        for (String expression : List.of(
+                "CAST(CAST(a AS VARIANT) AS %2$s)",
+                "CAST(CAST(ARRAY[a] AS VARIANT) AS ARRAY(%2$s))",
+                "CAST(CAST(MAP(ARRAY['k'], ARRAY[a]) AS VARIANT) AS MAP(VARCHAR, %2$s))",
+                "CAST(CAST(CAST(ROW(a) AS ROW(x %1$s)) AS VARIANT) AS ROW(x %2$s))")) {
+            assertTrinoExceptionThrownBy(assertions.expression(expression.formatted(valueType, type))
+                    .binding("a", value)::evaluate)
+                    .hasErrorCode(INVALID_CAST_ARGUMENT)
+                    .hasMessage(message);
+        }
+    }
+
+    @Test
     void testCastWithUuid()
     {
         UUID uuid = UUID.fromString("123e4567-e89b-12d3-a456-426655440000");
@@ -1029,6 +1227,44 @@ class TestVariantOperators
         assertCastToVariant("JSON '[1, 2, 3]'", List.of(1, 2, 3));
         assertCastToVariant("JSON '{}'", Map.of());
         assertCastToVariant("JSON '{\"a\": 1, \"b\": \"two\"}'", Map.of("a", 1, "b", "two"));
+    }
+
+    @Test
+    void testCastJsonIntegerWithMaxDecimalPrecisionToVariant()
+    {
+        BigDecimal maxDecimal = new BigDecimal("9".repeat(38));
+        for (BigDecimal value : List.of(maxDecimal, maxDecimal.negate())) {
+            assertCastToVariant("JSON '%s'".formatted(value), value);
+            assertCastToVariant("JSON '[%s]'".formatted(value), List.of(value));
+            assertCastToVariant("JSON '{\"a\": %s}'".formatted(value), Map.of("a", value));
+
+            assertThat(assertions.expression("CAST(CAST(a AS VARIANT) AS DECIMAL(38, 0))")
+                    .binding("a", "JSON '%s'".formatted(value)))
+                    .isEqualTo(new SqlDecimal(value.unscaledValue(), 38, 0));
+        }
+    }
+
+    @Test
+    void testCastJsonIntegerExceedingDecimalPrecisionToVariant()
+    {
+        assertCastJsonIntegerToVariantFails(BigInteger.TEN.pow(38), 39);
+        assertCastJsonIntegerToVariantFails(BigInteger.TWO.pow(127).subtract(BigInteger.ONE), 39);
+        assertCastJsonIntegerToVariantFails(BigInteger.TWO.pow(127), 39);
+        assertCastJsonIntegerToVariantFails(BigInteger.TEN.pow(39), 40);
+        assertCastJsonIntegerToVariantFails(new BigInteger("1234567890".repeat(30)), 300);
+    }
+
+    private void assertCastJsonIntegerToVariantFails(BigInteger magnitude, int digits)
+    {
+        for (BigInteger value : List.of(magnitude, magnitude.negate())) {
+            for (String json : List.of("%s", "[%s]", "{\"a\": %s}")) {
+                assertTrinoExceptionThrownBy(() -> assertions.expression("CAST(a AS VARIANT)")
+                        .binding("a", "JSON '%s'".formatted(json.formatted(value)))
+                        .evaluate())
+                        .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                        .hasMessage("JSON integer is out of range for VARIANT: %s digits, maximum is 38".formatted(digits));
+            }
+        }
     }
 
     @Test

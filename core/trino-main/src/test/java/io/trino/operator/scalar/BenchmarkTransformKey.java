@@ -140,19 +140,22 @@ public class BenchmarkTransformKey
         {
             MapBlockBuilder mapBlockBuilder = mapType.createBlockBuilder(null, 1);
             mapBlockBuilder.buildEntry((keyBuilder, valueBuilder) -> {
+                Object key;
                 Object value;
                 for (int position = 0; position < positionCount; position++) {
                     if (elementType.equals(BIGINT)) {
+                        key = (long) position;
                         value = ThreadLocalRandom.current().nextLong();
                     }
                     else if (elementType.equals(DOUBLE)) {
+                        key = (double) position;
                         value = ThreadLocalRandom.current().nextDouble();
                     }
                     else {
                         throw new UnsupportedOperationException();
                     }
                     // Use position as the key to avoid collision
-                    writeNativeValue(elementType, keyBuilder, position);
+                    writeNativeValue(elementType, keyBuilder, key);
                     writeNativeValue(elementType, valueBuilder, value);
                 }
             });

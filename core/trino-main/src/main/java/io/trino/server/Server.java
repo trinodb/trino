@@ -125,6 +125,7 @@ public class Server
         try {
             Injector injector = app.initialize();
 
+            LinuxFutexHash.useHostTable();
             log.info("Zstandard native compression: %s", formatEnabled(ZstdNativeCompressor.isEnabled()));
             log.info("Lz4 native compression: %s", formatEnabled(Lz4NativeCompressor.isEnabled()));
             log.info("Snappy native compression: %s", formatEnabled(SnappyNativeCompressor.isEnabled()));

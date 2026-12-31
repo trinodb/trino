@@ -25,21 +25,37 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.parquet.ChunkReader;
 import io.trino.parquet.DiskRange;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.spi.connector.MemoryContext;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.io.InterruptedIOException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
+import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.memory.context.AggregatedMemoryContext.newAggregatedMemoryContext;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 public class TestParquetDataSource
 {
+    // the engine sees memory usage rounded up to this granularity
+    private static final long REPORTED_GRANULARITY_BYTES = DataSize.of(1, MEGABYTE).toBytes();
+
     @ParameterizedTest
     @MethodSource("testPlanReadOrderingProvider")
     public void testPlanReadOrdering(DataSize maxBufferSize)
@@ -136,6 +152,368 @@ public class TestParquetDataSource
     }
 
     @Test
+    public void testPrefetchLimits()
+            throws Exception
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(createTestingInput(), prefetchOptions(400))) {
+            List<ChunkReader> readers = planSeparateReads(dataSource, memoryContext, 3);
+            readers.forEach(reader -> reader.prefetch(true));
+            // the third range would exceed the maximum size of the unused ranges
+            assertThat(readers).extracting(ChunkReader::isReadStarted).containsExactly(true, true, false);
+            assertThat(memoryContext.getBytes()).isEqualTo(400);
+
+            // a range that was used does not count anymore, even though it is still in memory
+            dataSource.unblockPrefetches();
+            assertThat(readers.get(0).read()).isEqualTo(createTestingInput().slice(0, 200));
+            readers.get(2).prefetch(true);
+            assertThat(readers.get(2).isReadStarted()).isTrue();
+            assertThat(memoryContext.getBytes()).isEqualTo(600);
+
+            readers.forEach(ChunkReader::free);
+        }
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+
+        // a range which is freed during its read makes room for another one at once, and releases its memory once the read has ended
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(createTestingInput(), prefetchOptions(400))) {
+            List<ChunkReader> readers = planSeparateReads(dataSource, memoryContext, 4);
+            readers.get(0).prefetch(true);
+            readers.get(1).prefetch(true);
+            dataSource.awaitStartedPrefetches(2);
+            readers.get(0).free();
+            readers.get(2).prefetch(true);
+            assertThat(readers.get(2).isReadStarted()).isTrue();
+            assertEventually(() -> {
+                // there is no space for this range, but trying to prefetch it releases the memory of the freed one
+                readers.get(3).prefetch(true);
+                assertThat(readers.get(3).isReadStarted()).isFalse();
+                assertThat(memoryContext.getBytes()).isEqualTo(400);
+            });
+            readers.subList(1, 4).forEach(ChunkReader::free);
+        }
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+
+        // ranges which are not needed soon leave half of the maximum size to the others
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(createTestingInput(), prefetchOptions(400))) {
+            List<ChunkReader> readers = planSeparateReads(dataSource, memoryContext, 3);
+            readers.get(0).prefetch(false);
+            readers.get(1).prefetch(false);
+            readers.get(2).prefetch(true);
+            assertThat(readers).extracting(ChunkReader::isReadStarted).containsExactly(true, false, true);
+            readers.forEach(ChunkReader::free);
+        }
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+
+        // a prefetch over the limit of running prefetches does not happen, and the range is read when it is needed
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(createTestingInput(), prefetchOptions(1000), 1)) {
+            List<ChunkReader> readers = planSeparateReads(dataSource, memoryContext, 2);
+            readers.forEach(reader -> reader.prefetch(true));
+            assertThat(readers).extracting(ChunkReader::isReadStarted).containsExactly(true, false);
+            assertThat(memoryContext.getBytes()).isEqualTo(200);
+            assertThat(readers.get(1).read()).isEqualTo(createTestingInput().slice(1000, 200));
+            readers.forEach(ChunkReader::free);
+        }
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testRefusedMemoryCharge()
+            throws IOException
+    {
+        // memory for a single range
+        AtomicLong reservedBytes = new AtomicLong();
+        AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(bytes -> {
+            if (bytes > DataSize.of(1, MEGABYTE).toBytes()) {
+                throw new IllegalStateException("memory limit exceeded");
+            }
+            reservedBytes.set(bytes);
+        });
+        Slice input = Slices.allocate(toIntExact(DataSize.of(2, MEGABYTE).toBytes()));
+        DataSize rangeSize = DataSize.of(1, MEGABYTE);
+        ParquetReaderOptions options = ParquetReaderOptions.builder()
+                .withMaxBufferSize(rangeSize)
+                .withPrefetchEnabled(true)
+                .build();
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(input, options)) {
+            dataSource.unblockPrefetches();
+            List<ChunkReader> readers = planTwoReads(dataSource, memoryContext);
+            readers.forEach(reader -> reader.prefetch(true));
+            assertThat(readers).extracting(ChunkReader::isReadStarted).containsExactly(true, false);
+            assertThat(memoryContext.getBytes()).isEqualTo(rangeSize.toBytes());
+
+            readers.get(0).read();
+            readers.get(0).free();
+            assertThat(reservedBytes.get()).isZero();
+
+            // nothing else is prefetched, and the range is read when it is needed
+            readers.get(1).prefetch(true);
+            assertThat(readers.get(1).isReadStarted()).isFalse();
+            assertThat(readers.get(1).read().length()).isEqualTo(rangeSize.toBytes());
+            readers.get(1).free();
+        }
+        assertThat(reservedBytes.get()).isZero();
+
+        // a running prefetch gives up its memory for a range which is needed now, and its own range is read again when it is needed
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(input, options)) {
+            List<ChunkReader> readers = planTwoReads(dataSource, memoryContext);
+            readers.get(0).prefetch(true);
+            assertThat(readers.get(0).isReadStarted()).isTrue();
+            assertThat(readers.get(1).read().length()).isEqualTo(rangeSize.toBytes());
+            assertThat(memoryContext.getBytes()).isEqualTo(rangeSize.toBytes());
+            readers.get(1).free();
+
+            assertThat(readers.get(0).read().length()).isEqualTo(rangeSize.toBytes());
+            assertThat(dataSource.getDirectReads()).containsExactly(new DiskRange(rangeSize.toBytes(), rangeSize.toBytes()), new DiskRange(0, rangeSize.toBytes()));
+            readers.get(0).free();
+        }
+        assertThat(reservedBytes.get()).isZero();
+    }
+
+    private static List<ChunkReader> planTwoReads(BlockingParquetDataSource dataSource, AggregatedMemoryContext memoryContext)
+    {
+        List<ChunkReader> readers = ImmutableList.copyOf(dataSource.planChunksRead(
+                ImmutableListMultimap.of("1", new DiskRange(0, dataSource.getEstimatedSize())),
+                memoryContext).values());
+        assertThat(readers).hasSize(2);
+        return readers;
+    }
+
+    @Test
+    public void testFailedPrefetch()
+            throws IOException
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        IOException readFailure = new IOException("read failed");
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(createTestingInput(), prefetchOptions(1000))) {
+            List<ChunkReader> readers = planSeparateReads(dataSource, memoryContext, 2);
+            readers.forEach(reader -> reader.prefetch(true));
+            dataSource.failPrefetches(readFailure);
+
+            // the failure is thrown when the range is needed
+            assertThatThrownBy(readers.get(0)::read).isSameAs(readFailure);
+            assertThat(memoryContext.getBytes()).isEqualTo(200);
+            // the failure of a range which is not needed is ignored
+            readers.forEach(ChunkReader::free);
+        }
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    @Test
+    public void testInterruptedWhileWaitingForPrefetch()
+            throws IOException
+    {
+        AggregatedMemoryContext memoryContext = newSimpleAggregatedMemoryContext();
+        try (BlockingParquetDataSource dataSource = new BlockingParquetDataSource(createTestingInput(), prefetchOptions(1000))) {
+            ChunkReader reader = planSeparateReads(dataSource, memoryContext, 1).getFirst();
+            reader.prefetch(true);
+            Thread.currentThread().interrupt();
+            assertThatThrownBy(reader::read).isInstanceOf(InterruptedIOException.class);
+            assertThat(Thread.interrupted()).isTrue();
+        }
+        assertThat(memoryContext.getBytes()).isEqualTo(0);
+    }
+
+    private static ParquetReaderOptions prefetchOptions(long maxPrefetchBytes)
+    {
+        return ParquetReaderOptions.builder()
+                .withMaxBufferSize(DataSize.ofBytes(200))
+                .withPrefetchEnabled(true)
+                .withMaxPrefetchSize(DataSize.ofBytes(maxPrefetchBytes))
+                .build();
+    }
+
+    /**
+     * Plans the reads of ranges of 200 bytes at every multiple of 1000 bytes
+     */
+    private static List<ChunkReader> planSeparateReads(BlockingParquetDataSource dataSource, AggregatedMemoryContext memoryContext, int count)
+    {
+        ImmutableListMultimap.Builder<String, DiskRange> ranges = ImmutableListMultimap.builder();
+        for (int i = 0; i < count; i++) {
+            ranges.put("test", new DiskRange(i * 1000L, 200));
+        }
+        return dataSource.planChunksRead(ranges.build(), memoryContext).get("test");
+    }
+
+    @Test
+    public void testMemoryGrantedBeforeRead()
+            throws IOException
+    {
+        List<String> events = new ArrayList<>();
+        AtomicBoolean refuse = new AtomicBoolean();
+        RuntimeException refusal = new RuntimeException("refused");
+        AtomicBoolean failRead = new AtomicBoolean();
+        IOException readFailure = new IOException("read failed");
+        MemoryContext engine = new MemoryContext()
+        {
+            @Override
+            public void setBytes(long currentBytes)
+            {
+                events.add("report " + currentBytes);
+            }
+
+            @Override
+            public void waitForMemory()
+            {
+                events.add("wait");
+                if (refuse.get()) {
+                    throw refusal;
+                }
+            }
+        };
+        TestingParquetDataSource dataSource = new TestingParquetDataSource(
+                createTestingInput(),
+                ParquetReaderOptions.builder().withMaxBufferSize(DataSize.ofBytes(500)).build())
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    throws IOException
+            {
+                events.add("read " + bufferLength);
+                if (failRead.get()) {
+                    throw readFailure;
+                }
+                super.readInternal(position, buffer, bufferOffset, bufferLength);
+            }
+        };
+        AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(engine);
+        ListMultimap<String, ChunkReader> chunkReaders = dataSource.planChunksRead(ImmutableListMultimap.<String, DiskRange>builder()
+                        .put("1", new DiskRange(0, 200))
+                        .put("2", new DiskRange(400, 100))
+                        .put("3", new DiskRange(700, 200))
+                        .build(),
+                memoryContext);
+        ChunkReader firstReader = Iterables.getOnlyElement(chunkReaders.get("1"));
+        ChunkReader secondReader = Iterables.getOnlyElement(chunkReaders.get("2"));
+        ChunkReader thirdReader = Iterables.getOnlyElement(chunkReaders.get("3"));
+        assertThat(events).isEmpty();
+
+        firstReader.read();
+        // the merged first and second ranges are charged and granted before they are read
+        assertThat(events).containsExactly("report " + REPORTED_GRANULARITY_BYTES, "wait", "read 500");
+
+        events.clear();
+        secondReader.read();
+        // a range already read for another chunk does not wait again
+        assertThat(events).isEmpty();
+
+        refuse.set(true);
+        assertThatThrownBy(thirdReader::read).isSameAs(refusal);
+        // a refused range is released without being read
+        assertThat(events).containsExactly("wait");
+        assertThat(memoryContext.getBytes()).isEqualTo(500);
+
+        refuse.set(false);
+        failRead.set(true);
+        events.clear();
+        assertThatThrownBy(thirdReader::read).isSameAs(readFailure);
+        // a failed read keeps its own failure and releases its charge without waiting again
+        assertThat(events).containsExactly("wait", "read 200");
+        assertThat(memoryContext.getBytes()).isEqualTo(500);
+
+        events.clear();
+        thirdReader.free();
+        firstReader.free();
+        secondReader.free();
+        // the last references to the shared range release everything without waiting
+        assertThat(events).containsExactly("report 0");
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    private enum Advance
+    {
+        NEXT_CHUNK,
+        SKIP,
+        REFUSED,
+    }
+
+    @ParameterizedTest
+    @EnumSource(Advance.class)
+    public void testChunkReleasedBeforeNextChunkWaits(Advance advance)
+            throws IOException
+    {
+        Slice testingInput = createTestingInput();
+        List<String> events = new ArrayList<>();
+        AtomicInteger reads = new AtomicInteger();
+        RuntimeException refusal = new RuntimeException("refused");
+        AtomicReference<AggregatedMemoryContext> memoryContext = new AtomicReference<>();
+        List<AtWait> atSecondWait = new ArrayList<>();
+        MemoryContext engine = new MemoryContext()
+        {
+            private long reported;
+
+            @Override
+            public void setBytes(long currentBytes)
+            {
+                events.add("report " + currentBytes);
+                reported = currentBytes;
+            }
+
+            @Override
+            public void waitForMemory()
+            {
+                events.add("wait");
+                if (reads.get() == 1) {
+                    // the second chunk waits before it is read, so record what is charged now
+                    atSecondWait.add(new AtWait(memoryContext.get().getBytes(), reported));
+                    if (advance == Advance.REFUSED) {
+                        throw refusal;
+                    }
+                }
+            }
+        };
+        TestingParquetDataSource dataSource = new TestingParquetDataSource(
+                testingInput,
+                ParquetReaderOptions.builder().withMaxBufferSize(DataSize.ofBytes(500)).build())
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    throws IOException
+            {
+                events.add("read " + bufferLength);
+                reads.incrementAndGet();
+                super.readInternal(position, buffer, bufferOffset, bufferLength);
+            }
+        };
+        memoryContext.set(newAggregatedMemoryContext(engine));
+        // a range larger than the buffer size is read as a 500 byte chunk, then a 200 byte chunk
+        ChunkedInputStream input = Iterables.getOnlyElement(dataSource.planRead(ImmutableListMultimap.of("column", new DiskRange(0, 700)), memoryContext.get()).values());
+
+        input.getSlice(advance == Advance.SKIP ? 100 : 500);
+        switch (advance) {
+            case NEXT_CHUNK -> assertThat(input.getSlice(200)).isEqualTo(testingInput.slice(500, 200));
+            case SKIP -> {
+                input.skipTo(600);
+                assertThat(input.getSlice(100)).isEqualTo(testingInput.slice(600, 100));
+            }
+            case REFUSED -> assertThatThrownBy(() -> input.getSlice(200)).isSameAs(refusal);
+        }
+
+        // the first chunk's range is released before the second chunk is charged and waits,
+        // so while it waits only the second chunk is charged, rounded up for the engine
+        AtWait atWait = Iterables.getOnlyElement(atSecondWait);
+        assertThat(atWait.bytes()).isEqualTo(200);
+        assertThat(atWait.reportedBytes()).isEqualTo(REPORTED_GRANULARITY_BYTES);
+        if (advance == Advance.REFUSED) {
+            // a refused chunk is released without being read
+            assertThat(events).containsExactly("report " + REPORTED_GRANULARITY_BYTES, "wait", "read 500", "report 0", "report " + REPORTED_GRANULARITY_BYTES, "wait", "report 0");
+        }
+        else {
+            assertThat(events).containsExactly("report " + REPORTED_GRANULARITY_BYTES, "wait", "read 500", "report 0", "report " + REPORTED_GRANULARITY_BYTES, "wait", "read 200");
+        }
+
+        events.clear();
+        input.close();
+        // closing releases what is still charged, once
+        if (advance == Advance.REFUSED) {
+            assertThat(events).isEmpty();
+        }
+        else {
+            assertThat(events).containsExactly("report 0");
+        }
+        assertThat(memoryContext.get().getBytes()).isZero();
+    }
+
+    @Test
     public void testChunkedInputStreamLazyLoading()
             throws IOException
     {
@@ -215,4 +593,7 @@ public class TestParquetDataSource
         IntStream.range(0, 1000).forEach(out::appendInt);
         return testingInput;
     }
+
+    // what is charged, and what the engine was told, while the second chunk waits
+    private record AtWait(long bytes, long reportedBytes) {}
 }

@@ -176,6 +176,86 @@ public class TestCachingJdbcClient
     }
 
     @Test
+    public void testAllTableHandlesCachedAndInvalidated()
+    {
+        CachingJdbcClient cachingJdbcClient = createCachingJdbcClient();
+
+        String otherSchema = schema + "_other";
+        jdbcClient.createSchema(SESSION, otherSchema);
+        SchemaTableName tableInSchema = new SchemaTableName(schema, "cached_handles_table");
+        SchemaTableName tableInOtherSchema = new SchemaTableName(otherSchema, "other_handles_table");
+        SchemaTableName createdViaCachingClient = new SchemaTableName(schema, "created_via_caching_client");
+        try {
+            JdbcTableHandle handleInSchema = createTable(tableInSchema);
+            JdbcTableHandle handleInOtherSchema = createTable(tableInOtherSchema);
+
+            // Cache miss loads schema-scoped, cross-schema (Optional.empty()), and other-schema entries
+            assertAllTableHandlesCache(cachingJdbcClient).misses(1).loads(1).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.of(schema)))
+                        .contains(handleInSchema)
+                        .doesNotContain(handleInOtherSchema);
+            });
+            assertAllTableHandlesCache(cachingJdbcClient).misses(1).loads(1).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.empty()))
+                        .contains(handleInSchema, handleInOtherSchema);
+            });
+            assertAllTableHandlesCache(cachingJdbcClient).misses(1).loads(1).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.of(otherSchema)))
+                        .contains(handleInOtherSchema)
+                        .doesNotContain(handleInSchema);
+            });
+
+            // Cache hits incur 0 delegate calls even after underlying table is dropped directly
+            dropTable(handleInSchema);
+            assertAllTableHandlesCache(cachingJdbcClient).hits(3).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.of(schema)))
+                        .contains(handleInSchema)
+                        .doesNotContain(handleInOtherSchema);
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.empty()))
+                        .contains(handleInSchema, handleInOtherSchema);
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.of(otherSchema)))
+                        .contains(handleInOtherSchema)
+                        .doesNotContain(handleInSchema);
+            });
+
+            // Creating a table in `schema` via CachingJdbcClient invalidates both `Optional.of(schema)` and `Optional.empty()`
+            // while preserving unrelated schema entries
+            cachingJdbcClient.createTable(SESSION, new ConnectorTableMetadata(createdViaCachingClient, ImmutableList.of()));
+            JdbcTableHandle createdHandle = jdbcClient.getTableHandle(SESSION, createdViaCachingClient).orElseThrow();
+
+            assertAllTableHandlesCache(cachingJdbcClient).misses(1).loads(1).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.of(schema)))
+                        .doesNotContain(handleInSchema, handleInOtherSchema)
+                        .contains(createdHandle);
+            });
+            assertAllTableHandlesCache(cachingJdbcClient).misses(1).loads(1).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.empty()))
+                        .doesNotContain(handleInSchema)
+                        .contains(createdHandle, handleInOtherSchema);
+            });
+            assertAllTableHandlesCache(cachingJdbcClient).hits(1).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.of(otherSchema)))
+                        .contains(handleInOtherSchema)
+                        .doesNotContain(handleInSchema, createdHandle);
+            });
+
+            // flushCache invalidates all remaining entries
+            cachingJdbcClient.flushCache();
+            assertAllTableHandlesCache(cachingJdbcClient).misses(1).loads(1).afterRunning(() -> {
+                assertThat(cachingJdbcClient.getAllTableHandles(SESSION, Optional.of(otherSchema)))
+                        .contains(handleInOtherSchema)
+                        .doesNotContain(createdHandle);
+            });
+        }
+        finally {
+            jdbcClient.getTableHandle(SESSION, tableInSchema).ifPresent(this::dropTable);
+            jdbcClient.getTableHandle(SESSION, createdViaCachingClient).ifPresent(this::dropTable);
+            jdbcClient.getTableHandle(SESSION, tableInOtherSchema).ifPresent(this::dropTable);
+            jdbcClient.dropSchema(SESSION, otherSchema, false);
+        }
+    }
+
+    @Test
     public void testTableHandleCached()
     {
         CachingJdbcClient cachingJdbcClient = createCachingJdbcClient();
@@ -963,6 +1043,12 @@ public class TestCachingJdbcClient
                     .contains(firstName)
                     .doesNotContain(secondName);
         });
+        assertAllTableHandlesCache(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getAllTableHandles(session, Optional.empty()))
+                    .extracting(handle -> handle.getRequiredNamedRelation().getSchemaTableName())
+                    .contains(firstName)
+                    .doesNotContain(secondName);
+        });
         assertTableHandleByNameCache(cachingJdbcClient).misses(1).loads(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getTableHandle(session, firstName)).isNotEmpty();
         });
@@ -973,7 +1059,7 @@ public class TestCachingJdbcClient
         jdbcClient.createSchema(SESSION, secondSchema);
         JdbcTableHandle second = createTable(secondName);
 
-        // cached schema names, table names, table handles
+        // cached schema names, table names, all table handles, table handles
         assertSchemaNamesCache(cachingJdbcClient).hits(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getSchemaNames(session))
                     .contains(schema)
@@ -984,6 +1070,12 @@ public class TestCachingJdbcClient
                     .contains(firstName)
                     .doesNotContain(secondName);
         });
+        assertAllTableHandlesCache(cachingJdbcClient).hits(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getAllTableHandles(session, Optional.empty()))
+                    .extracting(handle -> handle.getRequiredNamedRelation().getSchemaTableName())
+                    .contains(firstName)
+                    .doesNotContain(secondName);
+        });
         assertTableHandleByNameCache(cachingJdbcClient).hits(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getTableHandle(session, firstName)).isNotEmpty();
         });
@@ -991,7 +1083,7 @@ public class TestCachingJdbcClient
             assertThat(cachingJdbcClient.getTableHandle(session, secondName)).isNotEmpty();
         });
 
-        // reloads table names, retains schema names and table handles
+        // reloads table names and all table handles, retains schema names and table handles
         ticker.increment(25, SECONDS);
         assertSchemaNamesCache(cachingJdbcClient).hits(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getSchemaNames(session))
@@ -1002,6 +1094,11 @@ public class TestCachingJdbcClient
             assertThat(cachingJdbcClient.getTableNames(session, Optional.empty()))
                     .contains(firstName, secondName);
         });
+        assertAllTableHandlesCache(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getAllTableHandles(session, Optional.empty()))
+                    .extracting(handle -> handle.getRequiredNamedRelation().getSchemaTableName())
+                    .contains(firstName, secondName);
+        });
         assertTableHandleByNameCache(cachingJdbcClient).hits(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getTableHandle(session, firstName)).isNotEmpty();
         });
@@ -1009,7 +1106,7 @@ public class TestCachingJdbcClient
             assertThat(cachingJdbcClient.getTableHandle(session, secondName)).isNotEmpty();
         });
 
-        // reloads tables names and schema names, but retains table handles
+        // reloads table names, all table handles, and schema names, but retains table handles
         ticker.increment(35, SECONDS);
         assertSchemaNamesCache(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getSchemaNames(session))
@@ -1019,11 +1116,41 @@ public class TestCachingJdbcClient
             assertThat(cachingJdbcClient.getTableNames(session, Optional.empty()))
                     .contains(firstName, secondName);
         });
+        assertAllTableHandlesCache(cachingJdbcClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(cachingJdbcClient.getAllTableHandles(session, Optional.empty()))
+                    .extracting(handle -> handle.getRequiredNamedRelation().getSchemaTableName())
+                    .contains(firstName, secondName);
+        });
         assertTableHandleByNameCache(cachingJdbcClient).hits(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getTableHandle(session, firstName)).isNotEmpty();
         });
         assertTableHandleByNameCache(cachingJdbcClient).hits(1).afterRunning(() -> {
             assertThat(cachingJdbcClient.getTableHandle(session, secondName)).isNotEmpty();
+        });
+
+        // allTableHandlesCache TTL is bounded by metadataCacheTtl when shorter than tableNamesCacheTtl
+        CachingJdbcClient metadataBoundedClient = cachingClientBuilder()
+                .ticker(ticker)
+                .config(new BaseJdbcConfig()
+                        .setMetadataCacheTtl(new Duration(20, SECONDS))
+                        .setTableNamesCacheTtl(FOREVER))
+                .build();
+        assertTableNamesCache(metadataBoundedClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(metadataBoundedClient.getTableNames(session, Optional.empty())).contains(firstName, secondName);
+        });
+        assertAllTableHandlesCache(metadataBoundedClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(metadataBoundedClient.getAllTableHandles(session, Optional.empty()))
+                    .extracting(handle -> handle.getRequiredNamedRelation().getSchemaTableName())
+                    .contains(firstName, secondName);
+        });
+        ticker.increment(25, SECONDS);
+        assertTableNamesCache(metadataBoundedClient).hits(1).afterRunning(() -> {
+            assertThat(metadataBoundedClient.getTableNames(session, Optional.empty())).contains(firstName, secondName);
+        });
+        assertAllTableHandlesCache(metadataBoundedClient).loads(1).misses(1).afterRunning(() -> {
+            assertThat(metadataBoundedClient.getAllTableHandles(session, Optional.empty()))
+                    .extracting(handle -> handle.getRequiredNamedRelation().getSchemaTableName())
+                    .contains(firstName, secondName);
         });
 
         jdbcClient.dropTable(SESSION, first);
@@ -1224,6 +1351,11 @@ public class TestCachingJdbcClient
         return assertCacheStats(client, CachingJdbcCache.TABLE_NAMES_CACHE);
     }
 
+    private static SingleJdbcCacheStatsAssertions assertAllTableHandlesCache(CachingJdbcClient client)
+    {
+        return assertCacheStats(client, CachingJdbcCache.ALL_TABLE_HANDLES_CACHE);
+    }
+
     private static SingleJdbcCacheStatsAssertions assertTableHandleByNameCache(CachingJdbcClient client)
     {
         return assertCacheStats(client, CachingJdbcCache.TABLE_HANDLES_BY_NAME_CACHE);
@@ -1371,6 +1503,7 @@ public class TestCachingJdbcClient
     {
         SCHEMA_NAMES_CACHE(CachingJdbcClient::getSchemaNamesCacheStats),
         TABLE_NAMES_CACHE(CachingJdbcClient::getTableNamesCacheStats),
+        ALL_TABLE_HANDLES_CACHE(CachingJdbcClient::getAllTableHandlesCacheStats),
         TABLE_HANDLES_BY_NAME_CACHE(CachingJdbcClient::getTableHandlesByNameCacheStats),
         TABLE_HANDLES_BY_QUERY_CACHE(CachingJdbcClient::getTableHandlesByQueryCacheStats),
         PROCEDURE_HANDLES_BY_QUERY_CACHE(CachingJdbcClient::getProcedureHandlesByQueryCacheStats),

@@ -31,6 +31,7 @@ import io.trino.parquet.Field;
 import io.trino.parquet.ParquetCorruptionException;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetDataSourceId;
+import io.trino.parquet.ParquetPrefetchLimiter;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.ParquetWriteValidation;
 import io.trino.parquet.crypto.FileDecryptionProperties;
@@ -46,6 +47,7 @@ import io.trino.plugin.hive.HiveColumnHandle;
 import io.trino.plugin.hive.HiveColumnProjectionInfo;
 import io.trino.plugin.hive.HiveConfig;
 import io.trino.plugin.hive.HivePageSourceFactory;
+import io.trino.plugin.hive.PrunedPageSource;
 import io.trino.plugin.hive.Schema;
 import io.trino.plugin.hive.TransformConnectorPageSource;
 import io.trino.plugin.hive.acid.AcidTransaction;
@@ -76,7 +78,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Function;
@@ -129,6 +130,9 @@ public class ParquetPageSourceFactory
             HiveColumnHandle.ColumnType.SYNTHESIZED,
             Optional.empty());
 
+    // These file systems do not have the latency of object storage which prefetch hides. Also, prefetches are interrupted when they are not needed,
+    // and interrupting an HDFS short-circuit read can close a file channel that is shared with other readers.
+    private static final Set<String> SCHEMES_WITHOUT_PREFETCH = ImmutableSet.of("local", "file", "memory", "hdfs", "viewfs");
     private static final Set<String> PARQUET_SERDE_CLASS_NAMES = ImmutableSet.<String>builder()
             .add(PARQUET_HIVE_SERDE_CLASS)
             .add("parquet.hive.serde.ParquetHiveSerDe")
@@ -179,8 +183,6 @@ public class ParquetPageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction,
             MemoryContext memoryContext)
     {
@@ -207,7 +209,8 @@ public class ParquetPageSourceFactory
                 fileDecryptionProperties,
                 domainCompactionThreshold,
                 OptionalLong.of(estimatedFileSize),
-                memoryContext));
+                memoryContext,
+                true));
     }
 
     /**
@@ -229,12 +232,49 @@ public class ParquetPageSourceFactory
             OptionalLong estimatedFileSize,
             MemoryContext externalMemoryContext)
     {
+        // Direct callers outside Hive retain their existing reader lifecycle.
+        return createPageSource(
+                inputFile,
+                start,
+                length,
+                columns,
+                disjunctTupleDomains,
+                useColumnNames,
+                timeZone,
+                stats,
+                options,
+                parquetWriteValidation,
+                fileDecryptionProperties,
+                domainCompactionThreshold,
+                estimatedFileSize,
+                externalMemoryContext,
+                false);
+    }
+
+    private static ConnectorPageSource createPageSource(
+            TrinoInputFile inputFile,
+            long start,
+            long length,
+            List<HiveColumnHandle> columns,
+            List<TupleDomain<HiveColumnHandle>> disjunctTupleDomains,
+            boolean useColumnNames,
+            DateTimeZone timeZone,
+            FileFormatDataSourceStats stats,
+            ParquetReaderOptions options,
+            Optional<ParquetWriteValidation> parquetWriteValidation,
+            Optional<FileDecryptionProperties> fileDecryptionProperties,
+            int domainCompactionThreshold,
+            OptionalLong estimatedFileSize,
+            MemoryContext externalMemoryContext,
+            boolean finishPrunedSplit)
+    {
         MessageType fileSchema;
         MessageType requestedSchema;
         MessageColumnIO messageColumn;
         ParquetDataSource dataSource = null;
+        AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(externalMemoryContext);
+        ConnectorPageSource prunedSource;
         try {
-            AggregatedMemoryContext memoryContext = newAggregatedMemoryContext(externalMemoryContext);
             dataSource = createDataSource(inputFile, estimatedFileSize, options, memoryContext, stats);
 
             ParquetMetadata parquetMetadata = MetadataReader.readFooter(dataSource, options, parquetWriteValidation, fileDecryptionProperties);
@@ -292,7 +332,11 @@ public class ParquetPageSourceFactory
                     parquetPredicates,
                     parquetWriteValidation,
                     parquetMetadata.getDecryptionContext());
-            return createParquetPageSource(columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider);
+            ConnectorPageSource source = createParquetPageSource(dataSourceId, columns, fileSchema, messageColumn, useColumnNames, parquetReaderProvider, externalMemoryContext);
+            if (!finishPrunedSplit || !rowGroups.isEmpty()) {
+                return source;
+            }
+            prunedSource = source;
         }
         catch (Exception e) {
             try {
@@ -311,6 +355,9 @@ public class ParquetPageSourceFactory
             String message = format("Error opening Hive split %s (offset=%s, length=%s): %s", inputFile.location(), start, length, e.getMessage());
             throw new TrinoException(HIVE_CANNOT_OPEN_SPLIT, message, e);
         }
+
+        // The page source owns the input now. Do not retry a failed close in the setup handler.
+        return PrunedPageSource.finish(prunedSource, memoryContext);
     }
 
     public static ParquetDataSource createDataSource(
@@ -321,8 +368,25 @@ public class ParquetPageSourceFactory
             FileFormatDataSourceStats stats)
             throws IOException
     {
+        return createDataSource(inputFile, estimatedFileSize, options, memoryContext, stats, Optional.empty());
+    }
+
+    /**
+     * @param prefetchLimiter used when the options enable prefetch, unless the file is small or is not in object storage
+     */
+    public static ParquetDataSource createDataSource(
+            TrinoInputFile inputFile,
+            OptionalLong estimatedFileSize,
+            ParquetReaderOptions options,
+            AggregatedMemoryContext memoryContext,
+            FileFormatDataSourceStats stats,
+            Optional<ParquetPrefetchLimiter> prefetchLimiter)
+            throws IOException
+    {
         if (estimatedFileSize.isEmpty() || estimatedFileSize.orElseThrow() > options.getSmallFileThreshold().toBytes()) {
-            return new TrinoParquetDataSource(inputFile, options, stats);
+            // A location without a scheme is a legacy HDFS location
+            boolean objectStorage = inputFile.location().scheme().filter(scheme -> !SCHEMES_WITHOUT_PREFETCH.contains(scheme)).isPresent();
+            return new TrinoParquetDataSource(inputFile, options, stats, objectStorage ? prefetchLimiter : Optional.empty());
         }
         return new MemoryParquetDataSource(inputFile, memoryContext, stats);
     }
@@ -473,11 +537,25 @@ public class ParquetPageSourceFactory
     }
 
     public static ConnectorPageSource createParquetPageSource(
+            ParquetDataSourceId dataSourceId,
             List<HiveColumnHandle> columnHandles,
             MessageType fileSchema,
             MessageColumnIO messageColumn,
             boolean useColumnNames,
             ParquetReaderProvider parquetReaderProvider)
+            throws IOException
+    {
+        return createParquetPageSource(dataSourceId, columnHandles, fileSchema, messageColumn, useColumnNames, parquetReaderProvider, MemoryContext.NO_LIMIT);
+    }
+
+    private static ConnectorPageSource createParquetPageSource(
+            ParquetDataSourceId dataSourceId,
+            List<HiveColumnHandle> columnHandles,
+            MessageType fileSchema,
+            MessageColumnIO messageColumn,
+            boolean useColumnNames,
+            ParquetReaderProvider parquetReaderProvider,
+            MemoryContext splitMemory)
             throws IOException
     {
         List<Column> parquetColumnFieldsBuilder = new ArrayList<>(columnHandles.size());
@@ -509,7 +587,7 @@ public class ParquetPageSourceFactory
                 }
                 io.trino.spi.type.Type readType = coercer.map(TypeCoercer::getFromType).orElseGet(baseColumn::getBaseType);
 
-                Optional<Field> field = constructField(readType, columnIO);
+                Optional<Field> field = constructField(dataSourceId, readType, columnIO);
                 if (field.isEmpty()) {
                     transforms.constantValue(column.getType().createNullBlock());
                     continue;
@@ -533,7 +611,7 @@ public class ParquetPageSourceFactory
             }
         }
         ParquetReader parquetReader = parquetReaderProvider.createParquetReader(ImmutableList.copyOf(parquetColumnFieldsBuilder), appendRowNumberColumn);
-        ConnectorPageSource pageSource = new ParquetPageSource(parquetReader);
+        ConnectorPageSource pageSource = new ParquetPageSource(parquetReader, splitMemory);
         return transforms.build(pageSource);
     }
 

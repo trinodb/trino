@@ -82,9 +82,11 @@ import static io.trino.spi.type.Timestamps.NANOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_NANOSECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
+import static io.trino.spi.type.TypeUtils.containsType;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Float.floatToRawIntBits;
 import static java.lang.Float.intBitsToFloat;
 import static java.lang.Math.toIntExact;
@@ -95,7 +97,6 @@ import static java.time.format.DateTimeFormatter.ISO_INSTANT;
 import static java.time.format.DateTimeFormatter.ISO_LOCAL_DATE;
 import static java.time.temporal.ChronoUnit.MICROS;
 import static java.time.temporal.ChronoUnit.MILLIS;
-import static java.util.Objects.requireNonNull;
 
 public final class DeltaLakeParquetStatisticsUtils
 {
@@ -190,7 +191,7 @@ public final class DeltaLakeParquetStatisticsUtils
         }
         if (type instanceof RowType rowType) {
             // Row field names are lowercase, while the statistics keep the original case of the nested field names.
-            // Copy the map with canonical names, the fields are removed from it below
+            // Copy the map with canonical names, and ignore the fields the row no longer has
             Map<String, Object> values = new HashMap<>();
             for (Entry<?, ?> entry : ((Map<?, ?>) jsonValue).entrySet()) {
                 String fieldName = canonicalizeColumnName((String) entry.getKey());
@@ -202,10 +203,9 @@ public final class DeltaLakeParquetStatisticsUtils
                 for (int i = 0; i < fieldTypes.size(); ++i) {
                     Type fieldType = fieldTypes.get(i);
                     String fieldName = rowType.getFields().get(i).getName().orElseThrow(() -> new IllegalArgumentException("Field name must exist"));
-                    Object fieldValue = jsonValueToTrinoValue(fieldType, values.remove(fieldName), upperBound);
+                    Object fieldValue = jsonValueToTrinoValue(fieldType, values.get(fieldName), upperBound);
                     writeNativeValue(fieldType, fields.get(i), fieldValue);
                 }
-                checkState(values.isEmpty(), "All fields must be converted into Trino value: %s", values);
             });
         }
 
@@ -238,10 +238,14 @@ public final class DeltaLakeParquetStatisticsUtils
         Map<String, Object> jsonValues = new HashMap<>();
         for (Entry<String, Object> value : values.entrySet()) {
             Type type = columnTypeMapping.get(value.getKey());
-            if (type instanceof ArrayType || type instanceof MapType) {
+            if (type == null) {
+                // The column was dropped from the table
                 continue;
             }
-            jsonValues.put(value.getKey(), toJsonValue(columnTypeMapping.get(value.getKey()), value.getValue(), upperBound));
+            if (type instanceof ArrayType || type instanceof MapType || containsType(type, VARIANT::equals)) {
+                continue;
+            }
+            jsonValues.put(value.getKey(), toJsonValue(type, value.getValue(), upperBound));
         }
         return jsonValues;
     }
@@ -388,7 +392,10 @@ public final class DeltaLakeParquetStatisticsUtils
         ImmutableMap.Builder<String, Object> nullCounts = ImmutableMap.builderWithExpectedSize(values.size());
         for (Entry<String, Object> entry : values.entrySet()) {
             Type type = columnTypeMapping.get(entry.getKey());
-            requireNonNull(type, "type is null");
+            if (type == null) {
+                // The column was dropped from the table
+                continue;
+            }
             Object value = entry.getValue();
             if (type instanceof RowType rowType) {
                 value = toNullCount(rowType, (SqlRow) value);
@@ -508,8 +515,8 @@ public final class DeltaLakeParquetStatisticsUtils
             return Optional.of(new String(((BinaryStatistics) statistics).genericGetMin().getBytes(), UTF_8));
         }
 
-        if (type.equals(BOOLEAN) || type.equals(VARBINARY)) {
-            // Boolean and varbinary columns do not collect min/max stats
+        if (type.equals(BOOLEAN) || type.equals(VARBINARY) || type.equals(VARIANT)) {
+            // Boolean, varbinary and variant columns do not collect min/max stats
             return Optional.empty();
         }
 
@@ -594,8 +601,8 @@ public final class DeltaLakeParquetStatisticsUtils
             return Optional.of(new String(((BinaryStatistics) statistics).genericGetMax().getBytes(), UTF_8));
         }
 
-        if (type.equals(BOOLEAN) || type.equals(VARBINARY)) {
-            // Boolean and varbinary columns do not collect min/max stats
+        if (type.equals(BOOLEAN) || type.equals(VARBINARY) || type.equals(VARIANT)) {
+            // Boolean, varbinary and variant columns do not collect min/max stats
             return Optional.empty();
         }
 

@@ -59,10 +59,8 @@ import io.trino.plugin.jdbc.aggregation.ImplementStddevSamp;
 import io.trino.plugin.jdbc.aggregation.ImplementSum;
 import io.trino.plugin.jdbc.aggregation.ImplementVariancePop;
 import io.trino.plugin.jdbc.aggregation.ImplementVarianceSamp;
-import io.trino.plugin.jdbc.expression.ComparisonOperator;
 import io.trino.plugin.jdbc.expression.JdbcConnectorExpressionRewriterBuilder;
 import io.trino.plugin.jdbc.expression.ParameterizedExpression;
-import io.trino.plugin.jdbc.expression.RewriteComparison;
 import io.trino.plugin.jdbc.logging.RemoteQueryModifier;
 import io.trino.spi.TrinoException;
 import io.trino.spi.connector.AggregateFunction;
@@ -110,7 +108,6 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.function.BiFunction;
-import java.util.stream.Stream;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Throwables.throwIfInstanceOf;
@@ -264,15 +261,19 @@ public class RedshiftClient
         super("\"", connectionFactory, queryBuilder, config.getJdbcTypesMappedToVarchar(), identifierMapping, queryModifier, true);
         connectorExpressionRewriter = JdbcConnectorExpressionRewriterBuilder.newBuilder()
                 .addStandardRules(this::quoted)
-                .add(new RewriteComparison(ImmutableSet.of(ComparisonOperator.EQUAL, ComparisonOperator.NOT_EQUAL)))
-                // Redshift compares CHAR values without padding, so CHAR ordering differs from Trino.
-                // The list holds every type that toColumnMapping produces except char. Add new type mappings here too,
-                // or ordering comparisons on them are not pushed down.
-                .withTypeClass("ordered_type", ImmutableSet.of("boolean", "smallint", "integer", "bigint", "real", "double", "decimal", "varchar", "varbinary", "date", "time", "timestamp", TimestampWithTimeZoneType.NAME))
-                .map("$less_than(left: ordered_type, right: ordered_type)").to("left < right")
-                .map("$less_than_or_equal(left: ordered_type, right: ordered_type)").to("left <= right")
-                .map("$greater_than(left: ordered_type, right: ordered_type)").to("left > right")
-                .map("$greater_than_or_equal(left: ordered_type, right: ordered_type)").to("left >= right")
+                // Redshift ignores trailing spaces when it compares VARCHAR values and compares CHAR values without padding,
+                // so only CHAR equality matches Trino.
+                // The list holds every type that toColumnMapping produces except char and varchar. Add new type mappings here too,
+                // or comparisons on them are not pushed down.
+                .withTypeClass("non_string_type", ImmutableSet.of("boolean", "smallint", "integer", "bigint", "real", "double", "decimal", "varbinary", "date", "time", "timestamp", TimestampWithTimeZoneType.NAME))
+                .map("$equal(left: char, right: char)").to("left = right")
+                .map("$not_equal(left: char, right: char)").to("left <> right")
+                .map("$equal(left: non_string_type, right: non_string_type)").to("left = right")
+                .map("$not_equal(left: non_string_type, right: non_string_type)").to("left <> right")
+                .map("$less_than(left: non_string_type, right: non_string_type)").to("left < right")
+                .map("$less_than_or_equal(left: non_string_type, right: non_string_type)").to("left <= right")
+                .map("$greater_than(left: non_string_type, right: non_string_type)").to("left > right")
+                .map("$greater_than_or_equal(left: non_string_type, right: non_string_type)").to("left >= right")
                 .build();
 
         this.projectFunctionRewriter = new ProjectFunctionRewriter<>(
@@ -289,7 +290,7 @@ public class RedshiftClient
                         .add(new ImplementCountAll(bigintTypeHandle))
                         .add(new ImplementCount(bigintTypeHandle))
                         .add(new ImplementCountDistinct(bigintTypeHandle, true))
-                        .add(new ImplementMinMax(true))
+                        .add(new ImplementMinMax(false))
                         .add(new ImplementSum(RedshiftClient::toTypeHandle))
                         .add(new ImplementAvgFloatingPoint())
                         .add(new ImplementRedshiftAvgDecimal())
@@ -389,11 +390,21 @@ public class RedshiftClient
     @Override
     public Optional<JdbcExpression> implementAggregation(ConnectorSession session, AggregateFunction aggregate, Map<String, ColumnHandle> assignments)
     {
-        // Redshift compares CHAR values without padding, so CHAR min and max differ from Trino
-        if ((aggregate.getFunctionName().equals("min") || aggregate.getFunctionName().equals("max")) && aggregate.getOutputType() instanceof CharType) {
+        // Redshift ignores trailing spaces when it compares VARCHAR values, so keep DISTINCT on varchar in Trino
+        if (aggregate.isDistinct() && aggregate.getArguments().stream().anyMatch(argument -> argument.getType() instanceof VarcharType)) {
             return Optional.empty();
         }
         return aggregateFunctionRewriter.rewrite(session, aggregate, assignments);
+    }
+
+    @Override
+    public boolean supportsAggregationPushdown(ConnectorSession session, JdbcTableHandle table, List<AggregateFunction> aggregates, Map<String, ColumnHandle> assignments, List<List<ColumnHandle>> groupingSets)
+    {
+        // Redshift ignores trailing spaces when it groups VARCHAR values, so keep grouping by varchar in Trino
+        return groupingSets.stream()
+                .flatMap(List::stream)
+                .map(column -> ((JdbcColumnHandle) column).getColumnType())
+                .noneMatch(VarcharType.class::isInstance);
     }
 
     @Override
@@ -429,7 +440,10 @@ public class RedshiftClient
     @Override
     public boolean supportsTopN(ConnectorSession session, JdbcTableHandle handle, List<JdbcSortItem> sortOrder)
     {
-        return true;
+        // Redshift ignores trailing spaces when it orders VARCHAR values, so keep ordering by varchar in Trino
+        return sortOrder.stream()
+                .map(sortItem -> sortItem.column().getColumnType())
+                .noneMatch(VarcharType.class::isInstance);
     }
 
     @Override
@@ -457,12 +471,15 @@ public class RedshiftClient
     @Override
     protected boolean isSupportedJoinCondition(ConnectorSession session, JdbcJoinCondition joinCondition)
     {
+        List<Type> types = ImmutableList.of(joinCondition.getLeftColumn().getColumnType(), joinCondition.getRightColumn().getColumnType());
+        // Redshift ignores trailing spaces when it compares VARCHAR values
+        if (types.stream().anyMatch(VarcharType.class::isInstance)) {
+            return false;
+        }
         return switch (joinCondition.getOperator()) {
             case EQUAL, NOT_EQUAL -> true;
             // Redshift compares CHAR values without padding, so CHAR ordering differs from Trino
-            case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> Stream.of(joinCondition.getLeftColumn(), joinCondition.getRightColumn())
-                    .map(JdbcColumnHandle::getColumnType)
-                    .noneMatch(CharType.class::isInstance);
+            case LESS_THAN, LESS_THAN_OR_EQUAL, GREATER_THAN, GREATER_THAN_OR_EQUAL -> types.stream().noneMatch(CharType.class::isInstance);
             case IDENTICAL -> false;
         };
     }
@@ -558,7 +575,13 @@ public class RedshiftClient
         checkArgument(handle.getUpdateAssignments().isEmpty(), "Unable to delete when update assignments are set: %s", handle);
         try (Connection connection = connectionFactory.openConnection(session)) {
             verify(connection.getAutoCommit());
-            PreparedQuery preparedQuery = queryBuilder.prepareDeleteQuery(this, session, connection, handle.getRequiredNamedRelation(), handle.getConstraint(), Optional.empty());
+            PreparedQuery preparedQuery = queryBuilder.prepareDeleteQuery(
+                    this,
+                    session,
+                    connection,
+                    handle.getRequiredNamedRelation(),
+                    handle.getConstraint(),
+                    getAdditionalPredicate(handle.getConstraintExpressions(), Optional.empty()));
             try (PreparedStatement preparedStatement = queryBuilder.prepareStatement(this, session, connection, preparedQuery, Optional.empty())) {
                 int affectedRowsCount = preparedStatement.executeUpdate();
                 // connection.getAutoCommit() == true is not enough to make DELETE effective and explicit commit is required
@@ -718,7 +741,8 @@ public class RedshiftClient
                         length < VarcharType.MAX_LENGTH
                                 ? createVarcharType(length)
                                 : createUnboundedVarcharType(),
-                        true));
+                        // Redshift ignores trailing spaces, so Trino has to filter the rows again
+                        false));
             }
 
             case Types.DATE -> Optional.of(ColumnMapping.longMapping(

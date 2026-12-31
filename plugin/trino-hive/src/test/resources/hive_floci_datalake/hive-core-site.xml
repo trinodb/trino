@@ -21,6 +21,11 @@
         <value>true</value>
     </property>
     <property>
+        <!-- Hive 3 leaks S3A connections when reading original files in ACID tables -->
+        <name>fs.s3a.connection.maximum</name>
+        <value>500</value>
+    </property>
+    <property>
         <name>fs.s3.impl</name>
         <value>org.apache.hadoop.fs.s3a.S3AFileSystem</value>
     </property>

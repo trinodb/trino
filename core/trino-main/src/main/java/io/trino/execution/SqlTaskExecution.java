@@ -32,6 +32,8 @@ import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.executor.TaskExecutor;
 import io.trino.execution.executor.TaskHandle;
 import io.trino.execution.executor.TaskMemory;
+import io.trino.execution.v2.PipelinePlan;
+import io.trino.execution.v2.RemoteSplitReceiver;
 import io.trino.memory.QueryContext;
 import io.trino.memory.QueryContextVisitor;
 import io.trino.memory.TraversingQueryContextVisitor;
@@ -44,7 +46,6 @@ import io.trino.operator.TaskContext;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.SplitWeight;
 import io.trino.spi.TrinoException;
-import io.trino.sql.planner.LocalExecutionPlanner.LocalExecutionPlan;
 import io.trino.sql.planner.plan.PlanNodeId;
 import io.trino.tracing.TrinoAttributes;
 import jakarta.annotation.Nullable;
@@ -125,7 +126,8 @@ public class SqlTaskExecution
             TaskContext taskContext,
             Span taskSpan,
             OutputBuffer outputBuffer,
-            LocalExecutionPlan localExecutionPlan,
+            List<? extends TaskPipeline> pipelines,
+            List<PlanNodeId> partitionedSourceOrder,
             TaskExecutor taskExecutor,
             Tracer tracer,
             Executor notificationExecutor)
@@ -142,19 +144,17 @@ public class SqlTaskExecution
         this.driverAndTaskTerminationTracker = new DriverAndTaskTerminationTracker(taskStateMachine);
 
         try (SetThreadName _ = new SetThreadName("Task-" + taskId)) {
-            List<DriverFactory> driverFactories = localExecutionPlan.getDriverFactories();
-            // index driver factories
-            Set<PlanNodeId> partitionedSources = ImmutableSet.copyOf(localExecutionPlan.getPartitionedSourceOrder());
+            Set<PlanNodeId> partitionedSources = ImmutableSet.copyOf(partitionedSourceOrder);
             ImmutableMap.Builder<PlanNodeId, DriverSplitRunnerFactory> driverRunnerFactoriesWithSplitLifeCycle = ImmutableMap.builder();
             ImmutableList.Builder<DriverSplitRunnerFactory> driverRunnerFactoriesWithTaskLifeCycle = ImmutableList.builder();
             ImmutableMap.Builder<PlanNodeId, DriverSplitRunnerFactory> driverRunnerFactoriesWithRemoteSource = ImmutableMap.builder();
-            for (DriverFactory driverFactory : driverFactories) {
-                Optional<PlanNodeId> sourceId = driverFactory.getSourceId();
+            for (TaskPipeline pipeline : pipelines) {
+                Optional<PlanNodeId> sourceId = pipeline.getSourceId();
                 if (sourceId.isPresent() && partitionedSources.contains(sourceId.get())) {
-                    driverRunnerFactoriesWithSplitLifeCycle.put(sourceId.get(), new DriverSplitRunnerFactory(driverFactory, tracer, true));
+                    driverRunnerFactoriesWithSplitLifeCycle.put(sourceId.get(), new DriverSplitRunnerFactory(pipeline, tracer, true));
                 }
                 else {
-                    DriverSplitRunnerFactory runnerFactory = new DriverSplitRunnerFactory(driverFactory, tracer, false);
+                    DriverSplitRunnerFactory runnerFactory = new DriverSplitRunnerFactory(pipeline, tracer, false);
                     sourceId.ifPresent(planNodeId -> driverRunnerFactoriesWithRemoteSource.put(planNodeId, runnerFactory));
                     driverRunnerFactoriesWithTaskLifeCycle.add(runnerFactory);
                 }
@@ -162,14 +162,14 @@ public class SqlTaskExecution
             this.driverRunnerFactoriesWithSplitLifeCycle = driverRunnerFactoriesWithSplitLifeCycle.buildOrThrow();
             this.driverRunnerFactoriesWithTaskLifeCycle = driverRunnerFactoriesWithTaskLifeCycle.build();
             this.driverRunnerFactoriesWithRemoteSource = driverRunnerFactoriesWithRemoteSource.buildOrThrow();
-            this.allDriverRunnerFactories = ImmutableList.<DriverSplitRunnerFactory>builderWithExpectedSize(driverFactories.size())
+            this.allDriverRunnerFactories = ImmutableList.<DriverSplitRunnerFactory>builderWithExpectedSize(pipelines.size())
                     .addAll(this.driverRunnerFactoriesWithTaskLifeCycle)
                     .addAll(this.driverRunnerFactoriesWithSplitLifeCycle.values())
                     .build();
 
             this.pendingSplitsByPlanNode = this.driverRunnerFactoriesWithSplitLifeCycle.keySet().stream()
                     .collect(toImmutableMap(identity(), _ -> new PendingSplitsForPlanNode()));
-            sourceStartOrder = localExecutionPlan.getPartitionedSourceOrder();
+            sourceStartOrder = ImmutableList.copyOf(partitionedSourceOrder);
 
             checkArgument(this.driverRunnerFactoriesWithSplitLifeCycle.keySet().equals(partitionedSources),
                     "Fragment is partitioned, but not all partitioned drivers were found");
@@ -178,14 +178,14 @@ public class SqlTaskExecution
             if (taskStateMachine.getState().isTerminatingOrDone()) {
                 taskHandle = null;
                 try (var closer = UncheckedCloser.create()) {
-                    registerPipelineCleanup(closer, driverFactories, driverAndTaskTerminationTracker);
+                    registerPipelineCleanup(closer, pipelines, driverAndTaskTerminationTracker);
                 }
             }
             else {
                 List<PipelineContext> leafPipelineContexts = this.driverRunnerFactoriesWithSplitLifeCycle.values().stream()
                         .map(factory -> factory.pipelineContext)
                         .collect(toImmutableList());
-                taskHandle = createTaskHandle(taskStateMachine, taskContext, outputBuffer, driverFactories, taskExecutor, driverAndTaskTerminationTracker, createTaskMemory(taskContext, leafPipelineContexts));
+                taskHandle = createTaskHandle(taskStateMachine, taskContext, outputBuffer, pipelines, taskExecutor, driverAndTaskTerminationTracker, createTaskMemory(taskContext, leafPipelineContexts));
             }
 
             taskStateMachine.addStateChangeListener(state -> {
@@ -216,11 +216,11 @@ public class SqlTaskExecution
     }
 
     // this is a separate method to ensure that the `this` reference is not leaked during construction
-    private static TaskHandle createTaskHandle(
+    static TaskHandle createTaskHandle(
             TaskStateMachine taskStateMachine,
             TaskContext taskContext,
             OutputBuffer outputBuffer,
-            List<DriverFactory> driverFactories,
+            List<? extends TaskPipeline> pipelines,
             TaskExecutor taskExecutor,
             DriverAndTaskTerminationTracker driverAndTaskTerminationTracker,
             TaskMemory taskMemory)
@@ -239,20 +239,20 @@ public class SqlTaskExecution
             // Every cleanup step runs even if an earlier one fails. Removing the task from the executor is registered last,
             // so it runs first
             try (var closer = UncheckedCloser.create()) {
-                registerPipelineCleanup(closer, driverFactories, driverAndTaskTerminationTracker);
+                registerPipelineCleanup(closer, pipelines, driverAndTaskTerminationTracker);
                 closer.register(() -> taskExecutor.removeTask(taskHandle));
             }
         });
         return taskHandle;
     }
 
-    private static void registerPipelineCleanup(UncheckedCloser closer, List<DriverFactory> driverFactories, DriverAndTaskTerminationTracker driverAndTaskTerminationTracker)
+    static void registerPipelineCleanup(UncheckedCloser closer, List<? extends TaskPipeline> pipelines, DriverAndTaskTerminationTracker driverAndTaskTerminationTracker)
     {
         // The closer runs steps in reverse, so register completion first to run it after every pipeline has had its chance to close,
         // and the factories in reverse to close them in plan order
         closer.register(driverAndTaskTerminationTracker::pipelineCleanupComplete);
-        for (DriverFactory driverFactory : driverFactories.reversed()) {
-            closer.register(driverFactory::noMoreDrivers);
+        for (TaskPipeline pipeline : pipelines.reversed()) {
+            closer.register(pipeline::noMoreDrivers);
         }
     }
 
@@ -277,7 +277,7 @@ public class SqlTaskExecution
         }
     };
 
-    private static TaskMemory createTaskMemory(TaskContext taskContext, List<PipelineContext> leafPipelineContexts)
+    static TaskMemory createTaskMemory(TaskContext taskContext, List<PipelineContext> leafPipelineContexts)
     {
         QueryContext queryContext = taskContext.getQueryContext();
         return new TaskMemory()
@@ -287,7 +287,7 @@ public class SqlTaskExecution
             {
                 long bytes = 0;
                 for (PipelineContext pipelineContext : leafPipelineContexts) {
-                    bytes += pipelineContext.getPipelineMemoryContext().getUserMemory();
+                    bytes += pipelineContext.getUserMemory();
                 }
                 return bytes;
             }
@@ -424,6 +424,11 @@ public class SqlTaskExecution
         }
         if (noMoreSplits) {
             pendingSplitsForPlanNode.setNoMoreSplits();
+            // With every partitioned source closed the coordinator has no splits left for this task, so a drained queue
+            // is not reported. This is set before these splits' drivers are enqueued, so their start is not reported.
+            if (pendingSplitsByPlanNode.values().stream().allMatch(pendingSplits -> pendingSplits.getState() != ADDING_SPLITS)) {
+                taskContext.noMorePartitionedSplits();
+            }
         }
     }
 
@@ -440,7 +445,7 @@ public class SqlTaskExecution
 
             // Enqueue driver runners with split lifecycle for this plan node and driver life cycle combination.
             Set<ScheduledSplit> removed = pendingSplits.removeAllSplits();
-            ImmutableList.Builder<DriverSplitRunner> runners = ImmutableList.builderWithExpectedSize(removed.size());
+            ImmutableList.Builder<SplitRunner> runners = ImmutableList.builderWithExpectedSize(removed.size());
             for (ScheduledSplit scheduledSplit : removed) {
                 // create a new driver for the split
                 runners.add(partitionedDriverRunnerFactory.createPartitionedDriverRunner(scheduledSplit));
@@ -463,7 +468,7 @@ public class SqlTaskExecution
     {
         // This method is called at the beginning of the task.
         // It schedules drivers for all the pipelines that have task life cycle.
-        List<DriverSplitRunner> runners = new ArrayList<>();
+        List<SplitRunner> runners = new ArrayList<>();
         for (DriverSplitRunnerFactory driverRunnerFactory : driverRunnerFactoriesWithTaskLifeCycle) {
             for (int i = 0; i < driverRunnerFactory.getDriverInstances().orElse(1); i++) {
                 runners.add(driverRunnerFactory.createUnpartitionedDriverRunner());
@@ -477,7 +482,7 @@ public class SqlTaskExecution
         checkTaskCompletion();
     }
 
-    private synchronized void enqueueDriverSplitRunner(boolean forceRunSplit, List<DriverSplitRunner> runners)
+    private synchronized void enqueueDriverSplitRunner(boolean forceRunSplit, List<SplitRunner> runners)
     {
         // schedule driver to be executed
         List<ListenableFuture<Void>> finishedFutures = taskExecutor.enqueueSplits(taskHandle, forceRunSplit, runners);
@@ -663,7 +668,7 @@ public class SqlTaskExecution
 
     private class DriverSplitRunnerFactory
     {
-        private final DriverFactory driverFactory;
+        private final TaskPipeline pipeline;
         private final PipelineContext pipelineContext;
         private final Span pipelineSpan;
 
@@ -676,11 +681,13 @@ public class SqlTaskExecution
         private final Queue<ScheduledSplit> queuedSplits = new ConcurrentLinkedQueue<>();
         private final AtomicLong inFlightSplits = new AtomicLong();
         private final AtomicBoolean noMoreSplits = new AtomicBoolean();
+        @GuardedBy("this")
+        private boolean endDelivered;
 
-        private DriverSplitRunnerFactory(DriverFactory driverFactory, Tracer tracer, boolean partitioned)
+        private DriverSplitRunnerFactory(TaskPipeline pipeline, Tracer tracer, boolean partitioned)
         {
-            this.driverFactory = driverFactory;
-            this.pipelineContext = taskContext.addPipelineContext(driverFactory.getPipelineId(), driverFactory.isInputDriver(), driverFactory.isOutputDriver(), partitioned);
+            this.pipeline = pipeline;
+            this.pipelineContext = taskContext.addPipelineContext(pipeline.getPipelineId(), pipeline.isInputDriver(), pipeline.isOutputDriver(), partitioned);
             this.pipelineSpan = tracer.spanBuilder("pipeline")
                     .setParent(Context.current().with(taskSpan))
                     .setAttribute(TrinoAttributes.QUERY_ID, taskId.queryId().toString())
@@ -690,23 +697,26 @@ public class SqlTaskExecution
                     .startSpan();
         }
 
-        public DriverSplitRunner createPartitionedDriverRunner(ScheduledSplit partitionedSplit)
+        public SplitRunner createPartitionedDriverRunner(ScheduledSplit partitionedSplit)
         {
             return createDriverRunner(partitionedSplit, partitionedSplit.split().getSplitWeight().getRawValue());
         }
 
-        public DriverSplitRunner createUnpartitionedDriverRunner()
+        public SplitRunner createUnpartitionedDriverRunner()
         {
             return createDriverRunner(null, 0);
         }
 
-        public DriverSplitRunner createDriverRunner(@Nullable ScheduledSplit partitionedSplit, long splitWeight)
+        public SplitRunner createDriverRunner(@Nullable ScheduledSplit partitionedSplit, long splitWeight)
         {
             checkState(!noMoreDriverRunner.get(), "noMoreDriverRunner is set");
             pendingCreations.incrementAndGet();
             // create driver context immediately so the driver existence is recorded in the stats
             // the number of drivers is used to balance work across nodes
             DriverContext driverContext = pipelineContext.addDriverContext(splitWeight);
+            if (pipeline instanceof PipelinePlan plan) {
+                return new V2DriverSplitRunner(plan, driverContext, pipelineSpan, partitionedSplit, driverAndTaskTerminationTracker, this::driverCreated);
+            }
             return new DriverSplitRunner(this, driverContext, partitionedSplit);
         }
 
@@ -722,16 +732,16 @@ public class SqlTaskExecution
             }
             Driver driver;
             try {
-                driver = driverFactory.createDriver(driverContext);
+                driver = ((DriverFactory) pipeline).createDriver(driverContext);
                 Span.fromContext(Context.current()).addEvent("driver-created");
             }
             catch (Throwable t) {
                 try {
-                    // driverFactory is already closed, ignore the exception and return null, but don't swallow fatal errors
-                    if (t instanceof Exception && driverFactory.isNoMoreDrivers()) {
+                    // the pipeline is already closed, ignore the exception and return null, but don't swallow fatal errors
+                    if (t instanceof Exception && pipeline.isNoMoreDrivers()) {
                         return null;
                     }
-                    // this exception is unexpected if driverFactory has not been closed, so rethrow it
+                    // this exception is unexpected if the pipeline has not been closed, so rethrow it
                     throw t;
                 }
                 finally {
@@ -748,11 +758,9 @@ public class SqlTaskExecution
                     driver.updateSplitAssignment(new SplitAssignment(partitionedSplit.planNodeId(), ImmutableSet.of(partitionedSplit), true));
                 }
 
-                if (pendingCreations.decrementAndGet() == 0) {
-                    closeDriverFactoryIfFullyCreated();
-                }
+                driverCreated();
 
-                if (driverFactory.getSourceId().isPresent() && partitionedSplit == null) {
+                if (pipeline.getSourceId().isPresent() && partitionedSplit == null) {
                     driverReferences.add(new WeakReference<>(driver));
                     scheduleSplits();
                 }
@@ -772,9 +780,16 @@ public class SqlTaskExecution
             }
         }
 
+        private void driverCreated()
+        {
+            if (pendingCreations.decrementAndGet() == 0) {
+                closeDriverFactoryIfFullyCreated();
+            }
+        }
+
         public void enqueueSplits(Set<ScheduledSplit> splits, boolean noMoreSplits)
         {
-            verify(driverFactory.getSourceId().isPresent(), "not a source driver");
+            verify(pipeline.getSourceId().isPresent(), "not a source driver");
             verify(!this.noMoreSplits.get() || splits.isEmpty(), "cannot add splits after noMoreSplits is set");
             queuedSplits.addAll(splits);
             verify(!this.noMoreSplits.get() || noMoreSplits, "cannot unset noMoreSplits");
@@ -785,11 +800,15 @@ public class SqlTaskExecution
 
         public void scheduleSplits()
         {
+            if (pipeline instanceof PipelinePlan plan) {
+                deliverSplits(plan.remoteSplitReceiver().orElseThrow());
+                return;
+            }
             if (driverReferences.isEmpty()) {
                 return;
             }
 
-            PlanNodeId sourceId = driverFactory.getSourceId().orElseThrow();
+            PlanNodeId sourceId = pipeline.getSourceId().orElseThrow();
             while (!queuedSplits.isEmpty()) {
                 int activeDriversCount = 0;
                 for (WeakReference<Driver> driverReference : driverReferences) {
@@ -822,6 +841,23 @@ public class SqlTaskExecution
             }
         }
 
+        // Remote V2 readers share one receiver, including before the first reader binds
+        // and after the last binding closes the factory. Serialize delivery outside the task lock.
+        private synchronized void deliverSplits(RemoteSplitReceiver receiver)
+        {
+            // Observe the end marker before draining. A concurrent enqueue publishes its
+            // last splits before the marker and schedules another delivery if we missed it.
+            boolean lastBatch = noMoreSplits.get();
+            ScheduledSplit split;
+            while ((split = queuedSplits.poll()) != null) {
+                receiver.addSplit(split.split());
+            }
+            if (lastBatch && !endDelivered) {
+                endDelivered = true;
+                receiver.noMoreSplits();
+            }
+        }
+
         public boolean isNoMoreSplits()
         {
             return noMoreSplits.get();
@@ -840,23 +876,23 @@ public class SqlTaskExecution
 
         public void closeDriverFactoryIfFullyCreated()
         {
-            if (driverFactory.isNoMoreDrivers()) {
+            if (pipeline.isNoMoreDrivers()) {
                 return;
             }
             if (isNoMoreDriverRunner() && pendingCreations.get() == 0) {
-                driverFactory.noMoreDrivers();
+                pipeline.noMoreDrivers();
                 pipelineSpan.addEvent("driver-factory-closed");
             }
         }
 
         public boolean isNoMoreDrivers()
         {
-            return driverFactory.isNoMoreDrivers();
+            return pipeline.isNoMoreDrivers();
         }
 
         public OptionalInt getDriverInstances()
         {
-            return driverFactory.getDriverInstances();
+            return pipeline.getDriverInstances();
         }
 
         public void splitsAdded(int count, long weightSum)
@@ -882,8 +918,8 @@ public class SqlTaskExecution
         @Nullable
         private final ScheduledSplit partitionedSplit;
 
-        @GuardedBy("this")
-        private Driver driver;
+        // Assigned under synchronized (this); volatile for lock-free reinterrupt()
+        private volatile Driver driver;
 
         private DriverSplitRunner(DriverSplitRunnerFactory driverSplitRunnerFactory, DriverContext driverContext, @Nullable ScheduledSplit partitionedSplit)
         {
@@ -955,6 +991,15 @@ public class SqlTaskExecution
         }
 
         @Override
+        public void reinterrupt()
+        {
+            Driver driver = this.driver;
+            if (driver != null) {
+                driver.reinterrupt();
+            }
+        }
+
+        @Override
         public void close()
         {
             Driver driver;
@@ -992,7 +1037,7 @@ public class SqlTaskExecution
         }
     }
 
-    private static final class DriverAndTaskTerminationTracker
+    static final class DriverAndTaskTerminationTracker
     {
         private final TaskStateMachine taskStateMachine;
         private final AtomicLong liveCreatedDrivers = new AtomicLong();
@@ -1000,7 +1045,7 @@ public class SqlTaskExecution
         // updating the count and then reading this, cannot both miss the other's write
         private volatile boolean pipelineCleanupComplete;
 
-        private DriverAndTaskTerminationTracker(TaskStateMachine taskStateMachine)
+        DriverAndTaskTerminationTracker(TaskStateMachine taskStateMachine)
         {
             this.taskStateMachine = requireNonNull(taskStateMachine, "taskStateMachine is null");
         }

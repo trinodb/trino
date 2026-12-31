@@ -13,6 +13,7 @@
  */
 package io.trino.sql.ir.optimizer.rule;
 
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.spi.type.RowType;
 import io.trino.sql.ir.Constant;
@@ -25,6 +26,7 @@ import io.trino.sql.planner.SymbolAllocator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 import static io.trino.spi.block.RowValueBuilder.buildRowValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
@@ -35,6 +37,12 @@ import static io.trino.spi.type.TypeUtils.writeNativeValue;
 public class EvaluateRow
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Row.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {

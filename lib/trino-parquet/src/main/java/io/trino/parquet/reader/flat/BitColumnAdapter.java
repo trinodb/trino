@@ -19,18 +19,24 @@ import io.trino.spi.block.Block;
 import java.util.List;
 import java.util.Optional;
 
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.spi.block.Bitmap.clear;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.expandBits;
-import static io.trino.spi.block.Bitmap.isSet;
-import static io.trino.spi.block.Bitmap.set;
+import static io.trino.spi.block.Bitmap.getBits;
+import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 
 public class BitColumnAdapter
         implements ColumnAdapter<BitBuffer>
 {
     public static final BitColumnAdapter BIT_ADAPTER = new BitColumnAdapter();
+
+    @Override
+    public BitBuffer createTemporaryBuffer(int currentOffset, int size, BitBuffer buffer)
+    {
+        return createBuffer(size);
+    }
 
     @Override
     public BitBuffer createBuffer(int size)
@@ -51,23 +57,6 @@ public class BitColumnAdapter
     }
 
     @Override
-    public void copyValue(BitBuffer source, int sourceIndex, BitBuffer destination, int destinationIndex)
-    {
-        if (isSet(source.getValues(), 0, sourceIndex)) {
-            set(destination.getValues(), 0, destinationIndex);
-        }
-        else {
-            clear(destination.getValues(), 0, destinationIndex);
-        }
-    }
-
-    @Override
-    public void copyValues(BitBuffer source, int sourceIndex, BitBuffer destination, int destinationIndex, int length)
-    {
-        copyBits(source.getValues(), sourceIndex, destination.getValues(), destinationIndex, length);
-    }
-
-    @Override
     public void unpackNullValues(BitBuffer source, BitBuffer destination, long[] valueIsValid, int destOffset, int nonNullCount, int totalValuesCount)
     {
         // Bit buffers are zero-initialized, so an all-null range needs no value writes.
@@ -78,16 +67,24 @@ public class BitColumnAdapter
     }
 
     @Override
-    public void decodeDictionaryIds(BitBuffer values, int offset, int length, int[] ids, BitBuffer dictionary)
+    public void decodeDictionaryIds(BitBuffer values, int offset, int length, int[] ids, int idsOffset, BitBuffer dictionary)
     {
-        for (int i = 0; i < length; i++) {
-            if (isSet(dictionary.getValues(), 0, ids[i])) {
-                set(values.getValues(), 0, offset + i);
-            }
-            else {
-                clear(values.getValues(), 0, offset + i);
-            }
+        copyBits(dictionary.getValues(), 0, ids, idsOffset, values.getValues(), offset, length);
+    }
+
+    @Override
+    public void decodeNullableDictionaryIds(BitBuffer values, long[] valueIsValid, int offset, int nonNullCount, int length, int[] ids, BitBuffer dictionary)
+    {
+        int validCount = 0;
+        for (int position = 0; position < length; position += Long.SIZE) {
+            validCount += Long.bitCount(getBits(valueIsValid, 0, offset + position, min(Long.SIZE, length - position)));
         }
+        checkArgument(validCount == nonNullCount, "Validity bitmap has %s non-null values, but nonNullCount is %s", validCount, nonNullCount);
+
+        // Parquet writers do not dictionary encode booleans, so this takes two simple steps instead of one fast one
+        BitBuffer temporaryBuffer = createBuffer(nonNullCount);
+        decodeDictionaryIds(temporaryBuffer, 0, nonNullCount, ids, 0, dictionary);
+        unpackNullValues(temporaryBuffer, values, valueIsValid, offset, nonNullCount, length);
     }
 
     @Override

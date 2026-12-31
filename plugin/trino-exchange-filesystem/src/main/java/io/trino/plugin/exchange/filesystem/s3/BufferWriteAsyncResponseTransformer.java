@@ -13,8 +13,7 @@
  */
 package io.trino.plugin.exchange.filesystem.s3;
 
-import org.reactivestreams.Subscriber;
-import org.reactivestreams.Subscription;
+import io.trino.plugin.exchange.filesystem.BufferSubscriber;
 import software.amazon.awssdk.core.async.AsyncResponseTransformer;
 import software.amazon.awssdk.core.async.SdkPublisher;
 import software.amazon.awssdk.core.internal.async.ByteArrayAsyncResponseTransformer;
@@ -23,9 +22,7 @@ import java.nio.ByteBuffer;
 import java.util.concurrent.CompletableFuture;
 
 import static com.google.common.base.Preconditions.checkArgument;
-import static java.lang.System.arraycopy;
 import static java.util.Objects.requireNonNull;
-import static software.amazon.awssdk.utils.FunctionalUtils.invokeSafely;
 
 /**
  *  An implementation of {@link AsyncResponseTransformer} that writes data to the specified range of the given buffer.
@@ -38,15 +35,17 @@ public final class BufferWriteAsyncResponseTransformer<ResponseT>
 {
     private final byte[] buffer;
     private final int offset;
+    private final int length;
 
     private volatile CompletableFuture<Void> cf;
     private volatile ResponseT response;
 
-    public BufferWriteAsyncResponseTransformer(byte[] buffer, int offset)
+    public BufferWriteAsyncResponseTransformer(byte[] buffer, int offset, int length)
     {
-        checkArgument(offset < buffer.length, "Buffer offset should be smaller than buffer length");
         this.buffer = requireNonNull(buffer, "buffer is null");
+        checkArgument(offset >= 0 && length > 0 && offset <= buffer.length - length, "Invalid buffer range");
         this.offset = offset;
+        this.length = length;
     }
 
     @Override
@@ -65,7 +64,7 @@ public final class BufferWriteAsyncResponseTransformer<ResponseT>
     @Override
     public void onStream(SdkPublisher<ByteBuffer> publisher)
     {
-        publisher.subscribe(new BufferSubscriber(buffer, offset, cf));
+        publisher.subscribe(new BufferSubscriber(buffer, offset, length, cf));
     }
 
     @Override
@@ -74,70 +73,8 @@ public final class BufferWriteAsyncResponseTransformer<ResponseT>
         cf.completeExceptionally(throwable);
     }
 
-    /**
-     * {@link Subscriber} implementation that writes chunks to given range of a buffer.
-     */
-    static class BufferSubscriber
-            implements Subscriber<ByteBuffer>
+    static <ResponseT> AsyncResponseTransformer<ResponseT, ResponseT> toBufferWrite(byte[] buffer, int offset, int length)
     {
-        private int offset;
-
-        private final byte[] buffer;
-        private final CompletableFuture<Void> future;
-
-        private Subscription subscription;
-
-        BufferSubscriber(byte[] buffer, int offset, CompletableFuture<Void> future)
-        {
-            // this assignment is expected to be followed by an assignment of a final field to ensure safe publication
-            this.offset = offset;
-
-            this.buffer = requireNonNull(buffer, "buffer is null");
-            this.future = requireNonNull(future, "future is null");
-        }
-
-        @Override
-        public void onSubscribe(Subscription s)
-        {
-            if (this.subscription != null) {
-                s.cancel();
-                return;
-            }
-            this.subscription = s;
-            subscription.request(Long.MAX_VALUE);
-        }
-
-        @Override
-        public void onNext(ByteBuffer byteBuffer)
-        {
-            invokeSafely(() -> {
-                int readableBytes = byteBuffer.remaining();
-                if (byteBuffer.hasArray()) {
-                    arraycopy(byteBuffer.array(), byteBuffer.arrayOffset() + byteBuffer.position(), buffer, offset, readableBytes);
-                }
-                else {
-                    byteBuffer.asReadOnlyBuffer().get(buffer, offset, readableBytes);
-                }
-                offset += readableBytes;
-            });
-            subscription.request(1);
-        }
-
-        @Override
-        public void onError(Throwable throwable)
-        {
-            future.completeExceptionally(throwable);
-        }
-
-        @Override
-        public void onComplete()
-        {
-            future.complete(null);
-        }
-    }
-
-    static <ResponseT> AsyncResponseTransformer<ResponseT, ResponseT> toBufferWrite(byte[] buffer, int offset)
-    {
-        return new BufferWriteAsyncResponseTransformer<>(buffer, offset);
+        return new BufferWriteAsyncResponseTransformer<>(buffer, offset, length);
     }
 }

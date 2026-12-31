@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.hive.util;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.ComparisonChain;
 import com.google.common.collect.ImmutableList;
@@ -38,6 +37,7 @@ import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.Multimaps.asMap;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.TABLE_IS_TRANSACTIONAL;
 import static io.trino.hive.thrift.metastore.hive_metastoreConstants.TABLE_TRANSACTIONAL_PROPERTIES;
+import static io.trino.plugin.hive.fs.HiveFileIterator.isHiddenOrWithinHiddenParentDirectory;
 import static java.lang.Integer.parseInt;
 import static java.lang.Long.parseLong;
 import static java.nio.charset.StandardCharsets.UTF_8;
@@ -264,8 +264,7 @@ public final class AcidTables
         return true;
     }
 
-    @VisibleForTesting
-    static ParsedDelta parseDelta(String path, String deltaPrefix, List<FileEntry> files)
+    public static ParsedDelta parseDelta(String path, String deltaPrefix, List<FileEntry> files)
     {
         String fileName = path.substring(path.lastIndexOf('/') + 1);
         checkArgument(fileName.startsWith(deltaPrefix), "File does not start with '%s': %s", deltaPrefix, path);
@@ -292,8 +291,7 @@ public final class AcidTables
         return new ParsedDelta(min, max, path, statementId, deleteDelta, files);
     }
 
-    @VisibleForTesting
-    static ParsedBase parseBase(String name)
+    public static ParsedBase parseBase(String name)
     {
         checkArgument(name.startsWith("base_"), "File does not start with 'base_': %s", name);
         name = name.substring("base_".length());
@@ -313,8 +311,7 @@ public final class AcidTables
         FileIterator iterator = fileSystem.listFiles(directory);
         while (iterator.hasNext()) {
             FileEntry file = iterator.next();
-            String path = file.location().path();
-            if (!path.contains("/_") && !path.contains("/.")) {
+            if (!isHiddenOrWithinHiddenParentDirectory(file.location(), directory)) {
                 files.add(file);
             }
         }

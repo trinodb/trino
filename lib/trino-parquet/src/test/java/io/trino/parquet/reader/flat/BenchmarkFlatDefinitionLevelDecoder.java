@@ -55,12 +55,6 @@ public class BenchmarkFlatDefinitionLevelDecoder
     @Param
     public DataGenerator dataGenerator;
 
-    @Param({
-            "false",
-            "true",
-    })
-    public boolean vectorizedDecodingEnabled;
-
     private byte[] data;
     // Dummy output array
     private long[] output;
@@ -77,7 +71,7 @@ public class BenchmarkFlatDefinitionLevelDecoder
     public int read()
             throws IOException
     {
-        FlatDefinitionLevelDecoder decoder = createNullsDecoder(vectorizedDecodingEnabled);
+        FlatDefinitionLevelDecoder decoder = createNullsDecoder();
         decoder.init(Slices.wrappedBuffer(data));
         int nonNullCount = 0;
         boolean validityMaterialized = false;

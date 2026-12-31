@@ -15,6 +15,10 @@ package io.trino.plugin.hive;
 
 import io.trino.spi.Page;
 
+import java.util.concurrent.CompletableFuture;
+
+import static io.trino.spi.connector.ConnectorPageSink.NOT_BLOCKED;
+
 public interface FileWriter
 {
     long getWrittenBytes();
@@ -24,6 +28,24 @@ public interface FileWriter
     void appendRows(Page dataPage);
 
     /**
+     * Completes when the writer can take more rows without blocking the calling thread.
+     */
+    default CompletableFuture<?> isBlocked()
+    {
+        return NOT_BLOCKED;
+    }
+
+    /**
+     * Does the part of the commit that needs local disk space, without waiting for that space.
+     * Returns {@code NOT_BLOCKED} when the commit can run without waiting.
+     * Otherwise returns a future, and the caller calls this again once it completes.
+     */
+    default CompletableFuture<?> prepareCommit()
+    {
+        return NOT_BLOCKED;
+    }
+
+    /**
      * Commits written data. Returns rollback action which can be used to clean up on failure.
      */
     RollbackAction commit();
@@ -31,4 +53,18 @@ public interface FileWriter
     void rollback();
 
     long getValidationCpuNanos();
+
+    /**
+     * Returns a future that completes when both futures are done.
+     */
+    static CompletableFuture<?> allBlocked(CompletableFuture<?> blocked, CompletableFuture<?> writerBlocked)
+    {
+        if (writerBlocked.isDone()) {
+            return blocked;
+        }
+        if (blocked.isDone()) {
+            return writerBlocked;
+        }
+        return CompletableFuture.allOf(blocked, writerBlocked);
+    }
 }

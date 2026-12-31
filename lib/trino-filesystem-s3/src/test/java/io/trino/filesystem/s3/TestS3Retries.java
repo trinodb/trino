@@ -29,6 +29,7 @@ import org.testcontainers.toxiproxy.ToxiproxyContainer;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
 import software.amazon.awssdk.core.exception.SdkClientException;
+import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.http.apache5.Apache5HttpClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -231,7 +232,11 @@ public class TestS3Retries
         catch (IOException possibleException) {
             // In case all AWS SDK retries are interrupted by toxiproxy timeouts, we get an exception
             assertThat(possibleException)
-                    .hasMessageFindingMatch("Put failed .* but provenance could not be verified|Unable to execute HTTP request.* \\(SDK Attempt Count: 3\\)");
+                    .satisfiesAnyOf(
+                            e -> assertThat(e).hasMessageFindingMatch("Put failed .* but provenance could not be verified"),
+                            e -> assertThat(e).hasCauseInstanceOf(SdkException.class)
+                                    .cause()
+                                    .hasMessageFindingMatch("Unable to execute HTTP request.* \\(SDK Attempt Count: 3\\)"));
         }
 
         assertThat(floci.getObjectContents(bucketName, objectKey)).as("Object data read back from storage")

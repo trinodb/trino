@@ -15,7 +15,12 @@ package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import io.trino.operator.scalar.ChoicesSpecializedSqlScalarFunction.ScalarImplementationChoice;
+import io.trino.spi.block.SqlMap;
 import io.trino.spi.type.ArrayType;
+import io.trino.spi.type.FunctionType;
+import io.trino.spi.type.MapType;
+import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -26,6 +31,8 @@ import org.junit.jupiter.api.parallel.Execution;
 import java.util.HashMap;
 import java.util.Map;
 
+import static io.trino.operator.scalar.CollectionLambdaTestUtils.bigintMap;
+import static io.trino.operator.scalar.CollectionLambdaTestUtils.specializeOnlyChoice;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
@@ -35,6 +42,7 @@ import static io.trino.spi.type.VarcharType.createVarcharType;
 import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.StructuralTestUtil.mapType;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 import static org.junit.jupiter.api.parallel.ExecutionMode.CONCURRENT;
 
@@ -273,5 +281,34 @@ public class TestMapFilterFunction
                 .binding("a", "map(ARRAY[ARRAY[1, 2], ARRAY[3, 4], ARRAY[]], ARRAY[ARRAY['a', 'b'], ARRAY['a', 'b', 'c'], ARRAY['a', 'c']])"))
                 .hasType(mapType(new ArrayType(INTEGER), new ArrayType(createVarcharType(1))))
                 .isEqualTo(ImmutableMap.of(ImmutableList.of(3, 4), ImmutableList.of("a", "b", "c"), ImmutableList.of(), ImmutableList.of("a", "c")));
+    }
+
+    @Test
+    public void testExceptionalExitDoesNotCorruptState()
+            throws Throwable
+    {
+        MapType bigintMapType = mapType(BIGINT, BIGINT);
+        ScalarImplementationChoice choice = specializeOnlyChoice(
+                MapFilterFunction.MAP_FILTER_FUNCTION,
+                "map_filter",
+                bigintMapType,
+                ImmutableList.of(bigintMapType, new FunctionType(ImmutableList.of(BIGINT, BIGINT), BOOLEAN)));
+        Object state = choice.getInstanceFactory().orElseThrow().invoke();
+        SqlMap input = bigintMap(bigintMapType, 8);
+
+        assertThatThrownBy(() -> choice.getMethodHandle().invoke(
+                state,
+                input,
+                (BinaryFunctionInterface) (key, _) -> {
+                    if (key.equals(3L)) {
+                        throw new IllegalStateException("boom");
+                    }
+                    return true;
+                }))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessage("boom");
+
+        SqlMap recovered = (SqlMap) choice.getMethodHandle().invoke(state, input, (BinaryFunctionInterface) (_, _) -> true);
+        assertThat(recovered.getSize()).isEqualTo(8);
     }
 }

@@ -62,6 +62,7 @@ import static io.trino.sql.planner.plan.ExchangeNode.Type.REPARTITION;
 import static io.trino.sql.planner.plan.SimplePlanRewriter.rewriteWith;
 import static java.lang.Double.isNaN;
 import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.util.Objects.requireNonNull;
 
 /**
@@ -351,7 +352,9 @@ public class DeterminePartitionCount
 
             PartitioningScheme partitioningScheme = node.getPartitioningScheme();
             if (isEligibleRemoteExchange(node, taskRetries)) {
-                partitioningScheme = partitioningScheme.withPartitionCount(OptionalInt.of(partitionCount));
+                // The exchange below table writers already carries the maximum number of writer tasks
+                int maxPartitionCount = partitioningScheme.getPartitionCount().orElse(partitionCount);
+                partitioningScheme = partitioningScheme.withPartitionCount(OptionalInt.of(min(partitionCount, maxPartitionCount)));
             }
 
             return new ExchangeNode(

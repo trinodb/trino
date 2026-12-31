@@ -30,8 +30,8 @@ import io.trino.execution.SplitRunner;
 import io.trino.metadata.Split;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -65,7 +65,7 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
 // time and state changer threads are not blocked.
 //
 public class Driver
-        implements Closeable
+        implements UncheckedCloseable
 {
     private static final Logger log = Logger.get(Driver.class);
 
@@ -182,6 +182,11 @@ public class Driver
 
         // if we can get the lock, attempt a clean shutdown; otherwise someone else will shutdown
         tryWithLockUninterruptibly(() -> TRUE);
+    }
+
+    public void reinterrupt()
+    {
+        exclusiveLock.interruptCurrentOwner();
     }
 
     public boolean isFinished()
@@ -899,7 +904,7 @@ public class Driver
 
         public synchronized void interruptCurrentOwner()
         {
-            if (!currentOwnerInterruptionAllowed) {
+            if (!currentOwnerInterruptionAllowed || state.get() != State.NEED_DESTRUCTION) {
                 return;
             }
             // there is a benign race condition here were the lock holder

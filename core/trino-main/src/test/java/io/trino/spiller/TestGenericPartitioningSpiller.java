@@ -20,6 +20,7 @@ import io.airlift.units.Ratio;
 import io.trino.FeaturesConfig;
 import io.trino.RowPagesBuilder;
 import io.trino.SequencePageBuilder;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.operator.PartitionFunction;
@@ -86,6 +87,7 @@ public class TestGenericPartitioningSpiller
         SingleStreamSpillerFactory singleStreamSpillerFactory = new FileSingleStreamSpillerFactory(
                 TESTING_BLOCK_ENCODING_SERDE,
                 new SpillerStats(),
+                new LocalDiskSpaceManager(),
                 featuresConfig,
                 new NodeSpillConfig(),
                 new TaskManagerConfig());

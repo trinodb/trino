@@ -34,6 +34,7 @@ public class IndexJoinNode
     private final PlanNode probeSource;
     private final PlanNode indexSource;
     private final List<EquiJoinClause> criteria;
+    private final List<Symbol> outputSymbols;
 
     @JsonCreator
     public IndexJoinNode(
@@ -48,6 +49,12 @@ public class IndexJoinNode
         this.probeSource = requireNonNull(probeSource, "probeSource is null");
         this.indexSource = requireNonNull(indexSource, "indexSource is null");
         this.criteria = ImmutableList.copyOf(requireNonNull(criteria, "criteria is null"));
+        List<Symbol> probeOutputSymbols = probeSource.getOutputSymbols();
+        List<Symbol> indexOutputSymbols = indexSource.getOutputSymbols();
+        this.outputSymbols = ImmutableList.<Symbol>builderWithExpectedSize(probeOutputSymbols.size() + indexOutputSymbols.size())
+                .addAll(probeOutputSymbols)
+                .addAll(indexOutputSymbols)
+                .build();
     }
 
     public enum Type
@@ -101,10 +108,7 @@ public class IndexJoinNode
     @Override
     public List<Symbol> getOutputSymbols()
     {
-        return ImmutableList.<Symbol>builder()
-                .addAll(probeSource.getOutputSymbols())
-                .addAll(indexSource.getOutputSymbols())
-                .build();
+        return outputSymbols;
     }
 
     @Override

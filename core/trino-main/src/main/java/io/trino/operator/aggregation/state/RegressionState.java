@@ -42,6 +42,12 @@ public interface RegressionState
         if (otherState.getCount() == 0) {
             return;
         }
+        if (getCount() == 0) {
+            // copy, because the square of a large mean can overflow
+            setM2X(otherState.getM2X());
+            CovarianceState.super.merge(otherState);
+            return;
+        }
 
         long na = getCount();
         long nb = otherState.getCount();

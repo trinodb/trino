@@ -27,7 +27,7 @@ import java.util.Optional;
 import java.util.OptionalLong;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
-import static io.trino.filesystem.gcs.GcsUtils.encodedKey;
+import static io.trino.filesystem.gcs.GcsUtils.blobGetOptions;
 import static io.trino.filesystem.gcs.GcsUtils.getBlob;
 import static io.trino.filesystem.gcs.GcsUtils.getBlobOrThrow;
 import static io.trino.filesystem.gcs.GcsUtils.handleGcsException;
@@ -59,16 +59,15 @@ public class GcsInputFile
     public TrinoInput newInput()
             throws IOException
     {
-        // Note: Only pass predeclared length, to keep the contract of TrinoFileSystem.newInputFile
-        return new GcsInput(location, storage, predeclaredLength, key);
+        return new GcsInput(location, storage, predeclaredLength.isPresent() ? predeclaredLength : length, key);
     }
 
     @Override
     public TrinoInputStream newStream()
             throws IOException
     {
-        Blob blob = getBlobOrThrow(storage, location, blobGetOptions());
-        return new GcsInputStream(location, blob, readBlockSize, predeclaredLength, key);
+        // Note: Only pass predeclared length as read limit, to keep the contract of TrinoFileSystem.newInputFile
+        return new GcsInputStream(location, storage, readBlockSize, predeclaredLength, length, key);
     }
 
     @Override
@@ -98,7 +97,7 @@ public class GcsInputFile
     public boolean exists()
             throws IOException
     {
-        return getBlob(storage, location, blobGetOptions()).isPresent();
+        return getBlob(storage, location, blobGetOptions(key)).isPresent();
     }
 
     @Override
@@ -121,7 +120,7 @@ public class GcsInputFile
     private void loadProperties()
             throws IOException
     {
-        Blob blob = getBlobOrThrow(storage, location, blobGetOptions());
+        Blob blob = getBlobOrThrow(storage, location, blobGetOptions(key));
         try {
             length = OptionalLong.of(blob.getSize());
             if (lastModified.isEmpty()) {
@@ -131,12 +130,5 @@ public class GcsInputFile
         catch (RuntimeException e) {
             throw handleGcsException(e, "fetching properties for file", location);
         }
-    }
-
-    private Storage.BlobGetOption[] blobGetOptions()
-    {
-        return key
-                .map(encryption -> new Storage.BlobGetOption[] {Storage.BlobGetOption.decryptionKey(encodedKey(encryption))})
-                .orElseGet(() -> new Storage.BlobGetOption[0]);
     }
 }

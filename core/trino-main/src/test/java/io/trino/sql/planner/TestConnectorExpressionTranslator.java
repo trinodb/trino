@@ -16,6 +16,7 @@ package io.trino.sql.planner;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.slice.Slices;
+import io.trino.FeaturesConfig;
 import io.trino.Session;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
@@ -34,6 +35,7 @@ import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
+import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Bind;
 import io.trino.sql.ir.Call;
 import io.trino.sql.ir.Cast;
@@ -52,6 +54,7 @@ import io.trino.transaction.TestingTransactionManager;
 import io.trino.transaction.TransactionManager;
 import io.trino.type.CharVarcharCoercion;
 import io.trino.type.LikeFunctions;
+import io.trino.type.RegulatorRegexp;
 import org.junit.jupiter.api.Test;
 
 import java.util.EnumSet;
@@ -83,11 +86,13 @@ import static io.trino.spi.expression.StandardFunctions.MULTIPLY_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NEGATE_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NOT_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.NULLIF_FUNCTION_NAME;
+import static io.trino.spi.expression.StandardFunctions.SUBSCRIPT_FUNCTION_NAME;
 import static io.trino.spi.expression.StandardFunctions.SUBTRACT_FUNCTION_NAME;
 import static io.trino.spi.function.OperatorType.ADD;
 import static io.trino.spi.function.OperatorType.DIVIDE;
 import static io.trino.spi.function.OperatorType.MODULO;
 import static io.trino.spi.function.OperatorType.MULTIPLY;
+import static io.trino.spi.function.OperatorType.SUBSCRIPT;
 import static io.trino.spi.function.OperatorType.SUBTRACT;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.BooleanType.BOOLEAN;
@@ -103,6 +108,8 @@ import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createUnboundedVarcharType;
 import static io.trino.spi.type.VarcharType.createVarcharType;
+import static io.trino.spi.type.VariantType.VARIANT;
+import static io.trino.sql.analyzer.RegexLibrary.REGULATOR;
 import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.sql.ir.Cast.Kind.REINTERPRET;
 import static io.trino.sql.ir.IrExpressions.not;
@@ -111,14 +118,16 @@ import static io.trino.sql.ir.TestingIr.comparison;
 import static io.trino.sql.ir.TestingIr.nullIf;
 import static io.trino.sql.planner.ConnectorExpressionTranslator.translate;
 import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
+import static io.trino.sql.planner.TestingPlannerContext.plannerContextBuilder;
 import static io.trino.sql.planner.TestingSymbolAllocator.emptySymbolAllocator;
 import static io.trino.testing.TransactionBuilder.transaction;
 import static io.trino.type.CharVarcharCoercion.SQL_STANDARD;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.JsonPathType.JSON_PATH;
-import static io.trino.type.LikeFunctions.likePattern;
+import static io.trino.type.LikePatternFunctions.likePattern;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
+import static io.trino.type.RegulatorRegexpType.REGULATOR_REGEXP;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -146,6 +155,7 @@ public class TestConnectorExpressionTranslator
             .put(new Symbol(VARCHAR_TYPE, "varchar_symbol_1"), VARCHAR_TYPE)
             .put(new Symbol(createCharType(5), "char_symbol_1"), createCharType(5))
             .put(new Symbol(BOOLEAN, "boolean_symbol_1"), BOOLEAN)
+            .put(new Symbol(VARIANT, "variant_symbol_1"), VARIANT)
             .buildOrThrow();
 
     private static final Map<String, Symbol> variableMappings = symbols.entrySet().stream()
@@ -297,6 +307,28 @@ public class TestConnectorExpressionTranslator
         assertTranslationRoundTrips(
                 new Call(NEGATION_DOUBLE, ImmutableList.of(new Reference(DOUBLE, "double_symbol_1"))),
                 new io.trino.spi.expression.Call(DOUBLE, NEGATE_FUNCTION_NAME, List.of(new Variable("double_symbol_1", DOUBLE))));
+    }
+
+    @Test
+    public void testTranslateSubscript()
+    {
+        assertTranslationRoundTrips(
+                new Call(
+                        FUNCTIONS.resolveOperator(SUBSCRIPT, ImmutableList.of(BIGINT_ARRAY_TYPE, BIGINT)),
+                        ImmutableList.of(new Reference(BIGINT_ARRAY_TYPE, "array_bigint_symbol"), new Constant(BIGINT, 1L))),
+                new io.trino.spi.expression.Call(
+                        BIGINT,
+                        SUBSCRIPT_FUNCTION_NAME,
+                        List.of(new Variable("array_bigint_symbol", BIGINT_ARRAY_TYPE), new io.trino.spi.expression.Constant(1L, BIGINT))));
+
+        assertTranslationRoundTrips(
+                new Call(
+                        FUNCTIONS.resolveOperator(SUBSCRIPT, ImmutableList.of(VARIANT, VARCHAR)),
+                        ImmutableList.of(new Reference(VARIANT, "variant_symbol_1"), new Constant(VARCHAR, utf8Slice("a")))),
+                new io.trino.spi.expression.Call(
+                        VARIANT,
+                        SUBSCRIPT_FUNCTION_NAME,
+                        List.of(new Variable("variant_symbol_1", VARIANT), new io.trino.spi.expression.Constant(utf8Slice("a"), VARCHAR))));
     }
 
     @Test
@@ -647,9 +679,12 @@ public class TestConnectorExpressionTranslator
     @Test
     public void testTranslateRegularExpression()
     {
-        // Regular expression types (JoniRegexpType, Re2JRegexpType) are considered implementation detail of the engine
+        // Regular expression types (JoniRegexpType, Re2JRegexpType, RegulatorRegexpType) are considered implementation detail of the engine
         // and are not exposed to connectors within ConnectorExpression. Instead, they are replaced with a varchar pattern.
 
+        PlannerContext regulatorPlannerContext = plannerContextBuilder()
+                .withFeaturesConfig(new FeaturesConfig().setRegexLibrary(REGULATOR))
+                .build();
         TransactionManager transactionManager = new TestingTransactionManager();
         Metadata metadata = TestingMetadataManager.builder().withTransactionManager(transactionManager).build();
         transaction(transactionManager, metadata, new AllowAllAccessControl())
@@ -673,6 +708,19 @@ public class TestConnectorExpressionTranslator
 
                     assertTranslationToConnectorExpression(transactionSession, input, translated);
                     assertTranslationFromConnectorExpression(transactionSession, translated, translatedBack);
+
+                    Call regulatorInput = BuiltinFunctionCallBuilder.resolve(regulatorPlannerContext.getMetadata(), getCharVarcharCoercion(transactionSession))
+                            .setName("regexp_like").addArgument(VARCHAR_TYPE, new Reference(VARCHAR_TYPE, "varchar_symbol_1"))
+                            .addArgument(new Constant(REGULATOR_REGEXP, RegulatorRegexp.parse(utf8Slice("a+"))))
+                            .build();
+                    Call regulatorTranslatedBack = BuiltinFunctionCallBuilder.resolve(regulatorPlannerContext.getMetadata(), getCharVarcharCoercion(transactionSession))
+                            .setName("regexp_like").addArgument(VARCHAR_TYPE, new Reference(VARCHAR_TYPE, "varchar_symbol_1"))
+                            // Note: The result is not an optimized expression
+                            .addArgument(REGULATOR_REGEXP, new Cast(new Constant(createVarcharType(2), utf8Slice("a+")), REGULATOR_REGEXP))
+                            .build();
+
+                    assertTranslationToConnectorExpression(transactionSession, regulatorInput, translated);
+                    assertTranslationFromConnectorExpression(transactionSession, translated, regulatorTranslatedBack, regulatorPlannerContext);
                 });
     }
 
@@ -777,7 +825,12 @@ public class TestConnectorExpressionTranslator
 
     private void assertTranslationFromConnectorExpression(Session session, ConnectorExpression connectorExpression, Expression expected)
     {
-        Expression translation = ConnectorExpressionTranslator.translate(session, connectorExpression, PLANNER_CONTEXT, variableMappings, emptySymbolAllocator());
+        assertTranslationFromConnectorExpression(session, connectorExpression, expected, PLANNER_CONTEXT);
+    }
+
+    private void assertTranslationFromConnectorExpression(Session session, ConnectorExpression connectorExpression, Expression expected, PlannerContext plannerContext)
+    {
+        Expression translation = ConnectorExpressionTranslator.translate(session, connectorExpression, plannerContext, variableMappings, emptySymbolAllocator());
         assertThat(translation).isEqualTo(expected);
     }
 }

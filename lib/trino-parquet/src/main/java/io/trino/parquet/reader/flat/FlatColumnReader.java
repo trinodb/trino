@@ -26,25 +26,28 @@ import io.trino.parquet.reader.AbstractColumnReader;
 import io.trino.parquet.reader.ColumnChunk;
 import io.trino.parquet.reader.FilteredRowRanges;
 import io.trino.parquet.reader.PageReader;
+import io.trino.parquet.reader.PageReader.IndexedPage;
 import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
 import io.trino.parquet.reader.flat.DictionaryDecoder.DictionaryDecoderProvider;
-import io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.DefinitionLevelDecoderProvider;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.RunLengthEncodedBlock;
 import io.trino.spi.type.Type;
 import org.apache.parquet.io.ParquetDecodingException;
 
 import java.util.Arrays;
+import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static io.trino.parquet.ParquetEncoding.RLE;
+import static io.trino.parquet.reader.flat.FlatDefinitionLevelDecoder.getFlatDefinitionLevelDecoder;
 import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
 import static io.trino.spi.block.Bitmap.setBits;
 import static io.trino.spi.block.Bitmap.wordsForBits;
+import static java.lang.Math.max;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.util.Objects.checkFromIndexSize;
@@ -59,7 +62,6 @@ public class FlatColumnReader<BufferType>
     private static final int[] EMPTY_REPETITION_LEVELS = new int[0];
     private static final int MAX_PAGE_LOOKAHEAD = 8;
 
-    private final DefinitionLevelDecoderProvider definitionLevelDecoderProvider;
     private final LocalMemoryContext memoryContext;
 
     private int remainingPageValueCount;
@@ -76,13 +78,11 @@ public class FlatColumnReader<BufferType>
     public FlatColumnReader(
             PrimitiveField field,
             ValueDecodersProvider<BufferType> decodersProvider,
-            DefinitionLevelDecoderProvider definitionLevelDecoderProvider,
             DictionaryDecoderProvider<BufferType> dictionaryDecoderProvider,
             ColumnAdapter<BufferType> columnAdapter,
             LocalMemoryContext memoryContext)
     {
         super(field, decodersProvider, dictionaryDecoderProvider, columnAdapter);
-        this.definitionLevelDecoderProvider = requireNonNull(definitionLevelDecoderProvider, "definitionLevelDecoderProvider is null");
         this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
     }
 
@@ -136,13 +136,28 @@ public class FlatColumnReader<BufferType>
         return pageReader == null ? 0 : pageReader.getDataPageReadCount();
     }
 
+    /// Returns the bytes of storage this reader holds in its memory context that the block also references.
+    /// Returns zero when sharing is not confirmed.
+    public long coveredBytes(Block block)
+    {
+        if (dictionaryDecoder == null) {
+            return 0;
+        }
+        long sharedBytes = dictionaryDecoder.getSharedSizeInBytes(block);
+        // The dictionary is charged from when it is decoded until the row group's memory context closes
+        if (sharedBytes == 0 || memoryContext.getBytes() < dictionaryDecoder.getRetainedSizeInBytes()) {
+            return 0;
+        }
+        return sharedBytes;
+    }
+
     @Override
     public long preparePageFilteredRead(int[] positions, int offset, int positionCount, long maxBufferedBytes)
     {
         checkFromIndexSize(offset, positionCount, positions.length);
         checkArgument(maxBufferedBytes > 0, "maxBufferedBytes must be positive");
         skippedPageRangeCount = 0;
-        if (pageReader == null || rowRanges != ALL_ROW_RANGES_ITERATOR) {
+        if (pageReader == null) {
             return 0;
         }
         if (remainingPageValueCount == 0) {
@@ -150,41 +165,130 @@ public class FlatColumnReader<BufferType>
             updateMemoryUsage();
         }
 
+        // Under row ranges, the read offset, the batch and the positions count only the rows within the ranges
         int valuesToConsume = readOffset + nextBatchSize;
-        int pageStart = remainingPageValueCount;
+        int pageStart = remainingPageValueCount == 0 ? 0 : rowRanges.getRowCountInRanges(remainingPageValueCount);
         if (valuesToConsume <= pageStart) {
             return 0;
         }
 
+        // The offset index gives the next pages without reading them, otherwise their headers are read ahead
+        List<IndexedPage> indexedPages = pageReader.getNextIndexedPagesOfFlatColumn(MAX_PAGE_LOOKAHEAD);
+        // The deferred values of the first page were skipped
+        int skippedValueCount = deferredPageValueCount;
+        if (!indexedPages.isEmpty()) {
+            IndexedPagesOfBatch pagesOfBatch = skipIndexedPagesBeforeBatch(indexedPages, pageStart);
+            if (pagesOfBatch.pages().isEmpty()) {
+                // None of the pages the offset index gives reaches the batch
+                updateMemoryUsage();
+                return 0;
+            }
+            indexedPages = pagesOfBatch.pages();
+            pageStart = pagesOfBatch.pageStart();
+            skippedValueCount = pagesOfBatch.skippedValueCount();
+        }
+        // Without row ranges, the values to consume bound the pages read ahead, which are read only once.
+        // Under row ranges, the number of values holding the rows to consume is known only page by page.
+        List<DataPage> dataPages = indexedPages.isEmpty() && rowRanges == ALL_ROW_RANGES_ITERATOR
+                ? pageReader.getNextDataPages(valuesToConsume - pageStart + deferredPageValueCount, MAX_PAGE_LOOKAHEAD, maxBufferedBytes)
+                : null;
         int selectedIndex = offset;
         int selectedEnd = offset + positionCount;
         long skippedPageBytes = 0;
-        boolean firstPage = true;
-        for (DataPage page : pageReader.getNextDataPages(valuesToConsume - pageStart + deferredPageValueCount, MAX_PAGE_LOOKAHEAD, maxBufferedBytes)) {
-            if (firstPage && deferredPageValueCount > 0) {
-                checkDeferredValueCount(page);
+        for (int pageIndex = 0; pageIndex < MAX_PAGE_LOOKAHEAD && pageStart < valuesToConsume; pageIndex++) {
+            long firstRowIndex;
+            int valueCount;
+            long pageBytes;
+            if (!indexedPages.isEmpty()) {
+                if (pageIndex >= indexedPages.size()) {
+                    break;
+                }
+                IndexedPage page = indexedPages.get(pageIndex);
+                firstRowIndex = page.firstRowIndex();
+                valueCount = page.valueCount();
+                pageBytes = page.compressedSize();
             }
-            int pageValueCount = page.getValueCount() - (firstPage ? deferredPageValueCount : 0);
-            firstPage = false;
+            else {
+                List<DataPage> pages = dataPages != null ? dataPages : pageReader.getNextDataPages(Integer.MAX_VALUE, pageIndex + 1, maxBufferedBytes);
+                if (pages.size() <= pageIndex) {
+                    break;
+                }
+                DataPage page = pages.get(pageIndex);
+                if (pageIndex == 0 && deferredPageValueCount > 0) {
+                    checkDeferredValueCount(page);
+                }
+                if (rowRanges == ALL_ROW_RANGES_ITERATOR) {
+                    // Without row ranges, every value of the page is counted whatever its first row
+                    firstRowIndex = 0;
+                }
+                else {
+                    firstRowIndex = page.getFirstRowIndex().orElseThrow(() -> new ParquetDecodingException("Missing first row index of a page of column " + field.getDescriptor()));
+                }
+                valueCount = page.getValueCount();
+                pageBytes = page.getUncompressedSize();
+            }
+            int pageValueCount = rowRanges.getRowCountInRanges(firstRowIndex + skippedValueCount, valueCount - skippedValueCount);
+            skippedValueCount = 0;
             int pageEnd = pageStart + pageValueCount;
 
-            while (selectedIndex < selectedEnd && readOffset + positions[selectedIndex] < pageStart) {
-                selectedIndex++;
-            }
-            boolean containsSelectedPosition = selectedIndex < selectedEnd && readOffset + positions[selectedIndex] < pageEnd;
-            if (pageStart >= readOffset && pageEnd <= valuesToConsume && !containsSelectedPosition) {
-                skippedPageBytes += page.getUncompressedSize();
-                skippedPageRanges[skippedPageRangeCount * 2] = pageStart - readOffset;
-                skippedPageRanges[skippedPageRangeCount * 2 + 1] = pageEnd - readOffset;
-                skippedPageRangeCount++;
+            // The page is not read yet, so the rows of the batch in it are skipped without reading the page when none of them is selected.
+            // A page continuing past the batch may still be read for a later batch.
+            int batchStart = max(pageStart, readOffset);
+            int batchEnd = min(pageEnd, valuesToConsume);
+            if (batchStart < batchEnd) {
+                while (selectedIndex < selectedEnd && readOffset + positions[selectedIndex] < batchStart) {
+                    selectedIndex++;
+                }
+                if (selectedIndex == selectedEnd || readOffset + positions[selectedIndex] >= batchEnd) {
+                    skippedPageBytes += pageBytes * (batchEnd - batchStart) / pageValueCount;
+                    addSkippedPageRange(batchStart - readOffset, batchEnd - readOffset);
+                }
             }
             pageStart = pageEnd;
-            if (pageStart >= valuesToConsume) {
-                break;
-            }
         }
         updateMemoryUsage();
         return skippedPageBytes;
+    }
+
+    /**
+     * Skips the pages from the offset index that end before the batch, where the first page starts at the given row within the ranges.
+     * These pages hold the rows of earlier batches the column was not read for, and can be many. The offset index gives them without
+     * reading them, so they do not count against the lookahead, which covers the pages of the batch.
+     */
+    private IndexedPagesOfBatch skipIndexedPagesBeforeBatch(List<IndexedPage> indexedPages, int pageStart)
+    {
+        // The pages were looked up as far as the lookahead
+        int indexedPageCount = MAX_PAGE_LOOKAHEAD;
+        // The deferred values of the first page were skipped
+        int skippedValueCount = deferredPageValueCount;
+        int leadingPageCount = 0;
+        while (leadingPageCount < indexedPages.size()) {
+            IndexedPage page = indexedPages.get(leadingPageCount);
+            int pageValueCount = rowRanges.getRowCountInRanges(page.firstRowIndex() + skippedValueCount, page.valueCount() - skippedValueCount);
+            if (pageStart + pageValueCount > readOffset) {
+                break;
+            }
+            pageStart += pageValueCount;
+            skippedValueCount = 0;
+            leadingPageCount++;
+            if (indexedPages.size() == indexedPageCount && indexedPageCount < leadingPageCount + MAX_PAGE_LOOKAHEAD) {
+                // The offset index may give more pages than were looked up
+                indexedPageCount *= 2;
+                indexedPages = pageReader.getNextIndexedPagesOfFlatColumn(indexedPageCount);
+            }
+        }
+        return new IndexedPagesOfBatch(indexedPages.subList(leadingPageCount, indexedPages.size()), pageStart, skippedValueCount);
+    }
+
+    private void addSkippedPageRange(int start, int end)
+    {
+        if (skippedPageRangeCount > 0 && skippedPageRanges[skippedPageRangeCount * 2 - 1] == start) {
+            skippedPageRanges[skippedPageRangeCount * 2 - 1] = end;
+            return;
+        }
+        skippedPageRanges[skippedPageRangeCount * 2] = start;
+        skippedPageRanges[skippedPageRangeCount * 2 + 1] = end;
+        skippedPageRangeCount++;
     }
 
     @Override
@@ -287,13 +391,12 @@ public class FlatColumnReader<BufferType>
         int remainingInBatch = rowCount;
         while (remainingInBatch > 0) {
             if (remainingPageValueCount == 0) {
+                // seekToNextPage defers the rows to skip within a page, so rows remain only when there are no more pages
                 remainingInBatch = seekToNextPage(remainingInBatch);
-                if (remainingInBatch == 0) {
-                    break;
-                }
-                if (remainingPageValueCount == 0) {
+                if (remainingInBatch > 0) {
                     throwEndOfBatchException(remainingInBatch);
                 }
+                break;
             }
 
             int chunkSize = Math.min(remainingPageValueCount, remainingInBatch);
@@ -486,8 +589,11 @@ public class FlatColumnReader<BufferType>
             return false;
         }
         DataPage page = readPage();
-        rowRanges.resetForNewPage(page.getFirstRowIndex());
-        if (deferredPageValueCount > 0) {
+        if (deferredPageValueCount == 0) {
+            rowRanges.resetForNewPage(page.getFirstRowIndex());
+        }
+        else {
+            // The row ranges were moved to the deferred values when they were skipped
             checkDeferredValueCount(page);
             int skipCount = deferredPageValueCount;
             deferredPageValueCount = 0;
@@ -515,36 +621,34 @@ public class FlatColumnReader<BufferType>
     private int seekToNextPage(int remainingInBatch)
     {
         while (remainingInBatch > 0 && pageReader.hasNext()) {
-            if (rowRanges == ALL_ROW_RANGES_ITERATOR) {
-                // A flat column has a value per row, so the row count from the offset index allows to skip the page without reading it
-                OptionalLong pageRowCount = pageReader.getNextPageValueCountOfFlatColumn();
-                int pageValueCount;
-                if (pageRowCount.isPresent()) {
-                    pageValueCount = toIntExact(pageRowCount.orElseThrow());
-                }
-                else {
-                    pageValueCount = pageReader.getNextPage().getValueCount();
-                }
-                int remainingPageValues = pageValueCount - deferredPageValueCount;
-                if (remainingInBatch < remainingPageValues) {
-                    deferredPageValueCount += remainingInBatch;
-                    deferredPageIndexedValueCount = pageRowCount.isPresent() ? pageValueCount : -1;
-                    return 0;
-                }
-                remainingInBatch -= remainingPageValues;
-                deferredPageValueCount = 0;
-                remainingPageValueCount = 0;
-                pageReader.skipNextPage();
-                continue;
+            // A flat column has a value per row, so the row count from the offset index allows to skip the page without reading it
+            List<IndexedPage> indexedPages = pageReader.getNextIndexedPagesOfFlatColumn(1);
+            int pageValueCount;
+            OptionalLong firstRowIndex;
+            if (!indexedPages.isEmpty()) {
+                pageValueCount = indexedPages.getFirst().valueCount();
+                firstRowIndex = OptionalLong.of(indexedPages.getFirst().firstRowIndex());
             }
-            DataPage page = pageReader.getNextPage();
-            rowRanges.resetForNewPage(page.getFirstRowIndex());
-            if (remainingInBatch < page.getValueCount() || !rowRanges.isPageFullyConsumed(page.getValueCount())) {
-                readPage();
-                return remainingInBatch;
+            else {
+                DataPage page = pageReader.getNextPage();
+                pageValueCount = page.getValueCount();
+                firstRowIndex = page.getFirstRowIndex();
             }
-            remainingInBatch -= page.getValueCount();
-            remainingPageValueCount = 0;
+            if (deferredPageValueCount == 0) {
+                rowRanges.resetForNewPage(firstRowIndex);
+            }
+            // Under row ranges, the rows to skip do not count the values of the page outside of the ranges
+            while (remainingInBatch > 0 && deferredPageValueCount < pageValueCount) {
+                int chunkSize = min(pageValueCount - deferredPageValueCount, remainingInBatch);
+                remainingInBatch -= rowRanges.seekForward(chunkSize);
+                deferredPageValueCount += chunkSize;
+            }
+            // The page is also skipped when the values left in it are all outside of the row ranges
+            if (deferredPageValueCount < pageValueCount && rowRanges.getRowCountInRanges(pageValueCount - deferredPageValueCount) > 0) {
+                deferredPageIndexedValueCount = indexedPages.isEmpty() ? -1 : pageValueCount;
+                return 0;
+            }
+            deferredPageValueCount = 0;
             pageReader.skipNextPage();
         }
         return remainingInBatch;
@@ -592,7 +696,7 @@ public class FlatColumnReader<BufferType>
             // This can happen for non-null (required) fields or nullable fields where all values are null.
             // See org.apache.parquet.column.Encoding.RLE.getValuesReader for reference.
             int maxDefinitionLevel = field.getDescriptor().getMaxDefinitionLevel();
-            definitionLevelDecoder = definitionLevelDecoderProvider.create(maxDefinitionLevel);
+            definitionLevelDecoder = getFlatDefinitionLevelDecoder(maxDefinitionLevel);
             if (maxDefinitionLevel > 0) {
                 int bufferSize = buffer.getInt(0); //  We need to read the size even if nulls are absent
                 definitionLevelDecoder.init(buffer.slice(Integer.BYTES, bufferSize));
@@ -605,7 +709,7 @@ public class FlatColumnReader<BufferType>
 
     private void readFlatPageV2(DataPageV2 page)
     {
-        definitionLevelDecoder = definitionLevelDecoderProvider.create(field.getDescriptor().getMaxDefinitionLevel());
+        definitionLevelDecoder = getFlatDefinitionLevelDecoder(field.getDescriptor().getMaxDefinitionLevel());
         definitionLevelDecoder.init(page.getDefinitionLevels());
         valueDecoder = createValueDecoder(decodersProvider, page.getDataEncoding(), page.getSlice());
     }
@@ -676,6 +780,9 @@ public class FlatColumnReader<BufferType>
             // No nulls
             else if (nonNullCount == valuesCount) {
                 valueDecoder.read(values, offset, nonNullCount);
+            }
+            else if (valueDecoder instanceof DictionaryDecoder<T> dictionaryDecoder) {
+                dictionaryDecoder.readNullable(values, valueIsValid, offset, nonNullCount, valuesCount);
             }
             else {
                 // Read data values to a temporary array and unpack the nulls to the actual destination
@@ -748,10 +855,7 @@ public class FlatColumnReader<BufferType>
                 decoder.readDictionaryIds(ids, offset, valuesCount);
             }
             else {
-                // Read data values to a temporary array and unpack the nulls to the actual destination
-                int[] tmpBuffer = new int[nonNullCount];
-                decoder.readDictionaryIds(tmpBuffer, 0, nonNullCount);
-                unpackDictionaryNullId(tmpBuffer, ids, valueIsValid, offset, valuesCount, decoder.getDictionarySize());
+                decoder.readNullableDictionaryIds(ids, valueIsValid, offset, nonNullCount, valuesCount);
             }
             totalNullsCount += valuesCount - nonNullCount;
         }
@@ -780,4 +884,9 @@ public class FlatColumnReader<BufferType>
             return createDictionaryBlock(ids, decoder.getDictionaryBlock(), EMPTY_DEFINITION_LEVELS, EMPTY_REPETITION_LEVELS);
         }
     }
+
+    /**
+     * The pages from the offset index reaching the batch, where the first page starts at the given row within the ranges and has the given number of values skipped.
+     */
+    private record IndexedPagesOfBatch(List<IndexedPage> pages, int pageStart, int skippedValueCount) {}
 }

@@ -37,17 +37,12 @@ public interface FlatDefinitionLevelDecoder
      */
     int skip(int length);
 
-    interface DefinitionLevelDecoderProvider
-    {
-        FlatDefinitionLevelDecoder create(int maxDefinitionLevel);
-    }
-
-    static FlatDefinitionLevelDecoder getFlatDefinitionLevelDecoder(int maxDefinitionLevel, boolean vectorizedDecodingEnabled)
+    static FlatDefinitionLevelDecoder getFlatDefinitionLevelDecoder(int maxDefinitionLevel)
     {
         checkArgument(maxDefinitionLevel >= 0 && maxDefinitionLevel <= 1, "Invalid max definition level: %s", maxDefinitionLevel);
         if (maxDefinitionLevel == 0) {
             return new ZeroDefinitionLevelDecoder();
         }
-        return createNullsDecoder(vectorizedDecodingEnabled);
+        return createNullsDecoder();
     }
 }

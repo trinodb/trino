@@ -70,6 +70,10 @@ public class InterpretedHashGenerator
     public void hash(Page page, int positionOffset, int length, long[] hashes)
     {
         // Note: this code must logically match hashPosition(position, Page page) for all positions
+        if (hashCodeOperators.length == 0) {
+            Arrays.fill(hashes, 0, length, INITIAL_HASH_VALUE);
+            return;
+        }
         for (int operatorIndex = 0; operatorIndex < hashCodeOperators.length; operatorIndex++) {
             Block rawBlock = page.getBlock(hashChannels == null ? operatorIndex : hashChannels[operatorIndex]);
             if (operatorIndex == 0) {

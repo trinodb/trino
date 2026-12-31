@@ -17,6 +17,7 @@ package io.trino.plugin.iceberg.util;
 import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
+import jakarta.annotation.Nullable;
 import org.apache.iceberg.FieldMetrics;
 import org.apache.iceberg.Metrics;
 import org.apache.iceberg.MetricsConfig;
@@ -35,9 +36,12 @@ import org.apache.iceberg.util.UnicodeUtil;
 import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.io.api.Binary;
+import org.apache.parquet.schema.GroupType;
 import org.apache.parquet.schema.LogicalTypeAnnotation.DecimalLogicalTypeAnnotation;
+import org.apache.parquet.schema.LogicalTypeAnnotation.VariantLogicalTypeAnnotation;
 import org.apache.parquet.schema.MessageType;
 import org.apache.parquet.schema.PrimitiveType;
+import org.apache.parquet.schema.Type.ID;
 
 import java.io.IOException;
 import java.math.BigDecimal;
@@ -45,12 +49,14 @@ import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 import java.util.function.Function;
@@ -100,7 +106,8 @@ public final class ParquetUtil
         for (BlockMetadata block : blocks) {
             rowCount += block.rowCount();
             for (ColumnChunkMetadata column : block.columns()) {
-                Integer fieldId = fileSchema.aliasToId(column.getPath().toDotString());
+                Optional<String[]> variantPath = findVariantPath(parquetTypeWithIds, column.getPath().toArray());
+                Integer fieldId = findFieldId(parquetTypeWithIds, fileSchema, column.getPath(), variantPath);
                 if (fieldId == null) {
                     // fileSchema may contain a subset of columns present in the file
                     // as we prune columns we could not assign ids
@@ -108,6 +115,11 @@ public final class ParquetUtil
                 }
 
                 increment(columnSizes, fieldId, column.getTotalSize());
+
+                // The metadata has exactly one entry for each variant, and is null only if the variant is null
+                if (variantPath.isPresent() && !isVariantMetadata(column.getPath().toArray(), variantPath.get())) {
+                    continue;
+                }
 
                 MetricsMode metricsMode = MetricsUtil.metricsMode(fileSchema, metricsConfig, fieldId);
                 if (metricsMode == MetricsModes.None.get()) {
@@ -121,7 +133,7 @@ public final class ParquetUtil
 
                     // when there are metrics gathered by Iceberg for a column, we should use those instead
                     // of the ones from Parquet
-                    if (metricsMode != MetricsModes.Counts.get() && !fieldMetricsMap.containsKey(fieldId)) {
+                    if (metricsMode != MetricsModes.Counts.get() && !fieldMetricsMap.containsKey(fieldId) && variantPath.isEmpty()) {
                         Types.NestedField field = fileSchema.findField(fieldId);
                         if (field != null && stats.hasNonNullValue() && shouldStoreBounds(column, fileSchema)) {
                             Literal<?> min = fromParquetPrimitive(field.type(), column.getPrimitiveType(), stats.genericGetMin());
@@ -154,6 +166,35 @@ public final class ParquetUtil
                 createNanValueCounts(fieldMetricsMap.values().stream(), metricsConfig, fileSchema),
                 toBufferMap(fileSchema, lowerBounds),
                 toBufferMap(fileSchema, upperBounds));
+    }
+
+    /// Returns the path of the variant that contains the column. The columns below a variant have no field ids, and their number
+    /// depends on how the variant is shredded.
+    public static Optional<String[]> findVariantPath(MessageType messageType, String[] columnPath)
+    {
+        GroupType group = messageType;
+        for (int depth = 1; depth < columnPath.length; depth++) {
+            group = group.getType(columnPath[depth - 1]).asGroupType();
+            if (group.getLogicalTypeAnnotation() instanceof VariantLogicalTypeAnnotation) {
+                return Optional.of(Arrays.copyOf(columnPath, depth));
+            }
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isVariantMetadata(String[] columnPath, String[] variantPath)
+    {
+        return columnPath.length == variantPath.length + 1 && columnPath[variantPath.length].equals("metadata");
+    }
+
+    @Nullable
+    private static Integer findFieldId(MessageType parquetTypeWithIds, Schema fileSchema, ColumnPath column, Optional<String[]> variantPath)
+    {
+        if (variantPath.isEmpty()) {
+            return fileSchema.aliasToId(column.toDotString());
+        }
+        ID id = parquetTypeWithIds.getType(variantPath.get()).getId();
+        return id == null || fileSchema.findField(id.intValue()) == null ? null : id.intValue();
     }
 
     private static void updateFromFieldMetrics(

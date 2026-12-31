@@ -15,6 +15,7 @@ package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
+import io.trino.execution.TaskPipeline;
 import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.sql.planner.plan.PlanNodeId;
 import jakarta.annotation.Nullable;
@@ -30,6 +31,7 @@ import static com.google.common.collect.ImmutableList.toImmutableList;
 import static java.util.Objects.requireNonNull;
 
 public class DriverFactory
+        implements TaskPipeline
 {
     private final int pipelineId;
     private final boolean inputDriver;
@@ -60,16 +62,19 @@ public class DriverFactory
         this.sourceId = sourceIds.isEmpty() ? Optional.empty() : Optional.of(sourceIds.get(0));
     }
 
+    @Override
     public int getPipelineId()
     {
         return pipelineId;
     }
 
+    @Override
     public boolean isInputDriver()
     {
         return inputDriver;
     }
 
+    @Override
     public boolean isOutputDriver()
     {
         return outputDriver;
@@ -80,14 +85,70 @@ public class DriverFactory
      * A DriverFactory doesn't always have source node.
      * For example, ValuesNode is not a source node.
      */
+    @Override
     public Optional<PlanNodeId> getSourceId()
     {
         return sourceId;
     }
 
+    @Override
     public OptionalInt getDriverInstances()
     {
         return driverInstances;
+    }
+
+    /// Wires the pipeline's runtime constraints while the task is planned, before the pipeline creates any driver. Routes the
+    /// requests that the pipeline's operators originate from operator to operator toward the first, which stops what
+    /// reaches it, and completes each operator's wiring once it received them. The pipeline's last operator may hand the
+    /// pipeline requests that reach it while the task's other pipelines are wired. Every pipeline of the task is wired on the
+    /// thread that plans it, so wiring takes no lock.
+    public void initializeRuntimeConstraints(RuntimeConstraintWiringContext context)
+    {
+        requireNonNull(context, "context is null");
+        List<OperatorFactory> operatorFactories = plannedOperatorFactories();
+        operatorFactories.getLast().registerRuntimeConstraintInput(requests -> propagateRuntimeConstraints(requests, context), context);
+        List<RuntimeConstraintRequest> pending = ImmutableList.of();
+        for (OperatorFactory operatorFactory : operatorFactories.reversed()) {
+            ImmutableList.Builder<RuntimeConstraintRequest> inputRequests = ImmutableList.builder();
+            for (RuntimeConstraintRequest request : pending) {
+                operatorFactory.propagateRuntimeConstraint(request, inputRequests::add, context);
+            }
+            inputRequests.addAll(operatorFactory.getInputRuntimeConstraints());
+            operatorFactory.completeRuntimeConstraintWiring(context);
+            pending = inputRequests.build();
+        }
+        stopAtFirstOperator(operatorFactories, pending, context);
+    }
+
+    /// Routes requests on the pipeline's output from operator to operator toward the first, which stops what reaches it.
+    private void propagateRuntimeConstraints(List<RuntimeConstraintRequest> requests, RuntimeConstraintWiringContext context)
+    {
+        List<OperatorFactory> operatorFactories = plannedOperatorFactories();
+        List<RuntimeConstraintRequest> pending = ImmutableList.copyOf(requests);
+        for (OperatorFactory operatorFactory : operatorFactories.reversed()) {
+            ImmutableList.Builder<RuntimeConstraintRequest> inputRequests = ImmutableList.builder();
+            for (RuntimeConstraintRequest request : pending) {
+                operatorFactory.propagateRuntimeConstraint(request, inputRequests::add, context);
+            }
+            pending = inputRequests.build();
+        }
+        stopAtFirstOperator(operatorFactories, pending, context);
+    }
+
+    private List<OperatorFactory> plannedOperatorFactories()
+    {
+        // the pipeline releases its operator factories once it creates no more drivers, as it does without runtime constraints
+        List<OperatorFactory> operatorFactories = this.operatorFactories;
+        checkState(operatorFactories != null, "runtime constraints are wired only while the task is planned");
+        return operatorFactories;
+    }
+
+    private static void stopAtFirstOperator(List<OperatorFactory> operatorFactories, List<RuntimeConstraintRequest> requests, RuntimeConstraintWiringContext context)
+    {
+        // a request on the pipeline's input has nowhere to go
+        for (RuntimeConstraintRequest request : requests) {
+            context.stop(operatorFactories.getFirst(), request);
+        }
     }
 
     @Nullable
@@ -138,6 +199,7 @@ public class DriverFactory
         }
     }
 
+    @Override
     public synchronized void noMoreDrivers()
     {
         if (noMoreDrivers) {
@@ -156,6 +218,7 @@ public class DriverFactory
     }
 
     // no need to synchronize when just checking the boolean flag
+    @Override
     @SuppressWarnings("GuardedBy")
     public boolean isNoMoreDrivers()
     {

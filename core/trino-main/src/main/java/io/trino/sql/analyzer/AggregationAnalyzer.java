@@ -14,6 +14,7 @@
 package io.trino.sql.analyzer;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.metadata.FunctionResolver;
 import io.trino.metadata.ResolvedFunction;
@@ -91,6 +92,9 @@ import io.trino.sql.tree.WindowFrame;
 import io.trino.sql.tree.WindowOperation;
 import io.trino.sql.tree.WindowReference;
 import io.trino.sql.tree.WindowSpecification;
+import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
+import it.unimi.dsi.fastutil.ints.IntSet;
+import it.unimi.dsi.fastutil.ints.IntSets;
 import jakarta.annotation.Nullable;
 
 import java.util.List;
@@ -104,7 +108,6 @@ import java.util.function.Function;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.collect.ImmutableList.toImmutableList;
-import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static io.trino.spi.StandardErrorCode.COLUMN_NOT_FOUND;
 import static io.trino.spi.StandardErrorCode.EXPRESSION_NOT_AGGREGATE;
 import static io.trino.spi.StandardErrorCode.EXPRESSION_NOT_IN_DISTINCT;
@@ -121,7 +124,6 @@ import static io.trino.sql.analyzer.ScopeReferenceExtractor.getReferencesToScope
 import static io.trino.sql.analyzer.ScopeReferenceExtractor.hasReferencesToScope;
 import static io.trino.sql.analyzer.ScopeReferenceExtractor.isFieldFromScope;
 import static io.trino.sql.analyzer.SemanticExceptions.semanticException;
-import static io.trino.sql.planner.ScopeAware.scopeAwareKey;
 import static io.trino.sql.tree.AstTraversal.forEachChild;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
@@ -131,9 +133,15 @@ import static java.util.Objects.requireNonNull;
  */
 class AggregationAnalyzer
 {
-    // fields and expressions in the group by clause
+    // Plain column references in the GROUP BY clause are checked via groupingFields;
+    // non-column-reference grouping expressions are checked via complexGroupingExpressions.
     private final Set<FieldId> groupingFields;
-    private final Set<ScopeAware<Expression>> expressions;
+    private final Set<ScopeAware<Expression>> complexGroupingExpressions;
+    // Hash pre-filter for complexGroupingExpressions: lets misses skip allocating a ScopeAware key
+    // and avoids ImmutableSet.contains invoking ScopeAware.equals (a tree walk) without comparing hashes first.
+    private final IntSet expressionHashes;
+    @Nullable
+    private final ScopeAware.Hasher scopeAwareHasher;
     private final Map<NodeRef<Expression>, ResolvedField> columnReferences;
 
     private final Session session;
@@ -197,28 +205,42 @@ class AggregationAnalyzer
         this.session = session;
         this.analysis = analysis;
         this.accessControl = accessControl;
-        this.expressions = groupByExpressions.stream()
-                .map(expression -> scopeAwareKey(expression, analysis, sourceScope))
-                .collect(toImmutableSet());
-        functionResolver = plannerContext.getFunctionResolver();
+        this.functionResolver = plannerContext.getFunctionResolver();
 
         // No defensive copy here for performance reasons.
         // Copying this map may lead to quadratic time complexity
         this.columnReferences = analysis.getColumnReferenceFields();
 
-        this.groupingFields = groupByExpressions.stream()
-                .map(NodeRef::of)
-                .filter(columnReferences::containsKey)
-                .map(columnReferences::get)
-                .map(ResolvedField::getFieldId)
-                .collect(toImmutableSet());
+        ImmutableSet.Builder<FieldId> groupingFields = ImmutableSet.builder();
+        ImmutableSet.Builder<ScopeAware<Expression>> complexGroupingExpressions = ImmutableSet.builder();
+        IntSet expressionHashes = IntSets.emptySet();
+        ScopeAware.Hasher scopeAwareHasher = null;
 
-        this.groupingFields.forEach(fieldId -> {
-            checkState(isFieldFromScope(fieldId, sourceScope),
-                    "Grouping field %s should originate from %s",
-                    fieldId,
-                    sourceScope.getRelationType());
-        });
+        for (Expression expression : groupByExpressions) {
+            ResolvedField field = columnReferences.get(NodeRef.of(expression));
+            if (field != null) {
+                FieldId fieldId = field.getFieldId();
+                checkState(isFieldFromScope(fieldId, sourceScope),
+                        "Grouping field %s should originate from %s",
+                        fieldId,
+                        sourceScope.getRelationType());
+                groupingFields.add(fieldId);
+            }
+            else {
+                if (scopeAwareHasher == null) {
+                    scopeAwareHasher = new ScopeAware.Hasher(analysis, sourceScope);
+                    expressionHashes = new IntOpenHashSet();
+                }
+                ScopeAware<Expression> key = scopeAwareHasher.scopeAwareKey(expression);
+                complexGroupingExpressions.add(key);
+                expressionHashes.add(key.hashCode());
+            }
+        }
+
+        this.groupingFields = groupingFields.build();
+        this.complexGroupingExpressions = complexGroupingExpressions.build();
+        this.expressionHashes = expressionHashes;
+        this.scopeAwareHasher = scopeAwareHasher;
     }
 
     private void analyze(Expression expression)
@@ -715,14 +737,28 @@ class AggregationAnalyzer
 
         public Boolean process(Node node, @Nullable Void context)
         {
-            if (node instanceof Expression
-                    && expressions.contains(scopeAwareKey(node, analysis, sourceScope))
+            if (node instanceof Expression expression
+                    && isGroupingExpression(expression)
                     && (orderByScope.isEmpty() || !hasOrderByReferencesToOutputColumns(node))
                     && !hasFreeReferencesToLambdaArgument(node, analysis)) {
                 return true;
             }
 
             return dispatch(node, context);
+        }
+
+        private boolean isGroupingExpression(Expression expression)
+        {
+            if (complexGroupingExpressions.isEmpty()) {
+                return false;
+            }
+
+            int hash = requireNonNull(scopeAwareHasher, "scopeAwareHasher is null").hash(expression);
+            if (!expressionHashes.contains(hash)) {
+                return false;
+            }
+
+            return complexGroupingExpressions.contains(scopeAwareHasher.scopeAwareKey(expression));
         }
     }
 

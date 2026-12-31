@@ -57,9 +57,9 @@ import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.spi.type.RealType.REAL;
 import static io.trino.spi.type.SmallintType.SMALLINT;
-import static io.trino.spi.type.StandardTypes.JSON;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.VarbinaryType.VARBINARY;
+import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.String.format;
 import static java.util.Objects.requireNonNull;
 
@@ -131,7 +131,7 @@ public class DeltaHiveTypeTranslator
         if (type instanceof DecimalType decimalType) {
             return new DecimalTypeInfo(decimalType.getPrecision(), decimalType.getScale());
         }
-        if (type.getBaseName().equals(JSON)) {
+        if (VARIANT.equals(type)) {
             return HIVE_VARIANT.getTypeInfo();
         }
         if (type instanceof ArrayType arrayType) {

@@ -934,6 +934,85 @@ public class TestFilterStatsCalculator
         assertExpression(not(new In(ref, ImmutableList.of(a, b))), input).outputRowsCountUnknown();
     }
 
+    @Test
+    public void testInWithNonConstantValueList()
+    {
+        Symbol untouched = new Symbol(DOUBLE, "untouched");
+        SymbolStatsEstimate untouchedStats = SymbolStatsEstimate.builder()
+                .setAverageRowSize(8.0)
+                .setDistinctValuesCount(10.0)
+                .setLowValue(0.0)
+                .setHighValue(100.0)
+                .setNullsFraction(0.1)
+                .build();
+        PlanNodeStatsEstimate input = PlanNodeStatsEstimate.buildFrom(standardInputStatistics)
+                .addSymbolStatistics(untouched, untouchedStats)
+                .build();
+
+        assertExpression(
+                new In(new Reference(DOUBLE, "x"),
+                        ImmutableList.of(
+                                new Constant(DOUBLE, 1.5),
+                                new Reference(DOUBLE, "y"),
+                                new Call(ADD_DOUBLE, ImmutableList.of(new Reference(DOUBLE, "z"), new Constant(DOUBLE, 1.0))))),
+                input)
+                .outputRowsCount(45.0)
+                .symbolStats("x", symbolStats -> symbolStats
+                        .averageRowSize(4.0)
+                        .lowValue(-10.0)
+                        .highValue(10.0)
+                        .distinctValuesCount(15.375)
+                        .nullsFraction(0.0))
+                .symbolStats("y", symbolStats -> symbolStats.isEqualTo(yStats))
+                .symbolStats("z", symbolStats -> symbolStats.isEqualTo(zStats))
+                .symbolStats("untouched", symbolStats -> symbolStats.isEqualTo(untouchedStats));
+    }
+
+    @Test
+    public void testAndSymbollessTermPlacedLast()
+    {
+        Session factorSession = Session.builder(session)
+                .setSystemProperty(FILTER_CONJUNCTION_INDEPENDENCE_FACTOR, "0.75")
+                .build();
+        PlanNodeStatsEstimate input = PlanNodeStatsEstimate.builder()
+                .setOutputRowCount(10_000.0)
+                .addSymbolStatistics(new Symbol(DOUBLE, "x"), SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(100.0)
+                        .setLowValue(0.0)
+                        .setHighValue(100.0)
+                        .setNullsFraction(0.0)
+                        .build())
+                .addSymbolStatistics(new Symbol(DOUBLE, "y"), SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(50.0)
+                        .setLowValue(0.0)
+                        .setHighValue(100.0)
+                        .setNullsFraction(0.1)
+                        .build())
+                .addSymbolStatistics(new Symbol(DOUBLE, "id"), SymbolStatsEstimate.builder()
+                        .setDistinctValuesCount(10_000.0)
+                        .setLowValue(NEGATIVE_INFINITY)
+                        .setHighValue(POSITIVE_INFINITY)
+                        .setNullsFraction(0.0)
+                        .build())
+                .build();
+
+        Expression xFilter = comparison(GREATER_THAN, new Reference(DOUBLE, "x"), new Constant(DOUBLE, 10.0));
+        Expression yFilter = comparison(LESS_THAN, new Reference(DOUBLE, "y"), new Constant(DOUBLE, 40.0));
+        Expression symbolless = new Constant(BOOLEAN, null);
+
+        PlanNodeStatsEstimate trailingSymbolless = filterStats(
+                new Logical(AND, ImmutableList.of(xFilter, yFilter, symbolless)),
+                factorSession,
+                input);
+
+        assertExpression(
+                new Logical(AND, ImmutableList.of(symbolless, xFilter, yFilter)),
+                factorSession,
+                input)
+                .equalTo(trailingSymbolless)
+                .symbolStats("id", symbolStats -> symbolStats.distinctValuesCount(900.0));
+    }
+
     private PlanNodeStatsAssertion assertExpression(Expression expression)
     {
         return assertExpression(expression, session);
@@ -951,15 +1030,20 @@ public class TestFilterStatsCalculator
 
     private PlanNodeStatsAssertion assertExpression(Expression expression, Session session, PlanNodeStatsEstimate inputStatistics)
     {
+        return PlanNodeStatsAssertion.assertThat(filterStats(expression, session, inputStatistics));
+    }
+
+    private PlanNodeStatsEstimate filterStats(Expression expression, Session session, PlanNodeStatsEstimate inputStatistics)
+    {
         TransactionManager transactionManager = new TestingTransactionManager();
         Metadata metadata = TestingMetadataManager.builder().withTransactionManager(transactionManager).build();
         return transaction(transactionManager, metadata, new AllowAllAccessControl())
                 .singleStatement()
                 .execute(session, transactionSession -> {
-                    return PlanNodeStatsAssertion.assertThat(statsCalculator.filterStats(
+                    return statsCalculator.filterStats(
                             inputStatistics,
                             expression,
-                            transactionSession));
+                            transactionSession);
                 });
     }
 

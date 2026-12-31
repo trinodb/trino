@@ -81,8 +81,10 @@ Fragment 2 [SOURCE]
            Input: 1500000 rows (18.17MB), Filtered: 45.46%, Physical Input: 4.51MB
 ```
 
-When the `VERBOSE` option is used, some operators may report additional information.
-For example, the window function operator will output the following:
+When the `VERBOSE` option is used, the output also includes the metrics
+reported by each operator. For example, the window function operator reports
+the distributions of the size and row count of its indexes, the number of
+indexes per driver, and the row count of its partitions:
 
 ```
 EXPLAIN ANALYZE VERBOSE SELECT count(clerk) OVER() FROM orders
@@ -95,18 +97,18 @@ WHERE orderdate > date '1995-01-01';
   ...
          ─ Window[]
            │   Layout: [clerk:varchar(15), count:bigint]
-           │   CPU: 157.00ms (53.40%), Scheduled: 158.00ms (37.71%), Blocked: 0.00ns (0.00%), Output: 818058 rows (22.62MB)
+           │   CPU: 76.00ms (4.29%), Scheduled: 76.00ms (1.95%), Blocked: 0.00ns (0.00%), Output: 818058 rows (22.62MB)
            │   metrics:
-           │     'CPU time distribution (s)' = {count=1.00, p01=0.16, p05=0.16, p10=0.16, p25=0.16, p50=0.16, p75=0.16, p90=0.16, p95=0.16, p99=0.16, min=0.16, max=0.16}
-           │     'Input rows distribution' = {count=1.00, p01=818058.00, p05=818058.00, p10=818058.00, p25=818058.00, p50=818058.00, p75=818058.00, p90=818058.00, p95=818058.00, p99=818058.00, min=818058.00, max=818058.00}
-           │     'Scheduled time distribution (s)' = {count=1.00, p01=0.16, p05=0.16, p10=0.16, p25=0.16, p50=0.16, p75=0.16, p90=0.16, p95=0.16, p99=0.16, min=0.16, max=0.16}
+           │     'CPU and scheduled time usage over time' = ResourceUsageTimeSeriesSnapshot{startTimeEpochSeconds=1798195928, bucketWidthSeconds=1, cpuNanosBuckets=[32643, 48930526, 26877978], wallNanosBuckets=[36233, 49445029, 26890171]}
+           │     'CPU time distribution (s)' = {count=1, p01=0.08, p05=0.08, p10=0.08, p25=0.08, p50=0.08, p75=0.08, p90=0.08, p95=0.08, p99=0.08, min=0.08, max=0.08}
+           │     'Index rows distribution' = {count=1, p01=818058.00, p05=818058.00, p10=818058.00, p25=818058.00, p50=818058.00, p75=818058.00, p90=818058.00, p95=818058.00, p99=818058.00, min=818058.00, max=818058.00}
+           │     'Index size distribution (bytes)' = {count=1, p01=22487560.00, p05=22487560.00, p10=22487560.00, p25=22487560.00, p50=22487560.00, p75=22487560.00, p90=22487560.00, p95=22487560.00, p99=22487560.00, min=22487560.00, max=22487560.00}
+           │     'Indexes per driver distribution' = {count=1, p01=1.00, p05=1.00, p10=1.00, p25=1.00, p50=1.00, p75=1.00, p90=1.00, p95=1.00, p99=1.00, min=1.00, max=1.00}
+           │     'Input rows distribution' = {count=1, p01=818058.00, p05=818058.00, p10=818058.00, p25=818058.00, p50=818058.00, p75=818058.00, p90=818058.00, p95=818058.00, p99=818058.00, min=818058.00, max=818058.00}
+           │     'Partition rows distribution' = {count=1, p01=818058.00, p05=818058.00, p10=818058.00, p25=818058.00, p50=818058.00, p75=818058.00, p90=818058.00, p95=818058.00, p99=818058.00, min=818058.00, max=818058.00}
+           │     'Scheduled time distribution (s)' = {count=1, p01=0.08, p05=0.08, p10=0.08, p25=0.08, p50=0.08, p75=0.08, p90=0.08, p95=0.08, p99=0.08, min=0.08, max=0.08}
            │   Input avg.: 818058.00 rows, Input std.dev.: 0.00%
-           │   Active Drivers: [ 1 / 1 ]
-           │   Index size: std.dev.: 0.00 bytes, 0.00 rows
-           │   Index count per driver: std.dev.: 0.00
-           │   Rows per driver: std.dev.: 0.00
-           │   Size of partition: std.dev.: 0.00
-           │   count := count("clerk") RANGE UNBOUNDED_PRECEDING CURRENT_ROW
+           │   count := count(clerk) RANGE UNBOUNDED_PRECEDING CURRENT_ROW
  ...
 ```
 

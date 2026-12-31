@@ -54,7 +54,7 @@ public class VariableWidthBlockEncoding
         int arrayBaseOffset = variableWidthBlock.getRawArrayBase();
         @Nullable
         long[] valueIsValid = variableWidthBlock.getRawValueIsValid();
-        encodeValidityAsLongs(sliceOutput, valueIsValid, arrayBaseOffset, positionCount);
+        valueIsValid = encodeValidityAsLongs(sliceOutput, valueIsValid, arrayBaseOffset, positionCount);
 
         int[] rawOffsets = variableWidthBlock.getRawOffsets();
         writeOffsetsWithNullsCompacted(sliceOutput, rawOffsets, valueIsValid, arrayBaseOffset, positionCount);

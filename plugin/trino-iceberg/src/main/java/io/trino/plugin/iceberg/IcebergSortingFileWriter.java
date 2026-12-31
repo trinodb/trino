@@ -25,10 +25,14 @@ import io.trino.spi.Page;
 import io.trino.spi.PageSorter;
 import io.trino.spi.block.Block;
 import io.trino.spi.connector.SortOrder;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeOperators;
 
+import java.nio.file.Path;
 import java.util.List;
+import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
 
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
 import static io.trino.spi.block.RowBlock.getRowFieldsFromBlock;
@@ -50,7 +54,9 @@ public final class IcebergSortingFileWriter
             List<List<Integer>> sortIndexPaths,
             List<TrinoSortField> sortFields,
             PageSorter pageSorter,
-            TypeOperators typeOperators)
+            TypeOperators typeOperators,
+            Optional<Path> localTempDirectory,
+            DiskSpaceManager diskSpaceManager)
     {
         this.outputWriter = requireNonNull(outputWriter, "outputWriter is null");
 
@@ -70,7 +76,7 @@ public final class IcebergSortingFileWriter
             }
 
             ColumnTransform transform = getColumnTransform(sortField.transform(), getNestedType(types, path));
-            derivedSortColumns.add(new DerivedSortColumn(transform.type(), page -> transform.blockTransform().apply(getNestedBlock(page, path)), !identity));
+            derivedSortColumns.add(new DerivedSortColumn(transform.type(), page -> transform.blockTransform().apply(getNestedBlock(page, path))));
             sortChannels.add(nextChannel++);
         }
 
@@ -85,7 +91,9 @@ public final class IcebergSortingFileWriter
                 sortOrders.build(),
                 pageSorter,
                 typeOperators,
-                derivedSortColumns.build());
+                derivedSortColumns.build(),
+                localTempDirectory,
+                diskSpaceManager);
     }
 
     private static Type getNestedType(List<Type> types, List<Integer> path)
@@ -128,6 +136,18 @@ public final class IcebergSortingFileWriter
     public void appendRows(Page dataPage)
     {
         sortingFileWriter.appendRows(dataPage);
+    }
+
+    @Override
+    public CompletableFuture<?> isBlocked()
+    {
+        return sortingFileWriter.isBlocked();
+    }
+
+    @Override
+    public CompletableFuture<?> prepareCommit()
+    {
+        return sortingFileWriter.prepareCommit();
     }
 
     @Override

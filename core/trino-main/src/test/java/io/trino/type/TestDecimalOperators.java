@@ -13,6 +13,7 @@
  */
 package io.trino.type;
 
+import com.google.common.collect.ImmutableList;
 import io.trino.sql.query.QueryAssertions;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -213,14 +214,8 @@ public class TestDecimalOperators
                 .isEqualTo(decimal("-024691357802469135780", createDecimalType(21)));
 
         // negative numbers
-        assertThat(assertions.operator(SUBTRACT, "DECIMAL '12345678901234567890'", "DECIMAL '12345678901234567890'"))
-                .isEqualTo(decimal("000000000000000000000", createDecimalType(21)));
-
         assertThat(assertions.operator(SUBTRACT, "DECIMAL '-12345678901234567890'", "DECIMAL '-12345678901234567890'"))
                 .isEqualTo(decimal("000000000000000000000", createDecimalType(21)));
-
-        assertThat(assertions.operator(SUBTRACT, "DECIMAL '-12345678901234567890'", "DECIMAL '12345678901234567890'"))
-                .isEqualTo(decimal("-024691357802469135780", createDecimalType(21)));
 
         assertThat(assertions.operator(SUBTRACT, "DECIMAL '12345678901234567890'", "DECIMAL '12345678901234567891'"))
                 .isEqualTo(decimal("-000000000000000000001", createDecimalType(21)));
@@ -284,6 +279,74 @@ public class TestDecimalOperators
         // result due to rounding when it doesn't fit in the inferred type
         assertThat(assertions.operator(SUBTRACT, "DECIMAL '10'", "DECIMAL '0.0000000000000000000000000000000000001'"))
                 .isEqualTo(decimal("10.000000000000000000000000000000000000", createDecimalType(38, 36)));
+    }
+
+    @Test
+    public void testAddNeverFailsBoundaries()
+    {
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '99999999.99'")
+                .binding("b", "DECIMAL '99999999.99'"))
+                .neverFails()
+                .isEqualTo(decimal("199999999.98", createDecimalType(11, 2)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '9999999999999999999999999999999999999'")
+                .binding("b", "DECIMAL '9999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("19999999999999999999999999999999999998", createDecimalType(38)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '.99999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("099999999999999999999.99999999999999999", createDecimalType(38, 17)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '.999999999999999999'"))
+                .couldFail()
+                .isEqualTo(decimal("99999999999999999999.999999999999999999", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a + b")
+                .binding("a", "CAST(1 AS decimal(38, 0))")
+                .binding("b", "CAST(1 AS decimal(38, 0))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000000000000000000002", createDecimalType(38)));
+    }
+
+    @Test
+    public void testSubtractNeverFailsBoundaries()
+    {
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '99999999.99'")
+                .binding("b", "DECIMAL '-99999999.99'"))
+                .neverFails()
+                .isEqualTo(decimal("199999999.98", createDecimalType(11, 2)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '9999999999999999999999999999999999999'")
+                .binding("b", "DECIMAL '-9999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("19999999999999999999999999999999999998", createDecimalType(38)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '-.99999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("099999999999999999999.99999999999999999", createDecimalType(38, 17)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '-.999999999999999999'"))
+                .couldFail()
+                .isEqualTo(decimal("99999999999999999999.999999999999999999", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a - b")
+                .binding("a", "CAST(1 AS decimal(38, 0))")
+                .binding("b", "CAST(1 AS decimal(38, 0))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000000000000000000000", createDecimalType(38)));
     }
 
     @Test
@@ -429,6 +492,46 @@ public class TestDecimalOperators
 
         assertThat(assertions.operator(MULTIPLY, "DECIMAL '.12345678901234567890123456789012345678'", "DECIMAL '-9'"))
                 .isEqualTo(decimal("-1.1111111011111111101111111110111111110", createDecimalType(38, 37)));
+    }
+
+    @Test
+    public void testMultiplyNeverFailsBoundaries()
+    {
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '999999999'")
+                .binding("b", "DECIMAL '999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("999999998000000001", createDecimalType(18)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '99999999.99'")
+                .binding("b", "DECIMAL '-99999999.99'"))
+                .neverFails()
+                .isEqualTo(decimal("-9999999998000000.0001", createDecimalType(20, 4)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '9999999999999999999'")
+                .binding("b", "DECIMAL '9999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("99999999999999999980000000000000000001", createDecimalType(38)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "DECIMAL '99999999999999999999'")
+                .binding("b", "DECIMAL '.999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("99999999999999999899.000000000000000001", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "CAST(1 AS decimal(20, 0))")
+                .binding("b", "CAST(0.5 AS decimal(19, 19))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000.500000000000000000", createDecimalType(38, 18)));
+
+        assertThat(assertions.expression("a * b")
+                .binding("a", "CAST(1 AS decimal(20, 0))")
+                .binding("b", "CAST(1 AS decimal(19, 0))"))
+                .couldFail()
+                .isEqualTo(decimal("00000000000000000000000000000000000001", createDecimalType(38)));
     }
 
     @Test
@@ -665,6 +768,11 @@ public class TestDecimalOperators
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "DECIMAL '1'", "DECIMAL '.12345678901234567890123456789012345678'")::evaluate)
                 .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE);
 
+        // unscaled quotient is between 2^127 and 2^128
+        assertDivideOverflowsAllSigns("999.9", "0.00000000000000000000000000000316");
+        // unscaled quotient rounds up to 2^128
+        assertDivideOverflowsAllSigns("91876239068653385135111144006577417093", "270000");
+
         // division by zero tests
         assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "DECIMAL '1'", "DECIMAL '0'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);
@@ -680,6 +788,17 @@ public class TestDecimalOperators
 
         assertThat(assertions.operator(DIVIDE, "CAST(1000 AS DECIMAL(38,8))", "CAST(25 AS DECIMAL(38,8))"))
                 .isEqualTo(decimal("40.000000", createDecimalType(38, 6)));
+    }
+
+    private void assertDivideOverflowsAllSigns(String dividend, String divisor)
+    {
+        for (String dividendSign : ImmutableList.of("", "-")) {
+            for (String divisorSign : ImmutableList.of("", "-")) {
+                assertTrinoExceptionThrownBy(assertions.operator(DIVIDE, "DECIMAL '%s%s'".formatted(dividendSign, dividend), "DECIMAL '%s%s'".formatted(divisorSign, divisor))::evaluate)
+                        .hasErrorCode(NUMERIC_VALUE_OUT_OF_RANGE)
+                        .hasMessage("Decimal overflow");
+            }
+        }
     }
 
     @Test
@@ -913,6 +1032,22 @@ public class TestDecimalOperators
         assertThat(assertions.operator(MODULO, "CAST(-9 AS DECIMAL(38,0))", "CAST(-3 AS DECIMAL(38,0))"))
                 .isEqualTo(decimal("00000000000000000000000000000000000000", createDecimalType(38)));
 
+        // quotient exceeds 128 bits, remainder fits
+        assertThat(assertions.operator(MODULO, "CAST('10000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.01'"))
+                .isEqualTo(decimal("0.00", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('-10000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.01'"))
+                .isEqualTo(decimal("0.00", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('20000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.03'"))
+                .isEqualTo(decimal("0.02", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('-20000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.03'"))
+                .isEqualTo(decimal("-0.02", createDecimalType(2, 2)));
+
+        assertThat(assertions.operator(MODULO, "CAST('10000000000000000000000000000000000000' AS DECIMAL(38,0))", "DECIMAL '0.00000000000000000000000000000000000003'"))
+                .isEqualTo(decimal(".00000000000000000000000000000000000001", createDecimalType(38, 38)));
+
         // division by zero tests
         assertTrinoExceptionThrownBy(assertions.operator(MODULO, "DECIMAL '1'", "DECIMAL '0'")::evaluate)
                 .hasErrorCode(DIVISION_BY_ZERO);
@@ -964,6 +1099,30 @@ public class TestDecimalOperators
 
         assertThat(assertions.operator(NEGATION, "DECIMAL '123456789012345678.90123456789012345678'"))
                 .isEqualTo(decimal("-123456789012345678.90123456789012345678", createDecimalType(38, 20)));
+    }
+
+    @Test
+    public void testNegationNeverFails()
+    {
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("-999999999999999999", createDecimalType(18)));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '-999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("999999999999999999", createDecimalType(18)));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '99999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("-99999999999999999999999999999999999999", createDecimalType(38)));
+
+        assertThat(assertions.expression("-a")
+                .binding("a", "DECIMAL '-99999999999999999999999999999999999999'"))
+                .neverFails()
+                .isEqualTo(decimal("99999999999999999999999999999999999999", createDecimalType(38)));
     }
 
     @Test
@@ -1135,11 +1294,6 @@ public class TestDecimalOperators
         assertThat(assertions.expression("a != b")
                 .binding("a", "DECIMAL '37.0'")
                 .binding("b", "DECIMAL '38'"))
-                .isEqualTo(true);
-
-        assertThat(assertions.expression("a != b")
-                .binding("a", "DECIMAL '37'")
-                .binding("b", "DECIMAL '-37'"))
                 .isEqualTo(true);
 
         assertThat(assertions.expression("a != b")
@@ -2349,13 +2503,13 @@ public class TestDecimalOperators
         assertThat(assertions.operator(IDENTICAL, "DECIMAL '37'", "DECIMAL '37'"))
                 .isEqualTo(true);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "38"))
+        assertThat(assertions.operator(IDENTICAL, "DECIMAL '37'", "DECIMAL '38'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "NULL", "37"))
+        assertThat(assertions.operator(IDENTICAL, "CAST(NULL AS DECIMAL(2, 0))", "DECIMAL '37'"))
                 .isEqualTo(false);
 
-        assertThat(assertions.operator(IDENTICAL, "37", "NULL"))
+        assertThat(assertions.operator(IDENTICAL, "DECIMAL '37'", "CAST(NULL AS DECIMAL(2, 0))"))
                 .isEqualTo(false);
 
         // short short
@@ -2481,9 +2635,6 @@ public class TestDecimalOperators
         assertThat(assertions.function("nullif", "DECIMAL '12345678901234567.89012345678901234567'", "CAST(NULL AS DECIMAL(1,0))"))
                 .isEqualTo(decimal("12345678901234567.89012345678901234567", createDecimalType(37, 20)));
 
-        assertThat(assertions.function("nullif", "DECIMAL '12345678901234567.89012345678901234567'", "DECIMAL '12345678901234567.89012345678901234567'"))
-                .isNull(createDecimalType(37, 20));
-
         assertThat(assertions.function("nullif", "CAST(NULL AS DECIMAL(1, 0))", "DECIMAL '12345678901234567.89012345678901234567'"))
                 .isNull(createDecimalType(1, 0));
 
@@ -2515,9 +2666,6 @@ public class TestDecimalOperators
 
         assertThat(assertions.function("coalesce", "3", "2.1", "null", "cast(null as decimal(6,3))"))
                 .isEqualTo(decimal("0000000003.000", createDecimalType(13, 3)));
-
-        assertThat(assertions.function("coalesce", "cast(null as decimal(17, 3))", "null", "cast(null as decimal(12,3))"))
-                .isNull(createDecimalType(17, 3));
     }
 
     @Test

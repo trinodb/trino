@@ -16,6 +16,7 @@ package io.trino.spi.connector;
 import io.airlift.slice.Slice;
 import io.trino.spi.RefreshType;
 import io.trino.spi.TrinoException;
+import io.trino.spi.Unstable;
 import io.trino.spi.expression.ConnectorExpression;
 import io.trino.spi.expression.Constant;
 import io.trino.spi.expression.Variable;
@@ -814,6 +815,25 @@ public interface ConnectorMetadata
      * An exception thrown in this method will not affect the result of the query.
      */
     default void cleanupQuery(ConnectorSession session) {}
+
+    /**
+     * Returns the methods of this metadata that the engine may call concurrently, or empty if this
+     * metadata must only be accessed by one thread at a time.
+     * <p>
+     * The engine calls the returned methods from several threads at once while it looks up the
+     * tables of a query and their statistics, and waits for all of those calls to finish before it calls any other method
+     * of this metadata again. The one exception is the cleanup of a query that fails while the calls
+     * run, which may overlap them as it may overlap any other call of the query. The calls run on
+     * threads the engine provides, and may be interrupted when the query fails.
+     * <p>
+     * The engine may look up tables the query names but its analysis does not reach, for example
+     * the source tables of a {@code CREATE TABLE IF NOT EXISTS ... AS} whose table already exists.
+     */
+    @Unstable
+    default Optional<ConcurrentConnectorMetadata> getConcurrentMetadata()
+    {
+        return Optional.empty();
+    }
 
     /**
      * Begin insert query.

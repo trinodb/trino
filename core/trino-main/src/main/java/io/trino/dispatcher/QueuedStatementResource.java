@@ -60,9 +60,9 @@ import jakarta.ws.rs.Path;
 import jakarta.ws.rs.PathParam;
 import jakarta.ws.rs.Produces;
 import jakarta.ws.rs.container.AsyncResponse;
+import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.container.Suspended;
 import jakarta.ws.rs.core.Context;
-import jakarta.ws.rs.core.HttpHeaders;
 import jakarta.ws.rs.core.MultivaluedMap;
 import jakarta.ws.rs.core.Response;
 
@@ -172,33 +172,33 @@ public class QueuedStatementResource
     public Response postStatement(
             String statement,
             @Context HttpServletRequest servletRequest,
-            @Context HttpHeaders httpHeaders,
+            @Context ContainerRequestContext requestContext,
             @BeanParam ExternalUriInfo externalUriInfo)
     {
         if (isNullOrEmpty(statement)) {
             throw new BadRequestException("SQL statement is empty");
         }
 
-        Query query = registerQuery(statement, servletRequest, httpHeaders);
+        Optional<String> remoteAddress = Optional.ofNullable(servletRequest.getRemoteAddr());
+        Query query = registerQuery(statement, remoteAddress, requestContext);
         return createQueryResultsResponse(query.getQueryResults(query.getLastToken(), externalUriInfo), query.sessionContext.getQueryDataEncoding());
     }
 
-    private Query registerQuery(String statement, HttpServletRequest servletRequest, HttpHeaders httpHeaders)
+    private Query registerQuery(String statement, Optional<String> remoteAddress, ContainerRequestContext requestContext)
     {
-        Optional<String> remoteAddress = Optional.ofNullable(servletRequest.getRemoteAddr());
-        Optional<Identity> identity = authenticatedIdentity(servletRequest);
+        Optional<Identity> identity = authenticatedIdentity(requestContext);
         if (identity.flatMap(Identity::getPrincipal).map(InternalPrincipal.class::isInstance).orElse(false)) {
             throw new ForbiddenException("Internal communication can not be used to start a query");
         }
 
-        MultivaluedMap<String, String> headers = httpHeaders.getRequestHeaders();
+        MultivaluedMap<String, String> headers = requestContext.getHeaders();
 
         SessionContext sessionContext = sessionContextFactory.createSessionContext(headers, remoteAddress, identity);
         Query query = new Query(statement, sessionContext, dispatchManager, queryInfoUrlFactory, tracer);
         queryManager.registerQuery(query);
 
-        // let authentication filter know that identity lifecycle has been handed off
-        clearAuthenticatedIdentity(servletRequest);
+        // the query now owns the identity, so the response filter must not destroy it
+        clearAuthenticatedIdentity(requestContext);
 
         return query;
     }

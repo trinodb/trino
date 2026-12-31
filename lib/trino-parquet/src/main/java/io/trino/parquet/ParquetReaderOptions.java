@@ -30,6 +30,7 @@ public class ParquetReaderOptions
     public static final DataSize DEFAULT_FOOTER_READ_SIZE = DataSize.of(48, KILOBYTE);
     private static final DataSize DEFAULT_MAX_FOOTER_READ_SIZE = DataSize.of(15, MEGABYTE);
     private static final DataSize DEFAULT_MAX_PAGE_READ_SIZE = DataSize.of(500, MEGABYTE);
+    private static final DataSize DEFAULT_MAX_PREFETCH_SIZE = DataSize.of(32, MEGABYTE);
 
     private final boolean ignoreStatistics;
     private final DataSize maxReadBlockSize;
@@ -44,6 +45,8 @@ public class ParquetReaderOptions
     private final DataSize footerReadSize;
     private final DataSize maxFooterReadSize;
     private final DataSize maxPageReadSize;
+    private final boolean prefetchEnabled;
+    private final DataSize maxPrefetchSize;
 
     private ParquetReaderOptions()
     {
@@ -60,6 +63,8 @@ public class ParquetReaderOptions
         footerReadSize = DEFAULT_FOOTER_READ_SIZE;
         maxFooterReadSize = DEFAULT_MAX_FOOTER_READ_SIZE;
         maxPageReadSize = DEFAULT_MAX_PAGE_READ_SIZE;
+        prefetchEnabled = false;
+        maxPrefetchSize = DEFAULT_MAX_PREFETCH_SIZE;
     }
 
     private ParquetReaderOptions(
@@ -75,7 +80,9 @@ public class ParquetReaderOptions
             boolean vectorizedDecodingEnabled,
             DataSize footerReadSize,
             DataSize maxFooterReadSize,
-            DataSize maxPageReadSize)
+            DataSize maxPageReadSize,
+            boolean prefetchEnabled,
+            DataSize maxPrefetchSize)
     {
         this.ignoreStatistics = ignoreStatistics;
         this.maxReadBlockSize = requireNonNull(maxReadBlockSize, "maxReadBlockSize is null");
@@ -92,6 +99,8 @@ public class ParquetReaderOptions
         checkArgument(footerReadSize.toBytes() >= 8, "footerReadSize must be at least 8 bytes");
         this.maxFooterReadSize = requireNonNull(maxFooterReadSize, "maxFooterReadSize is null");
         this.maxPageReadSize = requireNonNull(maxPageReadSize, "maxPageReadSize is null");
+        this.prefetchEnabled = prefetchEnabled;
+        this.maxPrefetchSize = requireNonNull(maxPrefetchSize, "maxPrefetchSize is null");
     }
 
     public static Builder builder()
@@ -174,6 +183,19 @@ public class ParquetReaderOptions
         return maxPageReadSize;
     }
 
+    public boolean isPrefetchEnabled()
+    {
+        return prefetchEnabled;
+    }
+
+    /**
+     * Maximum size of the ranges of a file which are read ahead and not used yet
+     */
+    public DataSize getMaxPrefetchSize()
+    {
+        return maxPrefetchSize;
+    }
+
     public static class Builder
     {
         private boolean ignoreStatistics;
@@ -189,6 +211,8 @@ public class ParquetReaderOptions
         private DataSize footerReadSize;
         private DataSize maxFooterReadSize;
         private DataSize maxPageReadSize;
+        private boolean prefetchEnabled;
+        private DataSize maxPrefetchSize;
 
         private Builder(ParquetReaderOptions parquetReaderOptions)
         {
@@ -206,6 +230,8 @@ public class ParquetReaderOptions
             this.footerReadSize = parquetReaderOptions.footerReadSize;
             this.maxFooterReadSize = parquetReaderOptions.maxFooterReadSize;
             this.maxPageReadSize = parquetReaderOptions.maxPageReadSize;
+            this.prefetchEnabled = parquetReaderOptions.prefetchEnabled;
+            this.maxPrefetchSize = parquetReaderOptions.maxPrefetchSize;
         }
 
         public Builder withIgnoreStatistics(boolean ignoreStatistics)
@@ -286,6 +312,18 @@ public class ParquetReaderOptions
             return this;
         }
 
+        public Builder withPrefetchEnabled(boolean prefetchEnabled)
+        {
+            this.prefetchEnabled = prefetchEnabled;
+            return this;
+        }
+
+        public Builder withMaxPrefetchSize(DataSize maxPrefetchSize)
+        {
+            this.maxPrefetchSize = requireNonNull(maxPrefetchSize, "maxPrefetchSize is null");
+            return this;
+        }
+
         public ParquetReaderOptions build()
         {
             return new ParquetReaderOptions(
@@ -301,7 +339,9 @@ public class ParquetReaderOptions
                     vectorizedDecodingEnabled,
                     footerReadSize,
                     maxFooterReadSize,
-                    maxPageReadSize);
+                    maxPageReadSize,
+                    prefetchEnabled,
+                    maxPrefetchSize);
         }
     }
 }

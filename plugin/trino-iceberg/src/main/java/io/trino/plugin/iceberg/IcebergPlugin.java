@@ -15,7 +15,9 @@ package io.trino.plugin.iceberg;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
+import io.trino.plugin.iceberg.aggregation.IcebergDecimalHllSketchForStats;
 import io.trino.plugin.iceberg.aggregation.IcebergDecimalThetaSketchForStats;
+import io.trino.plugin.iceberg.aggregation.IcebergHllSketchForStats;
 import io.trino.plugin.iceberg.aggregation.IcebergThetaSketchForStats;
 import io.trino.spi.Plugin;
 import io.trino.spi.connector.ConnectorFactory;
@@ -34,6 +36,10 @@ public class IcebergPlugin
     @Override
     public Set<Class<?>> getFunctions()
     {
-        return ImmutableSet.of(IcebergThetaSketchForStats.class, IcebergDecimalThetaSketchForStats.class);
+        return ImmutableSet.of(
+                IcebergThetaSketchForStats.class,
+                IcebergDecimalThetaSketchForStats.class,
+                IcebergHllSketchForStats.class,
+                IcebergDecimalHllSketchForStats.class);
     }
 }

@@ -139,13 +139,8 @@ public class TestDeltaLakeFileOperations
                         .filter(span -> dataFile.equals(span.getAttributes().get(FILE_LOCATION)))
                         .map(SpanData::getName)
                         .toList();
-                if (useColumnIndex) {
-                    // Column and offset indexes share one additional range read.
-                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully", "Input.readFully");
-                }
-                else {
-                    assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
-                }
+                // Page indexes sit directly before the footer and are already covered by Input.readTail.
+                assertThat(reads).containsExactlyInAnyOrder("Input.readTail", "Input.readFully");
             }
         }
     }
@@ -322,6 +317,131 @@ public class TestDeltaLakeFileOperations
                         .build());
 
         assertUpdate("DROP TABLE test_read_unpartitioned");
+    }
+
+    @Test
+    public void testSelfJoinStatistics()
+    {
+        assertUpdate("CREATE TABLE test_self_join_statistics(name varchar, age integer, id varchar) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_self_join_statistics VALUES ('a', 1, 'id1'), ('b', 2, 'id2')", 2);
+        assertUpdate("INSERT INTO test_self_join_statistics VALUES ('c', 3, 'id3')", 1);
+
+        assertFileSystemAccesses(
+                "EXPLAIN SELECT t1.name, t1.age FROM test_self_join_statistics t1 JOIN test_self_join_statistics t2 ON t1.id = t2.id",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+
+        assertFileSystemAccesses(
+                "EXPLAIN SELECT t1.age FROM test_self_join_statistics t1 JOIN test_self_join_statistics t2 ON t1.id = t2.id WHERE t2.age > 0",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 3)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 3)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+        assertUpdate("DROP TABLE test_self_join_statistics");
+    }
+
+    @Test
+    public void testShowStatsReusesCachedStatistics()
+    {
+        assertUpdate("CREATE TABLE test_show_stats_cache(key varchar, data varchar) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p1', '1-abc'), ('p1', '1-def'), ('p2', '2-abc'), ('p2', '2-def')", 4);
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p1', '1-baz'), ('p2', '2-baz')", 2);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_cache')");
+        getQueryRunner().execute("SHOW STATS FOR test_show_stats_cache");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .build());
+
+        assertUpdate("INSERT INTO test_show_stats_cache(key, data) VALUES ('p3', '3-abc')", 1);
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_cache')");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR test_show_stats_cache",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000004.json", "InputFile.length"))
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"), 2)
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"), 2)
+                        .add(new FileOperation(TRINO_EXTENDED_STATS_JSON, "extended_stats.json", "InputFile.newStream"))
+                        .build());
+        assertUpdate("DROP TABLE test_show_stats_cache");
+    }
+
+    @Test
+    public void testShowStatsReusesMergedColumns()
+    {
+        assertUpdate("CREATE TABLE test_show_stats_merged(a integer, b integer) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_show_stats_merged VALUES (1, 1)", 1);
+        assertUpdate("INSERT INTO test_show_stats_merged VALUES (2, 2)", 1);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_merged')");
+        getQueryRunner().execute("SHOW STATS FOR (SELECT a FROM test_show_stats_merged)");
+        getQueryRunner().execute("SHOW STATS FOR (SELECT b FROM test_show_stats_merged)");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR (SELECT a, b FROM test_show_stats_merged)",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .build());
+        assertUpdate("DROP TABLE test_show_stats_merged");
+    }
+
+    @Test
+    public void testShowStatsCachedPerPredicate()
+    {
+        assertUpdate("CREATE TABLE test_show_stats_predicate(a integer, b integer) WITH (checkpoint_interval = 2)");
+        assertUpdate("INSERT INTO test_show_stats_predicate VALUES (1, 1)", 1);
+        assertUpdate("INSERT INTO test_show_stats_predicate VALUES (2, 2)", 1);
+        assertUpdate("CALL system.flush_metadata_cache(schema_name => CURRENT_SCHEMA, table_name => 'test_show_stats_predicate')");
+        getQueryRunner().execute("SHOW STATS FOR (SELECT b FROM test_show_stats_predicate WHERE a = 1)");
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR (SELECT b FROM test_show_stats_predicate WHERE a = 1)",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .build());
+        assertFileSystemAccessesWithoutFlush(
+                getSession(),
+                "SHOW STATS FOR (SELECT b FROM test_show_stats_predicate WHERE a = 2)",
+                ImmutableMultiset.<FileOperation>builder()
+                        .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.length"))
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000002.checkpoint.parquet", "InputFile.newInput"))
+                        .build());
+        assertUpdate("DROP TABLE test_show_stats_predicate");
     }
 
     @Test
@@ -745,65 +865,47 @@ public class TestDeltaLakeFileOperations
             TimeUnit.MILLISECONDS.sleep(5);
         }
 
-        ImmutableList.Builder<FileOperation> allVersionOperationsBuilder = ImmutableList.builder();
-        for (int i = 0; i <= 25; i++) {
-            allVersionOperationsBuilder
-                    .add(new FileOperation(TRANSACTION_LOG_JSON, "%020d.json".formatted(i), "InputFile.newStream"))
-                    .add(new FileOperation(TRANSACTION_LOG_JSON, "%020d.json".formatted(i), "InputFile.length"));
-        }
-        List<FileOperation> allInsertOperations = allVersionOperationsBuilder.build();
-
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timeAfterCreateTable + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 0, 2, 1))
+                        .addAll(transactionLogJsonOperations(0))
                         .add(new FileOperation(CHECKSUM, "00000000000000000000.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000000.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(1) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 0, 2, 3))
+                        .addAll(transactionLogJsonOperations(0, 1, 2))
                         .add(new FileOperation(CHECKSUM, "00000000000000000002.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 2)
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(2) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 0, 2, 4, 3))
+                        .addAll(transactionLogJsonOperations(0, 1, 2, 3))
                         .add(new FileOperation(CHECKSUM, "00000000000000000003.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000003.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 3)
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(8) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(0, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000009.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 5, 9, 11, 10))
+                        .addAll(transactionLogJsonOperations(0, 1, 2, 3, 4, 5, 6, 7, 8, 9))
                         .add(new FileOperation(CHECKSUM, "00000000000000000009.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000009.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 9)
                         .build());
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(13) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(11 * 2, 20 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000014.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 19, 17, 13, 15, 14))
+                        .addAll(transactionLogJsonOperations(11, 12, 13, 14))
                         .add(new FileOperation(CHECKSUM, "00000000000000000014.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000014.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000020.json", "InputFile.length"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000010.checkpoint.parquet", "InputFile.length"), 2)
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000010.checkpoint.parquet", "InputFile.newInput"), 2)
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 14)
@@ -811,12 +913,10 @@ public class TestDeltaLakeFileOperations
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(20) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(20 * 2, 22 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 21, 23, 22))
+                        .addAll(transactionLogJsonOperations(21))
                         .add(new FileOperation(CHECKSUM, "00000000000000000021.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000022.json", "InputFile.length"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.length"), 2)
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.newInput"), 2)
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 21)
@@ -824,18 +924,11 @@ public class TestDeltaLakeFileOperations
 
         assertFileSystemAccesses("SELECT * FROM " + tableName + " FOR TIMESTAMP AS OF TIMESTAMP '" + timesAfterInsert.get(23) + "'",
                 ImmutableMultiset.<FileOperation>builder()
-                        .addAll(allInsertOperations.subList(20 * 2, 25 * 2 + 1))
                         .addCopies(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"), 2)
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000021.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000022.json", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000022.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000023.json", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000023.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000024.json", "InputFile.newStream"))
+                        .addAll(transactionLogJsonOperations(20, 21, 23, 25, 24))
+                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000027.json", "InputFile.length"))
+                        .addAll(transactionLogJsonOperations(21, 22, 23, 24))
                         .add(new FileOperation(CHECKSUM, "00000000000000000024.crc", "InputFile.newStream"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000024.json", "InputFile.length"))
-                        .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000025.json", "InputFile.length"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.length"), 2)
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000020.checkpoint.parquet", "InputFile.newInput"), 2)
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 24)
@@ -1591,13 +1684,9 @@ public class TestDeltaLakeFileOperations
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.42f48375-5c72-4d2f-8dcc-7ce4d45e2d8c.json", "InputFile.newStream"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000005.json", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000001.0000000004.9f573e40-495e-4fb5-9a86-638dbdf0909e.parquet", "InputFile.newInput"))
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000001.0000000004.9f573e40-495e-4fb5-9a86-638dbdf0909e.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000002.0000000004.72848a80-e6d1-40fd-b702-344ecbb4c2fa.parquet", "InputFile.newInput"))
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000002.0000000004.72848a80-e6d1-40fd-b702-344ecbb4c2fa.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000003.0000000004.93080a9b-6c0d-4a19-ac28-e3654e3096f9.parquet", "InputFile.newInput"))
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000003.0000000004.93080a9b-6c0d-4a19-ac28-e3654e3096f9.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000004.0000000004.994ab05a-4806-4f96-8e7b-5dcf653a8e48.parquet", "InputFile.newInput"))
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000004.checkpoint.0000000004.0000000004.994ab05a-4806-4f96-8e7b-5dcf653a8e48.parquet", "InputFile.length"))
                         .addCopies(new FileOperation(DATA, "no partition", "InputFile.newInput"), 4)
                         .build());
     }
@@ -1624,7 +1713,6 @@ public class TestDeltaLakeFileOperations
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.73a4ddb8-2bfc-40d8-b09f-1b6a0abdfb04.json", "InputFile.length"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.73a4ddb8-2bfc-40d8-b09f-1b6a0abdfb04.json", "InputFile.newStream"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.0000000001.0000000001.90cf4e21-dbaa-41d6-8ae5-6709cfbfbfe0.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.0000000001.0000000001.90cf4e21-dbaa-41d6-8ae5-6709cfbfbfe0.parquet", "InputFile.newInput"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length")) // TransactionLogTail.getEntriesFromJson access non-existing file as end of tail
                         .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
@@ -1644,7 +1732,7 @@ public class TestDeltaLakeFileOperations
         assertFileSystemAccesses("CALL system.register_table(CURRENT_SCHEMA, '%s', '%s')".formatted(tableName, tableLocation.toUri()),
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
-                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.length"), 2)
+                        .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.newInput"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length")) // TransactionLogTail.getEntriesFromJson access non-existing file as end of tail
                         .build());
@@ -1653,9 +1741,8 @@ public class TestDeltaLakeFileOperations
                 ImmutableMultiset.<FileOperation>builder()
                         .add(new FileOperation(LAST_CHECKPOINT, "_last_checkpoint", "InputFile.newStream"))
                         .add(new FileOperation(CHECKSUM, "00000000000000000001.crc", "InputFile.newStream"))
-                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.length"), 4) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
+                        .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.length"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
                         .addCopies(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.156b3304-76b2-49c3-a9a1-626f07df27c9.parquet", "InputFile.newInput"), 2) // TODO (https://github.com/trinodb/trino/issues/18916) should be checked once per query
-                        .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.0000000001.0000000001.03288d7e-af16-44ed-829c-196064a71812.parquet", "InputFile.length"))
                         .add(new FileOperation(CHECKPOINT, "00000000000000000001.checkpoint.0000000001.0000000001.03288d7e-af16-44ed-829c-196064a71812.parquet", "InputFile.newInput"))
                         .add(new FileOperation(TRANSACTION_LOG_JSON, "00000000000000000002.json", "InputFile.length")) // TransactionLogTail.getEntriesFromJson access non-existing file as end of tail
                         .add(new FileOperation(DATA, "no partition", "InputFile.newInput"))
@@ -2028,6 +2115,17 @@ public class TestDeltaLakeFileOperations
         CDF_DATA,
         DELETION_VECTOR,
         CHECKSUM,
+    }
+
+    private static List<FileOperation> transactionLogJsonOperations(int... versions)
+    {
+        ImmutableList.Builder<FileOperation> operations = ImmutableList.builder();
+        for (int version : versions) {
+            String fileName = "%020d.json".formatted(version);
+            operations.add(new FileOperation(TRANSACTION_LOG_JSON, fileName, "InputFile.newStream"));
+            operations.add(new FileOperation(TRANSACTION_LOG_JSON, fileName, "InputFile.length"));
+        }
+        return operations.build();
     }
 
     private void registerTable(String name, String resourcePath)

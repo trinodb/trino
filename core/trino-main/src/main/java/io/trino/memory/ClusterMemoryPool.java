@@ -13,6 +13,8 @@
  */
 package io.trino.memory;
 
+import com.google.common.base.Suppliers;
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
@@ -26,9 +28,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.function.Supplier;
 
 import static com.google.common.base.MoreObjects.toStringHelper;
-import static java.util.Objects.requireNonNull;
 
 @ThreadSafe
 public class ClusterMemoryPool
@@ -53,10 +55,10 @@ public class ClusterMemoryPool
 
     // Does not include queries with zero memory usage
     @GuardedBy("this")
-    private final Map<QueryId, Long> queryMemoryReservations = new HashMap<>();
+    private Map<QueryId, Long> queryMemoryReservations = ImmutableMap.of();
 
     @GuardedBy("this")
-    private final Map<QueryId, List<MemoryAllocation>> queryMemoryAllocations = new HashMap<>();
+    private Supplier<Map<QueryId, List<MemoryAllocation>>> queryMemoryAllocations = ImmutableMap::of;
 
     public synchronized MemoryPoolInfo getInfo()
     {
@@ -64,9 +66,8 @@ public class ClusterMemoryPool
                 totalDistributedBytes,
                 reservedDistributedBytes,
                 reservedRevocableDistributedBytes,
-                ImmutableMap.copyOf(queryMemoryReservations),
-                // Lists being values in queryMemoryAllocations map are never changed once they are published through that map.
-                ImmutableMap.copyOf(queryMemoryAllocations),
+                queryMemoryReservations,
+                queryMemoryAllocations.get(),
                 // not providing per-task memory info for cluster-wide pool
                 ImmutableMap.of(),
                 ImmutableMap.of());
@@ -116,7 +117,7 @@ public class ClusterMemoryPool
 
     public synchronized Map<QueryId, Long> getQueryMemoryReservations()
     {
-        return ImmutableMap.copyOf(queryMemoryReservations);
+        return queryMemoryReservations;
     }
 
     public synchronized void update(List<MemoryInfo> memoryInfos, int assignedQueries)
@@ -127,9 +128,9 @@ public class ClusterMemoryPool
         reservedDistributedBytes = 0;
         reservedRevocableDistributedBytes = 0;
         this.assignedQueries = assignedQueries;
-        this.queryMemoryReservations.clear();
-        this.queryMemoryAllocations.clear();
 
+        Map<QueryId, MutableLong> reservations = new HashMap<>();
+        List<Map<QueryId, List<MemoryAllocation>>> workerAllocations = new ArrayList<>();
         for (MemoryInfo info : memoryInfos) {
             MemoryPoolInfo poolInfo = info.getPool();
             nodes++;
@@ -140,33 +141,61 @@ public class ClusterMemoryPool
             reservedDistributedBytes += poolInfo.getReservedBytes();
             reservedRevocableDistributedBytes += poolInfo.getReservedRevocableBytes();
             for (Entry<QueryId, Long> entry : poolInfo.getQueryMemoryReservations().entrySet()) {
-                queryMemoryReservations.merge(entry.getKey(), entry.getValue(), Long::sum);
+                reservations.computeIfAbsent(entry.getKey(), _ -> new MutableLong()).value += entry.getValue();
             }
-            for (Entry<QueryId, List<MemoryAllocation>> entry : poolInfo.getQueryMemoryAllocations().entrySet()) {
-                queryMemoryAllocations.merge(entry.getKey(), entry.getValue(), this::mergeQueryAllocations);
+            Map<QueryId, List<MemoryAllocation>> allocations = poolInfo.getQueryMemoryAllocations();
+            if (!allocations.isEmpty()) {
+                workerAllocations.add(allocations);
             }
+        }
+
+        if (reservations.isEmpty()) {
+            this.queryMemoryReservations = ImmutableMap.of();
+        }
+        else {
+            ImmutableMap.Builder<QueryId, Long> reservationsBuilder = ImmutableMap.builderWithExpectedSize(reservations.size());
+            for (Entry<QueryId, MutableLong> entry : reservations.entrySet()) {
+                reservationsBuilder.put(entry.getKey(), entry.getValue().value);
+            }
+            this.queryMemoryReservations = reservationsBuilder.buildOrThrow();
+        }
+
+        if (workerAllocations.isEmpty()) {
+            this.queryMemoryAllocations = ImmutableMap::of;
+        }
+        else {
+            int expectedQueries = this.queryMemoryReservations.size();
+            this.queryMemoryAllocations = Suppliers.memoize(() -> mergeQueryAllocations(workerAllocations, expectedQueries));
         }
     }
 
-    private List<MemoryAllocation> mergeQueryAllocations(List<MemoryAllocation> left, List<MemoryAllocation> right)
+    private static Map<QueryId, List<MemoryAllocation>> mergeQueryAllocations(
+            List<Map<QueryId, List<MemoryAllocation>>> workerAllocations,
+            int expectedQueries)
     {
-        requireNonNull(left, "left is null");
-        requireNonNull(right, "right is null");
-
-        Map<String, MemoryAllocation> mergedAllocations = new HashMap<>();
-
-        for (MemoryAllocation allocation : left) {
-            mergedAllocations.put(allocation.tag(), allocation);
+        Map<QueryId, Map<String, MutableLong>> aggregatedAllocations = HashMap.newHashMap(expectedQueries);
+        for (Map<QueryId, List<MemoryAllocation>> allocationsByQuery : workerAllocations) {
+            for (Entry<QueryId, List<MemoryAllocation>> entry : allocationsByQuery.entrySet()) {
+                List<MemoryAllocation> allocations = entry.getValue();
+                Map<String, MutableLong> tagAllocations = aggregatedAllocations.computeIfAbsent(
+                        entry.getKey(),
+                        _ -> HashMap.newHashMap(allocations.size()));
+                for (MemoryAllocation allocation : allocations) {
+                    tagAllocations.computeIfAbsent(allocation.tag(), _ -> new MutableLong()).value += allocation.allocation();
+                }
+            }
         }
 
-        for (MemoryAllocation allocation : right) {
-            mergedAllocations.merge(
-                    allocation.tag(),
-                    allocation,
-                    (a, b) -> new MemoryAllocation(a.tag(), a.allocation() + b.allocation()));
+        ImmutableMap.Builder<QueryId, List<MemoryAllocation>> allocationsBuilder = ImmutableMap.builderWithExpectedSize(aggregatedAllocations.size());
+        for (Entry<QueryId, Map<String, MutableLong>> entry : aggregatedAllocations.entrySet()) {
+            Map<String, MutableLong> tagAllocations = entry.getValue();
+            ImmutableList.Builder<MemoryAllocation> queryAllocations = ImmutableList.builderWithExpectedSize(tagAllocations.size());
+            for (Entry<String, MutableLong> tagEntry : tagAllocations.entrySet()) {
+                queryAllocations.add(new MemoryAllocation(tagEntry.getKey(), tagEntry.getValue().value));
+            }
+            allocationsBuilder.put(entry.getKey(), queryAllocations.build());
         }
-
-        return new ArrayList<>(mergedAllocations.values());
+        return allocationsBuilder.buildOrThrow();
     }
 
     @Override
@@ -181,7 +210,12 @@ public class ClusterMemoryPool
                 .add("blockedNodes", blockedNodes)
                 .add("assignedQueries", assignedQueries)
                 .add("queryMemoryReservations", queryMemoryReservations)
-                .add("queryMemoryAllocations", queryMemoryAllocations)
+                .add("queryMemoryAllocations", queryMemoryAllocations.get())
                 .toString();
+    }
+
+    private static final class MutableLong
+    {
+        public long value;
     }
 }

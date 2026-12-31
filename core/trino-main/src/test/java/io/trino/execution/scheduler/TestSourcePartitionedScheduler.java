@@ -611,6 +611,7 @@ public class TestSourcePartitionedScheduler
         Symbol symbol = symbolAllocator.newSymbol("DF_SYMBOL1", BIGINT);
         DynamicFilter dynamicFilter = dynamicFilterService.createDynamicFilter(
                 QUERY_ID,
+                new PlanNodeId("scan"),
                 ImmutableList.of(new DynamicFilters.Descriptor(DYNAMIC_FILTER_ID, symbol.toSymbolReference())),
                 ImmutableMap.of(symbol, new TestingColumnHandle("probeColumnA")));
 
@@ -815,6 +816,7 @@ public class TestSourcePartitionedScheduler
                 TaskLifecycleListener.NO_OP,
                 TestingInternalNodeManager.createDefault(),
                 queryExecutor,
+                OptionalInt.empty(),
                 new int[] {0},
                 OptionalInt.empty(),
                 0);

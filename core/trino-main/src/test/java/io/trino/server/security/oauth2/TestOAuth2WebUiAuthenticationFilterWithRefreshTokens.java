@@ -48,7 +48,7 @@ import static io.trino.client.OkHttpUtil.setupInsecureSsl;
 import static io.trino.server.security.jwt.JwtUtil.newJwtParserBuilder;
 import static io.trino.server.security.oauth2.TokenEndpointAuthMethod.CLIENT_SECRET_BASIC;
 import static io.trino.server.ui.OAuthIdTokenCookie.ID_TOKEN_COOKIE;
-import static jakarta.servlet.http.HttpServletResponse.SC_OK;
+import static jakarta.ws.rs.core.Response.Status.OK;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
@@ -198,7 +198,7 @@ public class TestOAuth2WebUiAuthenticationFilterWithRefreshTokens
                                 .get()
                                 .build())
                 .execute()) {
-            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.code()).isEqualTo(OK.getStatusCode());
             assertThat(response.request().url().toString()).isEqualTo(uiUri.resolve("logout/logout.html").toString());
         }
         assertThat(cookieStore.get(uiUri)).isEmpty();
@@ -229,7 +229,7 @@ public class TestOAuth2WebUiAuthenticationFilterWithRefreshTokens
                                 .get()
                                 .build())
                 .execute()) {
-            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.code()).isEqualTo(OK.getStatusCode());
             assertThat(response.request().url().toString()).isEqualTo(uiUri.toString());
         }
     }

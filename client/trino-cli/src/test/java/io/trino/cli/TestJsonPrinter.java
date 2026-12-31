@@ -14,6 +14,7 @@
 package io.trino.cli;
 
 import com.google.common.collect.ImmutableList;
+import io.trino.cli.TestCsvPrinter.FlushCountingWriter;
 import org.junit.jupiter.api.Test;
 
 import java.io.IOException;
@@ -63,6 +64,24 @@ public class TestJsonPrinter
         printer.finish();
 
         assertThat(writer.getBuffer().toString()).isEqualTo("");
+    }
+
+    @Test
+    public void testJsonPrintingFlushesOncePerBatch()
+            throws IOException
+    {
+        FlushCountingWriter writer = new FlushCountingWriter();
+        OutputPrinter printer = new JsonPrinter(ImmutableList.of("first", "last"), writer);
+
+        printer.printRows(rows(row("hello", "world"), row("a", null), row("bye", "done")), false);
+
+        String expected = "" +
+                "{\"first\":\"hello\",\"last\":\"world\"}\n" +
+                "{\"first\":\"a\",\"last\":null}\n" +
+                "{\"first\":\"bye\",\"last\":\"done\"}\n";
+
+        assertThat(writer.getBuffer().toString()).isEqualTo(expected);
+        assertThat(writer.flushCount()).isEqualTo(1);
     }
 
     @Test

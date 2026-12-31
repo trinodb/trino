@@ -13,6 +13,8 @@
  */
 package io.trino.plugin.base.util;
 
+import io.trino.spi.UncheckedCloseable;
+
 import static com.google.common.base.Throwables.throwIfUnchecked;
 
 public final class UncheckedCloser

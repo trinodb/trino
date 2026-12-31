@@ -15,6 +15,7 @@ package io.trino.blob.cache.alluxio;
 
 import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.filesystem.AbstractTestTrinoFileSystem;
 import io.trino.filesystem.Location;
 import io.trino.filesystem.TrinoFileSystem;
@@ -61,7 +62,7 @@ public class TestAlluxioCacheFileSystem
                 .disableTTL()
                 .setMaxCacheSizes(ImmutableList.of(DataSize.valueOf("100MB")));
         memoryFileSystem = new IncompleteStreamMemoryFileSystem();
-        cache = new AlluxioCache(noopTracer(), configuration);
+        cache = new AlluxioCache(noopTracer(), configuration, new LocalDiskSpaceManager());
         fileSystem = new CacheFileSystem(memoryFileSystem, testingBlobCache(cache, new AlluxioCacheStats()), new DefaultCacheKeyProvider());
     }
 

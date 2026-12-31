@@ -48,9 +48,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Random;
 import java.util.function.Supplier;
 
 import static io.airlift.slice.Slices.EMPTY_SLICE;
@@ -63,6 +66,7 @@ import static io.trino.parquet.ParquetTypeUtils.getParquetEncoding;
 import static io.trino.parquet.reader.TestingColumnReader.DataPageVersion.V1;
 import static io.trino.parquet.reader.TestingColumnReader.getDictionaryPage;
 import static io.trino.parquet.reader.TestingRowRanges.toRowRange;
+import static java.lang.Math.min;
 import static org.apache.parquet.bytes.BytesUtils.getWidthFromMaxInt;
 import static org.apache.parquet.format.CompressionCodec.UNCOMPRESSED;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -393,6 +397,92 @@ public abstract class AbstractColumnReaderTest
         format.assertBlock(values2, actual2, 0, 1, 2);
         format.assertBlock(values2, actual3, 2, 0, 1);
         format.assertBlock(values3, actual3, 0, 1, 3);
+    }
+
+    @ParameterizedTest
+    @MethodSource("io.trino.parquet.reader.TestingColumnReader#dictionaryReadersWithPageVersions")
+    public <T> void testReadNullableDictionaryWithRandomNulls(DataPageVersion version, ColumnReaderFormat<T> format)
+            throws IOException
+    {
+        testReadWithRandomNulls(version, format, false);
+    }
+
+    @ParameterizedTest
+    @MethodSource("io.trino.parquet.reader.TestingColumnReader#dictionaryReadersWithPageVersions")
+    public <T> void testReadNullableMixedDictionaryAndOrdinaryWithRandomNulls(DataPageVersion version, ColumnReaderFormat<T> format)
+            throws IOException
+    {
+        testReadWithRandomNulls(version, format, true);
+    }
+
+    private <T> void testReadWithRandomNulls(DataPageVersion version, ColumnReaderFormat<T> format, boolean addOrdinaryPage)
+            throws IOException
+    {
+        // Create reader
+        PrimitiveField field = createField(format, false);
+        ColumnReader reader = createColumnReader(field);
+
+        record NullPattern(int nullPercent, int runLength) {}
+
+        List<NullPattern> nullPatterns = List.of(
+                new NullPattern(3, 1),
+                new NullPattern(50, 20),
+                new NullPattern(50, 1),
+                new NullPattern(95, 1),
+                new NullPattern(100, 1),
+                new NullPattern(3, 1));
+        // Write pages with rare, clustered, frequent, and only nulls
+        Random random = new Random(7234);
+        DictionaryValuesWriter dictionaryWriter = format.getDictionaryWriter();
+        List<DataPage> pages = new ArrayList<>();
+        List<T[]> pageValues = new ArrayList<>();
+        int pageValueCount = 500;
+        for (NullPattern nullPattern : nullPatterns) {
+            Integer[] values = new Integer[pageValueCount];
+            boolean[] isNull = new boolean[pageValueCount];
+            for (int position = 0; position < pageValueCount; position++) {
+                if (position % nullPattern.runLength() == 0) {
+                    isNull[position] = random.nextInt(100) < nullPattern.nullPercent();
+                }
+                else {
+                    isNull[position] = isNull[position - 1];
+                }
+                if (!isNull[position]) {
+                    // Repeated values are run-length encoded
+                    values[position] = position % 100 < 30 ? 7 : random.nextInt(100);
+                }
+            }
+            pageValues.add(format.resetAndWrite(dictionaryWriter, values));
+            pages.add(createNullableDataPage(version, RLE_DICTIONARY, dictionaryWriter, field, isNull));
+        }
+        if (addOrdinaryPage) {
+            Integer[] values = new Integer[pageValueCount];
+            Arrays.setAll(values, position -> position % 100);
+            ValuesWriter ordinaryWriter = format.getValuesWriter(version);
+            pageValues.add(format.resetAndWrite(ordinaryWriter, values));
+            pages.add(createNullableDataPage(version, ordinaryWriter, field, new boolean[pageValueCount]));
+        }
+        // Read and assert
+        reader.setPageReader(getPageReaderMock(pages, getDictionaryPage(dictionaryWriter)), Optional.empty());
+        // When there is a mix of dictionary and non-dictionary pages, we don't produce DictionaryBlock
+        boolean expectsDictionaryBlock = format.expectsDictionaryBlock() && !addOrdinaryPage;
+        int rowCount = pages.size() * pageValueCount;
+        int row = 0;
+        while (row < rowCount) {
+            int skipCount = random.nextInt(4) == 0 ? min(random.nextInt(100), rowCount - row) : 0;
+            reader.prepareNextRead(skipCount);
+            row += skipCount;
+            int readCount = min(1 + random.nextInt(300), rowCount - row);
+            Block block = readBlock(reader, readCount);
+            // A single value or only nulls are never returned as DictionaryBlock
+            if (readCount > 1 && !(block instanceof RunLengthEncodedBlock)) {
+                assertThat(block instanceof DictionaryBlock).isEqualTo(expectsDictionaryBlock);
+            }
+            for (int position = 0; position < readCount; position++) {
+                format.assertBlock(pageValues.get((row + position) / pageValueCount), block, (row + position) % pageValueCount, position, 1);
+            }
+            row += readCount;
+        }
     }
 
     @ParameterizedTest

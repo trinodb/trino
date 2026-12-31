@@ -623,7 +623,11 @@ public class OperatorStats
         if (info == null || info.isFinal()) {
             return this;
         }
-        OperatorInfo info = null;
+        return withInfo(null);
+    }
+
+    public OperatorStats withPipelineMetrics(Metrics pipelineMetrics)
+    {
         return new OperatorStats(
                 stageId,
                 pipelineId,
@@ -666,8 +670,11 @@ public class OperatorStats
                 info);
     }
 
-    public OperatorStats withPipelineMetrics(Metrics pipelineMetrics)
+    public OperatorStats withInfo(@Nullable OperatorInfo info)
     {
+        if (this.info == info) {
+            return this;
+        }
         return new OperatorStats(
                 stageId,
                 pipelineId,

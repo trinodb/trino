@@ -14,6 +14,7 @@
 package io.trino.parquet.reader;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slices;
 import io.trino.parquet.DataPage;
 import io.trino.parquet.DataPageV2;
@@ -45,15 +46,15 @@ import org.junit.jupiter.params.provider.MethodSource;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.PrimitiveIterator;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.function.Supplier;
+import java.util.function.BooleanSupplier;
 import java.util.stream.IntStream;
 import java.util.stream.LongStream;
 import java.util.stream.Stream;
@@ -67,7 +68,6 @@ import static io.trino.parquet.reader.TestingRowRanges.toRowRange;
 import static io.trino.parquet.reader.TestingRowRanges.toRowRanges;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static io.trino.testing.DataProviders.cartesianProduct;
-import static io.trino.testing.DataProviders.concat;
 import static io.trino.testing.DataProviders.toDataProvider;
 import static java.lang.Math.toIntExact;
 import static org.apache.parquet.bytes.BytesUtils.getWidthFromMaxInt;
@@ -78,19 +78,32 @@ import static org.assertj.core.api.Assertions.assertThat;
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public abstract class AbstractColumnReaderRowRangesTest
 {
-    private static final Random RANDOM = new Random(104729L);
+    private static final List<Optional<RowRanges>> NO_PAGE_SKIPPED_ROW_RANGES = ImmutableList.of(
+            Optional.empty(),
+            Optional.of(toRowRange(4096)),
+            Optional.of(toRowRange(956)),
+            Optional.of(toRowRanges(range(101, 900))),
+            Optional.of(toRowRanges(range(56, 89), range(120, 250), range(300, 455), range(600, 980), range(2345, 3140))));
+
+    private static final List<Optional<RowRanges>> PAGES_SKIPPED_ROW_RANGES = ImmutableList.of(
+            Optional.of(toRowRanges(range(56, 80), range(120, 200), range(350, 455), range(600, 940))));
+
+    private static final List<RowRange> PAGES_SKIPPED_PAGE_ROW_RANGES = ImmutableList.of(
+            range(50, 100),
+            range(120, 275),
+            range(290, 455),
+            range(590, 800),
+            range(801, 1000));
 
     @ParameterizedTest
     @MethodSource("testRowRangesProvider")
     public void testReadFilteredPage(
             ColumnReaderInput columnReaderInput,
-            BatchSkipper skipper,
-            Optional<RowRanges> parquetRowRanges,
+            List<Optional<RowRanges>> rowRangeFilters,
             List<RowRange> pageRowRanges,
             boolean rowsAcrossPages)
     {
         ColumnReaderProvider columnReaderProvider = columnReaderInput.columnReaderProvider();
-        ColumnReader reader = columnReaderProvider.createColumnReader();
         int maxDef = columnReaderProvider.getField().getDefinitionLevel();
         boolean required = columnReaderProvider.getField().isRequired();
         List<TestingPage> testingPages = getTestingPages(
@@ -98,56 +111,105 @@ public abstract class AbstractColumnReaderRowRangesTest
                 columnReaderInput.definitionLevelsProvider(),
                 pageRowRanges,
                 rowsAcrossPages);
-        reader.setPageReader(
-                getPageReader(testingPages, maxDef, required, columnReaderInput.dictionaryEncoding()),
-                parquetRowRanges.map(FilteredRowRanges::new));
-
-        int rowCount = parquetRowRanges.map(ranges -> toIntExact(ranges.rowCount()))
-                .orElseGet(() -> pagesRowCount(testingPages));
-        List<Long> valuesRead = new ArrayList<>(rowCount);
-        List<Long> expectedValues = new ArrayList<>(rowCount);
-        PrimitiveIterator.OfLong rowRangesIterator = parquetRowRanges.map(RowRanges::iterator)
-                .orElseGet(() -> LongStream.range(pageRowRanges.get(0).start(), rowCount).iterator());
+        List<PageReaderFactory> pageReaderFactories = createPageReaderFactories(
+                testingPages,
+                maxDef,
+                required,
+                columnReaderInput.dictionaryEncoding());
+        int totalPagesRowCount = pagesRowCount(testingPages);
+        long firstPageRowStart = pageRowRanges.getFirst().start();
         Int2ObjectMap<BooleanList> requiredPositions = getRequiredPositions(testingPages, maxDef, required);
 
-        int rowReadCount = 0;
-        int batchSize = 1;
-        Supplier<Boolean> skipFunction = skipper.getFunction();
-        while (rowReadCount < rowCount) {
-            reader.prepareNextRead(batchSize);
-            if (skipFunction.get()) {
-                // skip current batch to force a seek on next read
-                for (int i = 0; i < batchSize; i++) {
-                    rowRangesIterator.next();
+        for (int filterIndex = 0; filterIndex < rowRangeFilters.size(); filterIndex++) {
+            Optional<RowRanges> rowRangeFilter = rowRangeFilters.get(filterIndex);
+            Optional<FilteredRowRanges> filteredRowRanges = rowRangeFilter.map(FilteredRowRanges::new);
+            int rowCount = rowRangeFilter.map(ranges -> toIntExact(ranges.rowCount()))
+                    .orElse(totalPagesRowCount);
+            for (PageReaderFactory pageReaderFactory : pageReaderFactories) {
+                long seekSeed = 104729L * (filterIndex + 1) + 131071L * pageReaderFactory.dictionaryPagesBeforeFallback().orElse(0);
+                for (BatchSkipper skipper : BatchSkipper.values()) {
+                    verifyReadFilteredPage(
+                            columnReaderProvider,
+                            maxDef,
+                            required,
+                            pageReaderFactory,
+                            rowRangeFilter,
+                            filteredRowRanges,
+                            rowCount,
+                            firstPageRowStart,
+                            requiredPositions,
+                            skipper,
+                            seekSeed);
                 }
             }
-            else {
-                ColumnChunk chunk = reader.readPrimitive();
-                Block block = chunk.getBlock();
-                int blockIndex = 0;
-                IntList rowValueCounts = getPerRowValueCounts(chunk, maxDef, required);
-                assertThat(rowValueCounts.size()).isEqualTo(batchSize);
-                for (int i = 0; i < batchSize; i++) {
-                    long selectedRowNumber = rowRangesIterator.next();
+        }
+    }
 
-                    BooleanList expectedDefinitions = requiredPositions.get((int) selectedRowNumber);
-                    assertThat(rowValueCounts.getInt(i)).isEqualTo(expectedDefinitions.size());
-                    for (int j = 0; j < rowValueCounts.getInt(i); j++) {
-                        if (expectedDefinitions.getBoolean(j)) {
-                            assertThat(INTEGER.getInt(block, blockIndex++)).isEqualTo(selectedRowNumber);
-                        }
-                        else {
-                            assertThat(block.isNull(blockIndex++)).isTrue();
+    private static void verifyReadFilteredPage(
+            ColumnReaderProvider columnReaderProvider,
+            int maxDef,
+            boolean required,
+            PageReaderFactory pageReaderFactory,
+            Optional<RowRanges> rowRangeFilter,
+            Optional<FilteredRowRanges> filteredRowRanges,
+            int rowCount,
+            long firstPageRowStart,
+            Int2ObjectMap<BooleanList> requiredPositions,
+            BatchSkipper skipper,
+            long seekSeed)
+    {
+        try {
+            ColumnReader reader = columnReaderProvider.createColumnReader();
+            reader.setPageReader(pageReaderFactory.createPageReader(), filteredRowRanges);
+
+            PrimitiveIterator.OfLong rowRangesIterator = rowRangeFilter.map(RowRanges::iterator)
+                    .orElseGet(() -> LongStream.range(firstPageRowStart, rowCount).iterator());
+
+            int rowReadCount = 0;
+            int batchSize = 1;
+            BooleanSupplier skipFunction = skipper.getFunction(seekSeed);
+            while (rowReadCount < rowCount) {
+                reader.prepareNextRead(batchSize);
+                if (skipFunction.getAsBoolean()) {
+                    // skip current batch to force a seek on next read
+                    for (int i = 0; i < batchSize; i++) {
+                        rowRangesIterator.nextLong();
+                    }
+                }
+                else {
+                    ColumnChunk chunk = reader.readPrimitive();
+                    Block block = chunk.getBlock();
+                    int blockIndex = 0;
+                    IntList rowValueCounts = getPerRowValueCounts(chunk, maxDef, required);
+                    assertThat(rowValueCounts.size()).isEqualTo(batchSize);
+                    for (int i = 0; i < batchSize; i++) {
+                        long selectedRowNumber = rowRangesIterator.nextLong();
+
+                        BooleanList expectedDefinitions = requiredPositions.get((int) selectedRowNumber);
+                        assertThat(rowValueCounts.getInt(i)).isEqualTo(expectedDefinitions.size());
+                        for (int j = 0; j < rowValueCounts.getInt(i); j++) {
+                            if (expectedDefinitions.getBoolean(j)) {
+                                assertThat(INTEGER.getInt(block, blockIndex++)).isEqualTo(selectedRowNumber);
+                            }
+                            else {
+                                assertThat(block.isNull(blockIndex++)).isTrue();
+                            }
                         }
                     }
                 }
-            }
 
-            rowReadCount += batchSize;
-            batchSize = Math.min(Math.min(batchSize * 2, 512), rowCount - rowReadCount);
+                rowReadCount += batchSize;
+                batchSize = Math.min(Math.min(batchSize * 2, 512), rowCount - rowReadCount);
+            }
+            assertThat(rowRangesIterator.hasNext()).isFalse();
         }
-        assertThat(rowRangesIterator.hasNext()).isFalse();
-        assertThat(valuesRead).isEqualTo(expectedValues);
+        catch (Throwable e) {
+            String fallbackContext = "";
+            if (pageReaderFactory.dictionaryPagesBeforeFallback().isPresent()) {
+                fallbackContext = "dictionaryPagesBeforeFallback=%d, ".formatted(pageReaderFactory.dictionaryPagesBeforeFallback().orElseThrow());
+            }
+            throw new AssertionError("Error for %srowRangeFilter=%s, skipper=%s: %s".formatted(fallbackContext, rowRangeFilter, skipper, e.getMessage()), e);
+        }
     }
 
     protected abstract ColumnReaderProvider[] getColumnReaderProviders();
@@ -161,50 +223,39 @@ public abstract class AbstractColumnReaderRowRangesTest
 
     protected static ValueDecoder.ValueDecodersProvider<int[]> getIntDecodersProvider(PrimitiveField field)
     {
-        ValueDecoders valueDecoders = new ValueDecoders(field);
+        ValueDecoders valueDecoders = new ValueDecoders(field, false);
         return valueDecoders::getIntDecoder;
     }
 
     protected Object[][] testRowRangesProvider()
     {
-        Object[][] columnReaders = Stream.of(getColumnReaderProviders())
+        List<ColumnReaderInput> columnReaders = Stream.of(getColumnReaderProviders())
                 .flatMap(reader -> Arrays.stream(getColumnReaderInputs(reader)))
-                .collect(toDataProvider());
-        Object[][] batchSkippers = Stream.of(BatchSkipper.values())
-                .collect(toDataProvider());
-        Object[][] rowRanges = Stream.of(
-                        Optional.empty(),
-                        Optional.of(toRowRange(4096)),
-                        Optional.of(toRowRange(956)),
-                        Optional.of(toRowRanges(range(101, 900))),
-                        Optional.of(toRowRanges(range(56, 89), range(120, 250), range(300, 455), range(600, 980), range(2345, 3140))))
-                .collect(toDataProvider());
-        Object[][] pageRowRanges = Stream.of(
-                        ImmutableList.of(range(0, 4095)),
-                        ImmutableList.of(range(0, 127), range(128, 4095)),
-                        ImmutableList.of(range(0, 767), range(768, 4095)),
-                        ImmutableList.of(range(0, 255), range(256, 511), range(512, 767), range(768, 4095)),
-                        // Parquet pages with small size to simulate cases of FlatColumnReader#seek skipping over parquet pages
-                        IntStream.rangeClosed(0, 4095 / 150).boxed()
-                                .map(i -> {
-                                    long start = i * 150;
-                                    return range(start, Math.min(start + 149, 4095));
-                                })
-                                .collect(toImmutableList()))
-                .collect(toDataProvider());
-        Object[][] rowsAcrossPages = ImmutableList.of(true, false)
-                .stream()
-                .collect(toDataProvider());
-        Object[][] rangesWithNoPageSkipped = cartesianProduct(columnReaders, batchSkippers, rowRanges, pageRowRanges, rowsAcrossPages);
-        Object[][] rangesWithPagesSkipped = cartesianProduct(
-                columnReaders,
-                batchSkippers,
-                Stream.of(Optional.of(toRowRanges(range(56, 80), range(120, 200), range(350, 455), range(600, 940))))
-                        .collect(toDataProvider()),
-                Stream.of(ImmutableList.of(range(50, 100), range(120, 275), range(290, 455), range(590, 800), range(801, 1000)))
-                        .collect(toDataProvider()),
-                Stream.of(false).collect(toDataProvider()));
-        return concat(rangesWithNoPageSkipped, rangesWithPagesSkipped);
+                .collect(toImmutableList());
+        List<List<RowRange>> pageRowRangesList = ImmutableList.of(
+                ImmutableList.of(range(0, 4095)),
+                ImmutableList.of(range(0, 127), range(128, 4095)),
+                ImmutableList.of(range(0, 767), range(768, 4095)),
+                ImmutableList.of(range(0, 255), range(256, 511), range(512, 767), range(768, 4095)),
+                // Parquet pages with small size to simulate cases of FlatColumnReader#seek skipping over parquet pages
+                IntStream.rangeClosed(0, 4095 / 150).boxed()
+                        .map(i -> {
+                            long start = i * 150;
+                            return range(start, Math.min(start + 149, 4095));
+                        })
+                        .collect(toImmutableList()));
+
+        ImmutableList.Builder<Object[]> cases = ImmutableList.builder();
+        for (ColumnReaderInput columnReader : columnReaders) {
+            for (List<RowRange> pageRowRanges : pageRowRangesList) {
+                cases.add(new Object[] {columnReader, NO_PAGE_SKIPPED_ROW_RANGES, pageRowRanges, false});
+                if (pageRowRanges.size() > 1 && columnReader.repetitionLevelsProvider().supportsRowsAcrossPages()) {
+                    cases.add(new Object[] {columnReader, NO_PAGE_SKIPPED_ROW_RANGES, pageRowRanges, true});
+                }
+            }
+            cases.add(new Object[] {columnReader, PAGES_SKIPPED_ROW_RANGES, PAGES_SKIPPED_PAGE_ROW_RANGES, false});
+        }
+        return cases.build().toArray(Object[][]::new);
     }
 
     private static IntList getPerRowValueCounts(ColumnChunk chunk, int maxDef, boolean required)
@@ -239,21 +290,22 @@ public abstract class AbstractColumnReaderRowRangesTest
     {
         NO_SEEK {
             @Override
-            Supplier<Boolean> getFunction()
+            BooleanSupplier getFunction(long seed)
             {
                 return () -> false;
             }
         },
         RANDOM_SEEK {
             @Override
-            Supplier<Boolean> getFunction()
+            BooleanSupplier getFunction(long seed)
             {
-                return RANDOM::nextBoolean;
+                Random random = new Random(seed);
+                return random::nextBoolean;
             }
         },
         ALTERNATE_SEEK {
             @Override
-            Supplier<Boolean> getFunction()
+            BooleanSupplier getFunction(long seed)
             {
                 AtomicBoolean last = new AtomicBoolean();
                 return () -> {
@@ -263,7 +315,7 @@ public abstract class AbstractColumnReaderRowRangesTest
             }
         };
 
-        abstract Supplier<Boolean> getFunction();
+        abstract BooleanSupplier getFunction(long seed);
     }
 
     record ColumnReaderInput(
@@ -438,14 +490,14 @@ public abstract class AbstractColumnReaderRowRangesTest
 
     private enum RepetitionLevelsProvider
     {
-        ALL_SINGLE_VALUES {
+        ALL_SINGLE_VALUES(false) {
             @Override
             int[] getRepetitionLevels(int positionCount, boolean startWithUnfinishedRow)
             {
                 return new int[positionCount + 1];
             }
         },
-        ALL_DOUBLES {
+        ALL_DOUBLES(true) {
             @Override
             int[] getRepetitionLevels(int positionCount, boolean startWithUnfinishedRow)
             {
@@ -457,20 +509,32 @@ public abstract class AbstractColumnReaderRowRangesTest
                 return repetition;
             }
         },
-        RANDOM_2 {
+        RANDOM_2(true) {
             @Override
             int[] getRepetitionLevels(int positionCount, boolean startWithUnfinishedRow)
             {
                 return randomRepetitions(positionCount, 2, startWithUnfinishedRow);
             }
         },
-        RANDOM_5 {
+        RANDOM_5(true) {
             @Override
             int[] getRepetitionLevels(int positionCount, boolean startWithUnfinishedRow)
             {
                 return randomRepetitions(positionCount, 5, startWithUnfinishedRow);
             }
         };
+
+        private final boolean supportsRowsAcrossPages;
+
+        RepetitionLevelsProvider(boolean supportsRowsAcrossPages)
+        {
+            this.supportsRowsAcrossPages = supportsRowsAcrossPages;
+        }
+
+        boolean supportsRowsAcrossPages()
+        {
+            return supportsRowsAcrossPages;
+        }
 
         private static int[] randomRepetitions(int positionCount, int frequency, boolean startWithUnfinishedRow)
         {
@@ -543,38 +607,91 @@ public abstract class AbstractColumnReaderRowRangesTest
         return result;
     }
 
-    private static PageReader getPageReader(List<TestingPage> testingPages, int maxDef, boolean required, DictionaryEncoding dictionaryEncoding)
+    private record PageReaderFactory(OptionalInt dictionaryPagesBeforeFallback, List<Page> pages, boolean hasOnlyDictionaryEncodedPages)
     {
-        ValuesWriter encoder;
-        if (dictionaryEncoding == DictionaryEncoding.ALL) {
-            encoder = new PlainIntegerDictionaryValuesWriter(Integer.MAX_VALUE, RLE_DICTIONARY, Encoding.PLAIN, HeapByteBufferAllocator.getInstance());
+        public PageReader createPageReader()
+        {
+            return new PageReader(
+                    new ParquetDataSourceId("test"),
+                    UNCOMPRESSED,
+                    pages.iterator(),
+                    hasOnlyDictionaryEncodedPages,
+                    false,
+                    Optional.empty(),
+                    -1,
+                    -1);
         }
-        else if (dictionaryEncoding == DictionaryEncoding.MIXED) {
-            int numDictionaryPages = 1;
-            if (testingPages.size() > 1) {
-                // Choose a point for fallback from dictionary to plain encoding randomly
-                numDictionaryPages = RANDOM.nextInt(1, testingPages.size());
+    }
+
+    private static List<PageReaderFactory> createPageReaderFactories(
+            List<TestingPage> testingPages,
+            int maxDef,
+            boolean required,
+            DictionaryEncoding dictionaryEncoding)
+    {
+        return switch (dictionaryEncoding) {
+            case NONE -> ImmutableList.of(createPageReaderFactory(
+                    testingPages,
+                    new PlainValuesWriter(1000, 1000, HeapByteBufferAllocator.getInstance()),
+                    maxDef,
+                    required,
+                    false,
+                    false,
+                    OptionalInt.empty()));
+            case ALL -> ImmutableList.of(createPageReaderFactory(
+                    testingPages,
+                    new PlainIntegerDictionaryValuesWriter(Integer.MAX_VALUE, RLE_DICTIONARY, Encoding.PLAIN, HeapByteBufferAllocator.getInstance()),
+                    maxDef,
+                    required,
+                    true,
+                    true,
+                    OptionalInt.empty()));
+            case MIXED -> {
+                int pageCount = testingPages.size();
+                if (pageCount == 1) {
+                    yield ImmutableList.of(createPageReaderFactory(
+                            testingPages,
+                            FallbackValuesWriter.of(
+                                    new TestingPlainIntegerDictionaryValuesWriter(1, RLE_DICTIONARY, Encoding.PLAIN, HeapByteBufferAllocator.getInstance()),
+                                    new PlainValuesWriter(1000, 1000, HeapByteBufferAllocator.getInstance())),
+                            maxDef,
+                            required,
+                            true,
+                            true,
+                            OptionalInt.of(1)));
+                }
+                ImmutableList.Builder<PageReaderFactory> factories = ImmutableList.builder();
+                for (int numDictionaryPages : ImmutableSet.of(1, pageCount / 2, pageCount - 1)) {
+                    factories.add(createPageReaderFactory(
+                            testingPages,
+                            FallbackValuesWriter.of(
+                                    new TestingPlainIntegerDictionaryValuesWriter(numDictionaryPages, RLE_DICTIONARY, Encoding.PLAIN, HeapByteBufferAllocator.getInstance()),
+                                    new PlainValuesWriter(1000, 1000, HeapByteBufferAllocator.getInstance())),
+                            maxDef,
+                            required,
+                            true,
+                            false,
+                            OptionalInt.of(numDictionaryPages)));
+                }
+                yield factories.build();
             }
-            encoder = FallbackValuesWriter.of(
-                    new TestingPlainIntegerDictionaryValuesWriter(numDictionaryPages, RLE_DICTIONARY, Encoding.PLAIN, HeapByteBufferAllocator.getInstance()),
-                    new PlainValuesWriter(1000, 1000, HeapByteBufferAllocator.getInstance()));
-        }
-        else {
-            encoder = new PlainValuesWriter(1000, 1000, HeapByteBufferAllocator.getInstance());
-        }
+        };
+    }
+
+    private static PageReaderFactory createPageReaderFactory(
+            List<TestingPage> testingPages,
+            ValuesWriter encoder,
+            int maxDef,
+            boolean required,
+            boolean hasDictionaryPage,
+            boolean hasOnlyDictionaryEncodedPages,
+            OptionalInt dictionaryPagesBeforeFallback)
+    {
         List<Page> inputPages = createDataPages(testingPages, encoder, maxDef, required);
-        if (dictionaryEncoding != DictionaryEncoding.NONE) {
+        if (hasDictionaryPage) {
             inputPages = ImmutableList.<Page>builder().add(toTrinoDictionaryPage(encoder.toDictPageAndClose())).addAll(inputPages).build();
         }
-        return new PageReader(
-                new ParquetDataSourceId("test"),
-                UNCOMPRESSED,
-                inputPages.iterator(),
-                dictionaryEncoding == DictionaryEncoding.ALL || (dictionaryEncoding == DictionaryEncoding.MIXED && testingPages.size() == 1),
-                false,
-                Optional.empty(),
-                -1,
-                -1);
+        return new PageReaderFactory(dictionaryPagesBeforeFallback, inputPages, hasOnlyDictionaryEncodedPages);
     }
 
     private static List<Page> createDataPages(List<TestingPage> testingPages, ValuesWriter encoder, int maxDef, boolean required)

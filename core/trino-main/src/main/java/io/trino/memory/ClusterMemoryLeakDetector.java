@@ -14,21 +14,20 @@
 package io.trino.memory;
 
 import com.google.common.collect.ImmutableSet;
-import com.google.common.collect.Maps;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.errorprone.annotations.concurrent.GuardedBy;
 import io.airlift.log.Logger;
-import io.trino.server.BasicQueryInfo;
+import io.trino.execution.QueryState;
 import io.trino.spi.QueryId;
 
 import java.time.Instant;
-import java.util.List;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Map.Entry;
+import java.util.Optional;
 import java.util.Set;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
 import static io.trino.execution.QueryState.RUNNING;
 import static java.time.Instant.now;
 import static java.util.Objects.requireNonNull;
@@ -43,27 +42,27 @@ public class ClusterMemoryLeakDetector
     private static final int DEFAULT_LEAK_CLAIM_DELTA_SEC = 60;
 
     @GuardedBy("this")
-    private Set<QueryId> leakedQueries;
+    private Set<QueryId> leakedQueries = ImmutableSet.of();
 
     /**
-     * @param queryInfoSupplier All queries that the coordinator knows about.
+     * @param queryLookup Lookup function for queries that the coordinator knows about.
      * @param queryMemoryReservations The memory reservations of queries in the cluster memory pool.
      */
-    void checkForMemoryLeaks(Supplier<List<BasicQueryInfo>> queryInfoSupplier, Map<QueryId, Long> queryMemoryReservations)
+    void checkForMemoryLeaks(Function<QueryId, Optional<QueryStatus>> queryLookup, Map<QueryId, Long> queryMemoryReservations)
     {
-        requireNonNull(queryInfoSupplier);
-        requireNonNull(queryMemoryReservations);
+        requireNonNull(queryLookup, "queryLookup is null");
+        requireNonNull(queryMemoryReservations, "queryMemoryReservations is null");
 
-        Map<QueryId, BasicQueryInfo> queryIdToInfo = Maps.uniqueIndex(queryInfoSupplier.get(), BasicQueryInfo::getQueryId);
-
-        Map<QueryId, Long> leakedQueryReservations = queryMemoryReservations.entrySet()
-                .stream()
-                .filter(entry -> entry.getValue() > 0)
-                .filter(entry -> isLeaked(queryIdToInfo, entry.getKey()))
-                .collect(toImmutableMap(Entry::getKey, Entry::getValue));
+        Instant leakThreshold = now().minusSeconds(DEFAULT_LEAK_CLAIM_DELTA_SEC);
+        Map<QueryId, Long> leakedQueryReservations = new HashMap<>();
+        for (Entry<QueryId, Long> entry : queryMemoryReservations.entrySet()) {
+            if (entry.getValue() > 0 && isLeaked(queryLookup.apply(entry.getKey()), leakThreshold)) {
+                leakedQueryReservations.put(entry.getKey(), entry.getValue());
+            }
+        }
 
         if (!leakedQueryReservations.isEmpty()) {
-            log.debug("Memory leak detected. The following queries are already finished, " +
+            log.debug("Memory leak detected. The following queries are already finished or untracked, " +
                     "but they have memory reservations on some worker node(s): %s", leakedQueryReservations);
         }
 
@@ -72,21 +71,18 @@ public class ClusterMemoryLeakDetector
         }
     }
 
-    private static boolean isLeaked(Map<QueryId, BasicQueryInfo> queryIdToInfo, QueryId queryId)
+    private static boolean isLeaked(Optional<QueryStatus> query, Instant leakThreshold)
     {
-        BasicQueryInfo queryInfo = queryIdToInfo.get(queryId);
-
-        if (queryInfo == null) {
+        if (query.isEmpty()) {
             return true;
         }
 
-        Instant queryEndTime = queryInfo.getQueryStats().getEndTime();
-
-        if (queryInfo.getState() == RUNNING || queryEndTime == null) {
+        QueryStatus queryStatus = query.get();
+        if (queryStatus.state() == RUNNING || queryStatus.endTime().isEmpty()) {
             return false;
         }
 
-        return queryEndTime.plusSeconds(DEFAULT_LEAK_CLAIM_DELTA_SEC).isBefore(now());
+        return queryStatus.endTime().get().isBefore(leakThreshold);
     }
 
     synchronized boolean wasQueryPossiblyLeaked(QueryId queryId)
@@ -97,5 +93,14 @@ public class ClusterMemoryLeakDetector
     synchronized int getNumberOfLeakedQueries()
     {
         return leakedQueries.size();
+    }
+
+    record QueryStatus(QueryState state, Optional<Instant> endTime)
+    {
+        QueryStatus
+        {
+            requireNonNull(state, "state is null");
+            requireNonNull(endTime, "endTime is null");
+        }
     }
 }

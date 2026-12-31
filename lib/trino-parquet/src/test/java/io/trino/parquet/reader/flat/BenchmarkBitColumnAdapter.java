@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit;
 import static io.trino.jmh.Benchmarks.benchmark;
 import static io.trino.parquet.reader.flat.BitColumnAdapter.BIT_ADAPTER;
 import static io.trino.spi.block.Bitmap.clear;
+import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.countTransitions;
 import static io.trino.spi.block.Bitmap.getBits;
 import static io.trino.spi.block.Bitmap.isSet;
@@ -110,7 +111,7 @@ public class BenchmarkBitColumnAdapter
                 continue;
             }
             if (Long.bitCount(validBits) == bitsInWord) {
-                BIT_ADAPTER.copyValues(source, sourceOffset, destination, destinationOffset, bitsInWord);
+                copyBits(source.getValues(), sourceOffset, destination.getValues(), destinationOffset, bitsInWord);
                 sourceOffset += bitsInWord;
                 destinationOffset += bitsInWord;
                 continue;
@@ -118,7 +119,7 @@ public class BenchmarkBitColumnAdapter
             if (countTransitions(validBits, bitsInWord) >= 12) {
                 int endOffsetInWord = destinationOffset + bitsInWord;
                 while (destinationOffset < endOffsetInWord) {
-                    BIT_ADAPTER.copyValue(source, sourceOffset, destination, destinationOffset);
+                    copyValue(source, sourceOffset, destination, destinationOffset);
                     sourceOffset += (int) (validBits & 1);
                     destinationOffset++;
                     validBits >>>= 1;
@@ -138,10 +139,10 @@ public class BenchmarkBitColumnAdapter
 
                 int validCount = Math.min(Long.numberOfTrailingZeros(~validBits), bitsInWord - offsetInWord);
                 if (validCount == 1) {
-                    BIT_ADAPTER.copyValue(source, sourceOffset, destination, destinationOffset);
+                    copyValue(source, sourceOffset, destination, destinationOffset);
                 }
                 else {
-                    BIT_ADAPTER.copyValues(source, sourceOffset, destination, destinationOffset, validCount);
+                    copyBits(source.getValues(), sourceOffset, destination.getValues(), destinationOffset, validCount);
                 }
                 sourceOffset += validCount;
                 destinationOffset += validCount;
@@ -150,6 +151,16 @@ public class BenchmarkBitColumnAdapter
             }
         }
         return destination;
+    }
+
+    private static void copyValue(BitBuffer source, int sourceIndex, BitBuffer destination, int destinationIndex)
+    {
+        if (isSet(source.getValues(), 0, sourceIndex)) {
+            set(destination.getValues(), 0, destinationIndex);
+        }
+        else {
+            clear(destination.getValues(), 0, destinationIndex);
+        }
     }
 
     public enum ValidityPattern

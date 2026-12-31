@@ -16,6 +16,7 @@ package io.trino.cache;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Tracer;
 import io.trino.spi.cache.CacheManagerContext;
+import io.trino.spi.disk.DiskSpaceManager;
 
 import static java.util.Objects.requireNonNull;
 
@@ -24,11 +25,13 @@ public class CacheManagerContextInstance
 {
     private final OpenTelemetry openTelemetry;
     private final Tracer tracer;
+    private final DiskSpaceManager diskSpaceManager;
 
-    public CacheManagerContextInstance(OpenTelemetry openTelemetry, Tracer tracer)
+    public CacheManagerContextInstance(OpenTelemetry openTelemetry, Tracer tracer, DiskSpaceManager diskSpaceManager)
     {
         this.openTelemetry = requireNonNull(openTelemetry, "openTelemetry is null");
         this.tracer = requireNonNull(tracer, "tracer is null");
+        this.diskSpaceManager = requireNonNull(diskSpaceManager, "diskSpaceManager is null");
     }
 
     @Override
@@ -41,5 +44,11 @@ public class CacheManagerContextInstance
     public Tracer getTracer()
     {
         return tracer;
+    }
+
+    @Override
+    public DiskSpaceManager getDiskSpaceManager()
+    {
+        return diskSpaceManager;
     }
 }

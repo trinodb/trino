@@ -13,7 +13,6 @@
  */
 package io.trino.operator.annotations;
 
-import io.airlift.bytecode.FastMethodHandleProxies;
 import io.trino.metadata.FunctionBinding;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.function.FunctionDependencies;
@@ -22,7 +21,7 @@ import io.trino.spi.function.ScalarFunctionImplementation;
 
 import java.lang.invoke.MethodHandle;
 
-import static io.trino.util.CompilerUtils.lookupFor;
+import static io.trino.util.SingleAccessMethodCompiler.compileSingleAccessMethod;
 import static java.lang.invoke.MethodHandles.dropArguments;
 import static java.util.Objects.requireNonNull;
 
@@ -63,7 +62,7 @@ public abstract class ScalarImplementationDependency
         if (type == MethodHandle.class) {
             return methodHandle;
         }
-        return FastMethodHandleProxies.asInterfaceInstance(lookupFor(type), type.getName(), type, methodHandle);
+        return compileSingleAccessMethod(type.getName(), type, methodHandle);
     }
 
     @Override

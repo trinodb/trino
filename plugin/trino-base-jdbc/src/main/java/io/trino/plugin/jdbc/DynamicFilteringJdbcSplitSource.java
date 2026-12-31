@@ -133,16 +133,16 @@ public class DynamicFilteringJdbcSplitSource
             return delegateSplitSource.get();
         }
 
-        JdbcTableHandle intersected = table.intersectedWithConstraint(dynamicFilterSnapshot.currentPredicate());
-        if (intersected.getConstraint().isNone()) {
+        if (!table.getConstraint().overlaps(dynamicFilterSnapshot.currentPredicate())) {
             delegateSplitSource = Optional.of(new FixedSplitSource(ImmutableList.of()));
             return delegateSplitSource.get();
         }
 
+        // The delegate reads the dynamic filter from the snapshot, so it can approximate the filter without widening the table constraint, which may already be enforced
         delegateSplitSource = Optional.of(delegateSplitManager.getSplits(
                 transaction,
                 session,
-                intersected,
+                table,
                 dynamicFilterColumns,
                 constraint));
         return delegateSplitSource.get();

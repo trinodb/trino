@@ -226,6 +226,79 @@ especially when a range of values is selected from the build side of the join.
 The limits for min-max filters collection are defined by the properties
 based on `range-row-limit-per-driver`.
 
+## Waiting for dynamic filters
+
+Before the coordinator enumerates the splits of a table scan, it can wait for
+the dynamic filters of the scan, so that the connector can use them to prune
+partitions and files. Each connector requests how long to wait, typically with
+a `dynamic_filtering_wait_timeout` catalog session property. A connector that
+requests no wait opts out.
+
+The `dynamic-filtering.wait-policy` configuration property, or the
+`dynamic_filtering_wait_policy` session property, selects how long a scan
+waits:
+
+- `FIXED`, the default, waits for the time the connector requests.
+- `ADAPTIVE` also uses the query plan between the scan and the join producing
+  the dynamic filter. It does not apply when `retry-policy` is `TASK`, where
+  scans wait as under `FIXED`.
+
+Under `ADAPTIVE`, a scan stops waiting as soon as its dynamic filters resolve,
+and otherwise waits up to the longer of the time the connector requests and the
+applicable one of the following limits:
+
+- `dynamic-filtering.max-wait`, or the `dynamic_filtering_max_wait` session
+  property, 60 seconds by default, from the first split request of the scan,
+  when only streaming operators, such as filters, projections, exchanges,
+  partial aggregations, and the probe side of other joins, lie between the scan
+  and the join. The join holds the scan back until the build side finishes
+  anyway, so the wait does not delay the query. The scan does not wait this long
+  when the table statistics predict that the dynamic filter saves little work,
+  because the scan sends too little data to the join or the dynamic filter
+  removes too few rows.
+- `dynamic-filtering.blocking-max-wait`, or the
+  `dynamic_filtering_blocking_max_wait` session property, 10 seconds by default,
+  from the start of query scheduling, when a blocking operator, such as a final
+  aggregation or the build side of another join, lies between the scan and the
+  join, and the table statistics predict that the dynamic filter removes most
+  rows of the probe side at low wait cost relative to the probe work saved.
+  When another dynamic filter, which table statistics do not account for, can
+  reduce the build side of the join, the scan waits up to the same limit until
+  that dynamic filter is collected, and keeps waiting only if the reduced build
+  side makes the dynamic filter of the scan beneficial. The scan that consumes
+  the other dynamic filter also waits up to
+  `dynamic-filtering.blocking-max-wait`, so that the build side is reduced
+  before the join runs.
+
+In all other cases a scan waits for the time the connector requests.
+
+## Bloom filters for partitioned joins
+
+For a partitioned join, Trino can also collect a Bloom filter of the build-side
+join keys of each partition, and use it to drop probe-side rows whose keys
+cannot match before they are sent over the network to the join. This applies
+to inner and right joins on equality conditions between keys of the same type,
+and to `IN` predicates on keys of the same type that filter the rows of a
+query. Inner joins do not use Bloom filters when [spilling to disk](/admin/spill)
+is enabled, even if they never spill. Bloom filters require dynamic filtering to be enabled, and
+are not used for queries with a retry policy other than `NONE`, such as queries
+that run with [](/admin/fault-tolerant-execution).
+
+Bloom filters are disabled by default. They can be enabled by setting either
+the `dynamic-filtering.bloom-filter.enabled` configuration property, or the
+session property `enable_bloom_dynamic_filtering` to `true`. The size of the
+filters of one join is limited by `dynamic-filtering.bloom-filter.max-size`,
+16 MB by default. The probe side waits up to
+`dynamic-filtering.bloom-filter.wait-timeout`, or the
+`bloom_dynamic_filtering_wait_timeout` session property, for the filter before
+it sends rows unfiltered, 1 second by default.
+
+The probe side starts filtering only once the coordinator has told it about the
+join, about one task update after the join's tasks start, so a probe side that
+finishes sooner sends all its rows unfiltered. The rows each partitioned output
+tested and dropped, and how long it waited for the filter, are shown in the
+operator metrics of [](/sql/explain-analyze) with the `VERBOSE` option.
+
 ## Dimension tables layout
 
 Dynamic filtering works best for dimension tables where

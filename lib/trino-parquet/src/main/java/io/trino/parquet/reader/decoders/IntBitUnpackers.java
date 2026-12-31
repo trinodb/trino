@@ -15,6 +15,8 @@ package io.trino.parquet.reader.decoders;
 
 import io.trino.parquet.reader.SimpleSliceInputStream;
 
+import java.util.Arrays;
+
 public final class IntBitUnpackers
 {
     private static final IntBitUnpacker[] UNPACKERS = {
@@ -70,7 +72,7 @@ public final class IntBitUnpackers
                 SimpleSliceInputStream input,
                 int length)
         {
-            // Do nothing
+            Arrays.fill(output, outputOffset, outputOffset + length, 0);
         }
     }
 

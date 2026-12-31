@@ -23,7 +23,7 @@ import static io.airlift.slice.SizeOf.sizeOf;
 import static java.lang.Math.toIntExact;
 
 public class ShortColumnAdapter
-        implements ColumnAdapter<short[]>
+        extends FixedWidthColumnAdapter<short[]>
 {
     public static final ShortColumnAdapter SHORT_ADAPTER = new ShortColumnAdapter();
 
@@ -46,22 +46,51 @@ public class ShortColumnAdapter
     }
 
     @Override
-    public void copyValue(short[] source, int sourceIndex, short[] destination, int destinationIndex)
+    protected void copyValue(short[] source, int sourceIndex, short[] destination, int destinationIndex)
     {
         destination[destinationIndex] = source[sourceIndex];
     }
 
     @Override
-    public void copyValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, int length)
+    protected void copyValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, int length)
     {
         System.arraycopy(source, sourceIndex, destination, destinationIndex, length);
     }
 
     @Override
-    public void decodeDictionaryIds(short[] values, int offset, int length, int[] ids, short[] dictionary)
+    protected void copyScatteredValues(short[] source, int sourceIndex, short[] destination, int destinationIndex, long validBits, int length)
+    {
+        checkValidityWord(validBits, length);
+        int validCount = Long.bitCount(validBits);
+        if (validCount * 2 <= length) {
+            for (int i = 0; i < validCount; i++) {
+                destination[destinationIndex + Long.numberOfTrailingZeros(validBits)] = source[sourceIndex + i];
+                validBits &= validBits - 1;
+            }
+            return;
+        }
+        for (int i = 0; i < length; i++) {
+            destination[destinationIndex + i] = source[sourceIndex];
+            sourceIndex += (int) (validBits & 1);
+            validBits >>>= 1;
+        }
+    }
+
+    @Override
+    public void decodeDictionaryIds(short[] values, int offset, int length, int[] ids, int idsOffset, short[] dictionary)
     {
         for (int i = 0; i < length; i++) {
-            values[offset + i] = dictionary[ids[i]];
+            values[offset + i] = dictionary[ids[idsOffset + i]];
+        }
+    }
+
+    @Override
+    protected void decodeScatteredDictionaryIds(short[] values, int offset, long validBits, int[] ids, int idsOffset, short[] dictionary)
+    {
+        int count = Long.bitCount(validBits);
+        for (int i = 0; i < count; i++) {
+            values[offset + Long.numberOfTrailingZeros(validBits)] = dictionary[ids[idsOffset + i]];
+            validBits &= validBits - 1;
         }
     }
 

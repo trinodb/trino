@@ -105,6 +105,150 @@ class TestSpoolingController
                 .verifySpooledSegmentTarget(512);
     }
 
+    @Test
+    public void testInliningStopsMutatingSharedCountersAfterLimitsExceeded()
+    {
+        // Positions limit
+        AtomicLong totalInlinedPositions = new AtomicLong();
+        AtomicLong totalInlinedSize = new AtomicLong();
+        PipelineSpoolingController positionsDriver1 = new PipelineSpoolingController(
+                totalInlinedPositions,
+                totalInlinedSize,
+                true,
+                100,
+                10_000,
+                new OperatorSpoolingController(900, 16_000));
+        PipelineSpoolingController positionsDriver2 = new PipelineSpoolingController(
+                totalInlinedPositions,
+                totalInlinedSize,
+                true,
+                100,
+                10_000,
+                new OperatorSpoolingController(900, 16_000));
+
+        assertThat(positionsDriver1.nextMode(60, 600)).isEqualTo(INLINE);
+        assertThat(positionsDriver2.nextMode(40, 400)).isEqualTo(INLINE);
+        // Zero-row page at exact limit is still allowed
+        assertThat(positionsDriver2.nextMode(0, 0)).isEqualTo(INLINE);
+        // Each driver fails the reservation once without charging rejected rows, then sets its local exhausted flag
+        assertThat(positionsDriver1.nextMode(50, 500)).isEqualTo(BUFFER);
+        assertThat(positionsDriver2.nextMode(50, 500)).isEqualTo(BUFFER);
+        long positionsAfterExhaustion = totalInlinedPositions.get();
+        long sizeAfterExhaustion = totalInlinedSize.get();
+        assertThat(positionsAfterExhaustion).isEqualTo(100);
+        assertThat(sizeAfterExhaustion).isEqualTo(1000);
+
+        for (int i = 0; i < 100; i++) {
+            assertThat(positionsDriver1.nextMode(50, 500)).isIn(BUFFER, SPOOL);
+            assertThat(positionsDriver2.nextMode(50, 500)).isIn(BUFFER, SPOOL);
+        }
+
+        // Shared atomic counters must not be touched again after exhaustion
+        assertThat(totalInlinedPositions.get()).isEqualTo(positionsAfterExhaustion);
+        assertThat(totalInlinedSize.get()).isEqualTo(sizeAfterExhaustion);
+
+        // Size limit
+        AtomicLong sizeLimitPositions = new AtomicLong();
+        AtomicLong sizeLimitBytes = new AtomicLong();
+        PipelineSpoolingController sizeDriver1 = new PipelineSpoolingController(
+                sizeLimitPositions,
+                sizeLimitBytes,
+                true,
+                10_000,
+                1000,
+                new OperatorSpoolingController(900, 16_000));
+        PipelineSpoolingController sizeDriver2 = new PipelineSpoolingController(
+                sizeLimitPositions,
+                sizeLimitBytes,
+                true,
+                10_000,
+                1000,
+                new OperatorSpoolingController(900, 16_000));
+
+        assertThat(sizeDriver1.nextMode(10, 600)).isEqualTo(INLINE);
+        assertThat(sizeDriver1.nextMode(10, 500)).isEqualTo(BUFFER);
+        assertThat(sizeDriver2.nextMode(10, 500)).isEqualTo(BUFFER);
+        long sizeLimitPositionsAfterExhaustion = sizeLimitPositions.get();
+        long sizeLimitBytesAfterExhaustion = sizeLimitBytes.get();
+        assertThat(sizeLimitPositionsAfterExhaustion).isEqualTo(10);
+        assertThat(sizeLimitBytesAfterExhaustion).isEqualTo(600);
+
+        for (int i = 0; i < 100; i++) {
+            assertThat(sizeDriver1.nextMode(10, 500)).isIn(BUFFER, SPOOL);
+            assertThat(sizeDriver2.nextMode(10, 500)).isIn(BUFFER, SPOOL);
+        }
+
+        assertThat(sizeLimitPositions.get()).isEqualTo(sizeLimitPositionsAfterExhaustion);
+        assertThat(sizeLimitBytes.get()).isEqualTo(sizeLimitBytesAfterExhaustion);
+    }
+
+    @Test
+    public void testRebufferResyncsBufferedAndSpooledMetrics()
+    {
+        OperatorSpoolingController operatorController = new OperatorSpoolingController(800, 1600);
+        SpoolingController controller = new PipelineSpoolingController(
+                new AtomicLong(),
+                new AtomicLong(),
+                false,
+                0,
+                0,
+                operatorController);
+        var assertion = new SpoolingControllerAssertions(controller);
+
+        assertion
+                .verifyNextMode(50, 700, BUFFER)
+                .verifyBuffered(50, 700)
+                .verifyNextMode(100, 1500, SPOOL)
+                .verifySpooled(1, 150, 2200)
+                .verifyEmptyBuffer()
+                .verifySpooledSegmentTarget(1600);
+
+        // Simulate a 600-byte trailing partition pushed back to the buffer
+        operatorController.subtractSpooled(40, 600);
+        controller.execute(BUFFER, 40, 600);
+
+        assertion
+                .verifyBuffered(40, 600)
+                .verifySpooled(1, 110, 1600)
+                // Next 1000-byte page reaches 600 + 1000 = 1600 target immediately
+                .verifyNextMode(80, 1000, SPOOL)
+                .verifyEmptyBuffer()
+                .verifySpooled(2, 230, 3200);
+    }
+
+    @Test
+    public void testTryInlineTailRespectsSharedBudgetAfterRejectedPage()
+    {
+        AtomicLong totalInlinedPositions = new AtomicLong();
+        AtomicLong totalInlinedSize = new AtomicLong();
+        PipelineSpoolingController driver1 = new PipelineSpoolingController(
+                totalInlinedPositions,
+                totalInlinedSize,
+                true,
+                100,
+                1_000,
+                new OperatorSpoolingController(900, 16_000));
+        PipelineSpoolingController driver2 = new PipelineSpoolingController(
+                totalInlinedPositions,
+                totalInlinedSize,
+                true,
+                100,
+                1_000,
+                new OperatorSpoolingController(900, 16_000));
+
+        // Oversized page is spooled without permanently exhausting the shared pipeline budget
+        assertThat(driver1.nextMode(150, 1_500)).isEqualTo(SPOOL);
+        assertThat(totalInlinedPositions.get()).isZero();
+        assertThat(totalInlinedSize.get()).isZero();
+
+        // A smaller trailing partition that fits alone can still be inlined, but a second one cannot exceed the shared budget
+        assertThat(driver1.tryInlineTail(60, 600)).isTrue();
+        assertThat(driver2.tryInlineTail(60, 600)).isFalse();
+        assertThat(driver2.tryInlineTail(40, 400)).isTrue();
+        assertThat(totalInlinedPositions.get()).isEqualTo(100);
+        assertThat(totalInlinedSize.get()).isEqualTo(1_000);
+    }
+
     private record SpoolingControllerAssertions(SpoolingController controller)
     {
         public SpoolingControllerAssertions verifyNextMode(int positionCount, int rawSizeInBytes, SpoolingController.Mode expected)

@@ -38,8 +38,10 @@ import io.trino.metastore.Column;
 import io.trino.metastore.HiveMetastore;
 import io.trino.metastore.HiveMetastoreFactory;
 import io.trino.metastore.TableInfo;
+import io.trino.metastore.TableInfo.ExtendedRelationType;
 import io.trino.orc.OrcReaderOptions;
 import io.trino.parquet.ParquetReaderOptions;
+import io.trino.parquet.writer.VariantShreddingMode;
 import io.trino.plugin.base.classloader.ClassLoaderSafeSystemTable;
 import io.trino.plugin.base.filter.UtcConstraintExtractor;
 import io.trino.plugin.base.metrics.ApiCallStats;
@@ -48,6 +50,8 @@ import io.trino.plugin.base.projection.ApplyProjectionUtil.ProjectedColumnRepres
 import io.trino.plugin.hive.HiveCompressionCodec;
 import io.trino.plugin.hive.HiveStorageFormat;
 import io.trino.plugin.iceberg.aggregation.DataSketchStateSerializer;
+import io.trino.plugin.iceberg.aggregation.HllSketchStateSerializer;
+import io.trino.plugin.iceberg.aggregation.IcebergHllSketchForStats;
 import io.trino.plugin.iceberg.aggregation.IcebergThetaSketchForStats;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.delete.DeletionVectorWriter;
@@ -81,12 +85,15 @@ import io.trino.spi.RefreshType;
 import io.trino.spi.TrinoException;
 import io.trino.spi.block.Block;
 import io.trino.spi.catalog.CatalogName;
+import io.trino.spi.connector.AggregateFunction;
+import io.trino.spi.connector.AggregationApplicationResult;
 import io.trino.spi.connector.Assignment;
 import io.trino.spi.connector.BeginTableExecuteResult;
 import io.trino.spi.connector.CatalogSchemaTableName;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
+import io.trino.spi.connector.ConcurrentConnectorMetadata;
 import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorAnalyzeMetadata;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
@@ -104,6 +111,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableLayout;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorTableProperties;
+import io.trino.spi.connector.ConnectorTableSchema;
 import io.trino.spi.connector.ConnectorTableVersion;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.ConnectorWritableTableHandle;
@@ -112,6 +120,7 @@ import io.trino.spi.connector.ConstraintApplicationResult;
 import io.trino.spi.connector.DiscretePredicates;
 import io.trino.spi.connector.LimitApplicationResult;
 import io.trino.spi.connector.MaterializedViewFreshness;
+import io.trino.spi.connector.MaterializedViewNotFoundException;
 import io.trino.spi.connector.ProjectionApplicationResult;
 import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RelationCommentMetadata;
@@ -143,7 +152,9 @@ import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.security.TrinoPrincipal;
 import io.trino.spi.statistics.ColumnStatisticMetadata;
+import io.trino.spi.statistics.ColumnStatistics;
 import io.trino.spi.statistics.ComputedStatistics;
+import io.trino.spi.statistics.Estimate;
 import io.trino.spi.statistics.TableStatistics;
 import io.trino.spi.statistics.TableStatisticsMetadata;
 import io.trino.spi.type.ArrayType;
@@ -157,7 +168,6 @@ import io.trino.spi.type.TimestampType;
 import io.trino.spi.type.TimestampWithTimeZoneType;
 import io.trino.spi.type.TypeManager;
 import io.trino.spi.type.VarcharType;
-import org.apache.datasketches.theta.CompactThetaSketch;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
@@ -190,7 +200,6 @@ import org.apache.iceberg.SortField;
 import org.apache.iceberg.SortOrder;
 import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
@@ -248,6 +257,8 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BiFunction;
+import java.util.function.BinaryOperator;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
@@ -268,7 +279,9 @@ import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Iterables.size;
 import static com.google.common.collect.Maps.transformValues;
 import static com.google.common.collect.Sets.difference;
+import static com.google.common.collect.Sets.union;
 import static io.airlift.units.Duration.ZERO;
+import static io.opentelemetry.context.Context.taskWrapping;
 import static io.trino.filesystem.Locations.isS3Tables;
 import static io.trino.plugin.base.filter.UtcConstraintExtractor.extractTupleDomain;
 import static io.trino.plugin.base.projection.ApplyProjectionUtil.extractSupportedProjectedColumns;
@@ -328,6 +341,7 @@ import static io.trino.plugin.iceberg.IcebergSessionProperties.getExpireSnapshot
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getHiveCatalogName;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getQueryPartitionFilterRequiredSchemas;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.getRemoveOrphanFilesMinRetention;
+import static io.trino.plugin.iceberg.IcebergSessionProperties.isAggregationPushdownEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isBucketExecutionEnabled;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isCollectExtendedStatisticsOnWrite;
 import static io.trino.plugin.iceberg.IcebergSessionProperties.isIncrementalRefreshEnabled;
@@ -352,6 +366,7 @@ import static io.trino.plugin.iceberg.IcebergTableProperties.MAX_PREVIOUS_VERSIO
 import static io.trino.plugin.iceberg.IcebergTableProperties.OBJECT_STORE_LAYOUT_ENABLED_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.ORC_BLOOM_FILTER_COLUMNS_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY;
+import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_VARIANT_SHREDDING_MODE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARQUET_WRITER_ROW_GROUP_SIZE;
 import static io.trino.plugin.iceberg.IcebergTableProperties.PARTITIONING_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.SORTED_BY_PROPERTY;
@@ -397,14 +412,17 @@ import static io.trino.plugin.iceberg.PartitionFields.parsePartitionFields;
 import static io.trino.plugin.iceberg.PartitionTransforms.getColumnTransform;
 import static io.trino.plugin.iceberg.SortFieldUtils.parseSortFields;
 import static io.trino.plugin.iceberg.StructLikeWrapperWithFieldIdToIndex.createStructLikeWrapper;
+import static io.trino.plugin.iceberg.TableStatisticsReader.columnsWithNdvSketch;
 import static io.trino.plugin.iceberg.TableStatisticsReader.getLatestStatisticsFile;
-import static io.trino.plugin.iceberg.TableStatisticsReader.readNdvs;
+import static io.trino.plugin.iceberg.TableStatisticsReader.resolveNdvSketchAlgorithm;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.INCREMENTAL_UPDATE;
 import static io.trino.plugin.iceberg.TableStatisticsWriter.StatsUpdateMode.REPLACE;
 import static io.trino.plugin.iceberg.TableType.DATA;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergType;
 import static io.trino.plugin.iceberg.TypeConverter.toIcebergTypeForNewColumn;
 import static io.trino.plugin.iceberg.TypeConverter.toTrinoType;
+import static io.trino.plugin.iceberg.VariantExpressions.extractVariantPredicates;
+import static io.trino.plugin.iceberg.VariantExpressions.pruneVariantColumns;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ADD_FILES;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ADD_FILES_FROM_TABLE;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.DROP_EXTENDED_STATS;
@@ -451,12 +469,14 @@ import static io.trino.spi.type.TimestampWithTimeZoneType.TIMESTAMP_TZ_NANOS;
 import static io.trino.spi.type.Timestamps.MICROSECONDS_PER_MILLISECOND;
 import static io.trino.spi.type.TinyintType.TINYINT;
 import static io.trino.spi.type.TypeUtils.containsTimestampWithTimeZone;
+import static io.trino.spi.type.TypeUtils.isStructural;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VariantType.VARIANT;
 import static java.lang.Boolean.parseBoolean;
 import static java.lang.Math.floorDiv;
 import static java.lang.Math.max;
 import static java.lang.String.format;
+import static java.util.Comparator.comparingInt;
 import static java.util.Locale.ENGLISH;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
@@ -486,6 +506,7 @@ import static org.apache.iceberg.TableProperties.OBJECT_STORE_ENABLED;
 import static org.apache.iceberg.TableProperties.ORC_BLOOM_FILTER_COLUMNS;
 import static org.apache.iceberg.TableProperties.PARQUET_BLOOM_FILTER_COLUMN_ENABLED_PREFIX;
 import static org.apache.iceberg.TableProperties.PARQUET_ROW_GROUP_SIZE_BYTES;
+import static org.apache.iceberg.TableProperties.PARQUET_SHRED_VARIANTS;
 import static org.apache.iceberg.TableProperties.WRITE_DATA_LOCATION;
 import static org.apache.iceberg.TableProperties.WRITE_LOCATION_PROVIDER_IMPL;
 import static org.apache.iceberg.TableProperties.WRITE_TARGET_FILE_SIZE_BYTES;
@@ -503,6 +524,7 @@ public class IcebergMetadata
 {
     private static final Logger log = Logger.get(IcebergMetadata.class);
     private static final int TIMESTAMP_NANOS_SUPPORTED_MIN_VERSION = 3;
+    private static final int ADD_FILES_MAX_SUPPORTED_TABLE_VERSION = 2;
     private static final int OPTIMIZE_MAX_SUPPORTED_TABLE_VERSION = 3;
     private static final int CLEANING_UP_PROCEDURES_MAX_SUPPORTED_TABLE_VERSION = 3;
     private static final String RETENTION_THRESHOLD = "retention_threshold";
@@ -522,14 +544,17 @@ public class IcebergMetadata
             .add(ORC_BLOOM_FILTER_COLUMNS_PROPERTY)
             .add(PARQUET_BLOOM_FILTER_COLUMNS_PROPERTY)
             .add(PARQUET_WRITER_ROW_GROUP_SIZE)
+            .add(PARQUET_VARIANT_SHREDDING_MODE)
             .add(PARTITIONING_PROPERTY)
             .add(SORTED_BY_PROPERTY)
             .add(TARGET_MAX_FILE_SIZE)
             .build();
     private static final String SYSTEM_SCHEMA = "system";
 
-    public static final String NUMBER_OF_DISTINCT_VALUES_NAME = "NUMBER_OF_DISTINCT_VALUES";
-    private static final FunctionName NUMBER_OF_DISTINCT_VALUES_FUNCTION = new FunctionName(IcebergThetaSketchForStats.NAME);
+    private static final String THETA_NUMBER_OF_DISTINCT_VALUES_NAME = "NUMBER_OF_DISTINCT_VALUES";
+    private static final FunctionName THETA_NUMBER_OF_DISTINCT_VALUES_FUNCTION = new FunctionName(IcebergThetaSketchForStats.NAME);
+    private static final String HLL_NUMBER_OF_DISTINCT_VALUES_NAME = "NUMBER_OF_DISTINCT_VALUES_HLL";
+    private static final FunctionName HLL_NUMBER_OF_DISTINCT_VALUES_FUNCTION = new FunctionName(IcebergHllSketchForStats.NAME);
 
     public static final int GET_METADATA_BATCH_SIZE = 1000;
     private static final MapSplitter MAP_SPLITTER = Splitter.on(",").trimResults().omitEmptyStrings().withKeyValueSeparator("=");
@@ -564,9 +589,14 @@ public class IcebergMetadata
     private final int materializedViewRefreshMaxSnapshotsToExpire;
     private final Duration materializedViewRefreshSnapshotRetentionPeriod;
     private final Map<IcebergTableHandle, AtomicReference<TableStatistics>> tableStatisticsCache = new ConcurrentHashMap<>();
+    // Columns of every handle of a table whose statistics are about to be fetched concurrently, by statistics cache key
+    private final Map<IcebergTableHandle, Set<IcebergColumnHandle>> preparedStatisticsColumns = new ConcurrentHashMap<>();
+    // Aggregation pushdown is attempted by several optimizer passes, so keep each outcome, a refusal included
+    private final Map<IcebergMetadataAggregation.EvaluationKey, Optional<List<List<Optional<String>>>>> aggregationPushdownCache = new ConcurrentHashMap<>();
     private final IcebergTableCredentialsProvider tableCredentialsProvider;
     private final DeletionVectorWriter deletionVectorWriter;
     private final ConnectorExpressionEvaluator evaluator;
+    private final NdvSketchAlgorithm ndvSketchAlgorithm;
 
     // Staged creation of a new table. The catalog may stage it remotely, so it is kept from beginCreateTable until
     // finishCreateTable commits it.
@@ -596,7 +626,8 @@ public class IcebergMetadata
             ExecutorService icebergFileDeleteExecutor,
             int materializedViewRefreshMaxSnapshotsToExpire,
             Duration materializedViewRefreshSnapshotRetentionPeriod,
-            ConnectorExpressionEvaluator evaluator)
+            ConnectorExpressionEvaluator evaluator,
+            NdvSketchAlgorithm ndvSketchAlgorithm)
     {
         this.catalogName = requireNonNull(catalogName, "catalogName is null");
         this.typeManager = requireNonNull(typeManager, "typeManager is null");
@@ -619,11 +650,16 @@ public class IcebergMetadata
         this.materializedViewRefreshSnapshotRetentionPeriod = materializedViewRefreshSnapshotRetentionPeriod;
         this.tableCredentialsProvider = new IcebergTableCredentialsProvider(catalog);
         this.evaluator = requireNonNull(evaluator, "evaluator is null");
+        this.ndvSketchAlgorithm = requireNonNull(ndvSketchAlgorithm, "ndvSketchAlgorithm is null");
     }
 
     @Override
     public Optional<ConnectorTableCredentials> getTableCredentials(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle) {
+            // Answered from the manifests read during planning, so no data file is opened
+            return Optional.empty();
+        }
         return tableCredentialsProvider.getTableCredentials(session, getSchemaTableName(tableHandle));
     }
 
@@ -643,6 +679,9 @@ public class IcebergMetadata
     {
         if (tableHandle instanceof IcebergTableHandle handle) {
             return handle.getSchemaTableName();
+        }
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle handle) {
+            return handle.table().getSchemaTableName();
         }
         throw new IllegalArgumentException("Unsupported ConnectorTableHandle type: " + tableHandle.getClass().getName());
     }
@@ -712,6 +751,15 @@ public class IcebergMetadata
     public Optional<TrinoPrincipal> getSchemaOwner(ConnectorSession session, String schemaName)
     {
         return catalog.getNamespacePrincipal(session, schemaName);
+    }
+
+    @Override
+    public Optional<ConcurrentConnectorMetadata> getConcurrentMetadata()
+    {
+        if (!catalog.supportsConcurrentMetadata()) {
+            return Optional.empty();
+        }
+        return Optional.of(new IcebergConcurrentMetadata());
     }
 
     @Override
@@ -785,21 +833,6 @@ public class IcebergMetadata
         return tableHandleForCurrentSnapshot(session, tableName, table);
     }
 
-    // TODO: Remove when Iceberg v3 is fully supported
-    private static void validateTableForTrino(BaseTable table, OptionalLong tableSnapshotId)
-    {
-        Snapshot snapshot = tableSnapshotId.isPresent() ? table.snapshot(tableSnapshotId.orElseThrow()) : table.currentSnapshot();
-        if (snapshot == null) {
-            // empty table, nothing to validate
-            return;
-        }
-
-        TableMetadata metadata = table.operations().current();
-        if (metadata.formatVersion() < 3) {
-            return;
-        }
-    }
-
     private IcebergTableHandle tableHandleForCurrentSnapshot(ConnectorSession session, SchemaTableName tableName, BaseTable table)
     {
         return tableHandleForSnapshot(
@@ -819,7 +852,6 @@ public class IcebergMetadata
             Schema tableSchema,
             Optional<PartitionSpec> partitionSpec)
     {
-        validateTableForTrino(table, tableSnapshotId);
         Map<String, String> tableProperties = table.properties();
         return new IcebergTableHandle(
                 tableName.getSchemaName(),
@@ -833,6 +865,7 @@ public class IcebergMetadata
                 formatVersion(table),
                 TupleDomain.all(),
                 TupleDomain.all(),
+                ImmutableSet.of(),
                 OptionalLong.empty(),
                 ImmutableSet.of(),
                 Optional.ofNullable(tableProperties.get(TableProperties.DEFAULT_NAME_MAPPING)),
@@ -1027,6 +1060,15 @@ public class IcebergMetadata
     @Override
     public ConnectorTableProperties getTableProperties(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle aggregationHandle) {
+            TupleDomain<IcebergColumnHandle> enforcedPredicate = aggregationHandle.table().getEnforcedPredicate();
+            // A global aggregation over no rows still returns a row
+            if (enforcedPredicate.isNone()) {
+                return new ConnectorTableProperties();
+            }
+            // The predicate is on partition columns, so it also holds for the grouping columns the result returns
+            return new ConnectorTableProperties(enforcedPredicate.transformKeys(ColumnHandle.class::cast), Optional.empty(), Optional.empty(), ImmutableList.of());
+        }
         IcebergTableHandle table = (IcebergTableHandle) tableHandle;
 
         if (table.getSnapshotId().isEmpty()) {
@@ -1052,9 +1094,10 @@ public class IcebergMetadata
 
             // Empty when any data file in scope has delete files, since partitions may have no live rows
             Supplier<Optional<Map<StructLikeWrapperWithFieldIdToIndex, PartitionSpec>>> lazyUniquePartitions = Suppliers.memoize(() -> {
+                long snapshotId = table.getSnapshotId().orElseThrow();
                 TableScan tableScan = icebergTable.newScan()
-                        .useSnapshot(table.getSnapshotId().orElseThrow())
-                        .filter(toIcebergExpression(enforcedPredicate))
+                        .useSnapshot(snapshotId)
+                        .filter(toIcebergExpression(enforcedPredicate, schemaFor(icebergTable, snapshotId)))
                         .planWith(icebergPlanningExecutor);
 
                 Map<Integer, PartitionSpec> specsById = icebergTable.specs();
@@ -1124,6 +1167,9 @@ public class IcebergMetadata
     @Override
     public Optional<ConnectorTableHandle> applyPartitioning(ConnectorSession session, ConnectorTableHandle tableHandle, Optional<ConnectorPartitioningHandle> partitioningHandle, List<ColumnHandle> partitioningColumns)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         IcebergTableHandle icebergTableHandle = checkValidTableHandle(tableHandle);
         if (icebergTableHandle.getSpecId().isEmpty()) {
             return Optional.empty();
@@ -1179,7 +1225,7 @@ public class IcebergMetadata
         if (table instanceof CorruptedIcebergTableHandle corruptedTableHandle) {
             return corruptedTableHandle.schemaTableName();
         }
-        return ((IcebergTableHandle) table).getSchemaTableName();
+        return getSchemaTableName(table);
     }
 
     @Override
@@ -1235,7 +1281,7 @@ public class IcebergMetadata
     @Override
     public ColumnMetadata getColumnMetadata(ConnectorSession session, ConnectorTableHandle tableHandle, ColumnHandle columnHandle)
     {
-        IcebergTableHandle icebergTableHandle = (IcebergTableHandle) tableHandle;
+        IcebergTableHandle icebergTableHandle = scannedTable(tableHandle);
         IcebergColumnHandle column = (IcebergColumnHandle) columnHandle;
 
         // Look up write-default from the table schema
@@ -1262,7 +1308,8 @@ public class IcebergMetadata
     @Override
     public void validateScan(ConnectorSession session, ConnectorTableHandle handle)
     {
-        IcebergTableHandle table = (IcebergTableHandle) handle;
+        // An aggregation answered from metadata must satisfy the same partition filter requirement as the scan it replaced
+        IcebergTableHandle table = scannedTable(handle);
         if (isQueryPartitionFilterRequiredForTable(session, table) && table.getEnforcedPredicate().isAll() && !table.getForAnalyze().orElseThrow()) {
             Schema schema = SchemaParser.fromJson(table.getPartitionSpecSchemaJson().orElse(table.getTableSchemaJson()));
             Optional<PartitionSpec> partitionSpec = table.getSpecId().isPresent() ?
@@ -1314,24 +1361,18 @@ public class IcebergMetadata
     @Override
     public Iterator<TableColumnsMetadata> streamTableColumns(ConnectorSession session, SchemaTablePrefix prefix)
     {
-        requireNonNull(prefix, "prefix is null");
-        List<SchemaTableName> schemaTableNames;
-        if (prefix.getTable().isEmpty()) {
-            schemaTableNames = catalog.listTables(session, prefix.getSchema()).stream()
-                    .map(TableInfo::tableName)
-                    .collect(toImmutableList());
-        }
-        else {
-            schemaTableNames = ImmutableList.of(prefix.toSchemaTableName());
-        }
+        throw new UnsupportedOperationException("The deprecated streamTableColumns is not supported because streamRelationColumns is implemented instead");
+    }
 
+    private Stream<RelationColumnsMetadata> streamTableRelationColumns(ConnectorSession session, List<SchemaTableName> schemaTableNames)
+    {
         return Lists.partition(schemaTableNames, GET_METADATA_BATCH_SIZE).stream()
                 .map(tableBatch -> {
-                    ImmutableList.Builder<TableColumnsMetadata> tableMetadatas = ImmutableList.builderWithExpectedSize(tableBatch.size());
+                    ImmutableList.Builder<RelationColumnsMetadata> tableMetadatas = ImmutableList.builderWithExpectedSize(tableBatch.size());
                     Set<SchemaTableName> remainingTables = new HashSet<>(tableBatch.size());
                     for (SchemaTableName tableName : tableBatch) {
                         if (redirectTable(session, tableName).isPresent()) {
-                            tableMetadatas.add(TableColumnsMetadata.forRedirectedTable(tableName));
+                            tableMetadatas.add(RelationColumnsMetadata.forRedirectedTable(tableName));
                         }
                         else {
                             remainingTables.add(tableName);
@@ -1341,15 +1382,15 @@ public class IcebergMetadata
                     Map<SchemaTableName, List<ColumnMetadata>> loaded = catalog.tryGetColumnMetadata(session, ImmutableList.copyOf(remainingTables));
                     loaded.forEach((tableName, columns) -> {
                         remainingTables.remove(tableName);
-                        tableMetadatas.add(TableColumnsMetadata.forTable(tableName, columns));
+                        tableMetadatas.add(RelationColumnsMetadata.forTable(tableName, columns));
                     });
 
-                    List<Callable<Optional<TableColumnsMetadata>>> tasks = remainingTables.stream()
-                            .map(tableName -> (Callable<Optional<TableColumnsMetadata>>) () -> {
+                    List<Callable<Optional<RelationColumnsMetadata>>> tasks = remainingTables.stream()
+                            .map(tableName -> (Callable<Optional<RelationColumnsMetadata>>) () -> {
                                 try {
                                     Table icebergTable = catalog.loadTable(session, tableName);
                                     List<ColumnMetadata> columns = getColumnMetadatas(icebergTable.schema(), getPartitionColumn(icebergTable, typeManager), typeManager, formatVersion(icebergTable));
-                                    return Optional.of(TableColumnsMetadata.forTable(tableName, columns));
+                                    return Optional.of(RelationColumnsMetadata.forTable(tableName, columns));
                                 }
                                 catch (TableNotFoundException e) {
                                     // Table disappeared during listing operation
@@ -1361,14 +1402,14 @@ public class IcebergMetadata
                                 }
                                 catch (RuntimeException e) {
                                     // Table can be being removed and this may cause all sorts of exceptions. Log, because we're catching broadly.
-                                    log.warn(e, "Failed to access metadata of table %s during streaming table columns for %s", tableName, prefix);
+                                    log.warn(e, "Failed to access metadata of table %s during listing columns", tableName);
                                     return Optional.empty();
                                 }
                             })
                             .collect(toImmutableList());
 
                     try {
-                        List<TableColumnsMetadata> taskResults = processWithAdditionalThreads(tasks, metadataFetchingExecutor).stream()
+                        List<RelationColumnsMetadata> taskResults = processWithAdditionalThreads(tasks, metadataFetchingExecutor).stream()
                                 .flatMap(Optional::stream) // Flatten the Optionals into a stream
                                 .collect(toImmutableList());
 
@@ -1381,28 +1422,256 @@ public class IcebergMetadata
 
                     return tableMetadatas.build();
                 })
-                .flatMap(List::stream)
-                .iterator();
+                .flatMap(List::stream);
     }
 
     @Override
     public Iterator<RelationColumnsMetadata> streamRelationColumns(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
         return catalog.streamRelationColumns(session, schemaName, relationFilter, tableName -> redirectTable(session, tableName).isPresent())
-                .orElseGet(() -> {
-                    // Catalog does not support streamRelationColumns
-                    return ConnectorMetadata.super.streamRelationColumns(session, schemaName, relationFilter);
-                });
+                .orElseGet(() -> streamRelationColumnsFromCatalog(session, schemaName, relationFilter));
+    }
+
+    private Iterator<RelationColumnsMetadata> streamRelationColumnsFromCatalog(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<SchemaTableName, ExtendedRelationType> allowedRelations = listAllowedRelations(session, schemaName, relationFilter);
+
+        ImmutableList.Builder<SchemaTableName> tables = ImmutableList.builder();
+        ImmutableList.Builder<Entry<SchemaTableName, ExtendedRelationType>> nonTableRelations = ImmutableList.builder();
+        for (Entry<SchemaTableName, ExtendedRelationType> entry : allowedRelations.entrySet()) {
+            if (entry.getValue() == ExtendedRelationType.TABLE) {
+                tables.add(entry.getKey());
+            }
+            else {
+                nonTableRelations.add(entry);
+            }
+        }
+
+        Stream<RelationColumnsMetadata> tableColumns = streamTableRelationColumns(session, tables.build());
+        Stream<RelationColumnsMetadata> nonTableColumns = Lists.partition(nonTableRelations.build(), GET_METADATA_BATCH_SIZE).stream()
+                .flatMap(batch -> loadInParallel(batch, (name, relationType) -> loadNonTableRelationColumns(session, name, relationType)).stream());
+
+        return Stream.concat(tableColumns, nonTableColumns).iterator();
+    }
+
+    private Optional<RelationColumnsMetadata> loadNonTableRelationColumns(ConnectorSession session, SchemaTableName name, ExtendedRelationType relationType)
+    {
+        return switch (loadNonTableRelation(session, name, relationType)) {
+            case LoadedNonTableRelation.View(ConnectorViewDefinition definition) -> Optional.of(RelationColumnsMetadata.forView(name, definition.getColumns()));
+            case LoadedNonTableRelation.MaterializedView(ConnectorMaterializedViewDefinition definition) -> Optional.of(RelationColumnsMetadata.forMaterializedView(name, definition.getColumns()));
+            case LoadedNonTableRelation.Redirected _ -> Optional.of(RelationColumnsMetadata.forRedirectedTable(name));
+            case LoadedNonTableRelation.Unreadable _, LoadedNonTableRelation.Gone _ -> Optional.empty();
+        };
     }
 
     @Override
     public Iterator<RelationCommentMetadata> streamRelationComments(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
     {
         return catalog.streamRelationComments(session, schemaName, relationFilter, tableName -> redirectTable(session, tableName).isPresent())
-                .orElseGet(() -> {
-                    // Catalog does not support streamRelationComments
-                    return ConnectorMetadata.super.streamRelationComments(session, schemaName, relationFilter);
-                });
+                .orElseGet(() -> streamRelationCommentsFromCatalog(session, schemaName, relationFilter));
+    }
+
+    private Iterator<RelationCommentMetadata> streamRelationCommentsFromCatalog(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<SchemaTableName, ExtendedRelationType> allowedRelations = listAllowedRelations(session, schemaName, relationFilter);
+
+        return Lists.partition(ImmutableList.copyOf(allowedRelations.entrySet()), GET_METADATA_BATCH_SIZE).stream()
+                .flatMap(batch -> loadInParallel(batch, (name, relationType) -> loadRelationComment(session, name, relationType)).stream())
+                .iterator();
+    }
+
+    private <T> List<T> loadInParallel(List<Entry<SchemaTableName, ExtendedRelationType>> relations, BiFunction<SchemaTableName, ExtendedRelationType, Optional<T>> loader)
+    {
+        List<Callable<Optional<T>>> tasks = relations.stream()
+                .map(entry -> (Callable<Optional<T>>) () -> loader.apply(entry.getKey(), entry.getValue()))
+                .collect(toImmutableList());
+        try {
+            return processWithAdditionalThreads(tasks, metadataFetchingExecutor).stream()
+                    .flatMap(Optional::stream)
+                    .collect(toImmutableList());
+        }
+        catch (ExecutionException e) {
+            throwIfUnchecked(e.getCause());
+            throw new RuntimeException(e.getCause());
+        }
+    }
+
+    private Optional<RelationCommentMetadata> loadRelationComment(ConnectorSession session, SchemaTableName name, ExtendedRelationType relationType)
+    {
+        if (relationType == ExtendedRelationType.TABLE) {
+            return loadTableCommentForListing(session, name);
+        }
+        return switch (loadNonTableRelation(session, name, relationType)) {
+            case LoadedNonTableRelation.View(ConnectorViewDefinition definition) -> Optional.of(RelationCommentMetadata.forRelation(name, definition.getComment()));
+            case LoadedNonTableRelation.MaterializedView(ConnectorMaterializedViewDefinition definition) -> Optional.of(RelationCommentMetadata.forRelation(name, definition.getComment()));
+            case LoadedNonTableRelation.Redirected _ -> Optional.of(RelationCommentMetadata.forRedirectedTable(name));
+            case LoadedNonTableRelation.Unreadable _ -> Optional.of(RelationCommentMetadata.forRelation(name, Optional.empty()));
+            case LoadedNonTableRelation.Gone _ -> Optional.empty();
+        };
+    }
+
+    private Optional<RelationCommentMetadata> loadTableCommentForListing(ConnectorSession session, SchemaTableName tableName)
+    {
+        if (redirectTable(session, tableName).isPresent()) {
+            return Optional.of(RelationCommentMetadata.forRedirectedTable(tableName));
+        }
+        if (!isIcebergTableName(tableName.getTableName()) || !isDataTable(tableName.getTableName())) {
+            return Optional.empty();
+        }
+        try {
+            BaseTable icebergTable = catalog.loadTable(session, tableName);
+            return Optional.of(RelationCommentMetadata.forRelation(tableName, getTableComment(icebergTable)));
+        }
+        catch (TableNotFoundException e) {
+            // Table disappeared during listing operation
+            return Optional.empty();
+        }
+        catch (UnknownTableTypeException e) {
+            // Non-Iceberg table when table redirects are not enabled; still returned by listTables
+            return Optional.of(RelationCommentMetadata.forRelation(tableName, Optional.empty()));
+        }
+        catch (RuntimeException e) {
+            // Table may have corrupted metadata or fail to load; still returned by listTables
+            log.warn(e, "Failed to access metadata of table %s during listing comments", tableName);
+            return Optional.of(RelationCommentMetadata.forRelation(tableName, Optional.empty()));
+        }
+    }
+
+    private Map<SchemaTableName, ExtendedRelationType> listAllowedRelations(ConnectorSession session, Optional<String> schemaName, UnaryOperator<Set<SchemaTableName>> relationFilter)
+    {
+        Map<SchemaTableName, ExtendedRelationType> relations = deduplicateRelations(catalog.listTables(session, schemaName));
+        Set<SchemaTableName> allowedNames = relationFilter.apply(relations.keySet());
+        if (allowedNames.isEmpty()) {
+            return ImmutableMap.of();
+        }
+        ImmutableMap.Builder<SchemaTableName, ExtendedRelationType> allowedRelations = ImmutableMap.builderWithExpectedSize(allowedNames.size());
+        for (Entry<SchemaTableName, ExtendedRelationType> entry : relations.entrySet()) {
+            if (allowedNames.contains(entry.getKey())) {
+                allowedRelations.put(entry);
+            }
+        }
+        return allowedRelations.buildOrThrow();
+    }
+
+    private static Map<SchemaTableName, ExtendedRelationType> deduplicateRelations(List<TableInfo> tables)
+    {
+        // Catalogs like REST list tables and views separately, so a name can appear more than once.
+        // Precedence mirrors the ConnectorMetadata SPI default: materialized view > view > table.
+        BinaryOperator<ExtendedRelationType> higherPrecedence = BinaryOperator.maxBy(comparingInt(IcebergMetadata::relationTypePrecedence));
+        Map<SchemaTableName, ExtendedRelationType> relations = new LinkedHashMap<>(tables.size());
+        for (TableInfo tableInfo : tables) {
+            relations.merge(tableInfo.tableName(), tableInfo.extendedRelationType(), higherPrecedence);
+        }
+        return relations;
+    }
+
+    private static int relationTypePrecedence(ExtendedRelationType type)
+    {
+        return switch (type) {
+            case TABLE -> 0;
+            case OTHER_MATERIALIZED_VIEW -> 1;
+            case OTHER_VIEW -> 2;
+            case TRINO_VIEW -> 3;
+            case TRINO_MATERIALIZED_VIEW -> 4;
+        };
+    }
+
+    private LoadedNonTableRelation loadNonTableRelation(ConnectorSession session, SchemaTableName name, ExtendedRelationType relationType)
+    {
+        return switch (relationType) {
+            case TRINO_MATERIALIZED_VIEW -> loadMaterializedViewForListing(session, name);
+            case TRINO_VIEW -> loadViewForListing(session, name, false);
+            case OTHER_VIEW -> loadViewForListing(session, name, true);
+            case OTHER_MATERIALIZED_VIEW -> redirectOrUnreadable(session, name);
+            case TABLE -> throw new IllegalStateException("Unexpected relation type: " + relationType);
+        };
+    }
+
+    private LoadedNonTableRelation redirectOrUnreadable(ConnectorSession session, SchemaTableName name)
+    {
+        if (redirectTable(session, name).isPresent()) {
+            return new LoadedNonTableRelation.Redirected();
+        }
+        return new LoadedNonTableRelation.Unreadable();
+    }
+
+    private LoadedNonTableRelation loadViewForListing(ConnectorSession session, SchemaTableName name, boolean checkRedirectWhenEmpty)
+    {
+        try {
+            Optional<ConnectorViewDefinition> view = catalog.getView(session, name);
+            if (view.isPresent()) {
+                return new LoadedNonTableRelation.View(view.get());
+            }
+            if (checkRedirectWhenEmpty) {
+                return redirectOrUnreadable(session, name);
+            }
+            return new LoadedNonTableRelation.Gone();
+        }
+        catch (TableNotFoundException | ViewNotFoundException e) {
+            return new LoadedNonTableRelation.Gone();
+        }
+        catch (TrinoException e) {
+            if (e.getErrorCode().equals(ICEBERG_UNSUPPORTED_VIEW_DIALECT.toErrorCode())) {
+                log.debug(e, "Skip unsupported view dialect: %s", name);
+                return new LoadedNonTableRelation.Unreadable();
+            }
+            if (e.getErrorCode().equals(TABLE_NOT_FOUND.toErrorCode())) {
+                return new LoadedNonTableRelation.Gone();
+            }
+            log.warn(e, "Failed to access metadata of view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+        catch (RuntimeException e) {
+            log.warn(e, "Failed to access metadata of view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+    }
+
+    private LoadedNonTableRelation loadMaterializedViewForListing(ConnectorSession session, SchemaTableName name)
+    {
+        try {
+            return getMaterializedView(session, name)
+                    .<LoadedNonTableRelation>map(LoadedNonTableRelation.MaterializedView::new)
+                    .orElseGet(LoadedNonTableRelation.Gone::new);
+        }
+        catch (TableNotFoundException | MaterializedViewNotFoundException e) {
+            return new LoadedNonTableRelation.Gone();
+        }
+        catch (TrinoException e) {
+            if (e.getErrorCode().equals(TABLE_NOT_FOUND.toErrorCode())) {
+                return new LoadedNonTableRelation.Gone();
+            }
+            log.warn(e, "Failed to access metadata of materialized view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+        catch (RuntimeException e) {
+            // Materialized view can be being removed and this may cause all sorts of exceptions. Log, because we're catching broadly.
+            log.warn(e, "Failed to access metadata of materialized view %s during listing", name);
+            return new LoadedNonTableRelation.Unreadable();
+        }
+    }
+
+    private sealed interface LoadedNonTableRelation
+            permits LoadedNonTableRelation.Gone,
+                    LoadedNonTableRelation.MaterializedView,
+                    LoadedNonTableRelation.Redirected,
+                    LoadedNonTableRelation.Unreadable,
+                    LoadedNonTableRelation.View
+    {
+        record View(ConnectorViewDefinition definition)
+                implements LoadedNonTableRelation {}
+
+        record MaterializedView(ConnectorMaterializedViewDefinition definition)
+                implements LoadedNonTableRelation {}
+
+        record Redirected()
+                implements LoadedNonTableRelation {}
+
+        record Unreadable()
+                implements LoadedNonTableRelation {}
+
+        record Gone()
+                implements LoadedNonTableRelation {}
     }
 
     @Override
@@ -1507,6 +1776,9 @@ public class IcebergMetadata
         try {
             catalog.updateMaterializedViewComment(session, viewName, comment);
         }
+        catch (TrinoException e) {
+            throw e;
+        }
         catch (RuntimeException e) {
             throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set materialized view comment: " + requireNonNullElse(e.getMessage(), e), e);
         }
@@ -1517,6 +1789,9 @@ public class IcebergMetadata
     {
         try {
             catalog.updateMaterializedViewColumnComment(session, viewName, columnName, comment);
+        }
+        catch (TrinoException e) {
+            throw e;
         }
         catch (RuntimeException e) {
             throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set materialized view column comment: " + requireNonNullElse(e.getMessage(), e), e);
@@ -1660,7 +1935,7 @@ public class IcebergMetadata
                 return Optional.empty();
             }
             if (!staged) {
-                stageInsert(session, transaction, icebergTableHandle, fragments);
+                stageInsert(session, transaction, fragments);
             }
             stageStatistics(session, transaction, icebergTableHandle, computedStatistics);
             commitCreateTable(transaction);
@@ -1747,7 +2022,6 @@ public class IcebergMetadata
         BaseTable icebergTable = (BaseTable) catalog.loadTable(session, table.getSchemaTableName());
 
         validateNotModifyingOldSnapshot(table, icebergTable);
-        validateTableForTrino(icebergTable, getCurrentSnapshotId(icebergTable));
         validateNotEncryptedForWrite(icebergTable);
         validateNoUnknownTypeForWrite(icebergTable);
         setWriteTable(icebergTable);
@@ -1842,13 +2116,13 @@ public class IcebergMetadata
 
         IcebergWritableTableHandle table = (IcebergWritableTableHandle) insertHandle;
         Transaction transaction = newWriteTransaction();
-        stageInsert(session, transaction, table, fragments);
+        stageInsert(session, transaction, fragments);
         stageStatistics(session, transaction, table, computedStatistics);
         commitWriteTransaction(transaction, "insert");
         return outputMetadata(transaction.table());
     }
 
-    private void stageInsert(ConnectorSession session, Transaction transaction, IcebergWritableTableHandle table, Collection<Slice> fragments)
+    private void stageInsert(ConnectorSession session, Transaction transaction, Collection<Slice> fragments)
     {
         Table icebergTable = transaction.table();
 
@@ -1858,21 +2132,7 @@ public class IcebergMetadata
         // Commit tasks are deserialized and converted one at a time to bound coordinator memory for writes producing many files
         for (Slice fragment : fragments) {
             CommitTaskData task = commitTaskCodec.fromJson(fragment.getInput());
-            DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                    .withPath(task.path())
-                    .withFileSizeInBytes(task.fileSizeInBytes())
-                    .withFormat(table.fileFormat().toIceberg())
-                    .withMetrics(task.metrics().metrics())
-                    .withSortOrder(sortOrders.get(task.sortOrderId()));
-            task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-            if (partitionSpec.isPartitioned()) {
-                String partitionDataJson = task.partitionDataJson()
-                        .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-            }
-
-            appendFiles.appendFile(builder.build());
+            appendFiles.appendFile(buildDataFile(task, partitionSpec, sortOrders));
         }
 
         appendFiles.scanManifestsWith(icebergScanExecutor);
@@ -2098,7 +2358,7 @@ public class IcebergMetadata
 
         Table icebergTable = catalog.loadTable(session, tableHandle.getSchemaTableName());
 
-        verifyTableVersionForExecute(ADD_FILES, 2, icebergTable);
+        verifyTableVersionForExecute(ADD_FILES, ADD_FILES_MAX_SUPPORTED_TABLE_VERSION, icebergTable);
 
         return Optional.of(new IcebergTableExecuteHandle(
                 tableHandle.getSchemaTableName(),
@@ -2118,10 +2378,6 @@ public class IcebergMetadata
                     icebergTable.name(),
                     tableFormatVersion));
         }
-        if ((icebergTableProcedureId == ADD_FILES || icebergTableProcedureId == ADD_FILES_FROM_TABLE) && tableFormatVersion > 2) {
-            throw new TrinoException(NOT_SUPPORTED, "%s is not supported for Iceberg table format version > 2. Table %s format version is %s."
-                    .formatted(icebergTableProcedureId, icebergTable.name(), tableFormatVersion));
-        }
     }
 
     private Optional<ConnectorTableExecuteHandle> getTableHandleForAddFilesFromTable(ConnectorSession session, ConnectorAccessControl accessControl, IcebergTableHandle tableHandle, Map<String, Object> executeProperties)
@@ -2135,7 +2391,7 @@ public class IcebergMetadata
         RecursiveDirectory recursiveDirectory = (RecursiveDirectory) executeProperties.getOrDefault("recursive_directory", "fail");
 
         Table icebergTable = catalog.loadTable(session, tableHandle.getSchemaTableName());
-        verifyTableVersionForExecute(ADD_FILES_FROM_TABLE, OPTIMIZE_MAX_SUPPORTED_TABLE_VERSION, icebergTable);
+        verifyTableVersionForExecute(ADD_FILES_FROM_TABLE, ADD_FILES_MAX_SUPPORTED_TABLE_VERSION, icebergTable);
 
         HiveMetastore metastore = metastoreFactory.orElseThrow(() -> new TrinoException(NOT_SUPPORTED, "This catalog does not support add_files_from_table procedure"))
                 .createMetastore(Optional.of(session.getIdentity()));
@@ -2364,21 +2620,7 @@ public class IcebergMetadata
         PartitionSpec partitionSpec = icebergTable.spec();
         for (Slice fragment : fragments) {
             CommitTaskData task = commitTaskCodec.fromJson(fragment.getInput());
-            DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                    .withPath(task.path())
-                    .withFileSizeInBytes(task.fileSizeInBytes())
-                    .withFormat(optimizeHandle.fileFormat().toIceberg())
-                    .withMetrics(task.metrics().metrics())
-                    .withSortOrder(sortOrders.get(task.sortOrderId()));
-            task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-            if (partitionSpec.isPartitioned()) {
-                String partitionDataJson = task.partitionDataJson()
-                        .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-            }
-
-            newFiles.add(builder.build());
+            newFiles.add(buildDataFile(task, partitionSpec, sortOrders));
         }
 
         if (optimizeHandle.snapshotId().isEmpty() || (scannedDataFiles.isEmpty() && fullyAppliedDeleteFiles.isEmpty() && newFiles.isEmpty())) {
@@ -2723,7 +2965,7 @@ public class IcebergMetadata
     @Override
     public Optional<Object> getInfo(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
-        IcebergTableHandle icebergTableHandle = (IcebergTableHandle) tableHandle;
+        IcebergTableHandle icebergTableHandle = scannedTable(tableHandle);
         List<String> partitionFields = icebergTableHandle.getSpecId().isPresent() ?
                 PartitionSpecParser.fromJson(SchemaParser.fromJson(icebergTableHandle.getTableSchemaJson()), icebergTableHandle.getPartitionSpecJsons().get(icebergTableHandle.getSpecId().orElseThrow()))
                 .fields().stream()
@@ -2733,7 +2975,7 @@ public class IcebergMetadata
         Map<String, String> summary = ImmutableMap.of();
         if (icebergTableHandle.getSnapshotId().isPresent()) {
             Table table = catalog.loadTable(session, icebergTableHandle.getSchemaTableName());
-            summary = table.snapshot(icebergTableHandle.getSnapshotId().orElseThrow()).summary();
+            summary = requireNonNullElse(table.snapshot(icebergTableHandle.getSnapshotId().orElseThrow()).summary(), ImmutableMap.of());
         }
         Optional<String> totalRecords = Optional.ofNullable(summary.get(TOTAL_RECORDS_PROP));
         Optional<String> deletedRecords = Optional.ofNullable(summary.get(DELETED_RECORDS_PROP));
@@ -2904,6 +3146,16 @@ public class IcebergMetadata
             updateProperties.set(PARQUET_ROW_GROUP_SIZE_BYTES, Long.toString(rowGroupSize.toBytes()));
         }
 
+        if (properties.containsKey(PARQUET_VARIANT_SHREDDING_MODE)) {
+            if (properties.get(PARQUET_VARIANT_SHREDDING_MODE).isPresent()) {
+                VariantShreddingMode mode = getProperty(properties, PARQUET_VARIANT_SHREDDING_MODE);
+                updateProperties.set(PARQUET_SHRED_VARIANTS, Boolean.toString(mode == VariantShreddingMode.AUTO));
+            }
+            else {
+                updateProperties.remove(PARQUET_SHRED_VARIANTS);
+            }
+        }
+
         try {
             updateProperties.commit();
         }
@@ -3032,32 +3284,24 @@ public class IcebergMetadata
         // Start explicitly with highestFieldId + 2 to account for existing columns and the new one being
         // added - instead of relying on addColumn in iceberg library to assign Ids
         AtomicInteger nextFieldId = new AtomicInteger(icebergTable.schema().highestFieldId() + 2);
-        try {
-            UpdateSchema updateSchema = icebergTable.updateSchema();
-            org.apache.iceberg.types.Type icebergType = toIcebergTypeForNewColumn(column.getType(), nextFieldId);
+        Type icebergType = toIcebergTypeForNewColumn(column.getType(), nextFieldId);
 
-            // Handle default value if present
-            Literal<?> defaultLiteral = column.getDefaultValue()
-                    .map(defaultValue -> {
-                        Object parsed = parseDefaultValue(defaultValue, column.getType());
-                        return toIcebergLiteral(parsed, icebergType);
-                    })
-                    .orElse(null);
+        // Handle default value if present
+        Literal<?> defaultLiteral = column.getDefaultValue()
+                .map(defaultValue -> {
+                    Object parsed = parseDefaultValue(defaultValue, column.getType());
+                    return toIcebergLiteral(parsed, icebergType);
+                })
+                .orElse(null);
 
+        commitSchemaUpdate(icebergTable, updateSchema -> {
             updateSchema.addColumn(null, column.getName(), icebergType, column.getComment().orElse(null), defaultLiteral);
             switch (position) {
                 case ColumnPosition.First _ -> updateSchema.moveFirst(column.getName());
                 case ColumnPosition.After after -> updateSchema.moveAfter(column.getName(), after.columnName());
                 case ColumnPosition.Last _ -> {}
             }
-            updateSchema.commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to add column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to add column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        }, "add column");
     }
 
     @Override
@@ -3073,17 +3317,7 @@ public class IcebergMetadata
         Object parsed = parseDefaultValue(defaultValue, columnHandle.getType());
         Literal<?> defaultLiteral = toIcebergLiteral(parsed, field.type());
 
-        try {
-            icebergTable.updateSchema()
-                    .updateColumnDefault(field.name(), defaultLiteral)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to set default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.updateColumnDefault(field.name(), defaultLiteral), "set default value");
     }
 
     @Override
@@ -3096,17 +3330,7 @@ public class IcebergMetadata
         checkDefaultValueCompatibility(formatVersion(icebergTable), true);
 
         NestedField field = icebergTable.schema().findField(columnHandle.getId());
-        try {
-            icebergTable.updateSchema()
-                    .updateColumnDefault(field.name(), null)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to drop default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to drop default value: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.updateColumnDefault(field.name(), null), "drop default value");
     }
 
     @Override
@@ -3124,17 +3348,9 @@ public class IcebergMetadata
             throw new TrinoException(COLUMN_ALREADY_EXISTS, "Field '%s' already exists".formatted(fieldName));
         }
 
-        try {
-            icebergTable.updateSchema()
-                    .addColumn(caseSensitiveParentName, fieldName, toIcebergTypeForNewColumn(type, new AtomicInteger())) // Iceberg library assigns fresh id internally
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to add field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to add field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        // Iceberg library assigns fresh id internally
+        Type icebergType = toIcebergTypeForNewColumn(type, new AtomicInteger());
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.addColumn(caseSensitiveParentName, fieldName, icebergType), "add field");
     }
 
     @Override
@@ -3177,17 +3393,7 @@ public class IcebergMetadata
             // So restricting user to dropping that column. https://github.com/trinodb/trino/issues/15729
             throw new TrinoException(NOT_SUPPORTED, "Cannot drop column which is used by an old partition spec: " + name);
         }
-        try {
-            icebergTable.updateSchema()
-                    .deleteColumn(name)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to drop column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to drop column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.deleteColumn(name), "drop column");
     }
 
     @Override
@@ -3196,17 +3402,7 @@ public class IcebergMetadata
         IcebergColumnHandle columnHandle = (IcebergColumnHandle) source;
         Table icebergTable = catalog.loadTable(session, ((IcebergTableHandle) tableHandle).getSchemaTableName());
         checkColumnNameNotReserved(formatVersion(icebergTable), target);
-        try {
-            icebergTable.updateSchema()
-                    .renameColumn(columnHandle.getName(), target)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to rename column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to rename column: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.renameColumn(columnHandle.getName(), target), "rename column");
     }
 
     @Override
@@ -3217,17 +3413,7 @@ public class IcebergMetadata
         verify(field != null, "Field %s not found", String.join(".", fieldPath));
 
         String caseSensitiveFieldName = icebergTable.schema().findColumnName(field.fieldId());
-        try {
-            icebergTable.updateSchema()
-                    .renameColumn(caseSensitiveFieldName, target)
-                    .commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to rename field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to rename field: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.renameColumn(caseSensitiveFieldName, target), "rename field");
     }
 
     @Override
@@ -3241,17 +3427,7 @@ public class IcebergMetadata
         Type sourceType = icebergTable.schema().findType(column.getName());
         AtomicInteger nextFieldId = new AtomicInteger(1);
         Type newType = toIcebergTypeForNewColumn(type, nextFieldId);
-        try {
-            UpdateSchema schemaUpdate = icebergTable.updateSchema();
-            buildUpdateSchema(column.getName(), sourceType, newType, schemaUpdate);
-            schemaUpdate.commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to set column type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set column type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> buildUpdateSchema(column.getName(), sourceType, newType, updateSchema), "set column type");
     }
 
     private static void buildUpdateSchema(String name, Type sourceType, Type newType, UpdateSchema schemaUpdate)
@@ -3333,17 +3509,7 @@ public class IcebergMetadata
         String caseSensitiveFieldName = icebergTable.schema().findColumnName(field.fieldId());
 
         Type icebergType = toIcebergTypeForNewColumn(type, new AtomicInteger());
-        UpdateSchema schemaUpdate = icebergTable.updateSchema();
-        try {
-            buildUpdateSchema(caseSensitiveFieldName, field.type(), icebergType, schemaUpdate);
-            schemaUpdate.commit();
-        }
-        catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to set field type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
-        catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to set field type: " + requireNonNullElse(e.getMessage(), e), e);
-        }
+        commitSchemaUpdate(icebergTable, updateSchema -> buildUpdateSchema(caseSensitiveFieldName, field.type(), icebergType, updateSchema), "set field type");
     }
 
     @Override
@@ -3355,16 +3521,24 @@ public class IcebergMetadata
         Table icebergTable = catalog.loadTable(session, table.getSchemaTableName());
         verify(column.isBaseColumn(), "Cannot drop a not null constraint on nested fields");
 
+        commitSchemaUpdate(icebergTable, updateSchema -> updateSchema.makeColumnOptional(column.getName()), "drop a not null constraint");
+    }
+
+    private static void commitSchemaUpdate(Table icebergTable, Consumer<UpdateSchema> update, String operation)
+    {
         try {
-            icebergTable.updateSchema()
-                    .makeColumnOptional(column.getName())
-                    .commit();
+            UpdateSchema updateSchema = icebergTable.updateSchema();
+            update.accept(updateSchema);
+            updateSchema.commit();
+        }
+        catch (TrinoException e) {
+            throw e;
         }
         catch (UnsupportedOperationException e) {
-            throw new TrinoException(NOT_SUPPORTED, "Failed to drop a not null constraint: " + requireNonNullElse(e.getMessage(), e), e);
+            throw new TrinoException(NOT_SUPPORTED, "Failed to %s: %s".formatted(operation, requireNonNullElse(e.getMessage(), e)), e);
         }
         catch (RuntimeException e) {
-            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to drop a not null constraint: " + requireNonNullElse(e.getMessage(), e), e);
+            throw new TrinoException(ICEBERG_COMMIT_ERROR, "Failed to %s: %s".formatted(operation, requireNonNullElse(e.getMessage(), e)), e);
         }
     }
 
@@ -3376,41 +3550,47 @@ public class IcebergMetadata
         }
 
         if (tableReplace) {
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
+            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), ndvSketchAlgorithm, _ -> {});
         }
 
         ConnectorTableHandle tableHandle = getTableHandle(session, tableMetadata.getTable(), Optional.empty(), Optional.empty());
         if (tableHandle == null) {
             // Assume new table (CTAS), collect NDV stats on all columns
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
+            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), ndvSketchAlgorithm, _ -> {});
         }
         IcebergTableHandle table = checkValidTableHandle(tableHandle);
         if (table.getSnapshotId().isEmpty()) {
             // Table has no data (empty, or wiped out). Collect NDV stats on all columns
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
+            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), ndvSketchAlgorithm, _ -> {});
         }
 
         Table icebergTable = catalog.loadTable(session, table.getSchemaTableName());
         long snapshotId = table.getSnapshotId().orElseThrow();
         Snapshot snapshot = icebergTable.snapshot(snapshotId);
-        String totalRecords = snapshot.summary().get(TOTAL_RECORDS_PROP);
-        if (totalRecords != null && Long.parseLong(totalRecords) == 0) {
-            // Table has no data (empty, or wiped out). Collect NDV stats on all columns
-            return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), _ -> {});
-        }
-
+        Optional<StatisticsFile> latestStatisticsFile = getLatestStatisticsFile(icebergTable, snapshotId);
         Schema schema = SchemaParser.fromJson(table.getTableSchemaJson());
         List<IcebergColumnHandle> columns = getTopLevelColumns(schema, typeManager);
         Set<Integer> columnIds = columns.stream()
                 .map(IcebergColumnHandle::getId)
                 .collect(toImmutableSet());
-        Map<Integer, Long> ndvs = readNdvs(icebergTable, snapshotId, columnIds);
-        // Avoid collecting NDV stats on columns where we don't know the existing NDV count
+        // Statistics files of ancestor snapshots may still exist, so keep their algorithm even if the table has no data
+        NdvSketchAlgorithm algorithm = resolveNdvSketchAlgorithm(latestStatisticsFile, columnIds, ndvSketchAlgorithm);
+        Map<String, String> summary = snapshot.summary();
+        if (summary != null) {
+            String totalRecords = summary.get(TOTAL_RECORDS_PROP);
+            if (totalRecords != null && Long.parseLong(totalRecords) == 0) {
+                // Table has no data (empty, or wiped out). Collect NDV stats on all columns
+                return getStatisticsCollectionMetadata(tableMetadata, Optional.empty(), algorithm, _ -> {});
+            }
+        }
+
+        Set<Integer> columnIdsWithSketch = columnsWithNdvSketch(latestStatisticsFile, columnIds, algorithm);
+        // Avoid collecting NDV stats on columns without a sketch to merge with
         Set<String> columnsWithExtendedStatistics = columns.stream()
-                .filter(column -> ndvs.containsKey(column.getId()))
+                .filter(column -> columnIdsWithSketch.contains(column.getId()))
                 .map(IcebergColumnHandle::getName)
                 .collect(toImmutableSet());
-        return getStatisticsCollectionMetadata(tableMetadata, Optional.of(columnsWithExtendedStatistics), _ -> {});
+        return getStatisticsCollectionMetadata(tableMetadata, Optional.of(columnsWithExtendedStatistics), algorithm, _ -> {});
     }
 
     @Override
@@ -3426,6 +3606,11 @@ public class IcebergMetadata
         }
 
         ConnectorTableMetadata tableMetadata = getTableMetadata(session, handle);
+        Table icebergTable = catalog.loadTable(session, handle.getSchemaTableName());
+        Set<Integer> columnIds = icebergTable.schema().columns().stream()
+                .map(Types.NestedField::fieldId)
+                .collect(toImmutableSet());
+        NdvSketchAlgorithm algorithm = resolveNdvSketchAlgorithm(getLatestStatisticsFile(icebergTable, handle.getSnapshotId().orElseThrow()), columnIds, ndvSketchAlgorithm);
         Optional<Set<String>> analyzeColumnNames = getColumnNames(analyzeProperties)
                 .map(columnNames -> {
                     // validate that proper column names are passed via `columns` analyze property
@@ -3440,6 +3625,7 @@ public class IcebergMetadata
                 getStatisticsCollectionMetadata(
                         tableMetadata,
                         analyzeColumnNames,
+                        algorithm,
                         availableColumnNames -> {
                             throw new TrinoException(
                                     INVALID_ANALYZE_PROPERTY,
@@ -3450,6 +3636,7 @@ public class IcebergMetadata
     private TableStatisticsMetadata getStatisticsCollectionMetadata(
             ConnectorTableMetadata tableMetadata,
             Optional<Set<String>> selectedColumnNames,
+            NdvSketchAlgorithm algorithm,
             Consumer<Set<String>> unsatisfiableSelectedColumnsHandler)
     {
         Set<String> allScalarColumnNames = tableMetadata.getColumns().stream()
@@ -3457,8 +3644,7 @@ public class IcebergMetadata
                 .filter(column -> {
                     io.trino.spi.type.Type type = column.getType();
                     // Geometry and Geography are excluded because Iceberg doesn't support geospatial statistics
-                    return !(type instanceof MapType || type instanceof ArrayType || type instanceof RowType
-                            || isGeospatialType(type));
+                    return !(isStructural(type) || isGeospatialType(type));
                 })
                 .filter(column -> column.getType() != VARIANT) // variant does not support NDV statistics
                 .map(ColumnMetadata::getName)
@@ -3475,10 +3661,18 @@ public class IcebergMetadata
                 .filter(selectedColumnNames
                         .map(columnNames -> (Predicate<ColumnMetadata>) columnMetadata -> columnNames.contains(columnMetadata.getName()))
                         .orElse(_ -> true))
-                .map(column -> new ColumnStatisticMetadata(column.getName(), NUMBER_OF_DISTINCT_VALUES_NAME, NUMBER_OF_DISTINCT_VALUES_FUNCTION))
+                .map(column -> ndvColumnStatisticMetadata(column.getName(), algorithm))
                 .collect(toImmutableSet());
 
         return new TableStatisticsMetadata(columnStatistics, ImmutableSet.of(), ImmutableList.of());
+    }
+
+    private static ColumnStatisticMetadata ndvColumnStatisticMetadata(String columnName, NdvSketchAlgorithm algorithm)
+    {
+        return switch (algorithm) {
+            case THETA -> new ColumnStatisticMetadata(columnName, THETA_NUMBER_OF_DISTINCT_VALUES_NAME, THETA_NUMBER_OF_DISTINCT_VALUES_FUNCTION);
+            case HLL -> new ColumnStatisticMetadata(columnName, HLL_NUMBER_OF_DISTINCT_VALUES_NAME, HLL_NUMBER_OF_DISTINCT_VALUES_FUNCTION);
+        };
     }
 
     @Override
@@ -3678,20 +3872,7 @@ public class IcebergMetadata
             switch (task.content()) {
                 case DATA -> {
                     hasDataTasks = true;
-                    DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                            .withPath(task.path())
-                            .withFormat(task.fileFormat().toIceberg())
-                            .withFileSizeInBytes(task.fileSizeInBytes())
-                            .withMetrics(task.metrics().metrics())
-                            .withSortOrder(sortOrders.get(task.sortOrderId()));
-                    task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-                    if (partitionSpec.isPartitioned()) {
-                        String partitionDataJson = task.partitionDataJson()
-                                .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                        builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-                    }
-                    rowDelta.addRows(builder.build());
+                    rowDelta.addRows(buildDataFile(task, partitionSpec, sortOrders));
                 }
                 case POSITION_DELETES -> {
                     if (formatVersion < 2) {
@@ -3708,9 +3889,7 @@ public class IcebergMetadata
                                 .withMetrics(task.metrics().metrics());
                         task.fileSplitOffsets().ifPresent(deleteBuilder::withSplitOffsets);
                         if (partitionSpec.isPartitioned()) {
-                            deleteBuilder.withPartition(PartitionData.fromJson(
-                                    task.partitionDataJson().orElseThrow(() -> new VerifyException("No partition data for partitioned table")),
-                                    partitionSpec));
+                            deleteBuilder.withPartition(parsePartitionData(task, partitionSpec));
                         }
 
                         rowDelta.addDeletes(deleteBuilder.build());
@@ -3718,9 +3897,7 @@ public class IcebergMetadata
                     else {
                         // v3 delete: deletion vector for updated files are merged with any existing delection vectors or legacy position delete files.
                         Optional<PartitionData> partitionData = partitionSpec.isPartitioned()
-                                ? Optional.of(PartitionData.fromJson(
-                                task.partitionDataJson().orElseThrow(() -> new VerifyException("No partition data for partitioned table")),
-                                partitionSpec))
+                                ? Optional.of(parsePartitionData(task, partitionSpec))
                                 : Optional.empty();
                         deletionVectorInfos.add(new DeletionVectorInfo(
                                 task.referencedDataFile().orElseThrow(() -> new VerifyException("v3 POSITION_DELETES task missing referencedDataFile")),
@@ -3741,7 +3918,7 @@ public class IcebergMetadata
         effectivePredicate = effectivePredicate.filter((_, domain) -> isConvertibleToIcebergExpression(domain));
 
         if (!effectivePredicate.isAll()) {
-            rowDelta.conflictDetectionFilter(toIcebergExpression(effectivePredicate));
+            rowDelta.conflictDetectionFilter(toIcebergExpression(effectivePredicate, icebergTable.schema()));
         }
 
         // dropped (fully-deleted) files must be excluded below: Iceberg rejects removing a data file
@@ -3763,6 +3940,29 @@ public class IcebergMetadata
         commitUpdate(rowDelta, session, "write");
         commitWriteTransaction(transaction, "write");
         return outputMetadata(icebergTable);
+    }
+
+    private static DataFile buildDataFile(CommitTaskData task, PartitionSpec partitionSpec, Map<Integer, SortOrder> sortOrders)
+    {
+        DataFiles.Builder builder = DataFiles.builder(partitionSpec)
+                .withPath(task.path())
+                .withFileSizeInBytes(task.fileSizeInBytes())
+                .withFormat(task.fileFormat().toIceberg())
+                .withMetrics(task.metrics().metrics())
+                .withSortOrder(sortOrders.get(task.sortOrderId()));
+        task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
+
+        if (partitionSpec.isPartitioned()) {
+            builder.withPartition(parsePartitionData(task, partitionSpec));
+        }
+        return builder.build();
+    }
+
+    private static PartitionData parsePartitionData(CommitTaskData task, PartitionSpec partitionSpec)
+    {
+        String partitionDataJson = task.partitionDataJson()
+                .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
+        return PartitionData.fromJson(partitionDataJson, partitionSpec);
     }
 
     /**
@@ -3906,7 +4106,7 @@ public class IcebergMetadata
         Table icebergTable = catalog.loadTable(session, handle.getSchemaTableName());
 
         DeleteFiles deleteFiles = icebergTable.newDelete()
-                .deleteFromRowFilter(toIcebergExpression(handle.getEnforcedPredicate()))
+                .deleteFromRowFilter(toIcebergExpression(handle.getEnforcedPredicate(), icebergTable.schema()))
                 .scanManifestsWith(icebergScanExecutor);
         commitUpdate(deleteFiles, session, "delete");
 
@@ -3941,12 +4141,15 @@ public class IcebergMetadata
     @Override
     public Optional<LimitApplicationResult<ConnectorTableHandle>> applyLimit(ConnectorSession session, ConnectorTableHandle handle, long limit)
     {
+        if (handle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         IcebergTableHandle table = (IcebergTableHandle) handle;
 
         if (table.getLimit().isPresent() && table.getLimit().orElseThrow() <= limit) {
             return Optional.empty();
         }
-        if (!table.getUnenforcedPredicate().isAll()) {
+        if (!table.getUnenforcedPredicate().isAll() || !table.getVariantPredicates().isEmpty()) {
             return Optional.empty();
         }
 
@@ -3962,6 +4165,7 @@ public class IcebergMetadata
                 table.getFormatVersion(),
                 table.getUnenforcedPredicate(), // known to be ALL
                 table.getEnforcedPredicate(),
+                table.getVariantPredicates(), // known to be empty
                 OptionalLong.of(limit),
                 table.getProjectedColumns(),
                 table.getNameMappingJson(),
@@ -3979,6 +4183,9 @@ public class IcebergMetadata
     @Override
     public Optional<ConstraintApplicationResult<ConnectorTableHandle>> applyFilter(ConnectorSession session, ConnectorTableHandle handle, Constraint constraint)
     {
+        if (handle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         IcebergTableHandle table = (IcebergTableHandle) handle;
         UtcConstraintExtractor.ExtractionResult extractionResult = extractTupleDomain(constraint);
         TupleDomain<IcebergColumnHandle> predicate = extractionResult.tupleDomain()
@@ -4043,11 +4250,18 @@ public class IcebergMetadata
                         table.getConstraintColumns().stream(),
                         prepared.getArguments().stream()
                                 .map(assignments::get)
-                                .map(IcebergColumnHandle.class::cast))
+                                .map(IcebergColumnHandle.class::cast)
+                                .map(IcebergColumnHandle::withoutVariantPaths))
                 .collect(toImmutableSet());
+
+        Set<VariantPredicate> newVariantPredicates = VariantPredicate.intersect(ImmutableSet.<VariantPredicate>builder()
+                .addAll(table.getVariantPredicates())
+                .addAll(extractVariantPredicates(constraint.getExpression(), assignments))
+                .build());
 
         if (newEnforcedConstraint.equals(table.getEnforcedPredicate())
                 && newUnenforcedConstraint.equals(table.getUnenforcedPredicate())
+                && newVariantPredicates.equals(table.getVariantPredicates())
                 && newConstraintColumns.equals(table.getConstraintColumns())) {
             return Optional.empty();
         }
@@ -4065,6 +4279,7 @@ public class IcebergMetadata
                         table.getFormatVersion(),
                         newUnenforcedConstraint,
                         newEnforcedConstraint,
+                        newVariantPredicates,
                         table.getLimit(),
                         table.getProjectedColumns(),
                         table.getNameMappingJson(),
@@ -4118,9 +4333,15 @@ public class IcebergMetadata
             List<ConnectorExpression> projections,
             Map<String, ColumnHandle> assignments)
     {
+        if (handle instanceof IcebergMetadataAggregationTableHandle) {
+            return Optional.empty();
+        }
         if (!isProjectionPushdownEnabled(session)) {
             return Optional.empty();
         }
+
+        // The projections are not changed for a variant column, because the scan still returns the column as a variant
+        Map<String, ColumnHandle> prunedAssignments = pruneVariantColumns(projections, assignments);
 
         // Create projected column representations for supported sub expressions. Simple column references and chain of
         // dereferences on a variable are supported right now.
@@ -4135,13 +4356,13 @@ public class IcebergMetadata
 
         // all references are simple variables
         if (columnProjections.values().stream().allMatch(ProjectedColumnRepresentation::isVariable)) {
-            Set<IcebergColumnHandle> projectedColumns = assignments.values().stream()
+            Set<IcebergColumnHandle> projectedColumns = prunedAssignments.values().stream()
                     .map(IcebergColumnHandle.class::cast)
                     .collect(toImmutableSet());
             if (icebergTableHandle.getProjectedColumns().equals(projectedColumns)) {
                 return Optional.empty();
             }
-            List<Assignment> assignmentsList = assignments.entrySet().stream()
+            List<Assignment> assignmentsList = prunedAssignments.entrySet().stream()
                     .map(assignment -> new Assignment(
                             assignment.getKey(),
                             assignment.getValue(),
@@ -4163,13 +4384,14 @@ public class IcebergMetadata
             ConnectorExpression expression = entry.getKey();
             ProjectedColumnRepresentation projectedColumn = entry.getValue();
 
-            IcebergColumnHandle baseColumnHandle = (IcebergColumnHandle) assignments.get(projectedColumn.getVariable().getName());
+            IcebergColumnHandle baseColumnHandle = (IcebergColumnHandle) prunedAssignments.get(projectedColumn.getVariable().getName());
             IcebergColumnHandle projectedColumnHandle = createProjectedColumnHandle(baseColumnHandle, projectedColumn.getDereferenceIndices(), expression.getType());
             String projectedColumnName = projectedColumnHandle.getQualifiedName();
 
             Variable projectedColumnVariable = new Variable(projectedColumnName, expression.getType());
             Assignment newAssignment = new Assignment(projectedColumnName, projectedColumnHandle, expression.getType());
-            newAssignments.putIfAbsent(projectedColumnName, newAssignment);
+            Assignment existingAssignment = newAssignments.putIfAbsent(projectedColumnName, newAssignment);
+            verify(existingAssignment == null || existingAssignment.equals(newAssignment), "Different columns for %s: %s, %s", projectedColumnName, existingAssignment, newAssignment);
 
             newVariablesBuilder.put(expression, projectedColumnVariable);
             projectedColumnsBuilder.add(projectedColumnHandle);
@@ -4211,8 +4433,35 @@ public class IcebergMetadata
     }
 
     @Override
+    public Optional<AggregationApplicationResult<ConnectorTableHandle>> applyAggregation(
+            ConnectorSession session,
+            ConnectorTableHandle handle,
+            List<AggregateFunction> aggregates,
+            Map<String, ColumnHandle> assignments,
+            List<List<ColumnHandle>> groupingSets)
+    {
+        if (!isAggregationPushdownEnabled(session) || !(handle instanceof IcebergTableHandle table)) {
+            return Optional.empty();
+        }
+        return IcebergMetadataAggregation.applyAggregation(
+                getIcebergTable(session, table.getSchemaTableName()),
+                table,
+                aggregates,
+                assignments,
+                groupingSets,
+                // The planning pool does not carry the trace context, so wrap it to keep manifest reads in the query trace
+                taskWrapping(icebergPlanningExecutor),
+                aggregationPushdownCache);
+    }
+
+    @Override
     public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
     {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle aggregationHandle) {
+            return TableStatistics.builder()
+                    .setRowCount(Estimate.of(aggregationHandle.rows().size()))
+                    .build();
+        }
         if (!isStatisticsEnabled(session)) {
             return TableStatistics.empty();
         }
@@ -4226,7 +4475,64 @@ public class IcebergMetadata
         // If this changes, the caching logic may here may need to be revised.
         checkArgument(originalHandle.getMaxScannedFileSize().isEmpty(), "Unexpected max scanned file size set");
 
-        IcebergTableHandle cacheKey = new IcebergTableHandle(
+        IcebergTableHandle cacheKey = statisticsCacheKey(originalHandle);
+        Set<IcebergColumnHandle> statisticsColumns = statisticsColumns(originalHandle);
+        // Read the statistics of the columns other handles of the table need in the same pass
+        Set<IcebergColumnHandle> columns = ImmutableSet.<IcebergColumnHandle>builder()
+                .addAll(statisticsColumns)
+                .addAll(preparedStatisticsColumns.getOrDefault(cacheKey, ImmutableSet.of()))
+                .build();
+        TableStatistics statistics = getIncrementally(
+                tableStatisticsCache,
+                cacheKey,
+                currentStatistics -> currentStatistics.getColumnStatistics().keySet().containsAll(statisticsColumns),
+                projectedColumns -> {
+                    Table icebergTable = catalog.loadTable(session, originalHandle.getSchemaTableName());
+                    return tableStatisticsReader.getTableStatistics(
+                            originalHandle,
+                            projectedColumns,
+                            icebergTable);
+                },
+                columns);
+        if (statisticsColumns.equals(originalHandle.getProjectedColumns())) {
+            return statistics;
+        }
+        ImmutableMap.Builder<ColumnHandle, ColumnStatistics> columnStatistics = ImmutableMap.builder();
+        for (IcebergColumnHandle column : originalHandle.getProjectedColumns()) {
+            ColumnStatistics statisticsForColumn = statistics.getColumnStatistics().get(column.withoutVariantPaths());
+            if (statisticsForColumn != null) {
+                columnStatistics.put(column, statisticsForColumn);
+            }
+        }
+        return new TableStatistics(statistics.getRowCount(), columnStatistics.buildOrThrow());
+    }
+
+    private void prepareTableStatistics(ConnectorSession session, Collection<ConnectorTableHandle> tableHandles)
+    {
+        if (!isStatisticsEnabled(session)) {
+            return;
+        }
+        for (ConnectorTableHandle tableHandle : tableHandles) {
+            if (tableHandle instanceof IcebergTableHandle handle && !handle.isRecordScannedFiles() && handle.getMaxScannedFileSize().isEmpty()) {
+                preparedStatisticsColumns.merge(
+                        statisticsCacheKey(handle),
+                        statisticsColumns(handle),
+                        (existing, added) -> ImmutableSet.copyOf(union(existing, added)));
+            }
+        }
+    }
+
+    // The statistics are for the whole column, and do not depend on the variant fields that the query uses
+    private static Set<IcebergColumnHandle> statisticsColumns(IcebergTableHandle tableHandle)
+    {
+        return tableHandle.getProjectedColumns().stream()
+                .map(IcebergColumnHandle::withoutVariantPaths)
+                .collect(toImmutableSet());
+    }
+
+    private static IcebergTableHandle statisticsCacheKey(IcebergTableHandle originalHandle)
+    {
+        return new IcebergTableHandle(
                 originalHandle.getSchemaName(),
                 originalHandle.getTableName(),
                 originalHandle.getTableType(),
@@ -4239,6 +4545,7 @@ public class IcebergMetadata
                 originalHandle.getUnenforcedPredicate(),
                 // Skip $file_modified_time in cache key as the statistics do not depend on it
                 originalHandle.getEnforcedPredicate().filter((column, _) -> FILE_MODIFIED_TIME.getId() != column.getId()),
+                ImmutableSet.of(), // variantPredicates do not affect stats
                 OptionalLong.empty(), // limit is currently not included in stats and is not enforced by the connector
                 ImmutableSet.of(), // projectedColumns are used to request statistics only for the required columns, but are not part of cache key
                 originalHandle.getNameMappingJson(),
@@ -4249,18 +4556,6 @@ public class IcebergMetadata
                 originalHandle.getMaxScannedFileSize(),
                 ImmutableSet.of(), // constraintColumns do not affect stats
                 Optional.empty()); // forAnalyze does not affect stats
-        return getIncrementally(
-                tableStatisticsCache,
-                cacheKey,
-                currentStatistics -> currentStatistics.getColumnStatistics().keySet().containsAll(originalHandle.getProjectedColumns()),
-                projectedColumns -> {
-                    Table icebergTable = catalog.loadTable(session, originalHandle.getSchemaTableName());
-                    return tableStatisticsReader.getTableStatistics(
-                            originalHandle,
-                            projectedColumns,
-                            icebergTable);
-                },
-                originalHandle.getProjectedColumns());
     }
 
     @Override
@@ -4327,7 +4622,9 @@ public class IcebergMetadata
                 // and there are no other foreign sources
                 && !hasForeignSourceTables
                 // and the source table's fromSnapshot is available in the MV snapshot summary
-                && dependencies.isPresent() && !dependencies.get().equals(UNKNOWN_SNAPSHOT_TOKEN);
+                && dependencies.isPresent()
+                && !dependencies.get().isEmpty()
+                && !dependencies.get().equals(UNKNOWN_SNAPSHOT_TOKEN);
 
         if (shouldUseIncremental) {
             Map<String, String> sourceTableToSnapshot = MAP_SPLITTER.split(dependencies.get());
@@ -4337,7 +4634,10 @@ public class IcebergMetadata
             IcebergTableHandle handle = (IcebergTableHandle) getOnlyElement(sourceTableHandles);
             SchemaTableName sourceSchemaTable = new SchemaTableName(schemaTable[0], schemaTable[1]);
             checkState(sourceSchemaTable.equals(handle.getSchemaTableName()), "Source table name %s doesn't match handle table name %s", sourceSchemaTable, handle.getSchemaTableName());
-            fromSnapshotForRefresh = OptionalLong.of(Long.parseLong(sourceTable.getValue()));
+            // An empty recorded snapshot ID or a base table with no current snapshot forces a full refresh
+            if (!sourceTable.getValue().isEmpty() && handle.getSnapshotId().isPresent()) {
+                fromSnapshotForRefresh = OptionalLong.of(Long.parseLong(sourceTable.getValue()));
+            }
         }
 
         return newWritableTableHandle(table.getSchemaTableName(), icebergTable);
@@ -4396,21 +4696,7 @@ public class IcebergMetadata
         PartitionSpec partitionSpec = icebergTable.spec();
         for (Slice fragment : fragments) {
             CommitTaskData task = commitTaskCodec.fromJson(fragment.getInput());
-            DataFiles.Builder builder = DataFiles.builder(partitionSpec)
-                    .withPath(task.path())
-                    .withFileSizeInBytes(task.fileSizeInBytes())
-                    .withFormat(table.fileFormat().toIceberg())
-                    .withMetrics(task.metrics().metrics())
-                    .withSortOrder(sortOrders.get(task.sortOrderId()));
-            task.fileSplitOffsets().ifPresent(builder::withSplitOffsets);
-
-            if (partitionSpec.isPartitioned()) {
-                String partitionDataJson = task.partitionDataJson()
-                        .orElseThrow(() -> new VerifyException("No partition data for partitioned table"));
-                builder.withPartition(PartitionData.fromJson(partitionDataJson, partitionSpec));
-            }
-
-            appendFiles.appendFile(builder.build());
+            appendFiles.appendFile(buildDataFile(task, partitionSpec, sortOrders));
         }
 
         List<String> tableDependencies = new ArrayList<>();
@@ -4697,6 +4983,10 @@ public class IcebergMetadata
                     .orElse(new UnknownTableChange());
         }
 
+        if (currentSnapshot == null) {
+            // Base table had a snapshot at refresh time and has since lost it
+            return new UnknownTableChange();
+        }
         if (snapshotAtRefresh.orElseThrow() == currentSnapshot.snapshotId()) {
             return new NoTableChange();
         }
@@ -4732,6 +5022,9 @@ public class IcebergMetadata
     @Override
     public boolean allowSplittingReadIntoMultipleSubQueries(ConnectorSession session, ConnectorTableHandle connectorTableHandle)
     {
+        if (connectorTableHandle instanceof IcebergMetadataAggregationTableHandle) {
+            return false;
+        }
         IcebergTableHandle tableHandle = (IcebergTableHandle) connectorTableHandle;
         IcebergFileFormat storageFormat = getFileFormat(tableHandle.getStorageProperties());
 
@@ -4765,23 +5058,23 @@ public class IcebergMetadata
         Map<String, Integer> columnNameToId = table.schema().columns().stream()
                 .collect(toImmutableMap(nestedField -> nestedField.name().toLowerCase(ENGLISH), Types.NestedField::fieldId));
 
-        ImmutableMap.Builder<Integer, CompactThetaSketch> ndvSketches = ImmutableMap.builder();
+        ImmutableMap.Builder<Integer, NdvSketch> ndvSketches = ImmutableMap.builder();
         for (ComputedStatistics computedStatistic : computedStatistics) {
             verify(computedStatistic.getGroupingColumns().isEmpty() && computedStatistic.getGroupingValues().isEmpty(), "Unexpected grouping");
             verify(computedStatistic.getTableStatistics().isEmpty(), "Unexpected table statistics");
             for (Entry<ColumnStatisticMetadata, Block> entry : computedStatistic.getColumnStatistics().entrySet()) {
                 ColumnStatisticMetadata statisticMetadata = entry.getKey();
-                if (statisticMetadata.getConnectorAggregationId().equals(NUMBER_OF_DISTINCT_VALUES_NAME)) {
-                    Integer columnId = verifyNotNull(
-                            columnNameToId.get(statisticMetadata.getColumnName()),
-                            "Column not found in table: [%s]",
-                            statisticMetadata.getColumnName());
-                    CompactThetaSketch sketch = DataSketchStateSerializer.deserialize(entry.getValue(), 0);
-                    ndvSketches.put(columnId, sketch);
-                }
-                else {
-                    throw new UnsupportedOperationException("Unsupported statistic: " + statisticMetadata);
-                }
+                Block block = entry.getValue();
+                Integer columnId = verifyNotNull(
+                        columnNameToId.get(statisticMetadata.getColumnName()),
+                        "Column not found in table: [%s]",
+                        statisticMetadata.getColumnName());
+                NdvSketch sketch = switch (statisticMetadata.getConnectorAggregationId()) {
+                    case THETA_NUMBER_OF_DISTINCT_VALUES_NAME -> new NdvSketch.Theta(DataSketchStateSerializer.deserialize(block, 0));
+                    case HLL_NUMBER_OF_DISTINCT_VALUES_NAME -> new NdvSketch.Hll(HllSketchStateSerializer.deserialize(block, 0));
+                    default -> throw new UnsupportedOperationException("Unsupported statistic: " + statisticMetadata);
+                };
+                ndvSketches.put(columnId, sketch);
             }
         }
 
@@ -4814,6 +5107,14 @@ public class IcebergMetadata
         // A failed commit deletes the staged manifests, so a retry must not commit the transaction again
         createTableTransaction = null;
         commitTransaction(transaction, "create table");
+    }
+
+    private static IcebergTableHandle scannedTable(ConnectorTableHandle tableHandle)
+    {
+        if (tableHandle instanceof IcebergMetadataAggregationTableHandle aggregationHandle) {
+            return aggregationHandle.table();
+        }
+        return (IcebergTableHandle) tableHandle;
     }
 
     private static IcebergTableHandle checkValidTableHandle(ConnectorTableHandle tableHandle)
@@ -4857,28 +5158,29 @@ public class IcebergMetadata
             Set<IcebergColumnHandle> projectedColumns)
     {
         AtomicReference<TableStatistics> valueHolder = cache.computeIfAbsent(key, _ -> new AtomicReference<>());
-        TableStatistics oldValue = valueHolder.get();
-        if (oldValue != null && isSufficient.test(oldValue)) {
-            return oldValue;
-        }
+        // Concurrent lookups of the same table, such as both sides of a self join, wait for one load
+        // and reuse its statistics, instead of each reading the manifests
+        synchronized (valueHolder) {
+            TableStatistics oldValue = valueHolder.get();
+            if (oldValue != null && isSufficient.test(oldValue)) {
+                return oldValue;
+            }
 
-        TableStatistics newValue;
-        if (oldValue == null) {
-            newValue = columnStatisticsLoader.apply(projectedColumns);
-        }
-        else {
-            Sets.SetView<IcebergColumnHandle> missingColumns = difference(projectedColumns, oldValue.getColumnStatistics().keySet());
-            newValue = columnStatisticsLoader.apply(missingColumns);
-        }
+            TableStatistics newValue;
+            if (oldValue == null) {
+                newValue = columnStatisticsLoader.apply(projectedColumns);
+            }
+            else {
+                Sets.SetView<IcebergColumnHandle> missingColumns = difference(projectedColumns, oldValue.getColumnStatistics().keySet());
+                newValue = columnStatisticsLoader.apply(missingColumns);
+            }
 
-        verifyNotNull(newValue, "loader returned null for %s", key);
+            verifyNotNull(newValue, "loader returned null for %s", key);
 
-        TableStatistics merged = mergeColumnStatistics(oldValue, newValue);
-        if (!valueHolder.compareAndSet(oldValue, merged)) {
-            // if the value changed in the valueHolder, we only add newly loaded value to be sure we have up-to-date value
-            valueHolder.accumulateAndGet(newValue, IcebergMetadata::mergeColumnStatistics);
+            TableStatistics merged = mergeColumnStatistics(oldValue, newValue);
+            valueHolder.set(merged);
+            return merged;
         }
-        return merged;
     }
 
     private static TableStatistics mergeColumnStatistics(TableStatistics currentStats, TableStatistics newStats)
@@ -4909,5 +5211,59 @@ public class IcebergMetadata
     {
         return targetLocation == null || // True iff the namespace location is null, in which case the catalog internally assigns a unique location
                 isS3Tables(finalLocation.toString()); // S3 Tables internally assigns a unique location for each table too
+    }
+
+    // These methods only read the catalog's table caches and the statistics cache, which are safe for
+    // concurrent use, and never the fields of the transaction's writes
+    private class IcebergConcurrentMetadata
+            implements ConcurrentConnectorMetadata
+    {
+        @Override
+        public Optional<ConnectorMaterializedViewDefinition> getMaterializedView(ConnectorSession session, SchemaTableName viewName)
+        {
+            return IcebergMetadata.this.getMaterializedView(session, viewName);
+        }
+
+        @Override
+        public Optional<CatalogSchemaTableName> redirectTable(ConnectorSession session, SchemaTableName tableName)
+        {
+            return IcebergMetadata.this.redirectTable(session, tableName);
+        }
+
+        @Override
+        public Optional<ConnectorViewDefinition> getView(ConnectorSession session, SchemaTableName viewName)
+        {
+            return IcebergMetadata.this.getView(session, viewName);
+        }
+
+        @Override
+        public ConnectorTableHandle getTableHandle(ConnectorSession session, SchemaTableName tableName, Optional<ConnectorTableVersion> startVersion, Optional<ConnectorTableVersion> endVersion)
+        {
+            return IcebergMetadata.this.getTableHandle(session, tableName, startVersion, endVersion);
+        }
+
+        @Override
+        public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle table)
+        {
+            return IcebergMetadata.this.getTableSchema(session, table);
+        }
+
+        @Override
+        public Map<String, ColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return IcebergMetadata.this.getColumnHandles(session, tableHandle);
+        }
+
+        @Override
+        public void prepareTableStatistics(ConnectorSession session, Collection<ConnectorTableHandle> tableHandles)
+        {
+            IcebergMetadata.this.prepareTableStatistics(session, tableHandles);
+        }
+
+        @Override
+        public TableStatistics getTableStatistics(ConnectorSession session, ConnectorTableHandle tableHandle)
+        {
+            return IcebergMetadata.this.getTableStatistics(session, tableHandle);
+        }
     }
 }

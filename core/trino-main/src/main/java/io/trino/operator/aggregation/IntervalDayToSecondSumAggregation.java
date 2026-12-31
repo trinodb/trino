@@ -31,6 +31,7 @@ import static io.trino.spi.type.IntervalField.DAY;
 import static io.trino.spi.type.IntervalField.SECOND;
 import static io.trino.spi.type.Timestamps.PICOSECONDS_PER_MICROSECOND;
 import static io.trino.type.IntervalArithmetic.addMicros;
+import static io.trino.type.IntervalDayTimeType.MAX_SHORT_FRACTIONAL_PRECISION;
 import static io.trino.type.IntervalDayTimeType.createIntervalDayTimeType;
 
 // The sum is a derived interval, so it carries the field-maximum leading precision and keeps the input's
@@ -58,15 +59,18 @@ public final class IntervalDayToSecondSumAggregation
     }
 
     @CombineFunction
-    public static void combine(@AggregationState LongIntervalState state, @AggregationState LongIntervalState otherState)
+    public static void combine(@LiteralParameter("p") int precision, @AggregationState LongIntervalState state, @AggregationState LongIntervalState otherState)
     {
+        // This state is serialized as a row that is never null, so a null partial state gets here
+        // TODO: add a serializer that writes a null state as null, and remove this check
         if (otherState.isNull()) {
             return;
         }
-        if (state.isNull()) {
-            state.setNull(false);
-            state.setMicros(otherState.getMicros());
-            state.setPicosOfMicro(otherState.getPicosOfMicro());
+
+        // The fields of an empty state start at zero, so adding to it needs no check
+        if (precision <= MAX_SHORT_FRACTIONAL_PRECISION) {
+            // A short interval has no picoseconds. The precision is bound as a constant, so this is not a branch for each row.
+            sumShort(state, otherState.getMicros());
             return;
         }
         add(state, otherState.getMicros(), otherState.getPicosOfMicro());

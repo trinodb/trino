@@ -234,14 +234,14 @@ public final class BingTileFunctions
 
         int tileCountY = bottomTile.getY() - topTile.getY() + 1;
 
-        int totalTileCount = tileCountX * tileCountY;
+        long totalTileCount = (long) tileCountX * tileCountY;
         checkCondition(totalTileCount <= 1_000_000,
                 "The number of tiles covering input rectangle exceeds the limit of 1M. Number of tiles: %d. Radius: %.1f km. Zoom level: %d.",
                 totalTileCount,
                 radiusInKm,
                 zoomLevel);
 
-        BlockBuilder blockBuilder = BIGINT.createFixedSizeBlockBuilder(totalTileCount);
+        BlockBuilder blockBuilder = BIGINT.createFixedSizeBlockBuilder(toIntExact(totalTileCount));
 
         for (int i = 0; i < tileCountX; i++) {
             int x = (leftTile.getX() + i) % (maxTileIndex + 1);

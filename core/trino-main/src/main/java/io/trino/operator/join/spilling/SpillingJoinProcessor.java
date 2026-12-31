@@ -13,7 +13,6 @@
  */
 package io.trino.operator.join.spilling;
 
-import com.google.common.io.Closer;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.trino.operator.SpillMetrics;
@@ -25,11 +24,11 @@ import io.trino.operator.join.LookupSourceProvider;
 import io.trino.operator.join.PageJoiner;
 import io.trino.operator.join.PageJoiner.PageJoinerFactory;
 import io.trino.operator.join.StaticLookupSourceProvider;
+import io.trino.plugin.base.util.UncheckedCloser;
 import io.trino.spi.Page;
 import io.trino.spiller.PartitioningSpillerFactory;
 import jakarta.annotation.Nullable;
 
-import java.io.IOException;
 import java.util.Iterator;
 import java.util.Optional;
 import java.util.OptionalInt;
@@ -98,16 +97,13 @@ public class SpillingJoinProcessor
         }
         closed = true;
 
-        try (Closer closer = Closer.create()) {
+        try (UncheckedCloser closer = UncheckedCloser.create()) {
             // `afterClose` must be run last.
             // Closer is documented to mimic try-with-resource, which implies close will happen in reverse order.
             closer.register(afterClose::run);
 
             closer.register(sourcePagesJoiner);
             sourcePagesJoiner.getSpiller().ifPresent(closer::register);
-        }
-        catch (IOException e) {
-            throw new RuntimeException(e);
         }
     }
 

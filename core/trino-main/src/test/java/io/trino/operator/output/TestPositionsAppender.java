@@ -14,6 +14,7 @@
 package io.trino.operator.output;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.slice.Slices;
 import io.trino.block.BlockAssertions;
 import io.trino.spi.block.ArrayBlock;
@@ -42,8 +43,10 @@ import it.unimi.dsi.fastutil.ints.IntArrayList;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.IntStream;
 
@@ -105,6 +108,7 @@ public class TestPositionsAppender
                     input(dictionaryBlock(rleBlock(type, 4), 3), 0, 2), // dict -> rle
                     input(notNullBlock(type, 4).getRegion(2, 2), 0, 1), // not null block with offset
                     input(partiallyNullBlock(type, 4).getRegion(2, 2), 0, 1), // nullable block with offset
+                    input(dictionaryBlock(type, 8, 4, 0.5f).getRegion(2, 5), 0, 2, 4), // dict with ids offset
                     input(rleBlock(notNullBlock(type, 4).getRegion(2, 1), 3), 1)); // rle block with offset
 
             testAppend(type, input);
@@ -186,8 +190,8 @@ public class TestPositionsAppender
             UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
 
             Block value = notNullBlock(type, 1);
-            positionsAppender.append(allPositions(3), rleBlock(value, 3));
-            positionsAppender.append(allPositions(2), rleBlock(value, 2));
+            positionsAppender.append(allPositions(3), 0, 3, rleBlock(value, 3));
+            positionsAppender.append(allPositions(2), 0, 2, rleBlock(value, 2));
 
             Block actual = positionsAppender.build();
             assertThat(actual.getPositionCount()).isEqualTo(5);
@@ -207,8 +211,8 @@ public class TestPositionsAppender
         checkArgument(value.getPositionCount() == 1);
         UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
 
-        positionsAppender.append(allPositions(3), rleBlock(value, 3));
-        positionsAppender.append(allPositions(2), rleBlock(value, 2));
+        positionsAppender.append(allPositions(3), 0, 3, rleBlock(value, 3));
+        positionsAppender.append(allPositions(2), 0, 2, rleBlock(value, 2));
 
         Block actual = positionsAppender.build();
         assertThat(actual.getPositionCount()).isEqualTo(5);
@@ -223,8 +227,8 @@ public class TestPositionsAppender
             UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
 
             Block value = notNullBlock(type, 1);
-            positionsAppender.append(allPositions(3), rleBlock(value, 3));
-            positionsAppender.append(allPositions(2), rleBlock(value, 2));
+            positionsAppender.append(allPositions(3), 0, 3, rleBlock(value, 3));
+            positionsAppender.append(allPositions(2), 0, 2, rleBlock(value, 2));
             positionsAppender.append(0, rleBlock(value, 2));
 
             Block actual = positionsAppender.build();
@@ -242,7 +246,7 @@ public class TestPositionsAppender
             UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
 
             Block dictionary = createRandomBlockForType(type, 4, 0);
-            positionsAppender.append(allPositions(3), createRandomDictionaryBlock(dictionary, 3));
+            positionsAppender.append(allPositions(3), 0, 3, createRandomDictionaryBlock(dictionary, 3));
             DictionaryBlock source = (DictionaryBlock) createRandomDictionaryBlock(dictionary, 2);
             positionsAppender.append(1, source);
 
@@ -269,8 +273,8 @@ public class TestPositionsAppender
     private static void testMultipleTheSameDictionariesProduceDictionary(TestType type, UnnestingPositionsAppender positionsAppender)
     {
         Block dictionary = createRandomBlockForType(type, 4, 0);
-        positionsAppender.append(allPositions(3), createRandomDictionaryBlock(dictionary, 3));
-        positionsAppender.append(allPositions(2), createRandomDictionaryBlock(dictionary, 2));
+        positionsAppender.append(allPositions(3), 0, 3, createRandomDictionaryBlock(dictionary, 3));
+        positionsAppender.append(allPositions(2), 0, 2, createRandomDictionaryBlock(dictionary, 2));
 
         Block actual = positionsAppender.build();
         assertThat(actual.getPositionCount()).isEqualTo(5);
@@ -282,7 +286,7 @@ public class TestPositionsAppender
     public void testRetainedSizeWithoutDictionary()
     {
         TypedPositionsAppender delegate = new TypedPositionsAppender(BIGINT, 10);
-        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, Optional.of(new BlockTypeOperators().getIdenticalOperator(BIGINT)));
+        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, Optional.of(new BlockTypeOperators().getIdenticalOperator(BIGINT)), true);
         int instanceSize = instanceSize(UnnestingPositionsAppender.class);
         assertThat(appender.getRetainedSizeInBytes()).isEqualTo(instanceSize + delegate.getRetainedSizeInBytes());
 
@@ -298,7 +302,7 @@ public class TestPositionsAppender
     public void testReleaseDictionaryIdsOnResetAndFlatten()
     {
         TypedPositionsAppender delegate = new TypedPositionsAppender(BIGINT, 10);
-        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, Optional.empty());
+        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(delegate, Optional.empty(), true);
         long emptySize = appender.getRetainedSizeInBytes();
         Block source = dictionaryBlock(createLongsBlock(11, 22), new int[] {1, 0, 1});
         appender.appendRange(source, 0, 3);
@@ -308,7 +312,7 @@ public class TestPositionsAppender
         assertThat(appender.getRetainedSizeInBytes()).isEqualTo(emptySize);
         assertThat(appender.getSizeInBytes()).isZero();
 
-        appender.append(positions(0, 2, 1), source);
+        appender.append(new int[] {0, 2, 1}, 0, 3, source);
         appender.flattenPendingDictionary();
         assertThat(appender.getRetainedSizeInBytes()).isEqualTo(instanceSize(UnnestingPositionsAppender.class) + delegate.getRetainedSizeInBytes());
         assertBlockEquals(BIGINT, appender.build(), createLongsBlock(22, 22, 11));
@@ -317,7 +321,7 @@ public class TestPositionsAppender
     @Test
     public void testKeepDictionaryIdsCapacityAfterReset()
     {
-        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(new TypedPositionsAppender(BIGINT, 10), Optional.empty());
+        UnnestingPositionsAppender appender = new UnnestingPositionsAppender(new TypedPositionsAppender(BIGINT, 10), Optional.empty(), true);
         long emptySize = appender.getRetainedSizeInBytes();
         Block source = dictionaryBlock(createLongsBlock(11, 22), new int[2000]);
         appender.appendRange(source, 0, source.getPositionCount());
@@ -361,6 +365,57 @@ public class TestPositionsAppender
     }
 
     @Test
+    public void testLocalDictionary()
+    {
+        // values no wider than an id and rows are flattened rather than sealed
+        Set<TestType> flattenedTypes = ImmutableSet.of(TestType.BOOLEAN, TestType.INTEGER, TestType.SMALLINT, TestType.TINYINT, TestType.ROW_BIGINT_VARCHAR);
+        DictionarySealScratch scratch = new DictionarySealScratch();
+        int[] allPositions = IntStream.range(0, 100).toArray();
+        for (TestType type : TestType.values()) {
+            // each switch to another dictionary seals the run of the one before into the local dictionary, and the 100 rows of
+            // each run reference at most 4 entries, so the local dictionary saves more than a tenth of the flat size
+            BlockView firstNullRun = input(dictionaryBlock(type, 100, 3, 1), allPositions);
+            BlockView secondNullRun = input(dictionaryBlock(type, 100, 3, 1), allPositions);
+            BlockView mixedRun = input(dictionaryBlock(type, 100, 4, 0.5f), allPositions);
+            UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+            long initialRetainedSize = positionsAppender.getRetainedSizeInBytes();
+
+            List<BlockView> inputs = ImmutableList.of(firstNullRun, secondNullRun, mixedRun);
+            appendSealingStaleDictionaries(positionsAppender, inputs, scratch);
+            positionsAppender.finishLocalDictionary(scratch, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+            Block actual = positionsAppender.build();
+            if (flattenedTypes.contains(type)) {
+                assertThat(actual).as(type.name()).isInstanceOf(ValueBlock.class);
+            }
+            else {
+                assertThat(actual).as(type.name()).isInstanceOf(DictionaryBlock.class);
+            }
+            assertBlockEquals(type.getType(), actual, appendInputs(type.getType(), inputs).build());
+
+            // a flat block flattens the sealed rows, here a local dictionary of only nulls
+            inputs = ImmutableList.of(input(dictionaryBlock(type, 4, 3, 1), 0, 1, 3), input(dictionaryBlock(type, 4, 3, 1), 1, 2), input(notNullBlock(type, 2), 0, 1));
+            appendSealingStaleDictionaries(positionsAppender, inputs, scratch);
+            assertBuildResult(type, inputs, positionsAppender, initialRetainedSize);
+        }
+    }
+
+    private static void appendSealingStaleDictionaries(UnnestingPositionsAppender positionsAppender, List<BlockView> inputs, DictionarySealScratch scratch)
+    {
+        for (int i = 0; i < inputs.size(); i++) {
+            BlockView input = inputs.get(i);
+            positionsAppender.sealStaleDictionaries(input.block(), scratch, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
+            int[] positions = input.positions();
+            int offset = 0;
+            if (i > 0) {
+                // after a seal, the first position takes the single position path of small pages, which opens the next run
+                positionsAppender.append(positions[0], input.block());
+                offset = 1;
+            }
+            positionsAppender.append(positions, offset, positions.length - offset, input.block());
+        }
+    }
+
+    @Test
     public void testDictionarySingleThenFlat()
     {
         for (TestType type : TestType.values()) {
@@ -369,8 +424,10 @@ public class TestPositionsAppender
             UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
             long initialRetainedSize = positionsAppender.getRetainedSizeInBytes();
 
-            firstInput.positions().forEach((int position) -> positionsAppender.append(position, firstInput.block()));
-            positionsAppender.append(secondInput.positions(), secondInput.block());
+            for (int position : firstInput.positions()) {
+                positionsAppender.append(position, firstInput.block());
+            }
+            positionsAppender.append(secondInput.positions(), 0, secondInput.positions().length, secondInput.block());
 
             assertBuildResult(type, ImmutableList.of(firstInput, secondInput), positionsAppender, initialRetainedSize);
         }
@@ -383,34 +440,34 @@ public class TestPositionsAppender
             UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
 
             // empty block
-            positionsAppender.append(positions(), emptyBlock(type));
+            positionsAppender.append(new int[0], 0, 0, emptyBlock(type));
             assertThat(positionsAppender.build().getPositionCount()).isEqualTo(0);
 
             Block block = createRandomBlockForType(type, 2, 0.5f);
             // append only null position
             int nullPosition = block.isNull(0) ? 0 : 1;
-            positionsAppender.append(positions(nullPosition), block);
+            positionsAppender.append(new int[] {nullPosition}, 0, 1, block);
             Block actualNullBlock = positionsAppender.build();
             assertThat(actualNullBlock.getPositionCount()).isEqualTo(1);
             assertThat(actualNullBlock.isNull(0)).isTrue();
 
             // append null and not null position
-            positionsAppender.append(allPositions(2), block);
+            positionsAppender.append(allPositions(2), 0, 2, block);
             assertBlockEquals(type.getType(), positionsAppender.build(), block);
 
             // append not null rle
             Block rleBlock = rleBlock(type, 10);
-            positionsAppender.append(allPositions(10), rleBlock);
+            positionsAppender.append(allPositions(10), 0, 10, rleBlock);
             assertBlockEquals(type.getType(), positionsAppender.build(), rleBlock);
 
             // append null rle
             Block nullRleBlock = nullRleBlock(type, 10);
-            positionsAppender.append(allPositions(10), nullRleBlock);
+            positionsAppender.append(allPositions(10), 0, 10, nullRleBlock);
             assertBlockEquals(type.getType(), positionsAppender.build(), nullRleBlock);
 
             // append dictionary
             Block dictionaryBlock = dictionaryBlock(type, 10, 5, 0);
-            positionsAppender.append(allPositions(10), dictionaryBlock);
+            positionsAppender.append(allPositions(10), 0, 10, dictionaryBlock);
             assertBlockEquals(type.getType(), positionsAppender.build(), dictionaryBlock);
 
             // just build to confirm appender was reset
@@ -444,7 +501,7 @@ public class TestPositionsAppender
 
         UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
 
-        positionsAppender.append(allPositions(2), rowBLock);
+        positionsAppender.append(allPositions(2), 0, 2, rowBLock);
         Block actual = positionsAppender.build();
 
         assertBlockEquals(type, actual, rowBLock);
@@ -472,7 +529,7 @@ public class TestPositionsAppender
                 new Block[] {bigintBuilder.build(), varcharBuilder.build()});
 
         UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type, 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
-        positionsAppender.append(allPositions(2), rowBlock);
+        positionsAppender.append(allPositions(2), 0, 2, rowBlock);
 
         assertBlockEquals(type, positionsAppender.build(), rowBlock);
     }
@@ -484,19 +541,14 @@ public class TestPositionsAppender
         return blockBuilder.buildValueBlock();
     }
 
-    private static IntArrayList allPositions(int count)
+    private static int[] allPositions(int count)
     {
-        return new IntArrayList(IntStream.range(0, count).toArray());
+        return IntStream.range(0, count).toArray();
     }
 
     private static BlockView input(Block block, int... positions)
     {
-        return new BlockView(block, new IntArrayList(positions));
-    }
-
-    private static IntArrayList positions(int... positions)
-    {
-        return new IntArrayList(positions);
+        return new BlockView(block, positions);
     }
 
     private static Block dictionaryBlock(Block dictionary, int positionCount)
@@ -584,8 +636,8 @@ public class TestPositionsAppender
             }
         }
         // append twice to trigger RleAwarePositionsAppender.equalOperator call
-        positionsAppender.append(positions, source);
-        positionsAppender.append(positions, source);
+        positionsAppender.append(positions.elements(), 0, positions.size(), source);
+        positionsAppender.append(positions.elements(), 0, positions.size(), source);
         Block actual = positionsAppender.build();
         assertThat(actual.isNull(0)).isTrue();
         assertThat(actual.getPositionCount()).isEqualTo(positions.size() * 2);
@@ -604,7 +656,14 @@ public class TestPositionsAppender
         UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         long initialRetainedSize = positionsAppender.getRetainedSizeInBytes();
 
-        inputs.forEach(input -> positionsAppender.append(input.positions(), input.block()));
+        for (BlockView input : inputs) {
+            // pass the positions as a slice of a larger array, as the partitioner does, with a position outside the block on each side
+            int[] positions = input.positions();
+            int[] paddedPositions = new int[positions.length + 2];
+            Arrays.fill(paddedPositions, -1);
+            System.arraycopy(positions, 0, paddedPositions, 1, positions.length);
+            positionsAppender.append(paddedPositions, 1, positions.length, input.block());
+        }
         assertBuildResult(type, inputs, positionsAppender, initialRetainedSize);
     }
 
@@ -640,7 +699,11 @@ public class TestPositionsAppender
         UnnestingPositionsAppender positionsAppender = POSITIONS_APPENDER_FACTORY.create(type.getType(), 10, DEFAULT_MAX_PAGE_SIZE_IN_BYTES);
         long initialRetainedSize = positionsAppender.getRetainedSizeInBytes();
 
-        inputs.forEach(input -> input.positions().forEach((int position) -> positionsAppender.append(position, input.block())));
+        for (BlockView input : inputs) {
+            for (int position : input.positions()) {
+                positionsAppender.append(position, input.block());
+            }
+        }
         long sizeInBytes = positionsAppender.getSizeInBytes();
         assertThat(positionsAppender.getRetainedSizeInBytes()).isGreaterThanOrEqualTo(sizeInBytes);
         Block actual = positionsAppender.build();
@@ -662,6 +725,13 @@ public class TestPositionsAppender
 
     private static Block buildBlock(Type type, List<BlockView> inputs, long sizeInBytes)
     {
+        BlockBuilder blockBuilder = appendInputs(type, inputs);
+        assertThat(sizeInBytes).isEqualTo(blockBuilder.getSizeInBytes());
+        return blockBuilder.build();
+    }
+
+    private static BlockBuilder appendInputs(Type type, List<BlockView> inputs)
+    {
         BlockBuilder blockBuilder = type.createBlockBuilder(null, 10);
         for (BlockView input : inputs) {
             ValueBlock valueBlock = input.block().getUnderlyingValueBlock();
@@ -669,8 +739,7 @@ public class TestPositionsAppender
                 blockBuilder.append(valueBlock, input.block().getUnderlyingValuePosition(position));
             }
         }
-        assertThat(sizeInBytes).isEqualTo(blockBuilder.getSizeInBytes());
-        return blockBuilder.build();
+        return blockBuilder;
     }
 
     private enum TestType
@@ -716,7 +785,7 @@ public class TestPositionsAppender
         }
     }
 
-    private record BlockView(Block block, IntArrayList positions)
+    private record BlockView(Block block, int[] positions)
     {
         private BlockView
         {
@@ -734,14 +803,14 @@ public class TestPositionsAppender
         }
     }
 
-    private static List<PositionRange> computeRanges(IntArrayList positions)
+    private static List<PositionRange> computeRanges(int[] positions)
     {
         List<PositionRange> ranges = new ArrayList<>();
         int start = 0;
-        while (start < positions.size()) {
-            int position = positions.getInt(start);
+        while (start < positions.length) {
+            int position = positions[start];
             int length = 1;
-            while (start + length < positions.size() && position + length == positions.getInt(start + length)) {
+            while (start + length < positions.length && position + length == positions[start + length]) {
                 length++;
             }
             ranges.add(new PositionRange(position, length));
@@ -754,13 +823,13 @@ public class TestPositionsAppender
     public void testComputeRanges()
     {
         assertThat(computeRanges(allPositions(10))).isEqualTo(List.of(new PositionRange(0, 10)));
-        assertThat(computeRanges(IntArrayList.of(0, 2, 4, 6)))
+        assertThat(computeRanges(new int[] {0, 2, 4, 6}))
                 .isEqualTo(List.of(
                         new PositionRange(0, 1),
                         new PositionRange(2, 1),
                         new PositionRange(4, 1),
                         new PositionRange(6, 1)));
-        assertThat(computeRanges(IntArrayList.of(1, 2, 4, 5)))
+        assertThat(computeRanges(new int[] {1, 2, 4, 5}))
                 .isEqualTo(List.of(
                         new PositionRange(1, 2),
                         new PositionRange(4, 2)));

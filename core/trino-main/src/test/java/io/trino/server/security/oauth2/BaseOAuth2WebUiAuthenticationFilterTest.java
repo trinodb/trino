@@ -67,7 +67,6 @@ import static io.trino.server.security.jwt.JwtUtil.newJwtParserBuilder;
 import static io.trino.server.security.oauth2.TokenEndpointAuthMethod.CLIENT_SECRET_BASIC;
 import static io.trino.server.ui.OAuthIdTokenCookie.ID_TOKEN_COOKIE;
 import static io.trino.server.ui.OAuthWebUiCookie.OAUTH2_COOKIE;
-import static jakarta.servlet.http.HttpServletResponse.SC_OK;
 import static jakarta.ws.rs.core.HttpHeaders.LOCATION;
 import static jakarta.ws.rs.core.Response.Status.OK;
 import static jakarta.ws.rs.core.Response.Status.SEE_OTHER;
@@ -291,7 +290,7 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
                                 .get()
                                 .build())
                 .execute()) {
-            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.code()).isEqualTo(OK.getStatusCode());
             assertThat(response.request().url().toString()).isEqualTo(uiUri.toString());
         }
         Optional<HttpCookie> oauth2Cookie = cookieStore.get(uiUri)
@@ -315,7 +314,7 @@ public abstract class BaseOAuth2WebUiAuthenticationFilterTest
                                 .get()
                                 .build())
                 .execute()) {
-            assertThat(response.code()).isEqualTo(SC_OK);
+            assertThat(response.code()).isEqualTo(OK.getStatusCode());
             assertThat(response.request().url().toString()).isEqualTo(uiUri.resolve("logout/logout.html").toString());
         }
         assertThat(cookieStore.get(uiUri)).isEmpty();

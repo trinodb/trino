@@ -35,11 +35,15 @@ import static io.airlift.testing.ValidationAssertions.assertFailsValidation;
 import static io.airlift.testing.ValidationAssertions.assertValidates;
 import static io.airlift.units.DataSize.Unit.GIGABYTE;
 import static io.airlift.units.DataSize.Unit.MEGABYTE;
+import static io.trino.parquet.writer.VariantShreddingMode.AUTO;
+import static io.trino.parquet.writer.VariantShreddingMode.PRESERVE;
 import static io.trino.plugin.hive.HiveCompressionOption.ZSTD;
 import static io.trino.plugin.iceberg.CatalogType.GLUE;
 import static io.trino.plugin.iceberg.CatalogType.HIVE_METASTORE;
 import static io.trino.plugin.iceberg.IcebergFileFormat.ORC;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
+import static io.trino.plugin.iceberg.NdvSketchAlgorithm.HLL;
+import static io.trino.plugin.iceberg.NdvSketchAlgorithm.THETA;
 import static io.trino.plugin.iceberg.ParquetFooterCacheType.MEMORY;
 import static io.trino.plugin.iceberg.ParquetFooterCacheType.NONE;
 import static java.util.concurrent.TimeUnit.DAYS;
@@ -64,7 +68,9 @@ public class TestIcebergConfig
                 .setDynamicFilteringWaitTimeout(new Duration(1, SECONDS))
                 .setTableStatisticsEnabled(true)
                 .setCollectExtendedStatisticsOnWrite(true)
+                .setNdvSketchAlgorithm(THETA)
                 .setProjectionPushdownEnabled(true)
+                .setAggregationPushdownEnabled(true)
                 .setHiveCatalogName(null)
                 .setFormatVersion(2)
                 .setExpireSnapshotsMinRetention(new Duration(7, DAYS))
@@ -89,7 +95,6 @@ public class TestIcebergConfig
                 .setAllowedExtraProperties(ImmutableList.of())
                 .setIncrementalRefreshEnabled(true)
                 .setMetadataCacheEnabled(true)
-                .setIncrementalRefreshEnabled(true)
                 .setMaterializedViewRefreshMaxSnapshotsToExpire(200)
                 .setMaterializedViewRefreshSnapshotRetentionPeriod(new Duration(4, HOURS))
                 .setObjectStoreLayoutEnabled(false)
@@ -98,7 +103,10 @@ public class TestIcebergConfig
                 .setBucketExecutionEnabled(true)
                 .setParquetFooterCacheType(NONE)
                 .setParquetFooterCacheMemoryMaxSize(DataSize.of(10, MEGABYTE))
-                .setDomainCompactionThreshold(1000));
+                .setParquetPrefetchEnabled(false)
+                .setParquetPrefetchMaxSize(DataSize.of(32, MEGABYTE))
+                .setDomainCompactionThreshold(1000)
+                .setParquetVariantShreddingMode(PRESERVE));
     }
 
     @Test
@@ -117,7 +125,9 @@ public class TestIcebergConfig
                 .put("iceberg.dynamic-filtering.wait-timeout", "1h")
                 .put("iceberg.table-statistics-enabled", "false")
                 .put("iceberg.extended-statistics.collect-on-write", "false")
+                .put("iceberg.extended-statistics.ndv-sketch-algorithm", "HLL")
                 .put("iceberg.projection-pushdown-enabled", "false")
+                .put("iceberg.aggregation-pushdown-enabled", "false")
                 .put("iceberg.hive-catalog-name", "hive")
                 .put("iceberg.format-version", "1")
                 .put("iceberg.expire-snapshots.min-retention", "13h")
@@ -150,7 +160,10 @@ public class TestIcebergConfig
                 .put("iceberg.bucket-execution", "false")
                 .put("iceberg.parquet-footer-cache.type", "MEMORY")
                 .put("iceberg.parquet-footer-cache.memory.max-size", "42MB")
+                .put("iceberg.parquet-prefetch.enabled", "true")
+                .put("iceberg.parquet-prefetch.max-size", "64MB")
                 .put("iceberg.domain-compaction-threshold", "10000")
+                .put("iceberg.parquet-variant-shredding-mode", "AUTO")
                 .buildOrThrow();
 
         IcebergConfig expected = new IcebergConfig()
@@ -166,7 +179,9 @@ public class TestIcebergConfig
                 .setDynamicFilteringWaitTimeout(Duration.valueOf("1h"))
                 .setTableStatisticsEnabled(false)
                 .setCollectExtendedStatisticsOnWrite(false)
+                .setNdvSketchAlgorithm(HLL)
                 .setProjectionPushdownEnabled(false)
+                .setAggregationPushdownEnabled(false)
                 .setHiveCatalogName("hive")
                 .setFormatVersion(1)
                 .setExpireSnapshotsMinRetention(new Duration(13, HOURS))
@@ -191,7 +206,6 @@ public class TestIcebergConfig
                 .setAllowedExtraProperties(ImmutableList.of("propX", "propY"))
                 .setIncrementalRefreshEnabled(false)
                 .setMetadataCacheEnabled(false)
-                .setIncrementalRefreshEnabled(false)
                 .setMaterializedViewRefreshMaxSnapshotsToExpire(5)
                 .setMaterializedViewRefreshSnapshotRetentionPeriod(new Duration(1, HOURS))
                 .setObjectStoreLayoutEnabled(true)
@@ -200,7 +214,10 @@ public class TestIcebergConfig
                 .setBucketExecutionEnabled(false)
                 .setParquetFooterCacheType(MEMORY)
                 .setParquetFooterCacheMemoryMaxSize(DataSize.of(42, MEGABYTE))
-                .setDomainCompactionThreshold(10000);
+                .setParquetPrefetchEnabled(true)
+                .setParquetPrefetchMaxSize(DataSize.of(64, MEGABYTE))
+                .setDomainCompactionThreshold(10000)
+                .setParquetVariantShreddingMode(AUTO);
 
         assertFullMapping(properties, expected);
     }

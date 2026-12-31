@@ -91,6 +91,18 @@ values. Typical usage does not require you to configure them.
     specified in [](prop-type-data-size) values such as `64MB`. Default is
     calculated to 5% of the maximum memory allocated to the JVM.
   - 
+* - `delta.table-statistics.cache-ttl`
+  - Caching duration for table statistics computed from the transaction log
+    and for extended statistics. Statistics are cached for each table version
+    and predicate, so a repeated query with the same predicate on an unchanged
+    version reuses them. Extended statistics written
+    by `ANALYZE` on another cluster are visible after at most this duration.
+    The value `0s` disables both caches.
+  - `1h`
+* - `delta.table-statistics.cache-max-retained-size`
+  - Maximum retained size of table statistics stored in cache. Must be
+    specified in [](prop-type-data-size) values such as `64MB`.
+  - `128MB`
 * - `delta.transaction-log.max-cached-file-size`
   - Maximum size of delta transaction log file that will be cached in memory
     for the table metadata cache.
@@ -201,6 +213,10 @@ values. Typical usage does not require you to configure them.
   - Number of threads used for retrieving metadata. Currently, only table loading 
     is parallelized.
   - `8`
+* - `delta.metadata.virtual-threads-enabled`
+  - Run the blocking I/O for retrieving metadata on virtual threads. The number
+    of concurrent operations is still limited by `delta.metadata.parallelism`.
+  - `true`
 * - `delta.checkpoint-processing.parallelism`
   - Number of threads used for retrieving checkpoint files of each table. Currently, only 
     retrievals of V2 Checkpoint's sidecar files are parallelized.
@@ -318,7 +334,7 @@ this table:
 * - `TIMESTAMP`
   - `TIMESTAMP(6) WITH TIME ZONE`
 * - `VARIANT`
-  - `JSON`
+  - `VARIANT`
 * - `ARRAY`
   - `ARRAY`
 * - `MAP`
@@ -366,12 +382,21 @@ this table:
   - `TIMESTAMPNTZ` (`TIMESTAMP_NTZ`)
 * - `TIMESTAMP WITH TIME ZONE`
   - `TIMESTAMP`
+* - `VARIANT`
+  - `VARIANT`
 * - `ARRAY`
   - `ARRAY`
 * - `MAP`
   - `MAP`
 * - `ROW(...)`
   - `STRUCT(...)`
+:::
+
+:::{note}
+`VARIANT` columns cannot be used as partition columns. Data files that Trino
+writes for tables with `VARIANT` columns use the Parquet `VARIANT` logical type,
+which readers based on Parquet Java versions before 1.16, such as Apache Spark
+4.0, cannot read.
 :::
 
 No other types are supported.
@@ -409,11 +434,14 @@ features](https://github.com/delta-io/delta/blob/master/PROTOCOL.md#table-featur
   - Readers only
 * - Vacuum protocol check
   - Readers and writers
+* - Variant type
+  - Readers and writers
 * - V2 checkpoint
   - Readers only
 :::
 
-No other features are supported.
+No other features are supported. In particular, tables that use the variant
+shredding feature cannot be read or written.
 
 ## Security
 
@@ -464,6 +492,31 @@ statements, the connector supports the following features:
   - {ref}`sql-schema-table-management`, see details for  {ref}`Delta Lake schema
     and table management <delta-lake-schema-table-management>`
   - {ref}`sql-view-management`
+
+### `NOT NULL` column constraint
+
+The Delta Lake connector supports setting `NOT NULL` constraints on table
+columns when creating tables with {doc}`CREATE TABLE </sql/create-table>`:
+
+```sql
+CREATE TABLE example.default.example_not_null (
+    id BIGINT NOT NULL,
+    name VARCHAR NOT NULL,
+    note VARCHAR
+);
+```
+
+Inserts and updates fail if they attempt to write a `NULL` value into a
+`NOT NULL` column.
+
+The `NOT NULL` constraint can be removed from a top-level column by using the
+{doc}`ALTER TABLE </sql/alter-table>` syntax:
+
+```sql
+ALTER TABLE example_table ALTER COLUMN name DROP NOT NULL;
+```
+
+Dropping the constraint from nested fields is not supported.
 
 (delta-time-travel)=
 ### Time travel queries

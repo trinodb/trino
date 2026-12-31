@@ -13,17 +13,11 @@
  */
 package io.trino.parquet.reader;
 
-import com.google.common.annotations.VisibleForTesting;
-import com.google.common.primitives.Ints;
 import io.airlift.log.Logger;
-import io.airlift.slice.Slice;
 import io.trino.memory.context.LocalMemoryContext;
-import io.trino.parquet.DataPage;
-import io.trino.parquet.DataPageV1;
-import io.trino.parquet.DataPageV2;
-import io.trino.parquet.ParquetEncoding;
 import io.trino.parquet.PrimitiveField;
-import io.trino.parquet.reader.decoders.RleBitPackingHybridDecoder;
+import io.trino.parquet.reader.NestedLevelReader.IntegersBuffer;
+import io.trino.parquet.reader.NestedLevelReader.ValueCount;
 import io.trino.parquet.reader.decoders.ValueDecoder;
 import io.trino.parquet.reader.decoders.ValueDecoder.LevelsDecoderProvider;
 import io.trino.parquet.reader.decoders.ValueDecoder.ValueDecodersProvider;
@@ -35,20 +29,14 @@ import io.trino.spi.block.RunLengthEncodedBlock;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.OptionalLong;
+import java.util.Optional;
 
-import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
-import static io.airlift.slice.SizeOf.sizeOf;
-import static io.trino.parquet.ParquetEncoding.RLE;
 import static io.trino.parquet.ParquetReaderUtils.castToByte;
-import static io.trino.parquet.reader.flat.RowRangesIterator.ALL_ROW_RANGES_ITERATOR;
 import static io.trino.spi.block.Bitmap.allocateWords;
 import static io.trino.spi.block.Bitmap.isSet;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.wordsForBits;
-import static java.lang.Math.toIntExact;
-import static java.util.Objects.requireNonNull;
 
 /**
  * This class works similarly to FlatColumnReader. The difference is that the resulting number
@@ -56,65 +44,16 @@ import static java.util.Objects.requireNonNull;
  * are dynamically sized and some repetition/definition levels logic is added.
  * This reader is universal i.e. it will properly read flat data, yet flat readers are preferred
  * due to better performance.
- * <p>
- * Brief explanation of reading repetition and definition levels:
- * Repetition level equal to 0 means that we should start a new row, i.e. set of values
- * Any other value means that we continue adding to the current row
- * Following data (containing 3 rows):
- * repetition levels: 0,1,1,0,0,1,[0] (last 0 implicit)
- * values:            1,2,3,4,5,6
- * will result in sets of (1,2,3), (4), (5,6).
- * <p>
- * The biggest complication here is that in order to know if n-th value is the last in a row we need
- * to check the n-th+1 repetition level. So if the page has n values we need to wait for the beginning
- * of the next page to figure out whether the row is finished or contains additional values.
- * Above example split into 3 pages would look like:
- * repetition levels: 0,1  1,0  0,1
- * values:            1,2  3,4  5,6
- * Reading the first page will only give us information that the first row starts with values (1,2), but
- * we need to wait for another page to figure out that it contains another value (3). After reading another
- * row from page 2 we still need to read page 3 just to find out that the first repetition level is '0' and
- * the row is already over.
- * <p>
- * Definition levels encodes one of 3 options:
- * -value exists and is non-null (level = maxDef)
- * -value is null (level = maxDef - 1)
- * -there is no value (level &lt; maxDef - 1)
- * For non-nullable (REQUIRED) fields the (level = maxDef - 1) condition means non-existing value as well.
- * <p>
- * Quick example (maxDef level is 2):
- * Read 3 rows out of:
- * repetition levels: 0,1,1,0,0,1,0,...
- * definition levels: 0,1,2,1,0,2,...
- * values:            1,2,3,4,5,6,...
- * Resulting buffer:    n,3,n,  6
- * that is later translated to (n,3),(n),(6)
- * where n = null
+ *
+ * @see NestedLevelReader for a worked example of reading repetition and definition levels
  */
 public class NestedColumnReader<BufferType>
         extends AbstractColumnReader<BufferType>
 {
     private static final Logger log = Logger.get(NestedColumnReader.class);
 
-    private final LevelsDecoderProvider levelsDecoderProvider;
-    private final LocalMemoryContext memoryContext;
-
-    private ValueDecoder<int[]> definitionLevelDecoder;
-    private ValueDecoder<int[]> repetitionLevelDecoder;
+    private final NestedLevelReader levelReader;
     private ValueDecoder<BufferType> valueDecoder;
-    private int[] repetitionBuffer;
-    private int readOffset;
-    private int nextBatchSize;
-    private boolean pageLastRowUnfinished;
-    // True if the last row of the previously read page was skipped, instead of read.
-    // This way the remaining part of this row that may be stored in the next page
-    // will be skipped as well
-    private boolean pageLastRowSkipped;
-
-    private int remainingPageValueCount;
-    private int pageValueCount;
-    // True if every definition level of the current page is the max definition level
-    private boolean pageAllValuesDefined;
 
     public NestedColumnReader(
             PrimitiveField field,
@@ -125,20 +64,32 @@ public class NestedColumnReader<BufferType>
             LocalMemoryContext memoryContext)
     {
         super(field, decodersProvider, dictionaryDecoderProvider, columnAdapter);
-        this.levelsDecoderProvider = requireNonNull(levelsDecoderProvider, "levelsDecoderProvider is null");
-        this.memoryContext = requireNonNull(memoryContext, "memoryContext is null");
+        this.levelReader = new NestedLevelReader(
+                field.getDescriptor(),
+                field.getDefinitionLevel(),
+                field.getRepetitionLevel(),
+                levelsDecoderProvider,
+                memoryContext,
+                true);
+    }
+
+    @Override
+    public void setPageReader(PageReader pageReader, Optional<FilteredRowRanges> rowRanges)
+    {
+        super.setPageReader(pageReader, rowRanges);
+        levelReader.setPageReader(pageReader, this.rowRanges);
     }
 
     @Override
     public boolean hasPageReader()
     {
-        return pageReader != null;
+        return levelReader.hasPageReader();
     }
 
     @Override
     public int getDataPageReadCount()
     {
-        return pageReader == null ? 0 : pageReader.getDataPageReadCount();
+        return levelReader.getDataPageReadCount();
     }
 
     @Override
@@ -149,13 +100,13 @@ public class NestedColumnReader<BufferType>
 
     private boolean hasRepetitionLevels()
     {
-        return field.getRepetitionLevel() > 0;
+        return levelReader.hasRepetitionLevels();
     }
 
     @Override
     public ColumnChunk readPrimitive()
     {
-        seek();
+        levelReader.seek(this::readNextPage, this::skipValues, dictionarySizeInBytes());
         ColumnChunk columnChunk;
         if (isNonNull()) {
             columnChunk = readNonNull();
@@ -164,40 +115,39 @@ public class NestedColumnReader<BufferType>
             columnChunk = readNullable();
         }
 
-        readOffset = 0;
-        nextBatchSize = 0;
+        levelReader.finishRead();
+        levelReader.updateMemoryUsage(dictionarySizeInBytes());
         return columnChunk;
     }
 
     @Override
     public void prepareNextRead(int batchSize)
     {
-        readOffset += nextBatchSize;
-        nextBatchSize = batchSize;
+        levelReader.prepareNextRead(batchSize);
     }
 
     private ColumnChunk readNullable()
     {
-        log.debug("readNullable field %s, nextBatchSize %d", field, nextBatchSize);
+        int remainingInBatch = levelReader.getNextBatchSize();
+        log.debug("readNullable field %s, nextBatchSize %d", field, remainingInBatch);
         NullableValuesBuffer<BufferType> data = createNullableValuesBuffer();
         ValidityBuffer valueIsValid = new ValidityBuffer();
         IntegersBuffer outputRepetitionLevels = new IntegersBuffer();
         IntegersBuffer outputDefinitionLevels = new IntegersBuffer();
-        int remainingInBatch = nextBatchSize;
 
         while (remainingInBatch > 0) {
-            if (remainingPageValueCount == 0) {
+            if (levelReader.getRemainingPageValueCount() == 0) {
                 if (!readNextPage()) {
-                    if (pageLastRowUnfinished && remainingInBatch == 1) {
+                    if (levelReader.isPageLastRowUnfinished() && remainingInBatch == 1) {
                         break; // No more data so the last row is closed
                     }
                     throwEndOfBatchException(remainingInBatch);
                 }
 
-                if (pageLastRowUnfinished) {
-                    int pageIndex = readUnfinishedRow();
-                    if (pageLastRowSkipped) {
-                        remainingPageValueCount -= pageIndex;
+                if (levelReader.isPageLastRowUnfinished()) {
+                    int pageIndex = levelReader.readUnfinishedRow();
+                    if (levelReader.isPageLastRowSkipped()) {
+                        levelReader.consumePageValues(pageIndex);
                         skipValues(pageIndex);
                     }
                     else {
@@ -206,8 +156,8 @@ public class NestedColumnReader<BufferType>
                             int existingValueCount = readDefinitionLevels(outputDefinitionLevels, definitionLevels);
                             readNullableValues(data, valueIsValid, outputRepetitionLevels, 0, pageIndex, definitionLevels, existingValueCount);
                         }
-                        if (pageIndex == pageValueCount) { // Current row spans more than two Parquet pages
-                            checkState(pageLastRowUnfinished, "pageLastRowUnfinished not set when run out of values to read");
+                        if (pageIndex == levelReader.getPageValueCount()) { // Current row spans more than two Parquet pages
+                            checkState(levelReader.isPageLastRowUnfinished(), "pageLastRowUnfinished not set when run out of values to read");
                             continue;
                         }
                         remainingInBatch--;
@@ -215,18 +165,17 @@ public class NestedColumnReader<BufferType>
                 }
             }
 
-            if (skip()) {
+            if (levelReader.skip(this::skipValues)) {
                 continue;
             }
-            ValueCount valueCount = getNextPositions(Math.min(rowRanges.getRowsLeftInCurrentRange(), remainingInBatch));
-            rowRanges.advanceRange(valueCount.rows + (pageLastRowUnfinished ? 1 : 0));
-            int pageValuesIndex = pageValueCount - remainingPageValueCount;
+            ValueCount valueCount = levelReader.nextBatchPositions(remainingInBatch);
+            int pageValuesIndex = levelReader.getPageValuesIndex();
 
-            int[] definitionLevels = new int[valueCount.values];
+            int[] definitionLevels = new int[valueCount.values()];
             int existingValueCount = readDefinitionLevels(outputDefinitionLevels, definitionLevels);
-            readNullableValues(data, valueIsValid, outputRepetitionLevels, pageValuesIndex, valueCount.values, definitionLevels, existingValueCount);
+            readNullableValues(data, valueIsValid, outputRepetitionLevels, pageValuesIndex, valueCount.values(), definitionLevels, existingValueCount);
 
-            remainingInBatch -= valueCount.rows;
+            remainingInBatch -= valueCount.rows();
         }
 
         int[] definitionLevels = outputDefinitionLevels.getMergedBuffer();
@@ -236,26 +185,26 @@ public class NestedColumnReader<BufferType>
 
     private ColumnChunk readNonNull()
     {
-        log.debug("readNonNull field %s, nextBatchSize %d", field, nextBatchSize);
+        int remainingInBatch = levelReader.getNextBatchSize();
+        log.debug("readNonNull field %s, nextBatchSize %d", field, remainingInBatch);
         NonNullValuesBuffer<BufferType> data = createNonNullValuesBuffer();
         IntegersBuffer outputRepetitionLevels = new IntegersBuffer();
         IntegersBuffer outputDefinitionLevels = new IntegersBuffer();
-        int remainingInBatch = nextBatchSize;
         while (remainingInBatch > 0) {
-            if (remainingPageValueCount == 0) {
+            if (levelReader.getRemainingPageValueCount() == 0) {
                 if (!readNextPage()) {
-                    if (pageLastRowUnfinished && remainingInBatch == 1) {
+                    if (levelReader.isPageLastRowUnfinished() && remainingInBatch == 1) {
                         break; // No more data so the last row is closed
                     }
                     throwEndOfBatchException(remainingInBatch);
                 }
 
-                if (pageLastRowUnfinished) {
-                    int pageIndex = readUnfinishedRow();
-                    if (pageLastRowSkipped) {
-                        remainingPageValueCount -= pageIndex;
+                if (levelReader.isPageLastRowUnfinished()) {
+                    int pageIndex = levelReader.readUnfinishedRow();
+                    if (levelReader.isPageLastRowSkipped()) {
+                        levelReader.consumePageValues(pageIndex);
                         skipValues(pageIndex);
-                        if (pageIndex == pageValueCount) { // Current row spans more than two Parquet pages
+                        if (pageIndex == levelReader.getPageValueCount()) { // Current row spans more than two Parquet pages
                             continue;
                         }
                     }
@@ -263,7 +212,7 @@ public class NestedColumnReader<BufferType>
                         if (pageIndex > 0) {
                             readNonNullValues(data, outputRepetitionLevels, outputDefinitionLevels, 0, pageIndex);
                         }
-                        if (pageIndex == pageValueCount) { // Current row spans more than two Parquet pages
+                        if (pageIndex == levelReader.getPageValueCount()) { // Current row spans more than two Parquet pages
                             continue;
                         }
                         remainingInBatch--;
@@ -271,15 +220,14 @@ public class NestedColumnReader<BufferType>
                 }
             }
 
-            if (skip()) {
+            if (levelReader.skip(this::skipValues)) {
                 continue;
             }
-            ValueCount valueCount = getNextPositions(Math.min(rowRanges.getRowsLeftInCurrentRange(), remainingInBatch));
-            rowRanges.advanceRange(valueCount.rows + (pageLastRowUnfinished ? 1 : 0));
-            int pageValuesIndex = pageValueCount - remainingPageValueCount;
-            readNonNullValues(data, outputRepetitionLevels, outputDefinitionLevels, pageValuesIndex, valueCount.values);
+            ValueCount valueCount = levelReader.nextBatchPositions(remainingInBatch);
+            int pageValuesIndex = levelReader.getPageValuesIndex();
+            readNonNullValues(data, outputRepetitionLevels, outputDefinitionLevels, pageValuesIndex, valueCount.values());
 
-            remainingInBatch -= valueCount.rows;
+            remainingInBatch -= valueCount.rows();
         }
 
         int[] definitionLevels = outputDefinitionLevels.getMergedBuffer();
@@ -287,84 +235,9 @@ public class NestedColumnReader<BufferType>
         return data.createNonNullBlock(definitionLevels, repetitionLevels);
     }
 
-    private void seek()
-    {
-        if (readOffset > 0) {
-            log.debug("seek field %s, readOffset %d, remainingPageValueCount %d, pageLastRowUnfinished %b", field, readOffset, remainingPageValueCount, pageLastRowUnfinished);
-        }
-        int remainingInBatch = readOffset;
-        while (remainingInBatch > 0) {
-            if (remainingPageValueCount == 0) {
-                remainingInBatch = skipWholePages(remainingInBatch);
-                if (!readNextPage()) {
-                    break;
-                }
-                if (pageLastRowUnfinished) {
-                    int pageIndex = readUnfinishedRow();
-                    if (pageIndex > 0) {
-                        seek(pageIndex);
-                    }
-                    if (remainingPageValueCount == 0) { // The row spans more than two Parquet pages
-                        checkState(pageLastRowUnfinished, "pageLastRowUnfinished not set when run out of values to skip");
-                        checkState(pageLastRowSkipped, "pageLastRowSkipped not set when run out of values to skip");
-                        continue;
-                    }
-                    remainingInBatch--;
-                }
-            }
-
-            int chunkSize = Math.min(remainingPageValueCount, remainingInBatch);
-            ValueCount valueCount = getNextPositions(toIntExact(chunkSize));
-
-            seek(valueCount.values);
-
-            int seek = rowRanges.seekForward(valueCount.rows + (pageLastRowUnfinished ? 1 : 0));
-            remainingInBatch -= seek - (pageLastRowUnfinished ? 1 : 0);
-        }
-    }
-
-    /**
-     * Skips the pages that are entirely covered by the rows to skip without decompressing them,
-     * using the number of rows that start in each page from the offset index. This holds also for pages
-     * that continue the last row of the previous page.
-     * The last row of a skipped page stays pending, as the next page may continue it. The regular seek finishes it
-     * when it starts the next page. A page is skipped only if at least one more row has to be skipped afterwards.
-     *
-     * @return The number of rows that are still to be skipped
-     */
-    private int skipWholePages(int remainingInBatch)
-    {
-        if (rowRanges != ALL_ROW_RANGES_ITERATOR) {
-            return remainingInBatch;
-        }
-        boolean skippedPages = false;
-        while (remainingInBatch > 0) {
-            OptionalLong pageRowCount = pageReader.getNextPageRowCount();
-            if (pageRowCount.isEmpty()) {
-                break;
-            }
-            // The unfinished row of the previous page is finished by the first row that starts in this page,
-            // so the rows finished by this page are the rows started in it. Without a pending row the first page
-            // finishes one row less. The last row of this page stays pending until the next page starts.
-            long finishedRows = pageLastRowUnfinished ? pageRowCount.orElseThrow() : pageRowCount.orElseThrow() - 1;
-            if (finishedRows >= remainingInBatch) {
-                break;
-            }
-            pageReader.skipNextPage();
-            skippedPages = true;
-            remainingInBatch -= toIntExact(finishedRows);
-            pageLastRowUnfinished = true;
-            pageLastRowSkipped = true;
-        }
-        if (skippedPages) {
-            updateMemoryUsage();
-        }
-        return remainingInBatch;
-    }
-
     private int readDefinitionLevels(IntegersBuffer outputDefinitionLevels, int[] definitionLevels)
     {
-        definitionLevelDecoder.read(definitionLevels, 0, definitionLevels.length);
+        levelReader.readDefinitionLevels(definitionLevels, 0, definitionLevels.length);
         outputDefinitionLevels.add(definitionLevels);
         return countExistingValues(field.getDefinitionLevel() - 1, definitionLevels);
     }
@@ -380,7 +253,7 @@ public class NestedColumnReader<BufferType>
     {
         long[] valueIsValidChunk;
         int nonNullCount;
-        if (pageAllValuesDefined) {
+        if (levelReader.isPageAllValuesDefined()) {
             valueIsValidChunk = allocateWords(existingValueCount, true);
             nonNullCount = existingValueCount;
         }
@@ -396,63 +269,25 @@ public class NestedColumnReader<BufferType>
                 existingValueCount,
                 field);
 
-        addRepetitionLevels(outputRepetitionLevels, pageValuesIndex, valueCount);
+        levelReader.addRepetitionLevels(outputRepetitionLevels, pageValuesIndex, valueCount);
 
         data.readNullableValues(valueDecoder, valueIsValidChunk, nonNullCount, existingValueCount);
-        remainingPageValueCount -= valueCount;
+        levelReader.consumePageValues(valueCount);
     }
 
     private void readNonNullValues(NonNullValuesBuffer<BufferType> data, IntegersBuffer outputRepetitionLevels, IntegersBuffer outputDefinitionLevels, int pageValuesIndex, int valueCount)
     {
         int[] definitionLevels = new int[valueCount];
-        definitionLevelDecoder.read(definitionLevels, 0, definitionLevels.length);
+        levelReader.readDefinitionLevels(definitionLevels, 0, definitionLevels.length);
         int existingValueCount = countExistingValues(field.getDefinitionLevel(), definitionLevels);
 
-        addRepetitionLevels(outputRepetitionLevels, pageValuesIndex, valueCount);
+        levelReader.addRepetitionLevels(outputRepetitionLevels, pageValuesIndex, valueCount);
         outputDefinitionLevels.add(definitionLevels);
 
         if (existingValueCount > 0) {
             data.readNonNullValues(valueDecoder, existingValueCount);
         }
-        remainingPageValueCount -= valueCount;
-    }
-
-    private void addRepetitionLevels(IntegersBuffer output, int pageValuesIndex, int valueCount)
-    {
-        if (!hasRepetitionLevels()) {
-            return;
-        }
-        // Safe to share without copying: readNextPage allocates a new repetition buffer for every page
-        if (valueCount == repetitionBuffer.length) {
-            output.add(repetitionBuffer);
-            return;
-        }
-        output.add(Arrays.copyOfRange(repetitionBuffer, pageValuesIndex, pageValuesIndex + valueCount));
-    }
-
-    private boolean skip()
-    {
-        long skipCount = rowRanges.skipToRangeStart();
-        if (skipCount > 0) {
-            log.debug("skipCount %d, remainingPageValueCount %d", skipCount, remainingPageValueCount);
-        }
-        if (skipCount >= remainingPageValueCount) {
-            remainingPageValueCount = 0;
-            pageLastRowUnfinished = true;
-            pageLastRowSkipped = true;
-            return true;
-        }
-        if (skipCount > 0) {
-            ValueCount toSkip = getNextPositions(toIntExact(skipCount));
-            if (toSkip.values == remainingPageValueCount) {
-                remainingPageValueCount = 0;
-                pageLastRowSkipped = true;
-                return true;
-            }
-            skipValues(toSkip.values);
-            remainingPageValueCount -= toSkip.values;
-        }
-        return false;
+        levelReader.consumePageValues(valueCount);
     }
 
     private int getValidities(int[] definitionLevels, int maxDefinitionLevel, long[] localValueIsValid)
@@ -474,7 +309,7 @@ public class NestedColumnReader<BufferType>
 
     private int countExistingValues(int minDefinitionLevel, int[] definitionLevels)
     {
-        if (pageAllValuesDefined) {
+        if (levelReader.isPageAllValuesDefined()) {
             return definitionLevels.length;
         }
         int valueCount = 0;
@@ -484,169 +319,28 @@ public class NestedColumnReader<BufferType>
         return valueCount;
     }
 
-    private int readUnfinishedRow()
-    {
-        if (!hasRepetitionLevels()) {
-            return 0;
-        }
-        int pageIndex = 0;
-        while (pageIndex < remainingPageValueCount && repetitionBuffer[pageIndex] != 0) {
-            pageIndex++;
-        }
-        return pageIndex;
-    }
-
-    /**
-     * Calculates number of values upto a desired number of rows or the end of the page, whichever comes first.
-     * Return two values:
-     * -number of rows read fully. If the end of page is reached the number of rows is always lower by 1, since
-     * the information whether the row is finished is stored in repetition levels of the next page. In that case
-     * `pageLastRowUnfinished` is set.
-     * -number of values read
-     */
-    private ValueCount getNextPositions(int desiredRowCount)
-    {
-        int valueCount = 0;
-        int rowCount = 0;
-        if (hasRepetitionLevels()) {
-            int pageValuesIndex = pageValueCount - remainingPageValueCount;
-            for (; rowCount < desiredRowCount && valueCount < remainingPageValueCount - 1; valueCount++) {
-                rowCount += castToByte(repetitionBuffer[pageValuesIndex + valueCount + 1] == 0);
-            }
-        }
-        else {
-            // Every value starts a new row
-            rowCount = Math.min(desiredRowCount, Math.max(remainingPageValueCount - 1, 0));
-            valueCount = rowCount;
-        }
-
-        boolean pageReadUptoLastValue = rowCount != desiredRowCount;
-        if (pageReadUptoLastValue) {
-            valueCount++;
-            pageLastRowUnfinished = true;
-            pageLastRowSkipped = false;
-        }
-        else {
-            pageLastRowUnfinished = false;
-        }
-
-        return new ValueCount(rowCount, valueCount);
-    }
-
-    /**
-     * Skip first `valueCount` values as a result of seek operation before reading the data
-     */
-    private void seek(int valueCount)
-    {
-        skipValues(valueCount);
-        remainingPageValueCount -= valueCount;
-        if (remainingPageValueCount == 0) {
-            pageLastRowUnfinished = true;
-            pageLastRowSkipped = true;
-        }
-    }
-
     private void skipValues(int valueCount)
     {
-        if (pageAllValuesDefined) {
-            definitionLevelDecoder.skip(valueCount);
+        if (levelReader.isPageAllValuesDefined()) {
+            levelReader.skipDefinitionLevels(valueCount);
             valueDecoder.skip(valueCount);
             return;
         }
         int[] definitionLevels = new int[valueCount];
-        definitionLevelDecoder.read(definitionLevels, 0, valueCount);
+        levelReader.readDefinitionLevels(definitionLevels, 0, valueCount);
         valueDecoder.skip(countExistingValues(field.getDefinitionLevel(), definitionLevels));
     }
 
     private boolean readNextPage()
     {
-        DataPage page = pageReader.readPage();
-        if (page == null) {
-            return false;
-        }
-
-        log.debug("readNextPage field %s, page %s, pageLastRowUnfinished %b", field, page, pageLastRowUnfinished);
-        if (page instanceof DataPageV1 dataPageV1) {
-            readFlatPageV1(dataPageV1);
-        }
-        else if (page instanceof DataPageV2 dataPageV2) {
-            readFlatPageV2(dataPageV2);
-        }
-
-        pageValueCount = page.getValueCount();
-        if (hasRepetitionLevels()) {
-            // We don't know how much values we will get in one batch so we read the whole page.
-            // This makes decoding faster unless major parts of the page are skipped.
-            // The buffer is allocated for every page: addRepetitionLevels hands it to the batch output without copying,
-            // and the output keeps it while later pages are read, so it must not be reused across pages.
-            repetitionBuffer = new int[pageValueCount];
-            repetitionLevelDecoder.read(repetitionBuffer, 0, pageValueCount);
-            pageReader.validateRepetitionLevels(page.getPageIndex(), repetitionBuffer);
-        }
-        remainingPageValueCount = pageValueCount;
-        rowRanges.resetForNewPage(page.getFirstRowIndex());
-
-        updateMemoryUsage();
-        return true;
+        return levelReader.readNextPage(
+                dictionarySizeInBytes(),
+                (encoding, valueBuffer) -> valueDecoder = createValueDecoder(decodersProvider, encoding, valueBuffer));
     }
 
-    private void updateMemoryUsage()
+    private long dictionarySizeInBytes()
     {
-        long dictionarySizeInBytes = dictionaryDecoder == null ? 0 : dictionaryDecoder.getRetainedSizeInBytes();
-        long repetitionBufferSizeInBytes = sizeOf(repetitionBuffer);
-        memoryContext.setBytes(dictionarySizeInBytes + repetitionBufferSizeInBytes + pageReader.getRetainedPageBytes());
-    }
-
-    @VisibleForTesting
-    static boolean isSingleRleRun(Slice levels, int level, int valueCount)
-    {
-        return RleBitPackingHybridDecoder.isSingleRleRun(levels, level, valueCount);
-    }
-
-    private void readFlatPageV1(DataPageV1 page)
-    {
-        Slice buffer = page.getSlice();
-        ParquetEncoding definitionEncoding = page.getDefinitionLevelEncoding();
-        ParquetEncoding repetitionEncoding = page.getRepetitionLevelEncoding();
-        int maxDefinitionLevel = field.getDefinitionLevel();
-        int maxRepetitionLevel = field.getRepetitionLevel();
-        pageAllValuesDefined = false;
-
-        checkArgument(maxDefinitionLevel == 0 || definitionEncoding == RLE, "Invalid definition level encoding: %s", definitionEncoding);
-        checkArgument(maxRepetitionLevel == 0 || repetitionEncoding == RLE, "Invalid repetition level encoding: %s", repetitionEncoding);
-
-        repetitionLevelDecoder = levelsDecoderProvider.create(maxRepetitionLevel);
-        if (maxRepetitionLevel > 0) {
-            int bufferSize = buffer.getInt(0); //  We need to read the size even if there is no repetition data
-            repetitionLevelDecoder.init(new SimpleSliceInputStream(buffer.slice(Integer.BYTES, bufferSize)));
-            buffer = buffer.slice(bufferSize + Integer.BYTES, buffer.length() - bufferSize - Integer.BYTES);
-        }
-
-        definitionLevelDecoder = levelsDecoderProvider.create(maxDefinitionLevel);
-        if (maxDefinitionLevel > 0) {
-            int bufferSize = buffer.getInt(0); // We need to read the size even if there is no definition
-            Slice definitionLevels = buffer.slice(Integer.BYTES, bufferSize);
-            definitionLevelDecoder.init(new SimpleSliceInputStream(definitionLevels));
-            pageAllValuesDefined = isSingleRleRun(definitionLevels, maxDefinitionLevel, page.getValueCount());
-            buffer = buffer.slice(bufferSize + Integer.BYTES, buffer.length() - bufferSize - Integer.BYTES);
-        }
-
-        valueDecoder = createValueDecoder(decodersProvider, page.getValueEncoding(), buffer);
-    }
-
-    private void readFlatPageV2(DataPageV2 page)
-    {
-        int maxDefinitionLevel = field.getDefinitionLevel();
-        int maxRepetitionLevel = field.getRepetitionLevel();
-
-        definitionLevelDecoder = levelsDecoderProvider.create(maxDefinitionLevel);
-        definitionLevelDecoder.init(new SimpleSliceInputStream(page.getDefinitionLevels()));
-        pageAllValuesDefined = maxDefinitionLevel > 0 && isSingleRleRun(page.getDefinitionLevels(), maxDefinitionLevel, page.getValueCount());
-
-        repetitionLevelDecoder = levelsDecoderProvider.create(maxRepetitionLevel);
-        repetitionLevelDecoder.init(new SimpleSliceInputStream(page.getRepetitionLevels()));
-
-        valueDecoder = createValueDecoder(decodersProvider, page.getDataEncoding(), page.getSlice());
+        return dictionaryDecoder == null ? 0 : dictionaryDecoder.getRetainedSizeInBytes();
     }
 
     /**
@@ -717,18 +411,20 @@ public class NestedColumnReader<BufferType>
                 return;
             }
 
-            // Only nulls
-            if (nonNullCount == 0) {
-                valueBuffers.add(columnAdapter.createBuffer(existingValueCount));
+            T outBuffer = columnAdapter.createBuffer(existingValueCount);
+            // With only nulls there is nothing to read
+            if (nonNullCount > 0) {
+                if (valueDecoder instanceof DictionaryDecoder<T> dictionaryDecoder) {
+                    dictionaryDecoder.readNullable(outBuffer, valueIsValid, 0, nonNullCount, existingValueCount);
+                }
+                else {
+                    // Read data values to a temporary array and unpack the nulls to the actual destination
+                    T tmpBuffer = columnAdapter.createTemporaryBuffer(0, nonNullCount, outBuffer);
+                    valueDecoder.read(tmpBuffer, 0, nonNullCount);
+                    columnAdapter.unpackNullValues(tmpBuffer, outBuffer, valueIsValid, 0, nonNullCount, existingValueCount);
+                }
             }
-            else {
-                // Read data values to a temporary array and unpack the nulls to the actual destination
-                T outBuffer = columnAdapter.createBuffer(existingValueCount);
-                T tmpBuffer = columnAdapter.createTemporaryBuffer(0, nonNullCount, outBuffer);
-                valueDecoder.read(tmpBuffer, 0, nonNullCount);
-                columnAdapter.unpackNullValues(tmpBuffer, outBuffer, valueIsValid, 0, nonNullCount, existingValueCount);
-                valueBuffers.add(outBuffer);
-            }
+            valueBuffers.add(outBuffer);
             totalNonNullsCount += nonNullCount;
             totalExistingValueCount += existingValueCount;
         }
@@ -811,11 +507,8 @@ public class NestedColumnReader<BufferType>
                 ids.add(dummy);
             }
             else {
-                // Read data values to a temporary array and unpack the nulls to the actual destination
-                int[] tmpBuffer = new int[nonNullCount];
-                dictionaryDecoder.readDictionaryIds(tmpBuffer, 0, nonNullCount);
                 int[] positionsBuffer = new int[existingValueCount];
-                unpackDictionaryNullId(tmpBuffer, positionsBuffer, valueIsValid, 0, existingValueCount, dictionaryDecoder.getDictionarySize());
+                dictionaryDecoder.readNullableDictionaryIds(positionsBuffer, valueIsValid, 0, nonNullCount, existingValueCount);
                 ids.add(positionsBuffer);
             }
             totalNonNullsCount += nonNullCount;
@@ -879,24 +572,4 @@ public class NestedColumnReader<BufferType>
     }
 
     private record ValidityChunk(long[] bitmap, int bitCount) {}
-
-    private static class IntegersBuffer
-    {
-        private final List<int[]> buffers = new ArrayList<>();
-
-        private void add(int[] buffer)
-        {
-            buffers.add(buffer);
-        }
-
-        private int[] getMergedBuffer()
-        {
-            if (buffers.size() == 1) {
-                return buffers.get(0);
-            }
-            return Ints.concat(buffers.toArray(int[][]::new));
-        }
-    }
-
-    record ValueCount(int rows, int values) {}
 }

@@ -99,6 +99,16 @@ final class BlockUtil
         return (int) newBytes;
     }
 
+    static Block buildBlockRegion(BlockBuilder blockBuilder, int startPosition, int length)
+    {
+        return switch (blockBuilder) {
+            case MapBlockBuilder mapBlockBuilder -> mapBlockBuilder.buildRegion(startPosition, length);
+            case ArrayBlockBuilder arrayBlockBuilder -> arrayBlockBuilder.buildRegion(startPosition, length);
+            case RowBlockBuilder rowBlockBuilder -> rowBlockBuilder.buildRegion(startPosition, length);
+            default -> blockBuilder.build().getRegion(startPosition, length);
+        };
+    }
+
     /**
      * Recalculate the <code>offsets</code> array for the specified range.
      * The returned <code>offsets</code> array contains <code>length + 1</code> integers

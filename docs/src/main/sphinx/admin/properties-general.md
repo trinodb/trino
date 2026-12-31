@@ -33,6 +33,39 @@ across nodes in the cluster. It can be disabled, when it is known that the
 output data set is not skewed, in order to avoid the overhead of hashing and
 redistributing all the data across the network.
 
+## `concurrent-metadata.enabled`
+
+- **Type:** {ref}`prop-type-boolean`
+- **Default value:** `true`
+- **Session property:** `concurrent_metadata_enabled`
+
+Look up the tables, views, and table statistics a query uses concurrently,
+instead of one after another. This shortens analysis and planning of queries
+that read many tables from a catalog with slow metadata calls, such as a
+remote metastore or REST catalog. Only connectors that support concurrent
+metadata lookups use it. Errors and access control checks are reported in the
+same order as with the property disabled.
+
+## `concurrent-metadata.max-concurrency`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `16`
+- **Minimum value:** `1`
+- **Session property:** `concurrent_metadata_max_concurrency`
+
+The maximum number of concurrent metadata lookups for a single query when
+`concurrent-metadata.enabled` is enabled.
+
+## `concurrent-metadata.max-total-concurrency`
+
+- **Type:** {ref}`prop-type-integer`
+- **Default value:** `64`
+- **Minimum value:** `1`
+
+The maximum number of concurrent metadata lookups across all queries on the
+coordinator. Lookups past this limit are made one after another, as with
+`concurrent-metadata.enabled` disabled.
+
 (file-compression)=
 ## File compression and decompression
 

@@ -106,7 +106,7 @@ public class TaskSystemTable
     public RecordCursor cursor(ConnectorTransactionHandle transactionHandle, ConnectorSession session, TupleDomain<Integer> constraint)
     {
         Builder table = InMemoryRecordSet.builder(TASK_TABLE);
-        for (TaskInfo taskInfo : taskManager.getAllTaskInfo()) {
+        for (TaskInfo taskInfo : taskManager.getAllTaskInfo(true)) {
             TaskStats stats = taskInfo.stats();
             TaskStatus taskStatus = taskInfo.taskStatus();
             table.addRow(

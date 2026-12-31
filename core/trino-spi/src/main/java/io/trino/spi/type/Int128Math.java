@@ -19,7 +19,7 @@ import java.nio.ByteOrder;
 import static io.trino.spi.type.Decimals.MAX_PRECISION;
 import static io.trino.spi.type.Decimals.longTenToNth;
 import static java.lang.Integer.toUnsignedLong;
-import static java.lang.Math.abs;
+import static java.lang.Math.multiplyHigh;
 import static java.lang.Math.unsignedMultiplyHigh;
 import static java.lang.System.arraycopy;
 import static java.util.Arrays.fill;
@@ -33,7 +33,7 @@ public final class Int128Math
     private static final int NUMBER_OF_INTS = 2 * NUMBER_OF_LONGS;
 
     private static final Int128[] POWERS_OF_TEN = new Int128[39]; // 1..10^38 (largest value < Int128.MAX_VALUE)
-    private static final Int128[] POWERS_OF_FIVE = new Int128[54]; // 5^54 is the largest value < Int128.MAX_VALUE
+    private static final Int128[] POWERS_OF_FIVE = new Int128[54]; // 1..5^53
 
     private static final long ALL_BITS_SET_64 = 0xFFFFFFFFFFFFFFFFL;
     private static final long INT_BASE = 1L << 32;
@@ -51,7 +51,7 @@ public final class Int128Math
     private static final int[] POWERS_OF_FIVES_INT = new int[MAX_POWER_OF_FIVE_INT + 1];
 
     /**
-     * 5^27 fits in 2^31.
+     * 5^27 fits in 2^63.
      */
     private static final int MAX_POWER_OF_FIVE_LONG = 27;
     /**
@@ -157,7 +157,7 @@ public final class Int128Math
 
         if (negative) {
             long tmpHigh = negateHighExact(high, low);
-            long tmpLow = negateLowExact(high, low);
+            long tmpLow = negateLow(high, low);
 
             high = tmpHigh;
             low = tmpLow;
@@ -167,7 +167,7 @@ public final class Int128Math
 
         if (negative) {
             long tmpHigh = negateHighExact(result[offset], result[offset + 1]);
-            long tmpLow = negateLowExact(result[offset], result[offset + 1]);
+            long tmpLow = negateLow(result[offset], result[offset + 1]);
 
             result[offset] = tmpHigh;
             result[offset + 1] = tmpLow;
@@ -261,7 +261,7 @@ public final class Int128Math
         boolean rightNegative = rightHigh < 0;
 
         if (leftNegative) {
-            long tmpLow = negateLowExact(leftHigh, leftLow);
+            long tmpLow = negateLow(leftHigh, leftLow);
             long tmpHigh = negateHighExact(leftHigh, leftLow);
 
             leftLow = tmpLow;
@@ -269,7 +269,7 @@ public final class Int128Math
         }
 
         if (rightNegative) {
-            long tmpLow = negateLowExact(rightHigh, rightLow);
+            long tmpLow = negateLow(rightHigh, rightLow);
             long tmpHigh = negateHighExact(rightHigh, rightLow);
 
             rightLow = tmpLow;
@@ -280,7 +280,7 @@ public final class Int128Math
 
         if (leftNegative != rightNegative) {
             long tmpHigh = negateHighExact(result[offset], result[offset + 1]);
-            long tmpLow = negateLowExact(result[offset], result[offset + 1]);
+            long tmpLow = negateLow(result[offset], result[offset + 1]);
 
             result[offset] = tmpHigh;
             result[offset + 1] = tmpLow;
@@ -348,21 +348,7 @@ public final class Int128Math
 
     public static Int128 multiply(long left, long right)
     {
-        boolean rightNegative = right < 0;
-        boolean leftNegative = left < 0;
-        left = abs(left);
-        right = abs(right);
-
-        long resultLow = left * right;
-        long resultHigh = Math.multiplyHigh(left, right);
-
-        if (leftNegative != rightNegative) {
-            return Int128.valueOf(
-                    negateHighExact(resultHigh, resultLow),
-                    negateLowExact(resultHigh, resultLow));
-        }
-
-        return Int128.valueOf(resultHigh, resultLow);
+        return Int128.valueOf(multiplyHigh(left, right), left * right);
     }
 
     /**
@@ -646,7 +632,7 @@ public final class Int128Math
     {
         return Int128.valueOf(
                 negateHighExact(value.getHigh(), value.getLow()),
-                negateLowExact(value.getHigh(), value.getLow()));
+                negateLow(value.getHigh(), value.getLow()));
     }
 
     private static void negate(long[] value, int offset)
@@ -675,11 +661,6 @@ public final class Int128Math
     private static long negateLow(long unusedHigh, long low)
     {
         return -low;
-    }
-
-    private static long negateLowExact(long high, long low)
-    {
-        return negateLow(high, low);
     }
 
     private static void scaleDownRoundUp(long high, long low, int scaleFactor, long[] result, int offset)
@@ -718,7 +699,7 @@ public final class Int128Math
     {
         boolean negative = high < 0;
         if (negative) {
-            long tmpLow = negateLowExact(high, low);
+            long tmpLow = negateLow(high, low);
             long tmpHigh = negateHighExact(high, low);
 
             low = tmpLow;
@@ -768,8 +749,8 @@ public final class Int128Math
     }
 
     /**
-     * Scale down the value for 10**tenScale (this := this / 5**tenScale). This
-     * method rounds-up, eg 44/10=4, 44/10=5.
+     * Scale down the value for 10**tenScale (result := decimal / 10**tenScale).
+     * When roundUp is true, rounds half up (e.g. 44/10=4, 45/10=5).
      */
     private static void scaleDownTen(long high, long low, int tenScale, long[] result, int offset, boolean roundUp)
     {
@@ -802,6 +783,14 @@ public final class Int128Math
         }
 
         if (shift == 0) {
+            result[offset] = high;
+            result[offset + 1] = low;
+            return;
+        }
+
+        if (shift >= 128) {
+            result[offset] = 0;
+            result[offset + 1] = 0;
             return;
         }
 
@@ -811,6 +800,12 @@ public final class Int128Math
 
             low = (high << 1 << (63 - shift)) | (low >>> shift);
             high = high >> shift;
+        }
+        else if (shift == 64) {
+            needsRounding = roundUp && low < 0;
+
+            low = high;
+            high = 0;
         }
         else {
             needsRounding = roundUp && (high & (1L << (shift - 64 - 1))) != 0;
@@ -846,16 +841,16 @@ public final class Int128Math
         boolean quotientIsNegative = (dividendIsNegative != divisorIsNegative);
 
         if (dividendIsNegative) {
-            long tmpLow = negateLowExact(dividendHigh, dividendLow);
-            long tmpHigh = negateHighExact(dividendHigh, dividendLow);
+            long tmpLow = negateLow(dividendHigh, dividendLow);
+            long tmpHigh = negateHigh(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
             dividendHigh = tmpHigh;
         }
 
         if (divisorIsNegative) {
-            long tmpLow = negateLowExact(divisorHigh, divisorLow);
-            long tmpHigh = negateHighExact(divisorHigh, divisorLow);
+            long tmpLow = negateLow(divisorHigh, divisorLow);
+            long tmpHigh = negateHigh(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
             divisorHigh = tmpHigh;
@@ -863,11 +858,13 @@ public final class Int128Math
 
         dividePositives(dividendHigh, dividendLow, 0, divisorHigh, divisorLow, 0, quotient, remainder);
 
+        checkUnsignedMagnitudeFitsSigned(quotient[0], quotient[1], quotientIsNegative);
+
         if (quotientIsNegative) {
-            // negateExact not needed since all positive values can be negated without overflow
             negate(quotient, 0);
 
-            if ((remainder[0] != 0 || remainder[1] != 0)) {
+            // Remainder is non-zero only when |divisor| >= 2, so quotient <= 2^126 and decrement cannot overflow
+            if (remainder[0] != 0 || remainder[1] != 0) {
                 decrementUnsafe(quotient, 0);
             }
         }
@@ -886,41 +883,41 @@ public final class Int128Math
         }
 
         long[] quotient = new long[2];
-        long[] remainder = new long[2];
 
         boolean dividendIsNegative = dividendHigh < 0;
         boolean divisorIsNegative = divisorHigh < 0;
         boolean quotientIsNegative = (dividendIsNegative != divisorIsNegative);
 
         if (dividendIsNegative) {
-            long tmpLow = negateLowExact(dividendHigh, dividendLow);
-            long tmpHigh = negateHighExact(dividendHigh, dividendLow);
+            long tmpLow = negateLow(dividendHigh, dividendLow);
+            long tmpHigh = negateHigh(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
             dividendHigh = tmpHigh;
         }
 
         if (divisorIsNegative) {
-            long tmpLow = negateLowExact(divisorHigh, divisorLow);
-            long tmpHigh = negateHighExact(divisorHigh, divisorLow);
+            long tmpLow = negateLow(divisorHigh, divisorLow);
+            long tmpHigh = negateHigh(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
             divisorHigh = tmpHigh;
         }
 
-        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, remainder);
+        boolean shouldRoundUp = dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, null);
 
-        // if (2 * remainder >= divisor) - increment quotient by one
-        shiftLeft(remainder, 1);
-        long remainderLow = remainder[1];
-        long remainderHigh = remainder[0];
-
-        if (compareUnsigned(remainderHigh, remainderLow, divisorHigh, divisorLow) >= 0) {
+        long truncatedQuotientHigh = quotient[0];
+        if (shouldRoundUp) {
             incrementUnsafe(quotient, 0);
+            // Rounding 2^128 - 1 up wraps the unsigned quotient to 0, clearing the high bit
+            if (truncatedQuotientHigh < 0 && quotient[0] == 0) {
+                throw overflowException();
+            }
         }
 
+        checkUnsignedMagnitudeFitsSigned(quotient[0], quotient[1], quotientIsNegative);
+
         if (quotientIsNegative) {
-            // negateExact not needed since all positive values can be negated without overflow
             negate(quotient, 0);
         }
 
@@ -948,39 +945,64 @@ public final class Int128Math
 
     public static Int128 remainder(long dividendHigh, long dividendLow, int dividendScaleFactor, long divisorHigh, long divisorLow, int divisorScaleFactor)
     {
-        long[] quotient = new long[2];
         long[] remainder = new long[2];
 
         boolean dividendIsNegative = dividendHigh < 0;
         boolean divisorIsNegative = divisorHigh < 0;
 
         if (dividendIsNegative) {
-            long tmpLow = negateLowExact(dividendHigh, dividendLow);
-            long tmpHigh = negateHighExact(dividendHigh, dividendLow);
+            long tmpLow = negateLow(dividendHigh, dividendLow);
+            long tmpHigh = negateHigh(dividendHigh, dividendLow);
 
             dividendLow = tmpLow;
             dividendHigh = tmpHigh;
         }
 
         if (divisorIsNegative) {
-            long tmpLow = negateLowExact(divisorHigh, divisorLow);
-            long tmpHigh = negateHighExact(divisorHigh, divisorLow);
+            long tmpLow = negateLow(divisorHigh, divisorLow);
+            long tmpHigh = negateHigh(divisorHigh, divisorLow);
 
             divisorLow = tmpLow;
             divisorHigh = tmpHigh;
         }
 
-        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, quotient, remainder);
+        dividePositives(dividendHigh, dividendLow, dividendScaleFactor, divisorHigh, divisorLow, divisorScaleFactor, null, remainder);
+
+        checkUnsignedMagnitudeFitsSigned(remainder[0], remainder[1], dividendIsNegative);
 
         if (dividendIsNegative) {
-            // negateExact not needed since all positive values can be negated without overflow
             negate(remainder, 0);
         }
 
         return Int128.valueOf(remainder);
     }
 
-    private static void dividePositives(long dividendHigh, long dividendLow, int dividendScaleFactor, long divisorHigh, long divisorLow, int divisorScaleFactor, long[] quotient, long[] remainder)
+    /**
+     * Checks that an unsigned 128-bit magnitude fits in signed {@link Int128} once the sign is applied.
+     * Unsigned {@code 2^127} ({@code Long.MIN_VALUE}, 0) fits only when negative, where it negates to {@link Int128#MIN_VALUE}.
+     */
+    private static void checkUnsignedMagnitudeFitsSigned(long high, long low, boolean negative)
+    {
+        if (high < 0 && (!negative || high != Long.MIN_VALUE || low != 0)) {
+            throw overflowException();
+        }
+    }
+
+    /**
+     * Divides unsigned {@code dividend * 10^dividendScaleFactor} by unsigned {@code divisor * 10^divisorScaleFactor}.
+     * Either {@code quotient} or {@code remainder} may be {@code null} to skip packing and 128-bit overflow checks for
+     * that output. When {@code remainder} is {@code null}, returns whether {@code 2 * remainder >= rescaledDivisor}
+     * (HALF_UP rounding decision); otherwise returns {@code false}.
+     */
+    private static boolean dividePositives(
+            long dividendHigh,
+            long dividendLow,
+            int dividendScaleFactor,
+            long divisorHigh,
+            long divisorLow,
+            int divisorScaleFactor,
+            long[] quotient,
+            long[] remainder)
     {
         if (divisorHigh == 0 && divisorLow == 0) {
             throw divisionByZeroException();
@@ -1010,10 +1032,15 @@ public final class Int128Math
         }
 
         int[] multiPrecisionQuotient = new int[NUMBER_OF_INTS * 2];
-        divideUnsignedMultiPrecision(dividend, divisor, multiPrecisionQuotient);
+        boolean shouldRoundUp = divideUnsignedMultiPrecision(dividend, divisor, multiPrecisionQuotient, remainder != null);
 
-        pack(multiPrecisionQuotient, quotient);
-        pack(dividend, remainder);
+        if (quotient != null) {
+            pack(multiPrecisionQuotient, quotient);
+        }
+        if (remainder != null) {
+            pack(dividend, remainder);
+        }
+        return shouldRoundUp;
     }
 
     /**
@@ -1024,7 +1051,7 @@ public final class Int128Math
         if (shift <= MAX_POWER_OF_FIVE_INT) {
             multiply256Destructive(value, POWERS_OF_FIVES_INT[shift]);
         }
-        else if (shift < MAX_POWER_OF_TEN_LONG) {
+        else if (shift <= MAX_POWER_OF_FIVE_LONG) {
             multiply256Destructive(value, POWERS_OF_FIVE_LONG[shift]);
         }
         else {
@@ -1033,10 +1060,13 @@ public final class Int128Math
     }
 
     /**
-     * Divides mutableDividend / mutable divisor
-     * Places remainder in first argument and quotient in the last argument
+     * Divides mutable unsigned {@code dividend} by mutable unsigned {@code divisor}, placing the quotient in {@code quotient}.
+     * When {@code computeRemainder} is {@code true}, {@code dividend} is updated to hold the un-normalized remainder and
+     * {@code false} is returned. When {@code computeRemainder} is {@code false}, {@code dividend} does not hold the remainder
+     * (on the one-word divisor path it holds the quotient; on the multi-word path it holds the normalized remainder), and the
+     * return value is the HALF_UP rounding decision ({@code 2 * remainder >= divisor}).
      */
-    private static void divideUnsignedMultiPrecision(int[] dividend, int[] divisor, int[] quotient)
+    private static boolean divideUnsignedMultiPrecision(int[] dividend, int[] divisor, int[] quotient, boolean computeRemainder)
     {
         checkArgument(dividend.length == NUMBER_OF_INTS * 2 + 1);
         checkArgument(divisor.length == NUMBER_OF_INTS * 2);
@@ -1046,16 +1076,19 @@ public final class Int128Math
         int dividendLength = digitsInIntegerBase(dividend);
 
         if (dividendLength < divisorLength) {
-            return;
+            return !computeRemainder && isTwiceAtLeast(dividend, divisor, divisorLength);
         }
 
         if (divisorLength == 1) {
             int remainder = divideUnsignedMultiPrecision(dividend, dividendLength, divisor[0]);
             checkState(dividend[dividend.length - 1] == 0);
             arraycopy(dividend, 0, quotient, 0, quotient.length);
-            fill(dividend, 0);
-            dividend[0] = remainder;
-            return;
+            if (computeRemainder) {
+                fill(dividend, 0);
+                dividend[0] = remainder;
+                return false;
+            }
+            return (toUnsignedLong(remainder) << 1) >= toUnsignedLong(divisor[0]);
         }
 
         // normalize divisor. Most significant divisor word must be > BASE/2
@@ -1067,8 +1100,34 @@ public final class Int128Math
 
         divideKnuthNormalized(dividend, normalizedDividendLength, divisor, divisorLength, quotient);
 
-        // un-normalize remainder which is stored in dividend
-        shiftRightMultiPrecision(dividend, normalizedDividendLength, nlz);
+        if (computeRemainder) {
+            // un-normalize remainder which is stored in dividend
+            shiftRightMultiPrecision(dividend, normalizedDividendLength, nlz);
+            return false;
+        }
+
+        // Both remainder (in dividend) and divisor are scaled by 2^nlz, so 2 * remainder >= divisor is preserved
+        return isTwiceAtLeast(dividend, divisor, divisorLength);
+    }
+
+    /**
+     * Returns true if {@code 2 * remainder >= divisor} for unsigned multi-precision integers
+     * where {@code remainder < divisor} and both fit in {@code length} 32-bit words.
+     */
+    private static boolean isTwiceAtLeast(int[] remainder, int[] divisor, int length)
+    {
+        if (remainder[length - 1] < 0) {
+            // Shifting remainder left by 1 carries out past length words, so 2 * remainder >= 2^(32 * length) > divisor
+            return true;
+        }
+        for (int i = length - 1; i > 0; i--) {
+            int doubled = (remainder[i] << 1) | (remainder[i - 1] >>> 31);
+            int comparison = Integer.compareUnsigned(doubled, divisor[i]);
+            if (comparison != 0) {
+                return comparison > 0;
+            }
+        }
+        return Integer.compareUnsigned(remainder[0] << 1, divisor[0]) >= 0;
     }
 
     private static void divideKnuthNormalized(int[] remainder, int dividendLength, int[] divisor, int divisorLength, int[] quotient)

@@ -53,6 +53,7 @@ import static com.google.common.base.Preconditions.checkState;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.parquet.ParquetCompressionUtils.decompress;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
+import static java.lang.Math.toIntExact;
 import static java.util.Objects.requireNonNull;
 
 public final class PageReader
@@ -91,7 +92,8 @@ public final class PageReader
     private final long rowGroupRowCount;
 
     /**
-     * @param columnChunkOffsetIndexLoader loads the offset index of the whole column chunk, which allows to skip pages. May return null if the index is not usable
+     * @param columnChunkOffsetIndexLoader loads the offset index of the pages to read from the column chunk, which allows to skip pages. It has the same pages as
+     *         {@code offsetIndex} when that is given. May return null if the index is not usable
      * @param rowGroupRowCount the number of rows in the row group of the column chunk
      */
     public static PageReader createPageReader(
@@ -122,6 +124,7 @@ public final class PageReader
                 columnChunk,
                 offsetIndex,
                 columnChunkOffsetIndexLoader,
+                rowGroupRowCount,
                 columnDecryptionContext,
                 maxPageSizeInBytes);
 
@@ -203,8 +206,8 @@ public final class PageReader
 
     /**
      * Returns the number of rows that start in the next data page, if the column chunk has a usable offset index.
-     * The row count is the difference between the first row indexes of this and the next page, which holds for
-     * pages starting on a row boundary as well as for pages continuing the last row of the previous page.
+     * The row count is the difference between the first row indexes of this page and the page after it in the column chunk, which may be left out
+     * of an offset index filtered by row ranges. This holds for pages starting on a row boundary as well as for pages continuing the last row of the previous page.
      * The offset index is loaded at most once, when a row count or the location of a page is first needed.
      * It is empty when there is no usable offset index, or the next page starts no row and so cannot be skipped by its row count.
      */
@@ -217,28 +220,72 @@ public final class PageReader
         if (offsetIndex == null) {
             return OptionalLong.empty();
         }
+        int pageIndex = getNextIndexedPageIndex(offsetIndex);
+        long rowCount = getRowCount(offsetIndex, pageIndex);
+        return rowCount > 0 ? OptionalLong.of(rowCount) : OptionalLong.empty();
+    }
+
+    /**
+     * Returns the next data pages of a column which has exactly one value per row, as its offset index gives them, without reading them.
+     * The pages run up to the given count or to the first page which starts no row, and none are returned when there is no usable offset index.
+     * The value counts from the offset index are verified for the pages whose headers were already read.
+     */
+    public List<IndexedPage> getNextIndexedPagesOfFlatColumn(int maxPageCount)
+    {
+        checkArgument(maxPageCount > 0, "maxPageCount must be positive");
+        if (!hasNext()) {
+            return ImmutableList.of();
+        }
+        OffsetIndex offsetIndex = getColumnChunkOffsetIndex();
+        if (offsetIndex == null) {
+            return ImmutableList.of();
+        }
+        int pageIndex = getNextIndexedPageIndex(offsetIndex);
+        if (columnChunkIterator == null) {
+            // The pages are validated while they are read, so the index of the next page is known only from its header
+            long rowCount = getRowCount(offsetIndex, pageIndex);
+            if (rowCount <= 0) {
+                return ImmutableList.of();
+            }
+            verifyValueCount(getNextPage(), rowCount);
+            return ImmutableList.of(createIndexedPage(offsetIndex, pageIndex, rowCount));
+        }
+        ImmutableList.Builder<IndexedPage> pages = ImmutableList.builder();
+        Iterator<BufferedPage> bufferedPageIterator = bufferedPages.iterator();
+        int pageCount = offsetIndex.getPageCount();
+        for (int index = pageIndex; index < pageCount && index - pageIndex < maxPageCount; index++) {
+            long rowCount = getRowCount(offsetIndex, index);
+            if (rowCount <= 0) {
+                break;
+            }
+            if (bufferedPageIterator.hasNext()) {
+                verifyValueCount((DataPage) bufferedPageIterator.next().page(), rowCount);
+            }
+            pages.add(createIndexedPage(offsetIndex, index, rowCount));
+        }
+        return pages.build();
+    }
+
+    // Returns the index of the next data page in the offset index, which must have a page for it
+    private int getNextIndexedPageIndex(OffsetIndex offsetIndex)
+    {
         int pageIndex = getNextDataPageIndex();
         int pageCount = offsetIndex.getPageCount();
         if (pageIndex >= pageCount) {
             throw new ParquetDecodingException("Offset index of column %s in %s has %s pages, but the next data page is %s".formatted(columnPath.toDotString(), dataSourceId, pageCount, pageIndex));
         }
-        long firstRowIndex = offsetIndex.getFirstRowIndex(pageIndex);
-        long nextFirstRowIndex = pageIndex + 1 < pageCount ? offsetIndex.getFirstRowIndex(pageIndex + 1) : rowGroupRowCount;
-        long rowCount = nextFirstRowIndex - firstRowIndex;
-        return rowCount > 0 ? OptionalLong.of(rowCount) : OptionalLong.empty();
+        return pageIndex;
     }
 
-    /**
-     * Returns the number of values in the next data page of a column which has exactly one value per row, if its offset index allows to skip it.
-     * The value count from the offset index is verified when the header of the page was already read.
-     */
-    public OptionalLong getNextPageValueCountOfFlatColumn()
+    private static IndexedPage createIndexedPage(OffsetIndex offsetIndex, int pageIndex, long rowCount)
     {
-        OptionalLong rowCount = getNextPageRowCount();
-        if (rowCount.isPresent() && (!bufferedPages.isEmpty() || columnChunkIterator == null)) {
-            verifyValueCount(getNextPage(), rowCount.orElseThrow());
-        }
-        return rowCount;
+        return new IndexedPage(offsetIndex.getFirstRowIndex(pageIndex), toIntExact(rowCount), offsetIndex.getCompressedPageSize(pageIndex));
+    }
+
+    private long getRowCount(OffsetIndex offsetIndex, int pageIndex)
+    {
+        // The offset index may hold only some pages of the column chunk, so the end of a page is not the start of the next one in the index
+        return offsetIndex.getLastRowIndex(pageIndex, rowGroupRowCount) + 1 - offsetIndex.getFirstRowIndex(pageIndex);
     }
 
     /**
@@ -341,10 +388,25 @@ public final class PageReader
         }
     }
 
-    public DictionaryPage readDictionaryPage()
+    private void checkDictionaryCanBeRead()
     {
         checkState(!dictionaryAlreadyRead, "Dictionary was already read");
         checkState(dataPageReadCount == 0, "Dictionary has to be read first but %s was read already", dataPageReadCount);
+    }
+
+    void skipDictionaryPage()
+    {
+        checkDictionaryCanBeRead();
+        dictionaryAlreadyRead = true;
+        if (peekCompressedPage() instanceof DictionaryPage) {
+            nextCompressedPage();
+            releaseCurrentPage();
+        }
+    }
+
+    public DictionaryPage readDictionaryPage()
+    {
+        checkDictionaryCanBeRead();
         dictionaryAlreadyRead = true;
         if (!(peekCompressedPage() instanceof DictionaryPage)) {
             return null;
@@ -405,9 +467,10 @@ public final class PageReader
      */
     private int getNextDataPageIndex()
     {
-        if (bufferedPages.isEmpty() && columnChunkIterator != null) {
+        if (columnChunkIterator != null) {
             verifyDictionaryPageRead();
-            return columnChunkIterator.getNextDataPageIndex();
+            // The buffered pages were read from the column chunk, and they are all data pages once the dictionary was read
+            return columnChunkIterator.getNextDataPageIndex() - bufferedPages.size();
         }
         return getNextPage().getPageIndex();
     }
@@ -651,6 +714,19 @@ public final class PageReader
                     + dataPageV2.getSlice().length();
         }
         return page.getSlice().length();
+    }
+
+    /**
+     * A data page of a column which has exactly one value per row, as its offset index gives it.
+     */
+    public record IndexedPage(long firstRowIndex, int valueCount, int compressedSize)
+    {
+        public IndexedPage
+        {
+            checkArgument(firstRowIndex >= 0, "firstRowIndex is negative");
+            checkArgument(valueCount > 0, "valueCount must be positive");
+            checkArgument(compressedSize > 0, "compressedSize must be positive");
+        }
     }
 
     private record BufferedPage(Page page, long retainedBytes, boolean owned)

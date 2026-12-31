@@ -57,12 +57,12 @@ import java.util.stream.Stream;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.parquet.ParquetEncoding.DELTA_BINARY_PACKED;
 import static io.trino.parquet.ParquetEncoding.PLAIN;
 import static io.trino.parquet.ParquetEncoding.PLAIN_DICTIONARY;
 import static io.trino.parquet.ParquetEncoding.RLE_DICTIONARY;
 import static io.trino.parquet.ValuesType.VALUES;
 import static io.trino.testing.DataProviders.cartesianProduct;
-import static io.trino.testing.DataProviders.concat;
 import static io.trino.testing.DataProviders.toDataProvider;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -72,23 +72,24 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_CLASS;
 @TestInstance(PER_CLASS)
 public abstract class AbstractValueDecodersTest
 {
-    private static final Object[][] SMALL_SIZE_RUNNERS = Stream.of(
-                    ImmutableList.of(fullDecoder()),
+    private static final List<Runner<?>> SMALL_SIZE_RUNNERS = Stream.of(
+                    ImmutableList.<Runner<?>>of(fullDecoder()),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::batchDecode, 1, 12),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::skippedBatchDecode, 0, 12))
             .flatMap(List::stream)
-            .collect(toDataProvider());
+            .collect(toImmutableList());
 
-    private static final Object[][] LARGE_SIZE_RUNNERS = Stream.of(
-                    ImmutableList.of(fullDecoder(), skipToBlockStart()),
+    private static final List<Runner<?>> LARGE_SIZE_RUNNERS = Stream.of(
+                    ImmutableList.<Runner<?>>of(fullDecoder(), skipToBlockStart()),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::batchDecode, 7, 8, 9, 31, 32, 33, 1024),
                     generateRunnerForBatchSize(AbstractValueDecodersTest::skippedBatchDecode, 7, 8, 9, 31, 32, 33, 1024))
             .flatMap(List::stream)
-            .collect(toDataProvider());
+            .collect(toImmutableList());
 
-    private static final Object[][] RUNNERS_AND_SIZES = concat(
-            cartesianProduct(SMALL_SIZE_RUNNERS, Stream.of(10).collect(toDataProvider())),
-            cartesianProduct(LARGE_SIZE_RUNNERS, Stream.of(10_000).collect(toDataProvider())));
+    private static final Object[][] RUNNERS_AND_SIZES = new Object[][] {
+            {SMALL_SIZE_RUNNERS, 10},
+            {LARGE_SIZE_RUNNERS, 10_000},
+    };
 
     protected abstract Object[][] tests();
 
@@ -103,7 +104,7 @@ public abstract class AbstractValueDecodersTest
             TestType<T> testType,
             ParquetEncoding encoding,
             InputDataProvider inputDataProvider,
-            Runner<T> runner,
+            List<Runner<T>> runners,
             int dataSize)
     {
         PrimitiveField field = testType.field();
@@ -121,27 +122,33 @@ public abstract class AbstractValueDecodersTest
                 throw new UncheckedIOException(e);
             }
         });
-        ValuesReader valuesReader = getApacheParquetReader(encoding, field, dictionary);
-        ValueDecoder<T> apacheValuesDecoder = testType.apacheValuesDecoderProvider().apply(valuesReader);
-
         Optional<ValueDecoder<T>> dictionaryDecoder = dictionaryPage.map(page -> DictionaryDecoder.getDictionaryDecoder(
                 page,
                 testType.columnAdapter(),
                 testType.optimizedValuesDecoderProvider().create(PLAIN),
                 field.isRequired(),
                 false));
-        ValueDecoder<T> optimizedValuesDecoder = dictionaryDecoder.orElseGet(() -> testType.optimizedValuesDecoderProvider().create(encoding));
 
-        apacheValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
-        optimizedValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
         ColumnAdapter<T> columnAdapter = testType.columnAdapter();
-        T apacheValuesDecoderResult = columnAdapter.createBuffer(dataSize);
-        T optimizedValuesDecoderResult = columnAdapter.createBuffer(dataSize);
+        for (Runner<T> runner : runners) {
+            ValuesReader valuesReader = getApacheParquetReader(encoding, field, dictionary);
+            ValueDecoder<T> apacheValuesDecoder = testType.apacheValuesDecoderProvider().apply(valuesReader);
+            ValueDecoder<T> optimizedValuesDecoder = dictionaryDecoder.orElseGet(() -> testType.optimizedValuesDecoderProvider().create(encoding));
 
-        runner.run(apacheValuesDecoder, apacheValuesDecoderResult, dataSize);
-        runner.run(optimizedValuesDecoder, optimizedValuesDecoderResult, dataSize);
+            apacheValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
+            optimizedValuesDecoder.init(new SimpleSliceInputStream(dataBuffer.dataPage()));
+            T apacheValuesDecoderResult = columnAdapter.createBuffer(dataSize);
+            T optimizedValuesDecoderResult = columnAdapter.createBuffer(dataSize);
 
-        testType.assertion().accept(optimizedValuesDecoderResult, apacheValuesDecoderResult);
+            try {
+                runner.run(apacheValuesDecoder, apacheValuesDecoderResult, dataSize);
+                runner.run(optimizedValuesDecoder, optimizedValuesDecoderResult, dataSize);
+                testType.assertion().accept(optimizedValuesDecoderResult, apacheValuesDecoderResult);
+            }
+            catch (AssertionError | RuntimeException e) {
+                throw new AssertionError("Failed for runner " + runner, e);
+            }
+        }
     }
 
     interface Runner<T>
@@ -217,6 +224,60 @@ public abstract class AbstractValueDecodersTest
                 Arrays.stream(inputDataProviders).collect(toDataProvider()));
     }
 
+    /// Delta binary packed rows with vectorized decoding enabled, which takes effect only where the hardware supports it, in the default blocks
+    /// of 4 miniblocks of 32 values, in blocks of 16 miniblocks of 32 values, so the last block holds several miniblocks, and in blocks of one
+    /// miniblock of 128 values
+    static <T> Object[][] vectorizedDeltaTestArgs(TestType<T> vectorizedTestType, InputDataProvider[] inputDataProviders)
+    {
+        PrimitiveTypeName typeName = vectorizedTestType.field().getDescriptor().getPrimitiveType().getPrimitiveTypeName();
+        InputDataProvider[] blockShapes = Arrays.stream(inputDataProviders)
+                .flatMap(inputDataProvider -> Stream.of(
+                        inputDataProvider,
+                        createDeltaBlockShapeInputDataProvider(inputDataProvider, typeName, 512, 16),
+                        createDeltaBlockShapeInputDataProvider(inputDataProvider, typeName, 128, 1)))
+                .map(AbstractValueDecodersTest::createVectorizedInputDataProvider)
+                .toArray(InputDataProvider[]::new);
+        return testArgs(vectorizedTestType, ImmutableList.of(DELTA_BINARY_PACKED), blockShapes);
+    }
+
+    /// Labels the input of rows with vectorized decoding enabled, so their names differ from the rows without it
+    static InputDataProvider createVectorizedInputDataProvider(InputDataProvider inputDataProvider)
+    {
+        return new InputDataProvider()
+        {
+            @Override
+            public DataBuffer write(ValuesWriter valuesWriter, int dataSize)
+            {
+                return inputDataProvider.write(valuesWriter, dataSize);
+            }
+
+            @Override
+            public String toString()
+            {
+                return "vectorized " + inputDataProvider;
+            }
+        };
+    }
+
+    private static InputDataProvider createDeltaBlockShapeInputDataProvider(InputDataProvider inputDataProvider, PrimitiveTypeName typeName, int blockSize, int miniBlockCount)
+    {
+        return new InputDataProvider()
+        {
+            @Override
+            public DataBuffer write(ValuesWriter valuesWriter, int dataSize)
+            {
+                // Replaces the default delta writer to choose the block shape
+                return inputDataProvider.write(TestingValuesWriters.getDeltaBinaryPackingValuesWriter(typeName, blockSize, miniBlockCount), dataSize);
+            }
+
+            @Override
+            public String toString()
+            {
+                return inputDataProvider + " block(" + blockSize + "/" + miniBlockCount + ")";
+            }
+        };
+    }
+
     static ValuesReader getApacheParquetReader(ParquetEncoding encoding, PrimitiveField field, Optional<Dictionary> dictionary)
     {
         if (encoding == RLE_DICTIONARY || encoding == PLAIN_DICTIONARY) {
@@ -230,7 +291,9 @@ public abstract class AbstractValueDecodersTest
     {
         byte[] buffer = input.readBytes();
         try {
-            reader.initFromPage(0, ByteBufferInputStream.wrap(ByteBuffer.wrap(buffer, 0, buffer.length)));
+            // BYTE_STREAM_SPLIT readers reject a page with more values than the value count, and a BYTE_STREAM_SPLIT page holds at most one value per byte;
+            // the other readers used here ignore the count
+            reader.initFromPage(buffer.length, ByteBufferInputStream.wrap(ByteBuffer.wrap(buffer, 0, buffer.length)));
         }
         catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -278,7 +341,7 @@ public abstract class AbstractValueDecodersTest
             @Override
             public void run(ValueDecoder<T> decoder, T data, int size)
             {
-                // The skip ends where the second block of the delta encoding starts
+                // With the default delta blocks of 128 values, the skip ends where the second block starts
                 decoder.read(data, 0, 1);
                 decoder.skip(128);
                 decoder.read(data, 129, size - 129);

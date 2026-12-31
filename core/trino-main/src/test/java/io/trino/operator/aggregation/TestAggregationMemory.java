@@ -229,7 +229,7 @@ public class TestAggregationMemory
         AggregatorFactory partialFactory = function.createAggregatorFactory(PARTIAL, channels, OptionalInt.empty());
         AggregatorFactory factory = function.createAggregatorFactory(step, step.isInputRaw() ? channels : ImmutableList.of(0), OptionalInt.empty());
         GroupedAggregator groupedAggregator = factory.createGroupedAggregator(new AggregationMetrics());
-        Aggregator globalAggregator = factory.createAggregator(new AggregationMetrics());
+        Aggregator globalAggregator = factory.createAggregator();
         long groupedEmptySize = groupedAggregator.getEstimatedSize();
         long globalEmptySize = globalAggregator.getEstimatedSize();
         for (Input input : inputs) {

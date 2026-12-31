@@ -13,6 +13,8 @@
  */
 package io.trino.execution;
 
+import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.ListenableFuture;
 import com.google.errorprone.annotations.ThreadSafe;
 import com.google.inject.Inject;
@@ -399,18 +401,25 @@ public class QueryManager
      */
     private void enforceMemoryLimits()
     {
-        List<QueryExecution> runningQueries = queryTracker.getAllQueries().stream()
-                .filter(query -> query.getState() == RUNNING)
-                .collect(toImmutableList());
-        memoryManager.process(runningQueries, this::getQueries);
+        ImmutableList.Builder<QueryExecution> runningQueries = ImmutableList.builder();
+        for (QueryExecution query : queryTracker.getAllQueries()) {
+            if (query.getState() == RUNNING) {
+                runningQueries.add(query);
+            }
+        }
+        memoryManager.process(runningQueries.build(), queryTracker::tryGetQuery);
     }
 
     /**
      * Enforce query CPU time limits
      */
-    private void enforceCpuLimits()
+    @VisibleForTesting
+    void enforceCpuLimits()
     {
         for (QueryExecution query : queryTracker.getAllQueries()) {
+            if (query.isDone()) {
+                continue;
+            }
             Duration cpuTime = query.getTotalCpuTime();
             Duration sessionLimit = getQueryMaxCpuTime(query.getSession());
             Duration limit = min(maxQueryCpuTime, sessionLimit);
@@ -423,9 +432,13 @@ public class QueryManager
     /**
      * Enforce query scan physical bytes limits
      */
-    private void enforceScanLimits()
+    @VisibleForTesting
+    void enforceScanLimits()
     {
         for (QueryExecution query : queryTracker.getAllQueries()) {
+            if (query.isDone()) {
+                continue;
+            }
             Optional<DataSize> limitOpt = getQueryMaxScanPhysicalBytes(query.getSession());
             if (maxQueryScanPhysicalBytes.isPresent()) {
                 limitOpt = limitOpt
@@ -434,7 +447,7 @@ public class QueryManager
             }
 
             limitOpt.ifPresent(limit -> {
-                DataSize scan = query.getBasicQueryInfo().getQueryStats().getPhysicalInputDataSize();
+                DataSize scan = query.getPhysicalInputDataSize();
                 if (scan.compareTo(limit) > 0) {
                     query.fail(new ExceededScanLimitException(limit));
                 }
@@ -445,7 +458,8 @@ public class QueryManager
     /**
      * Enforce query write physical bytes limits
      */
-    private void enforceWriteLimits()
+    @VisibleForTesting
+    void enforceWriteLimits()
     {
         for (QueryExecution query : queryTracker.getAllQueries()) {
             if (query.isDone() || query.getState() == FINISHING) {
@@ -459,7 +473,7 @@ public class QueryManager
             }
 
             limitOpt.ifPresent(writeLimit -> {
-                DataSize queryWriteBytes = query.getQueryInfo().getQueryStats().getPhysicalWrittenDataSize();
+                DataSize queryWriteBytes = query.getPhysicalWrittenDataSize();
                 if (queryWriteBytes.compareTo(writeLimit) > 0) {
                     query.fail(new ExceededWriteLimitException(writeLimit));
                 }
@@ -467,11 +481,18 @@ public class QueryManager
         }
     }
 
-    private void enforceOutputDataSizeLimits()
+    /**
+     * Enforce query output data size limits
+     */
+    @VisibleForTesting
+    void enforceOutputDataSizeLimits()
     {
         maxQueryOutputDataSize.ifPresent(outputLimit -> {
             for (QueryExecution query : queryTracker.getAllQueries()) {
-                if (query.getQueryInfo().getQueryStats().getOutputDataSize().compareTo(outputLimit) > 0) {
+                if (query.isDone()) {
+                    continue;
+                }
+                if (query.getOutputDataSize().compareTo(outputLimit) > 0) {
                     query.fail(new ExceededOutputLimitException(outputLimit));
                 }
             }

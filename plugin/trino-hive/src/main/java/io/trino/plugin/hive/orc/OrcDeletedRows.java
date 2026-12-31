@@ -23,6 +23,7 @@ import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
 import io.trino.orc.OrcCorruptionException;
 import io.trino.plugin.hive.AcidInfo;
+import io.trino.plugin.hive.orc.OriginalFilesUtils.SyntheticRowIdPrefix;
 import io.trino.plugin.hive.util.AcidBucketCodec;
 import io.trino.spi.Page;
 import io.trino.spi.TrinoException;
@@ -36,7 +37,6 @@ import jakarta.annotation.Nullable;
 import java.io.IOException;
 import java.util.Iterator;
 import java.util.Optional;
-import java.util.OptionalInt;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.ObjLongConsumer;
@@ -66,7 +66,7 @@ public class OrcDeletedRows
     private final OrcDeleteDeltaPageSourceFactory pageSourceFactory;
     private final TrinoFileSystem fileSystem;
     private final AcidInfo acidInfo;
-    private final OptionalInt bucketNumber;
+    private final Optional<SyntheticRowIdPrefix> syntheticRowIdPrefix;
     private final LocalMemoryContext memoryUsage;
 
     private State state = State.NOT_LOADED;
@@ -89,14 +89,14 @@ public class OrcDeletedRows
             ConnectorIdentity identity,
             TrinoFileSystemFactory fileSystemFactory,
             AcidInfo acidInfo,
-            OptionalInt bucketNumber,
+            Optional<SyntheticRowIdPrefix> syntheticRowIdPrefix,
             AggregatedMemoryContext memoryContext)
     {
         this.sourceFileName = requireNonNull(sourceFileName, "sourceFileName is null");
         this.pageSourceFactory = requireNonNull(pageSourceFactory, "pageSourceFactory is null");
         this.fileSystem = requireNonNull(fileSystemFactory, "fileSystemFactory is null").create(identity);
         this.acidInfo = requireNonNull(acidInfo, "acidInfo is null");
-        this.bucketNumber = requireNonNull(bucketNumber, "bucketNumber is null");
+        this.syntheticRowIdPrefix = requireNonNull(syntheticRowIdPrefix, "syntheticRowIdPrefix is null");
         this.memoryUsage = memoryContext.newLocalMemoryContext(OrcDeletedRows.class.getSimpleName());
     }
 
@@ -215,13 +215,10 @@ public class OrcDeletedRows
             int bucket;
             int statementId;
             if (startRowId.isPresent()) {
-                // original transaction ID is always 0 for original file row delete delta.
-                originalTransaction = 0;
-                // For original files set the bucket number to original bucket number if table was bucketed or to 0 if it was not.
-                // Set statement Id to 0.
-                // Verified manually that this is consistent with Hive 3.1 behavior.
-                bucket = bucketNumber.orElse(0);
-                statementId = 0;
+                SyntheticRowIdPrefix prefix = syntheticRowIdPrefix.orElseThrow();
+                originalTransaction = prefix.writeId();
+                bucket = prefix.bucket();
+                statementId = prefix.statementId();
                 // In case of original files, calculate row ID is start row ID of the page + current position in the page
                 row = startRowId.orElseThrow() + position;
             }
@@ -404,7 +401,7 @@ public class OrcDeletedRows
             return directory.appendPath(fileName.substring(0, fileName.lastIndexOf('_')));
         }
 
-        if (!acidInfo.originalFiles().isEmpty()) {
+        if (acidInfo.hasOriginalFiles()) {
             // Original file format is different from delete delta, construct delete delta file path from bucket ID of original file.
             return bucketFileName(directory, acidInfo.bucketId());
         }

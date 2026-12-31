@@ -44,6 +44,7 @@ import io.trino.spi.type.VarbinaryType;
 import io.trino.testing.CountingMockConnector;
 import io.trino.testing.services.junit.SequentialMethods;
 import io.trino.type.ColorType;
+import org.intellij.lang.annotations.Language;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
@@ -967,79 +968,215 @@ public class TestTrinoDatabaseMetaData
     }
 
     @Test
+    public void testGetPrimaryKeys()
+            throws Exception
+    {
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getPrimaryKeys(TEST_CATALOG, "tiny", "orders"),
+                "SELECT " +
+                        " CAST(NULL AS varchar) TABLE_CAT, " +
+                        " CAST(NULL AS varchar) TABLE_SCHEM, " +
+                        " CAST(NULL AS varchar) TABLE_NAME, " +
+                        " CAST(NULL AS varchar) COLUMN_NAME, " +
+                        " CAST(NULL AS smallint) KEY_SEQ, " +
+                        " CAST(NULL AS varchar) PK_NAME " +
+                        "WHERE false");
+    }
+
+    @Test
+    public void testGetImportedKeys()
+            throws Exception
+    {
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getImportedKeys(TEST_CATALOG, "tiny", "orders"),
+                "SELECT " +
+                        " CAST(NULL AS varchar) PKTABLE_CAT, " +
+                        " CAST(NULL AS varchar) PKTABLE_SCHEM, " +
+                        " CAST(NULL AS varchar) PKTABLE_NAME, " +
+                        " CAST(NULL AS varchar) PKCOLUMN_NAME, " +
+                        " CAST(NULL AS varchar) FKTABLE_CAT, " +
+                        " CAST(NULL AS varchar) FKTABLE_SCHEM, " +
+                        " CAST(NULL AS varchar) FKTABLE_NAME, " +
+                        " CAST(NULL AS varchar) FKCOLUMN_NAME, " +
+                        " CAST(NULL AS smallint) KEY_SEQ, " +
+                        " CAST(NULL AS smallint) UPDATE_RULE, " +
+                        " CAST(NULL AS smallint) DELETE_RULE, " +
+                        " CAST(NULL AS varchar) FK_NAME, " +
+                        " CAST(NULL AS varchar) PK_NAME, " +
+                        " CAST(NULL AS smallint) DEFERRABILITY " +
+                        "WHERE false");
+    }
+
+    @Test
     public void testGetPseudoColumns()
             throws Exception
     {
-        try (Connection connection = createConnection()) {
-            try (ResultSet rs = connection.getMetaData().getPseudoColumns(null, null, null, null)) {
-                assertThat(rs.next()).isFalse();
-            }
-        }
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getPseudoColumns(null, null, null, null),
+                "SELECT TABLE_CAT, TABLE_SCHEM, TABLE_NAME, COLUMN_NAME, DATA_TYPE,\n" +
+                        "  COLUMN_SIZE, DECIMAL_DIGITS, NUM_PREC_RADIX, COLUMN_USAGE, REMARKS,\n" +
+                        "  CHAR_OCTET_LENGTH, IS_NULLABLE\n" +
+                        "FROM system.jdbc.pseudo_columns\n" +
+                        "ORDER BY TABLE_CAT, table_SCHEM, TABLE_NAME, COLUMN_NAME LIMIT 0");
     }
 
     @Test
     public void testGetProcedures()
             throws Exception
     {
-        try (Connection connection = createConnection()) {
-            try (ResultSet rs = connection.getMetaData().getProcedures(null, null, null)) {
-                assertThat(rs.next()).isFalse();
-            }
-        }
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getProcedures(null, null, null),
+                "SELECT PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME,\n" +
+                        "  null, null, null, REMARKS, PROCEDURE_TYPE, SPECIFIC_NAME\n" +
+                        "FROM system.jdbc.procedures\n" +
+                        "ORDER BY PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME, SPECIFIC_NAME LIMIT 0");
     }
 
     @Test
     public void testGetProcedureColumns()
             throws Exception
     {
-        try (Connection connection = createConnection()) {
-            try (ResultSet rs = connection.getMetaData().getProcedureColumns(null, null, null, null)) {
-                assertThat(rs.next()).isFalse();
-            }
-        }
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getProcedureColumns(null, null, null, null),
+                "SELECT PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME, " +
+                        "  COLUMN_NAME, COLUMN_TYPE, DATA_TYPE, TYPE_NAME,\n" +
+                        "  PRECISION, LENGTH, SCALE, RADIX,\n" +
+                        "  NULLABLE, REMARKS, COLUMN_DEF, SQL_DATA_TYPE, SQL_DATETIME_SUB,\n" +
+                        "  CHAR_OCTET_LENGTH, ORDINAL_POSITION, IS_NULLABLE, SPECIFIC_NAME\n" +
+                        "FROM system.jdbc.procedure_columns\n" +
+                        "ORDER BY PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME, SPECIFIC_NAME, COLUMN_NAME LIMIT 0");
     }
 
     @Test
     public void testGetSuperTables()
             throws Exception
     {
-        try (Connection connection = createConnection()) {
-            try (ResultSet rs = connection.getMetaData().getSuperTables(null, null, null)) {
-                assertThat(rs.next()).isFalse();
-            }
-        }
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getSuperTables(null, null, null),
+                "SELECT TABLE_CAT, TABLE_SCHEM, TABLE_NAME, SUPERTABLE_NAME\n" +
+                        "FROM system.jdbc.super_tables\n" +
+                        "ORDER BY TABLE_CAT, TABLE_SCHEM, TABLE_NAME LIMIT 0");
     }
 
     @Test
     public void testGetUdts()
             throws Exception
     {
-        try (Connection connection = createConnection()) {
-            try (ResultSet rs = connection.getMetaData().getUDTs(null, null, null, null)) {
-                assertThat(rs.next()).isFalse();
-            }
-        }
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getUDTs(null, null, null, null),
+                "SELECT TYPE_CAT, TYPE_SCHEM, TYPE_NAME,\n" +
+                        "  CLASS_NAME, DATA_TYPE, REMARKS, BASE_TYPE\n" +
+                        "FROM system.jdbc.udts\n" +
+                        "ORDER BY DATA_TYPE, TYPE_CAT, TYPE_SCHEM, TYPE_NAME LIMIT 0");
     }
 
     @Test
     public void testGetAttributes()
             throws Exception
     {
-        try (Connection connection = createConnection()) {
-            try (ResultSet rs = connection.getMetaData().getAttributes(null, null, null, null)) {
-                assertThat(rs.next()).isFalse();
-            }
-        }
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getAttributes(null, null, null, null),
+                "SELECT TYPE_CAT, TYPE_SCHEM, TYPE_NAME, ATTR_NAME, DATA_TYPE,\n" +
+                        "  ATTR_TYPE_NAME, ATTR_SIZE, DECIMAL_DIGITS, NUM_PREC_RADIX, NULLABLE,\n" +
+                        "  REMARKS, ATTR_DEF, SQL_DATA_TYPE, SQL_DATETIME_SUB, CHAR_OCTET_LENGTH,\n" +
+                        "  ORDINAL_POSITION, IS_NULLABLE, SCOPE_CATALOG, SCOPE_SCHEMA, SCOPE_TABLE,\n" +
+                        "  SOURCE_DATA_TYPE\n" +
+                        "FROM system.jdbc.attributes\n" +
+                        "ORDER BY TYPE_CAT, TYPE_SCHEM, TYPE_NAME, ORDINAL_POSITION LIMIT 0");
     }
 
     @Test
     public void testGetSuperTypes()
             throws Exception
     {
-        try (Connection connection = createConnection()) {
-            try (ResultSet rs = connection.getMetaData().getSuperTypes(null, null, null)) {
-                assertThat(rs.next()).isFalse();
-            }
+        assertEmptyLocalMetadata(
+                metaData -> metaData.getSuperTypes(null, null, null),
+                "SELECT TYPE_CAT, TYPE_SCHEM, TYPE_NAME,\n" +
+                        "  SUPERTYPE_CAT, SUPERTYPE_SCHEM, SUPERTYPE_NAME\n" +
+                        "FROM system.jdbc.super_types\n" +
+                        "ORDER BY TYPE_CAT, TYPE_SCHEM, TYPE_NAME LIMIT 0");
+    }
+
+    @Test
+    public void testRepeatedKeyLookupsExecuteNoServerQueries()
+            throws Exception
+    {
+        try (TrinoConnection connection = (TrinoConnection) createConnection()) {
+            DatabaseMetaData metaData = connection.getMetaData();
+
+            Set<String> queries = captureQueries(() -> {
+                for (int i = 0; i < 500; i++) {
+                    String table = "table_" + i;
+                    try (ResultSet rs = metaData.getPrimaryKeys(TEST_CATALOG, "tiny", table)) {
+                        assertThat(rs.next()).isFalse();
+                        assertThat(rs.getStatement()).isNull();
+                    }
+                    try (ResultSet rs = metaData.getImportedKeys(TEST_CATALOG, "tiny", table)) {
+                        assertThat(rs.next()).isFalse();
+                        assertThat(rs.getStatement()).isNull();
+                    }
+                }
+                return null;
+            });
+
+            assertThat(queries).isEmpty();
+            assertThat(connection.activeStatements()).as("activeStatements").isEqualTo(0);
+        }
+    }
+
+    private void assertEmptyLocalMetadata(MetaDataCallback<ResultSet> call, @Language("SQL") String expectedServerSql)
+            throws Exception
+    {
+        DatabaseMetaData metaData;
+        try (TrinoConnection connection = (TrinoConnection) createConnection();
+                Statement statement = connection.createStatement();
+                ResultSet expected = statement.executeQuery(expectedServerSql)) {
+            metaData = connection.getMetaData();
+            int baselineStatements = connection.activeStatements();
+            ResultSetMetaData expectedMetaData = expected.getMetaData();
+
+            Set<String> queries = captureQueries(() -> {
+                ResultSet actual = call.apply(metaData);
+                try (actual) {
+                    assertThat(connection.activeStatements()).as("activeStatements").isEqualTo(baselineStatements);
+                    assertThat(actual.next()).isFalse();
+                    assertThat(actual.getStatement()).isNull();
+                    assertResultSetMetaDataEquals(actual.getMetaData(), expectedMetaData);
+                }
+                assertThatThrownBy(actual::getStatement)
+                        .isInstanceOf(SQLException.class)
+                        .hasMessage("ResultSet is closed");
+                return null;
+            });
+
+            assertThat(queries).isEmpty();
+            assertThat(connection.activeStatements()).as("activeStatements").isEqualTo(baselineStatements);
+        }
+
+        assertThatThrownBy(() -> call.apply(metaData))
+                .isInstanceOf(SQLException.class)
+                .hasMessage("Connection is closed");
+    }
+
+    private static void assertResultSetMetaDataEquals(ResultSetMetaData actual, ResultSetMetaData expected)
+            throws SQLException
+    {
+        assertThat(actual.getColumnCount()).isEqualTo(expected.getColumnCount());
+        for (int i = 1; i <= expected.getColumnCount(); i++) {
+            assertThat(actual.getColumnName(i)).as("columnName[%s]", i).isEqualTo(expected.getColumnName(i));
+            assertThat(actual.getColumnLabel(i)).as("columnLabel[%s]", i).isEqualTo(expected.getColumnLabel(i));
+            assertThat(actual.getColumnType(i)).as("columnType[%s]", i).isEqualTo(expected.getColumnType(i));
+            assertThat(actual.getColumnTypeName(i)).as("columnTypeName[%s]", i).isEqualTo(expected.getColumnTypeName(i));
+            assertThat(actual.getColumnClassName(i)).as("columnClassName[%s]", i).isEqualTo(expected.getColumnClassName(i));
+            assertThat(actual.getPrecision(i)).as("precision[%s]", i).isEqualTo(expected.getPrecision(i));
+            assertThat(actual.getScale(i)).as("scale[%s]", i).isEqualTo(expected.getScale(i));
+            assertThat(actual.getColumnDisplaySize(i)).as("columnDisplaySize[%s]", i).isEqualTo(expected.getColumnDisplaySize(i));
+            assertThat(actual.isSigned(i)).as("signed[%s]", i).isEqualTo(expected.isSigned(i));
+            assertThat(actual.isNullable(i)).as("nullable[%s]", i).isEqualTo(expected.isNullable(i));
+            assertThat(actual.isCurrency(i)).as("currency[%s]", i).isEqualTo(expected.isCurrency(i));
+            assertThat(actual.getCatalogName(i)).as("catalogName[%s]", i).isEqualTo(expected.getCatalogName(i));
+            assertThat(actual.getSchemaName(i)).as("schemaName[%s]", i).isEqualTo(expected.getSchemaName(i));
+            assertThat(actual.getTableName(i)).as("tableName[%s]", i).isEqualTo(expected.getTableName(i));
         }
     }
 

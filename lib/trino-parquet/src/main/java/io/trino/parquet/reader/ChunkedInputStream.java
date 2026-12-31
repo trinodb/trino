@@ -13,8 +13,7 @@
  */
 package io.trino.parquet.reader;
 
-import com.google.common.collect.Iterators;
-import com.google.common.collect.PeekingIterator;
+import com.google.common.collect.ImmutableList;
 import io.airlift.slice.BasicSliceInput;
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
@@ -25,10 +24,12 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.util.Collection;
+import java.util.List;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Verify.verify;
 import static io.airlift.slice.Slices.EMPTY_SLICE;
+import static java.lang.Math.max;
 import static java.util.Objects.checkFromToIndex;
 import static java.util.Objects.requireNonNull;
 
@@ -42,23 +43,81 @@ import static java.util.Objects.requireNonNull;
 public final class ChunkedInputStream
         extends InputStream
 {
-    private final PeekingIterator<? extends ChunkReader> chunks;
+    private static final long NO_PREFETCH = Long.MAX_VALUE;
+
+    private final List<ChunkReader> chunks;
+    // Index of the chunk after the current one
+    private int nextChunk;
     private ChunkReader currentChunkReader;
     // current is explicitly initialized to EMPTY_SLICE as this field is set to null when the stream is closed
     private BasicSliceInput current = EMPTY_SLICE.getInput();
 
+    // Cleared when a prefetched chunk is skipped, as more of them would probably be skipped too
+    private boolean prefetchNextRead;
+    // Position in the current chunk from which on a page read starts the prefetch of the next read, NO_PREFETCH when there is nothing to start
+    private long prefetchPosition = NO_PREFETCH;
+    // The first read returns more than one chunk when small ranges are read together, such as a dictionary and the pages after it
+    private long firstReadOffset = -1;
+    // Index of the first chunk that is not read together with the current one
+    private int nextRead;
+    private int lastPrefetchedChunk = -1;
+    // The chunks before this one were read, or are being read
+    private int firstUnstartedChunk;
+
     public ChunkedInputStream(Collection<? extends ChunkReader> chunks)
+    {
+        this(chunks, false);
+    }
+
+    /**
+     * @param prefetch whether the next chunk is prefetched while the current one is read
+     */
+    public ChunkedInputStream(Collection<? extends ChunkReader> chunks, boolean prefetch)
     {
         requireNonNull(chunks, "chunks is null");
         checkArgument(!chunks.isEmpty(), "At least one chunk is expected but got none");
-        this.chunks = Iterators.peekingIterator(chunks.iterator());
+        this.chunks = ImmutableList.copyOf(chunks);
+        this.prefetchNextRead = prefetch;
+    }
+
+    /**
+     * Prefetches the first chunk, unless the stream was already read
+     *
+     * @param soon whether the stream is expected to be read soon
+     * @return false if the first chunk is still not being read
+     */
+    boolean prefetchFirstChunk(boolean soon)
+    {
+        if (current == null || nextChunk > 0) {
+            return true;
+        }
+        return prefetch(0, soon);
+    }
+
+    /**
+     * Returns whether there are chunks left which are neither read nor being read
+     */
+    boolean hasUnstartedChunks()
+    {
+        if (current == null) {
+            return false;
+        }
+        firstUnstartedChunk = max(firstUnstartedChunk, nextChunk);
+        while (firstUnstartedChunk < chunks.size() && chunks.get(firstUnstartedChunk).isReadStarted()) {
+            firstUnstartedChunk++;
+        }
+        return firstUnstartedChunk < chunks.size();
     }
 
     long getFilePosition()
     {
         if (currentChunkReader == null) {
             // Nothing was read yet
-            return chunks.peek().getDiskOffset();
+            return chunks.getFirst().getDiskOffset();
+        }
+        if (!current.isReadable() && hasNextChunk()) {
+            // The chunks may leave gaps between them, so the next byte comes from the start of the next chunk
+            return chunks.get(nextChunk).getDiskOffset();
         }
         return currentChunkReader.getDiskOffset() + current.position();
     }
@@ -71,11 +130,13 @@ public final class ChunkedInputStream
         }
         ensureOpen();
         while (!current.isReadable()) {
-            checkArgument(chunks.hasNext(), "Requested %s bytes but 0 was available", length);
+            checkArgument(hasNextChunk(), "Requested %s bytes but 0 was available", length);
             readNextChunk();
         }
         if (current.available() >= length) {
-            return current.readSlice(length);
+            Slice slice = current.readSlice(length);
+            prefetchNextReadIfReached();
+            return slice;
         }
         // requested length crosses the slice boundary
         byte[] bytes = new byte[length];
@@ -86,6 +147,7 @@ public final class ChunkedInputStream
         catch (IOException e) {
             throw new UncheckedIOException("Failed to read " + length + " bytes", e);
         }
+        prefetchNextReadIfReached();
         return Slices.wrappedBuffer(bytes);
     }
 
@@ -105,14 +167,19 @@ public final class ChunkedInputStream
             checkArgument(isNextChunkStartingAtOrBefore(diskOffset), "Position %s is outside of the chunks", diskOffset);
             // Drop the current chunk's input before it is freed, as readNextChunk does
             current = EMPTY_SLICE.getInput();
+            int firstSkippedChunk = nextChunk;
             // The chunks entirely before the position are freed without being read
             while (isNextChunkStartingAtOrBefore(diskOffset)) {
                 if (currentChunkReader != null) {
                     currentChunkReader.free();
                 }
-                currentChunkReader = chunks.next();
+                currentChunkReader = chunks.get(nextChunk);
+                nextChunk++;
             }
-            current = currentChunkReader.readUnchecked().getInput();
+            if (lastPrefetchedChunk >= firstSkippedChunk && chunks.get(lastPrefetchedChunk).getReadOffset() < currentChunkReader.getReadOffset()) {
+                prefetchNextRead = false;
+            }
+            readCurrentChunk();
         }
         long offsetInChunk = diskOffset - currentChunkReader.getDiskOffset();
         checkArgument(offsetInChunk <= current.length(), "Position %s is outside of the chunk at %s with %s bytes", diskOffset, currentChunkReader.getDiskOffset(), current.length());
@@ -121,7 +188,7 @@ public final class ChunkedInputStream
 
     private boolean isNextChunkStartingAtOrBefore(long diskOffset)
     {
-        return chunks.hasNext() && chunks.peek().getDiskOffset() <= diskOffset;
+        return hasNextChunk() && chunks.get(nextChunk).getDiskOffset() <= diskOffset;
     }
 
     @Override
@@ -134,7 +201,7 @@ public final class ChunkedInputStream
         }
         ensureOpen();
         while (!current.isReadable()) {
-            if (!chunks.hasNext()) {
+            if (!hasNextChunk()) {
                 return -1;
             }
             readNextChunk();
@@ -148,7 +215,7 @@ public final class ChunkedInputStream
             throws IOException
     {
         ensureOpen();
-        while (!current.isReadable() && chunks.hasNext()) {
+        while (!current.isReadable() && hasNextChunk()) {
             readNextChunk();
         }
 
@@ -173,8 +240,9 @@ public final class ChunkedInputStream
         if (currentChunkReader != null) {
             currentChunkReader.free();
         }
-        while (chunks.hasNext()) {
-            chunks.next().free();
+        while (hasNextChunk()) {
+            chunks.get(nextChunk).free();
+            nextChunk++;
         }
         current = null;
     }
@@ -187,6 +255,45 @@ public final class ChunkedInputStream
         }
     }
 
+    private boolean hasNextChunk()
+    {
+        return nextChunk < chunks.size();
+    }
+
+    private void prefetchNextReadIfReached()
+    {
+        if (current.position() >= prefetchPosition) {
+            prefetchNextRead();
+        }
+    }
+
+    private void prefetchNextRead()
+    {
+        prefetchPosition = NO_PREFETCH;
+        if (!prefetchNextRead) {
+            return;
+        }
+        nextRead = max(nextRead, nextChunk);
+        while (nextRead < chunks.size() && chunks.get(nextRead).getReadOffset() == currentChunkReader.getReadOffset()) {
+            nextRead++;
+        }
+        if (nextRead < chunks.size() && !prefetch(nextRead, true)) {
+            // Refused, so try again with the next page
+            prefetchPosition = 0;
+        }
+    }
+
+    private boolean prefetch(int chunk, boolean soon)
+    {
+        ChunkReader chunkReader = chunks.get(chunk);
+        chunkReader.prefetch(soon);
+        if (!chunkReader.isReadStarted()) {
+            return false;
+        }
+        lastPrefetchedChunk = chunk;
+        return true;
+    }
+
     private void readNextChunk()
     {
         if (currentChunkReader != null) {
@@ -194,9 +301,29 @@ public final class ChunkedInputStream
             current = EMPTY_SLICE.getInput();
             currentChunkReader.free();
         }
-        currentChunkReader = chunks.next();
+        currentChunkReader = chunks.get(nextChunk);
+        nextChunk++;
+        readCurrentChunk();
+    }
+
+    private void readCurrentChunk()
+    {
+        if (firstReadOffset < 0) {
+            firstReadOffset = currentChunkReader.getReadOffset();
+        }
+        boolean firstRead = currentChunkReader.getReadOffset() == firstReadOffset;
+        if (!firstRead) {
+            // Started before waiting for the current chunk, so that the two reads overlap
+            prefetchNextRead();
+        }
         Slice slice = currentChunkReader.readUnchecked();
         checkArgument(slice.length() > 0, "all chunks have to be not empty");
         current = slice.getInput();
+        if (firstRead) {
+            // The stream may be read for a few rows only, so wait until it is read further. The first of several chunks may be just the dictionary.
+            boolean moreChunksInRead = hasNextChunk() && chunks.get(nextChunk).getReadOffset() == firstReadOffset;
+            boolean maybeDictionaryOnly = nextChunk == 1 && moreChunksInRead;
+            prefetchPosition = prefetchNextRead && !maybeDictionaryOnly ? slice.length() / 4 : NO_PREFETCH;
+        }
     }
 }

@@ -112,6 +112,10 @@ public class ValuesStatsRule
                 .filter(OptionalDouble::isPresent)
                 .mapToDouble(OptionalDouble::getAsDouble)
                 .toArray();
+        // a NaN value has no place in a range, so a range covering one stays unknown
+        if (DoubleStream.of(valuesAsDoubles).anyMatch(Double::isNaN)) {
+            valuesAsDoubles = new double[0];
+        }
 
         double lowValue = DoubleStream.of(valuesAsDoubles).min().orElse(Double.NEGATIVE_INFINITY);
         double highValue = DoubleStream.of(valuesAsDoubles).max().orElse(Double.POSITIVE_INFINITY);

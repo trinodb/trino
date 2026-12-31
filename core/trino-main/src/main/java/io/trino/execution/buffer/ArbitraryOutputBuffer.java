@@ -15,6 +15,7 @@ package io.trino.execution.buffer;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Sets;
 import com.google.common.collect.Sets.SetView;
 import com.google.common.util.concurrent.ListenableFuture;
@@ -31,12 +32,10 @@ import io.trino.plugin.base.metrics.TDigestHistogram;
 import io.trino.plugin.base.util.Lazy;
 
 import java.util.ArrayList;
-import java.util.Collection;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentMap;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.LongAdder;
@@ -67,8 +66,8 @@ public class ArbitraryOutputBuffer
 
     private final MasterBuffer masterBuffer;
 
-    @GuardedBy("this")
-    private final ConcurrentMap<OutputBufferId, ClientBuffer> buffers = new ConcurrentHashMap<>();
+    // Replaced under the lock when buffers are added, buffers are never removed
+    private volatile ImmutableMap<OutputBufferId, ClientBuffer> buffers = ImmutableMap.of();
 
     //  The index of the first client buffer that should be polled
     private final AtomicInteger nextClientBufferIndex = new AtomicInteger(0);
@@ -135,10 +134,7 @@ public class ArbitraryOutputBuffer
         // always get the state first before any other stats
         BufferState state = stateMachine.getState();
 
-        // buffers it a concurrent collection so it is safe to access out side of guard
-        // in this case we only want a snapshot of the current buffers
-        @SuppressWarnings("FieldAccessNotGuarded")
-        Collection<ClientBuffer> buffers = this.buffers.values();
+        List<ClientBuffer> buffers = this.buffers.values().asList();
 
         int totalBufferedPages = masterBuffer.getBufferedPages();
         ImmutableList.Builder<PipelinedBufferInfo> infos = ImmutableList.builderWithExpectedSize(buffers.size());
@@ -159,6 +155,36 @@ public class ArbitraryOutputBuffer
                 totalPagesAdded.sum(),
                 Optional.of(infos.build()),
                 Optional.of(new TDigestHistogram(memoryManager.getUtilizationHistogram())),
+                Optional.empty(),
+                Optional.of(memoryManager.getMetrics()));
+    }
+
+    @Override
+    public OutputBufferInfo getSummarizedInfo()
+    {
+        //
+        // NOTE: this code must be lock free so we do not hang for state machine updates
+        //
+
+        // always get the state first before any other stats
+        BufferState state = stateMachine.getState();
+
+        int totalBufferedPages = masterBuffer.getBufferedPages();
+        for (ClientBuffer buffer : this.buffers.values()) {
+            totalBufferedPages += buffer.getBufferedPages();
+        }
+
+        return new OutputBufferInfo(
+                "ARBITRARY",
+                state,
+                state.canAddBuffers(),
+                state.canAddPages(),
+                memoryManager.getBufferedBytes(),
+                totalBufferedPages,
+                totalRowsAdded.sum(),
+                totalPagesAdded.sum(),
+                Optional.empty(),
+                Optional.empty(),
                 Optional.empty(),
                 Optional.empty());
     }
@@ -186,12 +212,22 @@ public class ArbitraryOutputBuffer
 
             // verify this is valid state change
             outputBuffers.checkValidTransition(newOutputBuffers);
-            outputBuffers = (PipelinedOutputBuffers) newOutputBuffers;
+            PipelinedOutputBuffers nextOutputBuffers = (PipelinedOutputBuffers) newOutputBuffers;
 
             // add the new buffers
-            for (OutputBufferId outputBufferId : outputBuffers.getBuffers().keySet()) {
-                getBuffer(outputBufferId);
+            Set<OutputBufferId> newBufferIds = Sets.difference(nextOutputBuffers.getBuffers().keySet(), buffers.keySet());
+            if (!newBufferIds.isEmpty()) {
+                ImmutableMap.Builder<OutputBufferId, ClientBuffer> newBuffers = ImmutableMap.builderWithExpectedSize(buffers.size() + newBufferIds.size());
+                newBuffers.putAll(buffers);
+                for (OutputBufferId bufferId : newBufferIds) {
+                    newBuffers.put(bufferId, createUnpublishedBuffer(bufferId));
+                }
+                // publish the buffers only after they are fully set up, since readers do not take the lock
+                buffers = newBuffers.buildOrThrow();
             }
+
+            outputBuffers = nextOutputBuffers;
+
             // Reset resume from position
             nextClientBufferIndex.set(0);
 
@@ -248,8 +284,9 @@ public class ArbitraryOutputBuffer
         // add pages to the buffer (this will increase the reference count by one)
         masterBuffer.addPages(serializedPageReferences);
 
-        // process any pending reads from the client buffers
-        List<ClientBuffer> buffers = safeGetBuffersSnapshot();
+        // process any pending reads from the client buffers; a buffer created after
+        // this read loads the pages added above on its first read
+        List<ClientBuffer> buffers = this.buffers.values().asList();
         if (buffers.isEmpty()) {
             return;
         }
@@ -281,6 +318,16 @@ public class ArbitraryOutputBuffer
         checkArgument(maxSize.toBytes() > 0, "maxSize must be at least 1 byte");
 
         return getBuffer(bufferId).getPages(startingSequenceId, maxSize, Optional.of(masterBuffer));
+    }
+
+    @Override
+    public ListenableFuture<BufferResult> readAhead(OutputBufferId bufferId, long readerId, long sequenceId, long maxBytes)
+    {
+        checkState(!Thread.holdsLock(this), "Cannot get pages while holding a lock on this");
+        requireNonNull(bufferId, "bufferId is null");
+        checkArgument(maxBytes > 0, "maxBytes must be at least 1 byte");
+
+        return getBuffer(bufferId).readAhead(readerId, sequenceId, maxBytes, Optional.of(masterBuffer));
     }
 
     @Override
@@ -367,36 +414,61 @@ public class ArbitraryOutputBuffer
         memoryManager.close();
     }
 
-    private synchronized ClientBuffer getBuffer(OutputBufferId id)
+    private ClientBuffer getBuffer(OutputBufferId id)
+    {
+        // buffers are never removed, and a buffer is fully set up before it is published,
+        // so a buffer found without the lock is safe to use
+        ClientBuffer buffer = buffers.get(id);
+        if (buffer != null) {
+            return buffer;
+        }
+        return getOrCreateBuffer(id);
+    }
+
+    private synchronized ClientBuffer getOrCreateBuffer(OutputBufferId id)
     {
         ClientBuffer buffer = buffers.get(id);
         if (buffer != null) {
             return buffer;
         }
 
+        buffer = createUnpublishedBuffer(id);
+
+        // publish the buffer only after it is fully set up, since readers do not take the lock
+        buffers = ImmutableMap.<OutputBufferId, ClientBuffer>builderWithExpectedSize(buffers.size() + 1)
+                .putAll(buffers)
+                .put(id, buffer)
+                .buildOrThrow();
+        return buffer;
+    }
+
+    @GuardedBy("this")
+    private ClientBuffer createUnpublishedBuffer(OutputBufferId id)
+    {
         // NOTE: buffers are allowed to be created in the FINISHED state because destroy() can move to the finished state
         // without a clean "no-more-buffers" message from the scheduler.  This happens with limit queries and is ok because
         // the buffer will be immediately destroyed.
         BufferState state = stateMachine.getState();
-        // buffer may become aborted while the final output buffers are being set
+        // allow lookup of an undeclared buffer after the final output buffers are set and the buffer is aborted
         checkState(state == ABORTED || state.canAddBuffers() || !outputBuffers.isNoMoreBufferIds(), "No more buffers already set");
 
         // NOTE: buffers are allowed to be created before they are explicitly declared by setOutputBuffers
         // When no-more-buffers is set, we verify that all created buffers have been declared
-        buffer = new ClientBuffer(taskInstanceId, id, onPagesReleased);
+        ClientBuffer buffer = new ClientBuffer(taskInstanceId, id, onPagesReleased);
 
         // buffer may have finished immediately before calling this method
         if (stateMachine.getState() == FINISHED) {
             buffer.destroy();
         }
 
-        buffers.put(id, buffer);
         return buffer;
     }
 
     private synchronized List<ClientBuffer> safeGetBuffersSnapshot()
     {
-        return ImmutableList.copyOf(this.buffers.values());
+        // the lock waits for a buffer being created, so the caller sees every buffer
+        // created under a state it has already observed or replaced
+        return this.buffers.values().asList();
     }
 
     private synchronized void noMoreBuffers()

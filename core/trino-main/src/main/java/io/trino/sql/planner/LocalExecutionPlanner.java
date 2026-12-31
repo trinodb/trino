@@ -13,6 +13,7 @@
  */
 package io.trino.sql.planner;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.VerifyException;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.collect.ContiguousSet;
@@ -27,6 +28,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Multimap;
 import com.google.common.collect.SetMultimap;
 import com.google.common.primitives.Ints;
+import com.google.common.util.concurrent.UncheckedExecutionException;
 import com.google.inject.Inject;
 import io.airlift.log.Logger;
 import io.airlift.slice.Slice;
@@ -34,22 +36,23 @@ import io.airlift.units.DataSize;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.cache.NonEvictableCache;
+import io.trino.connector.system.GlobalSystemConnector;
 import io.trino.exchange.ExchangeEncryptionKey;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.execution.DynamicFilterConfig;
+import io.trino.execution.DynamicFilterLimits;
 import io.trino.execution.ExplainAnalyzeContext;
 import io.trino.execution.StageId;
 import io.trino.execution.TableExecuteContextManager;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.buffer.OutputBuffer;
-import io.trino.metadata.MergeHandle;
 import io.trino.metadata.Metadata;
 import io.trino.metadata.ResolvedFunction;
-import io.trino.metadata.TableExecuteHandle;
 import io.trino.metadata.TableHandle;
 import io.trino.operator.AggregationOperator.AggregationOperatorFactory;
 import io.trino.operator.AssignUniqueIdOperator;
+import io.trino.operator.BloomFilterBuildSource;
 import io.trino.operator.DevNullOperator.DevNullOperatorFactory;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.DistinctLimitOperator.DistinctLimitOperatorFactory;
@@ -61,6 +64,7 @@ import io.trino.operator.ExchangeOperator.ExchangeOperatorFactory;
 import io.trino.operator.ExplainAnalyzeOperator.ExplainAnalyzeOperatorFactory;
 import io.trino.operator.FilterAndProjectOperator;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.GroupIdOperator;
 import io.trino.operator.HashAggregationOperator.HashAggregationOperatorFactory;
 import io.trino.operator.HashSemiJoinOperator;
@@ -78,8 +82,8 @@ import io.trino.operator.OutputFactory;
 import io.trino.operator.OutputSpoolingOperatorFactory;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesSpatialIndexFactory;
-import io.trino.operator.PartitionFunction;
 import io.trino.operator.RowNumberOperator;
+import io.trino.operator.RuntimeConstraintWiringContext;
 import io.trino.operator.ScanFilterAndProjectOperator.ScanFilterAndProjectOperatorFactory;
 import io.trino.operator.SetBuilderOperator.SetBuilderOperatorFactory;
 import io.trino.operator.SetBuilderOperator.SetSupplier;
@@ -91,7 +95,6 @@ import io.trino.operator.SpatialJoinOperator.SpatialJoinOperatorFactory;
 import io.trino.operator.StatisticsWriterOperator.StatisticsWriterOperatorFactory;
 import io.trino.operator.StreamingAggregationOperator;
 import io.trino.operator.TableFinishOperator.TableFinishOperatorFactory;
-import io.trino.operator.TableFinishOperator.TableFinisher;
 import io.trino.operator.TableMutationOperator.TableMutationOperatorFactory;
 import io.trino.operator.TableScanOperator.TableScanOperatorFactory;
 import io.trino.operator.TableWriterOperator.TableWriterOperatorFactory;
@@ -107,6 +110,8 @@ import io.trino.operator.aggregation.DistinctAccumulatorFactory;
 import io.trino.operator.aggregation.DistinctWindowAccumulator;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.OrderedWindowAccumulator;
+import io.trino.operator.aggregation.RemovableDistinctWindowAccumulator;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.exchange.LocalExchange;
 import io.trino.operator.exchange.LocalExchangeSinkOperator.LocalExchangeSinkOperatorFactory;
@@ -132,9 +137,10 @@ import io.trino.operator.join.NestedLoopJoinPagesSupplier;
 import io.trino.operator.join.nonspilling.HashBuilderOperator;
 import io.trino.operator.join.spilling.HashBuilderOperator.HashBuilderOperatorFactory;
 import io.trino.operator.join.spilling.PartitionedLookupSourceFactory;
+import io.trino.operator.output.OutputPartitionFunction;
+import io.trino.operator.output.PartitionArguments;
 import io.trino.operator.output.PartitionedOutputOperator.PartitionedOutputFactory;
 import io.trino.operator.output.PositionsAppenderFactory;
-import io.trino.operator.output.SkewedPartitionRebalancer;
 import io.trino.operator.output.TaskOutputOperator.TaskOutputFactory;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
@@ -142,6 +148,7 @@ import io.trino.operator.unnest.UnnestOperator;
 import io.trino.operator.window.AggregateWindowFunction;
 import io.trino.operator.window.AggregationWindowFunctionSupplier;
 import io.trino.operator.window.FrameInfo;
+import io.trino.operator.window.MinMaxWindowFunction;
 import io.trino.operator.window.PartitionerSupplier;
 import io.trino.operator.window.PatternRecognitionPartitionerSupplier;
 import io.trino.operator.window.RegularPartitionerSupplier;
@@ -178,15 +185,14 @@ import io.trino.spi.connector.SortOrder;
 import io.trino.spi.connector.WriterScalingOptions;
 import io.trino.spi.function.AggregationImplementation;
 import io.trino.spi.function.BoundSignature;
-import io.trino.spi.function.CatalogSchemaFunctionName;
 import io.trino.spi.function.FunctionId;
 import io.trino.spi.function.FunctionKind;
+import io.trino.spi.function.Signature;
 import io.trino.spi.function.WindowAccumulator;
 import io.trino.spi.function.WindowFunction;
 import io.trino.spi.function.WindowFunctionSupplier;
 import io.trino.spi.function.table.TableFunctionProcessorProvider;
 import io.trino.spi.predicate.Domain;
-import io.trino.spi.predicate.NullableValue;
 import io.trino.spi.spool.SpoolingManager;
 import io.trino.spi.type.FunctionType;
 import io.trino.spi.type.RowType;
@@ -206,11 +212,7 @@ import io.trino.sql.gen.JoinFilterFunctionCompiler.JoinFilterFunctionFactory;
 import io.trino.sql.gen.OrderingCompiler;
 import io.trino.sql.gen.PageFunctionCompiler;
 import io.trino.sql.gen.columnar.DynamicPageFilter;
-import io.trino.sql.ir.Call;
-import io.trino.sql.ir.ComparisonOperator;
-import io.trino.sql.ir.Constant;
 import io.trino.sql.ir.Expression;
-import io.trino.sql.ir.IrExpressions.Comparison;
 import io.trino.sql.ir.Lambda;
 import io.trino.sql.ir.Reference;
 import io.trino.sql.ir.optimizer.IrExpressionEvaluator;
@@ -252,6 +254,7 @@ import io.trino.sql.planner.plan.SemiJoinNode;
 import io.trino.sql.planner.plan.SimpleTableExecuteNode;
 import io.trino.sql.planner.plan.SortNode;
 import io.trino.sql.planner.plan.SpatialJoinNode;
+import io.trino.sql.planner.plan.StatisticAggregations;
 import io.trino.sql.planner.plan.StatisticAggregationsDescriptor;
 import io.trino.sql.planner.plan.StatisticsWriterNode;
 import io.trino.sql.planner.plan.TableDeleteNode;
@@ -264,9 +267,6 @@ import io.trino.sql.planner.plan.TableFunctionProcessorNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.TableUpdateNode;
 import io.trino.sql.planner.plan.TableWriterNode;
-import io.trino.sql.planner.plan.TableWriterNode.CreateTarget;
-import io.trino.sql.planner.plan.TableWriterNode.InsertTarget;
-import io.trino.sql.planner.plan.TableWriterNode.MergeTarget;
 import io.trino.sql.planner.plan.TableWriterNode.TableExecuteTarget;
 import io.trino.sql.planner.plan.TableWriterNode.WriterTarget;
 import io.trino.sql.planner.plan.TopNNode;
@@ -284,11 +284,12 @@ import io.trino.sql.planner.rowpattern.MatchNumberValuePointer;
 import io.trino.sql.planner.rowpattern.ScalarValuePointer;
 import io.trino.sql.planner.rowpattern.ir.IrLabel;
 import io.trino.type.BlockTypeOperators;
+import io.trino.type.BlockTypeOperators.ValueBlockPositionComparison;
+import io.trino.util.SpatialJoinUtils.SpatialRelationship;
 
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Collection;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -302,6 +303,7 @@ import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiFunction;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -311,6 +313,7 @@ import static com.google.common.base.Functions.forMap;
 import static com.google.common.base.MoreObjects.toStringHelper;
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
+import static com.google.common.base.Throwables.throwIfUnchecked;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.DiscreteDomain.integers;
 import static com.google.common.collect.ImmutableList.toImmutableList;
@@ -328,7 +331,6 @@ import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageR
 import static io.trino.SystemSessionProperties.getFilterAndProjectMinOutputPageSize;
 import static io.trino.SystemSessionProperties.getPagePartitioningBufferPoolSize;
 import static io.trino.SystemSessionProperties.getRetryPolicy;
-import static io.trino.SystemSessionProperties.getSkewedPartitionMinDataProcessedRebalanceThreshold;
 import static io.trino.SystemSessionProperties.getTaskConcurrency;
 import static io.trino.SystemSessionProperties.getTaskMaxWriterCount;
 import static io.trino.SystemSessionProperties.getTaskMinWriterCount;
@@ -337,14 +339,17 @@ import static io.trino.SystemSessionProperties.isAdaptiveFilterReorderingEnabled
 import static io.trino.SystemSessionProperties.isAdaptivePartialAggregationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarFilterEvaluationEnabled;
 import static io.trino.SystemSessionProperties.isColumnarProjectionEnabled;
+import static io.trino.SystemSessionProperties.isEnableBloomDynamicFiltering;
+import static io.trino.SystemSessionProperties.isEnableDynamicFiltering;
 import static io.trino.SystemSessionProperties.isEnableDynamicRowFiltering;
+import static io.trino.SystemSessionProperties.isFlatSortBufferEnabled;
 import static io.trino.SystemSessionProperties.isForceSpillingOperator;
 import static io.trino.SystemSessionProperties.isJoinShortCircuitEnabled;
 import static io.trino.SystemSessionProperties.isSpillEnabled;
+import static io.trino.SystemSessionProperties.isVectorizedExpressionsEnabled;
 import static io.trino.cache.CacheUtils.uncheckedCacheGet;
 import static io.trino.cache.SafeCaches.buildNonEvictableCache;
 import static io.trino.execution.buffer.PagesSerdes.createExchangePagesSerdeFactory;
-import static io.trino.metadata.GlobalFunctionCatalog.builtinFunctionName;
 import static io.trino.operator.HashArraySizeSupplier.incrementalLoadFactorHashArraySizeSupplier;
 import static io.trino.operator.OperatorFactories.join;
 import static io.trino.operator.OperatorFactories.spillingJoin;
@@ -355,10 +360,10 @@ import static io.trino.operator.TableWriterOperator.ROW_COUNT_CHANNEL;
 import static io.trino.operator.TableWriterOperator.STATS_START_CHANNEL;
 import static io.trino.operator.WindowFunctionDefinition.window;
 import static io.trino.operator.aggregation.AccumulatorCompiler.generateAccumulatorFactory;
+import static io.trino.operator.join.JoinUtils.findBloomFilterSemiJoins;
+import static io.trino.operator.join.JoinUtils.isBloomFilterJoin;
 import static io.trino.operator.join.JoinUtils.isBuildSideReplicated;
-import static io.trino.operator.output.SkewedPartitionRebalancer.createPartitionFunction;
 import static io.trino.operator.output.SkewedPartitionRebalancer.getMaxWritersBasedOnMemory;
-import static io.trino.operator.output.SkewedPartitionRebalancer.getTaskCount;
 import static io.trino.operator.window.FrameInfo.Ordering.ASCENDING;
 import static io.trino.operator.window.FrameInfo.Ordering.DESCENDING;
 import static io.trino.operator.window.pattern.PhysicalValuePointer.CLASSIFIER;
@@ -367,6 +372,7 @@ import static io.trino.plugin.base.util.Closables.closeAllSuppress;
 import static io.trino.spi.StandardErrorCode.COMPILER_ERROR;
 import static io.trino.spi.StandardErrorCode.QUERY_EXCEEDED_COMPILER_LIMIT;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.TypeTemplates.typeVariable;
 import static io.trino.spi.type.TypeUtils.readNativeValue;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -374,23 +380,21 @@ import static io.trino.spiller.PartitioningSpillerFactory.unsupportedPartitionin
 import static io.trino.sql.DynamicFilters.extractDynamicFilters;
 import static io.trino.sql.gen.LambdaBytecodeGenerator.compileLambdaProvider;
 import static io.trino.sql.ir.Booleans.TRUE;
-import static io.trino.sql.ir.ComparisonOperator.LESS_THAN;
-import static io.trino.sql.ir.ComparisonOperator.LESS_THAN_OR_EQUAL;
-import static io.trino.sql.ir.IrExpressions.matchComparison;
 import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.planner.ExpressionExtractor.extractExpressions;
-import static io.trino.sql.planner.ExpressionNodeInliner.replaceExpression;
 import static io.trino.sql.planner.SortExpressionExtractor.extractSortExpression;
 import static io.trino.sql.planner.SystemPartitioningHandle.COORDINATOR_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_ARBITRARY_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.FIXED_BROADCAST_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION;
 import static io.trino.sql.planner.SystemPartitioningHandle.SINGLE_DISTRIBUTION;
+import static io.trino.sql.planner.TableFinishers.createTableFinisher;
 import static io.trino.sql.planner.optimizations.PlanNodeSearcher.searchFrom;
 import static io.trino.sql.planner.plan.AggregationNode.Step.FINAL;
 import static io.trino.sql.planner.plan.AggregationNode.Step.PARTIAL;
 import static io.trino.sql.planner.plan.ExchangeNode.Scope.LOCAL;
 import static io.trino.sql.planner.plan.FrameBoundType.CURRENT_ROW;
+import static io.trino.sql.planner.plan.FrameBoundType.UNBOUNDED_PRECEDING;
 import static io.trino.sql.planner.plan.JoinType.FULL;
 import static io.trino.sql.planner.plan.JoinType.INNER;
 import static io.trino.sql.planner.plan.JoinType.LEFT;
@@ -398,16 +402,12 @@ import static io.trino.sql.planner.plan.JoinType.RIGHT;
 import static io.trino.sql.planner.plan.RowsPerMatch.ONE;
 import static io.trino.sql.planner.plan.SkipToPosition.LAST;
 import static io.trino.sql.planner.plan.WindowFrameType.ROWS;
+import static io.trino.sql.planner.runtimeconstraint.PartitionedBloomPayload.MAX_PARTITION_COUNT;
+import static io.trino.sql.planner.runtimeconstraint.SplitBlockBloomFilter.BLOCK_BYTES;
 import static io.trino.util.CompilerUtils.isCompilerLimitExceeded;
 import static io.trino.util.MoreLists.mappedCopy;
 import static io.trino.util.MoreMath.previousPowerOfTwo;
-import static io.trino.util.SpatialJoinUtils.ST_CONTAINS;
-import static io.trino.util.SpatialJoinUtils.ST_DISTANCE;
-import static io.trino.util.SpatialJoinUtils.ST_INTERSECTS;
-import static io.trino.util.SpatialJoinUtils.ST_WITHIN;
-import static io.trino.util.SpatialJoinUtils.extractSupportedSpatialComparisons;
-import static io.trino.util.SpatialJoinUtils.extractSupportedSpatialFunctions;
-import static java.lang.Math.ceil;
+import static io.trino.util.SpatialJoinUtils.findSpatialRelationship;
 import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static java.lang.String.format;
@@ -419,6 +419,13 @@ import static java.util.stream.IntStream.range;
 public class LocalExecutionPlanner
 {
     private static final Logger log = Logger.get(LocalExecutionPlanner.class);
+    private static final Signature MIN_MAX_SIGNATURE = Signature.builder()
+            .orderableTypeParameter("T")
+            .returnType(typeVariable("T"))
+            .argumentType(typeVariable("T"))
+            .build();
+    private static final FunctionId MAX_FUNCTION_ID = FunctionId.toFunctionId("max", MIN_MAX_SIGNATURE);
+    private static final FunctionId MIN_FUNCTION_ID = FunctionId.toFunctionId("min", MIN_MAX_SIGNATURE);
 
     private final PlannerContext plannerContext;
     private final Metadata metadata;
@@ -444,15 +451,12 @@ public class LocalExecutionPlanner
     private final PagesIndex.Factory pagesIndexFactory;
     private final JoinCompiler joinCompiler;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final OrderingCompiler orderingCompiler;
-    private final int maxDistinctValuesPerDriver;
-    private final int partitionedMaxDistinctValuesPerDriver;
-    private final DataSize maxSizePerDriver;
-    private final DataSize partitionedMaxSizePerDriver;
-    private final int rangeRowLimitPerDriver;
-    private final int partitionedRangeRowLimitPerDriver;
-    private final DataSize maxSizePerOperator;
-    private final DataSize partitionedMaxSizePerOperator;
+    private final FlatSortCodecCompiler flatSortCodecCompiler;
+    private final DynamicFilterLimits dynamicFilterLimits;
+    private final DynamicFilterLimits partitionedDynamicFilterLimits;
+    private final DataSize maxBloomFilterSize;
     private final BlockTypeOperators blockTypeOperators;
     private final TypeOperators typeOperators;
     private final NullSafeHashCompiler hashCompiler;
@@ -491,7 +495,9 @@ public class LocalExecutionPlanner
             PagesIndex.Factory pagesIndexFactory,
             JoinCompiler joinCompiler,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             OrderingCompiler orderingCompiler,
+            FlatSortCodecCompiler flatSortCodecCompiler,
             DynamicFilterConfig dynamicFilterConfig,
             BlockTypeOperators blockTypeOperators,
             TypeOperators typeOperators,
@@ -525,15 +531,12 @@ public class LocalExecutionPlanner
         this.pagesIndexFactory = requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
         this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
-        this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
-        this.maxSizePerDriver = dynamicFilterConfig.getMaxSizePerDriver();
-        this.partitionedMaxSizePerDriver = dynamicFilterConfig.getPartitionedMaxSizePerDriver();
-        this.rangeRowLimitPerDriver = dynamicFilterConfig.getRangeRowLimitPerDriver();
-        this.partitionedRangeRowLimitPerDriver = dynamicFilterConfig.getPartitionedRangeRowLimitPerDriver();
-        this.maxSizePerOperator = dynamicFilterConfig.getMaxSizePerOperator();
-        this.partitionedMaxSizePerOperator = dynamicFilterConfig.getPartitionedMaxSizePerOperator();
-        this.partitionedMaxDistinctValuesPerDriver = dynamicFilterConfig.getPartitionedMaxDistinctValuesPerDriver();
+        this.flatSortCodecCompiler = requireNonNull(flatSortCodecCompiler, "flatSortCodecCompiler is null");
+        this.dynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, false);
+        this.partitionedDynamicFilterLimits = DynamicFilterLimits.create(dynamicFilterConfig, true);
+        this.maxBloomFilterSize = dynamicFilterConfig.getBloomFilterMaxSize();
         this.blockTypeOperators = requireNonNull(blockTypeOperators, "blockTypeOperators is null");
         this.typeOperators = requireNonNull(typeOperators, "typeOperators is null");
         this.hashCompiler = requireNonNull(hashCompiler, "hashCompiler is null");
@@ -544,9 +547,11 @@ public class LocalExecutionPlanner
         this.specializeAggregationLoops = compilerConfig.isSpecializeAggregationLoops();
     }
 
+    /// @param partitionCount the partition count of the fragment's stage, when the coordinator tells its tasks
     public LocalExecutionPlan plan(
             TaskContext taskContext,
             PlanNode plan,
+            OptionalInt partitionCount,
             PartitioningScheme partitioningScheme,
             OptionalInt outputSkewedBucketCount,
             List<PlanNodeId> partitionedSourceOrder,
@@ -559,87 +564,38 @@ public class LocalExecutionPlanner
                 partitioningScheme.getPartitioning().getHandle().equals(SCALED_WRITER_ROUND_ROBIN_DISTRIBUTION) ||
                 partitioningScheme.getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION) ||
                 partitioningScheme.getPartitioning().getHandle().equals(COORDINATOR_DISTRIBUTION)) {
-            return plan(taskContext, plan, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
+            return plan(taskContext, plan, partitionCount, outputLayout, partitionedSourceOrder, new TaskOutputFactory(outputBuffer));
         }
 
-        // We can convert the symbols directly into channels, because the root must be a sink and therefore the layout is fixed
-        List<Integer> partitionChannels = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return -1;
-                    }
-                    return outputLayout.indexOf(argument.getColumn());
-                })
-                .collect(toImmutableList());
-        List<Optional<NullableValue>> partitionConstants = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return Optional.of(argument.getConstant());
-                    }
-                    return Optional.<NullableValue>empty();
-                })
-                .collect(toImmutableList());
-        List<Type> partitionChannelTypes = partitioningScheme.getPartitioning().getArguments().stream()
-                .map(argument -> {
-                    if (argument.isConstant()) {
-                        return argument.getConstant().getType();
-                    }
-                    return argument.getColumn().type();
-                })
-                .collect(toImmutableList());
-
-        PartitionFunction partitionFunction;
-        Optional<SkewedPartitionRebalancer> skewedPartitionRebalancer = Optional.empty();
-        int taskCount = getTaskCount(partitioningScheme);
-        if (outputSkewedBucketCount.isPresent()) {
-            partitionFunction = createPartitionFunction(taskContext.getSession(), partitionFunctionProvider, partitioningScheme.getPartitioning().getHandle(), outputSkewedBucketCount.orElseThrow(), partitionChannelTypes);
-            int partitionedWriterCount = getPartitionedWriterCountBasedOnMemory(taskContext.getSession());
-            // Keep the task bucket count to 50% of total local writers
-            int taskBucketCount = (int) ceil(0.5 * partitionedWriterCount);
-            skewedPartitionRebalancer = Optional.of(new SkewedPartitionRebalancer(
-                    partitionFunction.partitionCount(),
-                    taskCount,
-                    taskBucketCount,
-                    getWriterScalingMinDataProcessed(taskContext.getSession()).toBytes(),
-                    getSkewedPartitionMinDataProcessedRebalanceThreshold(taskContext.getSession()).toBytes()));
-        }
-        else {
-            partitionFunction = partitionFunctionProvider.getPartitionFunction(
-                    taskContext.getSession(),
-                    partitioningScheme.getPartitioning().getHandle(),
-                    partitionChannelTypes,
-                    partitioningScheme.getBucketToPartition()
-                            .orElseThrow(() -> new IllegalArgumentException("Bucket to partition must be set before a partition function can be created")));
-        }
-        OptionalInt nullChannel = OptionalInt.empty();
-        Set<Symbol> partitioningColumns = partitioningScheme.getPartitioning().getColumns();
-
-        // partitioningColumns expected to have one column in the normal case, and zero columns when partitioning on a constant
-        checkArgument(!partitioningScheme.isReplicateNullsAndAny() || partitioningColumns.size() <= 1);
-        if (partitioningScheme.isReplicateNullsAndAny() && partitioningColumns.size() == 1) {
-            nullChannel = OptionalInt.of(outputLayout.indexOf(getOnlyElement(partitioningColumns)));
-        }
-
+        PartitionArguments partitionArguments = PartitionArguments.create(partitioningScheme);
+        OutputPartitionFunction outputPartitionFunction = OutputPartitionFunction.create(
+                taskContext.getSession(),
+                partitionFunctionProvider,
+                partitioningScheme,
+                outputSkewedBucketCount,
+                partitionArguments.types());
         Optional<Slice> exchangeEncryptionKey = ExchangeEncryptionKey.keyFor(taskContext.getSession(), outputBuffer);
 
         return plan(
                 taskContext,
                 plan,
+                partitionCount,
                 outputLayout,
                 partitionedSourceOrder,
                 new PartitionedOutputFactory(
-                        partitionFunction,
-                        partitionChannels,
-                        partitionConstants,
+                        outputPartitionFunction.partitionFunction(),
+                        partitionArguments.channels(),
+                        partitionArguments.constants(),
                         partitioningScheme.isReplicateNullsAndAny(),
-                        nullChannel,
+                        partitionArguments.nullChannel(),
                         outputBuffer,
                         maxPagePartitioningBufferSize,
                         positionsAppenderFactory,
                         exchangeEncryptionKey,
                         taskContext.newAggregateMemoryContext(),
                         getPagePartitioningBufferPoolSize(taskContext.getSession()),
-                        skewedPartitionRebalancer));
+                        outputPartitionFunction.rebalancer(),
+                        hashCompiler));
     }
 
     public LocalExecutionPlan plan(
@@ -649,10 +605,24 @@ public class LocalExecutionPlanner
             List<PlanNodeId> partitionedSourceOrder,
             OutputFactory outputOperatorFactory)
     {
+        return plan(taskContext, plan, OptionalInt.empty(), outputLayout, partitionedSourceOrder, outputOperatorFactory);
+    }
+
+    private LocalExecutionPlan plan(
+            TaskContext taskContext,
+            PlanNode plan,
+            OptionalInt partitionCount,
+            List<Symbol> outputLayout,
+            List<PlanNodeId> partitionedSourceOrder,
+            OutputFactory outputOperatorFactory)
+    {
         Session session = taskContext.getSession();
         LocalExecutionPlanContext context = new LocalExecutionPlanContext(taskContext);
 
-        Visitor visitor = new Visitor(session);
+        Visitor visitor = new Visitor(
+                session,
+                partitionCount,
+                isRuntimeConstraintWiringEnabled(session) ? findBloomFilterSemiJoins(plan) : ImmutableSet.of());
         try {
             PhysicalOperation physicalOperation = plan.accept(visitor, context);
 
@@ -675,7 +645,11 @@ public class LocalExecutionPlanner
                             physicalOperation),
                     context);
 
-            return new LocalExecutionPlan(context.getDriverFactories(), partitionedSourceOrder);
+            List<DriverFactory> driverFactories = context.getDriverFactories();
+            if (isRuntimeConstraintWiringEnabled(session)) {
+                wireRuntimeConstraints(taskContext, driverFactories);
+            }
+            return new LocalExecutionPlan(driverFactories, partitionedSourceOrder);
         }
         catch (Throwable failure) {
             // A scan may already hold a reservation before it is added to a driver factory.
@@ -688,6 +662,27 @@ public class LocalExecutionPlanner
             // Operator factories can retain the visitor through callbacks.
             visitor.scanOperatorFactories.clear();
         }
+    }
+
+    /// A task is wired for runtime constraints when its session enables dynamic filtering and Bloom dynamic filtering, and its
+    /// query runs without retries. The check reads only session properties, so a task with no join to filter is wired with
+    /// nothing to route.
+    private static boolean isRuntimeConstraintWiringEnabled(Session session)
+    {
+        return isEnableDynamicFiltering(session) && isEnableBloomDynamicFiltering(session) && getRetryPolicy(session) == NONE;
+    }
+
+    /// Wires the task's operators while the task is planned, as the task reports its wiring only in its task info and the
+    /// coordinator may send requests for its output with any task update.
+    private static void wireRuntimeConstraints(TaskContext taskContext, List<DriverFactory> driverFactories)
+    {
+        RuntimeConstraintWiringContext context = new RuntimeConstraintWiringContext(taskContext.getRuntimeConstraintManager(), taskContext.getSession());
+        for (DriverFactory driverFactory : driverFactories) {
+            driverFactory.initializeRuntimeConstraints(context);
+        }
+        context.registerOutput(driverFactories.stream()
+                .filter(DriverFactory::isOutputDriver)
+                .collect(toImmutableList()));
     }
 
     private static boolean isSpooledOutput(Session session, PhysicalOperation operation)
@@ -909,12 +904,18 @@ public class LocalExecutionPlanner
             extends PlanVisitor<PhysicalOperation, LocalExecutionPlanContext>
     {
         private final Session session;
+        // the partition count of the stage, which the producers of its repartitioned inputs shuffle rows into
+        private final OptionalInt stagePartitionCount;
+        // the semi joins under a filter that requires their output to be true, which may filter their source with Bloom filters
+        private final Set<PlanNodeId> bloomFilterSemiJoins;
         private final IrExpressionEvaluator evaluator;
         private final List<SourceOperatorFactory> scanOperatorFactories = new ArrayList<>();
 
-        private Visitor(Session session)
+        private Visitor(Session session, OptionalInt stagePartitionCount, Set<PlanNodeId> bloomFilterSemiJoins)
         {
             this.session = session;
+            this.stagePartitionCount = requireNonNull(stagePartitionCount, "stagePartitionCount is null");
+            this.bloomFilterSemiJoins = ImmutableSet.copyOf(requireNonNull(bloomFilterSemiJoins, "bloomFilterSemiJoins is null"));
             evaluator = plannerContext.getExpressionEvaluator();
         }
 
@@ -975,7 +976,8 @@ public class LocalExecutionPlanner
                     createExchangePagesSerdeFactory(plannerContext.getBlockEncodingSerde(), session),
                     node.getRetryPolicy(),
                     exchangeManagerRegistry,
-                    outputTypes);
+                    outputTypes,
+                    node.getSourceFragmentIds());
 
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
@@ -1179,88 +1181,18 @@ public class LocalExecutionPlanner
                         ordering,
                         frame.getExclusion());
 
-                WindowNode.Function function = entry.getValue();
-                ResolvedFunction resolvedFunction = function.getResolvedFunction();
-                ArrayList<Integer> argumentChannels = new ArrayList<>();
-                for (Expression argument : function.getArguments()) {
-                    if (!(argument instanceof Lambda)) {
-                        Symbol argumentSymbol = Symbol.from(argument);
-                        argumentChannels.add(source.getLayout().get(argumentSymbol));
-                    }
-                }
-                Symbol symbol = entry.getKey();
-
-                Type type = resolvedFunction.signature().getReturnType();
-
-                List<Lambda> lambdas = function.getArguments().stream()
-                        .filter(Lambda.class::isInstance)
-                        .map(Lambda.class::cast)
-                        .collect(toImmutableList());
-                List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
-                        .filter(FunctionType.class::isInstance)
-                        .map(FunctionType.class::cast)
-                        .collect(toImmutableList());
-
-                WindowFunctionSupplier windowFunctionSupplier;
-                if (resolvedFunction.functionKind() == FunctionKind.AGGREGATE) {
-                    AggregationWindowFunctionSupplier targetFunction = getAggregationWindowFunctionSupplier(resolvedFunction);
-                    List<Class<?>> lambdaInterfaces = targetFunction.getLambdaInterfaces();
-                    Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier = targetFunction::createWindowAccumulator;
-
-                    if (function.getOrderingScheme().isPresent()) {
-                        OrderingScheme orderingScheme = function.getOrderingScheme().orElseThrow();
-                        List<Symbol> sortKeys = orderingScheme.orderBy();
-                        List<SortOrder> sortOrders = sortKeys.stream()
-                                .map(orderingScheme::ordering)
-                                .collect(toImmutableList());
-                        ImmutableList.Builder<Integer> sortKeysArgumentsBuilder = ImmutableList.builder();
-                        sortKeys.forEach(orderingArgumentSymbol -> {
-                            argumentChannels.add(source.getLayout().get(orderingArgumentSymbol));
-                            sortKeysArgumentsBuilder.add(argumentChannels.size() - 1); // last added argument
-                        });
-
-                        List<Type> argumentTypes = argumentChannels.stream()
-                                .map(channel -> source.getTypes().get(channel))
-                                .collect(toImmutableList());
-
-                        List<Integer> sortKeysArguments = sortKeysArgumentsBuilder.build();
-                        Function<List<Supplier<Object>>, WindowAccumulator> finalAccumulatorSupplier = accumulatorSupplier;
-                        accumulatorSupplier = lambdaProviders ->
-                                new OrderedWindowAccumulator(
-                                        pagesIndexFactory,
-                                        finalAccumulatorSupplier.apply(lambdaProviders),
-                                        argumentTypes,
-                                        sortKeysArguments,
-                                        sortOrders);
-                    }
-
-                    if (function.isDistinct()) {
-                        List<Type> argumentTypes = argumentChannels.stream()
-                                .map(channel -> source.getTypes().get(channel))
-                                .collect(toImmutableList());
-
-                        Function<List<Supplier<Object>>, WindowAccumulator> finalAccumulatorSupplier = accumulatorSupplier;
-                        List<Integer> argumentChannelsFinal = ImmutableList.copyOf(argumentChannels);
-                        accumulatorSupplier = lambdaProviders -> new DistinctWindowAccumulator(
-                                finalAccumulatorSupplier.apply(lambdaProviders),
-                                argumentTypes,
-                                argumentChannelsFinal,
-                                hashStrategyCompiler,
-                                session,
-                                pagesIndexFactory);
-                    }
-
-                    windowFunctionSupplier = windowAggregationFunctionSupplier(resolvedFunction, lambdaInterfaces, accumulatorSupplier);
-                }
-                else {
-                    windowFunctionSupplier = plannerContext.getFunctionManager().getWindowFunctionSupplier(resolvedFunction);
-                }
-
-                List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, windowFunctionSupplier.getLambdaInterfaces(), functionTypes);
-                WindowFunctionDefinition windowFunction = window(windowFunctionSupplier, type, frameInfo, function.isIgnoreNulls(), lambdaProviders, ImmutableList.copyOf(argumentChannels));
-
-                windowFunctionsBuilder.add(windowFunction);
-                windowFunctionOutputSymbolsBuilder.add(symbol);
+                windowFunctionsBuilder.add(createWindowFunctionDefinition(
+                        entry.getValue(),
+                        Optional.of(frameInfo),
+                        source.getLayout(),
+                        source.getTypes(),
+                        plannerContext,
+                        session,
+                        blockTypeOperators,
+                        hashStrategyCompiler,
+                        pagesIndexFactory,
+                        this::getAggregationWindowFunctionSupplier));
+                windowFunctionOutputSymbolsBuilder.add(entry.getKey());
             }
 
             List<Symbol> windowFunctionOutputSymbols = windowFunctionOutputSymbolsBuilder.build();
@@ -1295,31 +1227,11 @@ public class LocalExecutionPlanner
                     spillerFactory,
                     orderingCompiler,
                     ImmutableList.of(),
-                    new RegularPartitionerSupplier());
+                    new RegularPartitionerSupplier(),
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
 
             return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), source);
-        }
-
-        private WindowFunctionSupplier windowAggregationFunctionSupplier(ResolvedFunction resolvedFunction, List<Class<?>> lambdaInterfaces, Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier)
-        {
-            return new WindowFunctionSupplier()
-            {
-                @Override
-                public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
-                {
-                    AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction);
-                    boolean hasRemoveInput = aggregationImplementation.getWindowAccumulator().isPresent();
-                    return new AggregateWindowFunction(
-                            () -> accumulatorSupplier.apply(lambdaProviders),
-                            hasRemoveInput);
-                }
-
-                @Override
-                public List<Class<?>> getLambdaInterfaces()
-                {
-                    return lambdaInterfaces;
-                }
-            };
         }
 
         @Override
@@ -1410,138 +1322,13 @@ public class LocalExecutionPlanner
                 windowFunctionsBuilder.add(window(windowFunctionSupplier, type, function.isIgnoreNulls(), lambdaProviders, arguments.build()));
             }
 
-            // prepare structures specific to PatternRecognitionNode
-            // 1. establish a two-way mapping of IrLabels to `int`
-            List<IrLabel> primaryLabels = ImmutableList.copyOf(node.getVariableDefinitions().keySet());
-            ImmutableList.Builder<String> labelNamesBuilder = ImmutableList.builder();
-            ImmutableMap.Builder<IrLabel, Integer> mappingBuilder = ImmutableMap.builder();
-            for (int i = 0; i < primaryLabels.size(); i++) {
-                IrLabel label = primaryLabels.get(i);
-                labelNamesBuilder.add(label.getName());
-                mappingBuilder.put(label, i);
-            }
-            Map<IrLabel, Integer> mapping = mappingBuilder.buildOrThrow();
-            List<String> labelNames = labelNamesBuilder.build();
-
-            // 2. rewrite pattern to program
-            Program program = IrRowPatternToProgramRewriter.rewrite(node.getPattern(), mapping);
-
-            // 3. prepare common base frame for pattern matching in window
-            Optional<FrameInfo> frame = node.getCommonBaseFrame()
-                    .map(baseFrame -> {
-                        checkArgument(
-                                baseFrame.getType() == ROWS &&
-                                        baseFrame.getStartType() == CURRENT_ROW,
-                                "invalid base frame");
-                        return new FrameInfo(
-                                baseFrame.getType(),
-                                baseFrame.getStartType(),
-                                Optional.empty(),
-                                Optional.empty(),
-                                baseFrame.getEndType(),
-                                baseFrame.getEndValue().map(source.getLayout()::get),
-                                Optional.empty(),
-                                Optional.empty(),
-                                Optional.empty(),
-                                // pattern recognition does not allow frame exclusion
-                                FrameExclusion.NO_OTHERS);
-                    });
-
-            ConnectorSession connectorSession = session.toConnectorSession();
-            // 4. prepare label evaluations (LabelEvaluator is to be instantiated once per Partition)
-
-            // during pattern matching, each thread will have a list of aggregations necessary for label evaluations.
-            // the list of aggregations for a thread will be produced at thread creation time from this supplier list, respecting the order.
-            // pointers in LabelEvaluator and ThreadEquivalence will access aggregations by position in list.
-            int matchAggregationIndex = 0;
-            ImmutableList.Builder<MatchAggregationInstantiator> labelEvaluationsAggregations = ImmutableList.builder();
-            // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
-            int firstUnusedChannel = source.getLayout().values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
-            ImmutableList.Builder<ArgumentComputationSupplier> labelEvaluationsAggregationArguments = ImmutableList.builder();
-            ImmutableList.Builder<List<PhysicalValueAccessor>> evaluationsValuePointers = ImmutableList.builder();
-
-            ImmutableList.Builder<MatchAggregationLabelDependency> aggregationsLabelDependencies = ImmutableList.builder();
-
-            ImmutableList.Builder<EvaluationSupplier> evaluationsBuilder = ImmutableList.builder();
-            for (ExpressionAndValuePointers expressionAndValuePointers : node.getVariableDefinitions().values()) {
-                // compile the rewritten expression
-                Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers);
-
-                // prepare physical value accessors to provide input for the expression
-                ValueAccessors valueAccessors = preparePhysicalValuePointers(expressionAndValuePointers, mapping, source, connectorSession, firstUnusedChannel, matchAggregationIndex);
-
-                firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
-                matchAggregationIndex = valueAccessors.getAggregationIndex();
-
-                // record aggregations
-                labelEvaluationsAggregations.addAll(valueAccessors.getAggregations());
-
-                // record aggregation argument computations
-                labelEvaluationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
-
-                // record aggregation label dependencies and value accessors for ThreadEquivalence
-                aggregationsLabelDependencies.addAll(valueAccessors.getLabelDependencies());
-                evaluationsValuePointers.add(valueAccessors.getValueAccessors());
-
-                // build label evaluation
-                evaluationsBuilder.add(new EvaluationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
-            }
-            List<EvaluationSupplier> labelEvaluations = evaluationsBuilder.build();
-
-            // 5. prepare measures computations
-
-            matchAggregationIndex = 0;
-            ImmutableList.Builder<MatchAggregationInstantiator> measureComputationsAggregations = ImmutableList.builder();
-            // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
-            // measure computations will use a different instance of WindowIndex than the label evaluations
-            firstUnusedChannel = source.getLayout().values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
-            ImmutableList.Builder<ArgumentComputationSupplier> measureComputationsAggregationArguments = ImmutableList.builder();
-
-            ImmutableList.Builder<MeasureComputationSupplier> measuresBuilder = ImmutableList.builder();
-            for (Measure measure : node.getMeasures().values()) {
-                ExpressionAndValuePointers expressionAndValuePointers = measure.getExpressionAndValuePointers();
-
-                // compile the rewritten expression
-                Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers);
-
-                // prepare physical value accessors to provide input for the expression
-                ValueAccessors valueAccessors = preparePhysicalValuePointers(expressionAndValuePointers, mapping, source, connectorSession, firstUnusedChannel, matchAggregationIndex);
-
-                firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
-                matchAggregationIndex = valueAccessors.getAggregationIndex();
-
-                // record aggregations
-                measureComputationsAggregations.addAll(valueAccessors.getAggregations());
-
-                // record aggregation argument computations
-                measureComputationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
-
-                // build measure computation
-                measuresBuilder.add(new MeasureComputationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
-            }
-            List<MeasureComputationSupplier> measureComputations = measuresBuilder.build();
-
-            // 6. prepare SKIP TO navigation
-            Optional<LogicalIndexNavigation> skipToNavigation = Optional.empty();
-            if (!node.getSkipToLabels().isEmpty()) {
-                boolean last = node.getSkipToPosition().equals(LAST);
-                skipToNavigation = Optional.of(new LogicalIndexPointer(node.getSkipToLabels(), last, false, 0, 0).toLogicalIndexNavigation(mapping));
-            }
-
-            // 7. pass additional info like: rowsPerMatch, skipToPosition, initial to the WindowPartition factory supplier
-            PartitionerSupplier partitionerSupplier = new PatternRecognitionPartitionerSupplier(
-                    measureComputations,
-                    measureComputationsAggregations.build(),
-                    measureComputationsAggregationArguments.build(),
-                    frame,
-                    node.getRowsPerMatch(),
-                    skipToNavigation,
-                    node.getSkipToPosition(),
-                    node.isInitial(),
-                    new Matcher(program, evaluationsValuePointers.build(), aggregationsLabelDependencies.build(), labelEvaluationsAggregations.build()),
-                    labelEvaluations,
-                    labelEvaluationsAggregationArguments.build(),
-                    labelNames);
+            PartitionerSupplier partitionerSupplier = createPatternRecognitionPartitionerSupplier(
+                    node,
+                    source.getLayout(),
+                    plannerContext,
+                    pageFunctionCompiler,
+                    session,
+                    this::getAggregationWindowFunctionSupplier);
 
             OperatorFactory operatorFactory = new WindowOperatorFactory(
                     context.getNextOperatorId(),
@@ -1562,7 +1349,9 @@ public class LocalExecutionPlanner
                     node.getMeasures().values().stream()
                             .map(Measure::getType)
                             .collect(toImmutableList()),
-                    partitionerSupplier);
+                    partitionerSupplier,
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
 
             return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), source);
         }
@@ -1582,176 +1371,19 @@ public class LocalExecutionPlanner
                     "Expected %s to be AGGREGATE function, but got %s",
                     resolvedFunction.functionId(),
                     resolvedFunction.functionKind());
-            return uncheckedCacheGet(aggregationWindowFunctionSupplierCache, new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()), () -> {
-                AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction);
-                return new AggregationWindowFunctionSupplier(
-                        resolvedFunction.signature(),
-                        aggregationImplementation,
-                        resolvedFunction.functionNullability());
-            });
-        }
-
-        private Supplier<PageProjection> prepareProjection(ExpressionAndValuePointers expressionAndValuePointers)
-        {
-            Expression rewritten = expressionAndValuePointers.getExpression();
-
-            // prepare input layout for compilation
-            ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
-
-            List<ExpressionAndValuePointers.Assignment> assignments = expressionAndValuePointers.getAssignments();
-            for (int i = 0; i < assignments.size(); i++) {
-                ExpressionAndValuePointers.Assignment assignment = assignments.get(i);
-                inputLayout.put(assignment.symbol(), i);
+            try {
+                return uncheckedCacheGet(aggregationWindowFunctionSupplierCache, new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()), () -> {
+                    AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(resolvedFunction);
+                    return new AggregationWindowFunctionSupplier(
+                            resolvedFunction.signature(),
+                            aggregationImplementation,
+                            resolvedFunction.functionNullability());
+                });
             }
-
-            // compile expression using input layout and input types
-            return pageFunctionCompiler.compileProjection(rewritten, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
-        }
-
-        private ValueAccessors preparePhysicalValuePointers(
-                ExpressionAndValuePointers expressionAndValuePointers,
-                Map<IrLabel, Integer> mapping,
-                PhysicalOperation source,
-                ConnectorSession connectorSession,
-                int firstUnusedChannel,
-                int matchAggregationIndex)
-        {
-            Map<Symbol, Integer> sourceLayout = source.getLayout();
-
-            ImmutableList.Builder<MatchAggregationInstantiator> matchAggregations = ImmutableList.builder();
-
-            // runtime-evaluated aggregation arguments mapped to free channel slots
-            ImmutableList.Builder<ArgumentComputationSupplier> aggregationArguments = ImmutableList.builder();
-
-            // for thread equivalence
-            ImmutableList.Builder<MatchAggregationLabelDependency> labelDependencies = ImmutableList.builder();
-
-            ImmutableList.Builder<PhysicalValueAccessor> valueAccessors = ImmutableList.builder();
-            for (ExpressionAndValuePointers.Assignment assignment : expressionAndValuePointers.getAssignments()) {
-                switch (assignment.valuePointer()) {
-                    case ClassifierValuePointer pointer -> {
-                        valueAccessors.add(new PhysicalValuePointer(
-                                CLASSIFIER,
-                                VARCHAR,
-                                pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
-                    }
-                    case MatchNumberValuePointer _ -> {
-                        valueAccessors.add(new PhysicalValuePointer(MATCH_NUMBER, BIGINT, LogicalIndexNavigation.NO_OP));
-                    }
-                    case ScalarValuePointer pointer -> {
-                        valueAccessors.add(new PhysicalValuePointer(
-                                getOnlyElement(getChannelsForSymbols(ImmutableList.of(pointer.getInputSymbol()), sourceLayout)),
-                                pointer.getInputSymbol().type(),
-                                pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
-                    }
-                    case AggregationValuePointer pointer -> {
-                        boolean classifierInvolved = false;
-
-                        ResolvedFunction resolvedFunction = pointer.getFunction();
-                        AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(pointer.getFunction());
-
-                        ImmutableList.Builder<Entry<Expression, Type>> builder = ImmutableList.builder();
-                        List<Type> signatureTypes = resolvedFunction.signature().getArgumentTypes();
-                        for (int i = 0; i < pointer.getArguments().size(); i++) {
-                            builder.add(new SimpleEntry<>(pointer.getArguments().get(i), signatureTypes.get(i)));
-                        }
-                        Map<Boolean, List<Entry<Expression, Type>>> arguments = builder.build().stream()
-                                .collect(partitioningBy(entry -> entry.getKey() instanceof Lambda));
-
-                        // handle lambda arguments
-                        List<Lambda> lambdas = arguments.get(true).stream()
-                                .map(Entry::getKey)
-                                .map(Lambda.class::cast)
-                                .collect(toImmutableList());
-
-                        List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
-                                .filter(FunctionType.class::isInstance)
-                                .map(FunctionType.class::cast)
-                                .collect(toImmutableList());
-
-                        // TODO when we support lambda arguments: lambda cannot have runtime-evaluated symbols -- add check in the Analyzer
-                        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
-
-                        // handle non-lambda arguments
-                        List<Integer> valueChannels = new ArrayList<>();
-
-                        Optional<Symbol> classifierArgumentSymbol = pointer.getClassifierSymbol();
-                        Optional<Symbol> matchNumberArgumentSymbol = pointer.getMatchNumberSymbol();
-                        Set<Symbol> runtimeEvaluatedSymbols = ImmutableSet.of(classifierArgumentSymbol, matchNumberArgumentSymbol).stream()
-                                .flatMap(Optional::stream)
-                                .collect(toImmutableSet());
-
-                        for (Entry<Expression, Type> argumentWithType : arguments.get(false)) {
-                            Expression argument = argumentWithType.getKey();
-                            boolean isRuntimeEvaluated = !(argument instanceof Reference) || runtimeEvaluatedSymbols.contains(Symbol.from(argument));
-                            if (isRuntimeEvaluated) {
-                                List<Symbol> argumentInputSymbols = ImmutableList.copyOf(SymbolsExtractor.extractUnique(argument));
-                                Supplier<PageProjection> argumentProjectionSupplier = prepareArgumentProjection(argument, argumentInputSymbols);
-
-                                List<Integer> argumentInputChannels = new ArrayList<>();
-                                for (Symbol symbol : argumentInputSymbols) {
-                                    if (classifierArgumentSymbol.isPresent() && symbol.equals(classifierArgumentSymbol.get())) {
-                                        classifierInvolved = true;
-                                        argumentInputChannels.add(CLASSIFIER);
-                                    }
-                                    else if (matchNumberArgumentSymbol.isPresent() && symbol.equals(matchNumberArgumentSymbol.get())) {
-                                        argumentInputChannels.add(MATCH_NUMBER);
-                                    }
-                                    else {
-                                        argumentInputChannels.add(sourceLayout.get(symbol));
-                                    }
-                                }
-
-                                Type argumentType = argumentWithType.getValue();
-                                ArgumentComputationSupplier argumentComputationSupplier = new ArgumentComputationSupplier(argumentProjectionSupplier, argumentType, argumentInputChannels, connectorSession);
-                                aggregationArguments.add(argumentComputationSupplier);
-
-                                // the runtime-evaluated argument will appear in an extra channel after all input channels
-                                valueChannels.add(firstUnusedChannel);
-                                firstUnusedChannel++;
-                            }
-                            else {
-                                valueChannels.add(sourceLayout.get(Symbol.from(argument)));
-                            }
-                        }
-
-                        AggregationWindowFunctionSupplier aggregationWindowFunctionSupplier = uncheckedCacheGet(
-                                aggregationWindowFunctionSupplierCache,
-                                new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
-                                () -> new AggregationWindowFunctionSupplier(
-                                        resolvedFunction.signature(),
-                                        aggregationImplementation,
-                                        resolvedFunction.functionNullability()));
-                        matchAggregations.add(new MatchAggregationInstantiator(
-                                resolvedFunction.signature(),
-                                aggregationWindowFunctionSupplier,
-                                valueChannels,
-                                lambdaProviders,
-                                new SetEvaluatorSupplier(pointer.getSetDescriptor(), mapping)));
-                        labelDependencies.add(new MatchAggregationLabelDependency(
-                                pointer.getSetDescriptor().getLabels().stream()
-                                        .map(mapping::get)
-                                        .collect(toImmutableSet()),
-                                classifierInvolved));
-                        valueAccessors.add(new MatchAggregationPointer(matchAggregationIndex));
-                        matchAggregationIndex++;
-                    }
-                }
+            catch (UncheckedExecutionException e) {
+                throwIfUnchecked(e.getCause());
+                throw new RuntimeException(e.getCause());
             }
-
-            return new ValueAccessors(valueAccessors.build(), matchAggregations.build(), matchAggregationIndex, aggregationArguments.build(), firstUnusedChannel, labelDependencies.build());
-        }
-
-        private Supplier<PageProjection> prepareArgumentProjection(Expression argument, List<Symbol> inputSymbols)
-        {
-            // prepare input layout and type provider for compilation
-            ImmutableMap.Builder<Symbol, Integer> inputLayout = ImmutableMap.builder();
-            for (int i = 0; i < inputSymbols.size(); i++) {
-                inputLayout.put(inputSymbols.get(i), i);
-            }
-
-            // compile expression using input layout and input types
-            return pageFunctionCompiler.compileProjection(argument, inputLayout.buildOrThrow(), getCharVarcharCoercion(session), Optional.empty(), isColumnarProjectionEnabled(session));
         }
 
         @Override
@@ -1838,21 +1470,7 @@ public class LocalExecutionPlanner
                     10_000,
                     pagesIndexFactory);
 
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            for (int i = 0; i < node.getProperOutputs().size(); i++) {
-                outputMappings.put(node.getProperOutputs().get(i), i);
-            }
-            List<Symbol> passThroughSymbols = node.getPassThroughSpecifications().stream()
-                    .map(PassThroughSpecification::columns)
-                    .flatMap(Collection::stream)
-                    .map(PassThroughColumn::symbol)
-                    .collect(toImmutableList());
-            int outputChannel = properChannelsCount;
-            for (Symbol passThroughSymbol : passThroughSymbols) {
-                outputMappings.put(passThroughSymbol, outputChannel++);
-            }
-
-            return new PhysicalOperation(operator, outputMappings.buildOrThrow(), source);
+            return new PhysicalOperation(operator, makeLayout(node), source);
         }
 
         @Override
@@ -1914,7 +1532,9 @@ public class LocalExecutionPlanner
                     pagesIndexFactory,
                     spillEnabled,
                     Optional.of(spillerFactory),
-                    orderingCompiler);
+                    orderingCompiler,
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
 
             return new PhysicalOperation(operator, source.getLayout(), source);
         }
@@ -1932,7 +1552,12 @@ public class LocalExecutionPlanner
                 return createMergeSource(remoteSource, context, OptionalLong.of(node.getCount()));
             }
 
-            PhysicalOperation source = node.getSource().accept(this, context);
+            PhysicalOperation source = switch (node.getSource()) {
+                case FilterNode filterNode -> visitFilter(filterNode, context, OptionalLong.of(node.getCount()));
+                case ProjectNode projectNode -> visitProject(projectNode, context, OptionalLong.of(node.getCount()));
+                case AggregationNode aggregationNode -> visitAggregation(aggregationNode, context, OptionalLong.of(node.getCount()));
+                default -> node.getSource().accept(this, context);
+            };
 
             OperatorFactory operatorFactory = new LimitOperatorFactory(context.getNextOperatorId(), node.getId(), node.getCount());
             return new PhysicalOperation(operatorFactory, source.getLayout(), source);
@@ -2009,6 +1634,11 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context)
         {
+            return visitAggregation(node, context, OptionalLong.empty());
+        }
+
+        private PhysicalOperation visitAggregation(AggregationNode node, LocalExecutionPlanContext context, OptionalLong downstreamLimit)
+        {
             PhysicalOperation source = node.getSource().accept(this, context);
 
             if (node.getGroupingKeys().isEmpty()) {
@@ -2018,7 +1648,19 @@ public class LocalExecutionPlanner
             boolean spillEnabled = isSpillEnabled(session);
             DataSize unspillMemoryLimit = getAggregationOperatorUnspillMemoryLimit(session);
 
-            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, context);
+            // Without ORDER BY, a limit accepts any groups, so once that many groups exist, rows of other groups can be skipped.
+            // Each group is still complete, since a SINGLE or FINAL aggregation receives all rows of its groups.
+            OptionalInt groupLimit = OptionalInt.empty();
+            if (downstreamLimit.isPresent() &&
+                    downstreamLimit.orElseThrow() > 0 &&
+                    downstreamLimit.orElseThrow() <= Integer.MAX_VALUE &&
+                    !node.getStep().isOutputPartial() &&
+                    node.getGroupingSetCount() == 1 &&
+                    node.getGlobalGroupingSets().isEmpty()) {
+                groupLimit = OptionalInt.of(toIntExact(downstreamLimit.orElseThrow()));
+            }
+
+            return planGroupByAggregation(node, source, spillEnabled, unspillMemoryLimit, groupLimit, context);
         }
 
         @Override
@@ -2045,12 +1687,22 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitFilter(FilterNode node, LocalExecutionPlanContext context)
         {
+            return visitFilter(node, context, OptionalLong.empty());
+        }
+
+        private PhysicalOperation visitFilter(FilterNode node, LocalExecutionPlanContext context, OptionalLong downstreamLimit)
+        {
             List<Symbol> outputSymbols = node.getOutputSymbols();
-            return visitScanFilterAndProject(context, node.getId(), node.getSource(), Optional.of(node.getPredicate()), Assignments.identity(outputSymbols), outputSymbols);
+            return visitScanFilterAndProject(context, node.getId(), node.getSource(), Optional.of(node.getPredicate()), Assignments.identity(outputSymbols), outputSymbols, downstreamLimit);
         }
 
         @Override
         public PhysicalOperation visitProject(ProjectNode node, LocalExecutionPlanContext context)
+        {
+            return visitProject(node, context, OptionalLong.empty());
+        }
+
+        private PhysicalOperation visitProject(ProjectNode node, LocalExecutionPlanContext context, OptionalLong downstreamLimit)
         {
             PlanNode sourceNode;
             Optional<Expression> filterExpression = Optional.empty();
@@ -2064,7 +1716,7 @@ public class LocalExecutionPlanner
 
             List<Symbol> outputSymbols = node.getOutputSymbols();
 
-            return visitScanFilterAndProject(context, node.getId(), sourceNode, filterExpression, node.getAssignments(), outputSymbols);
+            return visitScanFilterAndProject(context, node.getId(), sourceNode, filterExpression, node.getAssignments(), outputSymbols, downstreamLimit);
         }
 
         // TODO: This should be refactored, so that there's an optimizer that merges scan-filter-project into a single PlanNode
@@ -2074,7 +1726,8 @@ public class LocalExecutionPlanner
                 PlanNode sourceNode,
                 Optional<Expression> filterExpression,
                 Assignments assignments,
-                List<Symbol> outputSymbols)
+                List<Symbol> outputSymbols,
+                OptionalLong downstreamLimit)
         {
             // if source is a table scan we fold it directly into the filter and project
             // otherwise we plan it as a normal operator
@@ -2108,7 +1761,13 @@ public class LocalExecutionPlanner
                         sampleNode.getSource(),
                         filterExpression,
                         assignments,
-                        outputSymbols);
+                        outputSymbols,
+                        downstreamLimit);
+            }
+            else if (filterExpression.isEmpty() && sourceNode instanceof AggregationNode aggregationNode) {
+                // a projection without a filter emits one row per input row, so limiting its output limits the aggregation's output
+                source = visitAggregation(aggregationNode, context, downstreamLimit);
+                sourceLayout = source.getLayout();
             }
             else {
                 // plan source
@@ -2116,13 +1775,7 @@ public class LocalExecutionPlanner
                 sourceLayout = source.getLayout();
             }
 
-            // build output mapping
-            ImmutableMap.Builder<Symbol, Integer> outputMappingsBuilder = ImmutableMap.builder();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappingsBuilder.put(symbol, i);
-            }
-            Map<Symbol, Integer> outputMappings = outputMappingsBuilder.buildOrThrow();
+            Map<Symbol, Integer> outputMappings = makeLayoutFromOutputSymbols(outputSymbols);
 
             Optional<Expression> staticFilters = filterExpression.flatMap(this::getStaticFilter);
             DynamicFilter dynamicFilter = filterExpression
@@ -2139,6 +1792,7 @@ public class LocalExecutionPlanner
                 boolean columnarFilterEvaluationEnabled = isColumnarFilterEvaluationEnabled(session);
                 boolean filterReorderingEnabled = isAdaptiveFilterReorderingEnabled(session);
                 boolean columnarProjectionEnabled = isColumnarProjectionEnabled(session);
+                boolean vectorizedExpressionsEnabled = isVectorizedExpressionsEnabled(session);
                 Optional<DynamicPageFilter> dynamicPageFilterFactory = Optional.empty();
                 if (dynamicFilter != DynamicFilter.EMPTY && isEnableDynamicRowFiltering(session)) {
                     dynamicPageFilterFactory = Optional.of(new DynamicPageFilter(
@@ -2154,6 +1808,7 @@ public class LocalExecutionPlanner
                         columnarFilterEvaluationEnabled,
                         filterReorderingEnabled,
                         columnarProjectionEnabled,
+                        vectorizedExpressionsEnabled,
                         staticFilters,
                         dynamicPageFilterFactory,
                         projections,
@@ -2175,19 +1830,27 @@ public class LocalExecutionPlanner
                             getTypes(projections),
                             getFilterAndProjectMinOutputPageSize(session),
                             getFilterAndProjectMinOutputPageRowCount(session),
+                            downstreamLimit,
                             context.getTaskContext().aggregateUserMemoryContext());
                     scanOperatorFactories.add(operatorFactory);
 
                     return new PhysicalOperation(operatorFactory, outputMappings);
                 }
 
+                // runtime constraint requests on the output reach the input through plain references
+                ImmutableList.Builder<OptionalInt> projectionInputChannels = ImmutableList.builder();
+                for (Expression projection : projections) {
+                    projectionInputChannels.add(projection instanceof Reference reference ? OptionalInt.of(sourceLayout.get(Symbol.from(reference))) : OptionalInt.empty());
+                }
                 OperatorFactory operatorFactory = FilterAndProjectOperator.createOperatorFactory(
                         context.getNextOperatorId(),
                         planNodeId,
                         () -> pageProcessor.apply(dynamicFilter),
                         getTypes(projections),
+                        projectionInputChannels.build(),
                         getFilterAndProjectMinOutputPageSize(session),
-                        getFilterAndProjectMinOutputPageRowCount(session));
+                        getFilterAndProjectMinOutputPageRowCount(session),
+                        downstreamLimit);
 
                 return new PhysicalOperation(operatorFactory, outputMappings, source);
             }
@@ -2267,32 +1930,7 @@ public class LocalExecutionPlanner
             // a values node must have a single driver
             context.setDriverInstanceCount(1);
 
-            if (node.getRowCount() == 0) {
-                OperatorFactory operatorFactory = new ValuesOperatorFactory(context.getNextOperatorId(), node.getId(), ImmutableList.of());
-                return new PhysicalOperation(operatorFactory, makeLayout(node));
-            }
-
-            List<Type> outputTypes = getSymbolTypes(node.getOutputSymbols());
-            PageBuilder pageBuilder = new PageBuilder(node.getRowCount(), outputTypes);
-            for (int i = 0; i < node.getRowCount(); i++) {
-                // declare position for every row
-                pageBuilder.declarePosition();
-                // evaluate values for non-empty rows
-                if (node.getRows().isPresent()) {
-                    Expression row = node.getRows().get().get(i);
-                    checkState(row.type() instanceof RowType, "unexpected type of Values row: %s", row.type());
-                    // evaluate the literal value
-                    SqlRow result = (SqlRow) evaluator.evaluate(row, session, ImmutableMap.of());
-                    int rawIndex = result.getRawIndex();
-                    for (int j = 0; j < outputTypes.size(); j++) {
-                        // divide row into fields
-                        Block fieldBlock = result.getRawFieldBlock(j);
-                        writeNativeValue(outputTypes.get(j), pageBuilder.getBlockBuilder(j), readNativeValue(outputTypes.get(j), fieldBlock, rawIndex));
-                    }
-                }
-            }
-
-            OperatorFactory operatorFactory = new ValuesOperatorFactory(context.getNextOperatorId(), node.getId(), ImmutableList.of(pageBuilder.build()));
+            OperatorFactory operatorFactory = new ValuesOperatorFactory(context.getNextOperatorId(), node.getId(), createValuesPages(node, evaluator, session));
             return new PhysicalOperation(operatorFactory, makeLayout(node));
         }
 
@@ -2321,25 +1959,6 @@ public class LocalExecutionPlanner
             List<Integer> replicateChannels = getChannelsForSymbols(node.getReplicateSymbols(), source.getLayout());
             List<Integer> unnestChannels = getChannelsForSymbols(unnestSymbols, source.getLayout());
 
-            // Source channels are always laid out first, followed by the unnested symbols
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            int channel = 0;
-            for (Symbol symbol : node.getReplicateSymbols()) {
-                outputMappings.put(symbol, channel);
-                channel++;
-            }
-
-            for (UnnestNode.Mapping mapping : node.getMappings()) {
-                for (Symbol unnestedSymbol : mapping.getOutputs()) {
-                    outputMappings.put(unnestedSymbol, channel);
-                    channel++;
-                }
-            }
-
-            if (ordinalitySymbol.isPresent()) {
-                outputMappings.put(ordinalitySymbol.get(), channel);
-                channel++;
-            }
             boolean outer = node.getJoinType() == LEFT || node.getJoinType() == FULL;
             OperatorFactory operatorFactory = new UnnestOperator.UnnestOperatorFactory(
                     context.getNextOperatorId(),
@@ -2350,23 +1969,12 @@ public class LocalExecutionPlanner
                     unnestTypes.build(),
                     ordinalityType.isPresent(),
                     outer);
-            return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), source);
+            return new PhysicalOperation(operatorFactory, makeLayout(node), source);
         }
 
         private Map<Symbol, Integer> makeLayout(PlanNode node)
         {
             return makeLayoutFromOutputSymbols(node.getOutputSymbols());
-        }
-
-        private Map<Symbol, Integer> makeLayoutFromOutputSymbols(List<Symbol> outputSymbols)
-        {
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            int channel = 0;
-            for (Symbol symbol : outputSymbols) {
-                outputMappings.put(symbol, channel);
-                channel++;
-            }
-            return outputMappings.buildOrThrow();
         }
 
         @Override
@@ -2599,138 +2207,19 @@ public class LocalExecutionPlanner
         @Override
         public PhysicalOperation visitSpatialJoin(SpatialJoinNode node, LocalExecutionPlanContext context)
         {
-            Expression filterExpression = node.getFilter();
-            List<Call> spatialFunctions = extractSupportedSpatialFunctions(filterExpression);
-            for (Call spatialFunction : spatialFunctions) {
-                Optional<PhysicalOperation> operation = tryCreateSpatialJoin(context, node, removeExpressionFromFilter(filterExpression, spatialFunction), spatialFunction, Optional.empty(), Optional.empty());
-                if (operation.isPresent()) {
-                    return operation.get();
-                }
-            }
-
-            List<Call> spatialComparisons = extractSupportedSpatialComparisons(filterExpression);
-            for (Call spatialComparison : spatialComparisons) {
-                Comparison comparison = matchComparison(spatialComparison);
-                // ExtractSpatialJoins canonicalizes these into ST_Distance(a, b) <= r, with the ST_Distance call on the left
-                if ((comparison instanceof Comparison.LessThan || comparison instanceof Comparison.LessThanOrEqual)
-                        && comparison.left() instanceof Call spatialFunction) {
-                    Expression radius = comparison.right();
-                    if ((radius instanceof Reference && getSymbolReferences(node.getRight().getOutputSymbols()).contains(radius)) || radius instanceof Constant) {
-                        Optional<PhysicalOperation> operation = tryCreateSpatialJoin(context, node, removeExpressionFromFilter(filterExpression, spatialComparison), spatialFunction, Optional.of(radius), Optional.of(comparison.operator()));
-                        if (operation.isPresent()) {
-                            return operation.get();
-                        }
-                    }
-                }
-            }
-
-            throw new VerifyException("No valid spatial relationship found for spatial join");
-        }
-
-        private Optional<PhysicalOperation> tryCreateSpatialJoin(
-                LocalExecutionPlanContext context,
-                SpatialJoinNode node,
-                Optional<Expression> filterExpression,
-                Call spatialFunction,
-                Optional<Expression> radius,
-                Optional<ComparisonOperator> comparisonOperator)
-        {
-            List<Expression> arguments = spatialFunction.arguments();
-            verify(arguments.size() == 2);
-
-            if (!(arguments.get(0) instanceof Reference firstSymbol) || !(arguments.get(1) instanceof Reference secondSymbol)) {
-                return Optional.empty();
-            }
-
-            PlanNode probeNode = node.getLeft();
-            Set<Reference> probeSymbols = getSymbolReferences(probeNode.getOutputSymbols());
-
-            PlanNode buildNode = node.getRight();
-            Set<Reference> buildSymbols = getSymbolReferences(buildNode.getOutputSymbols());
-
-            Optional<Symbol> radiusSymbol = Optional.empty();
-            OptionalDouble constantRadius = OptionalDouble.empty();
-            if (radius.isPresent()) {
-                Expression expression = radius.get();
-                if (expression instanceof Reference reference) {
-                    radiusSymbol = Optional.of(Symbol.from(reference));
-                }
-                else if (expression instanceof Constant constant) {
-                    constantRadius = OptionalDouble.of((Double) constant.value());
-                }
-                else {
-                    throw new IllegalArgumentException("Unexpected expression for radius: " + expression);
-                }
-            }
-
-            if (probeSymbols.contains(firstSymbol) && buildSymbols.contains(secondSymbol)) {
-                return Optional.of(createSpatialLookupJoin(
-                        node,
-                        probeNode,
-                        Symbol.from(firstSymbol),
-                        buildNode,
-                        Symbol.from(secondSymbol),
-                        radiusSymbol,
-                        constantRadius,
-                        spatialTest(spatialFunction, true, comparisonOperator),
-                        filterExpression,
-                        context));
-            }
-            if (probeSymbols.contains(secondSymbol) && buildSymbols.contains(firstSymbol)) {
-                return Optional.of(createSpatialLookupJoin(
-                        node,
-                        probeNode,
-                        Symbol.from(secondSymbol),
-                        buildNode,
-                        Symbol.from(firstSymbol),
-                        radiusSymbol,
-                        constantRadius,
-                        spatialTest(spatialFunction, false, comparisonOperator),
-                        filterExpression,
-                        context));
-            }
-            return Optional.empty();
-        }
-
-        private Optional<Expression> removeExpressionFromFilter(Expression filter, Expression expression)
-        {
-            Expression updatedJoinFilter = replaceExpression(filter, ImmutableMap.of(expression, TRUE));
-            return updatedJoinFilter.equals(TRUE) ? Optional.empty() : Optional.of(updatedJoinFilter);
-        }
-
-        private SpatialPredicate spatialTest(Call call, boolean probeFirst, Optional<ComparisonOperator> comparisonOperator)
-        {
-            CatalogSchemaFunctionName functionName = call.function().name();
-            if (functionName.equals(builtinFunctionName(ST_CONTAINS))) {
-                return probeFirst ? SpatialPredicate.BUILD_WITHIN_PROBE : SpatialPredicate.BUILD_CONTAINS_PROBE;
-            }
-            if (functionName.equals(builtinFunctionName(ST_WITHIN))) {
-                return probeFirst ? SpatialPredicate.BUILD_CONTAINS_PROBE : SpatialPredicate.BUILD_WITHIN_PROBE;
-            }
-            if (functionName.equals(builtinFunctionName(ST_INTERSECTS))) {
-                return SpatialPredicate.INTERSECTS;
-            }
-            if (functionName.equals(builtinFunctionName(ST_DISTANCE))) {
-                if (comparisonOperator.orElseThrow() == LESS_THAN) {
-                    if (probeFirst) {
-                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN;
-                    }
-                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN;
-                }
-                if (comparisonOperator.get() == LESS_THAN_OR_EQUAL) {
-                    if (probeFirst) {
-                        return SpatialPredicate.DISTANCE_FROM_PROBE_LESS_THAN_OR_EQUAL;
-                    }
-                    return SpatialPredicate.DISTANCE_FROM_BUILD_LESS_THAN_OR_EQUAL;
-                }
-                throw new UnsupportedOperationException("Unsupported comparison operator: " + comparisonOperator.get());
-            }
-            throw new UnsupportedOperationException("Unsupported spatial function: " + functionName);
-        }
-
-        private Set<Reference> getSymbolReferences(Collection<Symbol> symbols)
-        {
-            return symbols.stream().map(Symbol::toSymbolReference).collect(toImmutableSet());
+            SpatialRelationship relationship = findSpatialRelationship(node)
+                    .orElseThrow(() -> new VerifyException("No valid spatial relationship found for spatial join"));
+            return createSpatialLookupJoin(
+                    node,
+                    node.getLeft(),
+                    relationship.probeSymbol(),
+                    node.getRight(),
+                    relationship.buildSymbol(),
+                    relationship.radiusSymbol(),
+                    relationship.constantRadius(),
+                    relationship.predicate(),
+                    relationship.filter(),
+                    context);
         }
 
         private PhysicalOperation createNestedLoopJoin(JoinNode node, Set<DynamicFilterId> localDynamicFilters, LocalExecutionPlanContext context)
@@ -2774,14 +2263,6 @@ public class LocalExecutionPlanner
                     new PhysicalOperation(nestedLoopBuildOperatorFactory, ImmutableMap.of(), buildSource),
                     buildContext);
 
-            // build output mapping
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            List<Symbol> outputSymbols = node.getOutputSymbols();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappings.put(symbol, i);
-            }
-
             List<Integer> probeChannels = getChannelsForSymbols(node.getLeftOutputSymbols(), probeSource.getLayout());
             List<Integer> buildChannels = getChannelsForSymbols(node.getRightOutputSymbols(), buildSource.getLayout());
 
@@ -2795,7 +2276,7 @@ public class LocalExecutionPlanner
                     // Wait for build side to be collected before local dynamic filters are consumed by table scan.
                     // Without the short-circuit, there is no benefit from reading the probe early.
                     !localDynamicFilters.isEmpty() || !isJoinShortCircuitEnabled(session));
-            return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), probeSource);
+            return new PhysicalOperation(operatorFactory, makeLayout(node), probeSource);
         }
 
         private PhysicalOperation createSpatialLookupJoin(
@@ -2826,15 +2307,7 @@ public class LocalExecutionPlanner
                     context);
 
             OperatorFactory operator = createSpatialLookupJoin(node, probeNode, probeSource, probeSymbol, pagesSpatialIndexFactory, context);
-
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            List<Symbol> outputSymbols = node.getOutputSymbols();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappings.put(symbol, i);
-            }
-
-            return new PhysicalOperation(operator, outputMappings.buildOrThrow(), probeSource);
+            return new PhysicalOperation(operator, makeLayout(node), probeSource);
         }
 
         private OperatorFactory createSpatialLookupJoin(
@@ -2963,6 +2436,7 @@ public class LocalExecutionPlanner
             // 1. Join is of INNER or LEFT type. For right or full joins all matching build rows must be tagged as visited.
             // 2. Right (build) output symbols are subset of equi-clauses right symbols. If additional build symbols
             //    are produced, then skipping build rows could skip some distinct rows.
+            // OptimizeDuplicateInsensitiveJoins sets the flag only when no node above can tell equal keys apart.
             boolean outputSingleMatch = node.isMaySkipOutputDuplicates() &&
                     node.getCriteria().stream()
                             .map(JoinNode.EquiJoinClause::getRight)
@@ -3026,7 +2500,7 @@ public class LocalExecutionPlanner
             // consumed by table scan. This way table scan can filter data more efficiently.
             boolean waitForBuild = consumedLocalDynamicFilters;
             OperatorFactory operator;
-            if (useSpillingJoinOperator(spillEnabled, session)) {
+            if (spillEnabled || isForceSpillingOperator(session)) {
                 JoinBridgeManager<PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
                         isJoinShortCircuitEnabled(session),
@@ -3082,21 +2556,27 @@ public class LocalExecutionPlanner
                         hashCompiler);
             }
             else {
+                List<Type> buildKeyTypes = buildChannels.stream()
+                        .map(buildTypes::get)
+                        .collect(toImmutableList());
                 JoinBridgeManager<io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory> lookupSourceFactory = new JoinBridgeManager<>(
                         buildOuter,
                         isJoinShortCircuitEnabled(session),
                         new io.trino.operator.join.nonspilling.PartitionedLookupSourceFactory(
                                 buildTypes,
                                 buildOutputTypes,
-                                buildChannels.stream()
-                                        .map(buildTypes::get)
-                                        .collect(toImmutableList()),
+                                buildKeyTypes,
                                 partitionCount,
                                 buildOuter,
                                 hashCompiler),
                         buildOutputTypes);
 
                 localDynamicFilter.ifPresent(filter -> abandonDynamicFilterWhenBuildNotNeeded(filter, partitioned, lookupSourceFactory));
+
+                // a spilling join builds no Bloom filter, as a spilled build would have to give up its filter
+                Optional<BloomFilterBuildSource> bloomFilterSource = isBloomFilterJoin(node)
+                        ? createBloomFilterSource(node.getId(), buildChannels, buildKeyTypes, partitionCount)
+                        : Optional.empty();
 
                 OperatorFactory hashBuilderOperatorFactory = new HashBuilderOperator.HashBuilderOperatorFactory(
                         buildContext.getNextOperatorId(),
@@ -3113,7 +2593,8 @@ public class LocalExecutionPlanner
                                 session,
                                 // scale load factor in case partition count (and number of hash build operators)
                                 // is reduced (e.g. by plan rule) with respect to default task concurrency
-                                taskConcurrency / partitionCount));
+                                taskConcurrency / partitionCount),
+                        bloomFilterSource);
 
                 context.addDriverFactory(
                         false,
@@ -3131,17 +2612,11 @@ public class LocalExecutionPlanner
                         probeTypes,
                         probeJoinChannels,
                         Optional.of(probeOutputChannels),
-                        hashCompiler);
+                        hashCompiler,
+                        bloomFilterSource.isPresent());
             }
 
-            ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
-            List<Symbol> outputSymbols = node.getOutputSymbols();
-            for (int i = 0; i < outputSymbols.size(); i++) {
-                Symbol symbol = outputSymbols.get(i);
-                outputMappings.put(symbol, i);
-            }
-
-            return new PhysicalOperation(operator, outputMappings.buildOrThrow(), probeSource);
+            return new PhysicalOperation(operator, makeLayout(node), probeSource);
         }
 
         @Override
@@ -3176,7 +2651,7 @@ public class LocalExecutionPlanner
                     // In fault-tolerant execution, all tasks need to collect dynamic filters even if the join has
                     // broadcast distribution type because the collection takes place before the remote exchange
                     ImmutableList.of(taskContext::updateDomains),
-                    getDynamicFilteringMaxSizePerOperator(false));
+                    getDynamicFilterLimits(false).maxSizePerOperator());
             return createDynamicFilterSourceOperatorFactory(
                     context.getNextOperatorId(),
                     dynamicFilterSourceConsumer,
@@ -3202,29 +2677,22 @@ public class LocalExecutionPlanner
                         return new DynamicFilterSourceOperator.Channel(filterId, type, index);
                     })
                     .collect(toImmutableList());
-            int taskConcurrency = getTaskConcurrency(session);
+            DynamicFilterLimits limits = getDynamicFilterLimits(partitioned);
+            if (isBuildSideSingle) {
+                limits = limits.forSingleDriver(getTaskConcurrency(session));
+            }
             return new PhysicalOperation(
                     new DynamicFilterSourceOperatorFactory(
                             operatorId,
                             node.getId(),
                             dynamicFilter,
                             filterBuildChannels,
-                            multipleIf(getDynamicFilteringMaxDistinctValuesPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringMaxSizePerDriver(partitioned), taskConcurrency, isBuildSideSingle),
-                            multipleIf(getDynamicFilteringRangeRowLimitPerDriver(partitioned), taskConcurrency, isBuildSideSingle),
+                            limits.maxDistinctValuesPerDriver(),
+                            limits.maxSizePerDriver(),
+                            limits.rangeRowLimitPerDriver(),
                             typeOperators),
                     buildSource.getLayout(),
                     buildSource);
-        }
-
-        private int multipleIf(int value, int multiplier, boolean shouldMultiply)
-        {
-            return shouldMultiply ? value * multiplier : value;
-        }
-
-        private DataSize multipleIf(DataSize value, int multiplier, boolean shouldMultiply)
-        {
-            return shouldMultiply ? DataSize.ofBytes(value.toBytes() * multiplier) : value;
         }
 
         private void abandonDynamicFilterWhenBuildNotNeeded(LocalDynamicFilterConsumer dynamicFilter, boolean partitioned, JoinBridgeManager<?> joinBridgeManager)
@@ -3267,7 +2735,7 @@ public class LocalExecutionPlanner
                     buildSource.getTypes(),
                     collectedDynamicFilters,
                     collectors.build(),
-                    getDynamicFilteringMaxSizePerOperator(partitioned));
+                    getDynamicFilterLimits(partitioned).maxSizePerOperator());
 
             return Optional.of(filterConsumer);
         }
@@ -3332,20 +2800,21 @@ public class LocalExecutionPlanner
                     collectors.add(getCoordinatorDynamicFilterDomainsCollector(taskContext, ImmutableSet.of(filterId)));
                 }
                 boolean partitioned = !isBuildSideReplicated(node);
+                DynamicFilterLimits limits = getDynamicFilterLimits(partitioned);
                 LocalDynamicFilterConsumer filterConsumer = new LocalDynamicFilterConsumer(
                         ImmutableMap.of(filterId, buildChannel),
                         ImmutableMap.of(filterId, buildSource.getTypes().get(buildChannel)),
                         collectors.build(),
-                        getDynamicFilteringMaxSizePerOperator(partitioned));
+                        limits.maxSizePerOperator());
                 buildSource = new PhysicalOperation(
                         new DynamicFilterSourceOperatorFactory(
                                 operatorId,
                                 node.getId(),
                                 filterConsumer,
                                 ImmutableList.of(new DynamicFilterSourceOperator.Channel(filterId, buildSource.getTypes().get(buildChannel), buildChannel)),
-                                getDynamicFilteringMaxDistinctValuesPerDriver(partitioned),
-                                getDynamicFilteringMaxSizePerDriver(partitioned),
-                                getDynamicFilteringRangeRowLimitPerDriver(partitioned),
+                                limits.maxDistinctValuesPerDriver(),
+                                limits.maxSizePerDriver(),
+                                limits.rangeRowLimitPerDriver(),
                                 typeOperators),
                         buildSource.getLayout(),
                         buildSource);
@@ -3357,6 +2826,9 @@ public class LocalExecutionPlanner
                     false,
                     new SetSupplier(buildType),
                     ImmutableList.of(buildType));
+            Optional<BloomFilterBuildSource> bloomFilterSource = bloomFilterSemiJoins.contains(node.getId())
+                    ? createBloomFilterSource(node.getId(), ImmutableList.of(buildChannel), ImmutableList.of(buildType), partitionCount)
+                    : Optional.empty();
             SetBuilderOperatorFactory setBuilderOperatorFactory = new SetBuilderOperatorFactory(
                     buildContext.getNextOperatorId(),
                     node.getId(),
@@ -3364,7 +2836,8 @@ public class LocalExecutionPlanner
                     buildChannel,
                     10_000,
                     joinCompiler,
-                    typeOperators);
+                    typeOperators,
+                    bloomFilterSource);
             context.addDriverFactory(
                     false,
                     new PhysicalOperation(setBuilderOperatorFactory, ImmutableMap.of(), buildSource),
@@ -3376,8 +2849,32 @@ public class LocalExecutionPlanner
                     .put(node.getSemiJoinOutput(), probeSource.getLayout().size())
                     .buildOrThrow();
 
-            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setSupplierManager, probeSource.getTypes(), probeChannel);
+            OperatorFactory operator = HashSemiJoinOperator.createOperatorFactory(context.getNextOperatorId(), node.getId(), setSupplierManager, probeSource.getTypes(), probeChannel, bloomFilterSource.isPresent());
             return new PhysicalOperation(operator, outputMappings, probeSource);
+        }
+
+        /// The Bloom filter of the build keys of a join that drops its unmatched probe rows, which the partitioner of the
+        /// join's probe side applies before it shuffles rows to the join's tasks. Only a task whose operators exchange runtime
+        /// constraints builds one, and each task's filter covers one partition of the stage, so the task must know the
+        /// stage's partition count.
+        private Optional<BloomFilterBuildSource> createBloomFilterSource(PlanNodeId nodeId, List<Integer> buildKeyChannels, List<Type> buildKeyTypes, int buildDriverCount)
+        {
+            if (!isRuntimeConstraintWiringEnabled(session) || stagePartitionCount.isEmpty()) {
+                return Optional.empty();
+            }
+            int partitionCount = stagePartitionCount.orElseThrow();
+            // a budget that cannot hold one block per partition, or more partitions than a payload holds, builds no filter
+            if (maxBloomFilterSize.toBytes() < (long) BLOCK_BYTES * partitionCount || partitionCount > MAX_PARTITION_COUNT) {
+                return Optional.empty();
+            }
+            return Optional.of(new BloomFilterBuildSource(
+                    nodeId,
+                    buildKeyTypes,
+                    buildKeyChannels,
+                    partitionCount,
+                    maxBloomFilterSize.toBytes(),
+                    buildDriverCount,
+                    hashCompiler));
         }
 
         private static Set<DynamicFilterId> getCoordinatorDynamicFilters(Set<DynamicFilterId> dynamicFilters, PlanNode node, TaskId taskId)
@@ -3416,41 +2913,14 @@ public class LocalExecutionPlanner
             outputMapping.put(node.getOutputSymbols().get(0), ROW_COUNT_CHANNEL);
             outputMapping.put(node.getOutputSymbols().get(1), FRAGMENT_CHANNEL);
 
-            OperatorFactory statisticsAggregation = node.getStatisticsAggregation().map(aggregation -> {
-                List<Symbol> groupingSymbols = aggregation.getGroupingSymbols();
-                if (groupingSymbols.isEmpty()) {
-                    return createAggregationOperatorFactory(
-                            node.getId(),
-                            aggregation.getAggregations(),
-                            PARTIAL,
-                            STATS_START_CHANNEL,
-                            outputMapping,
-                            source,
-                            context);
-                }
-                return createHashAggregationOperatorFactory(
-                        node.getId(),
-                        aggregation.getAggregations(),
-                        ImmutableSet.of(),
-                        groupingSymbols,
-                        PARTIAL,
-                        Optional.empty(),
-                        source,
-                        false,
-                        false,
-                        false,
-                        DataSize.ofBytes(0),
-                        context,
-                        STATS_START_CHANNEL,
-                        outputMapping,
-                        200,
-                        // This aggregation must behave as INTERMEDIATE.
-                        // Using INTERMEDIATE aggregation directly
-                        // is not possible, as it doesn't accept raw input data.
-                        // Disabling partial pre-aggregation memory limit effectively
-                        // turns PARTIAL aggregation into INTERMEDIATE.
-                        Optional.empty());
-            }).orElseGet(() -> new DevNullOperatorFactory(context.getNextOperatorId(), node.getId()));
+            OperatorFactory statisticsAggregation = createStatisticsAggregationOperatorFactory(
+                    node.getId(),
+                    node.getStatisticsAggregation(),
+                    PARTIAL,
+                    STATS_START_CHANNEL,
+                    outputMapping,
+                    source,
+                    context);
 
             List<Integer> inputChannels = node.getColumns().stream()
                     .map(source::symbolToChannel)
@@ -3493,37 +2963,14 @@ public class LocalExecutionPlanner
 
             ImmutableMap.Builder<Symbol, Integer> outputMapping = ImmutableMap.builder();
 
-            OperatorFactory statisticsAggregation = node.getStatisticsAggregation().map(aggregation -> {
-                List<Symbol> groupingSymbols = aggregation.getGroupingSymbols();
-                if (groupingSymbols.isEmpty()) {
-                    return createAggregationOperatorFactory(
-                            node.getId(),
-                            aggregation.getAggregations(),
-                            FINAL,
-                            0,
-                            outputMapping,
-                            source,
-                            context);
-                }
-                return createHashAggregationOperatorFactory(
-                        node.getId(),
-                        aggregation.getAggregations(),
-                        ImmutableSet.of(),
-                        groupingSymbols,
-                        FINAL,
-                        Optional.empty(),
-                        source,
-                        false,
-                        false,
-                        false,
-                        DataSize.ofBytes(0),
-                        context,
-                        0,
-                        outputMapping,
-                        200,
-                        // final aggregation ignores partial pre-aggregation memory limit
-                        Optional.empty());
-            }).orElseGet(() -> new DevNullOperatorFactory(context.getNextOperatorId(), node.getId()));
+            OperatorFactory statisticsAggregation = createStatisticsAggregationOperatorFactory(
+                    node.getId(),
+                    node.getStatisticsAggregation(),
+                    FINAL,
+                    0,
+                    outputMapping,
+                    source,
+                    context);
 
             Map<Symbol, Integer> aggregationOutput = outputMapping.buildOrThrow();
             StatisticAggregationsDescriptor<Integer> descriptor = node.getStatisticsAggregationDescriptor()
@@ -3539,9 +2986,52 @@ public class LocalExecutionPlanner
                     tableExecuteContextManager,
                     shouldOutputRowCount(node),
                     session);
-            Map<Symbol, Integer> layout = makeLayoutFromOutputSymbols(node.getOutputSymbols());
 
-            return new PhysicalOperation(operatorFactory, layout, source);
+            return new PhysicalOperation(operatorFactory, makeLayout(node), source);
+        }
+
+        private OperatorFactory createStatisticsAggregationOperatorFactory(
+                PlanNodeId planNodeId,
+                Optional<StatisticAggregations> statisticAggregations,
+                Step step,
+                int startOutputChannel,
+                ImmutableMap.Builder<Symbol, Integer> outputMapping,
+                PhysicalOperation source,
+                LocalExecutionPlanContext context)
+        {
+            return statisticAggregations.map(aggregation -> {
+                List<Symbol> groupingSymbols = aggregation.getGroupingSymbols();
+                if (groupingSymbols.isEmpty()) {
+                    return createAggregationOperatorFactory(
+                            planNodeId,
+                            aggregation.getAggregations(),
+                            step,
+                            startOutputChannel,
+                            outputMapping,
+                            source,
+                            context);
+                }
+                return createHashAggregationOperatorFactory(
+                        planNodeId,
+                        aggregation.getAggregations(),
+                        ImmutableSet.of(),
+                        groupingSymbols,
+                        step,
+                        Optional.empty(),
+                        source,
+                        false,
+                        false,
+                        false,
+                        DataSize.ofBytes(0),
+                        context,
+                        startOutputChannel,
+                        outputMapping,
+                        200,
+                        // Avoid memory-triggered partial flushes, because rebuilding the statistics aggregators is expensive for wide tables.
+                        // FINAL ignores this limit.
+                        Optional.empty(),
+                        OptionalInt.empty());
+            }).orElseGet(() -> new DevNullOperatorFactory(context.getNextOperatorId(), planNodeId));
         }
 
         @Override
@@ -3594,51 +3084,6 @@ public class LocalExecutionPlanner
                     getSymbolTypes(node.getOutputSymbols()));
 
             return new PhysicalOperation(operatorFactory, outputMapping.buildOrThrow(), source);
-        }
-
-        private int getWriterCount(Session session, WriterScalingOptions connectorScalingOptions, Optional<PartitioningScheme> partitioningScheme, PlanNode source)
-        {
-            // This check is required because we don't know which writer count to use when exchange is
-            // single distribution. It could be possible that when scaling is enabled, a single distribution is
-            // selected for partitioned write using "task_max_writer_count". However, we can't say for sure
-            // whether this single distribution comes from unpartitioned or partitioned writer count.
-            if (isSingleGatheringExchange(source)) {
-                return 1;
-            }
-
-            if (partitioningScheme.isPresent()) {
-                // The default value of partitioned writer count is 2 * number_of_cores (capped to 64) which is high
-                // enough to use it for cases with or without scaling enabled. Additionally, it doesn't lead
-                // to too many small files when scaling is disabled because single partition will be written by
-                // a single writer only.
-                int partitionedWriterCount = getTaskMaxWriterCount(session);
-                if (isLocalScaledWriterExchange(source)) {
-                    partitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
-                            .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
-                            .orElse(getTaskMaxWriterCount(session));
-                }
-                return getPartitionedWriterCountBasedOnMemory(partitionedWriterCount, session);
-            }
-
-            int unpartitionedWriterCount = getTaskMinWriterCount(session);
-            if (isLocalScaledWriterExchange(source)) {
-                unpartitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
-                        .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
-                        .orElse(getTaskMaxWriterCount(session));
-            }
-            // Consider memory while calculating writer count.
-            return min(unpartitionedWriterCount, getMaxWritersBasedOnMemory(session));
-        }
-
-        private boolean isSingleGatheringExchange(PlanNode node)
-        {
-            Optional<PlanNode> result = searchFrom(node)
-                    .where(planNode -> planNode instanceof ExchangeNode)
-                    .findFirst();
-
-            return result.isPresent()
-                    && result.get() instanceof ExchangeNode exchangeNode
-                    && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION);
         }
 
         @Override
@@ -3744,17 +3189,6 @@ public class LocalExecutionPlanner
             }
 
             return createLocalExchange(node, context);
-        }
-
-        private boolean isLocalScaledWriterExchange(PlanNode node)
-        {
-            Optional<PlanNode> result = searchFrom(node)
-                    .where(planNode -> planNode instanceof ExchangeNode exchangeNode && exchangeNode.getScope() == LOCAL)
-                    .findFirst();
-
-            return result.isPresent()
-                    && result.get() instanceof ExchangeNode exchangeNode
-                    && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().isScaleWriters();
         }
 
         private PhysicalOperation createLocalMerge(ExchangeNode node, LocalExecutionPlanContext context, OptionalLong limit)
@@ -3877,7 +3311,8 @@ public class LocalExecutionPlanner
                                         localExchange.createSinkFactory(),
                                         subContext.getNextOperatorId(),
                                         node.getId(),
-                                        pagePreprocessor),
+                                        pagePreprocessor,
+                                        getChannelsForSymbols(expectedLayout, source.getLayout())),
                                 ImmutableMap.of(),
                                 source),
                         subContext);
@@ -3922,134 +3357,29 @@ public class LocalExecutionPlanner
                 Aggregation aggregation,
                 Step step)
         {
-            List<Integer> argumentChannels = new ArrayList<>();
-            for (Expression argument : aggregation.getArguments()) {
-                if (!(argument instanceof Lambda)) {
-                    Symbol argumentSymbol = Symbol.from(argument);
-                    argumentChannels.add(source.getLayout().get(argumentSymbol));
-                }
-            }
-
-            ResolvedFunction resolvedFunction = aggregation.getResolvedFunction();
-            AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(aggregation.getResolvedFunction());
-            AccumulatorFactory accumulatorFactory = uncheckedCacheGet(
-                    accumulatorFactoryCache,
-                    new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
-                    () -> generateAccumulatorFactory(
-                            resolvedFunction.signature(),
-                            aggregationImplementation,
-                            resolvedFunction.functionNullability(),
-                            specializeAggregationLoops));
-
-            if (aggregation.isDistinct()) {
-                accumulatorFactory = new DistinctAccumulatorFactory(
-                        accumulatorFactory,
-                        argumentChannels.stream()
-                                .map(channel -> source.getTypes().get(channel))
-                                .collect(toImmutableList()),
-                        hashStrategyCompiler,
-                        session);
-            }
-
-            if (aggregation.getOrderingScheme().isPresent()) {
-                List<Integer> inputArgumentChannels = range(0, argumentChannels.size())
-                        .boxed()
-                        .collect(toImmutableList());
-
-                OrderingScheme orderingScheme = aggregation.getOrderingScheme().get();
-                List<Symbol> sortKeys = orderingScheme.orderBy();
-
-                List<SortOrder> sortOrders = sortKeys.stream()
-                        .map(orderingScheme::ordering)
-                        .collect(toImmutableList());
-
-                List<Integer> inputOrderByChannels = new ArrayList<>();
-                for (int orderByChannel : getChannelsForSymbols(sortKeys, source.getLayout())) {
-                    int inputChannel = argumentChannels.indexOf(orderByChannel);
-                    if (inputChannel < 0) {
-                        inputChannel = argumentChannels.size();
-                        argumentChannels.add(orderByChannel);
-                    }
-                    inputOrderByChannels.add(inputChannel);
-                }
-
-                accumulatorFactory = new OrderedAccumulatorFactory(
-                        accumulatorFactory,
-                        argumentChannels.stream()
-                                .map(channel -> source.getTypes().get(channel))
-                                .collect(toImmutableList()),
-                        inputArgumentChannels,
-                        inputOrderByChannels,
-                        sortOrders,
-                        pagesIndexFactory);
-            }
-
-            List<Type> intermediateTypes = aggregationImplementation.getAccumulatorStateDescriptors().stream()
-                    .map(stateDescriptor -> stateDescriptor.getSerializer().getSerializedType())
-                    .collect(toImmutableList());
-            Type intermediateType = (intermediateTypes.size() == 1) ? getOnlyElement(intermediateTypes) : RowType.anonymous(intermediateTypes);
-            Type finalType = resolvedFunction.signature().getReturnType();
-
-            OptionalInt maskChannel = aggregation.getMask().stream()
-                    .mapToInt(value -> source.getLayout().get(value))
-                    .findAny();
-
-            List<Lambda> lambdas = aggregation.getArguments().stream()
-                    .filter(Lambda.class::isInstance)
-                    .map(Lambda.class::cast)
-                    .collect(toImmutableList());
-            List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
-                    .filter(FunctionType.class::isInstance)
-                    .map(FunctionType.class::cast)
-                    .collect(toImmutableList());
-            List<Supplier<Object>> lambdaProviders = makeLambdaProviders(lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
-
-            return new AggregatorFactory(
-                    accumulatorFactory,
+            return LocalExecutionPlanner.buildAggregatorFactory(
+                    source.getLayout(),
+                    source.getTypes(),
+                    aggregation,
                     step,
-                    intermediateType,
-                    finalType,
-                    argumentChannels,
-                    maskChannel,
-                    !aggregation.isDistinct() && aggregation.getOrderingScheme().isEmpty(),
-                    lambdaProviders);
+                    plannerContext,
+                    session,
+                    hashStrategyCompiler,
+                    pagesIndexFactory,
+                    flatSortCodecCompiler,
+                    (resolvedFunction, aggregationImplementation) -> uncheckedCacheGet(
+                            accumulatorFactoryCache,
+                            new FunctionKey(resolvedFunction.functionId(), resolvedFunction.signature()),
+                            () -> generateAccumulatorFactory(
+                                    resolvedFunction.signature(),
+                                    aggregationImplementation,
+                                    resolvedFunction.functionNullability(),
+                                    specializeAggregationLoops)));
         }
 
         private List<Supplier<Object>> makeLambdaProviders(List<Lambda> lambdas, List<Class<?>> lambdaInterfaces, List<FunctionType> functionTypes)
         {
-            List<Supplier<Object>> lambdaProviders = new ArrayList<>();
-            if (!lambdas.isEmpty()) {
-                verify(lambdas.size() == functionTypes.size());
-                verify(lambdas.size() == lambdaInterfaces.size());
-
-                for (int i = 0; i < lambdas.size(); i++) {
-                    Lambda lambdaExpression = lambdas.get(i);
-                    FunctionType functionType = functionTypes.get(i);
-
-                    // To compile lambda, LambdaDefinitionExpression needs to be generated from LambdaExpression,
-                    // which requires the types of all sub-expressions.
-                    //
-                    // In project and filter expression compilation, ExpressionAnalyzer.getExpressionTypesFromInput
-                    // is used to generate the types of all sub-expressions. (see visitScanFilterAndProject and visitFilter)
-                    //
-                    // This does not work here since the function call representation in final aggregation node
-                    // is currently a hack: it takes intermediate type as input, and may not be a valid
-                    // function call in Trino.
-                    //
-                    // TODO: Once the final aggregation function call representation is fixed,
-                    // the same mechanism in project and filter expression should be used here.
-                    verify(lambdaExpression.arguments().size() == functionType.getArgumentTypes().size());
-
-                    Class<? extends Supplier<Object>> lambdaProviderClass = compileLambdaProvider(lambdaExpression, plannerContext.getFunctionManager(), metadata, plannerContext.getTypeManager(), getCharVarcharCoercion(session), lambdaInterfaces.get(i));
-                    try {
-                        lambdaProviders.add(lambdaProviderClass.getConstructor(ConnectorSession.class).newInstance(session.toConnectorSession()));
-                    }
-                    catch (ReflectiveOperationException e) {
-                        throw new RuntimeException(e);
-                    }
-                }
-            }
-            return lambdaProviders;
+            return LocalExecutionPlanner.makeLambdaProviders(plannerContext, session, lambdas, lambdaInterfaces, functionTypes);
         }
 
         private PhysicalOperation planGlobalAggregation(AggregationNode node, PhysicalOperation source, LocalExecutionPlanContext context)
@@ -4092,6 +3422,7 @@ public class LocalExecutionPlanner
                 PhysicalOperation source,
                 boolean spillEnabled,
                 DataSize unspillMemoryLimit,
+                OptionalInt groupLimit,
                 LocalExecutionPlanContext context)
         {
             ImmutableMap.Builder<Symbol, Integer> mappings = ImmutableMap.builder();
@@ -4111,7 +3442,8 @@ public class LocalExecutionPlanner
                     0,
                     mappings,
                     10_000,
-                    Optional.of(maxPartialAggregationMemorySize));
+                    Optional.of(maxPartialAggregationMemorySize),
+                    groupLimit);
             return new PhysicalOperation(operatorFactory, mappings.buildOrThrow(), source);
         }
 
@@ -4131,7 +3463,8 @@ public class LocalExecutionPlanner
                 int startOutputChannel,
                 ImmutableMap.Builder<Symbol, Integer> outputMappings,
                 int expectedGroups,
-                Optional<DataSize> maxPartialAggregationMemorySize)
+                Optional<DataSize> maxPartialAggregationMemorySize,
+                OptionalInt groupLimit)
         {
             List<Symbol> aggregationOutputSymbols = new ArrayList<>();
             List<AggregatorFactory> aggregatorFactories = new ArrayList<>();
@@ -4187,22 +3520,130 @@ public class LocalExecutionPlanner
                     groupIdChannel,
                     expectedGroups,
                     maxPartialAggregationMemorySize,
+                    groupLimit,
                     spillEnabled,
                     unspillMemoryLimit,
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     createPartialAggregationController(maxPartialAggregationMemorySize, step, session));
         }
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(Session session)
+    public static int getWriterCount(Session session, WriterScalingOptions connectorScalingOptions, Optional<PartitioningScheme> partitioningScheme, PlanNode source)
+    {
+        // This check is required because we don't know which writer count to use when exchange is
+        // single distribution. It could be possible that when scaling is enabled, a single distribution is
+        // selected for partitioned write using "task_max_writer_count". However, we can't say for sure
+        // whether this single distribution comes from unpartitioned or partitioned writer count.
+        if (isSingleGatheringExchange(source)) {
+            return 1;
+        }
+
+        if (partitioningScheme.isPresent()) {
+            // The default value of partitioned writer count is 2 * number_of_cores (capped to 64) which is high
+            // enough to use it for cases with or without scaling enabled. Additionally, it doesn't lead
+            // to too many small files when scaling is disabled because single partition will be written by
+            // a single writer only.
+            int partitionedWriterCount = getTaskMaxWriterCount(session);
+            if (isLocalScaledWriterExchange(source)) {
+                partitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
+                        .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
+                        .orElse(getTaskMaxWriterCount(session));
+            }
+            return getPartitionedWriterCountBasedOnMemory(partitionedWriterCount, session);
+        }
+
+        int unpartitionedWriterCount = getTaskMinWriterCount(session);
+        if (isLocalScaledWriterExchange(source)) {
+            unpartitionedWriterCount = connectorScalingOptions.perTaskMaxScaledWriterCount()
+                    .map(writerCount -> min(writerCount, getTaskMaxWriterCount(session)))
+                    .orElse(getTaskMaxWriterCount(session));
+        }
+        // Consider memory while calculating writer count.
+        return min(unpartitionedWriterCount, getMaxWritersBasedOnMemory(session));
+    }
+
+    private static boolean isSingleGatheringExchange(PlanNode node)
+    {
+        Optional<PlanNode> result = searchFrom(node)
+                .where(planNode -> planNode instanceof ExchangeNode)
+                .findFirst();
+
+        return result.isPresent()
+                && result.get() instanceof ExchangeNode exchangeNode
+                && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().equals(SINGLE_DISTRIBUTION);
+    }
+
+    private static boolean isLocalScaledWriterExchange(PlanNode node)
+    {
+        Optional<PlanNode> result = searchFrom(node)
+                .where(planNode -> planNode instanceof ExchangeNode exchangeNode && exchangeNode.getScope() == LOCAL)
+                .findFirst();
+
+        return result.isPresent()
+                && result.get() instanceof ExchangeNode exchangeNode
+                && exchangeNode.getPartitioningScheme().getPartitioning().getHandle().isScaleWriters();
+    }
+
+    /**
+     * Evaluates the rows of a VALUES node into the pages an operator emits.
+     */
+    public static List<Page> createValuesPages(ValuesNode node, IrExpressionEvaluator evaluator, Session session)
+    {
+        if (node.getRowCount() == 0) {
+            return ImmutableList.of();
+        }
+
+        List<Type> outputTypes = node.getOutputSymbols().stream()
+                .map(Symbol::type)
+                .collect(toImmutableList());
+        PageBuilder pageBuilder = new PageBuilder(node.getRowCount(), outputTypes);
+        for (int i = 0; i < node.getRowCount(); i++) {
+            // declare position for every row
+            pageBuilder.declarePosition();
+            // evaluate values for non-empty rows
+            if (node.getRows().isPresent()) {
+                Expression row = node.getRows().get().get(i);
+                checkState(row.type() instanceof RowType, "unexpected type of Values row: %s", row.type());
+                // evaluate the literal value
+                SqlRow result = (SqlRow) evaluator.evaluate(row, session, ImmutableMap.of());
+                int rawIndex = result.getRawIndex();
+                for (int j = 0; j < outputTypes.size(); j++) {
+                    // divide row into fields
+                    Block fieldBlock = result.getRawFieldBlock(j);
+                    writeNativeValue(outputTypes.get(j), pageBuilder.getBlockBuilder(j), readNativeValue(outputTypes.get(j), fieldBlock, rawIndex));
+                }
+            }
+        }
+        return ImmutableList.of(pageBuilder.build());
+    }
+
+    public static int getPartitionedWriterCountBasedOnMemory(Session session)
     {
         return getPartitionedWriterCountBasedOnMemory(getTaskMaxWriterCount(session), session);
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
+    private static int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
     {
         return min(partitionedWriterCount, previousPowerOfTwo(getMaxWritersBasedOnMemory(session)));
+    }
+
+    @VisibleForTesting
+    static boolean shouldUseMinMaxWindowFunction(WindowNode.Function function)
+    {
+        ResolvedFunction resolvedFunction = function.getResolvedFunction();
+        FunctionId functionId = resolvedFunction.functionId();
+        Frame frame = function.getFrame();
+        if (frame.getStartType() == UNBOUNDED_PRECEDING && frame.getExclusion() == FrameExclusion.NO_OTHERS) {
+            // the frame start never moves, so the aggregation does no extra work, and it is a little faster
+            return false;
+        }
+        // plugins can add overloads of the built-in functions, and function ids are only unique within a catalog
+        return resolvedFunction.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE) &&
+                (functionId.equals(MIN_FUNCTION_ID) || functionId.equals(MAX_FUNCTION_ID)) &&
+                !function.isDistinct() &&
+                function.getOrderingScheme().isEmpty();
     }
 
     private static Optional<PartialAggregationController> createPartialAggregationController(Optional<DataSize> maxPartialAggregationMemorySize, AggregationNode.Step step, Session session)
@@ -4214,36 +3655,9 @@ public class LocalExecutionPlanner
                 Optional.empty();
     }
 
-    private int getDynamicFilteringMaxDistinctValuesPerDriver(boolean partitioned)
+    private DynamicFilterLimits getDynamicFilterLimits(boolean partitioned)
     {
-        if (partitioned) {
-            return partitionedMaxDistinctValuesPerDriver;
-        }
-        return maxDistinctValuesPerDriver;
-    }
-
-    private DataSize getDynamicFilteringMaxSizePerDriver(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedMaxSizePerDriver;
-        }
-        return maxSizePerDriver;
-    }
-
-    private int getDynamicFilteringRangeRowLimitPerDriver(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedRangeRowLimitPerDriver;
-        }
-        return rangeRowLimitPerDriver;
-    }
-
-    private DataSize getDynamicFilteringMaxSizePerOperator(boolean partitioned)
-    {
-        if (partitioned) {
-            return partitionedMaxSizePerOperator;
-        }
-        return maxSizePerOperator;
+        return partitioned ? partitionedDynamicFilterLimits : dynamicFilterLimits;
     }
 
     private static List<Type> getTypes(List<Expression> expressions)
@@ -4253,42 +3667,7 @@ public class LocalExecutionPlanner
                 .collect(toImmutableList());
     }
 
-    private static TableFinisher createTableFinisher(Session session, TableFinishNode node, Metadata metadata)
-    {
-        WriterTarget target = node.getTarget();
-        return (fragments, statistics, tableExecuteContext) -> {
-            if (target instanceof CreateTarget createTarget) {
-                return metadata.finishCreateTable(session, createTarget.getHandle(), fragments, statistics);
-            }
-            if (target instanceof InsertTarget insertTarget) {
-                return metadata.finishInsert(session, insertTarget.getHandle(), insertTarget.getSourceTableHandles(), fragments, statistics);
-            }
-            if (target instanceof TableWriterNode.RefreshMaterializedViewTarget refreshTarget) {
-                return metadata.finishRefreshMaterializedView(
-                        session,
-                        refreshTarget.getTableHandle(),
-                        refreshTarget.getInsertHandle(),
-                        fragments,
-                        statistics,
-                        refreshTarget.getSourceTableHandles(),
-                        refreshTarget.getSourceTableFunctions(),
-                        refreshTarget.hasNonDeterministicFunctions());
-            }
-            if (target instanceof TableExecuteTarget tableExecuteTarget) {
-                TableExecuteHandle tableExecuteHandle = tableExecuteTarget.getExecuteHandle();
-                Map<String, Long> metrics = metadata.finishTableExecute(session, tableExecuteHandle, fragments, tableExecuteContext.getSplitsInfo());
-                tableExecuteContext.setMetrics(metrics);
-                return Optional.empty();
-            }
-            if (target instanceof MergeTarget mergeTarget) {
-                MergeHandle mergeHandle = mergeTarget.getMergeHandle().orElseThrow(() -> new IllegalArgumentException("mergeHandle not present"));
-                return metadata.finishMerge(session, mergeHandle, mergeTarget.getSourceTableHandles(), fragments, statistics);
-            }
-            throw new AssertionError("Unhandled target type: " + target.getClass().getName());
-        };
-    }
-
-    private static boolean shouldOutputRowCount(TableFinishNode node)
+    public static boolean shouldOutputRowCount(TableFinishNode node)
     {
         WriterTarget target = node.getTarget();
         return !(target instanceof TableExecuteTarget);
@@ -4308,12 +3687,646 @@ public class LocalExecutionPlanner
         return new PageChannelSelector(channels);
     }
 
-    private static Page validateSpooledLayoutProcessor(Page page)
+    public static Page validateSpooledLayoutProcessor(Page page)
     {
         verify(page.getPositionCount() > 0, "Expected at least one position in spooled metadata block");
         verify(page.getChannelCount() == 1, "Expected a single output channel when spooling");
         verify(page.getBlock(0) instanceof RowBlock, "Expected a RowBlock for spooling metadata");
         return page;
+    }
+
+    public static AggregatorFactory buildAggregatorFactory(
+            Map<Symbol, Integer> inputLayout,
+            List<Type> inputTypes,
+            Aggregation aggregation,
+            Step step,
+            PlannerContext plannerContext,
+            Session session,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            PagesIndex.Factory pagesIndexFactory,
+            FlatSortCodecCompiler flatSortCodecCompiler,
+            BiFunction<ResolvedFunction, AggregationImplementation, AccumulatorFactory> accumulatorFactoryProvider)
+    {
+        List<Integer> argumentChannels = new ArrayList<>();
+        for (Expression argument : aggregation.getArguments()) {
+            if (!(argument instanceof Lambda)) {
+                Symbol argumentSymbol = Symbol.from(argument);
+                argumentChannels.add(inputLayout.get(argumentSymbol));
+            }
+        }
+
+        ResolvedFunction resolvedFunction = aggregation.getResolvedFunction();
+        AggregationImplementation aggregationImplementation = plannerContext.getFunctionManager().getAggregationImplementation(aggregation.getResolvedFunction());
+        AccumulatorFactory accumulatorFactory = accumulatorFactoryProvider.apply(resolvedFunction, aggregationImplementation);
+
+        if (aggregation.isDistinct()) {
+            accumulatorFactory = new DistinctAccumulatorFactory(
+                    accumulatorFactory,
+                    argumentChannels.stream()
+                            .map(inputTypes::get)
+                            .collect(toImmutableList()),
+                    hashStrategyCompiler,
+                    session);
+        }
+
+        if (aggregation.getOrderingScheme().isPresent()) {
+            List<Integer> inputArgumentChannels = range(0, argumentChannels.size())
+                    .boxed()
+                    .collect(toImmutableList());
+
+            OrderingScheme orderingScheme = aggregation.getOrderingScheme().get();
+            List<Symbol> sortKeys = orderingScheme.orderBy();
+
+            List<SortOrder> sortOrders = sortKeys.stream()
+                    .map(orderingScheme::ordering)
+                    .collect(toImmutableList());
+
+            List<Integer> inputOrderByChannels = new ArrayList<>();
+            for (int orderByChannel : getChannelsForSymbols(sortKeys, inputLayout)) {
+                int inputChannel = argumentChannels.indexOf(orderByChannel);
+                if (inputChannel < 0) {
+                    inputChannel = argumentChannels.size();
+                    argumentChannels.add(orderByChannel);
+                }
+                inputOrderByChannels.add(inputChannel);
+            }
+
+            accumulatorFactory = new OrderedAccumulatorFactory(
+                    accumulatorFactory,
+                    argumentChannels.stream()
+                            .map(inputTypes::get)
+                            .collect(toImmutableList()),
+                    inputArgumentChannels,
+                    inputOrderByChannels,
+                    sortOrders,
+                    pagesIndexFactory,
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
+        }
+
+        List<Type> intermediateTypes = aggregationImplementation.getAccumulatorStateDescriptors().stream()
+                .map(stateDescriptor -> stateDescriptor.getSerializer().getSerializedType())
+                .collect(toImmutableList());
+        Type intermediateType = (intermediateTypes.size() == 1) ? getOnlyElement(intermediateTypes) : RowType.anonymous(intermediateTypes);
+        Type finalType = resolvedFunction.signature().getReturnType();
+
+        OptionalInt maskChannel = aggregation.getMask().stream()
+                .mapToInt(inputLayout::get)
+                .findAny();
+
+        List<Lambda> lambdas = aggregation.getArguments().stream()
+                .filter(Lambda.class::isInstance)
+                .map(Lambda.class::cast)
+                .collect(toImmutableList());
+        List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
+                .filter(FunctionType.class::isInstance)
+                .map(FunctionType.class::cast)
+                .collect(toImmutableList());
+        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, aggregationImplementation.getLambdaInterfaces(), functionTypes);
+
+        return new AggregatorFactory(
+                accumulatorFactory,
+                step,
+                intermediateType,
+                finalType,
+                argumentChannels,
+                maskChannel,
+                !aggregation.isDistinct() && aggregation.getOrderingScheme().isEmpty(),
+                lambdaProviders);
+    }
+
+    public static List<Supplier<Object>> makeLambdaProviders(
+            PlannerContext plannerContext,
+            Session session,
+            List<Lambda> lambdas,
+            List<Class<?>> lambdaInterfaces,
+            List<FunctionType> functionTypes)
+    {
+        List<Supplier<Object>> lambdaProviders = new ArrayList<>();
+        if (!lambdas.isEmpty()) {
+            verify(lambdas.size() == functionTypes.size());
+            verify(lambdas.size() == lambdaInterfaces.size());
+
+            for (int i = 0; i < lambdas.size(); i++) {
+                Lambda lambdaExpression = lambdas.get(i);
+                FunctionType functionType = functionTypes.get(i);
+
+                // To compile lambda, LambdaDefinitionExpression needs to be generated from LambdaExpression,
+                // which requires the types of all sub-expressions.
+                //
+                // In project and filter expression compilation, ExpressionAnalyzer.getExpressionTypesFromInput
+                // is used to generate the types of all sub-expressions. (see visitScanFilterAndProject and visitFilter)
+                //
+                // This does not work here since the function call representation in final aggregation node
+                // is currently a hack: it takes intermediate type as input, and may not be a valid
+                // function call in Trino.
+                //
+                // TODO: Once the final aggregation function call representation is fixed,
+                // the same mechanism in project and filter expression should be used here.
+                verify(lambdaExpression.arguments().size() == functionType.getArgumentTypes().size());
+
+                Class<? extends Supplier<Object>> lambdaProviderClass = compileLambdaProvider(lambdaExpression, plannerContext.getFunctionManager(), plannerContext.getMetadata(), plannerContext.getTypeManager(), getCharVarcharCoercion(session), lambdaInterfaces.get(i));
+                try {
+                    lambdaProviders.add(lambdaProviderClass.getConstructor(ConnectorSession.class).newInstance(session.toConnectorSession()));
+                }
+                catch (ReflectiveOperationException e) {
+                    throw new RuntimeException(e);
+                }
+            }
+        }
+        return lambdaProviders;
+    }
+
+    /**
+     * @param frameInfo empty for a window function in pattern recognition context, whose frame belongs to the pattern recognition
+     */
+    public static WindowFunctionDefinition createWindowFunctionDefinition(
+            WindowNode.Function function,
+            Optional<FrameInfo> frameInfo,
+            Map<Symbol, Integer> sourceLayout,
+            List<Type> sourceTypes,
+            PlannerContext plannerContext,
+            Session session,
+            BlockTypeOperators blockTypeOperators,
+            FlatHashStrategyCompiler hashStrategyCompiler,
+            PagesIndex.Factory pagesIndexFactory,
+            Function<ResolvedFunction, AggregationWindowFunctionSupplier> aggregationWindowFunctionSupplierProvider)
+    {
+        ResolvedFunction resolvedFunction = function.getResolvedFunction();
+        List<Integer> argumentChannels = new ArrayList<>();
+        for (Expression argument : function.getArguments()) {
+            if (!(argument instanceof Lambda)) {
+                argumentChannels.add(sourceLayout.get(Symbol.from(argument)));
+            }
+        }
+
+        List<Lambda> lambdas = function.getArguments().stream()
+                .filter(Lambda.class::isInstance)
+                .map(Lambda.class::cast)
+                .collect(toImmutableList());
+        List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
+                .filter(FunctionType.class::isInstance)
+                .map(FunctionType.class::cast)
+                .collect(toImmutableList());
+
+        WindowFunctionSupplier windowFunctionSupplier;
+        if (frameInfo.isPresent() && shouldUseMinMaxWindowFunction(function)) {
+            // The aggregation computes the whole frame again whenever the frame start moves. A WindowAccumulator that keeps
+            // candidate rows could remove rows from the start of the frame, but not from the middle, as EXCLUDE requires.
+            windowFunctionSupplier = minMaxWindowFunctionSupplier(resolvedFunction, blockTypeOperators);
+        }
+        else if (resolvedFunction.functionKind() == FunctionKind.AGGREGATE) {
+            AggregationWindowFunctionSupplier targetFunction = aggregationWindowFunctionSupplierProvider.apply(resolvedFunction);
+            Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier = targetFunction::createWindowAccumulator;
+            // an ordered aggregate is computed from all rows of the frame, so it cannot remove rows
+            boolean hasRemoveInput = targetFunction.hasRemoveInput() && function.getOrderingScheme().isEmpty();
+
+            if (function.getOrderingScheme().isPresent()) {
+                OrderingScheme orderingScheme = function.getOrderingScheme().orElseThrow();
+                List<Symbol> sortKeys = orderingScheme.orderBy();
+                List<SortOrder> sortOrders = sortKeys.stream()
+                        .map(orderingScheme::ordering)
+                        .collect(toImmutableList());
+                ImmutableList.Builder<Integer> sortKeysArgumentsBuilder = ImmutableList.builder();
+                sortKeys.forEach(orderingArgumentSymbol -> {
+                    argumentChannels.add(sourceLayout.get(orderingArgumentSymbol));
+                    sortKeysArgumentsBuilder.add(argumentChannels.size() - 1); // last added argument
+                });
+
+                List<Type> argumentTypes = argumentChannels.stream()
+                        .map(sourceTypes::get)
+                        .collect(toImmutableList());
+
+                List<Integer> sortKeysArguments = sortKeysArgumentsBuilder.build();
+                Function<List<Supplier<Object>>, WindowAccumulator> finalAccumulatorSupplier = accumulatorSupplier;
+                accumulatorSupplier = lambdaProviders ->
+                        new OrderedWindowAccumulator(
+                                pagesIndexFactory,
+                                finalAccumulatorSupplier.apply(lambdaProviders),
+                                argumentTypes,
+                                sortKeysArguments,
+                                sortOrders);
+            }
+
+            if (function.isDistinct()) {
+                List<Type> argumentTypes = argumentChannels.stream()
+                        .map(sourceTypes::get)
+                        .collect(toImmutableList());
+
+                Function<List<Supplier<Object>>, WindowAccumulator> finalAccumulatorSupplier = accumulatorSupplier;
+                hasRemoveInput = hasRemoveInput && canRemoveDistinctRows(resolvedFunction, plannerContext.getMetadata(), session);
+                if (hasRemoveInput) {
+                    accumulatorSupplier = lambdaProviders -> new RemovableDistinctWindowAccumulator(
+                            finalAccumulatorSupplier.apply(lambdaProviders),
+                            argumentTypes,
+                            hashStrategyCompiler,
+                            session);
+                }
+                else {
+                    List<Integer> argumentChannelsFinal = ImmutableList.copyOf(argumentChannels);
+                    accumulatorSupplier = lambdaProviders -> new DistinctWindowAccumulator(
+                            finalAccumulatorSupplier.apply(lambdaProviders),
+                            argumentTypes,
+                            argumentChannelsFinal,
+                            hashStrategyCompiler,
+                            session,
+                            pagesIndexFactory);
+                }
+            }
+
+            windowFunctionSupplier = windowAggregationFunctionSupplier(targetFunction.getLambdaInterfaces(), accumulatorSupplier, hasRemoveInput, resolvedFunction.signature().getReturnType());
+        }
+        else {
+            windowFunctionSupplier = plannerContext.getFunctionManager().getWindowFunctionSupplier(resolvedFunction);
+        }
+
+        List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, windowFunctionSupplier.getLambdaInterfaces(), functionTypes);
+        Type type = resolvedFunction.signature().getReturnType();
+        List<Integer> arguments = ImmutableList.copyOf(argumentChannels);
+        return frameInfo
+                .map(frame -> window(windowFunctionSupplier, type, frame, function.isIgnoreNulls(), lambdaProviders, arguments))
+                .orElseGet(() -> window(windowFunctionSupplier, type, function.isIgnoreNulls(), lambdaProviders, arguments));
+    }
+
+    private static WindowFunctionSupplier minMaxWindowFunctionSupplier(ResolvedFunction resolvedFunction, BlockTypeOperators blockTypeOperators)
+    {
+        boolean min = resolvedFunction.functionId().equals(MIN_FUNCTION_ID);
+        ValueBlockPositionComparison comparison = MinMaxWindowFunction.selectComparison(blockTypeOperators, resolvedFunction.signature().getReturnType(), min);
+        return new WindowFunctionSupplier()
+        {
+            @Override
+            public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
+            {
+                return new MinMaxWindowFunction(comparison, min);
+            }
+
+            @Override
+            public List<Class<?>> getLambdaInterfaces()
+            {
+                return ImmutableList.of();
+            }
+        };
+    }
+
+    private static boolean canRemoveDistinctRows(ResolvedFunction resolvedFunction, Metadata metadata, Session session)
+    {
+        // The aggregate is not told that a duplicate leaves the frame, so it would keep the value at the
+        // place of a row that is gone. That is wrong for an aggregate that depends on the order of its input.
+        // Workers can only look this up for global functions, not for functions that belong to a catalog,
+        // so those do not remove rows either.
+        return resolvedFunction.catalogHandle().equals(GlobalSystemConnector.CATALOG_HANDLE)
+                && !metadata.getAggregationFunctionMetadata(session, resolvedFunction).orderSensitive();
+    }
+
+    private static WindowFunctionSupplier windowAggregationFunctionSupplier(List<Class<?>> lambdaInterfaces, Function<List<Supplier<Object>>, WindowAccumulator> accumulatorSupplier, boolean hasRemoveInput, Type outputType)
+    {
+        return new WindowFunctionSupplier()
+        {
+            @Override
+            public WindowFunction createWindowFunction(boolean ignoreNulls, List<Supplier<Object>> lambdaProviders)
+            {
+                return new AggregateWindowFunction(
+                        () -> accumulatorSupplier.apply(lambdaProviders),
+                        hasRemoveInput,
+                        outputType);
+            }
+
+            @Override
+            public List<Class<?>> getLambdaInterfaces()
+            {
+                return lambdaInterfaces;
+            }
+        };
+    }
+
+    public static PartitionerSupplier createPatternRecognitionPartitionerSupplier(
+            PatternRecognitionNode node,
+            Map<Symbol, Integer> sourceLayout,
+            PlannerContext plannerContext,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session,
+            Function<ResolvedFunction, AggregationWindowFunctionSupplier> aggregationWindowFunctionSupplierProvider)
+    {
+        // prepare structures specific to PatternRecognitionNode
+        // 1. establish a two-way mapping of IrLabels to `int`
+        List<IrLabel> primaryLabels = ImmutableList.copyOf(node.getVariableDefinitions().keySet());
+        ImmutableList.Builder<String> labelNamesBuilder = ImmutableList.builder();
+        ImmutableMap.Builder<IrLabel, Integer> mappingBuilder = ImmutableMap.builder();
+        for (int i = 0; i < primaryLabels.size(); i++) {
+            IrLabel label = primaryLabels.get(i);
+            labelNamesBuilder.add(label.getName());
+            mappingBuilder.put(label, i);
+        }
+        Map<IrLabel, Integer> mapping = mappingBuilder.buildOrThrow();
+        List<String> labelNames = labelNamesBuilder.build();
+
+        // 2. rewrite pattern to program
+        Program program = IrRowPatternToProgramRewriter.rewrite(node.getPattern(), mapping);
+
+        // 3. prepare common base frame for pattern matching in window
+        Optional<FrameInfo> frame = node.getCommonBaseFrame()
+                .map(baseFrame -> {
+                    checkArgument(
+                            baseFrame.getType() == ROWS &&
+                                    baseFrame.getStartType() == CURRENT_ROW,
+                            "invalid base frame");
+                    return new FrameInfo(
+                            baseFrame.getType(),
+                            baseFrame.getStartType(),
+                            Optional.empty(),
+                            Optional.empty(),
+                            baseFrame.getEndType(),
+                            baseFrame.getEndValue().map(sourceLayout::get),
+                            Optional.empty(),
+                            Optional.empty(),
+                            Optional.empty(),
+                            // pattern recognition does not allow frame exclusion
+                            FrameExclusion.NO_OTHERS);
+                });
+
+        ConnectorSession connectorSession = session.toConnectorSession();
+        // 4. prepare label evaluations (LabelEvaluator is to be instantiated once per Partition)
+
+        // during pattern matching, each thread will have a list of aggregations necessary for label evaluations.
+        // the list of aggregations for a thread will be produced at thread creation time from this supplier list, respecting the order.
+        // pointers in LabelEvaluator and ThreadEquivalence will access aggregations by position in list.
+        int matchAggregationIndex = 0;
+        ImmutableList.Builder<MatchAggregationInstantiator> labelEvaluationsAggregations = ImmutableList.builder();
+        // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
+        int firstUnusedChannel = sourceLayout.values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
+        ImmutableList.Builder<ArgumentComputationSupplier> labelEvaluationsAggregationArguments = ImmutableList.builder();
+        ImmutableList.Builder<List<PhysicalValueAccessor>> evaluationsValuePointers = ImmutableList.builder();
+
+        ImmutableList.Builder<MatchAggregationLabelDependency> aggregationsLabelDependencies = ImmutableList.builder();
+
+        ImmutableList.Builder<EvaluationSupplier> evaluationsBuilder = ImmutableList.builder();
+        for (ExpressionAndValuePointers expressionAndValuePointers : node.getVariableDefinitions().values()) {
+            // compile the rewritten expression
+            Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers, pageFunctionCompiler, session);
+
+            // prepare physical value accessors to provide input for the expression
+            ValueAccessors valueAccessors = preparePhysicalValuePointers(
+                    expressionAndValuePointers,
+                    mapping,
+                    sourceLayout,
+                    plannerContext,
+                    pageFunctionCompiler,
+                    session,
+                    connectorSession,
+                    aggregationWindowFunctionSupplierProvider,
+                    firstUnusedChannel,
+                    matchAggregationIndex);
+
+            firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
+            matchAggregationIndex = valueAccessors.getAggregationIndex();
+
+            // record aggregations
+            labelEvaluationsAggregations.addAll(valueAccessors.getAggregations());
+
+            // record aggregation argument computations
+            labelEvaluationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
+
+            // record aggregation label dependencies and value accessors for ThreadEquivalence
+            aggregationsLabelDependencies.addAll(valueAccessors.getLabelDependencies());
+            evaluationsValuePointers.add(valueAccessors.getValueAccessors());
+
+            // build label evaluation
+            evaluationsBuilder.add(new EvaluationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
+        }
+        List<EvaluationSupplier> labelEvaluations = evaluationsBuilder.build();
+
+        // 5. prepare measures computations
+
+        matchAggregationIndex = 0;
+        ImmutableList.Builder<MatchAggregationInstantiator> measureComputationsAggregations = ImmutableList.builder();
+        // runtime-evaluated aggregation arguments will appear in additional channels after all source channels
+        // measure computations will use a different instance of WindowIndex than the label evaluations
+        firstUnusedChannel = sourceLayout.values().stream().mapToInt(Integer::intValue).max().orElse(-1) + 1;
+        ImmutableList.Builder<ArgumentComputationSupplier> measureComputationsAggregationArguments = ImmutableList.builder();
+
+        ImmutableList.Builder<MeasureComputationSupplier> measuresBuilder = ImmutableList.builder();
+        for (Measure measure : node.getMeasures().values()) {
+            ExpressionAndValuePointers expressionAndValuePointers = measure.getExpressionAndValuePointers();
+
+            // compile the rewritten expression
+            Supplier<PageProjection> pageProjectionSupplier = prepareProjection(expressionAndValuePointers, pageFunctionCompiler, session);
+
+            // prepare physical value accessors to provide input for the expression
+            ValueAccessors valueAccessors = preparePhysicalValuePointers(
+                    expressionAndValuePointers,
+                    mapping,
+                    sourceLayout,
+                    plannerContext,
+                    pageFunctionCompiler,
+                    session,
+                    connectorSession,
+                    aggregationWindowFunctionSupplierProvider,
+                    firstUnusedChannel,
+                    matchAggregationIndex);
+
+            firstUnusedChannel = valueAccessors.getFirstUnusedChannel();
+            matchAggregationIndex = valueAccessors.getAggregationIndex();
+
+            // record aggregations
+            measureComputationsAggregations.addAll(valueAccessors.getAggregations());
+
+            // record aggregation argument computations
+            measureComputationsAggregationArguments.addAll(valueAccessors.getAggregationArguments());
+
+            // build measure computation
+            measuresBuilder.add(new MeasureComputationSupplier(pageProjectionSupplier, valueAccessors.getValueAccessors(), labelNames, connectorSession));
+        }
+        List<MeasureComputationSupplier> measureComputations = measuresBuilder.build();
+
+        // 6. prepare SKIP TO navigation
+        Optional<LogicalIndexNavigation> skipToNavigation = Optional.empty();
+        if (!node.getSkipToLabels().isEmpty()) {
+            boolean last = node.getSkipToPosition().equals(LAST);
+            skipToNavigation = Optional.of(new LogicalIndexPointer(node.getSkipToLabels(), last, false, 0, 0).toLogicalIndexNavigation(mapping));
+        }
+
+        // 7. pass additional info like: rowsPerMatch, skipToPosition, initial to the WindowPartition factory supplier
+        return new PatternRecognitionPartitionerSupplier(
+                measureComputations,
+                measureComputationsAggregations.build(),
+                measureComputationsAggregationArguments.build(),
+                frame,
+                node.getRowsPerMatch(),
+                skipToNavigation,
+                node.getSkipToPosition(),
+                node.isInitial(),
+                new Matcher(program, evaluationsValuePointers.build(), aggregationsLabelDependencies.build(), labelEvaluationsAggregations.build()),
+                labelEvaluations,
+                labelEvaluationsAggregationArguments.build(),
+                labelNames);
+    }
+
+    private static Supplier<PageProjection> prepareProjection(
+            ExpressionAndValuePointers expressionAndValuePointers,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session)
+    {
+        List<Symbol> inputSymbols = mappedCopy(expressionAndValuePointers.getAssignments(), ExpressionAndValuePointers.Assignment::symbol);
+        return pageFunctionCompiler.compileProjection(
+                expressionAndValuePointers.getExpression(),
+                makeLayoutFromOutputSymbols(inputSymbols),
+                getCharVarcharCoercion(session),
+                Optional.empty(),
+                isColumnarProjectionEnabled(session));
+    }
+
+    private static ValueAccessors preparePhysicalValuePointers(
+            ExpressionAndValuePointers expressionAndValuePointers,
+            Map<IrLabel, Integer> mapping,
+            Map<Symbol, Integer> sourceLayout,
+            PlannerContext plannerContext,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session,
+            ConnectorSession connectorSession,
+            Function<ResolvedFunction, AggregationWindowFunctionSupplier> aggregationWindowFunctionSupplierProvider,
+            int firstUnusedChannel,
+            int matchAggregationIndex)
+    {
+        ImmutableList.Builder<MatchAggregationInstantiator> matchAggregations = ImmutableList.builder();
+
+        // runtime-evaluated aggregation arguments mapped to free channel slots
+        ImmutableList.Builder<ArgumentComputationSupplier> aggregationArguments = ImmutableList.builder();
+
+        // for thread equivalence
+        ImmutableList.Builder<MatchAggregationLabelDependency> labelDependencies = ImmutableList.builder();
+
+        ImmutableList.Builder<PhysicalValueAccessor> valueAccessors = ImmutableList.builder();
+        for (ExpressionAndValuePointers.Assignment assignment : expressionAndValuePointers.getAssignments()) {
+            switch (assignment.valuePointer()) {
+                case ClassifierValuePointer pointer -> {
+                    valueAccessors.add(new PhysicalValuePointer(
+                            CLASSIFIER,
+                            VARCHAR,
+                            pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
+                }
+                case MatchNumberValuePointer _ -> {
+                    valueAccessors.add(new PhysicalValuePointer(MATCH_NUMBER, BIGINT, LogicalIndexNavigation.NO_OP));
+                }
+                case ScalarValuePointer pointer -> {
+                    valueAccessors.add(new PhysicalValuePointer(
+                            getOnlyElement(getChannelsForSymbols(ImmutableList.of(pointer.getInputSymbol()), sourceLayout)),
+                            pointer.getInputSymbol().type(),
+                            pointer.getLogicalIndexPointer().toLogicalIndexNavigation(mapping)));
+                }
+                case AggregationValuePointer pointer -> {
+                    boolean classifierInvolved = false;
+
+                    ResolvedFunction resolvedFunction = pointer.getFunction();
+                    AggregationWindowFunctionSupplier aggregationWindowFunctionSupplier = aggregationWindowFunctionSupplierProvider.apply(resolvedFunction);
+
+                    ImmutableList.Builder<Entry<Expression, Type>> builder = ImmutableList.builder();
+                    List<Type> signatureTypes = resolvedFunction.signature().getArgumentTypes();
+                    for (int i = 0; i < pointer.getArguments().size(); i++) {
+                        builder.add(new SimpleEntry<>(pointer.getArguments().get(i), signatureTypes.get(i)));
+                    }
+                    Map<Boolean, List<Entry<Expression, Type>>> arguments = builder.build().stream()
+                            .collect(partitioningBy(entry -> entry.getKey() instanceof Lambda));
+
+                    // handle lambda arguments
+                    List<Lambda> lambdas = arguments.get(true).stream()
+                            .map(Entry::getKey)
+                            .map(Lambda.class::cast)
+                            .collect(toImmutableList());
+
+                    List<FunctionType> functionTypes = resolvedFunction.signature().getArgumentTypes().stream()
+                            .filter(FunctionType.class::isInstance)
+                            .map(FunctionType.class::cast)
+                            .collect(toImmutableList());
+
+                    // TODO when we support lambda arguments: lambda cannot have runtime-evaluated symbols -- add check in the Analyzer
+                    List<Supplier<Object>> lambdaProviders = makeLambdaProviders(plannerContext, session, lambdas, aggregationWindowFunctionSupplier.getLambdaInterfaces(), functionTypes);
+
+                    // handle non-lambda arguments
+                    List<Integer> valueChannels = new ArrayList<>();
+
+                    Optional<Symbol> classifierArgumentSymbol = pointer.getClassifierSymbol();
+                    Optional<Symbol> matchNumberArgumentSymbol = pointer.getMatchNumberSymbol();
+                    Set<Symbol> runtimeEvaluatedSymbols = ImmutableSet.of(classifierArgumentSymbol, matchNumberArgumentSymbol).stream()
+                            .flatMap(Optional::stream)
+                            .collect(toImmutableSet());
+
+                    for (Entry<Expression, Type> argumentWithType : arguments.get(false)) {
+                        Expression argument = argumentWithType.getKey();
+                        boolean isRuntimeEvaluated = !(argument instanceof Reference) || runtimeEvaluatedSymbols.contains(Symbol.from(argument));
+                        if (isRuntimeEvaluated) {
+                            List<Symbol> argumentInputSymbols = ImmutableList.copyOf(SymbolsExtractor.extractUnique(argument));
+                            Supplier<PageProjection> argumentProjectionSupplier = prepareArgumentProjection(argument, argumentInputSymbols, pageFunctionCompiler, session);
+
+                            List<Integer> argumentInputChannels = new ArrayList<>();
+                            for (Symbol symbol : argumentInputSymbols) {
+                                if (classifierArgumentSymbol.isPresent() && symbol.equals(classifierArgumentSymbol.get())) {
+                                    classifierInvolved = true;
+                                    argumentInputChannels.add(CLASSIFIER);
+                                }
+                                else if (matchNumberArgumentSymbol.isPresent() && symbol.equals(matchNumberArgumentSymbol.get())) {
+                                    argumentInputChannels.add(MATCH_NUMBER);
+                                }
+                                else {
+                                    argumentInputChannels.add(sourceLayout.get(symbol));
+                                }
+                            }
+
+                            Type argumentType = argumentWithType.getValue();
+                            ArgumentComputationSupplier argumentComputationSupplier = new ArgumentComputationSupplier(argumentProjectionSupplier, argumentType, argumentInputChannels, connectorSession);
+                            aggregationArguments.add(argumentComputationSupplier);
+
+                            // the runtime-evaluated argument will appear in an extra channel after all input channels
+                            valueChannels.add(firstUnusedChannel);
+                            firstUnusedChannel++;
+                        }
+                        else {
+                            valueChannels.add(sourceLayout.get(Symbol.from(argument)));
+                        }
+                    }
+
+                    matchAggregations.add(new MatchAggregationInstantiator(
+                            resolvedFunction.signature(),
+                            aggregationWindowFunctionSupplier,
+                            valueChannels,
+                            lambdaProviders,
+                            new SetEvaluatorSupplier(pointer.getSetDescriptor(), mapping)));
+                    labelDependencies.add(new MatchAggregationLabelDependency(
+                            pointer.getSetDescriptor().getLabels().stream()
+                                    .map(mapping::get)
+                                    .collect(toImmutableSet()),
+                            classifierInvolved));
+                    valueAccessors.add(new MatchAggregationPointer(matchAggregationIndex));
+                    matchAggregationIndex++;
+                }
+            }
+        }
+
+        return new ValueAccessors(valueAccessors.build(), matchAggregations.build(), matchAggregationIndex, aggregationArguments.build(), firstUnusedChannel, labelDependencies.build());
+    }
+
+    private static Supplier<PageProjection> prepareArgumentProjection(
+            Expression argument,
+            List<Symbol> inputSymbols,
+            PageFunctionCompiler pageFunctionCompiler,
+            Session session)
+    {
+        return pageFunctionCompiler.compileProjection(
+                argument,
+                makeLayoutFromOutputSymbols(inputSymbols),
+                getCharVarcharCoercion(session),
+                Optional.empty(),
+                isColumnarProjectionEnabled(session));
+    }
+
+    private static Map<Symbol, Integer> makeLayoutFromOutputSymbols(List<Symbol> outputSymbols)
+    {
+        ImmutableMap.Builder<Symbol, Integer> outputMappings = ImmutableMap.builder();
+        int channel = 0;
+        for (Symbol symbol : outputSymbols) {
+            outputMappings.put(symbol, channel);
+            channel++;
+        }
+        return outputMappings.buildOrThrow();
     }
 
     private static List<Integer> getChannelsForSymbols(List<Symbol> symbols, Map<Symbol, Integer> layout)
@@ -4552,10 +4565,5 @@ public class LocalExecutionPlanner
                     .add("boundSignature", boundSignature)
                     .toString();
         }
-    }
-
-    private boolean useSpillingJoinOperator(boolean spillEnabled, Session session)
-    {
-        return spillEnabled || isForceSpillingOperator(session);
     }
 }

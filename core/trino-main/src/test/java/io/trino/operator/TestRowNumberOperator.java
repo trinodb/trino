@@ -157,8 +157,9 @@ public class TestRowNumberOperator
                     1,
                     hashStrategyCompiler);
 
-            // get result with yield; pick a relatively small buffer for partitionRowCount's memory usage
-            GroupByHashYieldAssertion.GroupByHashYieldResult result = finishOperatorWithYieldingGroupByHash(input, type, operatorFactory, operator -> ((RowNumberOperator) operator).getCapacity(), 280_000);
+            // get result with yield; pick a relatively small buffer for partitionRowCount's memory usage and the one slab
+            // of group by hash records that a page can add, which is 16,384 records of 24 bytes for varchar
+            GroupByHashYieldAssertion.GroupByHashYieldResult result = finishOperatorWithYieldingGroupByHash(input, type, operatorFactory, operator -> ((RowNumberOperator) operator).getCapacity(), 450_000);
             assertThat(result.yieldCount()).isGreaterThanOrEqualTo(5);
             assertThat(result.maxReservedBytes()).isGreaterThanOrEqualTo(20L << 20);
 

@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.PlannerContext;
 import io.trino.sql.ir.Case;
@@ -22,6 +23,7 @@ import io.trino.sql.ir.WhenClause;
 import io.trino.sql.ir.optimizer.IrOptimizerRule;
 import io.trino.sql.planner.Symbol;
 import io.trino.sql.planner.SymbolAllocator;
+import io.trino.type.CharVarcharCoercion;
 
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,7 +40,6 @@ import static io.trino.sql.ir.IrUtils.combineConjuncts;
 import static io.trino.sql.ir.IrUtils.extractConjuncts;
 import static io.trino.sql.planner.DeterminismEvaluator.isDeterministic;
 import static java.util.Objects.requireNonNull;
-import static java.util.stream.Collectors.toCollection;
 
 /// Extract a conjunct common to every branch of a boolean Case out to a top-level conjunction. E.g.,
 /// - `Case(When(c, And(X, A)), .., And(X, B)) -> And(X, Case(When(c, A), .., B))`
@@ -55,6 +56,12 @@ public class ExtractCommonConjunctFromCase
     public ExtractCommonConjunctFromCase(PlannerContext context)
     {
         this.context = requireNonNull(context, "context is null");
+    }
+
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Case.class);
     }
 
     @Override
@@ -93,14 +100,19 @@ public class ExtractCommonConjunctFromCase
     private Set<Expression> commonConjuncts(Session session, List<Expression> results)
     {
         // Deterministic, non-failing, non-trivial conjuncts present in every branch, keyed by structural equality.
-        Set<Expression> common = extractConjuncts(results.getFirst()).stream()
-                .filter(conjunct -> !conjunct.equals(TRUE) && isDeterministic(conjunct) && !mayFail(context, getCharVarcharCoercion(session), conjunct))
-                .collect(toCollection(LinkedHashSet::new));
+        Set<Expression> common = new LinkedHashSet<>(extractConjuncts(results.getFirst()));
+        common.remove(TRUE);
 
         for (int branch = 1; branch < results.size() && !common.isEmpty(); branch++) {
-            common.retainAll(extractConjuncts(results.get(branch)));
+            common.retainAll(ImmutableSet.copyOf(extractConjuncts(results.get(branch))));
         }
 
+        if (common.isEmpty()) {
+            return common;
+        }
+
+        CharVarcharCoercion charVarcharCoercion = getCharVarcharCoercion(session);
+        common.removeIf(conjunct -> !isDeterministic(conjunct) || mayFail(context, charVarcharCoercion, conjunct));
         return common;
     }
 

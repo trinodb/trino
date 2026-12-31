@@ -13,6 +13,7 @@
  */
 package io.trino.plugin.base.classloader;
 
+import io.trino.spi.connector.ConcurrentConnectorMetadata;
 import io.trino.spi.connector.ConnectorAccessControl;
 import io.trino.spi.connector.ConnectorMergeSink;
 import io.trino.spi.connector.ConnectorMetadata;
@@ -49,6 +50,7 @@ public class TestClassLoaderSafeWrappers
     {
         testClassLoaderSafe(ConnectorAccessControl.class, ClassLoaderSafeConnectorAccessControl.class);
         testClassLoaderSafe(ConnectorMetadata.class, ClassLoaderSafeConnectorMetadata.class);
+        testClassLoaderSafe(ConcurrentConnectorMetadata.class, ClassLoaderSafeConcurrentConnectorMetadata.class);
         testClassLoaderSafe(ConnectorMergeSink.class, ClassLoaderSafeConnectorMergeSink.class);
         testClassLoaderSafe(ConnectorPageSink.class, ClassLoaderSafeConnectorPageSink.class);
         testClassLoaderSafe(ConnectorPageSinkProvider.class, ClassLoaderSafeConnectorPageSinkProvider.class);

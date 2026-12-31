@@ -30,6 +30,7 @@ import io.trino.spi.connector.ConnectorTableHandle;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.connector.ConstraintApplicationResult;
+import io.trino.spi.connector.RelationColumnsMetadata;
 import io.trino.spi.connector.RetryMode;
 import io.trino.spi.connector.SaveMode;
 import io.trino.spi.connector.SchemaTableName;
@@ -44,21 +45,30 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 
+import java.sql.SQLException;
+import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.Function;
+import java.util.function.UnaryOperator;
 
+import static com.google.common.collect.ImmutableMap.toImmutableMap;
+import static com.google.common.collect.ImmutableSet.toImmutableSet;
+import static com.google.common.collect.Streams.stream;
 import static io.airlift.slice.Slices.utf8Slice;
 import static io.trino.plugin.jdbc.DefaultJdbcMetadata.createSyntheticAggregationColumn;
 import static io.trino.plugin.jdbc.DefaultJdbcMetadata.createSyntheticJoinProjectionColumn;
 import static io.trino.plugin.jdbc.TestingJdbcTypeHandle.JDBC_BIGINT;
 import static io.trino.plugin.jdbc.TestingJdbcTypeHandle.JDBC_VARCHAR;
+import static io.trino.plugin.jdbc.UnsupportedTypeHandling.IGNORE;
 import static io.trino.spi.StandardErrorCode.AMBIGUOUS_COLUMN_NAME;
 import static io.trino.spi.StandardErrorCode.NOT_FOUND;
+import static io.trino.spi.StandardErrorCode.NOT_SUPPORTED;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
 import static io.trino.spi.type.VarcharType.createVarcharType;
@@ -72,6 +82,13 @@ import static org.junit.jupiter.api.TestInstance.Lifecycle.PER_METHOD;
 @TestInstance(PER_METHOD)
 public class TestDefaultJdbcMetadata
 {
+    private static final ConnectorSession NON_BULK_SESSION = TestingConnectorSession.builder()
+            .setPropertyMetadata(ImmutableList.<PropertyMetadata<?>>builder()
+                    .addAll(new JdbcMetadataSessionProperties(new JdbcMetadataConfig().setBulkListColumns(false), Optional.empty()).getSessionProperties())
+                    .addAll(new TypeHandlingJdbcSessionProperties(new TypeHandlingJdbcConfig().setUnsupportedTypeHandling(IGNORE)).getSessionProperties())
+                    .build())
+            .build();
+
     private TestingDatabase database;
     private DefaultJdbcMetadata metadata;
     private JdbcTableHandle tableHandle;
@@ -536,6 +553,106 @@ public class TestDefaultJdbcMetadata
                 JDBC_BIGINT,
                 Integer.MAX_VALUE).getColumnName().length())
                 .isEqualTo(19);
+    }
+
+    @Test
+    public void testStreamRelationColumnsAvoidsRedundantGetTableHandleAndPreFilters()
+    {
+        SchemaTableName numbers = new SchemaTableName("example", "numbers");
+        SchemaTableName timestamps = new SchemaTableName("example", "timestamps");
+        List<SchemaTableName> columnLookups = new ArrayList<>();
+        JdbcClient recordingClient = new ForwardingJdbcClient()
+        {
+            @Override
+            protected JdbcClient delegate()
+            {
+                return database.getJdbcClient();
+            }
+
+            @Override
+            public Optional<JdbcTableHandle> getTableHandle(ConnectorSession session, SchemaTableName schemaTableName)
+            {
+                throw new AssertionError("getTableHandle should not be called");
+            }
+
+            @Override
+            public List<JdbcColumnHandle> getColumns(ConnectorSession session, SchemaTableName schemaTableName, RemoteTableName remoteTableName)
+            {
+                columnLookups.add(schemaTableName);
+                return super.getColumns(session, schemaTableName, remoteTableName);
+            }
+        };
+
+        DefaultJdbcMetadata listingMetadata = new DefaultJdbcMetadata(recordingClient, false, ImmutableSet.of());
+        Set<SchemaTableName> allowed = ImmutableSet.of(numbers, timestamps);
+        Map<SchemaTableName, List<ColumnMetadata>> columnsByTable = stream(
+                listingMetadata.streamRelationColumns(
+                        NON_BULK_SESSION,
+                        Optional.of("example"),
+                        tables -> tables.stream().filter(allowed::contains).collect(toImmutableSet())))
+                .collect(toImmutableMap(RelationColumnsMetadata::name, relation -> relation.tableColumns().orElseThrow()));
+
+        assertThat(columnLookups).containsExactlyInAnyOrder(numbers, timestamps);
+        assertThat(columnsByTable.keySet()).isEqualTo(allowed);
+        assertThat(columnsByTable.get(numbers))
+                .isEqualTo(metadata.getColumnMetadata(NON_BULK_SESSION, database.getTableHandle(NON_BULK_SESSION, numbers)));
+        assertThat(columnsByTable.get(timestamps))
+                .isEqualTo(metadata.getColumnMetadata(NON_BULK_SESSION, database.getTableHandle(NON_BULK_SESSION, timestamps)));
+    }
+
+    @Test
+    public void testStreamRelationColumnsAmbiguousTableNames()
+            throws SQLException
+    {
+        try (Statement statement = database.getConnection().createStatement()) {
+            statement.execute("CREATE TABLE example.\"AMBIGUOUS\" (id BIGINT)");
+            statement.execute("CREATE TABLE example.\"ambiguous\" (id BIGINT)");
+        }
+
+        SchemaTableName numbersTable = new SchemaTableName("example", "numbers");
+
+        // Filtering out the ambiguous table succeeds without throwing
+        List<RelationColumnsMetadata> filtered = ImmutableList.copyOf(
+                metadata.streamRelationColumns(
+                        NON_BULK_SESSION,
+                        Optional.of("example"),
+                        _ -> ImmutableSet.of(numbersTable)));
+        assertThat(filtered)
+                .extracting(RelationColumnsMetadata::name)
+                .containsExactly(numbersTable);
+
+        // Allowing the ambiguous table throws NOT_SUPPORTED
+        assertTrinoExceptionThrownBy(() -> ImmutableList.copyOf(metadata.streamRelationColumns(
+                NON_BULK_SESSION,
+                Optional.of("example"),
+                UnaryOperator.identity())))
+                .hasErrorCode(NOT_SUPPORTED)
+                .hasMessage("Multiple tables matched: example.ambiguous");
+    }
+
+    @Test
+    public void testStreamRelationColumnsIgnoresTablesWithNoSupportedColumns()
+            throws SQLException
+    {
+        try (Statement statement = database.getConnection().createStatement()) {
+            statement.execute("CREATE TABLE example.a_unsupported_only (c VARBINARY)");
+        }
+
+        SchemaTableName unsupportedTable = new SchemaTableName("example", "a_unsupported_only");
+        SchemaTableName numbersTable = new SchemaTableName("example", "numbers");
+
+        // Ensure the failing table is listed before valid tables so a break in the catch would fail
+        assertThat(database.getJdbcClient().getAllTableHandles(NON_BULK_SESSION, Optional.of("example")))
+                .extracting(handle -> handle.getRequiredNamedRelation().getSchemaTableName())
+                .startsWith(unsupportedTable)
+                .contains(numbersTable);
+
+        List<RelationColumnsMetadata> results = ImmutableList.copyOf(
+                metadata.streamRelationColumns(NON_BULK_SESSION, Optional.of("example"), UnaryOperator.identity()));
+        assertThat(results)
+                .extracting(RelationColumnsMetadata::name)
+                .doesNotContain(unsupportedTable)
+                .contains(numbersTable);
     }
 
     private static JdbcColumnHandle column(String columnName)

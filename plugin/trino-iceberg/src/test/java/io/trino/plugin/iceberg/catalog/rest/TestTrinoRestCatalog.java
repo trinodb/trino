@@ -16,6 +16,7 @@ package io.trino.plugin.iceberg.catalog.rest;
 import com.google.common.cache.Cache;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
 import io.airlift.units.Duration;
 import io.trino.cache.EvictableCacheBuilder;
 import io.trino.metastore.TableInfo;
@@ -23,12 +24,9 @@ import io.trino.plugin.hive.orc.OrcReaderConfig;
 import io.trino.plugin.hive.orc.OrcWriterConfig;
 import io.trino.plugin.hive.parquet.ParquetReaderConfig;
 import io.trino.plugin.hive.parquet.ParquetWriterConfig;
-import io.trino.plugin.iceberg.CommitTaskData;
 import io.trino.plugin.iceberg.DefaultIcebergFileSystemFactory;
 import io.trino.plugin.iceberg.IcebergConfig;
-import io.trino.plugin.iceberg.IcebergMetadata;
 import io.trino.plugin.iceberg.IcebergSessionProperties;
-import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
 import io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.Security;
@@ -38,17 +36,17 @@ import io.trino.plugin.iceberg.procedure.IcebergExpireSnapshotsHandle;
 import io.trino.plugin.iceberg.procedure.IcebergOptimizeManifestsHandle;
 import io.trino.plugin.iceberg.procedure.IcebergRollbackToSnapshotHandle;
 import io.trino.plugin.iceberg.procedure.IcebergTableExecuteHandle;
-import io.trino.spi.NodeVersion;
 import io.trino.spi.TrinoException;
 import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.ColumnPosition;
-import io.trino.spi.connector.ConnectorExpressionEvaluator;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorSession;
 import io.trino.spi.connector.ConnectorTableMetadata;
 import io.trino.spi.connector.ConnectorViewDefinition;
 import io.trino.spi.connector.ConnectorViewDefinition.ViewColumn;
+import io.trino.spi.connector.RelationColumnsMetadata;
+import io.trino.spi.connector.RelationCommentMetadata;
 import io.trino.spi.connector.SchemaTableName;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.spi.security.PrincipalType;
@@ -93,12 +91,8 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
-import static com.google.common.collect.ImmutableMap.toImmutableMap;
-import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
-import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
-import static io.airlift.json.JsonCodec.jsonCodec;
-import static io.airlift.units.Duration.ZERO;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.metastore.TableInfo.ExtendedRelationType.OTHER_VIEW;
 import static io.trino.plugin.iceberg.ColumnIdentity.primitiveColumnIdentity;
@@ -107,11 +101,9 @@ import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergTableProperties.FILE_FORMAT_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.FORMAT_VERSION_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTableProperties.LOCATION_PROPERTY;
-import static io.trino.plugin.iceberg.IcebergTestUtils.TABLE_STATISTICS_READER;
 import static io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType.NONE;
 import static io.trino.plugin.iceberg.catalog.rest.IcebergRestCatalogConfig.SessionType.USER;
 import static io.trino.plugin.iceberg.catalog.rest.RestCatalogTestUtils.backendCatalog;
-import static io.trino.plugin.iceberg.delete.DeletionVectorWriter.UNSUPPORTED_DELETION_VECTOR_WRITER;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.EXPIRE_SNAPSHOTS;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.OPTIMIZE_MANIFESTS;
 import static io.trino.plugin.iceberg.procedure.IcebergTableProcedureId.ROLLBACK_TO_SNAPSHOT;
@@ -120,7 +112,6 @@ import static io.trino.spi.StandardErrorCode.SCHEMA_NOT_EMPTY;
 import static io.trino.spi.connector.RetryMode.NO_RETRIES;
 import static io.trino.spi.type.BigintType.BIGINT;
 import static io.trino.spi.type.VarcharType.VARCHAR;
-import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
@@ -148,8 +139,7 @@ public class TestTrinoRestCatalog
         catalog.createNamespace(
                 SESSION,
                 namespace,
-                properties.entrySet().stream()
-                        .collect(toImmutableMap(Map.Entry::getKey, Map.Entry::getValue)),
+                ImmutableMap.copyOf(properties),
                 new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
     }
 
@@ -194,6 +184,27 @@ public class TestTrinoRestCatalog
             Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceTableListingCache,
             Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceViewListingCache)
     {
+        return createTrinoRestCatalog(
+                useUniqueTableLocations,
+                restSessionCatalog,
+                nestedNamespaceEnabled,
+                caseInsensitiveNameMatching,
+                sessionType,
+                namespaceTableListingCache,
+                namespaceViewListingCache,
+                true);
+    }
+
+    private static TrinoRestCatalog createTrinoRestCatalog(
+            boolean useUniqueTableLocations,
+            RESTSessionCatalog restSessionCatalog,
+            boolean nestedNamespaceEnabled,
+            boolean caseInsensitiveNameMatching,
+            SessionType sessionType,
+            Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceTableListingCache,
+            Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> namespaceViewListingCache,
+            boolean viewEndpointsEnabled)
+    {
         String catalogName = "iceberg_rest";
         return new TrinoRestCatalog(
                 new DefaultIcebergFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY),
@@ -211,7 +222,7 @@ public class TestTrinoRestCatalog
                 EvictableCacheBuilder.newBuilder().expireAfterWrite(1000, MILLISECONDS).shareNothingWhenDisabled().build(),
                 namespaceTableListingCache,
                 namespaceViewListingCache,
-                true,
+                viewEndpointsEnabled,
                 false);
     }
 
@@ -226,16 +237,17 @@ public class TestTrinoRestCatalog
     }
 
     /**
-     * Delegating catalog that counts invocations of {@code methodName} with a single argument,
+     * Delegating catalog that counts single-argument invocations for the methods in {@code counters},
      * so tests can assert on the REST-layer traffic actually reaching the backend.
      */
-    private Catalog countingBackend(Catalog backend, String methodName, AtomicInteger counter)
+    private Catalog countingBackend(Catalog backend, Map<String, AtomicInteger> counters)
     {
         return (Catalog) Proxy.newProxyInstance(
                 getClass().getClassLoader(),
                 new Class<?>[] {Catalog.class, SupportsNamespaces.class, ViewCatalog.class, Closeable.class},
                 (_, method, args) -> {
-                    if (method.getName().equals(methodName) && args != null && args.length == 1) {
+                    AtomicInteger counter = counters.get(method.getName());
+                    if (counter != null && args != null && args.length == 1) {
                         counter.incrementAndGet();
                     }
                     try {
@@ -245,6 +257,11 @@ public class TestTrinoRestCatalog
                         throw e.getCause();
                     }
                 });
+    }
+
+    private Catalog countingBackend(Catalog backend, String methodName, AtomicInteger counter)
+    {
+        return countingBackend(backend, ImmutableMap.of(methodName, counter));
     }
 
     @Test
@@ -299,6 +316,155 @@ public class TestTrinoRestCatalog
 
             assertThat(catalog.getView(SESSION, viewName)).isEmpty();
             assertThat(catalog.listViews(SESSION, Optional.of("test"))).isEmpty();
+            assertThat(catalog.getViews(SESSION, Optional.of("test"))).isEmpty();
+        }
+    }
+
+    @Test
+    public void testGetViewsSkipsRestCallWhenViewEndpointsDisabled()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger listViewsCount = new AtomicInteger();
+
+        try (RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, "listViews", listViewsCount))
+                .build()) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false, NONE, Optional.empty(), Optional.empty(), false);
+
+            String schema = "disabled_views_" + randomNameSuffix();
+            catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+            try {
+                listViewsCount.set(0);
+                assertThat(catalog.getViews(SESSION, Optional.of(schema))).isEmpty();
+                assertThat(listViewsCount.get()).isEqualTo(0);
+            }
+            finally {
+                catalog.dropNamespace(SESSION, schema);
+            }
+        }
+    }
+
+    @Test
+    public void testRelationListingListsTablesAndViewsOnce()
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger listTablesCount = new AtomicInteger();
+        AtomicInteger listViewsCount = new AtomicInteger();
+        AtomicInteger loadTableCount = new AtomicInteger();
+        AtomicInteger loadViewCount = new AtomicInteger();
+
+        try (RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, ImmutableMap.of(
+                        "listTables", listTablesCount,
+                        "listViews", listViewsCount,
+                        "loadTable", loadTableCount,
+                        "loadView", loadViewCount)))
+                .build()) {
+            restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+            TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+
+            String schema = "rest_relation_listing_" + randomNameSuffix();
+            catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
+            try {
+                Schema tableSchema = new Schema(Types.NestedField.required(1, "c", Types.LongType.get()));
+                for (int i = 0; i < 4; i++) {
+                    backend.buildTable(TableIdentifier.of(schema, "table_" + i), tableSchema)
+                            .withProperty("comment", "table comment " + i)
+                            .create();
+                }
+                for (int i = 0; i < 2; i++) {
+                    catalog.createView(
+                            SESSION,
+                            new SchemaTableName(schema, "view_" + i),
+                            new ConnectorViewDefinition(
+                                    "SELECT 1 AS c",
+                                    Optional.empty(),
+                                    Optional.empty(),
+                                    ImmutableList.of(new ViewColumn("c", BIGINT.getTypeId(), Optional.empty())),
+                                    Optional.of("view comment " + i),
+                                    Optional.of(SESSION.getUser()),
+                                    false,
+                                    ImmutableList.of()),
+                            ImmutableMap.of(),
+                            false);
+                }
+
+                // Fresh catalog instance so tableCache is cold
+                TrinoRestCatalog freshCatalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+                ConnectorMetadata metadata = createIcebergMetadata(freshCatalog);
+
+                listTablesCount.set(0);
+                listViewsCount.set(0);
+                loadTableCount.set(0);
+                loadViewCount.set(0);
+
+                List<RelationColumnsMetadata> columns = ImmutableList.copyOf(metadata.streamRelationColumns(SESSION, Optional.of(schema), UnaryOperator.identity()));
+                assertThat(columns).hasSize(6);
+                assertThat(columns.stream().filter(c -> c.tableColumns().isPresent())).hasSize(4);
+                assertThat(columns.stream().filter(c -> c.viewColumns().isPresent())).hasSize(2);
+                assertThat(listTablesCount.get()).isEqualTo(1);
+                assertThat(listViewsCount.get()).isEqualTo(1);
+                assertThat(loadTableCount.get()).isEqualTo(4);
+                assertThat(loadViewCount.get()).isEqualTo(2);
+
+                // Selective filter on a fresh catalog instance loads only the single allowed table
+                TrinoRestCatalog filteredCatalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+                ConnectorMetadata filteredMetadata = createIcebergMetadata(filteredCatalog);
+                SchemaTableName allowedTable = new SchemaTableName(schema, "table_0");
+
+                listTablesCount.set(0);
+                listViewsCount.set(0);
+                loadTableCount.set(0);
+                loadViewCount.set(0);
+
+                List<RelationColumnsMetadata> filteredColumns = ImmutableList.copyOf(
+                        filteredMetadata.streamRelationColumns(SESSION, Optional.of(schema), _ -> ImmutableSet.of(allowedTable)));
+                assertThat(filteredColumns).extracting(RelationColumnsMetadata::name).containsExactly(allowedTable);
+                assertThat(listTablesCount.get()).isEqualTo(1);
+                assertThat(listViewsCount.get()).isEqualTo(1);
+                assertThat(loadTableCount.get()).isEqualTo(1);
+                assertThat(loadViewCount.get()).isEqualTo(0);
+
+                // streamRelationComments on a fresh catalog instance also lists once and resolves both table and view comments
+                TrinoRestCatalog commentsCatalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
+                ConnectorMetadata commentsMetadata = createIcebergMetadata(commentsCatalog);
+
+                listTablesCount.set(0);
+                listViewsCount.set(0);
+                loadTableCount.set(0);
+                loadViewCount.set(0);
+
+                List<RelationCommentMetadata> comments = ImmutableList.copyOf(commentsMetadata.streamRelationComments(SESSION, Optional.of(schema), UnaryOperator.identity()));
+                assertThat(comments).containsExactlyInAnyOrder(
+                        RelationCommentMetadata.forRelation(new SchemaTableName(schema, "table_0"), Optional.of("table comment 0")),
+                        RelationCommentMetadata.forRelation(new SchemaTableName(schema, "table_1"), Optional.of("table comment 1")),
+                        RelationCommentMetadata.forRelation(new SchemaTableName(schema, "table_2"), Optional.of("table comment 2")),
+                        RelationCommentMetadata.forRelation(new SchemaTableName(schema, "table_3"), Optional.of("table comment 3")),
+                        RelationCommentMetadata.forRelation(new SchemaTableName(schema, "view_0"), Optional.of("view comment 0")),
+                        RelationCommentMetadata.forRelation(new SchemaTableName(schema, "view_1"), Optional.of("view comment 1")));
+                assertThat(listTablesCount.get()).isEqualTo(1);
+                assertThat(listViewsCount.get()).isEqualTo(1);
+                assertThat(loadTableCount.get()).isEqualTo(4);
+                assertThat(loadViewCount.get()).isEqualTo(2);
+            }
+            finally {
+                for (int i = 0; i < 2; i++) {
+                    catalog.dropView(SESSION, new SchemaTableName(schema, "view_" + i));
+                }
+                for (int i = 0; i < 4; i++) {
+                    catalog.dropTable(SESSION, new SchemaTableName(schema, "table_" + i));
+                }
+                catalog.dropNamespace(SESSION, schema);
+            }
         }
     }
 
@@ -331,7 +497,7 @@ public class TestTrinoRestCatalog
     {
         try (RESTSessionCatalog restSessionCatalog = restCatalogWithEndpoints(ImmutableList.of(Endpoint.V1_LOAD_NAMESPACE, Endpoint.V1_CREATE_TABLE))) {
             TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, false);
-            ConnectorMetadata metadata = createIcebergMetadata(catalog);
+            ConnectorMetadata metadata = createIcebergMetadata(catalog, new DefaultIcebergFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY));
             ConnectorTableMetadata tableMetadata = new ConnectorTableMetadata(
                     new SchemaTableName("test", "test_table"),
                     ImmutableList.of(new ColumnMetadata("c", BIGINT)),
@@ -489,31 +655,6 @@ public class TestTrinoRestCatalog
                 .withFileSizeInBytes(10)
                 .withRecordCount(1)
                 .build();
-    }
-
-    private static ConnectorMetadata createIcebergMetadata(TrinoCatalog catalog)
-    {
-        return new IcebergMetadata(
-                new CatalogName("iceberg"),
-                PLANNER_CONTEXT.getTypeManager(),
-                jsonCodec(CommitTaskData.class),
-                catalog,
-                new DefaultIcebergFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY),
-                TABLE_STATISTICS_READER,
-                new TableStatisticsWriter(new NodeVersion("test-version")),
-                UNSUPPORTED_DELETION_VECTOR_WRITER,
-                Optional.empty(),
-                false,
-                new OrcReaderConfig().toOrcReaderOptions(),
-                new ParquetReaderConfig().toParquetReaderOptions(),
-                _ -> false,
-                newDirectExecutorService(),
-                directExecutor(),
-                newDirectExecutorService(),
-                newDirectExecutorService(),
-                0,
-                ZERO,
-                ConnectorExpressionEvaluator.NO_OP);
     }
 
     private static RESTSessionCatalog restCatalogWithEndpoints(List<Endpoint> endpoints)
@@ -682,27 +823,59 @@ public class TestTrinoRestCatalog
         }
     }
 
+    private enum CachedListingType
+    {
+        TABLE,
+        VIEW,
+    }
+
+    private record CachedRestCatalog(
+            Catalog backend,
+            TrinoRestCatalog catalog,
+            Cache<NamespaceListingKey, List<TableIdentifier>> listingCache,
+            AtomicInteger backendCallCount) {}
+
+    private CachedRestCatalog createCachedRestCatalog(CachedListingType listingType, SessionType sessionType)
+            throws IOException
+    {
+        Path warehouseLocation = Files.createTempDirectory(null);
+        warehouseLocation.toFile().deleteOnExit();
+
+        Catalog backend = backendCatalog(warehouseLocation);
+        AtomicInteger callCount = new AtomicInteger();
+        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
+
+        String countedMethod = switch (listingType) {
+            case TABLE -> "listTables";
+            case VIEW -> "listViews";
+        };
+        Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> tableListingCache = switch (listingType) {
+            case TABLE -> Optional.of(listingCache);
+            case VIEW -> Optional.empty();
+        };
+        Optional<Cache<NamespaceListingKey, List<TableIdentifier>>> viewListingCache = switch (listingType) {
+            case TABLE -> Optional.empty();
+            case VIEW -> Optional.of(listingCache);
+        };
+
+        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
+                .delegate(countingBackend(backend, countedMethod, callCount))
+                .build();
+        restSessionCatalog.initialize("iceberg_rest", ImmutableMap.of());
+
+        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, sessionType, tableListingCache, viewListingCache);
+        return new CachedRestCatalog(backend, catalog, listingCache, callCount);
+    }
+
     @Test
     public void testCaseInsensitiveNamespaceListingCacheReusesListing()
             throws IOException
     {
         // Case-insensitive resolutions in one namespace share a single listTables call.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listTablesCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listTables", listTablesCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.of(listingCache), Optional.empty());
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.TABLE, NONE);
+        Catalog backend = fixture.backend();
+        AtomicInteger listTablesCount = fixture.backendCallCount();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String schema = "ns_cache_test_" + randomNameSuffix();
         List<String> tableNames = List.of("table_a", "table_b", "table_c");
@@ -740,22 +913,10 @@ public class TestTrinoRestCatalog
             throws IOException
     {
         // A table created out-of-band, for example by Spark, must not stay hidden for the TTL.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listTablesCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listTables", listTablesCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.of(listingCache), Optional.empty());
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.TABLE, NONE);
+        Catalog backend = fixture.backend();
+        AtomicInteger listTablesCount = fixture.backendCallCount();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String schema = "ns_cache_refresh_test_" + randomNameSuffix();
         catalog.createNamespace(SESSION, schema, ImmutableMap.of(), new TrinoPrincipal(PrincipalType.USER, SESSION.getUser()));
@@ -795,20 +956,10 @@ public class TestTrinoRestCatalog
     {
         // Entries are keyed by the remote namespace, which keeps the REST server's casing, while DDL
         // arrives with the lowercased Trino name.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(backend)
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.of(listingCache), Optional.empty());
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.TABLE, NONE);
+        Catalog backend = fixture.backend();
+        Cache<NamespaceListingKey, List<TableIdentifier>> listingCache = fixture.listingCache();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String remoteSchema = "MixedCaseNs" + randomNameSuffix();
         String trinoSchema = remoteSchema.toLowerCase(ENGLISH);
@@ -837,22 +988,10 @@ public class TestTrinoRestCatalog
             throws IOException
     {
         // Case-insensitive resolutions in one namespace share a single listViews call.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listViewsCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listViews", listViewsCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, NONE, Optional.empty(), Optional.of(viewListingCache));
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.VIEW, NONE);
+        AtomicInteger listViewsCount = fixture.backendCallCount();
+        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = fixture.listingCache();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         String schema = "ns_view_cache_test_" + randomNameSuffix();
         List<String> viewNames = List.of("view_a", "view_b", "view_c");
@@ -896,22 +1035,10 @@ public class TestTrinoRestCatalog
     {
         // Uses the view path because loadTable caches BaseTable per SchemaTableName with no user in the key,
         // which would mask the difference.
-
-        Path warehouseLocation = Files.createTempDirectory(null);
-        warehouseLocation.toFile().deleteOnExit();
-
-        String catalogName = "iceberg_rest";
-        Catalog backend = backendCatalog(warehouseLocation);
-        AtomicInteger listViewsCount = new AtomicInteger();
-
-        RESTSessionCatalog restSessionCatalog = DelegatingRestSessionCatalog.builder()
-                .delegate(countingBackend(backend, "listViews", listViewsCount))
-                .build();
-        restSessionCatalog.initialize(catalogName, ImmutableMap.of());
-
-        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = createNamespaceListingCache();
-
-        TrinoRestCatalog catalog = createTrinoRestCatalog(false, restSessionCatalog, false, true, USER, Optional.empty(), Optional.of(viewListingCache));
+        CachedRestCatalog fixture = createCachedRestCatalog(CachedListingType.VIEW, USER);
+        AtomicInteger listViewsCount = fixture.backendCallCount();
+        Cache<NamespaceListingKey, List<TableIdentifier>> viewListingCache = fixture.listingCache();
+        TrinoRestCatalog catalog = fixture.catalog();
 
         ConnectorSession alice = sessionForUser("alice", ImmutableMap.of());
         ConnectorSession bob = sessionForUser("bob", ImmutableMap.of());

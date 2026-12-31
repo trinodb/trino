@@ -541,6 +541,22 @@ public class TestSpatialJoins
                         "WHERE ST_Distance(ST_Point(b.x, b.y), ST_Point(a.x, a.y)) <= 1.5",
                 "VALUES ('0_0', '0_1'), ('0_0', '1_1'), ('1_0', '0_1'), ('1_0', '1_1'), ('3_0', '3_1'), ('10_0', '10_1')");
 
+        // ST_Distance(probe, build), excluding pairs exactly the radius apart
+        assertQuery(
+                session,
+                "SELECT a.name, b.name " +
+                        "FROM (VALUES (0, 0, '0_0'), (3, 0, '3_0')) as a (x, y, name), (VALUES (0, 1, '0_1'), (3, 0.5e0, '3_0.5')) as b (x, y, name) " +
+                        "WHERE ST_Distance(ST_Point(a.x, a.y), ST_Point(b.x, b.y)) < 1",
+                "VALUES ('3_0', '3_0.5')");
+
+        // ST_Distance(build, probe), excluding pairs exactly the radius apart
+        assertQuery(
+                session,
+                "SELECT a.name, b.name " +
+                        "FROM (VALUES (0, 0, '0_0'), (3, 0, '3_0')) as a (x, y, name), (VALUES (0, 1, '0_1'), (3, 0.5e0, '3_0.5')) as b (x, y, name) " +
+                        "WHERE ST_Distance(ST_Point(b.x, b.y), ST_Point(a.x, a.y)) < 1",
+                "VALUES ('3_0', '3_0.5')");
+
         // The distance between these geometries rounds to either side of the radius, depending on the argument order
         String longLines = "ST_GeometryFromText('MULTILINESTRING ((18 -7e-5, 9.99998e-10 -1.000000000005e-9), (-22 -9e-5, 2e-15 -1.000000000005e-9))')";
         String shortLines = "ST_GeometryFromText('MULTILINESTRING ((0 0, 0 1e-9), (1e-9 0, 1e-9 1e-9))')";

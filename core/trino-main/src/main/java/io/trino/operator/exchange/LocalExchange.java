@@ -27,13 +27,13 @@ import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PartitionFunction;
 import io.trino.operator.output.SkewedPartitionRebalancer;
 import io.trino.spi.Page;
+import io.trino.spi.UncheckedCloseable;
 import io.trino.spi.type.Type;
 import io.trino.sql.planner.MergePartitioningHandle;
 import io.trino.sql.planner.PartitionFunctionProvider;
 import io.trino.sql.planner.PartitioningHandle;
 import io.trino.sql.planner.SystemPartitioningHandle;
 
-import java.io.Closeable;
 import java.util.HashSet;
 import java.util.List;
 import java.util.OptionalInt;
@@ -223,12 +223,18 @@ public class LocalExchange
         return newFactory;
     }
 
-    public synchronized LocalExchangeSource getNextSource()
+    public LocalExchangeSource getNextSource()
+    {
+        return claimSource().source();
+    }
+
+    public record IndexedSource(int index, LocalExchangeSource source) {}
+
+    public synchronized IndexedSource claimSource()
     {
         checkState(nextSourceIndex < sources.size(), "All operators already created");
-        LocalExchangeSource result = sources.get(nextSourceIndex);
-        nextSourceIndex++;
-        return result;
+        int index = nextSourceIndex++;
+        return new IndexedSource(index, sources.get(index));
     }
 
     /**
@@ -445,7 +451,7 @@ public class LocalExchange
     // by operator factories (e.g., duplicate and noMoreSinkFactories).
     @ThreadSafe
     public static class LocalExchangeSinkFactory
-            implements Closeable
+            implements UncheckedCloseable
     {
         private final LocalExchange exchange;
 
@@ -462,6 +468,11 @@ public class LocalExchange
         public LocalExchangeSinkFactory duplicate()
         {
             return exchange.createSinkFactory();
+        }
+
+        public LocalExchange getLocalExchange()
+        {
+            return exchange;
         }
 
         @Override

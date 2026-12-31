@@ -196,6 +196,49 @@ public class Field
         return matchesPrefix(name.getPrefix()) && this.name.get().equalsIgnoreCase(name.getSuffix());
     }
 
+    /**
+     * Maps an identifier to the canonical form of its {@link String#equalsIgnoreCase} equivalence class,
+     * so that index lookups agree with the case-insensitive comparison in {@link #canResolve(QualifiedName)}.
+     * {@code String.toLowerCase} would be incorrect here: it uses different character mappings
+     * (e.g. GREEK SMALL LETTER FINAL SIGMA) and can change the string length.
+     */
+    static String canonicalize(String identifier)
+    {
+        int length = identifier.length();
+        for (int i = 0; i < length; i++) {
+            char c = identifier.charAt(i);
+            if ((c >= 'A' && c <= 'Z') || c >= 128) {
+                return canonicalizeFrom(identifier, i);
+            }
+        }
+        return identifier;
+    }
+
+    private static String canonicalizeFrom(String identifier, int startIndex)
+    {
+        int length = identifier.length();
+        StringBuilder result = new StringBuilder(length);
+        result.append(identifier, 0, startIndex);
+        int i = startIndex;
+        while (i < length) {
+            char c = identifier.charAt(i);
+            if (c >= 'A' && c <= 'Z') {
+                result.append((char) (c + ('a' - 'A')));
+                i++;
+            }
+            else if (c < 128) {
+                result.append(c);
+                i++;
+            }
+            else {
+                int codePoint = identifier.codePointAt(i);
+                result.appendCodePoint(Character.toLowerCase(Character.toUpperCase(codePoint)));
+                i += Character.charCount(codePoint);
+            }
+        }
+        return result.toString();
+    }
+
     @Override
     public String toString()
     {

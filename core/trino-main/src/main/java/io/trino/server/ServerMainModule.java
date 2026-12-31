@@ -37,6 +37,7 @@ import io.trino.SystemSessionProperties;
 import io.trino.SystemSessionPropertiesProvider;
 import io.trino.block.BlockJsonSerde;
 import io.trino.connector.system.SystemConnectorModule;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.dispatcher.DispatchManager;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.DynamicFilterConfig;
@@ -45,10 +46,12 @@ import io.trino.execution.FailureInjector;
 import io.trino.execution.LocationFactory;
 import io.trino.execution.MemoryRevokingScheduler;
 import io.trino.execution.NoOpFailureInjector;
+import io.trino.execution.NodeResourceController;
 import io.trino.execution.QueryIdGenerator;
 import io.trino.execution.QueryManagerConfig;
 import io.trino.execution.SqlTaskManager;
 import io.trino.execution.TableExecuteContextManager;
+import io.trino.execution.TaskInfo;
 import io.trino.execution.TaskManagementExecutor;
 import io.trino.execution.TaskManagerConfig;
 import io.trino.execution.executor.TaskExecutor;
@@ -56,6 +59,28 @@ import io.trino.execution.executor.dedicated.ThreadPerDriverTaskExecutor;
 import io.trino.execution.executor.timesharing.MultilevelSplitQueue;
 import io.trino.execution.executor.timesharing.TimeSharingTaskExecutor;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
+import io.trino.execution.v2.V2LocalExecutionPlanner;
+import io.trino.execution.v2.V2SessionProperties;
+import io.trino.execution.v2.control.ControlCodecs;
+import io.trino.execution.v2.control.ControlMessages.CommandRejected;
+import io.trino.execution.v2.control.ControlMessages.CreateTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.EndTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.Heartbeat;
+import io.trino.execution.v2.control.ControlMessages.ReleaseTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.TaskFiltersMessage;
+import io.trino.execution.v2.control.ControlMessages.TaskStatusMessage;
+import io.trino.execution.v2.control.ControlMessages.UpdateTaskCommand;
+import io.trino.execution.v2.control.ControlMessages.Welcome;
+import io.trino.execution.v2.control.ControlledTaskHost;
+import io.trino.execution.v2.control.ForV2ControlPlane;
+import io.trino.execution.v2.control.V2ControlPlane;
+import io.trino.execution.v2.control.V2ControlPlaneConfig;
+import io.trino.execution.v2.control.V2ControlResource;
+import io.trino.execution.v2.control.V2WorkerTaskHost;
+import io.trino.execution.v2.control.WorkerChannels;
+import io.trino.execution.v2.control.WorkerControlService;
+import io.trino.execution.v2.spill.LocalSpillStorage;
+import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.jsonpath.ir.IrJsonPath;
 import io.trino.memory.LocalMemoryManager;
 import io.trino.memory.LocalMemoryManagerExporter;
@@ -85,12 +110,17 @@ import io.trino.operator.DirectExchangeClientConfig;
 import io.trino.operator.DirectExchangeClientFactory;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
+import io.trino.operator.FlatSortPageSorter;
 import io.trino.operator.ForExchange;
 import io.trino.operator.GroupByHashPageIndexerFactory;
+import io.trino.operator.HttpRuntimeConstraintPayloadLoader;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
 import io.trino.operator.PagesIndexPageSorter;
 import io.trino.operator.RetryPolicy;
+import io.trino.operator.RuntimeConstraintPayloadLoader;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.index.IndexJoinLookupStats;
 import io.trino.operator.index.IndexManager;
 import io.trino.operator.scalar.json.JsonExistsFunction;
@@ -110,6 +140,7 @@ import io.trino.spi.VersionEmbedder;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.BlockEncodingSerde;
 import io.trino.spi.connector.ConnectorExpressionEvaluator;
+import io.trino.spi.disk.DiskSpaceManager;
 import io.trino.spi.function.FunctionBundle;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.TypeDescriptor;
@@ -261,6 +292,7 @@ public class ServerMainModule
         newExporter(binder).export(TaskResource.class).withGeneratedName();
         binder.bind(TaskManagementExecutor.class).in(Scopes.SINGLETON);
         binder.bind(SqlTaskManager.class).in(Scopes.SINGLETON);
+        binder.bind(RuntimeConstraintPayloadLoader.class).to(HttpRuntimeConstraintPayloadLoader.class).in(Scopes.SINGLETON);
         binder.bind(TableExecuteContextManager.class).in(Scopes.SINGLETON);
 
         // memory revoking scheduler
@@ -290,6 +322,8 @@ public class ServerMainModule
 
         // TODO: use conditional module
         TaskManagerConfig taskManagerConfig = buildConfigObject(TaskManagerConfig.class);
+        jaxrsBinder(binder).bind(TaskExecutorResource.class);
+        newExporter(binder).export(TaskExecutorResource.class).withGeneratedName();
         if (taskManagerConfig.isThreadPerDriverSchedulerEnabled()) {
             newExporter(binder).export(ThreadPerDriverTaskExecutor.class).withGeneratedName();
 
@@ -299,14 +333,47 @@ public class ServerMainModule
             binder.bind(ThreadPerDriverTaskExecutor.class).in(Scopes.SINGLETON);
         }
         else {
-            jaxrsBinder(binder).bind(TaskExecutorResource.class);
-            newExporter(binder).export(TaskExecutorResource.class).withGeneratedName();
             newExporter(binder).export(TimeSharingTaskExecutor.class).withGeneratedName();
 
             binder.bind(TaskExecutor.class)
                     .to(TimeSharingTaskExecutor.class)
                     .in(Scopes.SINGLETON);
             binder.bind(TimeSharingTaskExecutor.class).in(Scopes.SINGLETON);
+        }
+
+        // V2 execution, bound only when enabled
+        newOptionalBinder(binder, V2LocalExecutionPlanner.class);
+        newOptionalBinder(binder, V2ControlPlane.class);
+        if (taskManagerConfig.isV2ExecutionEnabled()) {
+            binder.bind(NodeResourceController.class).in(Scopes.SINGLETON);
+            binder.bind(V2LocalExecutionPlanner.class).in(Scopes.SINGLETON);
+            newOptionalBinder(binder, SpillStorage.class).setBinding().to(LocalSpillStorage.class).in(Scopes.SINGLETON);
+            newSetBinder(binder, SystemSessionPropertiesProvider.class).addBinding().to(V2SessionProperties.class).in(Scopes.SINGLETON);
+
+            // V2 control plane: every node hosts tasks for the control sessions of the coordinator
+            configBinder(binder).bindConfig(V2ControlPlaneConfig.class);
+            binder.bind(ControlCodecs.class).in(Scopes.SINGLETON);
+            binder.bind(ControlledTaskHost.class).to(V2WorkerTaskHost.class).in(Scopes.SINGLETON);
+            binder.bind(WorkerControlService.class).in(Scopes.SINGLETON);
+            newExporter(binder).export(WorkerControlService.class).withGeneratedName();
+            jaxrsBinder(binder).bind(V2ControlResource.class);
+            jsonCodecBinder(binder).bindJsonCodec(CreateTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(UpdateTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(EndTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(ReleaseTaskCommand.class);
+            jsonCodecBinder(binder).bindJsonCodec(Heartbeat.class);
+            jsonCodecBinder(binder).bindJsonCodec(Welcome.class);
+            jsonCodecBinder(binder).bindJsonCodec(TaskStatusMessage.class);
+            jsonCodecBinder(binder).bindJsonCodec(TaskFiltersMessage.class);
+            jsonCodecBinder(binder).bindJsonCodec(CommandRejected.class);
+            jsonCodecBinder(binder).bindJsonCodec(TaskInfo.class);
+            if (serverConfig.isCoordinator()) {
+                install(internalHttpClientModule("v2-control", ForV2ControlPlane.class).build());
+                binder.bind(WorkerChannels.class).in(Scopes.SINGLETON);
+                newExporter(binder).export(WorkerChannels.class).withGeneratedName();
+                binder.bind(V2ControlPlane.class).in(Scopes.SINGLETON);
+                newExporter(binder).export(V2ControlPlane.class).withGeneratedName();
+            }
         }
 
         if (retryPolicy == TASK) {
@@ -322,6 +389,10 @@ public class ServerMainModule
         newExporter(binder).export(JoinCompiler.class).withGeneratedName();
         binder.bind(FlatHashStrategyCompiler.class).in(Scopes.SINGLETON);
         newExporter(binder).export(FlatHashStrategyCompiler.class).withGeneratedName();
+        binder.bind(FlatSortCodecCompiler.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(FlatSortCodecCompiler.class).withGeneratedName();
+        binder.bind(FusedAggregationCompiler.class).in(Scopes.SINGLETON);
+        newExporter(binder).export(FusedAggregationCompiler.class).withGeneratedName();
         binder.bind(OrderingCompiler.class).in(Scopes.SINGLETON);
         newExporter(binder).export(OrderingCompiler.class).withGeneratedName();
         binder.bind(NullSafeHashCompiler.class).in(Scopes.SINGLETON);
@@ -461,7 +532,8 @@ public class ServerMainModule
         jaxrsBinder(binder).bind(ThreadResource.class);
 
         // PageSorter
-        binder.bind(PageSorter.class).to(PagesIndexPageSorter.class).in(Scopes.SINGLETON);
+        binder.bind(PagesIndexPageSorter.class).in(Scopes.SINGLETON);
+        binder.bind(PageSorter.class).to(FlatSortPageSorter.class).in(Scopes.SINGLETON);
 
         // PageIndexer
         binder.bind(PageIndexerFactory.class).to(GroupByHashPageIndexerFactory.class).in(Scopes.SINGLETON);
@@ -477,6 +549,9 @@ public class ServerMainModule
         newExporter(binder).export(SpillerStats.class).withGeneratedName();
         binder.bind(LocalSpillManager.class).in(Scopes.SINGLETON);
         configBinder(binder).bindConfig(NodeSpillConfig.class);
+
+        // Disk space
+        binder.bind(DiskSpaceManager.class).to(LocalDiskSpaceManager.class).in(Scopes.SINGLETON);
 
         // Dynamic Filtering
         configBinder(binder).bindConfig(DynamicFilterConfig.class);

@@ -33,13 +33,13 @@ import io.trino.execution.QueryInfo;
 import io.trino.execution.TaskId;
 import io.trino.execution.TaskInfo;
 import io.trino.execution.scheduler.NodeSchedulerConfig;
+import io.trino.memory.ClusterMemoryLeakDetector.QueryStatus;
 import io.trino.memory.LowMemoryKiller.ForQueryLowMemoryKiller;
 import io.trino.memory.LowMemoryKiller.ForTaskLowMemoryKiller;
 import io.trino.memory.LowMemoryKiller.RunningQueryInfo;
 import io.trino.node.InternalNode;
 import io.trino.node.InternalNodeManager;
 import io.trino.operator.RetryPolicy;
-import io.trino.server.BasicQueryInfo;
 import io.trino.server.ServerConfig;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -60,7 +60,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
+import java.util.function.Function;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
@@ -174,11 +174,13 @@ public class ClusterMemoryManager
         changeListeners.add(listener);
     }
 
-    public synchronized void process(Iterable<QueryExecution> runningQueries, Supplier<List<BasicQueryInfo>> allQueryInfoSupplier)
+    public synchronized void process(Iterable<QueryExecution> runningQueries, Function<QueryId, Optional<QueryExecution>> queryLookup)
     {
         // TODO revocable memory reservations can also leak and may need to be detected in the future
         // We are only concerned about the leaks in the memory pool.
-        memoryLeakDetector.checkForMemoryLeaks(allQueryInfoSupplier, pool.getQueryMemoryReservations());
+        memoryLeakDetector.checkForMemoryLeaks(
+                queryId -> queryLookup.apply(queryId).map(query -> new QueryStatus(query.getState(), query.getEndTime())),
+                pool.getQueryMemoryReservations());
 
         boolean outOfMemory = isClusterOutOfMemory();
 
@@ -309,8 +311,6 @@ public class ClusterMemoryManager
     {
         // If the lastKilledQuery is marked as leaked by the ClusterMemoryLeakDetector we consider the lastKilledQuery as gone,
         // so that the ClusterMemoryManager can continue to make progress even if there are leaks.
-        // Even if the weak references to the leaked queries are GCed in the ClusterMemoryLeakDetector, it will mark the same queries
-        // as leaked in its next run, and eventually the ClusterMemoryManager will make progress.
         if (memoryLeakDetector.wasQueryPossiblyLeaked(killedQuery)) {
             lastKillTarget = Optional.empty();
             return true;
@@ -461,20 +461,20 @@ public class ClusterMemoryManager
     private synchronized void updateMemoryPool(int queryCount)
     {
         // Update view of cluster memory and pools
-        List<MemoryInfo> nodeMemoryInfos = nodes.values().stream()
-                .map(RemoteNodeMemory::getInfo)
-                .filter(Optional::isPresent)
-                .map(Optional::get)
-                .collect(toImmutableList());
-
-        long totalProcessors = nodeMemoryInfos.stream()
-                .mapToLong(MemoryInfo::getAvailableProcessors)
-                .sum();
+        ImmutableList.Builder<MemoryInfo> nodeMemoryInfosBuilder = ImmutableList.builderWithExpectedSize(nodes.size());
+        long totalProcessors = 0;
+        long totalClusterMemory = 0;
+        for (RemoteNodeMemory node : nodes.values()) {
+            Optional<MemoryInfo> info = node.getInfo();
+            if (info.isPresent()) {
+                MemoryInfo memoryInfo = info.get();
+                nodeMemoryInfosBuilder.add(memoryInfo);
+                totalProcessors += memoryInfo.getAvailableProcessors();
+                totalClusterMemory += memoryInfo.getPool().getMaxBytes();
+            }
+        }
+        List<MemoryInfo> nodeMemoryInfos = nodeMemoryInfosBuilder.build();
         totalAvailableProcessors.set(totalProcessors);
-
-        long totalClusterMemory = nodeMemoryInfos.stream()
-                .mapToLong(memoryInfo -> memoryInfo.getPool().getMaxBytes())
-                .sum();
         clusterMemoryBytes.set(totalClusterMemory);
 
         pool.update(nodeMemoryInfos, queryCount);

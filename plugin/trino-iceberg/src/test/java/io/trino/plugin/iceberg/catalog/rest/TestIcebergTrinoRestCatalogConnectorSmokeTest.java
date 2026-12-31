@@ -246,6 +246,9 @@ public class TestIcebergTrinoRestCatalogConnectorSmokeTest
 
         assertQueryReturnsEmptyResult("SELECT * FROM information_schema.columns WHERE table_schema = 'tpch' AND table_name = '" + viewName + "'");
 
+        assertThat(query("SELECT table_name, comment FROM system.metadata.table_comments WHERE catalog_name = 'iceberg' AND schema_name = 'tpch'"))
+                .containsAll("VALUES (VARCHAR '" + viewName + "', CAST(NULL AS VARCHAR))");
+
         assertQueryFails("SELECT * FROM " + viewName, "Cannot read unsupported dialect 'spark' for view '.*'");
 
         backend.dropView(identifier);

@@ -14,17 +14,14 @@
 package io.trino.operator.scalar;
 
 import com.google.common.collect.ImmutableList;
-import com.google.common.primitives.Primitives;
-import io.airlift.bytecode.BytecodeBlock;
-import io.airlift.bytecode.BytecodeNode;
-import io.airlift.bytecode.ClassDefinition;
-import io.airlift.bytecode.MethodDefinition;
-import io.airlift.bytecode.Parameter;
-import io.airlift.bytecode.Scope;
-import io.airlift.bytecode.Variable;
-import io.airlift.bytecode.control.ForLoop;
-import io.airlift.bytecode.control.IfStatement;
-import io.airlift.bytecode.expression.BytecodeExpression;
+import io.airlift.classfile.BytecodeExpression;
+import io.airlift.classfile.ClassDefinition;
+import io.airlift.classfile.CodeBlock;
+import io.airlift.classfile.ForLoop;
+import io.airlift.classfile.IfStatement;
+import io.airlift.classfile.MethodDefinition;
+import io.airlift.classfile.Parameter;
+import io.airlift.classfile.Variable;
 import io.trino.annotation.UsedByGeneratedCode;
 import io.trino.metadata.SqlScalarFunction;
 import io.trino.spi.block.Block;
@@ -39,26 +36,15 @@ import io.trino.spi.function.FunctionMetadata;
 import io.trino.spi.function.Signature;
 import io.trino.spi.type.MapType;
 import io.trino.spi.type.Type;
-import io.trino.sql.gen.CallSiteBinder;
-import io.trino.sql.gen.SqlTypeBytecodeExpression;
 import io.trino.sql.gen.lambda.BinaryFunctionInterface;
 
 import java.lang.invoke.MethodHandle;
 import java.util.Optional;
 
-import static io.airlift.bytecode.Access.FINAL;
-import static io.airlift.bytecode.Access.PRIVATE;
-import static io.airlift.bytecode.Access.PUBLIC;
-import static io.airlift.bytecode.Access.STATIC;
-import static io.airlift.bytecode.Access.a;
-import static io.airlift.bytecode.Parameter.arg;
-import static io.airlift.bytecode.ParameterizedType.type;
-import static io.airlift.bytecode.expression.BytecodeExpressions.add;
-import static io.airlift.bytecode.expression.BytecodeExpressions.and;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantInt;
-import static io.airlift.bytecode.expression.BytecodeExpressions.constantNull;
-import static io.airlift.bytecode.expression.BytecodeExpressions.lessThan;
-import static io.airlift.bytecode.expression.BytecodeExpressions.notEqual;
+import static io.airlift.classfile.BytecodeExpressions.constantInt;
+import static io.airlift.classfile.CodeBlock.blockBuilder;
+import static io.airlift.classfile.DescriptorUtils.methodType;
+import static io.airlift.classfile.Parameter.arg;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FUNCTION;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.NEVER_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
@@ -67,12 +53,16 @@ import static io.trino.spi.type.TypeTemplates.fromTypeDescriptor;
 import static io.trino.spi.type.TypeTemplates.functionType;
 import static io.trino.spi.type.TypeTemplates.mapType;
 import static io.trino.spi.type.TypeTemplates.typeVariable;
+import static io.trino.sql.gen.ExpressionCompilerUtils.loadBoxedElement;
+import static io.trino.sql.gen.ExpressionCompilerUtils.loadNonNullBoxedElement;
 import static io.trino.sql.gen.LambdaMetafactoryGenerator.generateMetafactory;
-import static io.trino.sql.gen.SqlTypeBytecodeExpression.constantType;
-import static io.trino.type.UnknownType.UNKNOWN;
 import static io.trino.util.CompilerUtils.defineHiddenClass;
-import static io.trino.util.CompilerUtils.makeClassName;
+import static io.trino.util.CompilerUtils.makeClassDesc;
 import static io.trino.util.Reflection.methodHandle;
+import static java.lang.reflect.AccessFlag.FINAL;
+import static java.lang.reflect.AccessFlag.PRIVATE;
+import static java.lang.reflect.AccessFlag.PUBLIC;
+import static java.lang.reflect.AccessFlag.STATIC;
 
 public final class MapFilterFunction
         extends SqlScalarFunction
@@ -115,112 +105,80 @@ public final class MapFilterFunction
 
     private static MethodHandle generateFilter(MapType mapType)
     {
-        CallSiteBinder binder = new CallSiteBinder();
-        ClassDefinition definition = new ClassDefinition(
-                a(PUBLIC, FINAL),
-                makeClassName("MapFilter"),
-                type(Object.class));
-        definition.declareDefaultConstructor(a(PRIVATE));
+        ClassDefinition definition = ClassDefinition.define(makeClassDesc("MapFilter"))
+                .access(PUBLIC, FINAL);
+        definition.defaultConstructor().access(PRIVATE);
 
-        MethodDefinition filterKeyValue = generateFilterInner(definition, binder, mapType);
+        MethodDefinition filterKeyValue = generateFilterInner(definition, mapType);
 
         Parameter state = arg("state", Object.class);
         Parameter map = arg("map", SqlMap.class);
         Parameter function = arg("function", BinaryFunctionInterface.class);
-        MethodDefinition method = definition.declareMethod(
-                a(PUBLIC, STATIC),
-                "filter",
-                type(SqlMap.class),
-                ImmutableList.of(state, map, function));
+        MethodDefinition method = definition.method("filter", SqlMap.class, state, map, function)
+                .access(PUBLIC, STATIC);
+        CodeBlock.Builder body = method.body();
 
-        BytecodeBlock body = method.getBody();
-        Scope scope = method.getScope();
+        Variable mapValueBuilder = body.declare("mapValueBuilder", state.cast(BufferedMapValueBuilder.class));
+        BytecodeExpression mapEntryBuilder = generateMetafactory(
+                definition.type(),
+                MapValueBuilder.class,
+                filterKeyValue,
+                ImmutableList.of(map, function));
+        body.ret(mapValueBuilder.invoke("build", SqlMap.class, map.invoke("getSize", int.class), mapEntryBuilder));
 
-        Variable mapValueBuilder = scope.declareVariable(BufferedMapValueBuilder.class, "mapValueBuilder");
-        body.append(mapValueBuilder.set(state.cast(BufferedMapValueBuilder.class)));
-
-        BytecodeExpression mapEntryBuilder = generateMetafactory(MapValueBuilder.class, filterKeyValue, ImmutableList.of(map, function));
-        body.append(mapValueBuilder.invoke("build", SqlMap.class, map.invoke("getSize", int.class), mapEntryBuilder).ret());
-
-        Class<?> generatedClass = defineHiddenClass(definition, Object.class, binder.getClassData());
+        Class<?> generatedClass = defineHiddenClass(definition.build(), Object.class);
         return methodHandle(generatedClass, "filter", Object.class, SqlMap.class, BinaryFunctionInterface.class);
     }
 
-    private static MethodDefinition generateFilterInner(ClassDefinition definition, CallSiteBinder binder, MapType mapType)
+    private static MethodDefinition generateFilterInner(ClassDefinition definition, MapType mapType)
     {
         Parameter map = arg("map", SqlMap.class);
         Parameter function = arg("function", BinaryFunctionInterface.class);
         Parameter keyBuilder = arg("keyBuilder", BlockBuilder.class);
         Parameter valueBuilder = arg("valueBuilder", BlockBuilder.class);
-        MethodDefinition method = definition.declareMethod(
-                a(PRIVATE, STATIC),
-                "filter",
-                type(void.class),
-                ImmutableList.of(map, function, keyBuilder, valueBuilder));
-
-        BytecodeBlock body = method.getBody();
-        Scope scope = method.getScope();
+        MethodDefinition method = definition.method("filter", void.class, map, function, keyBuilder, valueBuilder)
+                .access(PRIVATE, STATIC);
+        CodeBlock.Builder body = method.body();
 
         Type keyType = mapType.getKeyType();
         Type valueType = mapType.getValueType();
-        Class<?> keyJavaType = binder.getAccessibleType(Primitives.wrap(keyType.getJavaType()));
-        Class<?> valueJavaType = binder.getAccessibleType(Primitives.wrap(valueType.getJavaType()));
 
-        Variable size = scope.declareVariable("size", body, map.invoke("getSize", int.class));
-        Variable rawOffset = scope.declareVariable("rawOffset", body, map.invoke("getRawOffset", int.class));
-        Variable rawKeyBlock = scope.declareVariable("rawKeyBlock", body, map.invoke("getRawKeyBlock", Block.class));
-        Variable rawValueBlock = scope.declareVariable("rawValueBlock", body, map.invoke("getRawValueBlock", Block.class));
+        Variable size = body.declare("size", map.invoke("getSize", int.class));
+        Variable rawOffset = body.declare("rawOffset", map.invoke("getRawOffset", int.class));
+        Variable rawKeyBlock = body.declare("rawKeyBlock", map.invoke("getRawKeyBlock", Block.class));
+        Variable rawValueBlock = body.declare("rawValueBlock", map.invoke("getRawValueBlock", Block.class));
+        Variable index = body.declare(int.class, "index");
 
-        Variable index = scope.declareVariable(int.class, "index");
-        Variable keyElement = scope.declareVariable(keyJavaType, "keyElement");
-        Variable valueElement = scope.declareVariable(valueJavaType, "valueElement");
-        Variable keep = scope.declareVariable(Boolean.class, "keep");
+        CodeBlock.Builder loopBody = blockBuilder();
+        Variable rawIndex = loopBody.declare("rawIndex", index.add(rawOffset));
 
-        SqlTypeBytecodeExpression keySqlType = constantType(binder, keyType);
-        BytecodeNode loadKeyElement;
-        if (!keyType.equals(UNKNOWN)) {
-            // key element must be non-null
-            loadKeyElement = keyElement.set(keySqlType.getValue(rawKeyBlock, add(index, rawOffset)).cast(keyJavaType));
-        }
-        else {
-            loadKeyElement = new BytecodeBlock().append(keyElement.set(constantNull(keyJavaType)));
-        }
+        BytecodeExpression keyElement = loadNonNullBoxedElement(loopBody, keyType, rawKeyBlock, rawIndex, "keyElement");
+        BytecodeExpression valueElement = loadBoxedElement(loopBody, valueType, rawValueBlock, rawIndex, "valueElement");
 
-        SqlTypeBytecodeExpression valueSqlType = constantType(binder, valueType);
-        BytecodeNode loadValueElement;
-        if (!valueType.equals(UNKNOWN)) {
-            loadValueElement = new IfStatement()
-                    .condition(rawValueBlock.invoke("isNull", boolean.class, add(index, rawOffset)))
-                    .ifTrue(valueElement.set(constantNull(valueJavaType)))
-                    .ifFalse(valueElement.set(valueSqlType.getValue(rawValueBlock, add(index, rawOffset)).cast(valueJavaType)));
-        }
-        else {
-            loadValueElement = new BytecodeBlock().append(valueElement.set(constantNull(valueJavaType)));
-        }
+        Variable keep = loopBody.declare("keep", function.invoke("apply", methodType(Object.class, Object.class, Object.class), keyElement, valueElement).cast(Boolean.class));
+        loopBody.append(IfStatement.builder()
+                .condition(keep.isNotNull().and(keep.cast(boolean.class)))
+                .then(blockBuilder()
+                        .append(keyBuilder.invoke(
+                                "append",
+                                void.class,
+                                rawKeyBlock.invoke("getUnderlyingValueBlock", ValueBlock.class),
+                                rawKeyBlock.invoke("getUnderlyingValuePosition", int.class, rawIndex)))
+                        .append(valueBuilder.invoke(
+                                "append",
+                                void.class,
+                                rawValueBlock.invoke("getUnderlyingValueBlock", ValueBlock.class),
+                                rawValueBlock.invoke("getUnderlyingValuePosition", int.class, rawIndex)))
+                        .build())
+                .build());
 
-        body.append(new ForLoop()
+        body.append(ForLoop.builder()
                 .initialize(index.set(constantInt(0)))
-                .condition(lessThan(index, size))
+                .condition(index.lessThan(size))
                 .update(index.increment())
-                .body(new BytecodeBlock()
-                        .append(loadKeyElement)
-                        .append(loadValueElement)
-                        .append(keep.set(function.invoke("apply", Object.class, keyElement.cast(Object.class), valueElement.cast(Object.class)).cast(Boolean.class)))
-                        .append(new IfStatement("if (keep != null && keep) ...")
-                                .condition(and(notEqual(keep, constantNull(Boolean.class)), keep.cast(boolean.class)))
-                                .ifTrue(new BytecodeBlock()
-                                        .append(keyBuilder.invoke(
-                                                "append",
-                                                void.class,
-                                                rawKeyBlock.invoke("getUnderlyingValueBlock", ValueBlock.class),
-                                                rawKeyBlock.invoke("getUnderlyingValuePosition", int.class, add(index, rawOffset))))
-                                        .append(valueBuilder.invoke(
-                                                "append",
-                                                void.class,
-                                                rawValueBlock.invoke("getUnderlyingValueBlock", ValueBlock.class),
-                                                rawValueBlock.invoke("getUnderlyingValuePosition", int.class, add(index, rawOffset))))))));
+                .body(loopBody.build())
+                .build());
         body.ret();
-
         return method;
     }
 }

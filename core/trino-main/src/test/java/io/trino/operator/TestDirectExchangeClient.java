@@ -14,16 +14,21 @@
 package io.trino.operator;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableListMultimap;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.common.util.concurrent.SettableFuture;
 import io.airlift.configuration.secrets.SecretsResolver;
+import io.airlift.http.client.HeaderName;
+import io.airlift.http.client.HttpClientConfig;
 import io.airlift.http.client.HttpStatus;
 import io.airlift.http.client.Request;
 import io.airlift.http.client.Response;
 import io.airlift.http.client.testing.TestingHttpClient;
 import io.airlift.http.client.testing.TestingResponse;
+import io.airlift.node.NodeInfo;
 import io.airlift.slice.Slice;
 import io.airlift.tracing.Tracing;
 import io.airlift.units.DataSize;
@@ -31,16 +36,20 @@ import io.airlift.units.DataSize.Unit;
 import io.airlift.units.Duration;
 import io.opentelemetry.api.OpenTelemetry;
 import io.opentelemetry.api.trace.Span;
+import io.trino.FeaturesConfig;
 import io.trino.FeaturesConfig.DataIntegrityVerification;
 import io.trino.block.BlockAssertions;
 import io.trino.exchange.ExchangeManagerConfig;
 import io.trino.exchange.ExchangeManagerRegistry;
 import io.trino.exchange.ExchangeMetricsCollector;
 import io.trino.execution.StageId;
+import io.trino.execution.TaskFailureListener;
 import io.trino.execution.TaskId;
 import io.trino.execution.buffer.PageDeserializer;
 import io.trino.execution.buffer.PagesSerdeFactory;
+import io.trino.memory.context.LocalMemoryContext;
 import io.trino.memory.context.SimpleLocalMemoryContext;
+import io.trino.server.PagesInputStreamFactory;
 import io.trino.spi.Page;
 import io.trino.spi.QueryId;
 import io.trino.spi.TrinoException;
@@ -52,6 +61,7 @@ import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.Execution;
 
+import java.io.ByteArrayOutputStream;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
@@ -62,24 +72,38 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.collect.ImmutableSet.toImmutableSet;
 import static com.google.common.collect.Iterables.getOnlyElement;
 import static com.google.common.collect.Maps.uniqueIndex;
+import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static com.google.common.util.concurrent.Uninterruptibles.sleepUninterruptibly;
 import static io.airlift.concurrent.MoreFutures.tryGetFutureValue;
 import static io.airlift.concurrent.Threads.daemonThreadsNamed;
+import static io.airlift.http.client.HeaderNames.CONTENT_TYPE;
+import static io.trino.TrinoMediaTypes.TRINO_PAGES;
 import static io.trino.execution.TestSqlTaskExecution.TASK_ID;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.PagesSerdeUtil.getSerializedPagePositionCount;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
+import static io.trino.server.InternalHeaders.TRINO_BUFFER_COMPLETE_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_PAGE_NEXT_TOKEN_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_PAGE_TOKEN_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_TASK_FAILED_HEADER;
+import static io.trino.server.InternalHeaders.TRINO_TASK_INSTANCE_ID_HEADER;
 import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 import static io.trino.spi.exchange.ExchangeId.createRandomExchangeId;
 import static io.trino.testing.assertions.Assert.assertEventually;
@@ -140,20 +164,7 @@ public class TestDirectExchangeClient
         TestingDirectExchangeBuffer buffer = new TestingDirectExchangeBuffer(DataSize.of(1, Unit.MEGABYTE));
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
-                buffer,
-                maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(buffer, maxResponseSize, processor);
 
         assertThat(buffer.getAllTasks()).isEmpty();
         assertThat(buffer.getPages().asMap()).isEmpty();
@@ -179,13 +190,13 @@ public class TestDirectExchangeClient
         DirectExchangeClientStatus status = exchangeClient.getStatus();
         assertThat(status.getBufferedPages()).isEqualTo(0);
 
-        // client should have sent only 3 requests: one to get all pages, one to acknowledge and one to get the done signal
-        assertStatus(getOnlyElement(status.getPageBufferClientStatuses()), location, "closed", 3, 3, 3, "not scheduled");
+        // client should have sent only 3 requests: GET the pages, GET the completion signal, then DELETE the buffer
+        assertStatus(getOnlyElement(exchangeClient.getPageBufferClientStatuses()), location, "closed", 3, 3, 3, "not scheduled");
         assertThat(status.getRequestDuration().getDigest().getCount()).isEqualTo(2.0);
 
         exchangeClient.close();
 
-        assertEventually(() -> assertThat(getOnlyElement(exchangeClient.getStatus().getPageBufferClientStatuses()).getHttpRequestState())
+        assertEventually(() -> assertThat(getOnlyElement(exchangeClient.getPageBufferClientStatuses()).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
 
@@ -207,20 +218,10 @@ public class TestDirectExchangeClient
         processor.setComplete(location);
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                processor);
 
         exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
         exchangeClient.noMoreLocations();
@@ -237,8 +238,8 @@ public class TestDirectExchangeClient
         DirectExchangeClientStatus status = exchangeClient.getStatus();
         assertThat(status.getBufferedPages()).isEqualTo(0);
 
-        // client should have sent only 3 requests: one to get all pages, one to acknowledge and one to get the done signal
-        assertStatus(getOnlyElement(status.getPageBufferClientStatuses()), location, "closed", 3, 3, 3, "not scheduled");
+        // client should have sent only 3 requests: GET the pages, GET the completion signal, then DELETE the buffer
+        assertStatus(getOnlyElement(exchangeClient.getPageBufferClientStatuses()), location, "closed", 3, 3, 3, "not scheduled");
 
         exchangeClient.close();
     }
@@ -264,20 +265,7 @@ public class TestDirectExchangeClient
         TestingDirectExchangeBuffer buffer = new TestingDirectExchangeBuffer(DataSize.of(1, Unit.MEGABYTE));
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
-                buffer,
-                maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(buffer, maxResponseSize, processor);
 
         assertThat(buffer.getAllTasks()).isEmpty();
         assertThat(buffer.getPages().asMap()).isEmpty();
@@ -318,13 +306,13 @@ public class TestDirectExchangeClient
         assertThat(buffer.getFinishedTasks()).containsExactlyInAnyOrder(task1, task2, task3);
         assertThat(buffer.getFailedTasks().asMap()).isEmpty();
 
-        assertEventually(() -> assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(0).getHttpRequestState())
+        assertEventually(() -> assertThat(exchangeClient.getPageBufferClientStatuses().get(0).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
-        assertEventually(() -> assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(1).getHttpRequestState())
+        assertEventually(() -> assertThat(exchangeClient.getPageBufferClientStatuses().get(1).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
-        assertEventually(() -> assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(2).getHttpRequestState())
+        assertEventually(() -> assertThat(exchangeClient.getPageBufferClientStatuses().get(2).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
 
@@ -340,20 +328,10 @@ public class TestDirectExchangeClient
         MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-testAddLocation-%s"))),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                new TestingHttpClient(processor, newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-testAddLocation-%s"))));
 
         URI location1 = URI.create("http://localhost:8081/foo");
         processor.addPage(location1, createPage(1));
@@ -423,7 +401,7 @@ public class TestDirectExchangeClient
         }
         exchangeClient.close();
 
-        Map<URI, PageBufferClientStatus> statuses = uniqueIndex(exchangeClient.getStatus().getPageBufferClientStatuses(), PageBufferClientStatus::getUri);
+        Map<URI, PageBufferClientStatus> statuses = uniqueIndex(exchangeClient.getPageBufferClientStatuses(), PageBufferClientStatus::getUri);
         assertStatus(statuses.get(location1), location1, "closed", 3, 3, 3, "not scheduled");
         assertStatus(statuses.get(location2), location2, "closed", 3, 3, 3, "not scheduled");
     }
@@ -444,20 +422,11 @@ public class TestDirectExchangeClient
 
         StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(scheduler, DataSize.of(1, Unit.MEGABYTE));
 
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 buffer,
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
                 new Duration(1, SECONDS),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                new TestingHttpClient(processor, scheduler));
 
         exchangeClient.addLocation(task1, location1, "node-instance");
         exchangeClient.addLocation(task2, location2, "node-instance");
@@ -506,20 +475,11 @@ public class TestDirectExchangeClient
                 Span.getInvalid(),
                 createRandomExchangeId());
 
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 buffer,
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
                 new Duration(1, SECONDS),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                new TestingHttpClient(processor, scheduler));
 
         exchangeClient.addLocation(attempt0Task1, attempt0Task1Location, "node-instance");
         assertThat(tryGetFutureValue(exchangeClient.isBlocked(), 10, MILLISECONDS)).isEmpty();
@@ -556,9 +516,7 @@ public class TestDirectExchangeClient
         processor.addPage(locationP0A1, createSerializedPage(3));
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new DeduplicatingDirectExchangeBuffer(
                         scheduler,
                         DataSize.of(1, Unit.KILOBYTE),
@@ -569,15 +527,8 @@ public class TestDirectExchangeClient
                         Span.getInvalid(),
                         createRandomExchangeId()),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
                 new Duration(1, SECONDS),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                new TestingHttpClient(processor, scheduler));
 
         exchangeClient.addLocation(taskP0A0, locationP0A0, "node-instance");
         exchangeClient.addLocation(taskP1A0, locationP1A0, "node-instance");
@@ -610,18 +561,74 @@ public class TestDirectExchangeClient
         assertEventually(() -> assertThat(exchangeClient.isFinished()).isTrue());
 
         assertEventually(() -> {
-            assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(0).getHttpRequestState())
+            assertThat(exchangeClient.getPageBufferClientStatuses().get(0).getHttpRequestState())
                     .describedAs("httpRequestState")
                     .isEqualTo("not scheduled");
-            assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(1).getHttpRequestState())
+            assertThat(exchangeClient.getPageBufferClientStatuses().get(1).getHttpRequestState())
                     .describedAs("httpRequestState")
                     .isEqualTo("not scheduled");
-            assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(2).getHttpRequestState())
+            assertThat(exchangeClient.getPageBufferClientStatuses().get(2).getHttpRequestState())
                     .describedAs("httpRequestState")
                     .isEqualTo("not scheduled");
         });
 
         exchangeClient.close();
+    }
+
+    @Test
+    public void testDeduplicationReleasesMemoryOfPreviousAttempt()
+    {
+        DataSize maxResponseSize = DataSize.of(10, Unit.MEGABYTE);
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+
+        TaskId taskP0A0 = new TaskId(new StageId("query", 1), 0, 0);
+        TaskId taskP0A1 = new TaskId(new StageId("query", 1), 0, 1);
+        TaskId taskP0A2 = new TaskId(new StageId("query", 1), 0, 2);
+        URI locationP0A0 = URI.create("http://localhost:8080/1");
+        URI locationP0A1 = URI.create("http://localhost:8080/2");
+        URI locationP0A2 = URI.create("http://localhost:8080/3");
+        processor.addPage(locationP0A0, createSerializedPage(1));
+
+        DeduplicatingDirectExchangeBuffer buffer = new DeduplicatingDirectExchangeBuffer(
+                scheduler,
+                DataSize.of(1, Unit.KILOBYTE),
+                RetryPolicy.QUERY,
+                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                Optional.empty(),
+                new QueryId("query"),
+                Span.getInvalid(),
+                createRandomExchangeId());
+        LocalMemoryContext memoryContext = new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test");
+
+        try (DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.ABORT,
+                buffer,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, SECONDS),
+                true,
+                new TestingHttpClient(processor, scheduler),
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {})) {
+            exchangeClient.addLocation(taskP0A0, locationP0A0, "node-instance");
+            assertEventually(() -> assertThat(memoryContext.getBytes())
+                    .isPositive()
+                    .isEqualTo(buffer.getRetainedSizeInBytes()));
+
+            // a task of the next attempt makes the buffer drop the page of the first attempt
+            exchangeClient.addLocation(taskP0A1, locationP0A1, "node-instance");
+            assertThat(buffer.getRetainedSizeInBytes()).isZero();
+            assertThat(memoryContext.getBytes()).isZero();
+
+            // a location added after close must not touch the released memory context
+            exchangeClient.close();
+            memoryContext.close();
+            exchangeClient.addLocation(taskP0A2, locationP0A2, "node-instance");
+        }
     }
 
     @Test
@@ -651,19 +658,14 @@ public class TestDirectExchangeClient
         CountDownLatch latch = new CountDownLatch(2);
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 DataIntegrityVerification.ABORT,
                 buffer,
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
                 1,
                 new Duration(1, SECONDS),
-                true,
                 new TestingHttpClient(processor, scheduler),
-                scheduler,
                 new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
                 (taskId, _) -> {
                     failedTasks.add(taskId);
                     latch.countDown();
@@ -728,16 +730,16 @@ public class TestDirectExchangeClient
 
         exchangeClient.close();
 
-        assertEventually(() -> assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(0).getHttpRequestState())
+        assertEventually(() -> assertThat(exchangeClient.getPageBufferClientStatuses().get(0).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
-        assertEventually(() -> assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(1).getHttpRequestState())
+        assertEventually(() -> assertThat(exchangeClient.getPageBufferClientStatuses().get(1).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
-        assertEventually(() -> assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(2).getHttpRequestState())
+        assertEventually(() -> assertThat(exchangeClient.getPageBufferClientStatuses().get(2).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
-        assertEventually(() -> assertThat(exchangeClient.getStatus().getPageBufferClientStatuses().get(3).getHttpRequestState())
+        assertEventually(() -> assertThat(exchangeClient.getPageBufferClientStatuses().get(3).getHttpRequestState())
                 .describedAs("httpRequestState")
                 .isEqualTo("not scheduled"));
 
@@ -772,75 +774,40 @@ public class TestDirectExchangeClient
         processor.setComplete(location);
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.ofBytes(1)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-testBufferLimit-%s"))),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                new TestingHttpClient(processor, newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-testBufferLimit-%s"))));
 
         exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
         exchangeClient.noMoreLocations();
         assertThat(exchangeClient.isFinished()).isFalse();
 
         long start = System.nanoTime();
+        for (int pageNumber = 1; pageNumber <= 3; pageNumber++) {
+            // wait for a page to be fetched
+            do {
+                // there is no thread coordination here, so sleep is the best we can do
+                assertThat(Duration.nanosSince(start)).isLessThan(new Duration(5, SECONDS));
+                sleepUninterruptibly(100, MILLISECONDS);
+            }
+            while (exchangeClient.getStatus().getBufferedPages() == 0);
 
-        // wait for a page to be fetched
-        do {
-            // there is no thread coordination here, so sleep is the best we can do
-            assertThat(Duration.nanosSince(start)).isLessThan(new Duration(5, TimeUnit.SECONDS));
-            sleepUninterruptibly(100, MILLISECONDS);
+            // client should have sent a single request for a single page
+            assertThat(exchangeClient.getStatus().getBufferedPages()).isEqualTo(1);
+            assertThat(exchangeClient.getStatus().getBufferedBytes()).isGreaterThan(0);
+            assertStatus(getOnlyElement(exchangeClient.getPageBufferClientStatuses()), location, "queued", pageNumber, pageNumber, pageNumber, "not scheduled");
+
+            // remove the page
+            assertPageEquals(exchangeClient.pollPage(), createPage(pageNumber));
         }
-        while (exchangeClient.getStatus().getBufferedPages() == 0);
 
-        // client should have sent a single request for a single page
-        assertThat(exchangeClient.getStatus().getBufferedPages()).isEqualTo(1);
-        assertThat(exchangeClient.getStatus().getBufferedBytes() > 0).isTrue();
-        assertStatus(getOnlyElement(exchangeClient.getStatus().getPageBufferClientStatuses()), location, "queued", 1, 1, 1, "not scheduled");
-
-        // remove the page and wait for the client to fetch another page
-        assertPageEquals(exchangeClient.pollPage(), createPage(1));
-        do {
-            assertThat(Duration.nanosSince(start)).isLessThan(new Duration(5, TimeUnit.SECONDS));
-            sleepUninterruptibly(100, MILLISECONDS);
-        }
-        while (exchangeClient.getStatus().getBufferedPages() == 0);
-
-        // client should have sent a single request for a single page
-        assertStatus(getOnlyElement(exchangeClient.getStatus().getPageBufferClientStatuses()), location, "queued", 2, 2, 2, "not scheduled");
-        assertThat(exchangeClient.getStatus().getBufferedPages()).isEqualTo(1);
-        assertThat(exchangeClient.getStatus().getBufferedBytes() > 0).isTrue();
-
-        // remove the page and wait for the client to fetch another page
-        assertPageEquals(exchangeClient.pollPage(), createPage(2));
-        do {
-            assertThat(Duration.nanosSince(start)).isLessThan(new Duration(5, TimeUnit.SECONDS));
-            sleepUninterruptibly(100, MILLISECONDS);
-        }
-        while (exchangeClient.getStatus().getBufferedPages() == 0);
-
-        // client should have sent a single request for a single page
-        assertStatus(getOnlyElement(exchangeClient.getStatus().getPageBufferClientStatuses()), location, "queued", 3, 3, 3, "not scheduled");
-        assertThat(exchangeClient.getStatus().getBufferedPages()).isEqualTo(1);
-        assertThat(exchangeClient.getStatus().getBufferedBytes() > 0).isTrue();
-
-        // remove last page
-        assertPageEquals(getNextPage(exchangeClient), createPage(3));
-
-        //  wait for client to decide there are no more pages
+        // wait for client to decide there are no more pages
         assertThat(getNextPage(exchangeClient)).isNull();
         assertThat(exchangeClient.getStatus().getBufferedPages()).isEqualTo(0);
         assertThat(exchangeClient.isFinished()).isTrue();
         exchangeClient.close();
-        assertStatus(getOnlyElement(exchangeClient.getStatus().getPageBufferClientStatuses()), location, "closed", 3, 5, 5, "not scheduled");
+        assertStatus(getOnlyElement(exchangeClient.getPageBufferClientStatuses()), location, "closed", 3, 5, 5, "not scheduled");
     }
 
     @Test
@@ -874,7 +841,114 @@ public class TestDirectExchangeClient
         assertThat(status.getBufferedPages()).isEqualTo(0);
         assertThat(status.getBufferedBytes()).isEqualTo(0);
 
-        assertStatus(getOnlyElement(status.getPageBufferClientStatuses()), location, "closed", 2, 4, 4, "not scheduled");
+        assertStatus(getOnlyElement(exchangeClient.getPageBufferClientStatuses()), location, "closed", 2, 4, 4, "not scheduled");
+    }
+
+    @Test
+    public void testStreamingWithoutDataIntegrityVerification()
+            throws Exception
+    {
+        FeaturesConfig featuresConfig = new FeaturesConfig()
+                .setExchangeDataIntegrityVerification(DataIntegrityVerification.NONE);
+
+        Page expectedPage = createPage(1);
+        Slice serializedPage = createSerializedPage(1);
+        ByteArrayOutputStream encodedBody = new ByteArrayOutputStream();
+        new PagesInputStreamFactory(featuresConfig).write(encodedBody, ImmutableList.of(serializedPage));
+        byte[] payload = encodedBody.toByteArray();
+
+        URI location = URI.create("http://localhost:8080");
+        TestingHttpClient.Processor processor = request -> {
+            if (request.getMethod().equals("DELETE")) {
+                return new TestingResponse(HttpStatus.NO_CONTENT, ImmutableListMultimap.of(), new byte[0]);
+            }
+            if (request.getUri().getPath().equals("/0")) {
+                return new TestingResponse(
+                        HttpStatus.OK,
+                        ImmutableListMultimap.<HeaderName, String>builder()
+                                .put(CONTENT_TYPE, TRINO_PAGES)
+                                .put(TRINO_TASK_INSTANCE_ID_HEADER, "task-instance")
+                                .put(TRINO_PAGE_TOKEN_HEADER, "0")
+                                .put(TRINO_PAGE_NEXT_TOKEN_HEADER, "1")
+                                .put(TRINO_BUFFER_COMPLETE_HEADER, "false")
+                                .put(TRINO_TASK_FAILED_HEADER, "false")
+                                .build(),
+                        payload);
+            }
+            if (request.getUri().getPath().equals("/1")) {
+                return new TestingResponse(
+                        HttpStatus.NO_CONTENT,
+                        ImmutableListMultimap.<HeaderName, String>builder()
+                                .put(TRINO_TASK_INSTANCE_ID_HEADER, "task-instance")
+                                .put(TRINO_PAGE_TOKEN_HEADER, "1")
+                                .put(TRINO_PAGE_NEXT_TOKEN_HEADER, "1")
+                                .put(TRINO_BUFFER_COMPLETE_HEADER, "true")
+                                .put(TRINO_TASK_FAILED_HEADER, "false")
+                                .build(),
+                        new byte[0]);
+            }
+            return new TestingResponse(HttpStatus.NO_CONTENT, ImmutableListMultimap.of(), new byte[0]);
+        };
+
+        DirectExchangeClientFactory factory = new DirectExchangeClientFactory(
+                new NodeInfo("test"),
+                featuresConfig,
+                new DirectExchangeClientConfig(),
+                new TestingHttpClient(processor, scheduler),
+                new HttpClientConfig(),
+                scheduler,
+                new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                Optional.empty());
+        try (DirectExchangeClient exchangeClient = factory.get(
+                new QueryId("query"),
+                createRandomExchangeId(),
+                Span.getInvalid(),
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                (_, _) -> {},
+                RetryPolicy.NONE)) {
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
+            exchangeClient.noMoreLocations();
+
+            assertPageEquals(getNextPage(exchangeClient), expectedPage);
+            assertThat(getNextPage(exchangeClient)).isNull();
+            assertThat(exchangeClient.isFinished()).isTrue();
+        }
+        finally {
+            factory.stop();
+        }
+    }
+
+    @Test
+    public void testStreamingAbortOnUnexpectedChecksumWhenNone()
+    {
+        URI location = URI.create("http://localhost:8080");
+        DataSize maxResponseSize = DataSize.of(10, Unit.MEGABYTE);
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+        processor.addPage(location, createPage(1));
+        processor.setComplete(location);
+
+        try (DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                "localhost",
+                DataIntegrityVerification.NONE,
+                new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                true,
+                new TestingHttpClient(processor, scheduler),
+                scheduler,
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                pageBufferClientCallbackExecutor,
+                (_, _) -> {})) {
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
+            exchangeClient.noMoreLocations();
+
+            assertThatThrownBy(() -> getNextPage(exchangeClient))
+                    .isInstanceOf(TrinoException.class)
+                    .hasMessageMatching("Checksum verification failure on localhost when reading from http://localhost:8080/0: Expected checksum to be NO_CHECKSUM \\(0x123456789abcdef\\) but is 0x[0-9a-f]+");
+            assertThat(getOnlyElement(exchangeClient.getPageBufferClientStatuses()).getRequestsScheduled()).isEqualTo(1);
+        }
     }
 
     private DirectExchangeClient setUpDataCorruption(DataIntegrityVerification dataIntegrityVerification, URI location)
@@ -921,19 +995,14 @@ public class TestDirectExchangeClient
             }
         };
 
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 dataIntegrityVerification,
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
                 1,
                 new Duration(1, TimeUnit.MINUTES),
-                true,
                 new TestingHttpClient(processor, scheduler),
-                scheduler,
                 new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
                 (_, _) -> {});
 
         exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
@@ -955,20 +1024,10 @@ public class TestDirectExchangeClient
         processor.addPage(location, createPage(3));
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.ofBytes(1)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-testClose-%s"))),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                new TestingHttpClient(processor, newCachedThreadPool(daemonThreadsNamed(getClass().getSimpleName() + "-testClose-%s"))));
         exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), location, "node-instance");
         exchangeClient.noMoreLocations();
 
@@ -985,7 +1044,7 @@ public class TestDirectExchangeClient
         assertThat(exchangeClient.pollPage()).isNull();
         assertThat(exchangeClient.getStatus().getBufferedPages()).isEqualTo(0);
 
-        PageBufferClientStatus clientStatus = getOnlyElement(exchangeClient.getStatus().getPageBufferClientStatuses());
+        PageBufferClientStatus clientStatus = getOnlyElement(exchangeClient.getPageBufferClientStatuses());
         assertThat(clientStatus.getUri()).isEqualTo(location);
         assertThat(clientStatus.getState())
                 .describedAs("status")
@@ -1010,20 +1069,10 @@ public class TestDirectExchangeClient
         clientToBeSkipped.requestSucceeded(DataSize.of(1, Unit.MEGABYTE).toBytes());
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                processor);
         exchangeClient.getAllClients().putAll(Map.of(locationOne, clientToBeUsed, locationTwo, clientToBeSkipped));
         exchangeClient.getQueuedClients().addAll(ImmutableList.of(clientToBeUsed, clientToBeSkipped));
 
@@ -1046,20 +1095,10 @@ public class TestDirectExchangeClient
         HttpPageBufferClient secondClient = createHttpPageBufferClient(processor, maxResponseSize, locationTwo, new MockClientCallback());
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                processor);
         exchangeClient.getAllClients().putAll(Map.of(locationOne, firstClient, locationTwo, secondClient));
         exchangeClient.getQueuedClients().addAll(ImmutableList.of(firstClient, secondClient));
 
@@ -1084,20 +1123,10 @@ public class TestDirectExchangeClient
         pendingClient.requestSucceeded(DataSize.of(33, Unit.MEGABYTE).toBytes());
 
         @SuppressWarnings("resource")
-        DirectExchangeClient exchangeClient = new DirectExchangeClient(
-                "localhost",
-                DataIntegrityVerification.ABORT,
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
                 new StreamingDirectExchangeBuffer(scheduler, DataSize.of(32, Unit.MEGABYTE)),
                 maxResponseSize,
-                MAX_RESPONSE_CONTENT_LENGTH,
-                1,
-                new Duration(1, TimeUnit.MINUTES),
-                true,
-                new TestingHttpClient(processor, scheduler),
-                scheduler,
-                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
-                pageBufferClientCallbackExecutor,
-                (_, _) -> {});
+                processor);
         exchangeClient.getAllClients().putAll(Map.of(locationOne, pendingClient, locationTwo, clientToBeSkipped));
         exchangeClient.getRunningClients().add(pendingClient);
         exchangeClient.getQueuedClients().add(clientToBeSkipped);
@@ -1108,7 +1137,280 @@ public class TestDirectExchangeClient
         assertThat(exchangeClient.getRunningClients()).hasSize(1);
     }
 
-    private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, HttpPageBufferClient.ClientCallback callback)
+    @Test
+    public void testScheduleWhenBufferIsUnbounded()
+    {
+        DataSize maxResponseSize = DataSize.of(8, Unit.MEGABYTE);
+
+        URI locationOne = URI.create("http://localhost:8080");
+        URI locationTwo = URI.create("http://localhost:8081");
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+
+        HttpPageBufferClient firstClient = createHttpPageBufferClient(processor, maxResponseSize, locationOne, new MockClientCallback());
+        HttpPageBufferClient secondClient = createHttpPageBufferClient(processor, maxResponseSize, locationTwo, new MockClientCallback());
+
+        // a large first response would use up any bounded budget, so the second client is scheduled only if the budget stays unlimited
+        firstClient.requestSucceeded(DataSize.of(1, Unit.PETABYTE).toBytes());
+        // an unlimited capacity times an even multiplier is the product that used to wrap negative
+        int evenMultiplier = 2;
+
+        // the query retry buffer always reports unlimited free capacity
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
+                DataIntegrityVerification.ABORT,
+                new DeduplicatingDirectExchangeBuffer(
+                        scheduler,
+                        DataSize.of(1, Unit.MEGABYTE),
+                        RetryPolicy.QUERY,
+                        new ExchangeManagerRegistry(OpenTelemetry.noop(), Tracing.noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
+                        Optional.empty(),
+                        new QueryId("query"),
+                        Span.getInvalid(),
+                        createRandomExchangeId()),
+                maxResponseSize,
+                evenMultiplier,
+                new Duration(1, TimeUnit.MINUTES),
+                new TestingHttpClient(processor, scheduler),
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                (_, _) -> {});
+        exchangeClient.getAllClients().putAll(Map.of(locationOne, firstClient, locationTwo, secondClient));
+        exchangeClient.getQueuedClients().addAll(ImmutableList.of(firstClient, secondClient));
+
+        int clientCount = exchangeClient.scheduleRequestIfNecessary();
+        assertThat(clientCount).isEqualTo(2);
+        assertThat(exchangeClient.getRunningClients()).hasSize(2);
+    }
+
+    @Test
+    @Timeout(10)
+    public void testMemoryChargeMatchesBufferAfterDelayedUpdate()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(10, Unit.MEGABYTE);
+        TaskId taskId = new TaskId(new StageId("query", 1), 0, 0);
+        StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(scheduler, DataSize.of(1, Unit.MEGABYTE));
+        buffer.addTask(taskId);
+        HoldFirstUpdateMemoryContext memoryContext = new HoldFirstUpdateMemoryContext();
+
+        @SuppressWarnings("resource")
+        DirectExchangeClient exchangeClient = createDirectExchangeClient(
+                DataIntegrityVerification.ABORT,
+                buffer,
+                maxResponseSize,
+                1,
+                new Duration(1, TimeUnit.MINUTES),
+                new TestingHttpClient(new MockExchangeRequestProcessor(maxResponseSize), scheduler),
+                memoryContext,
+                (_, _) -> {});
+
+        // a reader takes the only page, and is delayed before it charges memory for the now empty buffer
+        buffer.addPages(taskId, ImmutableList.of(createSerializedPage(1)));
+        Future<Slice> delayedPoll = scheduler.submit(exchangeClient::pollPage);
+        FutureTask<Slice> secondPoll = new FutureTask<>(exchangeClient::pollPage);
+        try {
+            memoryContext.awaitHeldUpdate();
+
+            // meanwhile two pages arrive, and another reader takes one and charges memory for the page left,
+            // unless it has to wait for the delayed reader to finish its update
+            buffer.addPages(taskId, ImmutableList.of(createSerializedPage(2), createSerializedPage(3)));
+            Thread secondReader = new Thread(secondPoll, "test-second-reader");
+            secondReader.setDaemon(true);
+            secondReader.start();
+            assertEventually(() -> assertThat(secondPoll.isDone() || secondReader.getState() == Thread.State.WAITING)
+                    .describedAs("second reader is done or waiting")
+                    .isTrue());
+        }
+        finally {
+            memoryContext.releaseHeldUpdate();
+        }
+
+        assertThat(delayedPoll.get(10, SECONDS)).isNotNull();
+        assertThat(secondPoll.get(10, SECONDS)).isNotNull();
+        assertThat(memoryContext.getBytes()).isEqualTo(buffer.getRetainedSizeInBytes());
+
+        exchangeClient.close();
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    @Test
+    public void testFetchGateStopsNewGetsAllowsDeleteAndCoalesces()
+            throws Exception
+    {
+        DataSize maxResponseSize = DataSize.of(1, Unit.MEGABYTE);
+        URI locationInFlight = URI.create("http://localhost:8080");
+        URI locationCompleting = URI.create("http://localhost:8081");
+        URI locationGatedOne = URI.create("http://localhost:8082");
+        URI locationGatedTwo = URI.create("http://localhost:8083");
+
+        MockExchangeRequestProcessor processor = new MockExchangeRequestProcessor(maxResponseSize);
+        processor.addPage(locationInFlight, createSerializedPage(10));
+        processor.setComplete(locationInFlight);
+        processor.setComplete(locationCompleting);
+        processor.addPage(locationGatedOne, createSerializedPage(20));
+        processor.setComplete(locationGatedOne);
+        processor.addPage(locationGatedTwo, createSerializedPage(30));
+        processor.setComplete(locationGatedTwo);
+
+        CountDownLatch inFlightStarted = new CountDownLatch(2);
+        CountDownLatch releaseInFlight = new CountDownLatch(1);
+        AtomicInteger inFlightGets = new AtomicInteger();
+        AtomicInteger completingGets = new AtomicInteger();
+        AtomicInteger completingDeletes = new AtomicInteger();
+        AtomicInteger gatedOneGets = new AtomicInteger();
+        AtomicInteger gatedTwoGets = new AtomicInteger();
+
+        AtomicBoolean open = new AtomicBoolean(true);
+        SettableFuture<Void> reopen = SettableFuture.create();
+        AtomicInteger whenOpenCalls = new AtomicInteger();
+        DirectExchangeClient.FetchGate gate = new DirectExchangeClient.FetchGate()
+        {
+            @Override
+            public boolean isOpen()
+            {
+                return open.get();
+            }
+
+            @Override
+            public ListenableFuture<Void> whenOpen()
+            {
+                whenOpenCalls.incrementAndGet();
+                return reopen;
+            }
+        };
+
+        StreamingDirectExchangeBuffer buffer = new StreamingDirectExchangeBuffer(scheduler, DataSize.of(4, Unit.MEGABYTE));
+        SimpleLocalMemoryContext memoryContext = new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test");
+        try (ExecutorService httpExecutor = newCachedThreadPool(daemonThreadsNamed("test-fetch-gate-http-%s"));
+                TestingHttpClient httpClient = new TestingHttpClient(request -> {
+                    String uri = request.getUri().toString();
+                    if (request.getMethod().equals("DELETE") && uri.startsWith(locationCompleting.toString())) {
+                        completingDeletes.incrementAndGet();
+                    }
+                    else if (request.getMethod().equals("GET")) {
+                        if ((uri.startsWith(locationInFlight.toString()) && inFlightGets.incrementAndGet() == 1)
+                                || (uri.startsWith(locationCompleting.toString()) && completingGets.incrementAndGet() == 1)) {
+                            inFlightStarted.countDown();
+                            try {
+                                assertThat(releaseInFlight.await(10, SECONDS)).isTrue();
+                            }
+                            catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
+                            }
+                        }
+                        else if (uri.startsWith(locationGatedOne.toString())) {
+                            gatedOneGets.incrementAndGet();
+                        }
+                        else if (uri.startsWith(locationGatedTwo.toString())) {
+                            gatedTwoGets.incrementAndGet();
+                        }
+                    }
+                    return processor.handle(request);
+                }, httpExecutor);
+                DirectExchangeClient exchangeClient = new DirectExchangeClient(
+                        "localhost",
+                        DataIntegrityVerification.ABORT,
+                        buffer,
+                        maxResponseSize,
+                        MAX_RESPONSE_CONTENT_LENGTH,
+                        2,
+                        new Duration(10, SECONDS),
+                        false,
+                        httpClient,
+                        scheduler,
+                        memoryContext,
+                        pageBufferClientCallbackExecutor,
+                        (_, _) -> {})) {
+            exchangeClient.setFetchGate(gate);
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 0, 0), locationInFlight, "node-instance");
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 1, 0), locationCompleting, "node-instance");
+            assertThat(inFlightStarted.await(10, SECONDS)).isTrue();
+
+            // Close gate while both GETs are in flight; adding more locations must not GET and must coalesce whenOpen().
+            open.set(false);
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 2, 0), locationGatedOne, "node-instance");
+            exchangeClient.addLocation(new TaskId(new StageId("query", 1), 3, 0), locationGatedTwo, "node-instance");
+            exchangeClient.noMoreLocations();
+
+            releaseInFlight.countDown();
+            assertEventually(() -> {
+                assertThat(buffer.getBufferedPageCount()).isEqualTo(1);
+                assertThat(completingDeletes).hasValue(1);
+                assertThat(memoryContext.getBytes()).isEqualTo(buffer.getRetainedSizeInBytes()).isPositive();
+            });
+            pageBufferClientCallbackExecutor.submit(() -> {}).get(10, SECONDS);
+            assertThat(inFlightGets).hasValue(1);
+            assertThat(gatedOneGets).hasValue(0);
+            assertThat(gatedTwoGets).hasValue(0);
+            assertThat(whenOpenCalls).hasValue(1);
+
+            // Reopening resumes all gated clients via the coalesced callback.
+            open.set(true);
+            reopen.set(null);
+            int pagesRead = 0;
+            while (!exchangeClient.isFinished()) {
+                Slice page = getNextPage(exchangeClient);
+                if (page != null) {
+                    pagesRead++;
+                }
+            }
+            assertThat(pagesRead).isEqualTo(3);
+            assertThat(gatedOneGets.get()).isGreaterThanOrEqualTo(1);
+            assertThat(gatedTwoGets.get()).isGreaterThanOrEqualTo(1);
+        }
+        assertThat(memoryContext.getBytes()).isZero();
+    }
+
+    private DirectExchangeClient createDirectExchangeClient(DirectExchangeBuffer buffer, DataSize maxResponseSize, TestingHttpClient.Processor processor)
+    {
+        return createDirectExchangeClient(buffer, maxResponseSize, new TestingHttpClient(processor, scheduler));
+    }
+
+    private DirectExchangeClient createDirectExchangeClient(DirectExchangeBuffer buffer, DataSize maxResponseSize, TestingHttpClient httpClient)
+    {
+        return createDirectExchangeClient(buffer, maxResponseSize, new Duration(1, TimeUnit.MINUTES), httpClient);
+    }
+
+    private DirectExchangeClient createDirectExchangeClient(DirectExchangeBuffer buffer, DataSize maxResponseSize, Duration maxErrorDuration, TestingHttpClient httpClient)
+    {
+        return createDirectExchangeClient(
+                DataIntegrityVerification.ABORT,
+                buffer,
+                maxResponseSize,
+                1,
+                maxErrorDuration,
+                httpClient,
+                new SimpleLocalMemoryContext(newSimpleAggregatedMemoryContext(), "test"),
+                (_, _) -> {});
+    }
+
+    private DirectExchangeClient createDirectExchangeClient(
+            DataIntegrityVerification dataIntegrityVerification,
+            DirectExchangeBuffer buffer,
+            DataSize maxResponseSize,
+            int concurrentRequestMultiplier,
+            Duration maxErrorDuration,
+            TestingHttpClient httpClient,
+            LocalMemoryContext memoryContext,
+            TaskFailureListener taskFailureListener)
+    {
+        return new DirectExchangeClient(
+                "localhost",
+                dataIntegrityVerification,
+                buffer,
+                maxResponseSize,
+                MAX_RESPONSE_CONTENT_LENGTH,
+                concurrentRequestMultiplier,
+                maxErrorDuration,
+                true,
+                httpClient,
+                scheduler,
+                memoryContext,
+                pageBufferClientCallbackExecutor,
+                taskFailureListener);
+    }
+
+    private HttpPageBufferClient createHttpPageBufferClient(TestingHttpClient.Processor processor, DataSize expectedMaxSize, URI location, PageBufferClient.ClientCallback callback)
     {
         return new HttpPageBufferClient(
                 "localhost",
@@ -1177,21 +1479,77 @@ public class TestDirectExchangeClient
     }
 
     private static class MockClientCallback
-            implements HttpPageBufferClient.ClientCallback
+            implements PageBufferClient.ClientCallback
     {
         @Override
-        public boolean addPages(HttpPageBufferClient client, List<Slice> pages)
+        public boolean addPages(PageBufferClient client, List<Slice> pages)
         {
             return false;
         }
 
         @Override
-        public void requestComplete(HttpPageBufferClient client) {}
+        public void requestComplete(PageBufferClient client) {}
 
         @Override
-        public void clientFinished(HttpPageBufferClient client) {}
+        public void clientFinished(PageBufferClient client) {}
 
         @Override
-        public void clientFailed(HttpPageBufferClient client, Throwable cause) {}
+        public void clientFailed(PageBufferClient client, Throwable cause) {}
+    }
+
+    // Blocks the first setBytes call, after the caller has read the size and before the size is stored, until released
+    private static class HoldFirstUpdateMemoryContext
+            implements LocalMemoryContext
+    {
+        private final AtomicBoolean holdFirstUpdate = new AtomicBoolean(true);
+        private final CountDownLatch updateHeld = new CountDownLatch(1);
+        private final CountDownLatch updateReleased = new CountDownLatch(1);
+        private final AtomicLong bytes = new AtomicLong();
+
+        public void awaitHeldUpdate()
+                throws InterruptedException
+        {
+            updateHeld.await();
+        }
+
+        public void releaseHeldUpdate()
+        {
+            updateReleased.countDown();
+        }
+
+        @Override
+        public long getBytes()
+        {
+            return bytes.get();
+        }
+
+        @Override
+        public ListenableFuture<Void> setBytes(long bytes)
+        {
+            if (holdFirstUpdate.compareAndSet(true, false)) {
+                updateHeld.countDown();
+                awaitUninterruptibly(updateReleased);
+            }
+            this.bytes.set(bytes);
+            return immediateVoidFuture();
+        }
+
+        @Override
+        public ListenableFuture<Void> addBytes(long delta)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public boolean trySetBytes(long bytes)
+        {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void close()
+        {
+            throw new UnsupportedOperationException();
+        }
     }
 }

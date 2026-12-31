@@ -174,7 +174,7 @@ public class TrinoNumber
                             .stripTrailingZeros();
                 }
                 if (normalized.scale() < MIN_SCALE || normalized.scale() > MAX_SCALE) {
-                    throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "NUMBER value out of range: " + normalized);
+                    throw new TrinoException(NUMERIC_VALUE_OUT_OF_RANGE, "NUMBER value out of range");
                 }
                 BigInteger unscaledValue = normalized.unscaledValue();
                 boolean negated = unscaledValue.signum() < 0;

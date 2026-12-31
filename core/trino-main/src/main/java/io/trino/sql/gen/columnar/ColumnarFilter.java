@@ -25,9 +25,8 @@ import io.trino.spi.connector.SourcePage;
  * <p>
  * Implementations are expected to operate on a Page containing only the required channels specified by getInputChannels.
  * <p>
- * Currently, the implementations of this interface except IS_NULL and NOT(IS_NULL),
- * don't explicitly handle NULLs or indeterminate values, and just return FALSE for those cases.
- * This will need to change to allow ColumnarFilter implementations to be composed in all cases (e.g. NOT filters).
+ * An implementation selects only the rows where the filter is TRUE. Rows where the filter is NULL are not selected,
+ * so the complement of the selected rows is not the result of the negated filter. A NOT filter has its own implementation.
  * ColumnarFilter implementations are never composed, {@link FilterEvaluator} implementations may be composed.
  */
 public interface ColumnarFilter

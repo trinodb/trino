@@ -16,23 +16,28 @@ package io.trino.operator;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.slice.Slice;
 import io.trino.execution.TaskId;
+import io.trino.spi.UncheckedCloseable;
 
-import java.io.Closeable;
 import java.util.List;
 
 public interface DirectExchangeBuffer
-        extends Closeable
+        extends UncheckedCloseable
 {
     /**
      * This method may be called by multiple independent client concurrently.
      * Implementations must ensure the cancellation of a future by one of the clients
      * doesn't cancel futures obtained by other clients.
+     * An added page may complete only one of the pending futures, so a client must keep its future
+     * until it is done, instead of asking for another one.
      */
     ListenableFuture<Void> isBlocked();
 
     Slice pollPage();
 
-    void addTask(TaskId taskId);
+    /**
+     * @return true if adding the task dropped buffered pages, changing the retained size
+     */
+    boolean addTask(TaskId taskId);
 
     void addPages(TaskId taskId, List<Slice> pages);
 
@@ -46,6 +51,11 @@ public interface DirectExchangeBuffer
 
     boolean isFailed();
 
+    /**
+     * Throw the stored poll failure without consuming a page or registering a waiter.
+     */
+    void throwIfFailed();
+
     long getRemainingCapacityInBytes();
 
     long getRetainedSizeInBytes();
@@ -57,7 +67,4 @@ public interface DirectExchangeBuffer
     long getSpilledBytes();
 
     int getSpilledPageCount();
-
-    @Override
-    void close();
 }

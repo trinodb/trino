@@ -1,0 +1,168 @@
+/*
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+package io.trino.sql.gen.columnar;
+
+import com.google.common.collect.ImmutableList;
+import io.trino.sql.ir.Call;
+import io.trino.sql.ir.Coalesce;
+import io.trino.sql.ir.Constant;
+import io.trino.sql.ir.Expression;
+import io.trino.sql.ir.In;
+import io.trino.sql.ir.IrExpressions;
+import io.trino.sql.ir.IsNull;
+import io.trino.sql.ir.Logical;
+import io.trino.sql.ir.Reference;
+import io.trino.sql.planner.DeterminismEvaluator;
+import io.trino.sql.planner.Symbol;
+import io.trino.sql.planner.SymbolsExtractor;
+import io.trino.type.CharVarcharCoercion;
+
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.function.Supplier;
+
+import static com.google.common.base.Preconditions.checkArgument;
+import static com.google.common.collect.ImmutableList.toImmutableList;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.sql.gen.columnar.AndFilterEvaluator.createAndExpressionEvaluator;
+import static io.trino.sql.gen.columnar.FilterEvaluator.isBooleanReferenceOrFalse;
+import static io.trino.sql.gen.columnar.FilterEvaluator.isNotExpression;
+import static io.trino.sql.gen.columnar.OrFilterEvaluator.createOrExpressionEvaluator;
+import static io.trino.sql.gen.columnar.PageBoundsFilterEvaluator.boundsAware;
+import static io.trino.sql.ir.IrUtils.preOrder;
+
+/**
+ * Creates the evaluators for the expressions that can be evaluated columnarly.
+ */
+final class ColumnarFilterEvaluators
+{
+    private ColumnarFilterEvaluators() {}
+
+    // With a fallback compiler, AND and OR terms that cannot be evaluated columnarly are evaluated by the fallback,
+    // and the result is empty when the whole expression would be evaluated by it.
+    static Optional<Supplier<FilterEvaluator>> createColumnarFilterEvaluator(
+            CharVarcharCoercion charVarcharCoercion,
+            Expression expression,
+            Map<Symbol, Integer> layout,
+            ColumnarFilterCompiler compiler,
+            Optional<FallbackFilterCompiler> fallbackCompiler,
+            boolean filterReorderingEnabled,
+            boolean dynamicFilter)
+    {
+        return switch (expression) {
+            case Constant constant when constant.value() instanceof Boolean booleanValue -> booleanValue ? Optional.of(SelectAllEvaluator::new) : Optional.of(SelectNoneEvaluator::new);
+            case Constant constant when constant.type().equals(BOOLEAN) && constant.value() == null -> Optional.of(SelectNoneEvaluator::new);
+            case Reference reference when reference.type().equals(BOOLEAN) -> createReferenceExpressionEvaluator(charVarcharCoercion, compiler, reference, layout, dynamicFilter);
+            case Call call -> {
+                if (isNotExpression(call)) {
+                    yield createNotExpressionEvaluator(charVarcharCoercion, compiler, fallbackCompiler, call, layout, filterReorderingEnabled, dynamicFilter);
+                }
+                yield wrapBoundsAware(call, layout, createCallExpressionEvaluator(charVarcharCoercion, compiler, call, layout, dynamicFilter), dynamicFilter);
+            }
+            // A filter does not select null, so replacing null with false changes nothing
+            case Coalesce coalesce when isBooleanReferenceOrFalse(coalesce) -> createColumnarFilterEvaluator(charVarcharCoercion, coalesce.operands().getFirst(), layout, compiler, fallbackCompiler, filterReorderingEnabled, dynamicFilter);
+            case IsNull isNull -> createIsNullExpressionEvaluator(charVarcharCoercion, compiler, isNull, layout, dynamicFilter);
+            case Logical logical when SameColumnRange.isFusedRange(logical) -> wrapBoundsAware(logical, layout, createReferenceExpressionEvaluator(charVarcharCoercion, compiler, logical, layout, dynamicFilter), dynamicFilter);
+            // Columnar evaluation reads the column once per term, while row-wise evaluation tests all terms in a single loop.
+            // A dynamic filter has no row-wise evaluation and would not be applied at all.
+            // TODO the same holds for an OR without NOT, such as x < 1 OR x > 5
+            case Logical logical when !dynamicFilter && readsSingleColumn(logical) && containsNegatedPredicate(logical) -> Optional.empty();
+            case Logical logical when logical.operator() == Logical.Operator.AND -> createAndExpressionEvaluator(charVarcharCoercion, compiler, fallbackCompiler, logical, layout, filterReorderingEnabled, dynamicFilter);
+            case Logical logical when logical.operator() == Logical.Operator.OR -> createOrExpressionEvaluator(charVarcharCoercion, compiler, fallbackCompiler, logical, layout, filterReorderingEnabled, dynamicFilter);
+            case In in -> createInExpressionEvaluator(charVarcharCoercion, compiler, in, layout, dynamicFilter);
+            default -> Optional.empty();
+        };
+    }
+
+    private static boolean readsSingleColumn(Expression expression)
+    {
+        return SymbolsExtractor.extractUnique(expression).size() == 1;
+    }
+
+    // IS NOT NULL and NOT over a boolean column do not count
+    private static boolean containsNegatedPredicate(Expression expression)
+    {
+        return preOrder(expression).anyMatch(node -> node instanceof Call call
+                && isNotExpression(call)
+                && !(call.arguments().getFirst() instanceof IsNull || call.arguments().getFirst() instanceof Reference));
+    }
+
+    private static Optional<Supplier<FilterEvaluator>> createInExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, In in, Map<Symbol, Integer> layout, boolean dynamicFilter)
+    {
+        Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateFilter(charVarcharCoercion, in, layout, dynamicFilter);
+        return compiledFilter.map(filterSupplier -> () -> createDictionaryAwareEvaluator(filterSupplier.get()));
+    }
+
+    private static Optional<Supplier<FilterEvaluator>> createReferenceExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Expression expression, Map<Symbol, Integer> layout, boolean dynamicFilter)
+    {
+        Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateFilter(charVarcharCoercion, expression, layout, dynamicFilter);
+        return compiledFilter.map(filterSupplier -> () -> createDictionaryAwareEvaluator(filterSupplier.get()));
+    }
+
+    private static Optional<Supplier<FilterEvaluator>> createCallExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Call call, Map<Symbol, Integer> layout, boolean dynamicFilter)
+    {
+        Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateFilter(charVarcharCoercion, call, layout, dynamicFilter);
+        boolean isDeterministic = DeterminismEvaluator.isDeterministic(call);
+        return compiledFilter.map(filterSupplier -> () -> {
+            ColumnarFilter filter = filterSupplier.get();
+            return filter.getInputChannels().size() == 1 && isDeterministic ? createDictionaryAwareEvaluator(filter) : new ColumnarFilterEvaluator(filter);
+        });
+    }
+
+    // Selects the rows where the argument is FALSE. Rows where it is NULL are not selected.
+    private static Optional<Supplier<FilterEvaluator>> createNotExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, Optional<FallbackFilterCompiler> fallbackCompiler, Call notCall, Map<Symbol, Integer> layout, boolean filterReorderingEnabled, boolean dynamicFilter)
+    {
+        checkArgument(isNotExpression(notCall), "call %s should be not", notCall);
+        return switch (notCall.arguments().getFirst()) {
+            case Constant constant -> Boolean.FALSE.equals(constant.value()) ? Optional.of(SelectAllEvaluator::new) : Optional.of(SelectNoneEvaluator::new);
+            case Call innerNot when isNotExpression(innerNot) -> createColumnarFilterEvaluator(charVarcharCoercion, innerNot.arguments().getFirst(), layout, compiler, fallbackCompiler, filterReorderingEnabled, dynamicFilter);
+            case Logical logical -> {
+                // De Morgan's laws hold in three-valued logic
+                List<Expression> negatedTerms = logical.terms().stream()
+                        .map(term -> new Call(notCall.function(), ImmutableList.of(term)))
+                        .collect(toImmutableList());
+                yield createColumnarFilterEvaluator(charVarcharCoercion, new Logical(logical.operator().flip(), negatedTerms), layout, compiler, fallbackCompiler, filterReorderingEnabled, dynamicFilter);
+            }
+            // NOT IN over constants is never true when the list contains a NULL
+            case In in when in.value() instanceof Reference
+                    && in.valueList().stream().allMatch(Constant.class::isInstance)
+                    && in.valueList().stream().anyMatch(IrExpressions::isConstantNull) -> Optional.of(SelectNoneEvaluator::new);
+            case Call _, Coalesce _, IsNull _, In _, Reference _ -> createCallExpressionEvaluator(charVarcharCoercion, compiler, notCall, layout, dynamicFilter);
+            default -> Optional.empty();
+        };
+    }
+
+    private static Optional<Supplier<FilterEvaluator>> createIsNullExpressionEvaluator(CharVarcharCoercion charVarcharCoercion, ColumnarFilterCompiler compiler, IsNull isNull, Map<Symbol, Integer> layout, boolean dynamicFilter)
+    {
+        Optional<Supplier<ColumnarFilter>> compiledFilter = compiler.generateFilter(charVarcharCoercion, isNull, layout, dynamicFilter);
+        return compiledFilter.map(filterSupplier -> () -> createDictionaryAwareEvaluator(filterSupplier.get()));
+    }
+
+    // DynamicPageFilter wraps each column evaluator with its full domain directly
+    private static Optional<Supplier<FilterEvaluator>> wrapBoundsAware(
+            Expression expression,
+            Map<Symbol, Integer> layout,
+            Optional<Supplier<FilterEvaluator>> evaluator,
+            boolean dynamicFilter)
+    {
+        return dynamicFilter ? evaluator : evaluator.map(delegate -> boundsAware(expression, layout, delegate));
+    }
+
+    static FilterEvaluator createDictionaryAwareEvaluator(ColumnarFilter filter)
+    {
+        checkArgument(filter.getInputChannels().size() == 1, "filter should have 1 input channel");
+        return new ColumnarFilterEvaluator(new DictionaryAwareColumnarFilter(filter));
+    }
+}

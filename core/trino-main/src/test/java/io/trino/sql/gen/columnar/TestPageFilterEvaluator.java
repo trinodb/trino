@@ -201,6 +201,7 @@ public class TestPageFilterEvaluator
                 Optional.of(predicate),
                 LAYOUT,
                 FUNCTIONS.getColumnarFilterCompiler(),
+                (expression, layout) -> FUNCTIONS.getPageFunctionCompiler().compileFilter(expression, layout, getCharVarcharCoercion(TEST_SESSION), Optional.empty()),
                 true))
                 .isEmpty();
         PageProcessor processor = FUNCTIONS.getExpressionCompiler().compilePageProcessor(
@@ -208,6 +209,7 @@ public class TestPageFilterEvaluator
                         columnarEnabled,
                         true,
                         true,
+                        false,
                         Optional.of(predicate),
                         Optional.of(dynamicPageFilter),
                         ImmutableList.of(VALUE.toSymbolReference()),

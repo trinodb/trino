@@ -31,13 +31,10 @@ import io.trino.spi.security.ConnectorIdentity;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
-import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 import java.io.IOException;
 import java.io.OutputStream;
-import java.nio.ByteBuffer;
-import java.nio.charset.Charset;
 import java.util.List;
 import java.util.Optional;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -165,7 +162,8 @@ final class TestAzureFileSystemLazyIdentityResolution
                 WRITE_BLOCK_SIZE,
                 1,
                 WRITE_BLOCK_SIZE,
-                false);
+                false,
+                new AzureUserDelegationKeys());
     }
 
     private static byte[] randomData()
@@ -242,63 +240,6 @@ final class TestAzureFileSystemLazyIdentityResolution
                     .filter(parameter -> parameter.startsWith("sig="))
                     .map(parameter -> parameter.substring("sig=".length()))
                     .collect(onlyElement());
-        }
-    }
-
-    private static final class EmptyHttpResponse
-            extends HttpResponse
-    {
-        private final int statusCode;
-        private final HttpHeaders headers;
-
-        private EmptyHttpResponse(HttpRequest request, int statusCode, HttpHeaders headers)
-        {
-            super(request);
-            this.statusCode = statusCode;
-            this.headers = headers;
-        }
-
-        @Override
-        public int getStatusCode()
-        {
-            return statusCode;
-        }
-
-        @Override
-        @SuppressWarnings("deprecation")
-        public String getHeaderValue(String name)
-        {
-            return headers.getValue(name);
-        }
-
-        @Override
-        public HttpHeaders getHeaders()
-        {
-            return headers;
-        }
-
-        @Override
-        public Flux<ByteBuffer> getBody()
-        {
-            return Flux.empty();
-        }
-
-        @Override
-        public Mono<byte[]> getBodyAsByteArray()
-        {
-            return Mono.just(new byte[0]);
-        }
-
-        @Override
-        public Mono<String> getBodyAsString()
-        {
-            return Mono.just("");
-        }
-
-        @Override
-        public Mono<String> getBodyAsString(Charset charset)
-        {
-            return Mono.just("");
         }
     }
 }

@@ -48,6 +48,7 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.util.List;
 import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicLong;
@@ -253,6 +254,7 @@ final class TestHudiPageSourceProvider
                         ImmutableList.of(VARCHAR),
                         DataSize.ofBytes(0),
                         0,
+                        OptionalLong.empty(),
                         newSimpleAggregatedMemoryContext());
             }
             else {

@@ -16,6 +16,8 @@ package io.trino.filesystem.s3;
 import com.google.common.util.concurrent.ListenableFuture;
 import io.airlift.units.DataSize;
 import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
+import io.trino.filesystem.TrinoFileSystemException;
 import io.trino.filesystem.s3.S3Context.S3SseContext;
 import io.trino.filesystem.s3.S3FileSystemConfig.ObjectCannedAcl;
 import io.trino.filesystem.s3.S3FileSystemConfig.S3ChecksumAlgorithm;
@@ -23,6 +25,7 @@ import io.trino.filesystem.s3.S3FileSystemConfig.S3SseType;
 import io.trino.filesystem.s3.S3FileSystemConfig.StorageClassType;
 import io.trino.memory.context.AggregatedMemoryContext;
 import io.trino.memory.context.LocalMemoryContext;
+import org.assertj.core.api.ThrowableAssert.ThrowingCallable;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
@@ -579,6 +582,190 @@ final class TestS3OutputStream
         assertThat(client.abortCount.get()).isEqualTo(1);
     }
 
+    @Test
+    void testRetryableErrorCodesThrowRecoverableIOException()
+            throws Exception
+    {
+        assertRecoverablePutFailure(s3Exception(400, "RequestTimeout"));
+        assertRecoverablePutFailure(s3Exception(400, "RequestTimeoutException"));
+        assertRecoverablePutFailure(s3Exception(400, "PriorRequestNotComplete"));
+        assertRecoverablePutFailure(s3Exception(200, "InternalError"));
+        assertRecoverablePutFailure(s3Exception(404, "NoSuchUpload"));
+        assertRecoverablePutFailure(SdkClientException.create("connection reset"));
+    }
+
+    @Test
+    void testPutObjectErrorClassification()
+            throws Exception
+    {
+        assertFatalPutFailure(s3Exception(400, "InvalidArgument"));
+        assertFatalPutFailure(s3Exception(403, "AccessDenied"));
+        assertRecoverablePutFailure(s3Exception(503, "SlowDown"));
+    }
+
+    @Test
+    void testMultipartUploadErrorClassification()
+            throws Exception
+    {
+        AggregatedMemoryContext memory = newSimpleAggregatedMemoryContext();
+
+        FakeS3Client fatalCreate = new FakeS3Client(false);
+        fatalCreate.onCreateMultipartUpload = _ -> {
+            throw s3Exception(403, "AccessDenied");
+        };
+        S3OutputStream fatalCreateStream = newStream(memory, fatalCreate, 2);
+        fatalCreateStream.write(sequentialBytes(PART_SIZE + 128));
+        assertFatal(fatalCreateStream::close, memory);
+
+        FakeS3Client transientCreate = new FakeS3Client(false);
+        transientCreate.onCreateMultipartUpload = _ -> {
+            throw s3Exception(503, "SlowDown");
+        };
+        S3OutputStream transientCreateStream = newStream(memory, transientCreate, 2);
+        transientCreateStream.write(sequentialBytes(PART_SIZE + 128));
+        assertRecoverable(transientCreateStream::close, memory);
+
+        FakeS3Client fatalComplete = new FakeS3Client(false);
+        fatalComplete.onCompleteMultipartUpload = _ -> {
+            throw s3Exception(403, "AccessDenied");
+        };
+        S3OutputStream fatalCompleteStream = newStream(memory, fatalComplete, 2);
+        fatalCompleteStream.write(sequentialBytes(PART_SIZE + 128));
+        assertFatal(fatalCompleteStream::close, memory);
+
+        FakeS3Client transientComplete = new FakeS3Client(false);
+        transientComplete.onCompleteMultipartUpload = _ -> {
+            throw s3Exception(200, "InternalError");
+        };
+        S3OutputStream transientCompleteStream = newStream(memory, transientComplete, 2);
+        transientCompleteStream.write(sequentialBytes(PART_SIZE + 128));
+        assertRecoverable(transientCompleteStream::close, memory);
+
+        FakeS3Client noSuchUploadComplete = new FakeS3Client(false);
+        noSuchUploadComplete.onCompleteMultipartUpload = _ -> {
+            throw s3Exception(404, "NoSuchUpload");
+        };
+        S3OutputStream noSuchUploadCompleteStream = newStream(memory, noSuchUploadComplete, 2);
+        noSuchUploadCompleteStream.write(sequentialBytes(PART_SIZE + 128));
+        assertRecoverable(noSuchUploadCompleteStream::close, memory);
+    }
+
+    @Test
+    void testAbortMultipartUploadErrorClassification()
+            throws Exception
+    {
+        AggregatedMemoryContext memory = newSimpleAggregatedMemoryContext();
+
+        CountDownLatch fatalPartStarted = new CountDownLatch(1);
+        FakeS3Client fatalAbort = new FakeS3Client(false);
+        fatalAbort.onUploadPart = request -> {
+            fatalPartStarted.countDown();
+            return UploadPartResponse.builder().eTag("etag-" + request.partNumber()).build();
+        };
+        fatalAbort.onAbortMultipartUpload = _ -> {
+            throw s3Exception(403, "AccessDenied");
+        };
+        S3OutputStream fatalAbortStream = newStream(memory, fatalAbort, 2);
+        fatalAbortStream.write(sequentialBytes(PART_SIZE));
+        fatalAbortStream.flush();
+        assertThat(fatalPartStarted.await(5, SECONDS)).isTrue();
+        assertFatal(fatalAbortStream::abort, memory);
+
+        CountDownLatch transientPartStarted = new CountDownLatch(1);
+        FakeS3Client transientAbort = new FakeS3Client(false);
+        transientAbort.onUploadPart = request -> {
+            transientPartStarted.countDown();
+            return UploadPartResponse.builder().eTag("etag-" + request.partNumber()).build();
+        };
+        transientAbort.onAbortMultipartUpload = _ -> {
+            throw s3Exception(503, "SlowDown");
+        };
+        S3OutputStream transientAbortStream = newStream(memory, transientAbort, 2);
+        transientAbortStream.write(sequentialBytes(PART_SIZE));
+        transientAbortStream.flush();
+        assertThat(transientPartStarted.await(5, SECONDS)).isTrue();
+        assertRecoverable(transientAbortStream::abort, memory);
+    }
+
+    @Test
+    void testPartFailurePrefersUnrecoverableCause()
+            throws Exception
+    {
+        CountDownLatch bothPartsStarted = new CountDownLatch(2);
+        FakeS3Client client = new FakeS3Client(false);
+        client.onUploadPart = request -> {
+            bothPartsStarted.countDown();
+            try {
+                assertThat(bothPartsStarted.await(5, SECONDS)).isTrue();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            if (request.partNumber() == 1) {
+                throw SdkClientException.create("connection reset");
+            }
+            throw s3Exception(403, "AccessDenied");
+        };
+
+        AggregatedMemoryContext memory = newSimpleAggregatedMemoryContext();
+        S3OutputStream outputStream = newStream(memory, client, 2);
+        outputStream.write(sequentialBytes(PART_SIZE * 2));
+        outputStream.flush();
+        assertFatal(outputStream::close, memory);
+    }
+
+    private void assertFatalPutFailure(RuntimeException failure)
+            throws Exception
+    {
+        FakeS3Client client = new FakeS3Client(false);
+        client.onPutObject = _ -> {
+            throw failure;
+        };
+        AggregatedMemoryContext memory = newSimpleAggregatedMemoryContext();
+        S3OutputStream outputStream = newStream(memory, client, 2);
+        outputStream.write(sequentialBytes(128));
+        assertFatal(outputStream::close, memory);
+    }
+
+    private void assertRecoverablePutFailure(RuntimeException failure)
+            throws Exception
+    {
+        FakeS3Client client = new FakeS3Client(false);
+        client.onPutObject = _ -> {
+            throw failure;
+        };
+        AggregatedMemoryContext memory = newSimpleAggregatedMemoryContext();
+        S3OutputStream outputStream = newStream(memory, client, 2);
+        outputStream.write(sequentialBytes(128));
+        assertRecoverable(outputStream::close, memory);
+    }
+
+    private static void assertFatal(ThrowingCallable action, AggregatedMemoryContext memory)
+    {
+        assertThatThrownBy(action)
+                .isInstanceOf(TrinoFileSystemException.class)
+                .satisfies(e -> assertThat(TrinoFileSystem.isUnrecoverableException(e)).isTrue());
+        assertThat(memory.getBytes()).isZero();
+    }
+
+    private static void assertRecoverable(ThrowingCallable action, AggregatedMemoryContext memory)
+    {
+        assertThatThrownBy(action)
+                .isInstanceOf(IOException.class)
+                .isNotInstanceOf(TrinoFileSystemException.class)
+                .satisfies(e -> assertThat(TrinoFileSystem.isUnrecoverableException(e)).isFalse());
+        assertThat(memory.getBytes()).isZero();
+    }
+
+    private static S3Exception s3Exception(int statusCode, String errorCode)
+    {
+        return (S3Exception) S3Exception.builder()
+                .statusCode(statusCode)
+                .awsErrorDetails(AwsErrorDetails.builder().errorCode(errorCode).build())
+                .build();
+    }
+
     private static void awaitBlocked(Future<?> future, AtomicReference<Thread> threadReference)
     {
         long deadline = System.nanoTime() + SECONDS.toNanos(5);
@@ -722,10 +909,14 @@ final class TestS3OutputStream
         final AtomicInteger abortCount = new AtomicInteger();
         final AtomicInteger currentUploads = new AtomicInteger();
         final AtomicInteger maxObservedConcurrentUploads = new AtomicInteger();
+        volatile Function<PutObjectRequest, PutObjectResponse> onPutObject =
+                _ -> PutObjectResponse.builder().eTag("put-etag").build();
         volatile Function<CreateMultipartUploadRequest, CreateMultipartUploadResponse> onCreateMultipartUpload =
                 _ -> CreateMultipartUploadResponse.builder().uploadId("upload-1").build();
         volatile Function<UploadPartRequest, UploadPartResponse> onUploadPart =
                 request -> UploadPartResponse.builder().eTag("etag-" + request.partNumber()).build();
+        volatile Function<CompleteMultipartUploadRequest, CompleteMultipartUploadResponse> onCompleteMultipartUpload =
+                _ -> CompleteMultipartUploadResponse.builder().eTag("final-etag").build();
         volatile Function<AbortMultipartUploadRequest, AbortMultipartUploadResponse> onAbortMultipartUpload =
                 _ -> AbortMultipartUploadResponse.builder().build();
 
@@ -753,7 +944,7 @@ final class TestS3OutputStream
             else {
                 drainBody(requestBody);
             }
-            return PutObjectResponse.builder().eTag("put-etag").build();
+            return onPutObject.apply(request);
         }
 
         @Override
@@ -786,7 +977,7 @@ final class TestS3OutputStream
         public CompleteMultipartUploadResponse completeMultipartUpload(CompleteMultipartUploadRequest request)
         {
             completeRequest.set(request);
-            return CompleteMultipartUploadResponse.builder().eTag("final-etag").build();
+            return onCompleteMultipartUpload.apply(request);
         }
 
         @Override

@@ -70,6 +70,7 @@ import org.apache.iceberg.PartitionField;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Scan;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.SchemaParser;
 import org.apache.iceberg.StructLike;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.encryption.EncryptedInputFile;
@@ -253,7 +254,7 @@ public class IcebergSplitSource
         this.currentSpecId = icebergTable.spec().specId();
         this.minimumAssignedSplitWeight = minimumAssignedSplitWeight;
         this.projectedBaseColumns = tableHandle.getProjectedColumns().stream()
-                .map(column -> column.getBaseColumnIdentity().getId())
+                .map(IcebergColumnHandle::getBaseColumnId)
                 .collect(toImmutableSet());
         this.dataColumnPredicate = tableHandle.getEnforcedPredicate().filter((column, _) -> !column.isMetadataColumn());
         this.partitionFieldPredicate = PartitionFieldPredicate.fromPredicate(tableHandle.getEnforcedPredicate());
@@ -263,6 +264,11 @@ public class IcebergSplitSource
                 "Cannot enforce LIMIT %s with unenforced predicate %s present",
                 tableHandle.getLimit(),
                 tableHandle.getUnenforcedPredicate());
+        checkArgument(
+                tableHandle.getVariantPredicates().isEmpty() || tableHandle.getLimit().isEmpty(),
+                "Cannot enforce LIMIT %s with variant predicates %s present",
+                tableHandle.getLimit(),
+                tableHandle.getVariantPredicates());
         this.limit = tableHandle.getLimit();
         this.predicatedColumnIds = Stream.concat(
                         tableHandle.getUnenforcedPredicate().getDomains().orElse(ImmutableMap.of()).keySet().stream(),
@@ -326,16 +332,18 @@ public class IcebergSplitSource
                 return ImmutableList.of();
             }
 
-            Expression filterExpression = toIcebergExpression(effectivePredicate);
+            // The schema of the scan has the projected columns only
+            Schema tableSchema = SchemaParser.fromJson(tableHandle.getTableSchemaJson());
+            Expression filterExpression = toIcebergExpression(effectivePredicate, tableSchema);
             TupleDomain<IcebergColumnHandle> partitionDynamicFilterSpans = partitionDynamicFilterPredicate.simplify(ICEBERG_IN_PREDICATE_LIMIT);
             if (!partitionDynamicFilterSpans.equals(partitionDynamicFilterPredicate)) {
                 // Spans of large partition value sets let Iceberg prune by manifest summaries and file statistics
-                filterExpression = and(filterExpression, toIcebergExpression(partitionDynamicFilterSpans));
+                filterExpression = and(filterExpression, toIcebergExpression(partitionDynamicFilterSpans, tableSchema));
             }
             TupleDomain<IcebergColumnHandle> bucketColumnValues = getBucketColumnValues(effectivePredicate, specsById.values());
             if (!bucketColumnValues.isAll()) {
                 // Iceberg prunes buckets by values of bucket source columns but not by their ranges
-                filterExpression = and(filterExpression, toIcebergExpression(bucketColumnValues));
+                filterExpression = and(filterExpression, toIcebergExpression(bucketColumnValues, tableSchema));
             }
             Scan scan = (Scan) tableScan.filter(filterExpression);
             // Use stats to populate fileStatisticsDomain if there are predicated columns. Otherwise, skip them.
@@ -859,6 +867,11 @@ public class IcebergSplitSource
             else {
                 Long nullValueCount = nullValueCounts.get(fieldId);
                 mayContainNulls = nullValueCount == null || nullValueCount > 0;
+            }
+            // The bounds of a variant are for its shredded fields
+            if (!column.getType().isOrderable()) {
+                domainBuilder.put(column, Domain.create(ValueSet.all(column.getType()), mayContainNulls));
+                continue;
             }
             Long nanValueCount = nanValueCounts == null ? null : nanValueCounts.get(fieldId);
             boolean mayContainNaN = nanValueCount == null || nanValueCount > 0;

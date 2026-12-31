@@ -23,16 +23,22 @@ import com.google.common.collect.Iterables;
 import com.google.common.collect.Multiset;
 import io.airlift.slice.Slices;
 import io.airlift.units.DataSize;
+import io.airlift.units.Duration;
 import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.sdk.trace.data.SpanData;
+import io.trino.disk.LocalDiskSpaceManager;
 import io.trino.filesystem.Location;
+import io.trino.filesystem.TrinoFileSystem;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.TrinoInputFile;
 import io.trino.filesystem.cache.CacheFileSystem;
+import io.trino.filesystem.cache.CacheKeyProvider;
 import io.trino.filesystem.memory.MemoryFileSystemFactory;
 import io.trino.filesystem.tracing.TracingBlobCache;
 import io.trino.filesystem.tracing.TracingFileSystemFactory;
 import io.trino.spi.cache.BlobCache;
+import io.trino.spi.cache.CacheKey;
+import io.trino.spi.catalog.CatalogName;
 import io.trino.spi.security.ConnectorIdentity;
 import io.trino.testing.TestingTelemetry;
 import org.junit.jupiter.api.AfterAll;
@@ -41,7 +47,10 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.TestInstance.Lifecycle;
+import org.weakref.jmx.MBeanExporter;
+import org.weakref.jmx.testing.TestingMBeanServer;
 
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
@@ -49,6 +58,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
 
 import static com.google.common.io.MoreFiles.deleteRecursively;
 import static com.google.common.io.RecursiveDeleteOption.ALLOW_INSECURE;
@@ -66,16 +77,35 @@ import static io.trino.filesystem.tracing.FileSystemAttributes.FILE_READ_SIZE;
 import static io.trino.testing.MultisetAssertions.assertMultisetsEqual;
 import static java.util.Objects.requireNonNull;
 import static java.util.Objects.requireNonNullElse;
+import static java.util.concurrent.TimeUnit.SECONDS;
 import static java.util.stream.Collectors.toCollection;
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @TestInstance(Lifecycle.PER_CLASS)
 public class TestAlluxioCacheFileSystemAccessOperations
 {
     private static final int CACHE_SIZE = 1024;
     private static final int PAGE_SIZE = 128;
+    // Keys each file by its location alone and lets its length be remembered, as Iceberg and
+    // Delta Lake do for files they never overwrite
+    private static final CacheKeyProvider LOCATION_KEYS = new CacheKeyProvider()
+    {
+        @Override
+        public Optional<CacheKey> getCacheKey(TrinoInputFile inputFile)
+        {
+            return Optional.of(CacheKeyProvider.locationKey(inputFile.location()));
+        }
+
+        @Override
+        public boolean canRememberLength(TrinoInputFile inputFile)
+        {
+            return true;
+        }
+    };
+
     private final TestingTelemetry testingTelemetry = TestingTelemetry.create("alluxio-cache");
-    private final TestingCacheKeyProvider cacheKeyProvider = new TestingCacheKeyProvider();
+    private final TestingCacheKeyProvider cacheKeyProvider = new TestingCacheKeyProvider(true);
     private TracingFileSystemFactory tracingFileSystemFactory;
     private AlluxioCache alluxioCache;
     private CacheFileSystem fileSystem;
@@ -87,18 +117,12 @@ public class TestAlluxioCacheFileSystemAccessOperations
             throws IOException
     {
         tempDirectory = Files.createTempDirectory("test");
-        Path cacheDirectory = Files.createDirectory(tempDirectory.resolve("cache"));
-
-        AlluxioCacheConfig configuration = new AlluxioCacheConfig()
-                .setCacheDirectories(ImmutableList.of(cacheDirectory.toAbsolutePath().toString()))
-                .disableTTL()
-                .setCachePageSize(DataSize.ofBytes(PAGE_SIZE))
-                .setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(CACHE_SIZE)));
+        AlluxioCacheConfig configuration = cacheConfiguration("cache")
+                .disableTTL();
 
         tracingFileSystemFactory = new TracingFileSystemFactory(testingTelemetry.getTracer(), new MemoryFileSystemFactory());
-        alluxioCache = new AlluxioCache(testingTelemetry.getTracer(), configuration);
-        BlobCache testBlobCache = new TracingBlobCache(testingTelemetry.getTracer(), testingBlobCache(alluxioCache, new AlluxioCacheStats()));
-        fileSystem = new CacheFileSystem(tracingFileSystemFactory.create(ConnectorIdentity.ofUser("hello")), testBlobCache, cacheKeyProvider);
+        alluxioCache = new AlluxioCache(testingTelemetry.getTracer(), configuration, new LocalDiskSpaceManager());
+        fileSystem = cacheFileSystem(alluxioCache, cacheKeyProvider);
         pageStore = PageStore.create(Iterables.getOnlyElement(PageStoreOptions.create(AlluxioConfigurationFactory.create(configuration))));
     }
 
@@ -189,7 +213,6 @@ public class TestAlluxioCacheFileSystemAccessOperations
 
         assertCacheOperations(location, Arrays.copyOf(content, PAGE_SIZE + 10),
                 ImmutableMultiset.<CacheOperationSpan>builder()
-                        .add(new CacheOperationSpan("InputFile.length", location.toString()))
                         .add(new CacheOperationSpan("InputFile.newInput", location.toString()))
                         .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), 0, PAGE_SIZE + 10))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE))
@@ -201,7 +224,6 @@ public class TestAlluxioCacheFileSystemAccessOperations
 
         assertCacheOperations(location, Arrays.copyOf(content, PAGE_SIZE + 10),
                 ImmutableMultiset.<CacheOperationSpan>builder()
-                        .add(new CacheOperationSpan("InputFile.length", location.toString()))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), PAGE_SIZE, 10))
                         .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), PAGE_SIZE + 10))
@@ -209,7 +231,6 @@ public class TestAlluxioCacheFileSystemAccessOperations
 
         assertCacheOperations(location, content,
                 ImmutableMultiset.<CacheOperationSpan>builder()
-                        .add(new CacheOperationSpan("InputFile.length", location.toString()))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, PAGE_SIZE))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), PAGE_SIZE, PAGE_SIZE))
                         .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), 0, PAGE_SIZE * 2))
@@ -263,17 +284,19 @@ public class TestAlluxioCacheFileSystemAccessOperations
         Location cLocation = createFile("c", PAGE_SIZE * 4);
         Location dLocation = createFile("d", PAGE_SIZE * 3);
 
-        assertUnCachedRead(aLocation, PAGE_SIZE * 6);
+        // Only the first lookup of each file asks the source for its length: a read after
+        // eviction refetches the pages, but the length is remembered
+        assertFirstRead(aLocation, PAGE_SIZE * 6);
         assertCachedRead(aLocation, PAGE_SIZE * 6);
-        assertUnCachedRead(bLocation, PAGE_SIZE * 5);
+        assertFirstRead(bLocation, PAGE_SIZE * 5);
         assertUnCachedRead(aLocation, PAGE_SIZE * 6);
         assertCachedRead(aLocation, PAGE_SIZE * 6);
         assertCachedRead(aLocation, PAGE_SIZE * 6);
         assertUnCachedRead(bLocation, PAGE_SIZE * 5);
         assertCachedRead(bLocation, PAGE_SIZE * 5);
 
-        assertUnCachedRead(cLocation, PAGE_SIZE * 4);
-        assertUnCachedRead(dLocation, PAGE_SIZE * 3);
+        assertFirstRead(cLocation, PAGE_SIZE * 4);
+        assertFirstRead(dLocation, PAGE_SIZE * 3);
         assertCachedRead(cLocation, PAGE_SIZE * 4);
         assertCachedRead(dLocation, PAGE_SIZE * 3);
 
@@ -314,7 +337,6 @@ public class TestAlluxioCacheFileSystemAccessOperations
 
         assertCacheOperations(location, content,
                 ImmutableMultiset.<CacheOperationSpan>builder()
-                        .add(new CacheOperationSpan("InputFile.length", location.toString()))
                         .add(new CacheOperationSpan("InputFile.newInput", location.toString()))
                         .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), 12))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 12))
@@ -355,7 +377,6 @@ public class TestAlluxioCacheFileSystemAccessOperations
 
         assertCacheOperations(location, content,
                 ImmutableMultiset.<CacheOperationSpan>builder()
-                        .add(new CacheOperationSpan("InputFile.length", location.toString()))
                         .add(new CacheOperationSpan("InputFile.newInput", location.toString()))
                         .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), 14))
                         .add(new CacheOperationSpan("AlluxioCacheManager.get", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 14))
@@ -363,6 +384,100 @@ public class TestAlluxioCacheFileSystemAccessOperations
                         .add(new CacheOperationSpan("Alluxio.writeCache", location.toString(), 14))
                         .add(new CacheOperationSpan("AlluxioCacheManager.put", cacheKey(location, cacheKeyProvider.currentCacheVersion()), 0, 14))
                         .build());
+    }
+
+    @Test
+    public void testWritesForgetRememberedLengths()
+            throws IOException
+    {
+        CacheFileSystem locationKeyed = cacheFileSystem(alluxioCache, LOCATION_KEYS);
+        Location overwritten = createFile("overwritten", PAGE_SIZE);
+        Location first = createFile("deleted_directory/first", PAGE_SIZE);
+        Location second = createFile("deleted_directory/nested/second", PAGE_SIZE);
+        Location sibling = createFile("deleted_directory_sibling", PAGE_SIZE);
+        for (Location location : List.of(overwritten, first, second, sibling)) {
+            assertThat(readAndCountLengthRequests(locationKeyed, location)).isEqualTo(1);
+            assertThat(readAndCountLengthRequests(locationKeyed, location)).isEqualTo(0);
+        }
+
+        // The key is the location itself, so the overwrite leaves the pages cached, but its
+        // length is asked for again
+        locationKeyed.newOutputFile(overwritten).createOrOverwrite("b".repeat(PAGE_SIZE).getBytes(StandardCharsets.UTF_8));
+        assertThat(readAndCountLengthRequests(locationKeyed, overwritten)).isEqualTo(1);
+        assertThat(readAndCountLengthRequests(locationKeyed, overwritten)).isEqualTo(0);
+
+        // Every file under the deleted directory asks for its length again, and finds it gone,
+        // while the sibling sharing the directory's name as a prefix keeps its length
+        locationKeyed.deleteDirectory(getRootLocation().appendPath("deleted_directory"));
+        for (Location deleted : List.of(first, second)) {
+            List<SpanData> spans = testingTelemetry.captureSpans(() ->
+                    assertThatThrownBy(() -> locationKeyed.newInputFile(deleted).newInput())
+                            .isInstanceOf(FileNotFoundException.class));
+            assertMultisetsEqual(getCacheOperations(spans), ImmutableMultiset.of(new CacheOperationSpan("InputFile.length", deleted.toString())));
+        }
+        assertThat(readAndCountLengthRequests(locationKeyed, sibling)).isEqualTo(0);
+    }
+
+    @Test
+    public void testDroppedCatalogForgetsRememberedLengths()
+            throws IOException
+    {
+        AlluxioBlobCacheManager manager = new AlluxioBlobCacheManager(alluxioCache, new MBeanExporter(new TestingMBeanServer()));
+        Location location = createFile("catalog_file", PAGE_SIZE);
+        CacheFileSystem dropped = catalogFileSystem(manager, "dropped");
+        CacheFileSystem kept = catalogFileSystem(manager, "kept");
+        for (CacheFileSystem catalogFileSystem : List.of(dropped, kept)) {
+            assertThat(readAndCountLengthRequests(catalogFileSystem, location)).isEqualTo(1);
+            assertThat(readAndCountLengthRequests(catalogFileSystem, location)).isEqualTo(0);
+        }
+
+        // A catalog created again under the dropped name asks for the length again, while the
+        // other catalog keeps its remembered length
+        manager.drop(new CatalogName("dropped"));
+        CacheFileSystem recreated = catalogFileSystem(manager, "dropped");
+        assertThat(readAndCountLengthRequests(recreated, location)).isEqualTo(1);
+        assertThat(readAndCountLengthRequests(kept, location)).isEqualTo(0);
+    }
+
+    @Test
+    public void testFilesDeletedOutsideTrino()
+            throws IOException
+    {
+        CacheFileSystem notRemembering = cacheFileSystem(alluxioCache, new TestingCacheKeyProvider(false));
+        Location remembered = createFile("deleted_outside_remembered", PAGE_SIZE);
+        Location notRemembered = createFile("deleted_outside_not_remembered", PAGE_SIZE);
+        assertThat(readAndCountLengthRequests(fileSystem, remembered)).isEqualTo(1);
+        // A file whose key provider does not let its length be remembered is asked for its
+        // length on every open
+        assertThat(readAndCountLengthRequests(notRemembering, notRemembered)).isEqualTo(1);
+        assertThat(readAndCountLengthRequests(notRemembering, notRemembered)).isEqualTo(1);
+
+        // Deleted in storage, as Delta Lake log retention does, without invalidating the cache:
+        // the remembered length keeps serving the cached pages, while the other file fails to open
+        TrinoFileSystem storage = tracingFileSystemFactory.create(ConnectorIdentity.ofUser("hello"));
+        storage.deleteFile(remembered);
+        storage.deleteFile(notRemembered);
+        assertThat(readAndCountLengthRequests(fileSystem, remembered)).isEqualTo(0);
+        assertThatThrownBy(() -> notRemembering.newInputFile(notRemembered).newInput())
+                .isInstanceOf(FileNotFoundException.class);
+    }
+
+    @Test
+    public void testZeroTtlRemembersNoLengths()
+            throws Exception
+    {
+        AlluxioCache zeroTtlCache = new AlluxioCache(testingTelemetry.getTracer(), cacheConfiguration("zero_ttl_cache")
+                .setCacheTTL(new Duration(0, SECONDS)), new LocalDiskSpaceManager());
+        try {
+            CacheFileSystem zeroTtlFileSystem = cacheFileSystem(zeroTtlCache, cacheKeyProvider);
+            Location location = createFile("zero_ttl", PAGE_SIZE);
+            for (int read = 0; read < 2; read++) {
+                assertThat(readAndCountLengthRequests(zeroTtlFileSystem, location)).isEqualTo(1);
+            }
+        }
+        finally {
+            zeroTtlCache.shutdown();
+        }
     }
 
     @Test
@@ -389,6 +504,54 @@ public class TestAlluxioCacheFileSystemAccessOperations
                         .build());
     }
 
+    private AlluxioCacheConfig cacheConfiguration(String cacheDirectory)
+            throws IOException
+    {
+        return new AlluxioCacheConfig()
+                .setCacheDirectories(ImmutableList.of(Files.createDirectory(tempDirectory.resolve(cacheDirectory)).toAbsolutePath().toString()))
+                .setCachePageSize(DataSize.ofBytes(PAGE_SIZE))
+                .setMaxCacheSizes(ImmutableList.of(DataSize.ofBytes(CACHE_SIZE)));
+    }
+
+    private CacheFileSystem cacheFileSystem(AlluxioCache cache, CacheKeyProvider keyProvider)
+    {
+        BlobCache blobCache = new TracingBlobCache(testingTelemetry.getTracer(), testingBlobCache(cache, new AlluxioCacheStats()));
+        return new CacheFileSystem(tracingFileSystemFactory.create(ConnectorIdentity.ofUser("hello")), blobCache, keyProvider);
+    }
+
+    // Scopes every key under the catalog name, as the engine does for each catalog sharing the cache
+    private CacheFileSystem catalogFileSystem(AlluxioBlobCacheManager manager, String catalog)
+    {
+        BlobCache blobCache = new TracingBlobCache(testingTelemetry.getTracer(), manager.create(new CatalogName(catalog), Set.of()));
+        CacheKeyProvider keyProvider = new CacheKeyProvider()
+        {
+            @Override
+            public Optional<CacheKey> getCacheKey(TrinoInputFile inputFile)
+            {
+                return Optional.of(CacheKey.of(catalog).append(CacheKeyProvider.locationKey(inputFile.location())));
+            }
+
+            @Override
+            public boolean canRememberLength(TrinoInputFile inputFile)
+            {
+                return true;
+            }
+        };
+        return new CacheFileSystem(tracingFileSystemFactory.create(ConnectorIdentity.ofUser("hello")), blobCache, keyProvider);
+    }
+
+    // Number of length requests sent to the file system for reading the first page of the file
+    private long readAndCountLengthRequests(CacheFileSystem fileSystem, Location location)
+            throws IOException
+    {
+        List<SpanData> spans = testingTelemetry.captureSpans(() -> {
+            try (TrinoInput input = fileSystem.newInputFile(location).newInput()) {
+                input.readFully(0, PAGE_SIZE);
+            }
+        });
+        return getCacheOperations(spans).count(new CacheOperationSpan("InputFile.length", location.toString()));
+    }
+
     private Location createFile(String name, int size)
             throws IOException
     {
@@ -408,7 +571,6 @@ public class TestAlluxioCacheFileSystemAccessOperations
             throws IOException
     {
         ImmutableMultiset.Builder<CacheOperationSpan> builder = ImmutableMultiset.<CacheOperationSpan>builder()
-                .add(new CacheOperationSpan("InputFile.length", location.toString()))
                 .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), 0, fileSize));
 
         for (int offset = 0; offset < fileSize; offset = offset + PAGE_SIZE) {
@@ -418,11 +580,23 @@ public class TestAlluxioCacheFileSystemAccessOperations
         assertCacheOperations(location, builder.build());
     }
 
+    private void assertFirstRead(Location location, int fileSize)
+            throws IOException
+    {
+        assertUnCachedRead(location, fileSize, ImmutableMultiset.of(new CacheOperationSpan("InputFile.length", location.toString())));
+    }
+
     private void assertUnCachedRead(Location location, int fileSize)
             throws IOException
     {
+        assertUnCachedRead(location, fileSize, ImmutableMultiset.of());
+    }
+
+    private void assertUnCachedRead(Location location, int fileSize, Multiset<CacheOperationSpan> lengthRequests)
+            throws IOException
+    {
         ImmutableMultiset.Builder<CacheOperationSpan> builder = ImmutableMultiset.<CacheOperationSpan>builder()
-                .add(new CacheOperationSpan("InputFile.length", location.toString()))
+                .addAll(lengthRequests)
                 .add(new CacheOperationSpan("InputFile.newInput", location.toString()))
                 .add(new CacheOperationSpan("Alluxio.readCached", location.toString(), fileSize))
                 .add(new CacheOperationSpan("Alluxio.writeCache", location.toString(), fileSize))

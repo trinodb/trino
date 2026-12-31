@@ -66,6 +66,16 @@ public class TestSelectedPositions
     }
 
     @Test
+    public void testIsAllPositions()
+    {
+        assertThat(positionsRange(0, 0).isAllPositions(0)).isTrue();
+        assertThat(positionsRange(0, 3).isAllPositions(3)).isTrue();
+        assertThat(positionsRange(0, 2).isAllPositions(3)).isFalse();
+        assertThat(positionsRange(1, 3).isAllPositions(3)).isFalse();
+        assertThat(positionsList(new int[] {0, 1, 2}, 0, 3).isAllPositions(3)).isFalse();
+    }
+
+    @Test
     public void testPosition()
     {
         SelectedPositions list = positionsList(new int[] {0, 7, 3, 7, 4}, 1, 3);

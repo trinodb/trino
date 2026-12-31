@@ -263,6 +263,18 @@ public final class Bitmap
         }
     }
 
+    /// Returns a compact offset-zero bitmap of the selected positions, or null if every selected position is set. A null
+    /// bitmap is treated as fully set. The positions are not checked.
+    static long[] copyBitmapPositions(@Nullable long[] rawWords, int rawBitOffset, int[] positions, int positionsOffset, int positionCount)
+    {
+        if (rawWords == null) {
+            return null;
+        }
+        long[] newBitmap = new long[wordsForBits(positionCount)];
+        copyBits(rawWords, rawBitOffset, positions, positionsOffset, newBitmap, 0, positionCount);
+        return hasUnsetBit(newBitmap, 0, positionCount) ? newBitmap : null;
+    }
+
     /// Returns whether any bit in the logical range is unset. A null bitmap is treated as fully set.
     public static boolean hasUnsetBit(@Nullable long[] rawWords, int rawBitOffset, int bitCount)
     {
@@ -338,6 +350,19 @@ public final class Bitmap
             return 0;
         }
         return Long.bitCount((bits ^ (bits >>> 1)) & lowBitsMask(bitCount - 1));
+    }
+
+    /// Returns the position of the first unset bit at offset 0, or `bitCount` when every bit is set.
+    static int firstUnsetBit(long[] rawWords, int bitCount)
+    {
+        int wordCount = wordsForBits(bitCount);
+        for (int wordIndex = 0; wordIndex < wordCount; wordIndex++) {
+            long unsetBits = ~rawWords[wordIndex];
+            if (unsetBits != 0) {
+                return Math.min((wordIndex << ADDRESS_BITS_PER_WORD) + Long.numberOfTrailingZeros(unsetBits), bitCount);
+            }
+        }
+        return bitCount;
     }
 
     /// Returns a word where bit 0 corresponds to logical `position`, bit 1 to `position + 1`, and so on.

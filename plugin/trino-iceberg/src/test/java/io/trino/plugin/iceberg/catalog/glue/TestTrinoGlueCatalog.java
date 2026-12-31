@@ -16,21 +16,13 @@ package io.trino.plugin.iceberg.catalog.glue;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import io.airlift.log.Logger;
-import io.trino.filesystem.TrinoFileSystemFactory;
 import io.trino.metastore.TableInfo;
 import io.trino.plugin.hive.FlociS3AndGlue;
 import io.trino.plugin.hive.metastore.glue.GlueMetastoreStats;
-import io.trino.plugin.hive.orc.OrcReaderConfig;
-import io.trino.plugin.hive.parquet.ParquetReaderConfig;
-import io.trino.plugin.iceberg.CommitTaskData;
 import io.trino.plugin.iceberg.IcebergConfig;
-import io.trino.plugin.iceberg.IcebergMetadata;
-import io.trino.plugin.iceberg.TableStatisticsWriter;
 import io.trino.plugin.iceberg.catalog.BaseTrinoCatalogTest;
 import io.trino.plugin.iceberg.catalog.TrinoCatalog;
-import io.trino.spi.NodeVersion;
 import io.trino.spi.catalog.CatalogName;
-import io.trino.spi.connector.ConnectorExpressionEvaluator;
 import io.trino.spi.connector.ConnectorMaterializedViewDefinition;
 import io.trino.spi.connector.ConnectorMetadata;
 import io.trino.spi.connector.ConnectorSession;
@@ -54,8 +46,6 @@ import java.util.Optional;
 
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
 import static com.google.common.util.concurrent.MoreExecutors.newDirectExecutorService;
-import static io.airlift.json.JsonCodec.jsonCodec;
-import static io.airlift.units.Duration.ZERO;
 import static io.trino.hdfs.HdfsTestUtils.HDFS_FILE_SYSTEM_FACTORY;
 import static io.trino.plugin.iceberg.IcebergFileFormat.PARQUET;
 import static io.trino.plugin.iceberg.IcebergSchemaProperties.LOCATION_PROPERTY;
@@ -63,10 +53,7 @@ import static io.trino.plugin.iceberg.IcebergTableProperties.FILE_FORMAT_PROPERT
 import static io.trino.plugin.iceberg.IcebergTableProperties.FORMAT_VERSION_PROPERTY;
 import static io.trino.plugin.iceberg.IcebergTestUtils.ENCRYPTION_MANAGER_FACTORY;
 import static io.trino.plugin.iceberg.IcebergTestUtils.FILE_IO_FACTORY;
-import static io.trino.plugin.iceberg.IcebergTestUtils.TABLE_STATISTICS_READER;
-import static io.trino.plugin.iceberg.delete.DeletionVectorWriter.UNSUPPORTED_DELETION_VECTOR_WRITER;
 import static io.trino.spi.type.IntegerType.INTEGER;
-import static io.trino.sql.planner.TestingPlannerContext.PLANNER_CONTEXT;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static io.trino.type.InternalTypeManager.TESTING_TYPE_MANAGER;
 import static java.util.Locale.ENGLISH;
@@ -109,6 +96,11 @@ public class TestTrinoGlueCatalog
 
     private TrinoCatalog createGlueTrinoCatalog(boolean useUniqueTableLocations, boolean useSystemSecurity)
     {
+        return createGlueTrinoCatalog(useUniqueTableLocations, useSystemSecurity, Optional.empty());
+    }
+
+    private TrinoCatalog createGlueTrinoCatalog(boolean useUniqueTableLocations, boolean useSystemSecurity, Optional<String> defaultWarehouseDir)
+    {
         GlueClient glueClient = floci.createGlueClient();
         IcebergGlueCatalogConfig catalogConfig = new IcebergGlueCatalogConfig();
         return new TrinoGlueCatalog(
@@ -128,7 +120,7 @@ public class TestTrinoGlueCatalog
                 "test",
                 new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
                 useSystemSecurity,
-                Optional.empty(),
+                defaultWarehouseDir,
                 useUniqueTableLocations,
                 new IcebergConfig().isHideMaterializedViewStorageTable(),
                 directExecutor(),
@@ -162,29 +154,7 @@ public class TestTrinoGlueCatalog
                     .contains(trinoSchemaName);
 
             // Test with IcebergMetadata, should the ConnectorMetadata implementation behavior depend on that class
-            ConnectorMetadata icebergMetadata = new IcebergMetadata(
-                    new CatalogName("iceberg"),
-                    PLANNER_CONTEXT.getTypeManager(),
-                    jsonCodec(CommitTaskData.class),
-                    catalog,
-                    (_, _) -> {
-                        throw new UnsupportedOperationException();
-                    },
-                    TABLE_STATISTICS_READER,
-                    new TableStatisticsWriter(new NodeVersion("test-version")),
-                    UNSUPPORTED_DELETION_VECTOR_WRITER,
-                    Optional.empty(),
-                    false,
-                    new OrcReaderConfig().toOrcReaderOptions(),
-                    new ParquetReaderConfig().toParquetReaderOptions(),
-                    _ -> false,
-                    newDirectExecutorService(),
-                    directExecutor(),
-                    newDirectExecutorService(),
-                    newDirectExecutorService(),
-                    0,
-                    ZERO,
-                    ConnectorExpressionEvaluator.NO_OP);
+            ConnectorMetadata icebergMetadata = createIcebergMetadata(catalog);
             assertThat(icebergMetadata.schemaExists(SESSION, databaseName)).as("icebergMetadata.schemaExists(databaseName)")
                     .isFalse();
             assertThat(icebergMetadata.schemaExists(SESSION, trinoSchemaName)).as("icebergMetadata.schemaExists(trinoSchemaName)")
@@ -258,31 +228,7 @@ public class TestTrinoGlueCatalog
         Path tmpDirectory = Files.createTempDirectory("test_glue_catalog_default_location_");
         tmpDirectory.toFile().deleteOnExit();
 
-        TrinoFileSystemFactory fileSystemFactory = HDFS_FILE_SYSTEM_FACTORY;
-        GlueClient glueClient = floci.createGlueClient();
-        IcebergGlueCatalogConfig catalogConfig = new IcebergGlueCatalogConfig();
-        TrinoCatalog catalogWithDefaultLocation = new TrinoGlueCatalog(
-                new CatalogName("catalog_name"),
-                fileSystemFactory,
-                FILE_IO_FACTORY,
-                TESTING_TYPE_MANAGER,
-                catalogConfig.isCacheTableMetadata(),
-                new GlueIcebergTableOperationsProvider(
-                        fileSystemFactory,
-                        FILE_IO_FACTORY,
-                        TESTING_TYPE_MANAGER,
-                        catalogConfig,
-                        new GlueMetastoreStats(),
-                        glueClient,
-                        ENCRYPTION_MANAGER_FACTORY),
-                "test",
-                new StatsRecordingGlueClient(glueClient, new GlueMetastoreStats()),
-                false,
-                Optional.of(tmpDirectory.toAbsolutePath().toString()),
-                false,
-                new IcebergConfig().isHideMaterializedViewStorageTable(),
-                directExecutor(),
-                newDirectExecutorService());
+        TrinoCatalog catalogWithDefaultLocation = createGlueTrinoCatalog(false, false, Optional.of(tmpDirectory.toAbsolutePath().toString()));
 
         String namespace = "test_default_location_" + randomNameSuffix();
         String table = "tableName";

@@ -22,12 +22,16 @@ import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.slice.SizeOf.sizeOf;
 import static io.trino.spi.block.ArrayBlock.createArrayBlockInternal;
 import static io.trino.spi.block.Bitmap.clear;
+import static io.trino.spi.block.Bitmap.compactBitmap;
 import static io.trino.spi.block.Bitmap.copyBits;
 import static io.trino.spi.block.Bitmap.hasSetBit;
 import static io.trino.spi.block.Bitmap.hasUnsetBit;
 import static io.trino.spi.block.Bitmap.set;
 import static io.trino.spi.block.Bitmap.setBits;
+import static io.trino.spi.block.BlockUtil.buildBlockRegion;
 import static io.trino.spi.block.BlockUtil.calculateNewArraySize;
+import static io.trino.spi.block.BlockUtil.checkValidRegion;
+import static io.trino.spi.block.BlockUtil.compactOffsets;
 import static java.lang.Math.max;
 import static java.util.Objects.checkIndex;
 import static java.util.Objects.requireNonNull;
@@ -337,13 +341,7 @@ public class ArrayBlockBuilder
     @Override
     public Block build()
     {
-        if (currentEntryOpened) {
-            throw new IllegalStateException("Current entry must be closed before the block can be built");
-        }
-        if (!hasNonNullValue) {
-            return nullRle(positionCount);
-        }
-        return buildValueBlock();
+        return buildRegion(0, positionCount);
     }
 
     @Override
@@ -353,6 +351,27 @@ public class ArrayBlockBuilder
             throw new IllegalStateException("Current entry must be closed before the block can be built");
         }
         return createArrayBlockInternal(0, positionCount, hasNullValue ? valueIsValid : null, offsets, values.build());
+    }
+
+    Block buildRegion(int startPosition, int length)
+    {
+        if (currentEntryOpened) {
+            throw new IllegalStateException("Current entry must be closed before the block can be built");
+        }
+        checkValidRegion(positionCount, startPosition, length);
+        if (!hasNonNullValue) {
+            return nullRle(length);
+        }
+        if (startPosition == 0 && length == positionCount) {
+            return buildValueBlock();
+        }
+
+        int entriesStart = offsets[startPosition];
+        int entriesEnd = offsets[startPosition + length];
+        Block elementBlock = buildBlockRegion(values, entriesStart, entriesEnd - entriesStart);
+        int[] regionOffsets = compactOffsets(offsets, startPosition, length);
+        long[] regionValueIsValid = compactBitmap(valueIsValid, startPosition, length);
+        return createArrayBlockInternal(0, length, regionValueIsValid, regionOffsets, elementBlock);
     }
 
     @Override

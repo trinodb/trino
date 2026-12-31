@@ -32,6 +32,7 @@ public class PipelineSpoolingController
     private final long inlinedSize;
 
     private final ActionMetrics inlined = new ActionMetrics();
+    private boolean inliningExhausted;
 
     public PipelineSpoolingController(PipelineContext context, SpoolingController next)
     {
@@ -46,6 +47,7 @@ public class PipelineSpoolingController
     PipelineSpoolingController(AtomicLong totalInlinedPositions, AtomicLong totalInlinedSize, boolean inliningEnabled, long inlinedPositions, long inlinedSize, SpoolingController next)
     {
         this.inliningEnabled = inliningEnabled;
+        this.inliningExhausted = !inliningEnabled;
         this.inlinedPositions = inlinedPositions;
         this.inlinedSize = inlinedSize;
         this.totalInlinedPositions = requireNonNull(totalInlinedPositions, "totalInlinedPositions is null");
@@ -56,19 +58,50 @@ public class PipelineSpoolingController
     @Override
     public Mode nextMode(int positions, long size)
     {
-        if (!inliningEnabled) {
+        if (inliningExhausted) {
             return next.nextMode(positions, size);
         }
 
-        if (totalInlinedPositions.addAndGet(positions) > inlinedPositions) {
-            return next.nextMode(positions, size);
-        }
-
-        if (totalInlinedSize.addAndGet(size) > inlinedSize) {
+        if (!tryReserveInliningBudget(positions, size)) {
+            inliningExhausted = true;
             return next.nextMode(positions, size);
         }
 
         return execute(INLINE, positions, size);
+    }
+
+    boolean tryInlineTail(long positions, long size)
+    {
+        if (!inliningEnabled || !tryReserveInliningBudget(positions, size)) {
+            return false;
+        }
+        execute(INLINE, positions, size);
+        return true;
+    }
+
+    private boolean tryReserveInliningBudget(long positions, long size)
+    {
+        if (!tryReserveCounter(totalInlinedPositions, positions, inlinedPositions)) {
+            return false;
+        }
+        if (!tryReserveCounter(totalInlinedSize, size, inlinedSize)) {
+            totalInlinedPositions.addAndGet(-positions);
+            return false;
+        }
+        return true;
+    }
+
+    private static boolean tryReserveCounter(AtomicLong counter, long delta, long limit)
+    {
+        while (true) {
+            long current = counter.get();
+            if (current > limit - delta) {
+                return false;
+            }
+            if (counter.compareAndSet(current, current + delta)) {
+                return true;
+            }
+        }
     }
 
     @Override

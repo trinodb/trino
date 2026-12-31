@@ -41,8 +41,9 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
 import java.util.Random;
+import java.util.stream.Stream;
 
-import static io.airlift.slice.Slices.utf8Slice;
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.execution.buffer.CompressionCodec.LZ4;
 import static io.trino.execution.buffer.CompressionCodec.NONE;
 import static io.trino.execution.buffer.TestingPagesSerdes.createTestingPagesSerdeFactory;
@@ -84,26 +85,33 @@ public class BenchmarkPagesSerde
     @Test
     public void testBenchmarkData()
     {
-        BenchmarkData data = new BenchmarkData();
-        data.compressionCodec = LZ4;
-        data.initialize();
-        Slice[] serializedPages = data.serializedPages;
-        PageDeserializer deserializer = data.deserializer;
-        // Sanity test by deserializing and checking against the original pages
-        for (int i = 0; i < serializedPages.length; i++) {
-            assertPageEquals(BenchmarkData.TYPES, deserializer.deserialize(serializedPages[i]), data.dataPages[i]);
+        for (boolean lowCardinality : ImmutableList.of(false, true)) {
+            BenchmarkData data = new BenchmarkData();
+            data.compressionCodec = LZ4;
+            data.lowCardinality = lowCardinality;
+            data.initialize();
+            Slice[] serializedPages = data.serializedPages;
+            PageDeserializer deserializer = data.deserializer;
+            // Sanity test by deserializing and checking against the original pages
+            for (int i = 0; i < serializedPages.length; i++) {
+                assertPageEquals(BenchmarkData.TYPES, deserializer.deserialize(serializedPages[i]), data.dataPages[i]);
+            }
         }
     }
 
     @State(Scope.Thread)
     public static class BenchmarkData
     {
-        private static final int ROW_COUNT = 15000;
         private static final List<Type> TYPES = ImmutableList.of(VARCHAR);
         @Param({"true", "false"})
         private boolean encrypted;
         @Param({"LZ4", "NONE"})
         private CompressionCodec compressionCodec = NONE;
+        // draw values from a small set, so pages compress well
+        @Param({"false", "true"})
+        private boolean lowCardinality;
+        @Param({"SMALL", "LARGE"})
+        private PageSize pageSize = PageSize.SMALL;
         @Param("1000")
         private int randomSeed = 1000;
 
@@ -123,11 +131,6 @@ public class BenchmarkPagesSerde
             serializedPages = createSerializedPages();
         }
 
-        public Page[] getDataPages()
-        {
-            return dataPages;
-        }
-
         private Slice[] createSerializedPages()
         {
             Slice[] result = new Slice[dataPages.length];
@@ -140,16 +143,42 @@ public class BenchmarkPagesSerde
         private Page[] createPages()
         {
             Random random = new Random(randomSeed);
+            List<String> values = ImmutableList.of();
+            if (lowCardinality) {
+                values = Stream.generate(() -> randomValue(random)).limit(16).collect(toImmutableList());
+            }
             List<Page> pages = new ArrayList<>();
-            int remainingRows = ROW_COUNT;
+            int remainingRows = pageSize.rowCount;
             PageBuilder pageBuilder = new PageBuilder(TYPES);
             while (remainingRows > 0) {
-                int rows = 100 + random.nextInt(900); // 100 - 1000 rows per pass
-                List<Object>[] testRows = generateTestRows(random, TYPES, rows);
-                remainingRows -= rows;
-                for (int i = 0; i < testRows.length; i++) {
-                    writeRow(testRows[i], pageBuilder.getBlockBuilder(0));
+                int rows = pageSize.minRowsPerPage + random.nextInt(pageSize.maxRowsPerPage - pageSize.minRowsPerPage);
+                BlockBuilder blockBuilder = pageBuilder.getBlockBuilder(0);
+                String previousValue = null;
+                for (int i = 0; i < rows; i++) {
+                    String value;
+                    int mode = random.nextInt(4); // 25% null, 25% repeat previous value
+                    if (mode == 0) {
+                        value = null;
+                    }
+                    else if (i > 0 && mode == 1) {
+                        // Repeat values to make compression more interesting
+                        value = previousValue;
+                    }
+                    else if (!values.isEmpty()) {
+                        value = values.get(random.nextInt(values.size()));
+                    }
+                    else {
+                        value = randomValue(random);
+                    }
+                    if (value == null) {
+                        blockBuilder.appendNull();
+                    }
+                    else {
+                        VARCHAR.writeString(blockBuilder, value);
+                    }
+                    previousValue = value;
                 }
+                remainingRows -= rows;
                 pageBuilder.declarePositions(rows);
                 pages.add(pageBuilder.build());
                 pageBuilder.reset();
@@ -157,50 +186,30 @@ public class BenchmarkPagesSerde
             return pages.toArray(Page[]::new);
         }
 
-        private void writeRow(List<Object> testRow, BlockBuilder blockBuilder)
+        private static String randomValue(Random random)
         {
-            for (Object fieldValue : testRow) {
-                if (fieldValue == null) {
-                    blockBuilder.appendNull();
-                }
-                else if (fieldValue instanceof String string) {
-                    VARCHAR.writeSlice(blockBuilder, utf8Slice(string));
-                }
-                else {
-                    throw new UnsupportedOperationException();
-                }
-            }
+            byte[] data = new byte[random.nextInt(256)];
+            random.nextBytes(data);
+            return new String(data, ISO_8859_1);
         }
 
-        private List<Object>[] generateTestRows(Random random, List<Type> fieldTypes, int numRows)
+        public enum PageSize
         {
-            @SuppressWarnings("unchecked")
-            List<Object>[] testRows = new List[numRows];
-            for (int i = 0; i < numRows; i++) {
-                List<Object> testRow = new ArrayList<>(fieldTypes.size());
-                for (int j = 0; j < fieldTypes.size(); j++) {
-                    if (fieldTypes.get(j) == VARCHAR) {
-                        int mode = random.nextInt(4); // 25% null, 25% repeat previous value
-                        if (mode == 0) {
-                            testRow.add(null);
-                        }
-                        else if (i > 0 && mode == 1) {
-                            // Repeat values to make compression more interesting
-                            testRow.add(testRows[i - 1].get(j));
-                        }
-                        else {
-                            byte[] data = new byte[random.nextInt(256)];
-                            random.nextBytes(data);
-                            testRow.add(new String(data, ISO_8859_1));
-                        }
-                    }
-                    else {
-                        throw new UnsupportedOperationException();
-                    }
-                }
-                testRows[i] = testRow;
+            // pages of about 15 to 150 KB, within one encryption chunk
+            SMALL(15_000, 100, 1000),
+            // pages of about 1 MB, spanning several encryption chunks
+            LARGE(150_000, 8000, 12000);
+
+            private final int rowCount;
+            private final int minRowsPerPage;
+            private final int maxRowsPerPage;
+
+            PageSize(int rowCount, int minRowsPerPage, int maxRowsPerPage)
+            {
+                this.rowCount = rowCount;
+                this.minRowsPerPage = minRowsPerPage;
+                this.maxRowsPerPage = maxRowsPerPage;
             }
-            return testRows;
         }
     }
 

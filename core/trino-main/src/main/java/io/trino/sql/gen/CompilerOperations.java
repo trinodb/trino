@@ -13,12 +13,11 @@
  */
 package io.trino.sql.gen;
 
-import io.trino.spi.block.Block;
-import jakarta.annotation.Nullable;
+import io.trino.spi.TrinoException;
 
 import java.util.Set;
 
-import static io.trino.spi.type.BooleanType.BOOLEAN;
+import static io.trino.spi.StandardErrorCode.GENERIC_INTERNAL_ERROR;
 
 // These methods are statically bound by the compiler
 public final class CompilerOperations
@@ -55,14 +54,10 @@ public final class CompilerOperations
         return set.contains(value);
     }
 
-    public static boolean testMask(@Nullable Block masks, int index)
+    public static void checkInterrupted()
     {
-        if (masks != null) {
-            if (masks.isNull(index)) {
-                return false;
-            }
-            return BOOLEAN.getBoolean(masks, index);
+        if (Thread.currentThread().isInterrupted()) {
+            throw new TrinoException(GENERIC_INTERNAL_ERROR, "Page processing was interrupted");
         }
-        return true;
     }
 }

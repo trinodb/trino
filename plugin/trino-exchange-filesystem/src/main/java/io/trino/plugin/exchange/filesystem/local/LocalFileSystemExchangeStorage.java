@@ -51,6 +51,7 @@ import static com.google.common.util.concurrent.Futures.immediateVoidFuture;
 import static io.airlift.slice.SizeOf.instanceSize;
 import static io.airlift.units.DataSize.Unit.KILOBYTE;
 import static io.trino.plugin.exchange.filesystem.MetricsBuilder.SOURCE_FILES_PROCESSED;
+import static java.lang.Math.clamp;
 import static java.lang.Math.toIntExact;
 import static java.nio.file.Files.createFile;
 import static java.nio.file.Files.newInputStream;
@@ -59,7 +60,9 @@ import static java.util.Objects.requireNonNull;
 public class LocalFileSystemExchangeStorage
         implements FileSystemExchangeStorage
 {
-    private static final int BUFFER_SIZE_IN_BYTES = toIntExact(DataSize.of(4, KILOBYTE).toBytes());
+    private static final int BUFFER_SIZE_IN_BYTES = toIntExact(DataSize.of(256, KILOBYTE).toBytes());
+    // InputStreamSliceInput requires at least 1 KB
+    private static final int MIN_READ_BUFFER_SIZE_IN_BYTES = toIntExact(DataSize.of(1, KILOBYTE).toBytes());
 
     @Override
     public void createDirectories(URI dir)
@@ -216,7 +219,9 @@ public class LocalFileSystemExchangeStorage
         private InputStreamSliceInput getSliceInput(ExchangeSourceFile sourceFile)
                 throws IOException
         {
-            return new InputStreamSliceInput(newInputStream(Path.of(sourceFile.getFileUri())), BUFFER_SIZE_IN_BYTES);
+            // Size the buffer to the file so small files do not allocate the full buffer
+            int bufferSize = clamp(sourceFile.getFileSize(), MIN_READ_BUFFER_SIZE_IN_BYTES, BUFFER_SIZE_IN_BYTES);
+            return new InputStreamSliceInput(newInputStream(Path.of(sourceFile.getFileUri())), bufferSize);
         }
     }
 

@@ -15,6 +15,8 @@ package io.trino.filesystem.gcs;
 
 import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.Blob;
+import com.google.cloud.storage.BlobId;
+import com.google.cloud.storage.Storage;
 import io.trino.filesystem.TrinoInputStream;
 import io.trino.filesystem.encryption.EncryptionKey;
 
@@ -24,9 +26,13 @@ import java.nio.ByteBuffer;
 import java.util.Optional;
 import java.util.OptionalLong;
 
+import static io.trino.filesystem.gcs.GcsUtils.blobGetOptions;
+import static io.trino.filesystem.gcs.GcsUtils.getBlobOrThrow;
 import static io.trino.filesystem.gcs.GcsUtils.getReadChannel;
 import static io.trino.filesystem.gcs.GcsUtils.handleGcsException;
-import static java.lang.Math.clamp;
+import static io.trino.filesystem.gcs.GcsUtils.handleReadException;
+import static java.lang.Math.max;
+import static java.lang.Math.min;
 import static java.util.Objects.checkFromIndexSize;
 import static java.util.Objects.requireNonNull;
 
@@ -34,28 +40,28 @@ public class GcsInputStream
         extends TrinoInputStream
 {
     private final GcsLocation location;
-    private final Blob blob;
-    private final int readBlockSizeBytes;
-    private final long fileSize;
+    private final Storage storage;
     private final OptionalLong predeclaredLength;
     private final Optional<EncryptionKey> key;
-    private ReadChannel readChannel;
+    private final ReadChannel readChannel;
     // Used for read(). Similar to sun.nio.ch.ChannelInputStream
     private final ByteBuffer readBuffer = ByteBuffer.allocate(1);
+    private OptionalLong fileSize;
+    private boolean existenceVerified;
     private long currentPosition;
     private long nextPosition;
     private boolean closed;
 
-    public GcsInputStream(GcsLocation location, Blob blob, int readBlockSizeBytes, OptionalLong predeclaredLength, Optional<EncryptionKey> key)
+    public GcsInputStream(GcsLocation location, Storage storage, int readBlockSizeBytes, OptionalLong predeclaredLength, OptionalLong knownLength, Optional<EncryptionKey> key)
             throws IOException
     {
         this.location = requireNonNull(location, "location is null");
-        this.blob = requireNonNull(blob, "blob is null");
-        this.readBlockSizeBytes = readBlockSizeBytes;
+        this.storage = requireNonNull(storage, "storage is null");
         this.predeclaredLength = requireNonNull(predeclaredLength, "predeclaredLength is null");
-        this.fileSize = predeclaredLength.orElse(blob.getSize());
+        requireNonNull(knownLength, "knownLength is null");
+        this.fileSize = predeclaredLength.isPresent() ? predeclaredLength : knownLength;
         this.key = requireNonNull(key, "key is null");
-        openStream();
+        this.readChannel = openStream(readBlockSizeBytes, predeclaredLength);
     }
 
     @Override
@@ -83,8 +89,11 @@ public class GcsInputStream
         if (newPosition < 0) {
             throw new IOException("Negative seek offset");
         }
-        if (newPosition > fileSize) {
-            throw new IOException("Cannot seek to %s. File size is %s: %s".formatted(newPosition, fileSize, location));
+        if (newPosition > max(currentPosition, nextPosition)) {
+            long size = fileSize();
+            if (newPosition > size) {
+                throw new IOException("Cannot seek to %s. File size is %s: %s".formatted(newPosition, size, location));
+            }
         }
         nextPosition = newPosition;
     }
@@ -99,16 +108,20 @@ public class GcsInputStream
             // Similar to sun.nio.ch.ChannelInputStream::read but uses a byte buffer and is not synchronized
             readBuffer.position(0);
             int bytesRead = readChannel.read(readBuffer);
+            existenceVerified = true;
 
             if (bytesRead == 1) {
                 currentPosition++;
                 nextPosition++;
                 return readBuffer.get(0) & 0xFF;
             }
+            if (bytesRead == -1 && (fileSize.isEmpty() || currentPosition > fileSize.orElseThrow())) {
+                fileSize = OptionalLong.of(currentPosition);
+            }
             return -1;
         }
-        catch (IOException e) {
-            throw new IOException("Error reading file: " + location, e);
+        catch (IOException | RuntimeException e) {
+            throw handleReadException(e, location);
         }
     }
 
@@ -118,18 +131,25 @@ public class GcsInputStream
     {
         checkFromIndexSize(offset, length, buffer.length);
         ensureOpen();
+        if (length == 0) {
+            return 0;
+        }
         repositionStream();
         ByteBuffer wrappedBuffer = ByteBuffer.wrap(buffer, offset, length);
         try {
             int readSize = readChannel.read(wrappedBuffer);
+            existenceVerified = true;
             if (readSize > 0) {
                 currentPosition += readSize;
                 nextPosition += readSize;
             }
+            else if (readSize == -1 && (fileSize.isEmpty() || currentPosition > fileSize.orElseThrow())) {
+                fileSize = OptionalLong.of(currentPosition);
+            }
             return readSize;
         }
-        catch (IOException e) {
-            throw new IOException("Error reading file: " + location, e);
+        catch (IOException | RuntimeException e) {
+            throw handleReadException(e, location);
         }
     }
 
@@ -138,7 +158,10 @@ public class GcsInputStream
             throws IOException
     {
         ensureOpen();
-        long skipSize = clamp(n, 0, fileSize - nextPosition);
+        if (n <= 0) {
+            return 0;
+        }
+        long skipSize = min(n, max(0, fileSize() - nextPosition));
         nextPosition += skipSize;
         return skipSize;
     }
@@ -152,9 +175,10 @@ public class GcsInputStream
             return;
         }
 
+        long size = fileSize();
         long position = nextPosition + n;
-        if ((position < 0) || (position > fileSize)) {
-            throw new EOFException("Unable to skip %s bytes (position=%s, fileSize=%s): %s".formatted(n, nextPosition, fileSize, location));
+        if ((position < 0) || (position > size)) {
+            throw new EOFException("Unable to skip %s bytes (position=%s, fileSize=%s): %s".formatted(n, nextPosition, size, location));
         }
         nextPosition = position;
     }
@@ -178,19 +202,40 @@ public class GcsInputStream
             throws IOException
     {
         if (closed) {
-            throw new IOException("Output stream closed: " + location);
+            throw new IOException("Input stream closed: " + location);
         }
     }
 
-    private void openStream()
+    private ReadChannel openStream(int readBlockSizeBytes, OptionalLong predeclaredLength)
             throws IOException
     {
         try {
-            this.readChannel = getReadChannel(blob, location, 0L, readBlockSizeBytes, predeclaredLength, key);
+            if (predeclaredLength.isPresent() && predeclaredLength.orElseThrow() == 0) {
+                // A read from a channel limited to 0 bytes returns EOF without a GCS request, so verify existence explicitly
+                getBlobOrThrow(storage, location, blobGetOptions(key));
+                existenceVerified = true;
+            }
+            return getReadChannel(storage, BlobId.of(location.bucket(), location.path()), 0L, readBlockSizeBytes, predeclaredLength, key);
         }
-        catch (RuntimeException e) {
-            throw handleGcsException(e, "reading file", location);
+        catch (IOException | RuntimeException e) {
+            throw handleReadException(e, location);
         }
+    }
+
+    private long fileSize()
+            throws IOException
+    {
+        if (fileSize.isEmpty()) {
+            try {
+                Blob blob = getBlobOrThrow(storage, location, blobGetOptions(key));
+                existenceVerified = true;
+                fileSize = OptionalLong.of(requireNonNull(blob.getSize(), "blob size is null"));
+            }
+            catch (IOException | RuntimeException e) {
+                throw handleReadException(e, location);
+            }
+        }
+        return fileSize.orElseThrow();
     }
 
     private void repositionStream()
@@ -199,7 +244,16 @@ public class GcsInputStream
         if (nextPosition == currentPosition) {
             return;
         }
-        readChannel.seek(nextPosition);
-        currentPosition = nextPosition;
+        try {
+            if (!existenceVerified && predeclaredLength.isPresent() && nextPosition == predeclaredLength.orElseThrow()) {
+                getBlobOrThrow(storage, location, blobGetOptions(key));
+                existenceVerified = true;
+            }
+            readChannel.seek(nextPosition);
+            currentPosition = nextPosition;
+        }
+        catch (IOException | RuntimeException e) {
+            throw handleReadException(e, location);
+        }
     }
 }

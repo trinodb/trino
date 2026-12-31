@@ -15,9 +15,11 @@ package io.trino.plugin.sqlserver;
 
 import com.google.common.collect.ImmutableList;
 import io.trino.Session;
+import io.trino.sql.planner.plan.FilterNode;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.SqlExecutor;
 import io.trino.testing.sql.TestTable;
+import org.intellij.lang.annotations.Language;
 import org.jdbi.v3.core.Handle;
 import org.jdbi.v3.core.Jdbi;
 import org.junit.jupiter.api.Test;
@@ -31,6 +33,7 @@ import static io.trino.plugin.jdbc.JdbcWriteSessionProperties.NON_TRANSACTIONAL_
 import static io.trino.plugin.sqlserver.SqlServerQueryRunner.CATALOG;
 import static io.trino.plugin.sqlserver.SqlServerSessionProperties.BULK_COPY_FOR_WRITE;
 import static io.trino.plugin.sqlserver.SqlServerSessionProperties.BULK_COPY_FOR_WRITE_LOCK_DESTINATION_TABLE;
+import static io.trino.spi.connector.ConnectorMetadata.MODIFYING_ROWS_MESSAGE;
 import static io.trino.testing.TestingNames.randomNameSuffix;
 import static java.lang.String.format;
 import static java.util.Locale.ENGLISH;
@@ -86,6 +89,70 @@ public class TestSqlServerConnectorTest
         assertQuery("SELECT count(*) FROM " + table, "SELECT count(*) + 1 FROM customer");
 
         assertUpdate("DROP TABLE " + table);
+    }
+
+    @Test
+    public void testLikePushdown()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "test_like_pushdown",
+                "(id int, v varchar(10) COLLATE Latin1_General_CS_AS)",
+                ImmutableList.of(
+                        "1, 'x[a]'",
+                        "2, 'xa'",
+                        "3, 'x[^a]'",
+                        "4, 'xb'",
+                        "5, 'x[a-c]'",
+                        "6, 'x[%'",
+                        "7, 'x\\[a'",
+                        "8, '[x]'",
+                        "9, 'x[]'",
+                        "10, 'x![a]'"))) {
+            assertLikePushdown(table, "'_[a]'", "VALUES 1");
+            assertLikePushdown(table, "'_[^a]'", "VALUES 3");
+            assertLikePushdown(table, "'_[a-c]'", "VALUES 5");
+            assertLikePushdown(table, "'%[%'", "VALUES 1, 3, 5, 6, 7, 8, 9, 10");
+            assertLikePushdown(table, "'_\\[_'", "VALUES 7");
+            assertLikePushdown(table, "'_[]'", "VALUES 9");
+            // The range filter derived from the literal prefix stays in Trino
+            assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE '[_]'"))
+                    .matches("VALUES 8")
+                    .isNotFullyPushedDown(FilterNode.class);
+
+            assertLikePushdown(table, "'_[a]' ESCAPE '!'", "VALUES 1");
+            assertLikePushdown(table, "'_[!%' ESCAPE '!'", "VALUES 6");
+            assertLikePushdown(table, "'_!![a]' ESCAPE '!'", "VALUES 10");
+            assertLikePushdown(table, "'_\\\\[_' ESCAPE '\\'", "VALUES 7");
+            assertLikePushdown(table, "'_[a]]' ESCAPE ']'", "VALUES 1");
+            assertLikePushdown(table, "'_[[a]' ESCAPE '['", "VALUES 1");
+            assertLikePushdown(table, "'_[[[%' ESCAPE '['", "VALUES 6");
+            assertLikePushdown(table, "'_[^^a]' ESCAPE '^'", "VALUES 3");
+        }
+    }
+
+    private void assertLikePushdown(TestTable table, String pattern, @Language("SQL") String expected)
+    {
+        assertThat(query("SELECT id FROM " + table.getName() + " WHERE v LIKE " + pattern))
+                .matches(expected)
+                .isFullyPushedDown();
+    }
+
+    @Test
+    public void testNoLikePushdownForNonConstantPattern()
+    {
+        try (TestTable table = new TestTable(
+                onRemoteDatabase(),
+                "test_like_pattern_column",
+                "(id int, v varchar(10) COLLATE Latin1_General_CS_AS, pattern varchar(max) COLLATE Latin1_General_CS_AS, escape_character varchar(max) COLLATE Latin1_General_CS_AS)",
+                ImmutableList.of("1, 'x[a]', '_[a]', '!'", "2, 'xa', '_[a]', '!'"))) {
+            for (String predicate : ImmutableList.of("v LIKE pattern", "v LIKE pattern ESCAPE '!'", "v LIKE '_[a]' ESCAPE escape_character")) {
+                assertThat(query("SELECT id FROM " + table.getName() + " WHERE " + predicate))
+                        .matches("VALUES 1")
+                        .isNotFullyPushedDown(FilterNode.class);
+                assertQueryFails("DELETE FROM " + table.getName() + " WHERE " + predicate, MODIFYING_ROWS_MESSAGE);
+            }
+        }
     }
 
     @Test

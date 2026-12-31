@@ -15,6 +15,9 @@ package io.trino.filesystem.s3;
 
 import io.trino.filesystem.Location;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import software.amazon.awssdk.core.ResponseInputStream;
 import software.amazon.awssdk.http.AbortableInputStream;
 import software.amazon.awssdk.services.s3.S3Client;
@@ -27,7 +30,9 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 
+import static java.lang.Math.min;
 import static java.lang.Math.toIntExact;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -36,13 +41,14 @@ final class TestS3InputStream
     private static final Location LOCATION = Location.of("s3://bucket/key");
     private static final int FILE_SIZE = 4 * 1024 * 1024;
 
-    @Test
-    void testForwardSeekNearEndAbortsLargeRemainder()
+    @ParameterizedTest
+    @MethodSource("fileLengths")
+    void testForwardSeekNearEndAbortsLargeRemainder(Long length)
             throws IOException
     {
-        byte[] data = createData();
+        byte[] data = createData(FILE_SIZE);
         FakeS3Client client = new FakeS3Client(data);
-        try (S3InputStream input = newInputStream(client)) {
+        try (S3InputStream input = newInputStream(client, length)) {
             assertThat(input.read()).isEqualTo(data[0] & 0xFF);
 
             input.seek(FILE_SIZE - 100);
@@ -55,13 +61,14 @@ final class TestS3InputStream
         assertThat(first.bytesRead()).isEqualTo(1);
     }
 
-    @Test
-    void testBackwardSeekDrainsSmallRemainder()
+    @ParameterizedTest
+    @MethodSource("fileLengths")
+    void testBackwardSeekDrainsSmallRemainder(Long length)
             throws IOException
     {
-        byte[] data = createData();
+        byte[] data = createData(FILE_SIZE);
         FakeS3Client client = new FakeS3Client(data);
-        try (S3InputStream input = newInputStream(client)) {
+        try (S3InputStream input = newInputStream(client, length)) {
             input.seek(FILE_SIZE - 1000);
             assertThat(input.read()).isEqualTo(data[FILE_SIZE - 1000] & 0xFF);
 
@@ -75,34 +82,148 @@ final class TestS3InputStream
         assertThat(first.bytesRead()).isEqualTo(1000);
     }
 
-    private static byte[] createData()
+    private static Stream<Long> fileLengths()
     {
-        byte[] data = new byte[FILE_SIZE];
+        return Stream.of((long) FILE_SIZE, null);
+    }
+
+    @Test
+    void testCloseDrainsSmallObjectWithoutKnownLength()
+            throws IOException
+    {
+        int smallSize = 1024;
+        byte[] data = createData(smallSize);
+
+        // Reading exact object size without reading past EOF (-1)
+        FakeS3Client fullReadClient = new FakeS3Client(data);
+        try (S3InputStream input = newInputStream(fullReadClient, null)) {
+            byte[] buffer = new byte[smallSize];
+            assertThat(input.read(buffer)).isEqualTo(buffer.length);
+            assertThat(buffer).isEqualTo(data);
+        }
+
+        TrackingStream fullReadStream = fullReadClient.responses().getFirst();
+        assertThat(fullReadStream.aborted()).isFalse();
+        assertThat(fullReadStream.bytesRead()).isEqualTo(smallSize);
+
+        // Reading most of the object with a small remainder (<= 8 KB)
+        FakeS3Client partialReadClient = new FakeS3Client(data);
+        try (S3InputStream input = newInputStream(partialReadClient, null)) {
+            byte[] buffer = new byte[smallSize - 100];
+            assertThat(input.read(buffer)).isEqualTo(buffer.length);
+        }
+
+        TrackingStream partialReadStream = partialReadClient.responses().getFirst();
+        assertThat(partialReadStream.aborted()).isFalse();
+        assertThat(partialReadStream.bytesRead()).isEqualTo(smallSize);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    void testCloseAbortsLargerReplacedObjectOnReopen(boolean declaredLength)
+            throws IOException
+    {
+        byte[] smallData = createData(1024);
+        byte[] largeData = createData(FILE_SIZE);
+        FakeS3Client client = new FakeS3Client(List.of(smallData, largeData));
+        Long length = declaredLength ? (long) smallData.length : null;
+        try (S3InputStream input = newInputStream(client, length)) {
+            assertThat(input.read()).isEqualTo(smallData[0] & 0xFF);
+
+            input.seek(0);
+            assertThat(input.read()).isEqualTo(largeData[0] & 0xFF);
+        }
+
+        assertThat(client.ranges()).containsExactly(null, null);
+        TrackingStream first = client.responses().getFirst();
+        assertThat(first.aborted()).isFalse();
+        assertThat(first.bytesRead()).isEqualTo(smallData.length);
+        TrackingStream second = client.responses().getLast();
+        assertThat(second.aborted()).isTrue();
+        assertThat(second.bytesRead()).isEqualTo(1);
+    }
+
+    @Test
+    void testCloseAbortsLargeRangeRemainderWithoutKnownLength()
+            throws IOException
+    {
+        byte[] data = createData(FILE_SIZE);
+        FakeS3Client client = new FakeS3Client(data);
+        int start = 3 * 1024 * 1024;
+        try (S3InputStream input = newInputStream(client, null)) {
+            // A range response's content length counts from the range start, so the total length is start + contentLength
+            input.seek(start);
+            assertThat(input.read()).isEqualTo(data[start] & 0xFF);
+        }
+
+        assertThat(client.ranges()).containsExactly("bytes=" + start + "-");
+        TrackingStream stream = client.responses().getFirst();
+        assertThat(stream.aborted()).isTrue();
+        assertThat(stream.bytesRead()).isEqualTo(1);
+    }
+
+    @Test
+    void testCloseAbortsWhenResponseContentLengthIsNull()
+            throws IOException
+    {
+        int smallSize = 1024;
+        byte[] data = createData(smallSize);
+        FakeS3Client client = FakeS3Client.withoutContentLength(data);
+        try (S3InputStream input = newInputStream(client, null)) {
+            byte[] buffer = new byte[smallSize];
+            assertThat(input.read(buffer)).isEqualTo(buffer.length);
+        }
+
+        TrackingStream stream = client.responses().getFirst();
+        assertThat(stream.aborted()).isTrue();
+        assertThat(stream.bytesRead()).isEqualTo(smallSize);
+    }
+
+    private static byte[] createData(int size)
+    {
+        byte[] data = new byte[size];
         for (int i = 0; i < data.length; i++) {
             data[i] = (byte) i;
         }
         return data;
     }
 
-    private static S3InputStream newInputStream(S3Client client)
+    private static S3InputStream newInputStream(S3Client client, Long length)
     {
         GetObjectRequest request = GetObjectRequest.builder()
                 .bucket("bucket")
                 .key("key")
                 .build();
-        return new S3InputStream(LOCATION, client, request, (long) FILE_SIZE);
+        return new S3InputStream(LOCATION, client, request, length);
     }
 
     private static final class FakeS3Client
             implements S3Client
     {
-        private final byte[] data;
+        private final List<byte[]> objects;
+        private final boolean includeContentLength;
         private final List<String> ranges = new ArrayList<>();
         private final List<TrackingStream> responses = new ArrayList<>();
 
         private FakeS3Client(byte[] data)
         {
-            this.data = data;
+            this(List.of(data), true);
+        }
+
+        private FakeS3Client(List<byte[]> objects)
+        {
+            this(objects, true);
+        }
+
+        private FakeS3Client(List<byte[]> objects, boolean includeContentLength)
+        {
+            this.objects = List.copyOf(objects);
+            this.includeContentLength = includeContentLength;
+        }
+
+        public static FakeS3Client withoutContentLength(byte[] data)
+        {
+            return new FakeS3Client(List.of(data), false);
         }
 
         public List<String> ranges()
@@ -118,6 +239,7 @@ final class TestS3InputStream
         @Override
         public ResponseInputStream<GetObjectResponse> getObject(GetObjectRequest request)
         {
+            byte[] data = objects.get(min(responses.size(), objects.size() - 1));
             ranges.add(request.range());
             int start = 0;
             if (request.range() != null) {
@@ -126,10 +248,11 @@ final class TestS3InputStream
             }
             TrackingStream stream = new TrackingStream(new ByteArrayInputStream(data, start, data.length - start));
             responses.add(stream);
-            GetObjectResponse response = GetObjectResponse.builder()
-                    .contentLength((long) data.length - start)
-                    .build();
-            return new ResponseInputStream<>(response, AbortableInputStream.create(stream, stream::abort));
+            GetObjectResponse.Builder responseBuilder = GetObjectResponse.builder();
+            if (includeContentLength) {
+                responseBuilder.contentLength((long) data.length - start);
+            }
+            return new ResponseInputStream<>(responseBuilder.build(), AbortableInputStream.create(stream, stream::abort));
         }
 
         @Override

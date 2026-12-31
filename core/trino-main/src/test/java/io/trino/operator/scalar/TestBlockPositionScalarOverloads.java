@@ -52,6 +52,7 @@ import static io.trino.sql.analyzer.TypeDescriptorProvider.fromTypes;
 import static io.trino.testing.assertions.TrinoExceptionAssert.assertTrinoExceptionThrownBy;
 import static io.trino.type.JoniRegexpType.JONI_REGEXP;
 import static io.trino.type.LikeFunctions.LIKE_FUNCTION_NAME;
+import static io.trino.type.LikeLibrary.REGULATOR;
 import static io.trino.type.LikePatternType.LIKE_PATTERN;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -142,6 +143,7 @@ final class TestBlockPositionScalarOverloads
 
         // Anchored patterns ensure a missing byteArrayOffset() fails on the sub-sliced block
         LikePattern likePattern = LikePattern.compile("foo%baz", Optional.empty(), /* optimize */ false);
+        LikePattern regulatorLikePattern = LikePattern.compile("foo%baz", Optional.empty(), REGULATOR);
         var regexpPattern = joniRegexp(utf8Slice("^foo_bar_foo_baz$"));
 
         for (int position = 0; position < block.getPositionCount(); position++) {
@@ -170,6 +172,8 @@ final class TestBlockPositionScalarOverloads
             }
 
             assertThat((boolean) likeBlock.invokeExact((ValueBlock) block, position, likePattern))
+                    .isEqualTo((boolean) likePlain.invokeExact(value, likePattern));
+            assertThat((boolean) likeBlock.invokeExact((ValueBlock) block, position, regulatorLikePattern))
                     .isEqualTo((boolean) likePlain.invokeExact(value, likePattern));
             assertThat((boolean) regexpLikeBlock.invokeExact((ValueBlock) block, position, regexpPattern))
                     .isEqualTo((boolean) regexpLikePlain.invokeExact(value, regexpPattern));

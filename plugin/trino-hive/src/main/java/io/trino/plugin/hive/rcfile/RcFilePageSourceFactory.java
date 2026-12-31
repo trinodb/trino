@@ -46,7 +46,6 @@ import org.joda.time.DateTimeZone;
 import java.io.InputStream;
 import java.util.List;
 import java.util.Optional;
-import java.util.OptionalInt;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static io.trino.hive.formats.HiveClassNames.COLUMNAR_SERDE_CLASS;
@@ -90,8 +89,6 @@ public class RcFilePageSourceFactory
             List<HiveColumnHandle> columns,
             TupleDomain<HiveColumnHandle> effectivePredicate,
             Optional<AcidInfo> acidInfo,
-            OptionalInt bucketNumber,
-            boolean originalFile,
             AcidTransaction transaction)
     {
         ColumnEncodingFactory columnEncodingFactory;

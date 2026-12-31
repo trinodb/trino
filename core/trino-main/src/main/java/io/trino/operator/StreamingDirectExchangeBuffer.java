@@ -97,13 +97,14 @@ public class StreamingDirectExchangeBuffer
     }
 
     @Override
-    public synchronized void addTask(TaskId taskId)
+    public synchronized boolean addTask(TaskId taskId)
     {
         if (closed) {
-            return;
+            return false;
         }
         checkState(!noMoreTasks, "no more tasks are expected");
         activeTasks.add(taskId);
+        return false;
     }
 
     @Override
@@ -232,6 +233,8 @@ public class StreamingDirectExchangeBuffer
 
     private synchronized void unblock(int unblock)
     {
+        // TODO: skip canceled waiters, which still take the wake-up for a page. The queued futures
+        //  do not show the cancellation, because isBlocked hides it from them.
         for (int i = 0; i < unblock; i++) {
             SettableFuture<Void> callback = blocked.poll();
             if (callback == null) {
@@ -247,7 +250,8 @@ public class StreamingDirectExchangeBuffer
         checkState(blocked.isEmpty(), "blocked callbacks is not empty");
     }
 
-    private synchronized void throwIfFailed()
+    @Override
+    public synchronized void throwIfFailed()
     {
         if (failure != null) {
             throwIfUnchecked(failure);

@@ -62,12 +62,9 @@ import static java.util.concurrent.TimeUnit.NANOSECONDS;
  */
 public class OperatorContext
 {
-    @VisibleForTesting
-    static final String INPUT_ROWS_DISTRIBUTION_METRIC = "Input rows distribution";
-    @VisibleForTesting
-    static final String CPU_TIME_DISTRIBUTION_METRIC = "CPU time distribution (s)";
-    @VisibleForTesting
-    static final String SCHEDULED_TIME_DISTRIBUTION_METRIC = "Scheduled time distribution (s)";
+    public static final String INPUT_ROWS_DISTRIBUTION_METRIC = "Input rows distribution";
+    public static final String CPU_TIME_DISTRIBUTION_METRIC = "CPU time distribution (s)";
+    public static final String SCHEDULED_TIME_DISTRIBUTION_METRIC = "Scheduled time distribution (s)";
     @VisibleForTesting
     static final String RESOURCE_USAGE_TIME_SERIES_METRIC = "CPU and scheduled time usage over time";
 
@@ -259,9 +256,24 @@ public class OperatorContext
         this.connectorMetrics.set(metrics);
     }
 
-    public void setPipelineOperatorMetrics(Metrics metrics)
+    /**
+     * Sets the supplier of the metrics of state shared by all instances of this operator in the pipeline. Only the
+     * first supplier registered for the operator in the pipeline is kept. The pipeline pulls the metrics whenever its
+     * stats are collected, so they are visible while the operators run.
+     */
+    public void setPipelineOperatorMetricsSupplier(Supplier<Metrics> metricsSupplier)
     {
-        getDriverContext().getPipelineContext().setPipelineOperatorMetrics(operatorId, metrics);
+        driverContext.getPipelineContext().setPipelineOperatorMetricsSupplier(operatorId, metricsSupplier);
+    }
+
+    /**
+     * Sets the supplier of the info of state shared by all instances of this operator in the pipeline. Only the first
+     * supplier registered for the operator in the pipeline is kept, and the info it supplies replaces the info merged
+     * from the drivers.
+     */
+    public void setPipelineOperatorInfoSupplier(Supplier<? extends OperatorInfo> infoSupplier)
+    {
+        driverContext.getPipelineContext().setPipelineOperatorInfoSupplier(operatorId, infoSupplier);
     }
 
     public void recordWriterInputDataSize(long sizeInBytes)
@@ -539,6 +551,12 @@ public class OperatorContext
         return spillContext.getSpilledBytes();
     }
 
+    @Nullable
+    BlockedReason getBlockedReason()
+    {
+        return memoryFuture.get().isDone() ? null : WAITING_FOR_MEMORY;
+    }
+
     OperatorStatsSummary createStatsSummary(int stageId, int pipelineId)
     {
         return new OperatorStatsSummary(stageId, pipelineId, operatorId, planNodeId, sourceId, operatorType);
@@ -581,7 +599,7 @@ public class OperatorContext
                 peakUserMemoryReservation.get(),
                 peakRevocableMemoryReservation.get(),
                 spillContext.getSpilledBytes(),
-                memoryFuture.get().isDone() ? Optional.empty() : Optional.of(WAITING_FOR_MEMORY),
+                Optional.ofNullable(getBlockedReason()),
                 info);
     }
 
@@ -663,7 +681,7 @@ public class OperatorContext
 
                 DataSize.ofBytes(spillContext.getSpilledBytes()),
 
-                memoryFuture.get().isDone() ? Optional.empty() : Optional.of(WAITING_FOR_MEMORY),
+                Optional.ofNullable(getBlockedReason()),
                 info);
     }
 

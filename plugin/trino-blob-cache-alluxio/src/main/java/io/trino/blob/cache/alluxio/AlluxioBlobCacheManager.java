@@ -86,6 +86,7 @@ public class AlluxioBlobCacheManager
                 log.warn(e, "Failed to unregister AlluxioCacheStats MBean for catalog %s", catalog);
             }
         }
+        sharedCache.tryInvalidate(CacheKey.of(catalog.toString()));
     }
 
     @Override

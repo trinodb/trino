@@ -13,7 +13,6 @@
  */
 package io.trino.plugin.oracle;
 
-import com.google.common.collect.ImmutableMap;
 import io.trino.testing.QueryRunner;
 import io.trino.testing.sql.SqlExecutor;
 
@@ -26,11 +25,8 @@ public class TestOracleTypeMapping
     protected QueryRunner createQueryRunner()
             throws Exception
     {
-        this.oracleServer = closeAfterClass(new TestingOracleServer());
+        this.oracleServer = closeAfterClass(TestingOracleServer.createShared());
         return OracleQueryRunner.builder(oracleServer)
-                .addConnectorProperties(ImmutableMap.<String, String>builder()
-                        .put("oracle.connection-pool.enabled", "false")
-                        .buildOrThrow())
                 .build();
     }
 

@@ -57,6 +57,7 @@ import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.spi.function.OperatorType.LESS_THAN;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.BooleanType.BOOLEAN;
 import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.spi.type.TypeUtils.writeNativeValue;
 import static io.trino.spi.type.VarcharType.VARCHAR;
@@ -125,7 +126,7 @@ public class BenchmarkTransformValue
             MapType mapType = mapType(elementType, elementType);
             ResolvedFunction resolvedFunction = functionResolution.resolveFunction(
                     name,
-                    fromTypes(mapType, new FunctionType(ImmutableList.of(elementType), elementType)));
+                    fromTypes(mapType, new FunctionType(ImmutableList.of(elementType, elementType), BOOLEAN)));
             ResolvedFunction lessThan = functionResolution.resolveOperator(LESS_THAN, ImmutableList.of(elementType, elementType));
             projectionsBuilder.add(call(
                     resolvedFunction,
@@ -150,11 +151,11 @@ public class BenchmarkTransformValue
                 Object value;
                 for (int position = 0; position < positionCount; position++) {
                     if (elementType.equals(BIGINT)) {
-                        key = position;
+                        key = (long) position;
                         value = ThreadLocalRandom.current().nextLong();
                     }
                     else if (elementType.equals(DOUBLE)) {
-                        key = position;
+                        key = (double) position;
                         value = ThreadLocalRandom.current().nextDouble();
                     }
                     else if (elementType.equals(VARCHAR)) {

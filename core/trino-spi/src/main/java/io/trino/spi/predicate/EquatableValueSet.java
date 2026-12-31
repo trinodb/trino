@@ -272,6 +272,71 @@ public class EquatableValueSet
         return new EquatableValueSet(type, false, union(otherValueSet.entries, entries), false);
     }
 
+    static EquatableValueSet intersectAll(List<EquatableValueSet> sets)
+    {
+        EquatableValueSet first = sets.getFirst();
+        Type type = first.type;
+        List<EquatableValueSet> inputs = new ArrayList<>(sets.size());
+        for (EquatableValueSet input : sets) {
+            first.checkCompatibility(input);
+            if (input.isNone()) {
+                return input;
+            }
+            if (!input.isAll()) {
+                inputs.add(input);
+            }
+        }
+        if (inputs.isEmpty()) {
+            return all(type);
+        }
+        if (inputs.size() == 1) {
+            return inputs.getFirst();
+        }
+
+        EquatableValueSet smallestIncluded = null;
+        for (EquatableValueSet input : inputs) {
+            if (input.inclusive && (smallestIncluded == null || input.entries.size() < smallestIncluded.entries.size())) {
+                smallestIncluded = input;
+            }
+        }
+
+        if (smallestIncluded != null) {
+            Set<ValueEntry> result = new LinkedHashSet<>(smallestIncluded.entries);
+            for (EquatableValueSet input : inputs) {
+                if (input == smallestIncluded) {
+                    continue;
+                }
+                if (input.inclusive) {
+                    result.retainAll(input.entries);
+                }
+                else {
+                    result.removeAll(input.entries);
+                }
+                if (result.isEmpty()) {
+                    return none(type);
+                }
+            }
+            if (result.size() == smallestIncluded.entries.size()) {
+                return smallestIncluded;
+            }
+            // Drop excess hash table capacity when less than half of the entries survive
+            if (result.size() < smallestIncluded.entries.size() / 2) {
+                result = new LinkedHashSet<>(result);
+            }
+            return new EquatableValueSet(type, true, result, false);
+        }
+
+        EquatableValueSet firstExcluded = inputs.getFirst();
+        Set<ValueEntry> result = new LinkedHashSet<>(firstExcluded.entries);
+        for (int index = 1; index < inputs.size(); index++) {
+            result.addAll(inputs.get(index).entries);
+        }
+        if (result.size() == firstExcluded.entries.size()) {
+            return firstExcluded;
+        }
+        return new EquatableValueSet(type, false, result, false);
+    }
+
     @Override
     public boolean overlaps(ValueSet other)
     {

@@ -354,6 +354,24 @@ public class TracingMetadata
     }
 
     @Override
+    public void prefetchRelations(Session session, Collection<QualifiedObjectName> relations)
+    {
+        Span span = startSpan("prefetchRelations");
+        try (var _ = scopedSpan(span)) {
+            delegate.prefetchRelations(session, relations);
+        }
+    }
+
+    @Override
+    public Map<TableHandle, TableStatistics> fetchTableStatisticsConcurrently(Session session, Collection<TableHandle> tableHandles)
+    {
+        Span span = startSpan("fetchTableStatisticsConcurrently");
+        try (var _ = scopedSpan(span)) {
+            return delegate.fetchTableStatisticsConcurrently(session, tableHandles);
+        }
+    }
+
+    @Override
     public List<QualifiedObjectName> listTables(Session session, QualifiedTablePrefix prefix)
     {
         Span span = startSpan("listTables", prefix);

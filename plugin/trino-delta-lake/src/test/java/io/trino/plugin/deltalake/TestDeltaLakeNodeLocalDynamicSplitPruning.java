@@ -296,7 +296,7 @@ public class TestDeltaLakeNodeLocalDynamicSplitPruning
         }
     }
 
-    private static ParquetWriter createParquetWriter(TrinoOutputFile outputFile, ParquetSchemaConverter schemaConverter)
+    static ParquetWriter createParquetWriter(TrinoOutputFile outputFile, ParquetSchemaConverter schemaConverter)
             throws IOException
     {
         return new ParquetWriter(
@@ -318,6 +318,18 @@ public class TestDeltaLakeNodeLocalDynamicSplitPruning
             List<ColumnHandle> columns,
             DynamicFilter dynamicFilter)
     {
+        return createTestingPageSource(transaction, deltaLakeConfig, split, tableHandle, columns, dynamicFilter, MemoryContext.NO_LIMIT);
+    }
+
+    static ConnectorPageSource createTestingPageSource(
+            HiveTransactionHandle transaction,
+            DeltaLakeConfig deltaLakeConfig,
+            DeltaLakeSplit split,
+            TableHandle tableHandle,
+            List<ColumnHandle> columns,
+            DynamicFilter dynamicFilter,
+            MemoryContext memoryContext)
+    {
         FileFormatDataSourceStats stats = new FileFormatDataSourceStats();
         DeltaLakePageSourceProvider provider = new DeltaLakePageSourceProvider(
                 new DefaultDeltaLakeFileSystemFactory(HDFS_FILE_SYSTEM_FACTORY, new NoOpTableCredentialsProvider()),
@@ -334,7 +346,7 @@ public class TestDeltaLakeNodeLocalDynamicSplitPruning
                 Optional.empty(),
                 columns,
                 dynamicFilter,
-                MemoryContext.NO_LIMIT);
+                memoryContext);
     }
 
     private static TestingConnectorSession getSession(DeltaLakeConfig deltaLakeConfig)

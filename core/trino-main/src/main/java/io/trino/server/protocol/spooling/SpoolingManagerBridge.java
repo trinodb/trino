@@ -23,25 +23,29 @@ import io.trino.spi.spool.SpooledLocation.DirectLocation;
 import io.trino.spi.spool.SpooledSegmentHandle;
 import io.trino.spi.spool.SpoolingContext;
 import io.trino.spi.spool.SpoolingManager;
+import jakarta.ws.rs.BadRequestException;
 import jakarta.ws.rs.ServiceUnavailableException;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.SecretKey;
+import javax.crypto.spec.GCMParameterSpec;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.security.GeneralSecurityException;
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import static io.airlift.slice.Slices.utf8Slice;
+import static com.google.common.base.Preconditions.checkArgument;
 import static io.airlift.slice.Slices.wrappedBuffer;
 import static io.trino.spi.StandardErrorCode.CONFIGURATION_INVALID;
 import static io.trino.spi.spool.SpooledLocation.coordinatorLocation;
-import static java.util.Base64.getUrlDecoder;
-import static java.util.Base64.getUrlEncoder;
+import static io.trino.util.Ciphers.is256BitSecretKeySpec;
 import static java.util.Objects.requireNonNull;
 import static javax.crypto.Cipher.DECRYPT_MODE;
 import static javax.crypto.Cipher.ENCRYPT_MODE;
@@ -49,6 +53,18 @@ import static javax.crypto.Cipher.ENCRYPT_MODE;
 public class SpoolingManagerBridge
         implements SpoolingManager
 {
+    private static final String CIPHER_TRANSFORMATION = "AES/GCM/NoPadding";
+    private static final byte FORMAT_VERSION = 1;
+    private static final int VERSION_LENGTH = 1;
+    private static final int GCM_IV_LENGTH = 12;
+    private static final int HEADER_LENGTH = VERSION_LENGTH + GCM_IV_LENGTH;
+    private static final int GCM_TAG_LENGTH_BYTES = 16;
+    private static final int GCM_TAG_LENGTH_BITS = GCM_TAG_LENGTH_BYTES * Byte.SIZE;
+    private static final int MIN_DECODED_LENGTH = HEADER_LENGTH + GCM_TAG_LENGTH_BYTES;
+    private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+    private static final Base64.Encoder URL_ENCODER = Base64.getUrlEncoder().withoutPadding();
+    private static final Base64.Decoder URL_DECODER = Base64.getUrlDecoder();
+
     private final SpoolingManagerRegistry registry;
     private final SecretKey secretKey;
     private final SegmentRetrievalMode retrievalMode;
@@ -59,7 +75,8 @@ public class SpoolingManagerBridge
         this.registry = requireNonNull(registry, "registry is null");
         requireNonNull(spoolingConfig, "spoolingConfig is null");
         this.retrievalMode = spoolingConfig.getRetrievalMode();
-        this.secretKey = spoolingConfig.getSharedSecretKey();
+        this.secretKey = requireNonNull(spoolingConfig.getSharedSecretKey(), "sharedSecretKey is null");
+        checkArgument(is256BitSecretKeySpec(this.secretKey), "sharedSecretKey must be a 256-bit AES key");
     }
 
     @Override
@@ -135,9 +152,20 @@ public class SpoolingManagerBridge
     private static Slice toUri(SecretKey secretKey, Slice input)
     {
         try {
-            Cipher cipher = Cipher.getInstance("AES");
-            cipher.init(ENCRYPT_MODE, secretKey);
-            return utf8Slice(getUrlEncoder().encodeToString(cipher.doFinal(input.getBytes())));
+            byte[] plaintext = input.getBytes();
+            byte[] iv = new byte[GCM_IV_LENGTH];
+            SECURE_RANDOM.nextBytes(iv);
+
+            Cipher cipher = Cipher.getInstance(CIPHER_TRANSFORMATION);
+            cipher.init(ENCRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_LENGTH_BITS, iv));
+
+            byte[] output = new byte[HEADER_LENGTH + plaintext.length + GCM_TAG_LENGTH_BYTES];
+            output[0] = FORMAT_VERSION;
+            System.arraycopy(iv, 0, output, VERSION_LENGTH, GCM_IV_LENGTH);
+
+            cipher.updateAAD(output, 0, VERSION_LENGTH);
+            cipher.doFinal(plaintext, 0, plaintext.length, output, HEADER_LENGTH);
+            return wrappedBuffer(URL_ENCODER.encode(output));
         }
         catch (GeneralSecurityException e) {
             throw new RuntimeException("Could not encode segment identifier to URI", e);
@@ -151,10 +179,26 @@ public class SpoolingManagerBridge
 
     private static Slice fromUri(SecretKey secretKey, Slice input)
     {
+        byte[] decoded;
         try {
-            Cipher cipher = Cipher.getInstance("AES");
-            cipher.init(DECRYPT_MODE, secretKey);
-            return wrappedBuffer(cipher.doFinal(getUrlDecoder().decode(input.getBytes())));
+            decoded = URL_DECODER.decode(input.getBytes());
+        }
+        catch (IllegalArgumentException e) {
+            throw new BadRequestException("Invalid segment identifier");
+        }
+
+        if (decoded.length < MIN_DECODED_LENGTH || decoded[0] != FORMAT_VERSION) {
+            throw new BadRequestException("Invalid segment identifier");
+        }
+
+        try {
+            Cipher cipher = Cipher.getInstance(CIPHER_TRANSFORMATION);
+            cipher.init(DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_LENGTH_BITS, decoded, VERSION_LENGTH, GCM_IV_LENGTH));
+            cipher.updateAAD(decoded, 0, VERSION_LENGTH);
+            return wrappedBuffer(cipher.doFinal(decoded, HEADER_LENGTH, decoded.length - HEADER_LENGTH));
+        }
+        catch (AEADBadTagException e) {
+            throw new BadRequestException("Invalid segment identifier");
         }
         catch (GeneralSecurityException e) {
             throw new RuntimeException("Could not decode segment identifier from URI", e);

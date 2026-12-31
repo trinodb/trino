@@ -266,6 +266,9 @@ public class FileSystemExchangeSink
         private SliceOutput currentBuffer;
         @GuardedBy("this")
         private final List<ExchangeStorageWriter> writers = new ArrayList<>();
+        // Holds each page's length prefix, which goes through writeInternal because it can span two buffers
+        @GuardedBy("this")
+        private final Slice sizeSlice = Slices.allocate(Integer.BYTES);
         @GuardedBy("this")
         private boolean closed;
 
@@ -318,7 +321,6 @@ public class FileSystemExchangeSink
                 currentBuffer = null;
             }
 
-            Slice sizeSlice = Slices.allocate(Integer.BYTES);
             sizeSlice.setInt(0, data.length());
             writeInternal(sizeSlice);
             writeInternal(data);
@@ -356,7 +358,7 @@ public class FileSystemExchangeSink
 
         public synchronized long getRetainedSize()
         {
-            return INSTANCE_SIZE + estimatedSizeOf(writers, ExchangeStorageWriter::getRetainedSize);
+            return INSTANCE_SIZE + sizeSlice.getRetainedSize() + estimatedSizeOf(writers, ExchangeStorageWriter::getRetainedSize);
         }
 
         @GuardedBy("this")
@@ -380,7 +382,7 @@ public class FileSystemExchangeSink
                     }
                 }
                 int writableBytes = min(currentBuffer.writableBytes(), slice.length() - position);
-                currentBuffer.writeBytes(slice.getBytes(position, writableBytes));
+                currentBuffer.writeBytes(slice, position, writableBytes);
                 position += writableBytes;
 
                 flushIfNeeded(false);

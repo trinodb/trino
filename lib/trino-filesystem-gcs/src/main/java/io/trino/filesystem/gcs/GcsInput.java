@@ -17,22 +17,19 @@ import com.google.cloud.ReadChannel;
 import com.google.cloud.storage.Blob;
 import com.google.cloud.storage.BlobId;
 import com.google.cloud.storage.Storage;
-import com.google.cloud.storage.Storage.BlobGetOption;
-import com.google.cloud.storage.StorageException;
 import io.trino.filesystem.TrinoInput;
 import io.trino.filesystem.encryption.EncryptionKey;
 
 import java.io.EOFException;
-import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.Optional;
 import java.util.OptionalLong;
 
-import static io.trino.filesystem.gcs.GcsUtils.encodedKey;
+import static io.trino.filesystem.gcs.GcsUtils.blobGetOptions;
 import static io.trino.filesystem.gcs.GcsUtils.getBlobOrThrow;
 import static io.trino.filesystem.gcs.GcsUtils.getReadChannel;
-import static io.trino.filesystem.gcs.GcsUtils.handleGcsException;
+import static io.trino.filesystem.gcs.GcsUtils.handleReadException;
 import static java.lang.Math.addExact;
 import static java.lang.Math.max;
 import static java.lang.Math.min;
@@ -44,16 +41,16 @@ final class GcsInput
 {
     private final GcsLocation location;
     private final Storage storage;
-    private final OptionalLong length;
     private final Optional<EncryptionKey> key;
+    private OptionalLong length;
     private boolean closed;
 
     public GcsInput(GcsLocation location, Storage storage, OptionalLong length, Optional<EncryptionKey> key)
     {
         this.location = requireNonNull(location, "location is null");
         this.storage = requireNonNull(storage, "storage is null");
-        this.length = requireNonNull(length, "length is null");
         this.key = requireNonNull(key, "key is null");
+        this.length = requireNonNull(length, "length is null");
     }
 
     @Override
@@ -76,7 +73,7 @@ final class GcsInput
             }
         }
         catch (IOException | RuntimeException e) {
-            throw handleReadException(e);
+            throw handleReadException(e, location);
         }
     }
 
@@ -94,18 +91,19 @@ final class GcsInput
             return readNBytes(readChannel, buffer, bufferOffset, bufferLength);
         }
         catch (IOException | RuntimeException e) {
-            throw handleReadException(e);
+            throw handleReadException(e, location);
         }
     }
 
     private ReadChannel openReadChannel(long position, int bufferLength)
             throws IOException
     {
-        OptionalLong limit = readLimit(position, bufferLength, length);
         if (length.isPresent() && position < length.orElseThrow()) {
-            return getReadChannel(storage, BlobId.of(location.bucket(), location.path()), location, length.orElseThrow(), position, bufferLength, limit, key);
+            OptionalLong limit = readLimit(position, bufferLength, length.orElseThrow());
+            return getReadChannel(storage, BlobId.of(location.bucket(), location.path()), position, bufferLength, limit, key);
         }
-        Blob blob = getBlobOrThrow(storage, location, blobGetOptions());
+        Blob blob = fetchBlob();
+        OptionalLong limit = readLimit(position, bufferLength, length.orElseThrow());
         return getReadChannel(blob, location, position, bufferLength, limit, key);
     }
 
@@ -115,28 +113,20 @@ final class GcsInput
         if (length.isPresent() && length.orElseThrow() > 0) {
             return openReadChannel(max(0, length.orElseThrow() - bufferLength), bufferLength);
         }
-        Blob blob = getBlobOrThrow(storage, location, blobGetOptions());
-        long offset = max(0, length.orElse(blob.getSize()) - bufferLength);
-        return getReadChannel(blob, location, offset, bufferLength, readLimit(offset, bufferLength, OptionalLong.of(blob.getSize())), key);
+        Blob blob = fetchBlob();
+        long offset = max(0, length.orElseThrow() - bufferLength);
+        return getReadChannel(blob, location, offset, bufferLength, readLimit(offset, bufferLength, blob.getSize()), key);
     }
 
-    private IOException handleReadException(Exception exception)
+    private Blob fetchBlob()
             throws IOException
     {
-        for (Throwable cause = exception; cause != null; cause = cause.getCause()) {
-            if (cause instanceof StorageException storageException) {
-                if (storageException.getCode() == 404) {
-                    FileNotFoundException fileNotFoundException = new FileNotFoundException("File %s not found".formatted(location));
-                    fileNotFoundException.initCause(exception);
-                    return fileNotFoundException;
-                }
-                return handleGcsException(storageException, "reading file", location);
-            }
+        Blob blob = getBlobOrThrow(storage, location, blobGetOptions(key));
+        long blobSize = requireNonNull(blob.getSize(), "blob size is null");
+        if (length.isEmpty()) {
+            length = OptionalLong.of(blobSize);
         }
-        if (exception instanceof IOException ioException) {
-            return ioException;
-        }
-        return handleGcsException((RuntimeException) exception, "reading file", location);
+        return blob;
     }
 
     private void ensureOpen()
@@ -174,19 +164,8 @@ final class GcsInput
         return readSize;
     }
 
-    private BlobGetOption[] blobGetOptions()
+    private static OptionalLong readLimit(long position, int length, long fileSize)
     {
-        return key
-                .map(encryption -> new BlobGetOption[] {BlobGetOption.decryptionKey(encodedKey(encryption))})
-                .orElseGet(() -> new BlobGetOption[0]);
-    }
-
-    private static OptionalLong readLimit(long position, int length, OptionalLong fileSize)
-    {
-        long limit = addExact(position, length);
-        if (fileSize.isPresent()) {
-            limit = min(limit, fileSize.orElseThrow());
-        }
-        return OptionalLong.of(limit);
+        return OptionalLong.of(min(addExact(position, length), fileSize));
     }
 }

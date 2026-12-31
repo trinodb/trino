@@ -100,7 +100,7 @@ public class QueryManagerConfig
     private int maxSplitManagerCallbackThreads = 100;
 
     private Duration remoteTaskMaxErrorDuration = new Duration(1, MINUTES);
-    private int remoteTaskMaxCallbackThreads = 1000;
+    private int remoteTaskMaxCallbackThreads = max(16, getRuntime().availableProcessors());
 
     private String queryExecutionPolicy = "phased";
     private Duration queryMaxRunTime = new Duration(100, TimeUnit.DAYS);

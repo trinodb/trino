@@ -13,6 +13,7 @@
  */
 package io.trino.execution.executor.scheduler;
 
+import org.assertj.core.api.Condition;
 import org.junit.jupiter.api.Test;
 
 import java.util.Set;
@@ -22,8 +23,10 @@ import java.util.concurrent.ThreadPoolExecutor;
 
 import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.trino.testing.assertions.Assert.assertEventually;
+import static java.lang.Thread.State.TIMED_WAITING;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.MINUTES;
+import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -45,24 +48,34 @@ public class TestStaggeredExitSynchronousQueue
     public void testIdleThreadWaitingToExitRunsNewTask()
             throws Exception
     {
-        ThreadPoolExecutor executor = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 1, MILLISECONDS, new StaggeredExitSynchronousQueue(1, MINUTES));
-        Set<Thread> workers = ConcurrentHashMap.newKeySet();
+        // zero keep-alive, so only the staggered-exit poll can put a worker in TIMED_WAITING
+        ThreadPoolExecutor executor = new ThreadPoolExecutor(0, Integer.MAX_VALUE, 0, NANOSECONDS, new StaggeredExitSynchronousQueue(1, MINUTES));
         CountDownLatch release = new CountDownLatch(1);
-        for (int i = 0; i < 3; i++) {
-            executor.execute(() -> {
-                workers.add(Thread.currentThread());
-                awaitUninterruptibly(release);
+        try {
+            Set<Thread> workers = ConcurrentHashMap.newKeySet();
+            for (int i = 0; i < 3; i++) {
+                executor.execute(() -> {
+                    workers.add(Thread.currentThread());
+                    awaitUninterruptibly(release);
+                });
+            }
+            assertEventually(() -> assertThat(workers).hasSize(3));
+            release.countDown();
+
+            assertEventually(() -> {
+                assertThat(executor.getPoolSize()).isEqualTo(2);
+                assertThat(workers)
+                        .extracting(Thread::getState)
+                        .haveExactly(2, new Condition<>(TIMED_WAITING::equals, "TIMED_WAITING"));
             });
+            Thread reused = executor.submit(Thread::currentThread).get(10, SECONDS);
+            assertThat(workers).contains(reused);
+            assertThat(executor.getPoolSize()).isEqualTo(2);
         }
-        assertEventually(() -> assertThat(workers).hasSize(3));
-        release.countDown();
-
-        assertEventually(() -> assertThat(executor.getPoolSize()).isEqualTo(2));
-        Thread reused = executor.submit(Thread::currentThread).get(10, SECONDS);
-        assertThat(workers).contains(reused);
-        assertThat(executor.getPoolSize()).isEqualTo(2);
-
-        executor.shutdownNow();
+        finally {
+            release.countDown();
+            executor.shutdownNow();
+        }
         assertThat(executor.awaitTermination(10, SECONDS)).isTrue();
     }
 }

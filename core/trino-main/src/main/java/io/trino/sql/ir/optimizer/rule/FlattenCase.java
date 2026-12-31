@@ -14,6 +14,7 @@
 package io.trino.sql.ir.optimizer.rule;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import io.trino.Session;
 import io.trino.sql.ir.Case;
 import io.trino.sql.ir.Expression;
@@ -25,6 +26,7 @@ import io.trino.sql.planner.SymbolAllocator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /// Flatten a Case nested in the default of another Case. E.g.,
 /// - `Case([When(a, r1)], Case([When(b, r2)], d)) -> Case([When(a, r1), When(b, r2)], d)`
@@ -34,6 +36,12 @@ import java.util.Optional;
 public class FlattenCase
         implements IrOptimizerRule
 {
+    @Override
+    public Set<Class<? extends Expression>> expressionTypes()
+    {
+        return ImmutableSet.of(Case.class);
+    }
+
     @Override
     public Optional<Expression> apply(Expression expression, Session session, SymbolAllocator symbolAllocator, Map<Symbol, Expression> bindings)
     {

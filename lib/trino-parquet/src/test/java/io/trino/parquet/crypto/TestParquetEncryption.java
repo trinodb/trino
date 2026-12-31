@@ -15,10 +15,15 @@ package io.trino.parquet.crypto;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.ImmutableSet;
+import io.airlift.slice.Slice;
+import io.airlift.slice.Slices;
+import io.trino.parquet.BloomFilterStore;
 import io.trino.parquet.Column;
 import io.trino.parquet.ParquetDataSource;
 import io.trino.parquet.ParquetReaderOptions;
 import io.trino.parquet.PrimitiveField;
+import io.trino.parquet.metadata.BlockMetadata;
 import io.trino.parquet.metadata.ColumnChunkMetadata;
 import io.trino.parquet.metadata.ParquetMetadata;
 import io.trino.parquet.predicate.TupleDomainParquetPredicate;
@@ -26,15 +31,18 @@ import io.trino.parquet.reader.FileParquetDataSource;
 import io.trino.parquet.reader.MetadataReader;
 import io.trino.parquet.reader.ParquetReader;
 import io.trino.parquet.reader.RowGroupInfo;
+import io.trino.parquet.reader.TrackingParquetDataSource;
 import io.trino.spi.block.Block;
 import io.trino.spi.block.IntArrayBlock;
 import io.trino.spi.connector.SourcePage;
+import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.testing.services.junit.SequentialMethods;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.Encoding;
+import org.apache.parquet.column.values.bloomfilter.BloomFilter;
 import org.apache.parquet.crypto.ColumnEncryptionProperties;
 import org.apache.parquet.crypto.FileEncryptionProperties;
 import org.apache.parquet.crypto.ParquetCipher;
@@ -51,24 +59,33 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.IOException;
+import java.io.RandomAccessFile;
+import java.io.UncheckedIOException;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalInt;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
+import static com.google.common.collect.Iterables.getOnlyElement;
 import static io.trino.memory.context.AggregatedMemoryContext.newSimpleAggregatedMemoryContext;
 import static io.trino.parquet.ParquetReaderUtils.isOnlyDictionaryEncodingPages;
+import static io.trino.parquet.crypto.AesCipherUtils.SIZE_LENGTH;
 import static io.trino.parquet.predicate.PredicateUtils.getFilteredRowGroups;
 import static io.trino.spi.predicate.Domain.singleValue;
 import static io.trino.spi.type.IntegerType.INTEGER;
 import static java.nio.charset.StandardCharsets.UTF_8;
 import static java.nio.file.Files.createTempFile;
+import static org.apache.parquet.column.values.bloomfilter.BlockSplitBloomFilter.UPPER_BOUND_BYTES;
 import static org.apache.parquet.hadoop.ParquetFileWriter.Mode.OVERWRITE;
 import static org.apache.parquet.hadoop.metadata.CompressionCodecName.SNAPPY;
 import static org.apache.parquet.hadoop.metadata.CompressionCodecName.UNCOMPRESSED;
@@ -548,7 +565,7 @@ public final class TestParquetEncryption
 
         int missingAge = 7;
         int missingId = 3;
-        writeTwoColumnEncryptedBloomFile(file, missingAge, missingId);
+        writeTwoColumnEncryptedBloomFile(file, missingAge, missingId, ParquetCipher.AES_GCM_CTR_V1);
         assertBloomFiltersPresent(file);
 
         try (ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.builder().build())) {
@@ -628,6 +645,240 @@ public final class TestParquetEncryption
                     200,
                     ParquetReaderOptions.builder().build()))
                     .hasMessageMatching("(?s).*access.*column.*id.*|.*decrypt.*id.*|.*key.*id.*");
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(ParquetCipher.class)
+    void testEncryptedBloomFilterCoalescedReads(ParquetCipher cipher)
+            throws IOException
+    {
+        File file = createTempFile("pme-bloom-coalesced", ".parquet").toFile();
+        file.deleteOnExit();
+
+        int missingAge = 7;
+        int missingId = 3;
+        writeTwoColumnEncryptedBloomFile(file, missingAge, missingId, cipher);
+
+        AtomicInteger reads = new AtomicInteger();
+        try (ParquetDataSource dataSource = new FileParquetDataSource(file, ParquetReaderOptions.builder().build())
+        {
+            @Override
+            protected void readInternal(long position, byte[] buffer, int bufferOffset, int bufferLength)
+                    throws IOException
+            {
+                reads.incrementAndGet();
+                super.readInternal(position, buffer, bufferOffset, bufferLength);
+            }
+        }) {
+            FileDecryptionProperties properties = FileDecryptionProperties.builder()
+                    .withKeyRetriever(new TestingKeyRetriever(
+                            Optional.of(KEY_FOOT),
+                            Optional.of(KEY_AGE),
+                            Optional.of(KEY_ID)))
+                    .withCheckFooterIntegrity(true)
+                    .build();
+
+            ParquetMetadata metadata = MetadataReader.readFooter(dataSource, ParquetReaderOptions.defaultOptions(), Optional.empty(), Optional.of(properties));
+            BlockMetadata block = getOnlyElement(metadata.getBlocks());
+            ColumnChunkMetadata ageChunk = block.columns().stream()
+                    .filter(column -> column.getPath().equals(AGE_PATH))
+                    .findFirst()
+                    .orElseThrow();
+
+            int recordedLength = ageChunk.getBloomFilterLength();
+            assertThat(recordedLength).isGreaterThan(0);
+
+            // Normal recordedLength: encrypted header and bitset are fetched in a single readFully
+            reads.set(0);
+            BloomFilter bloomFilter = new BloomFilterStore(dataSource, block, ImmutableSet.of(AGE_PATH), metadata.getDecryptionContext())
+                    .getBloomFilter(AGE_PATH)
+                    .orElseThrow();
+            assertThat(reads.get()).isEqualTo(1);
+            assertThat(bloomFilter.findHash(bloomFilter.hash(5))).isTrue();
+            assertThat(bloomFilter.findHash(bloomFilter.hash(missingAge))).isFalse();
+            byte[] expectedBitset = toBitsetBytes(bloomFilter);
+
+            // Unset recordedLength (-1): header prefetch + 1 fallback read sized from the authenticated header
+            ageChunk.setBloomFilterLength(-1);
+            reads.set(0);
+            assertThat(readEncryptedBloomFilterBitset(dataSource, block, metadata.getDecryptionContext(), AGE_PATH)).isEqualTo(expectedBitset);
+            assertThat(reads.get()).isEqualTo(2);
+
+            // Truncated recordedLength (actual - 1): falls back to 1 read for the bitset
+            ageChunk.setBloomFilterLength(recordedLength - 1);
+            reads.set(0);
+            assertThat(readEncryptedBloomFilterBitset(dataSource, block, metadata.getDecryptionContext(), AGE_PATH)).isEqualTo(expectedBitset);
+            assertThat(reads.get()).isEqualTo(2);
+
+            // Length shorter than header: ignored in favor of header prefetch + 1 fallback read
+            ageChunk.setBloomFilterLength(1);
+            reads.set(0);
+            assertThat(readEncryptedBloomFilterBitset(dataSource, block, metadata.getDecryptionContext(), AGE_PATH)).isEqualTo(expectedBitset);
+            assertThat(reads.get()).isEqualTo(2);
+
+            // Slightly oversized recordedLength (actual + 10, within file): single readFully, trailing bytes ignored
+            assertThat(ageChunk.getBloomFilterOffset() + recordedLength + 10).isLessThanOrEqualTo(dataSource.getEstimatedSize());
+            ageChunk.setBloomFilterLength(recordedLength + 10);
+            reads.set(0);
+            assertThat(readEncryptedBloomFilterBitset(dataSource, block, metadata.getDecryptionContext(), AGE_PATH)).isEqualTo(expectedBitset);
+            assertThat(reads.get()).isEqualTo(1);
+
+            // Length beyond maximum Bloom filter size: ignored in favor of header prefetch + 1 fallback read
+            ageChunk.setBloomFilterLength(Integer.MAX_VALUE);
+            reads.set(0);
+            assertThat(readEncryptedBloomFilterBitset(dataSource, block, metadata.getDecryptionContext(), AGE_PATH)).isEqualTo(expectedBitset);
+            assertThat(reads.get()).isEqualTo(2);
+
+            // Oversized recordedLength larger than remaining file size: clamped to file size without EOFException
+            assertThat((long) UPPER_BOUND_BYTES).isGreaterThan(dataSource.getEstimatedSize());
+            ageChunk.setBloomFilterLength(UPPER_BOUND_BYTES);
+            reads.set(0);
+            assertThat(readEncryptedBloomFilterBitset(dataSource, block, metadata.getDecryptionContext(), AGE_PATH)).isEqualTo(expectedBitset);
+            assertThat(reads.get()).isEqualTo(1);
+
+            // Corrupt bitset length prefix is rejected without allocating based on the stored prefix
+            int encryptedHeaderSize = dataSource.readFully(ageChunk.getBloomFilterOffset(), SIZE_LENGTH).getInt(0);
+            long bitsetPrefixOffset = ageChunk.getBloomFilterOffset() + SIZE_LENGTH + encryptedHeaderSize;
+            try (RandomAccessFile randomAccessFile = new RandomAccessFile(file, "rw")) {
+                randomAccessFile.seek(bitsetPrefixOffset);
+                randomAccessFile.write(new byte[] {(byte) 0xFF, (byte) 0xFF, (byte) 0xFF, 0x7F});
+            }
+            ageChunk.setBloomFilterLength(recordedLength);
+            assertThatThrownBy(() -> readEncryptedBloomFilterBitset(dataSource, block, metadata.getDecryptionContext(), AGE_PATH))
+                    .isInstanceOf(UncheckedIOException.class)
+                    .hasMessage("Failed to read Bloom filter data")
+                    .cause()
+                    .isInstanceOf(IOException.class)
+                    .hasMessageContaining("Wrong length of encrypted bloom filter bitset");
+        }
+    }
+
+    @Test
+    void encryptedColumnIndexPruning()
+            throws IOException
+    {
+        File file = createTempFile("pme-column-index", ".parquet").toFile();
+        file.deleteOnExit();
+
+        writeSingleColumnFile(file, /*compressed*/ false, /*encryptFooter*/ true, /*columnEncryptedWithFooterKey*/ false, Optional.empty(), () -> range(0, 1000), OptionalInt.empty(), OptionalInt.empty());
+
+        List<Integer> values = readSingleColumnFile(
+                file,
+                new TestingKeyRetriever(Optional.of(KEY_FOOT), Optional.of(KEY_AGE), Optional.empty()),
+                /*checkFooterIntegrity*/ true,
+                Optional.empty(),
+                Domain.multipleValues(INTEGER, List.of(350L, 750L)));
+
+        // the pages before, between, and after the matching pages are skipped
+        assertThat(values)
+                .contains(350, 750)
+                .doesNotContain(0, 550, 999);
+    }
+
+    @ParameterizedTest(name = "encryptFooter={0}")
+    @CsvSource({"false", "true"})
+    void encryptedPageIndexesServedFromTailRead(boolean encryptFooter)
+            throws IOException
+    {
+        File file = createTempFile("pme-prefetched-page-index", ".parquet").toFile();
+        file.deleteOnExit();
+
+        // Values [0..499] and [1000..1499] leave a gap [500..999] inside row group min/max [0, 1499]
+        writeSingleColumnFile(
+                file,
+                false,
+                encryptFooter,
+                false,
+                Optional.empty(),
+                () -> ImmutableList.<Integer>builder()
+                        .addAll(range(0, 500))
+                        .addAll(range(1000, 1500))
+                        .build(),
+                OptionalInt.empty(),
+                OptionalInt.of(64));
+
+        Slice fileBytes = Slices.wrappedBuffer(Files.readAllBytes(file.toPath()));
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        TrackingParquetDataSource source = new TrackingParquetDataSource(fileBytes, options);
+
+        FileDecryptionProperties decryptionProperties = FileDecryptionProperties.builder()
+                .withKeyRetriever(new TestingKeyRetriever(Optional.of(KEY_FOOT), Optional.of(KEY_AGE), Optional.empty()))
+                .withCheckFooterIntegrity(true)
+                .build();
+
+        ParquetMetadata metadata = MetadataReader.readFooter(source, options, Optional.empty(), Optional.of(decryptionProperties));
+        assertThat(metadata.getPrefetchedPageIndexes()).isPresent();
+        assertThat(source.getRangeReads()).isEmpty();
+
+        ColumnDescriptor ageDescriptor = new ColumnDescriptor(
+                new String[] {"age"},
+                Types.required(PrimitiveType.PrimitiveTypeName.INT32).named("age"),
+                0,
+                0);
+
+        // Predicate in the gap [500..999]: row group stats keep it, encrypted ColumnIndex prunes it with zero range reads
+        TupleDomain<ColumnDescriptor> gapDomain = TupleDomain.withColumnDomains(ImmutableMap.of(ageDescriptor, singleValue(INTEGER, 750L)));
+        TupleDomainParquetPredicate gapPredicate = new TupleDomainParquetPredicate(gapDomain, ImmutableList.of(ageDescriptor), UTC);
+        List<RowGroupInfo> gapRowGroups = getFilteredRowGroups(
+                0,
+                source.getEstimatedSize(),
+                source,
+                metadata,
+                List.of(gapDomain),
+                List.of(gapPredicate),
+                ImmutableMap.of(ImmutableList.of("age"), ageDescriptor),
+                UTC,
+                200,
+                options);
+        assertThat(gapRowGroups).isEmpty();
+        assertThat(source.getRangeReads()).isEmpty();
+
+        // Predicate matching page 0: encrypted ColumnIndex and OffsetIndex are served from the prefetched tail without extra range reads
+        TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(ImmutableMap.of(ageDescriptor, singleValue(INTEGER, 0L)));
+        TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(domain, ImmutableList.of(ageDescriptor), UTC);
+        List<RowGroupInfo> rowGroups = getFilteredRowGroups(
+                0,
+                source.getEstimatedSize(),
+                source,
+                metadata,
+                List.of(domain),
+                List.of(predicate),
+                ImmutableMap.of(ImmutableList.of("age"), ageDescriptor),
+                UTC,
+                200,
+                options);
+
+        assertThat(rowGroups).hasSize(1);
+        assertThat(source.getRangeReads()).isEmpty();
+
+        PrimitiveField field = new PrimitiveField(INTEGER, true, ageDescriptor, 0);
+        try (ParquetReader reader = new ParquetReader(
+                Optional.ofNullable(metadata.getFileMetaData().getCreatedBy()),
+                List.of(new Column("age", field)),
+                false,
+                rowGroups,
+                source,
+                UTC,
+                newSimpleAggregatedMemoryContext(),
+                options,
+                RuntimeException::new,
+                List.of(predicate),
+                Optional.empty(),
+                metadata.getDecryptionContext())) {
+            List<Integer> values = new ArrayList<>();
+            SourcePage page = reader.nextPage();
+            while (page != null) {
+                Block block = page.getBlock(0);
+                for (int i = 0; i < block.getPositionCount(); i++) {
+                    values.add(INTEGER.getInt(block, i));
+                }
+                page = reader.nextPage();
+            }
+            assertThat(values)
+                    .contains(0)
+                    .doesNotContain(499, 1000)
+                    .hasSizeLessThan(500);
         }
     }
 
@@ -793,12 +1044,12 @@ public final class TestParquetEncryption
         }
     }
 
-    private static void writeTwoColumnEncryptedBloomFile(File target, int missingAge, int missingId)
+    private static void writeTwoColumnEncryptedBloomFile(File target, int missingAge, int missingId, ParquetCipher cipher)
             throws IOException
     {
         // Encryption: both columns with different keys; encrypted footer
         FileEncryptionProperties fileEncryption = FileEncryptionProperties.builder(KEY_FOOT)
-                .withAlgorithm(ParquetCipher.AES_GCM_CTR_V1)
+                .withAlgorithm(cipher)
                 .withEncryptedColumns(ImmutableMap.of(
                         AGE_PATH, ColumnEncryptionProperties.builder(AGE_PATH).withKey(KEY_AGE).build(),
                         ID_PATH, ColumnEncryptionProperties.builder(ID_PATH).withKey(KEY_ID).build()))
@@ -878,6 +1129,17 @@ public final class TestParquetEncryption
             Optional<byte[]> aadPrefix)
             throws IOException
     {
+        return readSingleColumnFile(file, keyRetriever, checkFooterIntegrity, aadPrefix, Domain.all(INTEGER));
+    }
+
+    private static List<Integer> readSingleColumnFile(
+            File file,
+            DecryptionKeyRetriever keyRetriever,
+            boolean checkFooterIntegrity,
+            Optional<byte[]> aadPrefix,
+            Domain ageDomain)
+            throws IOException
+    {
         ParquetDataSource source = new FileParquetDataSource(file, ParquetReaderOptions.builder().build());
 
         FileDecryptionProperties.Builder properties = FileDecryptionProperties
@@ -897,7 +1159,7 @@ public final class TestParquetEncryption
         Map<List<String>, ColumnDescriptor> byPath = ImmutableMap.of(
                 ImmutableList.of("age"), descriptor);
 
-        TupleDomain<ColumnDescriptor> domain = TupleDomain.all();
+        TupleDomain<ColumnDescriptor> domain = TupleDomain.withColumnDomains(ImmutableMap.of(descriptor, ageDomain));
         TupleDomainParquetPredicate predicate = new TupleDomainParquetPredicate(
                 domain, ImmutableList.of(descriptor), UTC);
 
@@ -1056,6 +1318,27 @@ public final class TestParquetEncryption
             out.add(i);
         }
         return out;
+    }
+
+    private static byte[] readEncryptedBloomFilterBitset(
+            ParquetDataSource dataSource,
+            BlockMetadata block,
+            Optional<FileDecryptionContext> decryptionContext,
+            ColumnPath path)
+            throws IOException
+    {
+        BloomFilter bloomFilter = new BloomFilterStore(dataSource, block, ImmutableSet.of(path), decryptionContext)
+                .getBloomFilter(path)
+                .orElseThrow();
+        return toBitsetBytes(bloomFilter);
+    }
+
+    private static byte[] toBitsetBytes(BloomFilter bloomFilter)
+            throws IOException
+    {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        bloomFilter.writeTo(out);
+        return out.toByteArray();
     }
 
     private static final class TestingKeyRetriever

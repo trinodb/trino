@@ -13,9 +13,6 @@
  */
 package io.trino.plugin.hive.parquet;
 
-import io.trino.testing.services.junit.SequentialMethods;
-
-@SequentialMethods
 public class TestFullParquetReader
         extends AbstractTestParquetReader
 {

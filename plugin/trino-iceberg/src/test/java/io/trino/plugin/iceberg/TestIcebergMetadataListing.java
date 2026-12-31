@@ -84,11 +84,11 @@ public class TestIcebergMetadataListing
     public void setUp()
     {
         assertQuerySucceeds("CREATE SCHEMA hive.test_schema");
-        assertQuerySucceeds("CREATE TABLE iceberg.test_schema.iceberg_table1 (_string VARCHAR, _integer INTEGER)");
+        assertQuerySucceeds("CREATE TABLE iceberg.test_schema.iceberg_table1 (_string VARCHAR, _integer INTEGER) COMMENT 'Iceberg table comment'");
         assertQuerySucceeds("CREATE TABLE iceberg.test_schema.iceberg_table2 (_double DOUBLE) WITH (partitioning = ARRAY['_double'])");
-        assertQuerySucceeds("CREATE MATERIALIZED VIEW iceberg.test_schema.iceberg_materialized_view AS " +
+        assertQuerySucceeds("CREATE MATERIALIZED VIEW iceberg.test_schema.iceberg_materialized_view COMMENT 'Iceberg MV comment' AS " +
                 "SELECT * FROM iceberg.test_schema.iceberg_table1");
-        assertQuerySucceeds("CREATE VIEW iceberg.test_schema.iceberg_view AS SELECT * FROM iceberg.test_schema.iceberg_table1");
+        assertQuerySucceeds("CREATE VIEW iceberg.test_schema.iceberg_view COMMENT 'Iceberg view comment' AS SELECT * FROM iceberg.test_schema.iceberg_table1");
 
         assertQuerySucceeds("CREATE TABLE hive.test_schema.hive_table (_double DOUBLE)");
         assertQuerySucceeds("CREATE VIEW hive.test_schema.hive_view AS SELECT * FROM hive.test_schema.hive_table");
@@ -145,6 +145,20 @@ public class TestIcebergMetadataListing
                         "('iceberg_view', '_string'), " +
                         "('iceberg_view', '_integer'), " +
                         "('hive_view', '_double')");
+    }
+
+    @Test
+    public void testTableCommentListing()
+    {
+        assertQuery(
+                "SELECT table_name, comment FROM system.metadata.table_comments WHERE catalog_name = 'iceberg' AND schema_name = 'test_schema'",
+                "VALUES " +
+                        "('iceberg_table1', 'Iceberg table comment'), " +
+                        "('iceberg_table2', CAST(NULL AS VARCHAR)), " +
+                        "('iceberg_materialized_view', 'Iceberg MV comment'), " +
+                        "('iceberg_view', 'Iceberg view comment'), " +
+                        "('hive_table', CAST(NULL AS VARCHAR)), " +
+                        "('hive_view', CAST(NULL AS VARCHAR))");
     }
 
     @Test
