@@ -314,8 +314,12 @@ public final class DateTimeFunctions
         };
 
         long picosOfSecond = zonedDatetime.getNano() * ((long) PICOSECONDS_PER_NANOSECOND);
-        TimeZoneKey zone = TimeZoneKey.getTimeZoneKey(zonedDatetime.getZone().getId());
-        return LongTimestampWithTimeZone.fromEpochSecondsAndFraction(zonedDatetime.toEpochSecond(), picosOfSecond, zone);
+        try {
+            return DateTimes.longTimestampWithTimeZone(zonedDatetime.toEpochSecond(), picosOfSecond, zonedDatetime.getZone());
+        }
+        catch (IllegalArgumentException e) {
+            throw new TrinoException(INVALID_FUNCTION_ARGUMENT, e);
+        }
     }
 
     @ScalarFunction("from_iso8601_date")
