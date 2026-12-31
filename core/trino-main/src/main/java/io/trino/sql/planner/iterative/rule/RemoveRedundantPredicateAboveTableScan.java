@@ -14,7 +14,6 @@
 package io.trino.sql.planner.iterative.rule;
 
 import com.google.common.collect.ImmutableBiMap;
-import com.google.common.collect.ImmutableList;
 import io.trino.Session;
 import io.trino.matching.Capture;
 import io.trino.matching.Captures;
@@ -34,11 +33,11 @@ import io.trino.sql.planner.plan.FilterNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.sql.planner.plan.ValuesNode;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.matching.Capture.newCapture;
 import static io.trino.spi.predicate.TupleDomain.intersect;
@@ -50,10 +49,7 @@ import static io.trino.sql.planner.iterative.rule.PushPredicateIntoTableScan.cre
 import static io.trino.sql.planner.plan.Patterns.filter;
 import static io.trino.sql.planner.plan.Patterns.source;
 import static io.trino.sql.planner.plan.Patterns.tableScan;
-import static java.lang.Boolean.FALSE;
 import static java.util.Objects.requireNonNull;
-import static java.util.stream.Collectors.groupingBy;
-import static java.util.stream.Collectors.toList;
 
 public class RemoveRedundantPredicateAboveTableScan
         implements Rule<FilterNode>
@@ -151,16 +147,19 @@ public class RemoveRedundantPredicateAboveTableScan
 
     private ExtractionResult getFullyExtractedPredicates(Session session, Expression predicate)
     {
-        Map<Boolean, List<ExtractionResult>> extractedPredicates = extractConjuncts(predicate).stream()
-                .map(conjunct -> DomainTranslator.getExtractionResult(plannerContext, session, conjunct))
-                .collect(groupingBy(result -> result.remainingExpression().equals(Booleans.TRUE), toList()));
-        return new ExtractionResult(
-                intersect(extractedPredicates.getOrDefault(Boolean.TRUE, ImmutableList.of()).stream()
-                        .map(ExtractionResult::tupleDomain)
-                        .collect(toImmutableList())),
-                combineConjuncts(
-                        extractedPredicates.getOrDefault(FALSE, ImmutableList.of()).stream()
-                                .map(ExtractionResult::remainingExpression)
-                                .collect(toImmutableList())));
+        List<TupleDomain<Symbol>> domains = new ArrayList<>();
+        List<Expression> remaining = new ArrayList<>();
+        for (Expression conjunct : extractConjuncts(predicate)) {
+            ExtractionResult result = DomainTranslator.getExtractionResult(plannerContext, session, conjunct);
+            if (result.remainingExpression().equals(Booleans.TRUE)) {
+                domains.add(result.tupleDomain());
+            }
+            else {
+                // Only fully extracted conjuncts participate in the redundancy check.
+                // Keep the others whole because the remainder alone can admit extra rows.
+                remaining.add(conjunct);
+            }
+        }
+        return new ExtractionResult(intersect(domains), combineConjuncts(remaining));
     }
 }
