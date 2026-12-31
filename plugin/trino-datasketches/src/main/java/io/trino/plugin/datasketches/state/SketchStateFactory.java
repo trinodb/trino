@@ -15,6 +15,8 @@ package io.trino.plugin.datasketches.state;
 
 import io.airlift.slice.Slice;
 import io.airlift.slice.Slices;
+import io.trino.array.IntBigArray;
+import io.trino.array.LongBigArray;
 import io.trino.array.ObjectBigArray;
 import io.trino.spi.function.AccumulatorStateFactory;
 import io.trino.spi.function.GroupedAccumulatorState;
@@ -46,22 +48,24 @@ public class SketchStateFactory
             implements GroupedAccumulatorState, SketchState
     {
         private static final long INSTANCE_SIZE = instanceSize(GroupedSketchState.class);
-        private int nominalEntries;
-        private long seed;
-        private long groupId;
+        private final IntBigArray nominalEntries = new IntBigArray();
+        private final LongBigArray seeds = new LongBigArray();
         private final ObjectBigArray<ThetaUnion> unions = new ObjectBigArray<>();
+        private long groupId;
         private long totalUnionSize;
 
         @Override
         public void ensureCapacity(int size)
         {
+            nominalEntries.ensureCapacity(size);
+            seeds.ensureCapacity(size);
             unions.ensureCapacity(size);
         }
 
         @Override
         public long getEstimatedSize()
         {
-            return INSTANCE_SIZE + totalUnionSize + unions.sizeOf();
+            return INSTANCE_SIZE + totalUnionSize + nominalEntries.sizeOf() + seeds.sizeOf() + unions.sizeOf();
         }
 
         @Override
@@ -77,13 +81,13 @@ public class SketchStateFactory
         @Override
         public int getNominalEntries()
         {
-            return nominalEntries;
+            return nominalEntries.get(groupId);
         }
 
         @Override
         public long getSeed()
         {
-            return seed;
+            return seeds.get(groupId);
         }
 
         public ThetaUnion getUnion()
@@ -100,13 +104,13 @@ public class SketchStateFactory
         @Override
         public void setNominalEntries(int value)
         {
-            nominalEntries = value;
+            nominalEntries.set(groupId, value);
         }
 
         @Override
         public void setSeed(long value)
         {
-            seed = value;
+            seeds.set(groupId, value);
         }
 
         @Override
@@ -116,8 +120,18 @@ public class SketchStateFactory
                 return;
             }
 
-            checkState(nominalEntries > 0, "nominalEntries is not set");
-            addSketchToUnion(value, nominalEntries);
+            addSketchToUnion(value, getNominalEntries());
+        }
+
+        @Override
+        public void setSketch(Slice value)
+        {
+            ThetaUnion previousUnion = getUnion();
+            if (previousUnion != null) {
+                totalUnionSize -= previousUnion.getCurrentBytes();
+                unions.set(groupId, null);
+            }
+            addSketch(value);
         }
 
         @Override
@@ -133,6 +147,7 @@ public class SketchStateFactory
         {
             checkState(value != null, "sketch is null");
             checkState(nominalEntries > 0, "nominalEntries is not set");
+            long seed = getSeed();
             ThetaSketch sketch = ThetaSketch.wrap(MemorySegment.ofArray(value.getBytes()), seed);
             ThetaUnion groupedUnion = getUnion();
             int previousSize = groupedUnion == null ? 0 : groupedUnion.getCurrentBytes();
@@ -196,6 +211,13 @@ public class SketchStateFactory
 
             checkState(nominalEntries > 0, "nominalEntries is not set");
             addSketchToUnion(value, nominalEntries);
+        }
+
+        @Override
+        public void setSketch(Slice value)
+        {
+            union = null;
+            addSketch(value);
         }
 
         @Override

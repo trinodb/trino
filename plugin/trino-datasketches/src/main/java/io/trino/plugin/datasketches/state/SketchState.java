@@ -32,6 +32,9 @@ public interface SketchState
 
     void addSketch(Slice value);
 
+    /// Discards the sketches added so far and starts a new union with the given one.
+    void setSketch(Slice value);
+
     void setNominalEntries(int value);
 
     void setSeed(long value);

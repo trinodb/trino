@@ -66,6 +66,6 @@ public class SketchStateSerializer
         state.setSeed(input.readLong());
 
         int sketchLength = input.readInt();
-        state.addSketch(input.readSlice(sketchLength));
+        state.setSketch(input.readSlice(sketchLength));
     }
 }
