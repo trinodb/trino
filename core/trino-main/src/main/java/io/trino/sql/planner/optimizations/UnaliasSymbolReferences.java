@@ -86,6 +86,7 @@ import io.trino.sql.planner.plan.UnionNode;
 import io.trino.sql.planner.plan.UnnestNode;
 import io.trino.sql.planner.plan.ValuesNode;
 import io.trino.sql.planner.plan.WindowNode;
+import io.trino.util.LookupSet;
 
 import java.util.AbstractMap.SimpleEntry;
 import java.util.ArrayList;
@@ -1079,30 +1080,39 @@ public class UnaliasSymbolReferences
 
             SymbolMapper mapper = symbolMapper(unifiedMapping);
 
-            ImmutableList.Builder<JoinNode.EquiJoinClause> builder = ImmutableList.builder();
+            LookupSet<Symbol> leftOutputSymbols = LookupSet.copyOf(rewrittenLeft.getRoot().getOutputSymbols());
+            LookupSet<Symbol> rightOutputSymbols = LookupSet.copyOf(rewrittenRight.getRoot().getOutputSymbols());
+
+            ImmutableList.Builder<JoinNode.EquiJoinClause> builder = ImmutableList.builderWithExpectedSize(node.getCriteria().size());
             for (JoinNode.EquiJoinClause clause : node.getCriteria()) {
                 builder.add(new JoinNode.EquiJoinClause(
-                        comparedKey(mapper.map(clause.getLeft()), rewrittenLeft.getRoot()),
-                        comparedKey(mapper.map(clause.getRight()), rewrittenRight.getRoot())));
+                        comparedKey(mapper.map(clause.getLeft()), leftOutputSymbols),
+                        comparedKey(mapper.map(clause.getRight()), rightOutputSymbols)));
             }
             List<JoinNode.EquiJoinClause> newCriteria = builder.build();
 
             Optional<Expression> newFilter = node.getFilter().map(mapper::map);
 
             // rewrite dynamic filters
-            Map<Symbol, DynamicFilterId> canonicalDynamicFilters = new HashMap<>();
-            ImmutableMap.Builder<DynamicFilterId, Symbol> filtersBuilder = ImmutableMap.builder();
-            for (Entry<DynamicFilterId, Symbol> entry : node.getDynamicFilters().entrySet()) {
-                Symbol canonical = comparedKey(mapper.map(entry.getValue()), rewrittenRight.getRoot());
-                DynamicFilterId canonicalDynamicFilterId = canonicalDynamicFilters.putIfAbsent(canonical, entry.getKey());
-                if (canonicalDynamicFilterId == null) {
-                    filtersBuilder.put(entry.getKey(), canonical);
-                }
-                else {
-                    dynamicFilterIdMap.put(entry.getKey(), canonicalDynamicFilterId);
-                }
+            Map<DynamicFilterId, Symbol> newDynamicFilters;
+            if (node.getDynamicFilters().isEmpty()) {
+                newDynamicFilters = ImmutableMap.of();
             }
-            Map<DynamicFilterId, Symbol> newDynamicFilters = filtersBuilder.buildOrThrow();
+            else {
+                Map<Symbol, DynamicFilterId> canonicalDynamicFilters = HashMap.newHashMap(node.getDynamicFilters().size());
+                ImmutableMap.Builder<DynamicFilterId, Symbol> filtersBuilder = ImmutableMap.builderWithExpectedSize(node.getDynamicFilters().size());
+                for (Entry<DynamicFilterId, Symbol> entry : node.getDynamicFilters().entrySet()) {
+                    Symbol canonical = comparedKey(mapper.map(entry.getValue()), rightOutputSymbols);
+                    DynamicFilterId canonicalDynamicFilterId = canonicalDynamicFilters.putIfAbsent(canonical, entry.getKey());
+                    if (canonicalDynamicFilterId == null) {
+                        filtersBuilder.put(entry.getKey(), canonical);
+                    }
+                    else {
+                        dynamicFilterIdMap.put(entry.getKey(), canonicalDynamicFilterId);
+                    }
+                }
+                newDynamicFilters = filtersBuilder.buildOrThrow();
+            }
 
             // derive new mappings from inner join equi criteria
             Map<Symbol, Symbol> newMapping = new HashMap<>();
@@ -1128,13 +1138,21 @@ public class UnaliasSymbolReferences
             outputMapping.putAll(newMapping);
 
             mapper = symbolMapper(outputMapping);
-            List<Symbol> canonicalOutputs = mapper.mapAndDistinct(node.getOutputSymbols());
-            List<Symbol> newLeftOutputSymbols = canonicalOutputs.stream()
-                    .filter(rewrittenLeft.getRoot().getOutputSymbols()::contains)
-                    .collect(toImmutableList());
-            List<Symbol> newRightOutputSymbols = canonicalOutputs.stream()
-                    .filter(rewrittenRight.getRoot().getOutputSymbols()::contains)
-                    .collect(toImmutableList());
+            List<Symbol> outputSymbols = node.getOutputSymbols();
+            Set<Symbol> seenOutputs = HashSet.newHashSet(outputSymbols.size());
+            ImmutableList.Builder<Symbol> newLeftOutputSymbols = ImmutableList.builderWithExpectedSize(node.getLeftOutputSymbols().size());
+            ImmutableList.Builder<Symbol> newRightOutputSymbols = ImmutableList.builderWithExpectedSize(node.getRightOutputSymbols().size());
+            for (Symbol symbol : outputSymbols) {
+                Symbol canonical = mapper.map(symbol);
+                if (seenOutputs.add(canonical)) {
+                    if (leftOutputSymbols.contains(canonical)) {
+                        newLeftOutputSymbols.add(canonical);
+                    }
+                    if (rightOutputSymbols.contains(canonical)) {
+                        newRightOutputSymbols.add(canonical);
+                    }
+                }
+            }
 
             return new PlanAndMappings(
                     new JoinNode(
@@ -1143,8 +1161,8 @@ public class UnaliasSymbolReferences
                             rewrittenLeft.getRoot(),
                             rewrittenRight.getRoot(),
                             newCriteria,
-                            newLeftOutputSymbols,
-                            newRightOutputSymbols,
+                            newLeftOutputSymbols.build(),
+                            newRightOutputSymbols.build(),
                             node.isMaySkipOutputDuplicates(),
                             newFilter,
                             node.getDistributionType(),
@@ -1154,11 +1172,11 @@ public class UnaliasSymbolReferences
                     outputMapping);
         }
 
-        private Symbol comparedKey(Symbol key, PlanNode source)
+        private Symbol comparedKey(Symbol key, LookupSet<Symbol> sourceOutputSymbols)
         {
             // the left key of an earlier inner join that equals this key, when the source outputs it
-            Symbol equalKey = equalKeys.getOrDefault(key, key);
-            if (source.getOutputSymbols().contains(equalKey)) {
+            Symbol equalKey = equalKeys.get(key);
+            if (equalKey != null && sourceOutputSymbols.contains(equalKey)) {
                 return equalKey;
             }
             return key;

@@ -37,20 +37,27 @@ import io.trino.sql.planner.assertions.PlanMatchPattern;
 import io.trino.sql.planner.iterative.rule.test.PlanBuilder;
 import io.trino.sql.planner.plan.Assignments;
 import io.trino.sql.planner.plan.DynamicFilterId;
+import io.trino.sql.planner.plan.JoinNode;
+import io.trino.sql.planner.plan.JoinType;
 import io.trino.sql.planner.plan.PlanNode;
 import io.trino.sql.planner.plan.TableScanNode;
 import io.trino.testing.PlanTester;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
 import java.util.Optional;
 import java.util.function.BiConsumer;
+import java.util.stream.IntStream;
 
+import static com.google.common.collect.ImmutableList.toImmutableList;
 import static io.trino.SessionTestUtils.TEST_SESSION;
 import static io.trino.SystemSessionProperties.getCharVarcharCoercion;
 import static io.trino.execution.querystats.PlanOptimizersStatsCollector.createPlanOptimizersStatsCollector;
 import static io.trino.plugin.tpch.TpchMetadata.TINY_SCHEMA_NAME;
 import static io.trino.spi.type.BigintType.BIGINT;
+import static io.trino.spi.type.DoubleType.DOUBLE;
 import static io.trino.sql.DynamicFilters.createDynamicFilterExpression;
 import static io.trino.sql.ir.Booleans.TRUE;
 import static io.trino.sql.ir.IrUtils.and;
@@ -166,6 +173,59 @@ public class TestUnaliasSymbolReferences
                     outputs.get(0), scan.getAssignments().get(first),
                     outputs.get(1), scan.getAssignments().get(second)));
         });
+    }
+
+    @ParameterizedTest
+    @EnumSource(JoinType.class)
+    public void testWideJoinOutputs(JoinType type)
+    {
+        withPlanBuilder((p, context) -> {
+            // Nine columns exercise the indexed lookup on both sides.
+            List<Symbol> left = IntStream.range(0, 9).mapToObj(index -> p.symbol("left_" + index, BIGINT)).collect(toImmutableList());
+            List<Symbol> right = IntStream.range(0, 9).mapToObj(index -> p.symbol("right_" + index, BIGINT)).collect(toImmutableList());
+            Symbol alias = p.symbol("alias", BIGINT);
+            Assignments assignments = Assignments.builder()
+                    .put(alias, right.getFirst().toSymbolReference())
+                    .putIdentities(right.subList(1, right.size()))
+                    .build();
+            JoinNode join = p.join(
+                    type,
+                    p.values(left.toArray(Symbol[]::new)),
+                    p.project(assignments, p.values(right.toArray(Symbol[]::new))),
+                    new JoinNode.EquiJoinClause(left.getLast(), alias));
+
+            JoinNode optimized = (JoinNode) new UnaliasSymbolReferences().optimize(join, context);
+            assertThat(optimized.getCriteria()).containsExactly(new JoinNode.EquiJoinClause(left.getLast(), right.getFirst()));
+            assertThat(optimized.getLeftOutputSymbols()).containsExactlyElementsOf(left);
+            if (type == INNER) {
+                assertThat(optimized.getRightOutputSymbols()).containsExactlyElementsOf(right.subList(1, right.size()));
+            }
+            else {
+                assertThat(optimized.getRightOutputSymbols()).containsExactlyElementsOf(right);
+            }
+        });
+    }
+
+    @Test
+    public void testEqualDoubleKeysAreInterchangeableOnlyForComparison()
+    {
+        assertOptimizedPlan(
+                new UnaliasSymbolReferences(),
+                (p, _, _) -> {
+                    Symbol first = p.symbol("first", DOUBLE);
+                    Symbol second = p.symbol("second", DOUBLE);
+                    Symbol third = p.symbol("third", DOUBLE);
+                    JoinNode join = p.join(INNER, p.values(first), p.values(second), new JoinNode.EquiJoinClause(first, second));
+                    return p.join(INNER, join, p.values(third), new JoinNode.EquiJoinClause(second, third));
+                },
+                join(INNER, builder -> builder
+                        .equiCriteria("first", "third")
+                        .left(join(INNER, inner -> inner
+                                .equiCriteria("first", "second")
+                                .left(values("first"))
+                                .right(values("second")))
+                                .withExactOutputs(ImmutableList.of("first", "second")))
+                        .right(values("third"))));
     }
 
     private void assertOptimizedPlan(PlanOptimizer optimizer, PlanCreator planCreator, PlanMatchPattern pattern)
